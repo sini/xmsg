@@ -62,6 +62,7 @@ fn test_fed_state_with_peers(dir: &TempDir, peers: PeersMap) -> Arc<FedState> {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     })
 }
 
@@ -1501,6 +1502,7 @@ async fn m10_block_device_publishes_update_and_refuses_at_admission_and_permit_f
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let reloader = Arc::new(
         xmsg::fed::CredentialReloader::new_full(
@@ -1647,6 +1649,7 @@ async fn r2_foreign_issuer_grant_refused_after_file_and_policy_only_rebuild() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let reloader = Arc::new(
         xmsg::fed::CredentialReloader::new_full(
@@ -2015,6 +2018,7 @@ async fn n12_handoff_refuses_observe_only_and_manual_contact_via_shared_decision
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     seed_manual_grant(
         &fed3,
@@ -2104,6 +2108,7 @@ async fn b6_doctor_authority_names_last_publish_error() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let reloader = Arc::new(
         xmsg::fed::CredentialReloader::new_full(

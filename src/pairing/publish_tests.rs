@@ -55,6 +55,7 @@ fn fed_state(dir: &TempDir, peers: Arc<PeersMap>, cert: &[u8], key: &[u8]) -> Ar
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     })
 }
 

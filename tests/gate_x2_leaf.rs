@@ -274,6 +274,7 @@ async fn test_oracle_2_body_from_ignored_and_attributed_to_leaf_principal() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let fs_clone = node_b_fed_state.clone();
@@ -378,6 +379,7 @@ async fn test_oracle_2_body_from_ignored_and_attributed_to_leaf_principal() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let leaf_app_state = Arc::new(AppState {
@@ -546,6 +548,7 @@ async fn test_oracle_3_leaf_pull_replies_node_zero_outbound_connections() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let fs_clone = node_b_fed_state.clone();
@@ -691,6 +694,7 @@ async fn test_oracle_3_leaf_pull_replies_node_zero_outbound_connections() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let leaf_app_state = Arc::new(AppState {

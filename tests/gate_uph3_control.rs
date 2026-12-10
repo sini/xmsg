@@ -63,6 +63,7 @@ impl Node {
             dynamic_tls: Default::default(),
             reply_ttl: Duration::from_secs(604800),
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
         Self {
             _directory: directory,

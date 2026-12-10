@@ -7000,6 +7000,7 @@ async fn federated_parked_reply_preserves_attested_return_path_and_stages_once()
         dynamic_tls: Arc::new(RwLock::new(None)),
         reply_ttl: env.state.reply_ttl,
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     };
     restart_codex_fixture(&env);
     // Match the HTTP receiver's existing pre-recorded reply-rights path.

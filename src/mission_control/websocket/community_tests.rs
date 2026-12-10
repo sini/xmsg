@@ -871,6 +871,7 @@ async fn u4b_community_ws_e2e_collector_read_and_handoff_refusal() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(60),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let codex_home = dir.path().join("codex-home");
     let nested = codex_home.join("sessions/2026/11/04");
@@ -1455,6 +1456,7 @@ mod u5a_budgets {
             dynamic_tls: Default::default(),
             reply_ttl: Duration::from_secs(60),
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
         (
             fed,
@@ -2693,6 +2695,7 @@ mod u5a_budgets {
             dynamic_tls: Default::default(),
             reply_ttl: Duration::from_secs(60),
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
         let codex_home = dir.path().join("codex-home");
         let nested = codex_home.join("sessions/2026/11/04");

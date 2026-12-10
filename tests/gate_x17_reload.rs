@@ -160,6 +160,7 @@ async fn create_reloader_node(
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let reloader = Arc::new(

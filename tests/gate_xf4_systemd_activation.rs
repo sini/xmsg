@@ -392,6 +392,7 @@ async fn build_sender_fed_state(
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let _reloader = CredentialReloader::new(
         cert_path,
@@ -975,6 +976,7 @@ async fn oracle_4_sighup_reload_bracket_and_failed_status() {
             dynamic_tls: Default::default(),
             reply_ttl: Duration::from_secs(600),
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
         let reloader = xmsg::fed::CredentialReloader::new_full(
             cert_path.clone(),

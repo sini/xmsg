@@ -252,6 +252,7 @@ async fn create_hub_test_node_with_peers(
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let fed_addr = fed_listener.local_addr().unwrap();
@@ -429,6 +430,7 @@ async fn create_leaf_test_node_opts(
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let r_sock = reg_sock.clone();
@@ -1097,6 +1099,7 @@ async fn test_oracle_4_peer_mailbox_isolation_and_non_leaf_denied() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     };
 
     // Leaf 1 polls inbox: gets M1
@@ -1182,6 +1185,7 @@ async fn test_oracle_4_peer_mailbox_isolation_and_non_leaf_denied() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     };
 
     let poll_nonleaf = xmsg::fed::get_federated_inbox(&nonleaf_fed_state, "hub", 0).await;
@@ -3810,6 +3814,7 @@ async fn strict_service_delivery_refuses_old_leaf_without_downgrade() {
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     };
     let poll_resp = xmsg::fed::get_federated_inbox_without_strict_service(&old_leaf_fed, "hub", 0)
         .await
@@ -4316,6 +4321,7 @@ async fn hub_mailbox_expiry_emits_expired_rejection_reply() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     };
 
     let deadline = xmsg::storage::now_epoch_secs() + 2;

@@ -1613,6 +1613,7 @@ mod mdns_tests {
             dynamic_tls: Default::default(),
             reply_ttl: Duration::from_secs(3600),
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
 
         // 3. Wire `mdns::Engine` directly onto the SOLE `FedState.discovery.{candidates, changed}`

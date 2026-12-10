@@ -130,6 +130,7 @@ impl Fixture {
             dynamic_tls: Default::default(),
             reply_ttl: Duration::from_secs(7 * 86400),
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
         let observer = Observer::start(
             &state.db,

@@ -141,6 +141,7 @@ async fn create_test_node(
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(7 * 24 * 3600),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let fed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

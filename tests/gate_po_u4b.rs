@@ -60,6 +60,7 @@ fn setup_node(node: &str, peer_cfg: PeerConfig) -> (TempDir, Arc<FedState>, Conf
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(60),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
 
     let cfg = Config {
@@ -1403,6 +1404,7 @@ async fn u4b_m12_relay_leaf_read_observe_public_and_c6_mapping() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(60),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let cfg = Config {
         public_roots: vec![dir.path().join("pub")],
@@ -1758,6 +1760,7 @@ async fn u5b_relay_harness_audit_before_release() {
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(60),
         list_queries: Default::default(),
+        plugin_snapshot_cache: Default::default(),
     });
     let cfg = Config {
         public_roots: vec![root.join("pub")],

@@ -335,6 +335,7 @@ mod deadline_tests {
             dynamic_tls: Default::default(),
             reply_ttl: Duration::from_secs(3600),
             list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
         });
 
         let reference = crate::client::wire::AttachmentRef {
