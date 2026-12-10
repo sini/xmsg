@@ -933,6 +933,12 @@ impl ControlService {
         };
         let principal = self.attest_lifecycle_principal(&binding, &request.action)?;
         let mut journal = self.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        if matches!(request.action, crate::protocol::Action::VerifyHandoff(_)) {
+            return Err(ErrorCode::NotSupported);
+        }
+        if let crate::protocol::Action::Lookup(args) = &request.action {
+            return journal.lookup_attested(principal.id(), &args.request_id);
+        }
         if let crate::protocol::Action::List(args) = &request.action {
             return journal.list_attested(principal.id(), &request.request_id, args, now);
         }

@@ -1295,8 +1295,8 @@ triggering new admission or launch by sending `verb: "lookup"` with no
   through the same hydration path as `replay`, without writing any rows.
 - If `(principal, request_id)` is absent, the executor returns `not_found` and
   writes nothing.
-- Grant-exempt under `owner_trust`, like `status` and `result`; refused after
-  `disable_runtime` (`profile_denied`).
+- Grant-exempt under `owner_trust`, and remains available after
+  `disable_runtime`, like `status` and `result`.
 
 ### Typed choices
 
