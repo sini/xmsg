@@ -125,7 +125,9 @@ def run(tree, artifacts, label, selected, reason=None):
     output = result.stdout
     (artifacts / f"{label}.log").write_text(output)
     if reason is None:
-        passed = "test result: ok." in output and "0 passed;" not in output
+        # A count such as "10 passed;" contains "0 passed;", so read the number.
+        counts = re.findall(r"^test result: ok\. (\d+) passed;", output, flags=re.MULTILINE)
+        passed = bool(counts) and all(int(count) > 0 for count in counts)
         if result.returncode != 0 or not passed:
             raise RuntimeError(f"{label}: test control failed\n{output}")
         print(f"{label}: GREEN", flush=True)
