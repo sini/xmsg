@@ -537,7 +537,10 @@ async fn live_plugin_contention_reuses_fresh_cache() {
         "contended snapshot dropped fresh cached plugin session"
     );
     // A8: rows served from a fresh cache of the last good read leave the snapshot available.
-    assert!(!partial, "a fresh cache under contention was reported partial");
+    assert!(
+        !partial,
+        "a fresh cache under contention was reported partial"
+    );
 }
 
 #[tokio::test]
@@ -555,7 +558,10 @@ async fn live_plugin_contention_drops_expired_cache() {
         now + crate::observe_snapshot::PLUGIN_CACHE_MAX_AGE + std::time::Duration::from_millis(1);
     let (records, partial) = crate::observe_snapshot::collect_at(&fixture.state, after);
     // A8: an expired cache under contention leaves the plugin rows and the database unread.
-    assert!(partial, "an expired cache under contention was reported complete");
+    assert!(
+        partial,
+        "an expired cache under contention was reported complete"
+    );
     assert!(
         !records.iter().any(|record| record.id == LIVE_PLUGIN),
         "contended snapshot kept expired cached plugin session"
@@ -840,4 +846,22 @@ async fn sa9b_non_xmsg_session_file_stays_available() {
         !partial,
         "a session file outside xmsg was counted as an omission"
     );
+}
+
+#[tokio::test]
+async fn sa10_sql_source_error_is_partial() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = file_fixture(&temp, Vec::new());
+    let (_, control) = crate::observe_snapshot::collect(&fixture.state);
+    assert!(
+        !control,
+        "control: the fixture reads complete when the database is free"
+    );
+    // An exclusive lock held by another connection makes the read-only SQL sources fail after
+    // their short busy timeout, while the primary mutex stays free.
+    let writer = rusqlite::Connection::open(temp.path().join("observe.sqlite")).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let (_, partial) = crate::observe_snapshot::collect(&fixture.state);
+    writer.execute_batch("ROLLBACK").unwrap();
+    assert!(partial, "a failed SQL source was reported complete");
 }
