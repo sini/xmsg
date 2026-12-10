@@ -149,6 +149,14 @@ let
           type = lib.types.attrsOf lib.types.anything;
           default = { };
         };
+        users.users = lib.mkOption {
+          type = lib.types.attrsOf lib.types.anything;
+          default = { };
+        };
+        users.groups = lib.mkOption {
+          type = lib.types.attrsOf lib.types.anything;
+          default = { };
+        };
         networking.firewall.allowedTCPPorts = lib.mkOption {
           type = lib.types.listOf lib.types.port;
           default = [ ];
