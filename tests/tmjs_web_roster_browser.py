@@ -308,7 +308,8 @@ def make_handler(state: FixtureState):
                     if k == "__Host-mc_handoff" and v in state.records:
                         handoff = v
                 self.send_response(303)
-                self.send_header("Location", "/")
+                # These cells exercise the Fleet view; the real server lands on "/" (Conversations).
+                self.send_header("Location", "/#/fleet")
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Set-Cookie", "__Host-mc_handoff=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0")
                 if handoff:
@@ -781,7 +782,7 @@ def check_requests(browser, origin, state):
         ctx = browser.new_context()
         try:
             page = ctx.new_page()
-            page.goto(f"{origin}/", wait_until="domcontentloaded")
+            page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
             page.get_by_role("button", name="Requests", exact=True).click(timeout=5000)
             requests = page.locator("[data-request-id]")
             expect(requests).to_have_count(2)
@@ -830,7 +831,7 @@ def check_exact_navigation(browser, origin, state):
     page = owner.new_page()
     start = len(state.client_frames)
     connection = len(state.ws_conns)
-    page.goto(f"{origin}/", wait_until="domcontentloaded")
+    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
     state.wait_for_ws_conns(connection + 1)
     expect(page.get_by_role("tree").locator("[aria-level='2']")).to_have_count(30)
     page.get_by_role("button", name="Channel", exact=True).click()
@@ -937,7 +938,7 @@ def check_control_states(browser, origin, state):
         try:
             page = ctx.new_page()
             frame_start = len(state.client_frames)
-            page.goto(f"{origin}/", wait_until="domcontentloaded")
+            page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
             page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
             if case == "roster guidance":
                 assert page.get_by_text("Disabled: inspect-only rollout").count() == 0
@@ -983,7 +984,7 @@ def check_pane_watch(browser, state, origin, *, allowed=True):
         page.clock.install()
         requests = []
         page.on("request", lambda request: requests.append(request.url))
-        page.goto(f"{origin}/", wait_until="domcontentloaded")
+        page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
         page.locator("a[href='/login']").click()
         tree = page.get_by_role("tree", name="Fleet")
         node = tree.locator("[aria-level='2'][aria-label^='laptop-a,']")
@@ -1138,7 +1139,7 @@ def check_harness_transcript(browser, state, origin, harness, *, enabled=True):
             page = context.new_page()
             requests = []
             page.on("request", lambda request: requests.append(request.url))
-            page.goto(f"{origin}/", wait_until="domcontentloaded")
+            page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
             page.locator("a[href='/login']").click()
             tree = page.get_by_role("tree", name="Fleet")
             node = tree.locator("[aria-level='2'][aria-label^='laptop-a,']")
@@ -1325,7 +1326,7 @@ def main():
                             page.on("request", lambda r: reqs.append(r.url))
                             page.on("websocket", lambda w: ws_urls.append(w.url))
                             page.on("pageerror", lambda e: page_errors.append(str(e)))
-                            resp = page.goto(f"{origin}/", wait_until="domcontentloaded")
+                            resp = page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                             assert resp.status == 200
                             assert resp.headers.get("content-security-policy") == CANONICAL_CSP
                             page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
@@ -1367,14 +1368,14 @@ def main():
                     # WR-4(a) No-JS SSR + WR-4(b) multipart atomic commit
                     ctx = browser.new_context(java_script_enabled=False)
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     assert page.locator("[data-ssr-node='sentinel-node']").count() == 1
                     ctx.close()
 
                     state.scenario = "multipart"
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_timeout(200)
                     assert page.locator("[data-ssr-node='sentinel-node']").count() == 1, "partial part:0 overwrote SSR"
                     assert page.locator("[data-connection-badge='Unknown']").count() == 1
@@ -1385,7 +1386,7 @@ def main():
                         state.scenario = scen
                         ctx = browser.new_context()
                         page = ctx.new_page()
-                        page.goto(f"{origin}/", wait_until="domcontentloaded")
+                        page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                         if scen == "empty":
                             page.wait_for_selector(".mc-empty", state="attached", timeout=5000)
                             expect(page.locator(f"[data-connection-badge='{expected_badge}']")).to_have_count(1, timeout=5000)
@@ -1404,7 +1405,7 @@ def main():
                     ctx = browser.new_context()
                     page = ctx.new_page()
                     page.clock.install()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
 
@@ -1472,7 +1473,7 @@ def main():
                     ctx = browser.new_context()
                     page = ctx.new_page()
                     page.clock.install()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
                     prev_attempts = state.ws_attempts
                     ws_send_close(state.ws_conns[-1], 4409, "version mismatch")
@@ -1490,7 +1491,7 @@ def main():
                         state.ws_attempts = 0
                         ctx = browser.new_context()
                         page = ctx.new_page()
-                        page.goto(f"{origin}/", wait_until="domcontentloaded")
+                        page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                         page.wait_for_selector("a[href='/login']", timeout=5000)
                         assert state.probe_count == 1, f"probe {probe_code} count={state.probe_count}"
                         assert state.ws_attempts == 1
@@ -1504,7 +1505,7 @@ def main():
                     ctx = browser.new_context()
                     page = ctx.new_page()
                     page.clock.install()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-connection-badge='Reconnecting']", timeout=5000)
                     assert state.probe_count >= 1
                     page.clock.run_for(2500)
@@ -1528,7 +1529,7 @@ def main():
                     state.records.clear()
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     assert page.locator("a[href='/login']").count() == 1
                     assert page.locator("form[action='/logout']").count() == 0
                     assert state.login_hits == 0
@@ -1548,7 +1549,7 @@ def main():
                     # session ends at a Signed out state offering Sign in, never a dead Sign out.
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.locator("a[href='/login']").click()
                     page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
                     persisted = "(p) => { window.__stale = 1; window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: p })); }"
@@ -1635,7 +1636,7 @@ def main():
                     }
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     frame_start = len(state.client_frames)
                     page.locator("a[href='/login']").click()
                     tree = page.get_by_role("tree", name="Fleet")
@@ -1757,7 +1758,7 @@ def main():
                         "context exhausted",
                         "ended",
                         "unknown ?",
-                        "ready (<b onfocus=alert(1)>svc:w@laptop-a)",
+                        "connected (<b onfocus=alert(1)>svc:w@laptop-a)",
                         "<img src=x onerror=alert(1)>",
                         "<script>repo</script>",
                         "<svg onload=alert(1)>",
@@ -1811,7 +1812,7 @@ def main():
                     member_ctx = browser.new_context(storage_state=member_storage)
                     member_page = member_ctx.new_page()
                     requests_before = len(state.public_override_requests)
-                    member_page.goto(f"{origin}/")
+                    member_page.goto(f"{origin}/#/fleet")
                     member_tree = member_page.get_by_role("tree")
                     member_tree.locator("[aria-level='2'][aria-label*='laptop-a']").click()
                     member_tree.locator("[aria-level='3'][aria-label*='</script>agent']").click()
@@ -1843,7 +1844,7 @@ def main():
                     state.grant_live_view = False
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.locator("a[href='/login']").click()
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
@@ -1856,7 +1857,7 @@ def main():
                     state.client_frames.clear()
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.locator("a[href='/login']").click()
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
@@ -1877,7 +1878,7 @@ def main():
                     state.scenario = "requests_viewer"
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
                     page.wait_for_selector(".mc-executor-section", timeout=5000)
@@ -1926,7 +1927,7 @@ def main():
                     })
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.locator("a[href='/login']").click()
                     remote_node = page.locator("[data-node='laptop-a']")
                     expect(remote_node).to_contain_text("hub-1")
@@ -2093,7 +2094,7 @@ def main():
                         launch_ctx = browser.new_context()
                         launch_page = launch_ctx.new_page()
                         frame_start = len(state.client_frames)
-                        launch_page.goto(f"{origin}/", wait_until="domcontentloaded")
+                        launch_page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                         launch_page.locator("a[href='/login']").click()
                         launch_page.locator("[data-node='laptop-a'] button:has-text('Detail')").click()
                         launch_form = launch_page.get_by_role("form", name="Prepare launch")
@@ -2147,7 +2148,7 @@ def main():
                     ready = {**launching, "state": "working", "ready": True,
                              "address": "launched@laptop-a", "attach_command": command}
                     publish(3, wrong_session, wrong_generation, ready)
-                    expect(session_panel.get_by_text("Ready", exact=True)).to_be_visible()
+                    expect(session_panel.get_by_text("Connected to the bus", exact=True)).to_be_visible()
                     expect(session_panel).to_contain_text("launched@laptop-a")
                     expect(session_panel).not_to_contain_text("wrong-generation@laptop-a")
                     launch_page.evaluate("""() => {
@@ -2193,7 +2194,7 @@ def main():
                     }
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     page.locator("button[data-mc-view='requests']").click()
                     req_row = page.locator("[data-executor-request='laptop-a:s-u2:2']")
@@ -2240,7 +2241,7 @@ def main():
                     }
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     node_tree_row = page.locator("[data-tree-key='[\"node\",\"laptop-a\"]']")
                     if node_tree_row.get_attribute("aria-expanded") != "true":
@@ -2277,7 +2278,7 @@ def main():
                     state.scenario = "requests_viewer"
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     assert page.locator("button[data-mc-view='channel']").count() == 0
                     expect(page.locator("button[data-mc-view='graph']")).to_have_count(0)
@@ -2355,7 +2356,7 @@ def main():
                     state.scenario = "auth_ssr_fixture"
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     page.locator("button[data-mc-view='channel']").click()
                     page.wait_for_selector("[data-mc-channel='true']", timeout=5000)
@@ -2482,7 +2483,7 @@ def main():
                     state.scenario = "graph-big"
                     ctx = browser.new_context(reduced_motion="reduce")
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.locator("[data-mc-view='graph']").click()
                     graph = page.locator("[data-mc-graph]")
                     edge = graph.get_by_role("table", name="Reported traffic edges").get_by_role(
@@ -2515,7 +2516,7 @@ def main():
                     }
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     expect(page.locator("[data-node='laptop-a']")).to_contain_text("hub-1")
                     page.locator("button[data-mc-view='requests']").click()
                     req_row = page.locator("[data-executor-request='laptop-a:s-u2:2']")
@@ -2599,7 +2600,7 @@ def main():
                     state.scenario = "requests_viewer"
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     page.locator("button[data-mc-view='requests']").click()
                     page.wait_for_selector(".mc-requests", timeout=5000)
@@ -2617,7 +2618,7 @@ def main():
                     state.scenario = "auth_ssr_fixture"
                     ctx = browser.new_context()
                     page = ctx.new_page()
-                    page.goto(f"{origin}/", wait_until="domcontentloaded")
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     page.locator("button[data-mc-view='channel']").click()
                     page.wait_for_selector("[data-mc-channel='true']", timeout=5000)

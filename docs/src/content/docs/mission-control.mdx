@@ -13,12 +13,13 @@ message bus with durable custody across hosts and pods.
 ## What's new in Mission Control
 
 - **Launch from tmux templates.** The example configuration provides six attachable templates, with prompting and full-access options for Codex, Claude, and Antigravity. The picker groups them by harness, defaults to prompting when available, and warns when a template runs without approval prompts. [Set up the templates](/operations/owner-tmux-teammates/).
-- **Follow a launch.** Mission Control opens the new session as soon as it appears, shows when it is ready, and gives the owner a copyable tmux attach command. If startup pauses at an Antigravity first-run onboarding screen (`theme`, `terms`, or `login`), the roster and detail row show `Needs owner: agy <screen> screen`. If startup fails, the detail shows the recorded reason. [Launch and attach](/operations/owner-tmux-teammates/#launch-attach-and-stop).
+- **Follow a launch.** Mission Control opens the new session as soon as it appears, shows when it connects to the bus, and gives the owner a copyable tmux attach command. If startup pauses at an Antigravity first-run onboarding screen (`theme`, `terms`, or `login`), the roster and detail row show `Needs owner: agy <screen> screen`. If startup fails, the detail shows the recorded reason. [Launch and attach](/operations/owner-tmux-teammates/#launch-attach-and-stop).
 - **Control who can launch with full access.** Full-access templates require `launch_unsafe` alongside `operate` and access to the executor node. After upgrading, owners using the owner preset must sign in again and re-mint machine tokens issued under that preset. [Grant permissions](#mission-control-grants).
 - **Load earlier activity.** Channel and Graph fill in retained activity when an owner opens them. **Load older** pages back to the collector's retention limit. [History backfill](#history-backfill).
 - **Update approval-channel settings.** Use `approval_socket` and `approval_credential_file` in place of the former `human_*` settings, and use `xmsg-executor approval`. [Renamed settings](/reference/executor-contracts/#renamed-configuration).
 - **Sign out right after signing in.** Sign out no longer fails with "request refused" in Safari, Chrome and other browsers. Each refused sign-out is now recorded in the audit log with its reason. [Sign in and sign out](#sign-in-and-sign-out).
 - **Sign out after a session ends.** Sign out works even when an upgrade, an administrator or expiry has already ended the session. A page that has lost its session offers Sign in, and a page restored from the browser's back-forward cache reloads. [Sign in and sign out](#sign-in-and-sign-out).
+- **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
 ## The honest boundary
@@ -76,12 +77,84 @@ link in place of the roster, and it hides **Sign out**. A page that the browser
 restores from its back-forward cache (Back, or reopening a suspended tab) reloads
 itself, so it never reuses an old session's token or connection.
 
+## Planned Conversations view
+
+This view is built and tested but not yet deployed.
+
+Mission Control opens on **Conversations**. The other views (**Fleet**, **Channel**, **Graph** and
+**Requests**) stay one click away, and IDs, nodes and transport detail live there.
+
+- **Rail.** Agents appear by their label, for example `xmsg-design-2a`, with the harness, host and
+  state as secondary text. Sessions that need a person sort first. An agent whose node reports no
+  label shows its harness and a short ID, marked "label unavailable from this node". Below the agents,
+  **Conversations** lists threads by their participants' names. The filter matches names, harnesses
+  and hosts.
+- **Timeline.** **All conversations** reads as one column, oldest first. A selected agent or
+  thread reads top to bottom in two lanes, the way the [landing page](/) shows an exchange. When the
+  timeline pane is narrow, it reads as a single column. Each message shows who sent it to whom, the time, whether it
+  crossed hosts, and its delivery state: **sent**, **queued**, **delivered**, **replied** or
+  **failed**. Message text appears only when its node retained it and you ask for it (**Show text**,
+  audited as before). Otherwise the message is marked **Metadata only**. Open requests for input or
+  permission appear above the agent's messages.
+- **Detail.** Selecting an agent, or clicking a participant's name in a message, opens that agent's
+  session detail beside the timeline on a wide screen. On a tablet the conversation comes first:
+  **Details** opens the detail as a drawer, and Escape or **Close details** closes it. **Close
+  details** also hides the column on a wide screen. It shows the agent's state and when it was last verified, what is attached to the
+  session, and the actions your grant allows. The timeline and the detail always describe the same
+  selection, so the detail never shows a session from another node than the one you selected. Raw
+  fields (endpoint ID, node, activity epoch, delivery and executor session) are under **Diagnostics**.
+- **Attachments.** The detail lists each of the session's attachments separately: transcript, prompt,
+  approvals, terminal view and terminal input. When one is absent, the detail says why. For example, a
+  native session with no terminal says so and never offers keystroke input.
+- **Actions.** **Stop session** is enabled only for an executor-managed session on a node where your
+  grant includes stop. Otherwise it is disabled and the reason is shown next to it. The timeline is
+  read-only: Mission Control has no browser send yet.
+- **Keyboard and touch.** Arrow keys move through the rail, and Enter or Space selects. Focus stays
+  on the selected entry. Rail entries are at least 44 pixels tall for touch.
+
+### Three status signals
+
+The banner shows three readings on one line, each with its own label. Select the line to expand
+the full readings:
+
+- **Live feed**: whether this browser's connection to Mission Control is connected, and when the
+  last server message arrived.
+- **Node reports**: which nodes report on time, and for each late node whether it is stale or delayed
+  and when it last reported. A node counts as delayed only when its last report is also old.
+- **Sessions**: how many sessions are running, awaiting background work, idle, need a human, or are
+  offline or stale.
+
+Every view uses the same session states. Each state carries the time it was last verified, so a
+stale session shows the time it was last seen.
+
+### Empty states
+
+An empty panel always says why: **No messages yet** (nothing has happened), the history window
+(Mission Control keeps history from a stated date and time, and each node keeps its own window,
+which may be shorter), **Not visible to you** (outside your grant, or masked by the
+node), **Metadata only** (text was not recorded), and **stale since** a time (the session stopped
+reporting).
+
+### Links to a selection
+
+The view and the selection are in the address, so a link reopens the same agent or conversation, and
+every view reads the same selection:
+
+- `#/conversations/agent/<node>/<endpoint>`
+- `#/conversations/thread/<thread>`
+- `#/fleet/session/<node>/<session>/<generation>`
+
+The `#live/<node>/<session>/<generation>` links still open the live view in **Fleet**.
+
+Motion marks only real events: a message arriving, a delivery being confirmed and a reply landing.
+Loading history animates nothing. With the system's reduce-motion setting on, nothing animates.
+
 ## Fleet tree
 
 The fleet rail groups nodes under hosts and shows each node's endpoints.
 Expand a node to see activity, reachability and attention at a glance. Use
 arrow keys to move or expand the tree, type a label to jump to it, and press
-Enter to select. The **Table** tab keeps the roster table and **Requests**
+Enter to select. The **Fleet** tab (formerly **Table**) keeps the roster table and **Requests**
 keeps the attention list.
 
 Host labels are inferred from node names. A name like `alice.workstation`
@@ -109,7 +182,7 @@ lack this permission. Choose an approved template marked
 attachable TUI, or choose a headless template to launch through ACP. The
 template determines which backend runs. After Launch is admitted, Mission
 Control opens the new session's detail when its exact execution appears on the
-executor poll. The detail shows startup and readiness, the address when ready,
+executor poll. The detail shows startup and bus connection, the address once connected,
 and the owner's copyable attach command for tmux. A failed launch shows its
 recorded failure reason. **Stop** on a tmux session sends the
 configured quit keys first. If the pane does not exit within the executor's

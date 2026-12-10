@@ -1,5 +1,5 @@
 import { PublicOverridePanel } from "./public-override.ts";
-import { executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
+import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import { CLIENT_DEFAULTS, RosterStore, transcriptKey } from "./projection.ts";
@@ -7,6 +7,7 @@ import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts"
 import type { HarnessPage, ServerMessage } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
+import { formatRoute, parseRoute, type Route, type RouteSelection, type View } from "./route.ts";
 
 const PANE_REFRESH_MS = 5_000;
 const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
@@ -40,7 +41,13 @@ class MissionControlClient {
     execution?: { id: string; generation: number };
   } | null = null;
   private launchDraft: LaunchDraft = { team: "", base: "", brief: "" };
-  private view: "roster" | "channel" | "graph" | "requests" = "roster";
+  private view: View;
+  /** The selected conversation thread; exclusive with treeSelection. */
+  private thread: string | null = null;
+  /** A route read before the fleet snapshot arrived; applied once the nodes it names are known. */
+  private pendingRoute: Route | null = null;
+  /** The hash this client last read or wrote; any other route in the URL is a pending user navigation. */
+  private routeHash = "";
   private readonly executorSubs = new Map<string, string>();
   private readonly pendingSubscriptions = new Map<number, string>();
   private readonly pendingTranscripts = new Map<number, string>();
@@ -80,6 +87,7 @@ class MissionControlClient {
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
+    this.view = this.viewer ? "roster" : "conversations";
     this.renderer = new RosterRenderer(liveRoot, ssrRoot);
     const csrf = document.querySelector<HTMLInputElement>('form[action="/logout"] input[name="csrf"]')?.value;
     this.publicOverride = !this.viewer && liveRoot.dataset.publicOverrideOwner === "true" && csrf
@@ -88,7 +96,11 @@ class MissionControlClient {
   }
 
   start(): void {
-    window.addEventListener("hashchange", () => this.followHash());
+    this.readRoute();
+    window.addEventListener("hashchange", () => {
+      this.readRoute();
+      this.followHash();
+    });
     document.addEventListener("visibilitychange", () => this.renderNow());
     // A page restored from the back-forward cache holds a stale synchronizer token and socket.
     window.addEventListener("pageshow", (ev) => {
@@ -106,7 +118,64 @@ class MissionControlClient {
     }, 1000);
   }
 
+  private routeSelection(): RouteSelection | null {
+    if (this.thread !== null) return { kind: "thread", thread: this.thread };
+    const node = this.store.selectedNode;
+    const sel = this.treeSelection;
+    if (!node || !sel || sel.kind === "node") return null;
+    return sel.kind === "endpoint"
+      ? { kind: "agent", node, id: sel.id }
+      : { kind: "session", node, session: sel.id, generation: sel.generation };
+  }
+
+  /** The view and selection follow the URL; `#live/...` keeps its own meaning and opens the Fleet view. */
+  private readRoute(): void {
+    this.routeHash = window.location.hash;
+    if (liveHash()) {
+      this.view = "roster";
+      return;
+    }
+    const route = parseRoute(window.location.hash);
+    if (!route) return;
+    const allowed: View[] = this.viewer ? ["roster", "requests"] : ["conversations", "roster", "channel", "graph", "requests"];
+    if (allowed.includes(route.view)) this.view = route.view;
+    this.pendingRoute = route;
+    this.applyPendingRoute();
+  }
+
+  private applyPendingRoute(): void {
+    const route = this.pendingRoute;
+    if (!route || !this.store.subs.get("fleet")?.synced) return;
+    this.pendingRoute = null;
+    const s = route.selection;
+    this.syncExecutorSubs();
+    if (!s) return;
+    if (s.kind === "thread") {
+      if (this.viewer) return;
+      this.thread = s.thread;
+      this.treeSelection = null;
+      this.selectNode(null);
+      return;
+    }
+    if (!this.store.nodes.has(s.node)) return;
+    this.thread = null;
+    this.hiddenHosts.delete(hostGroup(s.node).key);
+    this.expandedNodes.add(s.node);
+    this.treeSelection = s.kind === "agent" ? agentSelection(s.node, s.id) : executorSelection(s.node, s.session, s.generation);
+    this.selectNode(s.node);
+  }
+
+  private writeRoute(): void {
+    if (liveHash() || this.pendingRoute) return;
+    if (window.location.hash !== this.routeHash && parseRoute(window.location.hash)) return;
+    const hash = formatRoute({ view: this.view, selection: this.routeSelection() });
+    if (window.location.hash !== hash) history.replaceState(history.state, "", hash);
+    this.routeHash = hash;
+  }
+
   private renderNow(): void {
+    this.renderer.view = this.view;
+    this.writeRoute();
     if (this.publicOverride) {
       const node = this.store.selectedNode;
       const selected = this.treeSelection;
@@ -127,6 +196,7 @@ class MissionControlClient {
     this.renderer.render(this.store, Date.now(), {
       onSelectNode: (nodeName) => {
         this.pendingLaunch = null;
+        this.thread = null;
         if (nodeName) {
           this.hiddenHosts.delete(hostGroup(nodeName).key);
           this.expandedNodes.add(nodeName);
@@ -150,6 +220,7 @@ class MissionControlClient {
       onSelectTree: (node, selection) => {
         if (selection.kind !== "node" && !sessionPanel(this.store, node, selection, this.viewer)) return;
         this.pendingLaunch = null;
+        this.thread = null;
         if (selection.kind === "node") {
           if (!this.expandedNodes.delete(node)) this.expandedNodes.add(node);
         } else {
@@ -173,7 +244,23 @@ class MissionControlClient {
         if (view !== "roster") this.pendingLaunch = null;
         this.view = view;
         this.syncExecutorSubs();
+        this.renderNow();
       },
+      routeSelection: this.routeSelection(),
+      onSelectThread: (key) => {
+        this.pendingLaunch = null;
+        this.thread = key;
+        this.treeSelection = null;
+        this.selectNode(null);
+        this.renderNow();
+      },
+      onClearSelection: () => {
+        this.thread = null;
+        this.treeSelection = null;
+        this.selectNode(null);
+        this.renderNow();
+      },
+      paneNodes: this.paneNodes,
       harness: target ? {
         view: this.harnessView,
         toggle: () => {
@@ -893,6 +980,7 @@ class MissionControlClient {
         const commandChanged = this.receiveCommand(msg);
         const changed = this.store.applyMessage(msg, rawBytes, Date.now());
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
+          this.applyPendingRoute();
           this.readmit4401Active = false;
           this.readmit4403Active = false;
           if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) {

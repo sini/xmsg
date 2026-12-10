@@ -1,0 +1,562 @@
+/**
+ * The Conversations view: a rail of named agents and threads, a chat timeline for the selection,
+ * and a detail pane that always belongs to that selection. It reads the same projection as the
+ * other views; it adds no data and no permission.
+ */
+import { formatAgeMs, transcriptKey } from "./projection.ts";
+import type { ChannelMessageRow, RosterStore } from "./projection.ts";
+import type { EndpointEntry } from "./protocol.ts";
+import type { RouteSelection } from "./route.ts";
+import { hostGroup } from "./tree.ts";
+import {
+  describeStatus, endpointStatus, formatWhen, nodeIsStale, STATUS_RANK, type StatusReading,
+} from "./status.ts";
+
+/** Must match the drawer breakpoint in mc-roster.css. */
+const DRAWER_QUERY = "(max-width: 75rem)";
+const ARRIVE_MS = 480;
+const ARRIVE: Keyframe[] = [
+  { opacity: 0, transform: "translateY(10px) scale(0.98)" },
+  { opacity: 1, transform: "none" },
+];
+const PACKET: Record<"a" | "b", Keyframe[]> = {
+  a: [{ opacity: 1, translate: "1.4rem 0" }, { opacity: 0, translate: "-0.4rem 0" }],
+  b: [{ opacity: 1, translate: "-1.4rem 0" }, { opacity: 0, translate: "0.4rem 0" }],
+};
+const CONFIRM: Keyframe[] = [{ transform: "scale(0.85)", filter: "brightness(1.8)" }, { transform: "none", filter: "none" }];
+
+function motionAllowed(): boolean {
+  return window.matchMedia("(prefers-reduced-motion: no-preference)").matches;
+}
+
+export interface Agent {
+  node: string;
+  id: string;
+  /** The daemon's label; null when the node did not report one. */
+  label: string | null;
+  name: string;
+  harness: string;
+  host: string;
+  entry: EndpointEntry;
+  status: StatusReading;
+}
+
+export interface Thread {
+  key: string;
+  threadId?: string;
+  participants: string[];
+  rows: ChannelMessageRow[];
+  lastAt: number;
+}
+
+export type Delivery = "sent" | "queued" | "delivered" | "replied" | "failed";
+
+const HIDDEN = new Set(["removed_retained", "denied"]);
+
+function shortId(id: string): string {
+  return id.split("@")[0].slice(0, 8);
+}
+
+/** Agents the viewer's grant shows, needs-a-human first. Hidden and masked nodes contribute nothing. */
+export function listAgents(store: RosterStore): Agent[] {
+  const agents: Agent[] = [];
+  for (const node of store.nodes.values()) {
+    if (node.history_hidden || HIDDEN.has(node.status)) continue;
+    const stale = nodeIsStale(store, node);
+    for (const entry of node.endpoints) {
+      const d = entry.descriptor;
+      if (d.kind === "service") continue;
+      const label = d.label?.trim() ? d.label.trim() : null;
+      agents.push({
+        node: node.node, id: d.id, label, harness: d.harness, host: hostGroup(node.node).label, entry,
+        name: label ?? `${d.harness} session ${shortId(d.id)}`,
+        status: endpointStatus(entry, node, stale),
+      });
+    }
+  }
+  return agents.sort((a, b) => STATUS_RANK[a.status.status] - STATUS_RANK[b.status.status] ||
+    a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+}
+
+export function threadKey(row: ChannelMessageRow): string {
+  if (row.thread_id) return `t:${row.thread_id}`;
+  return `p:${[row.from ?? "?", row.to ?? "?"].sort().join("|")}`;
+}
+
+/** Message rows grouped into threads (by thread id, else by the pair talking), newest first. */
+export function listThreads(store: RosterStore): Thread[] {
+  const threads = new Map<string, Thread>();
+  for (const row of store.channelRows) {
+    if (row.rowKind !== "message") continue;
+    const key = threadKey(row);
+    let t = threads.get(key);
+    if (!t) {
+      t = { key, threadId: row.thread_id, participants: [], rows: [], lastAt: 0 };
+      threads.set(key, t);
+    }
+    t.rows.push(row);
+    t.lastAt = Math.max(t.lastAt, row.latest_at);
+    for (const p of [row.from, row.to]) if (p && !t.participants.includes(p)) t.participants.push(p);
+  }
+  return [...threads.values()].sort((a, b) => b.lastAt - a.lastAt || a.key.localeCompare(b.key));
+}
+
+const DELIVERED = new Set(["delivered", "pushed", "done"]);
+const QUEUED = new Set(["queued", "pending", "stored", "relayed", "accepted"]);
+const FAILED = new Set(["failed", "push_failed", "sender_gone", "expired"]);
+
+export function deliveryOf(row: ChannelMessageRow, all: readonly ChannelMessageRow[]): { state: Delivery; detail?: string } {
+  if (row.reply_id === undefined && row.message_id &&
+      (row.stages.some((s) => s.kind === "reply_recorded") ||
+       all.some((r) => r !== row && r.message_id === row.message_id && r.reply_id !== undefined))) {
+    return { state: "replied" };
+  }
+  const outcomes = [...row.stages].filter((s) => s.outcome)
+    .sort((a, b) => (a.source_at ?? a.observed_at) - (b.source_at ?? b.observed_at));
+  const last = outcomes.at(-1)?.outcome;
+  if (last && FAILED.has(last)) return { state: "failed", detail: last.replaceAll("_", " ") };
+  if (outcomes.some((s) => DELIVERED.has(s.outcome!))) return { state: "delivered" };
+  if (last && QUEUED.has(last)) return { state: "queued", detail: last === "queued" ? undefined : last };
+  return { state: "sent", detail: "no delivery report yet" };
+}
+
+export function nodeOf(store: RosterStore, id?: string): string | null {
+  if (!id) return null;
+  const at = id.lastIndexOf("@");
+  return at >= 0 && store.nodes.has(id.slice(at + 1)) ? id.slice(at + 1) : null;
+}
+
+export interface ConversationCallbacks {
+  serverNow: number;
+  nowClient: number;
+  viewer: boolean;
+  selection: RouteSelection | null;
+  filter: string;
+  onFilter: (text: string) => void;
+  onSelectAgent: (node: string, id: string) => void;
+  onSelectThread: (key: string) => void;
+  onClear: () => void;
+  /** Re-render after view-local state (the detail drawer) changes. */
+  rerender: () => void;
+  onLoadMessageBody?: (node: string, messageId: string) => void;
+  /** Detail for the selected agent; the renderer owns sessions, commands and approvals. */
+  renderAgentDetail: (agent: Agent) => HTMLElement;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+export function statusDot(reading: StatusReading): HTMLElement {
+  const dot = el("span", `mc-dot mc-dot-${reading.status}`);
+  dot.setAttribute("aria-hidden", "true");
+  return dot;
+}
+
+/** Why a timeline is empty: three distinct cases, never a bare blank panel. */
+function emptyState(kind: "none" | "hidden" | "retention" | "stale" | "loading", text: string): HTMLElement {
+  const p = el("p", "mc-empty-state", text);
+  p.dataset.emptyState = kind;
+  return p;
+}
+
+/**
+ * Arrival motion is truthful: a row animates only on the first render after the projection
+ * delivered it, and a delivery chip only when its state changes. The first paint animates nothing.
+ */
+export class ConversationsView {
+  private readonly seenRows = new Map<string, number>();
+  private readonly seenDelivery = new Map<string, { state: Delivery; at: number }>();
+  /** True once a render has shown loaded history: rows first seen before that are history, not arrivals. */
+  private primed = false;
+  private newestSeen = 0;
+  /**
+   * Wide screens show the detail beside the timeline unless the viewer closed it. On a tablet the
+   * chat comes first: the detail is a drawer that opens only when the viewer asks for it.
+   */
+  private drawerClosedFor: string | null = null;
+  private drawerOpenFor: string | null = null;
+
+  render(store: RosterStore, cb: ConversationCallbacks): HTMLElement {
+    const agents = listAgents(store);
+    const threads = listThreads(store);
+    const allRows = store.channelRows.filter((r): r is ChannelMessageRow => r.rowKind === "message");
+    const byId = new Map(agents.map((a) => [a.id, a]));
+    // Every row is noted on the render that first carries it, whichever timeline is on screen,
+    // so switching selection never replays an old row as an arrival. An older page loaded on
+    // request is not an arrival either.
+    for (const row of allRows) {
+      if (!this.seenRows.has(row.key)) {
+        this.seenRows.set(row.key, this.primed && row.first_at >= this.newestSeen ? cb.nowClient : 0);
+      }
+    }
+    const sel = cb.selection;
+    const agent = sel?.kind === "agent" ? agents.find((a) => a.node === sel.node && a.id === sel.id) : undefined;
+    const thread = sel?.kind === "thread" ? threads.find((t) => t.key === sel.thread) : undefined;
+
+    const shell = el("div", "mc-convo");
+    shell.dataset.mcConversations = "";
+    shell.appendChild(this.renderRail(agents, threads, byId, cb));
+
+    const main = el("section", "mc-convo-main");
+    main.setAttribute("aria-label", "Timeline");
+    let rows: ChannelMessageRow[];
+    let heading: string;
+    let sub: string;
+    if (agent) {
+      rows = allRows.filter((r) => r.from === agent.id || r.to === agent.id);
+      heading = agent.name;
+      sub = `${agent.harness} on ${agent.host}`;
+      main.dataset.timelineFor = JSON.stringify(["agent", agent.node, agent.id]);
+    } else if (thread) {
+      rows = thread.rows;
+      heading = this.threadTitle(thread, byId);
+      sub = `${thread.rows.length} message${thread.rows.length === 1 ? "" : "s"}`;
+      main.dataset.timelineFor = JSON.stringify(["thread", thread.key]);
+    } else {
+      rows = allRows;
+      heading = "All conversations";
+      sub = "every exchange your grant shows, oldest first";
+      main.dataset.timelineFor = JSON.stringify(["all"]);
+    }
+    const selKey = main.dataset.timelineFor;
+    const hasDetail = Boolean(agent || thread);
+    const tablet = window.matchMedia(DRAWER_QUERY).matches;
+    const drawerOpen = hasDetail && (tablet ? this.drawerOpenFor === selKey : this.drawerClosedFor !== selKey);
+    const setDrawer = (open: boolean) => {
+      this.drawerOpenFor = open ? selKey ?? null : null;
+      this.drawerClosedFor = open ? null : selKey ?? null;
+      cb.rerender();
+      // Focus follows the drawer: into it on open, back to its trigger on close.
+      document.querySelector<HTMLElement>(open ? "[data-drawer-close]" : "[data-drawer-open]")?.focus({ preventScroll: true });
+    };
+    const head = el("header", "mc-convo-head");
+    const titles = el("div");
+    titles.append(el("h2", undefined, heading), el("p", "mc-muted", sub));
+    head.appendChild(titles);
+    if (hasDetail && !drawerOpen) {
+      const open = el("button", "mc-btn mc-btn-small", "Details");
+      open.type = "button";
+      open.dataset.drawerOpen = "";
+      open.setAttribute("aria-expanded", "false");
+      open.addEventListener("click", () => setDrawer(true));
+      head.appendChild(open);
+    }
+    main.appendChild(head);
+
+    if (sel && !agent && !thread) {
+      main.appendChild(emptyState("hidden", sel.kind === "thread"
+        ? "Not visible to you: this conversation is not in the traffic your grant shows, or it has left retention."
+        : "Not visible to you: this agent is not on a node your grant shows, or the node masks its history."));
+    } else {
+      main.appendChild(this.renderTimeline(store, rows, allRows, byId, agent, cb));
+      if (!cb.viewer && hasDetail) {
+        const note = el("p", "mc-readonly-note", "Read-only: sending from Mission Control is not available yet.");
+        note.dataset.composer = "";
+        main.appendChild(note);
+      }
+    }
+    shell.appendChild(main);
+
+    if (drawerOpen) {
+      // The detail is a column on wide screens and a drawer over the timeline on narrow ones.
+      const detail = el("aside", "mc-convo-detail");
+      detail.setAttribute("aria-label", "Selection detail");
+      detail.dataset.detailFor = selKey;
+      const close = el("button", "mc-btn mc-btn-small mc-drawer-close", "Close details");
+      close.type = "button";
+      close.dataset.drawerClose = "";
+      close.addEventListener("click", () => setDrawer(false));
+      detail.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        event.preventDefault();
+        setDrawer(false);
+      });
+      detail.appendChild(close);
+      detail.appendChild(agent ? cb.renderAgentDetail(agent) : this.renderThreadDetail(store, thread!, byId, cb));
+      shell.appendChild(detail);
+      shell.classList.add("mc-convo-with-detail");
+    }
+    this.primed = store.historyLoaded;
+    for (const r of allRows) this.newestSeen = Math.max(this.newestSeen, r.first_at);
+    return shell;
+  }
+
+  private threadTitle(thread: Thread, byId: Map<string, Agent>): string {
+    const names = thread.participants.slice(0, 3).map((id) => byId.get(id)?.name ?? this.outsideName(id));
+    return names.join(" ↔ ") + (thread.participants.length > 3 ? ` +${thread.participants.length - 3}` : "");
+  }
+
+  private outsideName(id: string): string {
+    const at = id.lastIndexOf("@");
+    return at >= 0 ? `agent on ${id.slice(at + 1)}` : "agent outside your view";
+  }
+
+  private renderRail(agents: Agent[], threads: Thread[], byId: Map<string, Agent>, cb: ConversationCallbacks): HTMLElement {
+    const rail = el("nav", "mc-convo-rail");
+    rail.setAttribute("aria-label", "Agents and conversations");
+    // Arrow keys move between rail entries; Enter or Space selects (they are buttons).
+    rail.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      const items = Array.from(rail.querySelectorAll<HTMLElement>("[data-rail-key]"));
+      const at = items.indexOf(event.target as HTMLElement);
+      if (at < 0) return;
+      event.preventDefault();
+      items[Math.max(0, Math.min(items.length - 1, at + (event.key === "ArrowDown" ? 1 : -1)))].focus();
+    });
+    const filter = el("input", "mc-convo-filter");
+    filter.type = "search";
+    filter.placeholder = "Filter agents and threads";
+    filter.setAttribute("aria-label", "Filter agents and conversations");
+    filter.dataset.channelFilter = "conversations";
+    filter.value = cb.filter;
+    filter.addEventListener("input", () => cb.onFilter(filter.value));
+    rail.appendChild(filter);
+    const q = cb.filter.trim().toLowerCase();
+    const sel = cb.selection;
+
+    const all = el("button", "mc-rail-item", "All conversations");
+    all.type = "button";
+    all.setAttribute("aria-current", String(!sel));
+    all.dataset.railKey = "all";
+    all.addEventListener("click", cb.onClear);
+    rail.appendChild(all);
+
+    rail.appendChild(el("h3", "mc-rail-head", "Agents"));
+    const list = el("ul", "mc-rail-list");
+    const shown = agents.filter((a) => !q || `${a.name} ${a.harness} ${a.host}`.toLowerCase().includes(q));
+    for (const a of shown) {
+      const li = el("li");
+      const b = el("button", "mc-rail-item");
+      b.type = "button";
+      b.dataset.agent = JSON.stringify([a.node, a.id]);
+      b.dataset.railKey = JSON.stringify(["agent", a.node, a.id]);
+      b.setAttribute("aria-current", String(sel?.kind === "agent" && sel.node === a.node && sel.id === a.id));
+      b.setAttribute("aria-label", `${a.name}, ${a.status.label}, ${a.harness} on ${a.host}`);
+      const top = el("span", "mc-rail-top");
+      top.append(statusDot(a.status), el("span", "mc-rail-name", a.name));
+      const second = el("span", "mc-rail-sub", `${a.harness} · ${a.host} · ${a.status.label}`);
+      b.append(top, second);
+      if (!a.label) b.appendChild(el("span", "mc-rail-sub mc-rail-note", "label unavailable from this node"));
+      b.addEventListener("click", () => cb.onSelectAgent(a.node, a.id));
+      li.appendChild(b);
+      list.appendChild(li);
+    }
+    rail.appendChild(list);
+    if (shown.length === 0) {
+      rail.appendChild(emptyState(agents.length ? "none" : "hidden", agents.length
+        ? "No agent matches the filter."
+        : "No agents visible to you: no node in your grant reports a session."));
+    }
+
+    rail.appendChild(el("h3", "mc-rail-head", "Conversations"));
+    const tlist = el("ul", "mc-rail-list");
+    const tshown = threads.filter((t) => !q || this.threadTitle(t, byId).toLowerCase().includes(q));
+    for (const t of tshown) {
+      const li = el("li");
+      const b = el("button", "mc-rail-item");
+      b.type = "button";
+      b.dataset.thread = t.key;
+      b.dataset.railKey = JSON.stringify(["thread", t.key]);
+      b.setAttribute("aria-current", String(sel?.kind === "thread" && sel.thread === t.key));
+      b.appendChild(el("span", "mc-rail-name", this.threadTitle(t, byId)));
+      b.appendChild(el("span", "mc-rail-sub",
+        `${t.rows.length} message${t.rows.length === 1 ? "" : "s"} · ${formatAgeMs(cb.serverNow - t.lastAt * 1000)} ago`));
+      b.addEventListener("click", () => cb.onSelectThread(t.key));
+      li.appendChild(b);
+      tlist.appendChild(li);
+    }
+    rail.appendChild(tlist);
+    if (tshown.length === 0) {
+      rail.appendChild(emptyState("none", threads.length ? "No conversation matches the filter." : "No messages yet."));
+    }
+    return rail;
+  }
+
+  private renderTimeline(
+    store: RosterStore, rows: ChannelMessageRow[], allRows: ChannelMessageRow[], byId: Map<string, Agent>,
+    agent: Agent | undefined, cb: ConversationCallbacks,
+  ): HTMLElement {
+    const box = el("div", "mc-timeline");
+    if (agent) {
+      const req = [...store.attention.values()].filter((i) => i.node === agent.node && i.endpoint === agent.id &&
+        (i.kind === "blocked_input" || i.kind === "blocked_permission"));
+      for (const r of req) {
+        const p = el("p", "mc-request-banner",
+          `Waiting on a person: ${r.kind === "blocked_input" ? "needs input" : "needs permission"} since ${formatWhen(r.since, cb.serverNow)} (${formatAgeMs(cb.serverNow - r.since)} ago)`);
+        p.dataset.awaiting = r.id;
+        box.appendChild(p);
+      }
+      if (agent.status.status === "offline") {
+        box.appendChild(emptyState("stale", `This session is ${describeStatus(agent.status, cb.serverNow)}. Messages below are what was recorded before that.`));
+      }
+    }
+    // The collector's history window: shown on the full timeline, or when a selection is empty,
+    // and only when it is consistent with what is on screen (no shown message predates it).
+    const cutoff = store.historyLoaded && !store.historyCursor ? store.historyRetainedFrom : undefined;
+    const oldest = rows.length ? Math.min(...rows.map((r) => r.first_at * 1000)) : Infinity;
+    if (cutoff !== undefined && (!cb.selection || rows.length === 0) && cutoff <= oldest) {
+      const line = emptyState("retention",
+        `Mission Control keeps history from ${formatWhen(cutoff, cb.serverNow)}. Each node also keeps its own window, which may be shorter, so older messages may be missing.`);
+      line.dataset.cutoff = String(cutoff);
+      box.appendChild(line);
+    }
+    if (rows.length === 0) {
+      if (!store.historyLoaded && !cb.viewer) box.appendChild(emptyState("loading", "Loading message history…"));
+      else if (cb.viewer) box.appendChild(emptyState("hidden", "Not visible to you: observers do not receive message traffic."));
+      else box.appendChild(emptyState("none", agent
+        ? `No messages yet: ${agent.name} has not sent or received a message that your grant shows. New ones appear here as they happen.`
+        : "No messages yet. New exchanges appear here as they happen."));
+      return box;
+    }
+    if (rows.every((r) => r.available === "not_recorded")) {
+      box.appendChild(emptyState("none",
+        "Metadata only: these messages' text was not recorded, by capture policy or consent. Who, when and delivery are shown."));
+    }
+    const ordered = [...rows].sort((a, b) => a.first_at - b.first_at || a.key.localeCompare(b.key));
+    const lanes = new Map<string, "a" | "b">();
+    if (agent) lanes.set(agent.id, "b");
+    // The full timeline reads as one chronological column; a selection reads in two lanes.
+    const ol = el("ol", cb.selection ? "mc-bubbles" : "mc-bubbles mc-bubbles-single");
+    for (const row of ordered) {
+      const from = row.from ?? "?";
+      if (!lanes.has(from)) lanes.set(from, lanes.size === 0 || [...lanes.values()].includes("b") ? "a" : "b");
+      ol.appendChild(this.renderBubble(store, row, allRows, byId, lanes.get(from)!, cb));
+    }
+    box.appendChild(ol);
+    return box;
+  }
+
+  private participant(store: RosterStore, id: string | undefined, byId: Map<string, Agent>, cb: ConversationCallbacks): HTMLElement {
+    const a = id ? byId.get(id) : undefined;
+    if (!a) {
+      const span = el("span", "mc-who mc-who-outside", id ? this.outsideName(id) : "unknown sender");
+      span.title = "Not a session your grant shows";
+      return span;
+    }
+    const b = el("button", "mc-who", a.name);
+    b.type = "button";
+    b.dataset.participant = JSON.stringify([a.node, a.id]);
+    b.setAttribute("aria-label", `Open ${a.name}'s session`);
+    b.addEventListener("click", () => cb.onSelectAgent(a.node, a.id));
+    return b;
+  }
+
+  private renderBubble(
+    store: RosterStore, row: ChannelMessageRow, allRows: ChannelMessageRow[], byId: Map<string, Agent>,
+    lane: "a" | "b", cb: ConversationCallbacks,
+  ): HTMLElement {
+    const li = el("li", `mc-bubble mc-lane-${lane}`);
+    li.dataset.message = row.key;
+    const now = cb.nowClient;
+    const arrivedAt = this.seenRows.get(row.key) ?? 0;
+    if (arrivedAt > 0 && now - arrivedAt < ARRIVE_MS) {
+      li.classList.add("mc-arrive");
+      // A re-render inside the window continues the motion where it was, rather than restarting it.
+      if (motionAllowed()) {
+        const timing = { duration: ARRIVE_MS, delay: arrivedAt - now, easing: "cubic-bezier(0.2, 0.7, 0.2, 1)", fill: "both" as const };
+        li.animate(ARRIVE, timing);
+        li.dataset.arrival = "";
+        li.animate(PACKET[lane], { ...timing, pseudoElement: "::after" });
+      }
+    }
+
+    const line = el("div", "mc-bubble-head");
+    line.appendChild(this.participant(store, row.from, byId, cb));
+    line.appendChild(el("span", "mc-arrow", "→"));
+    line.appendChild(this.participant(store, row.to, byId, cb));
+    const time = el("time", "mc-bubble-time", formatWhen(row.first_at * 1000, cb.serverNow));
+    time.dateTime = new Date(row.first_at * 1000).toISOString();
+    line.appendChild(time);
+    li.appendChild(line);
+
+    const fromNode = nodeOf(store, row.from);
+    const toNode = nodeOf(store, row.to);
+    if (fromNode && toNode && fromNode !== toNode) {
+      li.classList.add("mc-cross");
+      li.appendChild(el("span", "mc-hop", `crossed from ${hostGroup(fromNode).label} to ${hostGroup(toNode).label}`));
+    }
+
+    if (row.reply_id !== undefined) li.appendChild(el("span", "mc-kind", "reply"));
+    if (row.available === "not_recorded") {
+      const m = el("p", "mc-body mc-body-meta", "Metadata only: text not recorded");
+      m.dataset.metadataOnly = "";
+      li.appendChild(m);
+    } else {
+      const node = fromNode ?? row.stages[0]?.node;
+      const st = node && row.message_id ? store.messageBodies.get(transcriptKey(node, row.message_id)) : undefined;
+      if (st?.body) {
+        li.appendChild(el("p", "mc-body", st.body.text));
+      } else if (st?.loading) {
+        li.appendChild(el("p", "mc-body mc-body-meta", "Loading text…"));
+      } else if (st && !st.loading) {
+        li.appendChild(el("p", "mc-body mc-body-meta", st.error ? `Text unavailable (${st.error})` : "Text purged or unavailable"));
+      } else if (!cb.viewer && cb.onLoadMessageBody && store.capabilities.includes("message_body") && node && row.message_id &&
+                 row.reply_id === undefined) {
+        const btn = el("button", "mc-btn mc-btn-small", "Show text");
+        btn.type = "button";
+        btn.title = `Fetch the text from ${node}. The request is audited; Mission Control does not store it.`;
+        const messageId = row.message_id;
+        btn.addEventListener("click", () => cb.onLoadMessageBody?.(node, messageId));
+        li.appendChild(btn);
+      } else {
+        li.appendChild(el("p", "mc-body mc-body-meta", "Text retained at its node; not shown here"));
+      }
+    }
+
+    const d = deliveryOf(row, allRows);
+    const chip = el("span", `mc-delivery mc-delivery-${d.state}`, d.state + (d.detail ? ` · ${d.detail}` : ""));
+    chip.dataset.delivery = d.state;
+    const prev = this.seenDelivery.get(row.key);
+    if (!prev || prev.state !== d.state) this.seenDelivery.set(row.key, { state: d.state, at: this.primed && prev ? now : 0 });
+    const changedAt = this.seenDelivery.get(row.key)!.at;
+    if (changedAt > 0 && now - changedAt < ARRIVE_MS) {
+      chip.classList.add("mc-confirm");
+      if (motionAllowed()) chip.animate(CONFIRM, { duration: ARRIVE_MS, delay: changedAt - now, easing: "ease-out", fill: "both" });
+    }
+    const foot = el("div", "mc-bubble-foot");
+    foot.appendChild(chip);
+    if (d.state === "delivered" && row.reply_id === undefined) foot.appendChild(el("span", "mc-muted", "no reply yet"));
+    li.appendChild(foot);
+    return li;
+  }
+
+  private renderThreadDetail(store: RosterStore, thread: Thread, byId: Map<string, Agent>, cb: ConversationCallbacks): HTMLElement {
+    const box = el("section", "mc-convo-card");
+    box.appendChild(el("h3", undefined, this.threadTitle(thread, byId)));
+    box.appendChild(el("p", "mc-muted", `Conversation · ${thread.rows.length} message${thread.rows.length === 1 ? "" : "s"} · last ${formatWhen(thread.lastAt * 1000, cb.serverNow)}`));
+    box.appendChild(el("h4", undefined, "Participants"));
+    const ul = el("ul", "mc-plain-list");
+    for (const id of thread.participants) {
+      const li = el("li");
+      const a = byId.get(id);
+      li.appendChild(this.participant(store, id, byId, cb));
+      if (a) {
+        const s = el("span", "mc-muted", ` ${a.harness} on ${a.host} · ${describeStatus(a.status, cb.serverNow)}`);
+        li.prepend(statusDot(a.status));
+        li.appendChild(s);
+      }
+      ul.appendChild(li);
+    }
+    box.appendChild(ul);
+    const recorded = thread.rows.filter((r) => r.available !== "not_recorded").length;
+    box.appendChild(el("p", "mc-muted", recorded === 0
+      ? "Metadata only: no message text was recorded for this conversation."
+      : `${recorded} of ${thread.rows.length} messages have text retained at their node.`));
+    const diag = el("details", "mc-diagnostics");
+    diag.appendChild(el("summary", undefined, "Diagnostics"));
+    const dl = el("dl");
+    const add = (k: string, v: string) => dl.append(el("dt", undefined, k), el("dd", "mc-mono", v));
+    add("thread", thread.threadId ?? "none (grouped by participants)");
+    for (const id of thread.participants) add("participant", id);
+    const nodes = new Set(thread.rows.flatMap((r) => r.stages.map((s) => s.node)));
+    add("reporting nodes", [...nodes].sort().join(", "));
+    diag.appendChild(dl);
+    box.appendChild(diag);
+    return box;
+  }
+}
+

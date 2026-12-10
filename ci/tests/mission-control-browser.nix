@@ -40,6 +40,9 @@
               python3 tests/tmjs_web_roster_browser.py \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mission-control-browser.log"
+              python3 tests/mc_conversations_browser.py \
+                --assets-dir assets/mc-roster \
+                --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-conversations-browser.log"
               python3 tests/tmjs_wr8b_live_acceptance.py \
                 --xmsg-bin "${package}/bin/xmsg" \
                 --assets-dir assets/mc-roster \

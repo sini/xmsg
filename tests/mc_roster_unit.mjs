@@ -1210,3 +1210,58 @@ test("attention.blocked decodes owner_onboarding_required strictly and rejects u
   assert.throws(() => decodeBlocked({ reason: "other", screen: "terms" }), DecodeError);
   assert.throws(() => decodeBlocked({ reason: "owner_onboarding_required", screen: "other" }), DecodeError);
 });
+
+test("shared route: views and session-identity selections round-trip; live links and junk are not routes", async () => {
+  const { formatRoute, parseRoute } = await import("../web/mc-roster/src/route.ts");
+  const cases = [
+    { view: "conversations", selection: null },
+    { view: "conversations", selection: { kind: "thread", thread: "t:a/b c" } },
+    { view: "roster", selection: { kind: "agent", node: "alice.box", id: "7f3c@alice.box" } },
+    { view: "requests", selection: { kind: "session", node: "n1", session: "s-1", generation: 3 } },
+  ];
+  for (const route of cases) assert.deepEqual(parseRoute(formatRoute(route)), route);
+  assert.equal(formatRoute(cases[2]), "#/fleet/agent/alice.box/7f3c%40alice.box");
+  assert.equal(parseRoute("#live/n/s/1"), null);
+  assert.equal(parseRoute(""), null);
+  assert.equal(parseRoute("#/nope"), null);
+  assert.deepEqual(parseRoute("#/fleet/session/n/s/0"), { view: "roster", selection: null });
+  assert.deepEqual(parseRoute("#/fleet/agent/%E0%A4%A/x"), { view: "roster", selection: null });
+});
+
+test("status vocabulary: one reading per session, with its verified time; delayed needs an old report", async () => {
+  const { endpointStatus, nodeSignal } = await import("../web/mc-roster/src/status.ts");
+  const node = { node: "n", status: "healthy", delivery: "delayed", history_hidden: false, endpoints: [],
+    endpoints_truncated: false, exchanges: [], source_gaps: [] };
+  const act = (state, extra = {}) => ({ state, state_epoch: "e", incarnation: 1, revision: 1, changed_at: 10, fresh_at: 20, ...extra });
+  const ep = (activity, d = {}) => ({ descriptor: { id: "a@n", node: "n", kind: "instance", harness: "claude", state: "registered", ...d }, activity });
+  assert.equal(endpointStatus(ep(act("working")), node, false).status, "running");
+  assert.equal(endpointStatus(ep(act("working", { reason: "background" })), node, false).status, "background");
+  assert.equal(endpointStatus(ep(act("blocked", { block: "input" })), node, false).status, "needs_human");
+  assert.equal(endpointStatus(ep(act("idle")), node, false).status, "idle");
+  const stale = endpointStatus(ep(act("idle")), node, true);
+  assert.deepEqual([stale.status, stale.verifiedAt], ["offline", 20000]);
+  assert.equal(endpointStatus(ep(undefined), node, false).status, "unknown");
+
+  const store = new RosterStore();
+  store.nodeOrder = ["n"];
+  store.nodes.set("n", { ...node, last_source_at: 1_000_000 - 2000 });
+  assert.equal(nodeSignal(store, 1_000_000).state, "live", "a fresh report under a delayed label is on time");
+  store.nodes.set("n", { ...node, last_source_at: 1_000_000 - 120_000 });
+  const late = nodeSignal(store, 1_000_000);
+  assert.equal(late.state, "delayed");
+  assert.match(late.text, /n \(delayed, last report 2m ago\)/);
+});
+
+test("conversation delivery: replied beats delivered, failures name their outcome, accepted is not delivered", async () => {
+  const { deliveryOf } = await import("../web/mc-roster/src/conversations.ts");
+  const stage = (outcome, at, kind = "arrival") => ({ node: "n", kind, sequence: at, observed_at: at, persisted_at: at, outcome, available: "not_recorded" });
+  const row = (stages, extra = {}) => ({ rowKind: "message", key: "k", message_id: "m", stages, first_at: 1, latest_at: 1, available: "not_recorded", ...extra });
+  const sent = row([stage("accepted", 1, "message_recorded")]);
+  assert.equal(deliveryOf(sent, [sent]).state, "queued");
+  const delivered = row([stage("accepted", 1), stage("delivered", 2)]);
+  assert.equal(deliveryOf(delivered, [delivered]).state, "delivered");
+  const reply = row([stage("pushed", 3)], { key: "r", reply_id: 1 });
+  assert.equal(deliveryOf(delivered, [delivered, reply]).state, "replied");
+  assert.deepEqual(deliveryOf(row([stage("delivered", 1), stage("push_failed", 2)]), []), { state: "failed", detail: "push failed" });
+  assert.equal(deliveryOf(row([]), []).state, "sent");
+});
