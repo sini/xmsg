@@ -130,7 +130,9 @@ the full readings:
 - **Node reports**: which nodes report on time, and for each late node whether it is stale or delayed
   and when it last reported. A node counts as delayed only when its last report is also old.
 - **Sessions**: how many sessions are running, awaiting background work, idle, need a human, or are
-  offline or stale.
+  offline or stale. It says **none need a human** only when every session is reporting. When a
+  session lost contact or reports no activity, it says **no verified requests** and how many sessions
+  are not reporting.
 
 Every view uses the same session states. Each state carries the time it was last verified, so a
 stale session shows the time it was last seen.
@@ -211,8 +213,8 @@ Workspace is built to scan the fleet and act on what is waiting.
 - **Screen sizes.** A desktop keeps the host list beside the work area. A portrait tablet puts the
   list behind one session picker and gives the conversation the full width. A phone shows one pane at
   a time: the list, or the session with **← Back to sessions**. Going back keeps your filters and
-  your selection, and the list then also shows the other sessions under **Other sessions**, so any
-  session is one tap away.
+  your selection. While a filter is on, a phone or a portrait tablet also lists the other sessions
+  under **Other sessions**, so any session is one tap away.
 - **Keyboard and touch.** Arrow keys move through the list, and Enter or Space selects. In the tab
   row, the left and right arrow keys switch sessions, Home and End jump to the first and last tab, and
   Delete closes a tab. Escape closes the session picker. Every control is at least 44 pixels tall for

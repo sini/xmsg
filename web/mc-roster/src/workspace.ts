@@ -369,7 +369,7 @@ export class WorkspaceView {
     }
     rail.appendChild(list);
     if (others.length) {
-      // Shown on a phone only: a filtered list there must not hide every other session behind two taps.
+      // Shown on a phone or portrait tablet: a filtered list there must not hide every other session.
       const rest = el("section", "mc-ws-others");
       rest.dataset.others = String(others.length);
       rest.appendChild(el("h3", "mc-rail-head", "Other sessions"));
