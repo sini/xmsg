@@ -1855,6 +1855,7 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
             history_hidden: false,
             last_activity_at: None,
             activity_authority: Some(protocol::ActivityAuthority::Disabled),
+            inventory: None,
             endpoints: vec![protocol::Endpoint {
                 descriptor: EndpointDescriptor {
                     id: "bad<id>\"@node-a".to_owned(),
@@ -1886,6 +1887,7 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
             history_hidden: false,
             last_activity_at: None,
             activity_authority: Some(protocol::ActivityAuthority::Disabled),
+            inventory: None,
             endpoints: vec![protocol::Endpoint {
                 descriptor: EndpointDescriptor {
                     id: "secret-agent@node-masked".to_owned(),
@@ -2381,6 +2383,7 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
             history_hidden: false,
             last_activity_at: None,
             activity_authority: None,
+            inventory: None,
             endpoints: vec![],
             endpoints_truncated: false,
             exchanges: vec![],
@@ -2396,6 +2399,7 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
             history_hidden: false,
             last_activity_at: None,
             activity_authority: None,
+            inventory: None,
             endpoints: vec![],
             endpoints_truncated: false,
             exchanges: vec![],

@@ -6,11 +6,11 @@ use super::attention::{self, ObservedCondition};
 use super::cursor::Partition;
 use super::hub::{Batch, Frozen, Hub, ReplayLimits, Reset, Sequenced, Snapshot};
 use super::protocol::{
-    ActivityAuthority, Delivery, Delta, Endpoint, Exchange, Node, Projection, Status,
+    ActivityAuthority, Delivery, Delta, Endpoint, Exchange, Inventory, Node, Projection, Status,
 };
 use crate::activity::{reconcile::CollectorActivityReconciler, ActivityStatus};
 use crate::observe_collector_store::{NodeStatus, NodeView, UnavailableKind};
-use crate::observe_export::{EventKind, ExportGap};
+use crate::observe_export::{EventKind, ExportGap, SnapshotAvailability};
 
 use base64::Engine as _;
 
@@ -635,6 +635,7 @@ impl ReadHub {
                 last_source_at: Some(1000),
                 via_hub: Some(format!("{id}{}", "x".repeat(4000))),
                 history_hidden: false,
+                inventory: None,
             });
             state.hub.append(delta, 1000, now).unwrap();
         }
@@ -679,6 +680,7 @@ impl ReadHub {
                 history_hidden: false,
                 last_activity_at: None,
                 activity_authority: Some(ActivityAuthority::Disabled),
+                inventory: None,
                 endpoints,
                 endpoints_truncated: false,
                 exchanges: Vec::new(),
@@ -864,6 +866,7 @@ impl PollSource {
             history_hidden: view.history_hidden,
             last_activity_at: view.last_activity.map(|(at, _)| milliseconds(at)),
             activity_authority: None,
+            inventory: None,
             endpoints: Vec::new(),
             endpoints_truncated: false,
             exchanges: Vec::new(),
@@ -909,6 +912,12 @@ impl PollSource {
                     ActivityAuthority::Complete
                 }
                 ActivityStatus::Enabled => ActivityAuthority::Incomplete,
+            });
+            node.inventory = Some(match snapshot.available {
+                SnapshotAvailability::Available => Inventory::Complete,
+                SnapshotAvailability::Partial | SnapshotAvailability::Unavailable => {
+                    Inventory::Partial
+                }
             });
             if self.snapshot_at != Some(cached.received_at) {
                 self.reconciler
@@ -1092,5 +1101,133 @@ mod tests {
             ..projection
         });
         assert!(attention.attention.unwrap().is_empty());
+    }
+
+    /// MC4 and the hub half of MC6: the snapshot's `available` becomes `Node.inventory`, a change
+    /// of it reaches subscribers as a `node_status` delta, and every place that withholds
+    /// `activity_authority` withholds it too.
+    #[test]
+    fn inventory_follows_snapshot_availability_and_flips_by_delta() {
+        use crate::observe_collector_store::CachedSnapshot;
+        use crate::observe_export::ExportSnapshot;
+        let view = |available| NodeView {
+            failure: None,
+            origin_hub: None,
+            history_hidden: false,
+            has_stored_history: false,
+            node: "laptop".to_owned(),
+            status: NodeStatus::Healthy,
+            events: Vec::new(),
+            latest_snapshot: Some(CachedSnapshot {
+                origin_hub: None,
+                received_at: 1,
+                source_age_seconds: 0,
+                receipt_age_seconds: 0,
+                snapshot: ExportSnapshot {
+                    v: 2,
+                    node: "laptop".to_owned(),
+                    scope: "0".repeat(64),
+                    observed_at: 1,
+                    endpoints: Vec::new(),
+                    truncated: false,
+                    available,
+                    activity: crate::activity::SnapshotActivity {
+                        status: ActivityStatus::Disabled,
+                        complete: true,
+                    },
+                },
+            }),
+            cursor: None,
+            gaps: Vec::new(),
+            truncated: false,
+            backfill: false,
+            last_activity: None,
+        };
+        for (available, expected) in [
+            (SnapshotAvailability::Available, Inventory::Complete),
+            (SnapshotAvailability::Partial, Inventory::Partial),
+            (SnapshotAvailability::Unavailable, Inventory::Partial),
+        ] {
+            let update = PollSource::default().update(view(available), Some(1), false);
+            assert_eq!(update.node.inventory, Some(expected), "{available:?}");
+        }
+        let mut no_snapshot = view(SnapshotAvailability::Available);
+        no_snapshot.latest_snapshot = None;
+        assert_eq!(
+            PollSource::default()
+                .update(no_snapshot, Some(1), false)
+                .node
+                .inventory,
+            None,
+            "no cached snapshot is no inventory claim"
+        );
+
+        let limits = super::super::limits::ReadLimits::default();
+        let mut hub = Hub::new(ReplayLimits {
+            events: limits.replay_events,
+            bytes: limits.replay_bytes,
+            window: Duration::from_secs(limits.replay_window_secs),
+            queue_bytes: limits.queue_max_bytes,
+            queue_messages: limits.queue_max_messages,
+        })
+        .unwrap();
+        let projection = Projection {
+            viewer: false,
+            scope: &Scope::Fleet,
+            grants: &[Scope::Fleet],
+            masked: &|_| false,
+            activity: true,
+        };
+        let now = Instant::now();
+        let mut source = PollSource::default();
+        source
+            .update(view(SnapshotAvailability::Available), Some(1), false)
+            .apply(&mut hub, 1000, now)
+            .unwrap();
+        let before = hub.snapshot(&projection);
+        assert_eq!(before.nodes[0].inventory, Some(Inventory::Complete));
+        source
+            .update(view(SnapshotAvailability::Partial), Some(1), false)
+            .apply(&mut hub, 1000, now)
+            .unwrap();
+        let delta = |hub: &mut Hub, projection: &Projection<'_>| {
+            let batch = hub
+                .project_after(before.watermark, projection, 64, false, now)
+                .unwrap();
+            batch
+                .events
+                .iter()
+                .map(|event| serde_json::to_value(&event.delta).unwrap())
+                .find(|delta| delta["kind"] == "node_status")
+                .expect("an inventory change emitted no node_status delta")
+        };
+        assert_eq!(delta(&mut hub, &projection)["inventory"], "partial");
+        for withheld in [
+            Projection {
+                viewer: true,
+                ..projection
+            },
+            Projection {
+                activity: false,
+                ..projection
+            },
+        ] {
+            assert!(delta(&mut hub, &withheld).get("inventory").is_none());
+            assert_eq!(hub.snapshot(&withheld).nodes[0].inventory, None);
+        }
+        let attention = hub.snapshot(&Projection {
+            scope: &Scope::Attention,
+            ..projection
+        });
+        assert!(
+            attention
+                .attention
+                .unwrap()
+                .iter()
+                .any(|item| item.kind == super::super::protocol::AttentionKind::CoverageGap),
+            "a partial inventory raised no coverage gap"
+        );
+        hub.hide("laptop", false, 1000, now).unwrap();
+        assert_eq!(hub.snapshot(&projection).nodes[0].inventory, None);
     }
 }

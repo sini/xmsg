@@ -1335,3 +1335,96 @@ test("browser send: the receipt message and the send presentation decode strictl
     assert.throws(() => decodeServerMessage(JSON.stringify({ ...prepared, presentation }), 262144, true), DecodeError);
   }
 });
+
+// ---- Node inventory: "nobody is waiting" needs every node in view to have listed its sessions ----
+
+function invNode(node, status, inventory, endpoints = []) {
+  const n = { ...mkNode(node, status, "live"), endpoints };
+  if (inventory !== undefined) n.inventory = inventory;
+  return n;
+}
+
+function idleEndpoint(id, node) {
+  return {
+    descriptor: { id: `${id}@${node}`, node, kind: "instance", harness: "claude", state: "registered" },
+    activity: { state: "idle", state_epoch: "e", incarnation: 1, revision: 1, changed_at: 10, fresh_at: 20 },
+  };
+}
+
+test("MC1/MC2/MC3 inventory: a node that listed nothing and is partial keeps the claim open", async () => {
+  const { inventoryComplete, inventoryGaps } = await import("../web/mc-roster/src/status.ts");
+  const a = () => invNode("node-a.example", "healthy", "complete", [idleEndpoint("one", "node-a.example")]);
+  // MC1: node B could not list anything, so it has zero endpoints and a partial inventory.
+  const blade = makeSyncedStore([a(), invNode("node-b.example", "healthy", "partial")]);
+  assert.equal(blade.nodes.get("node-b.example").endpoints.length, 0, "control: B lists no session");
+  assert.equal(inventoryComplete(blade.nodes.values()), false, "a partial node with no sessions was counted complete");
+  assert.deepEqual(inventoryGaps(blade.nodes.values()).map((n) => n.node), ["node-b.example"]);
+  // MC2: both complete.
+  const both = makeSyncedStore([a(), invNode("node-b.example", "healthy", "complete")]);
+  assert.equal(inventoryComplete(both.nodes.values()), true, "two complete nodes were counted incomplete");
+  // MC3: B has no cached snapshot, so it makes no inventory claim.
+  const none = makeSyncedStore([a(), invNode("node-b.example", "healthy", undefined)]);
+  assert.equal(none.nodes.get("node-b.example").inventory, undefined, "control: absent decodes as undefined");
+  assert.equal(inventoryComplete(none.nodes.values()), false, "a node without an inventory claim was counted complete");
+});
+
+test("MC7 inventory: each node status has a rule; excluded nodes never hold the claim open", async () => {
+  const { inventoryComplete } = await import("../web/mc-roster/src/status.ts");
+  const ok = invNode("node-a.example", "healthy", "complete");
+  const complete = (...nodes) => inventoryComplete([ok, ...nodes]);
+  assert.equal(complete(), true, "control: one complete node");
+  assert.equal(complete(invNode("node-r.example", "removed_retained", undefined)), true, "a retired node held the claim open");
+  assert.equal(complete(invNode("node-d.example", "denied", undefined)), true, "a denied node held the claim open");
+  assert.equal(complete({ ...invNode("node-h.example", "stale", undefined), history_hidden: true }), true,
+    "a hidden node held the claim open");
+  for (const status of ["loading", "pending_revalidation", "unsupported_outbound_only", "unsupported_transport", "storage_full", "healthy", "stale"]) {
+    assert.equal(complete(invNode("node-x.example", status, undefined)), false, `${status} without an inventory was counted complete`);
+    assert.equal(complete(invNode("node-x.example", status, "partial")), false, `${status} partial was counted complete`);
+  }
+  assert.equal(complete(invNode("node-x.example", "stale", "complete")), true, "a stale node reads its field");
+  assert.equal(complete(invNode("node-x.example", "some_future_status", "complete")), true,
+    "an unknown status reads its field");
+  assert.equal(complete(invNode("node-x.example", "some_future_status", undefined)), false,
+    "an unknown status without an inventory was counted complete");
+});
+
+test("MC6 inventory: a node_status delta flips an open view from complete to partial and back", async () => {
+  const { inventoryComplete } = await import("../web/mc-roster/src/status.ts");
+  const store = makeSyncedStore([
+    invNode("node-a.example", "healthy", "complete", [idleEndpoint("one", "node-a.example")]),
+    invNode("node-b.example", "healthy", "complete"),
+  ]);
+  assert.equal(inventoryComplete(store.nodes.values()), true, "control: subscribed complete");
+  let seq = 1;
+  const status = (inventory) => {
+    const delta = { kind: "node_status", node: "node-b.example", status: "healthy", delivery: "live", history_hidden: false };
+    if (inventory !== undefined) delta.inventory = inventory;
+    const raw = JSON.stringify({ v: 1, type: "event", sub: "fleet", seq: seq++, cursor: `c${seq}`, at: 11_000, delta });
+    store.applyMessage(decodeServerMessage(raw), Buffer.byteLength(raw), 11_000);
+  };
+  status("partial");
+  assert.equal(store.nodes.get("node-b.example").inventory, "partial");
+  assert.equal(inventoryComplete(store.nodes.values()), false, "an open view kept the subscribe-time inventory");
+  status("complete");
+  assert.equal(inventoryComplete(store.nodes.values()), true, "a complete delta did not restore the claim");
+  status(undefined);
+  assert.equal(store.nodes.get("node-b.example").inventory, undefined, "an absent inventory lingered");
+  assert.equal(inventoryComplete(store.nodes.values()), false);
+});
+
+test("MC8 inventory decodes strictly in the node view and the node_status delta", () => {
+  const view = (inventory) => JSON.stringify({
+    v: 1, type: "snapshot", sub: "fleet", part: 0, final: true, stream_epoch: "ep", cursor: "c", server_at: 1,
+    truncated: false, nodes: [{ ...mkNode("node-a.example", "healthy", "live"), inventory }],
+  });
+  assert.equal(decodeServerMessage(view("complete")).nodes[0].inventory, "complete");
+  assert.equal(decodeServerMessage(view("partial")).nodes[0].inventory, "partial");
+  assert.equal(decodeServerMessage(view(undefined)).nodes[0].inventory, undefined);
+  assert.throws(() => decodeServerMessage(view("bogus")), DecodeError);
+  const delta = (inventory) => JSON.stringify({
+    v: 1, type: "event", sub: "fleet", seq: 1, cursor: "c1", at: 1,
+    delta: { kind: "node_status", node: "node-a.example", status: "healthy", delivery: "live", history_hidden: false, inventory },
+  });
+  assert.equal(decodeServerMessage(delta("partial")).delta.inventory, "partial");
+  assert.throws(() => decodeServerMessage(delta("bogus")), DecodeError);
+});

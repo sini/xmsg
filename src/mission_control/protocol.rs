@@ -35,6 +35,15 @@ pub(super) enum ActivityAuthority {
     Incomplete,
 }
 
+/// Whether a node's cached snapshot vouches for its whole endpoint inventory (`available`), or
+/// may be missing an endpoint (`partial` or `unavailable`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Inventory {
+    Complete,
+    Partial,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Endpoint {
@@ -64,6 +73,8 @@ pub(super) struct NodeStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via_hub: Option<String>,
     pub history_hidden: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<Inventory>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -83,6 +94,8 @@ pub(super) struct Node {
     pub last_activity_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity_authority: Option<ActivityAuthority>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<Inventory>,
     pub endpoints: Vec<Endpoint>,
     pub endpoints_truncated: bool,
     pub exchanges: Vec<Exchange>,
@@ -238,6 +251,7 @@ impl Node {
             last_source_at: self.last_source_at,
             via_hub: self.via_hub.clone(),
             history_hidden: self.history_hidden,
+            inventory: self.inventory,
         }
     }
 }
@@ -421,7 +435,16 @@ impl Projection<'_> {
                         last_success_at: None,
                         last_source_at: None,
                         via_hub: None,
+                        inventory: None,
                     };
+                }
+                // Cleared exactly where the snapshot projection clears it, so a delta cannot
+                // restore what the subscriber's snapshot withheld.
+                if status.history_hidden
+                    || status.status == Status::RemovedRetained
+                    || !self.activity
+                {
+                    status.inventory = None;
                 }
                 Some(Delta::NodeStatus(status))
             }
@@ -566,6 +589,7 @@ impl Projection<'_> {
                 history_hidden,
                 last_activity_at: None,
                 activity_authority: None,
+                inventory: None,
                 endpoints,
                 endpoints_truncated: false,
                 exchanges: Vec::new(),
@@ -580,6 +604,7 @@ impl Projection<'_> {
             projected.source_gaps.clear();
             projected.endpoints_truncated = false;
             projected.activity_authority = None;
+            projected.inventory = None;
             return Some(projected);
         }
         projected
@@ -598,6 +623,7 @@ impl Projection<'_> {
         }
         if !self.activity {
             projected.activity_authority = None;
+            projected.inventory = None;
             for endpoint in &mut projected.endpoints {
                 *endpoint = self.project_endpoint(name, endpoint);
             }
@@ -670,6 +696,7 @@ mod tests {
             history_hidden: false,
             last_activity_at: None,
             activity_authority: None,
+            inventory: None,
             endpoints: vec![],
             endpoints_truncated: false,
             exchanges: vec![Exchange {

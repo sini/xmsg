@@ -168,6 +168,45 @@ export function nodeSignal(store: RosterStore, serverNowMs: number): Signal {
     `${nodes.length - late.length} of ${nodes.length} on time; late: ${names.join(", ")}${more}`);
 }
 
+/**
+ * How each node status counts towards "every node listed all its sessions". Excluded nodes are
+ * outside the claim: the viewer has no visibility there, or the node is retired. Every other
+ * status counts, and only a node whose last snapshot vouched for its inventory is complete, so a
+ * node still loading or with no snapshot keeps the claim open.
+ */
+const INVENTORY_RULE: Record<string, "excluded" | "counted"> = {
+  denied: "excluded",
+  removed_retained: "excluded",
+  loading: "counted",
+  pending_revalidation: "counted",
+  unsupported_outbound_only: "counted",
+  unsupported_transport: "counted",
+  storage_full: "counted",
+  healthy: "counted",
+  stale: "counted",
+};
+
+/**
+ * Nodes in view that may be missing a session from their inventory, in the order given. A
+ * `history_hidden` node is excluded whatever its status. An unknown status counts as incomplete.
+ */
+export function inventoryGaps(nodes: Iterable<NodeView>): NodeView[] {
+  const gaps: NodeView[] = [];
+  for (const node of nodes) {
+    if (node.history_hidden || INVENTORY_RULE[node.status] === "excluded") continue;
+    if (node.inventory !== "complete") gaps.push(node);
+  }
+  return gaps;
+}
+
+/**
+ * True only when every node in view listed every session it holds. Without it an empty set of
+ * waiting sessions is not evidence that nobody is waiting ("No verified requests").
+ */
+export function inventoryComplete(nodes: Iterable<NodeView>): boolean {
+  return inventoryGaps(nodes).length === 0;
+}
+
 /** How many sessions are in each state, across every node in view. */
 export function sessionSignal(store: RosterStore): Signal & { counts: Record<SessionStatus, number> } {
   const counts: Record<SessionStatus, number> = { running: 0, background: 0, idle: 0, needs_human: 0, offline: 0, unknown: 0 };

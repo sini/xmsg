@@ -396,8 +396,8 @@ async fn snapshot_is_cached_scoped_and_labels_need_both_opt_ins() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(
-        snapshot["available"], "partial",
-        "cached catalog must not claim complete discovery"
+        snapshot["available"], "available",
+        "a fully read catalog must claim complete discovery"
     );
     assert!(
         snapshot["endpoints"].as_array().unwrap().len() >= 2,
@@ -454,6 +454,29 @@ async fn snapshot_is_cached_scoped_and_labels_need_both_opt_ins() {
         "snapshot initialized or changed primary state"
     );
     assert!(!fixture.directory.path().join("must-not-scan").exists());
+    // One Claude session file that no claim scan has read: the cached catalog cannot list it.
+    std::fs::write(
+        fixture.directory.path().join("sessions").join("4343.json"),
+        json!({
+            "pid": 4343, "sessionId": "33333333-3333-4333-8333-333333333333",
+            "cwd": "/synthetic", "status": "idle", "kind": "interactive",
+            "startedAt": 1, "updatedAt": 1, "procStart": "888",
+            "messagingSocketPath": "/synthetic/claude/4343.sock",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (status, snapshot) = fixture.request("/fed/v2/observe/snapshot?v=2").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        snapshot["available"], "partial",
+        "an unscanned session file must not be claimed as discovered"
+    );
+    assert_eq!(
+        fixture.primary_state(),
+        before,
+        "snapshot initialized or changed primary state"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

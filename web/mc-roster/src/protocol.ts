@@ -198,6 +198,7 @@ const NODE_STATUS = new Set([
 ]);
 const DELIVERY = new Set(["live", "delayed"]);
 const ACTIVITY_AUTHORITY = new Set(["disabled", "complete", "incomplete"]);
+const INVENTORY = new Set(["complete", "partial"]);
 const ACTIVITY_STATE = new Set(["idle", "working", "blocked", "unknown"]);
 const ACTIVITY_BLOCK = new Set(["input", "permission"]);
 const ACTIVITY_REASON = new Set([
@@ -417,6 +418,8 @@ export interface NodeView {
   history_hidden: boolean;
   last_activity_at?: number;
   activity_authority?: "disabled" | "complete" | "incomplete";
+  /** Whether the node's last snapshot vouched for every endpoint; absent means no such claim. */
+  inventory?: "complete" | "partial";
   endpoints: EndpointEntry[];
   endpoints_truncated: boolean;
   exchanges: { event: ExportEvent }[];
@@ -776,6 +779,7 @@ const NODE_VIEW_KEYS = new Set([
   "history_hidden",
   "last_activity_at",
   "activity_authority",
+  "inventory",
   "endpoints",
   "endpoints_truncated",
   "exchanges",
@@ -904,6 +908,7 @@ function decodeNodeView(v: unknown): NodeView {
   if (o.activity_authority !== undefined) {
     out.activity_authority = asEnum(o.activity_authority, ACTIVITY_AUTHORITY, "NodeView.activity_authority");
   }
+  if (o.inventory !== undefined) out.inventory = asEnum(o.inventory, INVENTORY, "NodeView.inventory");
   return out;
 }
 
@@ -932,7 +937,7 @@ function decodeDelta(v: unknown): Record<string, unknown> {
   const kind = asString(d.kind, "delta.kind");
   switch (kind) {
     case "node_status": {
-      asObject(d, "delta.node_status", new Set(["kind", "node", "status", "delivery", "last_success_at", "last_source_at", "via_hub", "history_hidden"]));
+      asObject(d, "delta.node_status", new Set(["kind", "node", "status", "delivery", "last_success_at", "last_source_at", "via_hub", "history_hidden", "inventory"]));
       asString(d.node, "delta.node");
       asEnum(d.status, NODE_STATUS, "delta.status");
       asEnum(d.delivery, DELIVERY, "delta.delivery");
@@ -940,6 +945,7 @@ function decodeDelta(v: unknown): Record<string, unknown> {
       if (d.last_success_at !== undefined) asInt(d.last_success_at, "delta.last_success_at", 0);
       if (d.last_source_at !== undefined) asInt(d.last_source_at, "delta.last_source_at", 0);
       if (d.via_hub !== undefined) asString(d.via_hub, "delta.via_hub");
+      if (d.inventory !== undefined) asEnum(d.inventory, INVENTORY, "delta.inventory");
       return d;
     }
     case "endpoint_upserted": {

@@ -1,6 +1,8 @@
 use sha2::{Digest, Sha256};
 
-use super::protocol::{ActivityAuthority, Attention, AttentionDetail, AttentionKind, Node, Status};
+use super::protocol::{
+    ActivityAuthority, Attention, AttentionDetail, AttentionKind, Inventory, Node, Status,
+};
 use crate::activity::{ActivityDescriptor, ActivityState, BlockKind};
 
 pub(super) struct ObservedCondition {
@@ -65,6 +67,7 @@ pub(super) fn derive(node: &Node, condition: &ObservedCondition) -> Vec<Attentio
     if unknown_loss
         || node.endpoints_truncated
         || node.activity_authority == Some(ActivityAuthority::Incomplete)
+        || node.inventory == Some(Inventory::Partial)
     {
         items.push(item(
             node,
@@ -124,6 +127,7 @@ mod tests {
             history_hidden: false,
             last_activity_at: None,
             activity_authority: None,
+            inventory: None,
             endpoints: vec![],
             endpoints_truncated: false,
             exchanges: vec![],

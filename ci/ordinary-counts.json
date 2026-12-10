@@ -134,6 +134,7 @@
       {"tests": 1, "desc": "Mission Control journal_busy definite refusal test"},
       {"tests": 2, "desc": "live plugin session snapshot export and observe_labels gate tests"},
       {"tests": 3, "desc": "live plugin session snapshot cache under contention, expiry, and unregister tests"},
+      {"tests": 14, "desc": "observation snapshot availability cells and Mission Control node inventory test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

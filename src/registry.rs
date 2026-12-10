@@ -305,13 +305,25 @@ pub fn validate_session_file_entry(entry: &SessionFileEntry) -> bool {
 /// If the same sessionId appears in multiple directories, an error is logged once
 /// and the duplicate session is excluded from the returned entries (fail closed).
 pub fn read_session_entries(sessions_dirs: &(impl SessionDirs + ?Sized)) -> Vec<SessionFileEntry> {
+    read_session_entries_flagged(sessions_dirs).0
+}
+
+/// [`read_session_entries`], plus whether any I/O error may have hidden a session file: a
+/// directory that exists but cannot be listed, a listing item error, or a `.json` file that
+/// cannot be read. A missing directory is empty, and a file that does not parse or validate is
+/// not an xmsg session, so neither sets the flag.
+pub fn read_session_entries_flagged(
+    sessions_dirs: &(impl SessionDirs + ?Sized),
+) -> (Vec<SessionFileEntry>, bool) {
     let dirs = sessions_dirs.to_dirs();
     let mut entries: Vec<SessionFileEntry> = Vec::new();
+    let mut io_error = false;
 
     for dir in &dirs {
         let read_dir = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(err) => {
+                io_error |= err.kind() != std::io::ErrorKind::NotFound;
                 debug!(
                     "Unable to read sessions directory {}: {}",
                     dir.display(),
@@ -321,7 +333,11 @@ pub fn read_session_entries(sessions_dirs: &(impl SessionDirs + ?Sized)) -> Vec<
             }
         };
 
-        for entry in read_dir.flatten() {
+        for entry in read_dir {
+            let Ok(entry) = entry else {
+                io_error = true;
+                continue;
+            };
             let path = entry.path();
             // Strictly ignore anything that is not a .json file (e.g. .key files, sockets)
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -332,6 +348,7 @@ pub fn read_session_entries(sessions_dirs: &(impl SessionDirs + ?Sized)) -> Vec<
                 Ok(c) => c,
                 Err(e) => {
                     warn!("Failed reading session file {}: {}", path.display(), e);
+                    io_error = true;
                     continue;
                 }
             };
@@ -354,7 +371,7 @@ pub fn read_session_entries(sessions_dirs: &(impl SessionDirs + ?Sized)) -> Vec<
         }
     }
 
-    entries
+    (entries, io_error)
 }
 
 /// Lists all active (live) sessions matching optional query filters across all configured session directories.
