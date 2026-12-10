@@ -1329,7 +1329,7 @@ const SETTLE_ROUTES: [&str; 5] = [
 fn a_settled_choice_leaves_no_question_or_label_in_the_journal_bytes() {
     for (route, pad) in SETTLE_ROUTES
         .iter()
-        .flat_map(|route| [(*route, 0), (*route, 3500)])
+        .flat_map(|route| [(*route, 0), (*route, 4000)])
     {
         let (mut f, record, _, canaries) = answered_canary_choice(84, pad);
         // The positive control: while the frame is unwritten, the picked value is on disk.
