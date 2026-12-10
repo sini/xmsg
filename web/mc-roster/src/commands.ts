@@ -1,5 +1,5 @@
 import type { RosterStore } from "./projection.ts";
-import type { CommandReceipt, ExecutorSessionRow, ExecutorVerb, PreparedCommand } from "./protocol.ts";
+import type { CommandReceipt, ExecutorSessionRow, ExecutorVerb, InterruptState, PreparedCommand } from "./protocol.ts";
 
 export type ExecutorCommand =
   | {
@@ -16,6 +16,11 @@ export type ExecutorCommand =
       verb: "interrupt";
       target: { node: string; selector: { kind: "turn"; session_id: string; generation: number; turn_id: string } };
       params: Record<string, never>;
+    }
+  | {
+      verb: "replace";
+      target: { node: string; selector: { kind: "execution"; session_id: string; generation: number } };
+      params: { reason: "interrupted" };
     };
 
 export type CommandState = {
@@ -60,12 +65,25 @@ export function reviewMatches(request: ExecutorCommand, prepared: PreparedComman
       params.some((entry) => entry.name === "brief" && entry.value === request.params.brief) &&
       params.some((entry) => entry.name === "base" && entry.value === (request.params.base_revision ?? template.base_revision));
   }
+  if (request.verb === "replace") {
+    return selector.session_id === request.target.selector.session_id &&
+      selector.generation === request.target.selector.generation &&
+      params.length === 1 &&
+      params.some((entry) => entry.name === "reason" && entry.value === request.params.reason);
+  }
   return selector.session_id === request.target.selector.session_id &&
     selector.generation === request.target.selector.generation &&
     (request.verb !== "interrupt" || selector.turn_id === request.target.selector.turn_id);
 }
 
 const ENDED_STATES = ["stopped", "closed", "failed"];
+const RESTARTABLE_INTERRUPT_STATES = new Set<InterruptState>([
+  "requested",
+  "protocol_cancelled",
+  "stop_unqualified",
+  "prompt_failed",
+  "transport_lost",
+]);
 
 /** Why "Interrupt turn" is disabled for this row, or null when it may be offered. */
 export function interruptReason(row: ExecutorSessionRow | undefined, enabled: boolean, busy: boolean): string | null {
@@ -75,6 +93,18 @@ export function interruptReason(row: ExecutorSessionRow | undefined, enabled: bo
   if (!row.turn_id) return "No active turn.";
   if (row.interrupt && !["turn_finished", "replaced"].includes(row.interrupt.state)) return "An interrupt is already open.";
   if (!enabled) return "Interrupt is not enabled for this node.";
+  return busy ? "Another command is in progress." : null;
+}
+
+/** Why "Restart" is disabled for this row, or null when it may be offered. */
+export function restartReason(row: ExecutorSessionRow | undefined, enabled: boolean, busy: boolean): string | null {
+  if (!row) return "Not executor-managed: Mission Control cannot restart this session.";
+  if (ENDED_STATES.includes(row.state)) return "This execution has already ended.";
+  if (row.backend === "tmux") return "Terminal-backed session: restart is not supported.";
+  if (!row.interrupt || !RESTARTABLE_INTERRUPT_STATES.has(row.interrupt.state)) {
+    return "Restart is offered only after an interrupt.";
+  }
+  if (!enabled) return "Restart is not enabled for this node.";
   return busy ? "Another command is in progress." : null;
 }
 

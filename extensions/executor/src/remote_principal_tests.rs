@@ -386,7 +386,7 @@ fn node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs() {
         );
         assert_eq!(c.control.validate_config(false), Ok(()), "{verb:?}");
     }
-    for verb in [Verb::Dispatch, Verb::Send, Verb::List] {
+    for verb in [Verb::Dispatch, Verb::Send, Verb::List, Verb::Replace] {
         let c = configuration(
             &f,
             true,
