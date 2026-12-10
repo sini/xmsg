@@ -191,7 +191,7 @@ def run_marked(directory, test, changed_source, marker):
     started = time.monotonic()
     print(f"client-build-start arm={marker} target={env['CARGO_TARGET_DIR']} profile={profile}", flush=True)
     try:
-        build = subprocess.run([*argv, "--no-run", "--message-format=json"], cwd=directory, env=env, capture_output=True, text=True, timeout=900)
+        build = subprocess.run([*argv, "--no-run", "--message-format=json"], cwd=directory, env=env, capture_output=True, text=True, timeout=1500)
     except subprocess.TimeoutExpired as error:
         report_build(error.stdout, marker=marker, started=started, target_dir=env["CARGO_TARGET_DIR"], result="build-timeout-not-a-kill")
         raise
