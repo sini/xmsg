@@ -923,7 +923,7 @@ hourly maintenance. This view is local to the collector's configured executor.
 - **Channel** (owner-only): chronological IRC-style stream over the live fleet `exchange` and `source_gap` feed, merging both ends of a message by `message_id` into one row with stages, grouping threads by `thread_id`, filtering by agent, node, or thread, and displaying explicit `source_gap` rows. Message bodies are never shown (`body: not_recorded` or `retained at node`). Cross-node participants are shown when your grant covers their node; otherwise they appear as 'other node'. Viewers do not see the Channel tab.
 - **Requests**: sessions currently waiting for input or permission (and executor-parked approvals for owners). The planned managed-teammate
   view also shows typed provider refusals and unexpected process exits with their last activity time, and
-  (planned) teammates idle with unfinished work or holding an unanswered typed choice past their bound. A stall
+  teammates idle with unfinished work or holding an unanswered typed choice past their bound <Status id="teams.idle-choice-stalls" />. A stall
   reason this build does not know reads "needs attention".
 - **Traffic graph**: owners can explore endpoint traffic and load earlier retained activity. See [History backfill](#history-backfill).
 
