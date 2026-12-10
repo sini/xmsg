@@ -132,13 +132,14 @@ impl RemoteExecutorConfig {
                 "mission_control.remote_executors node '{node}': pane requires observe"
             ));
         }
-        if self
-            .commands
-            .iter()
-            .any(|verb| !matches!(verb.as_str(), "dispatch" | "stop" | "decide"))
-            || (!self.observe && !self.commands.is_empty())
+        if self.commands.iter().any(|verb| {
+            !matches!(
+                verb.as_str(),
+                "dispatch" | "stop" | "decide" | "interrupt" | "replace"
+            )
+        }) || (!self.observe && !self.commands.is_empty())
         {
-            return Err(format!("mission_control.remote_executors node '{node}': commands require observe and support only dispatch, stop or decide"));
+            return Err(format!("mission_control.remote_executors node '{node}': commands require observe and support only dispatch, stop, decide, interrupt or replace"));
         }
         let bounded = |v: &str| !v.is_empty() && v.len() <= 512 && !v.chars().any(char::is_control);
         if !bounded(&self.actor.iss) || !bounded(&self.actor.sub) || self.actor.iss.contains('#') {
@@ -1433,7 +1434,7 @@ pub(super) enum ExecutorOutcome {
     EffectUnknown,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum ExchangeError {
     Unreachable,
     Unattested,
@@ -1441,6 +1442,9 @@ pub(crate) enum ExchangeError {
     Ambiguous,
     /// The pre-write recheck refused: connected, but no byte was written.
     Withdrawn,
+    /// A federation node answered `forwarded:false` with this code: it refused before writing to
+    /// its executor, so the code is the node's, never an executor verdict.
+    NodeRefused(String),
 }
 
 #[derive(Serialize)]
@@ -1630,10 +1634,10 @@ fn remote_executor_reply<T: serde::de::DeserializeOwned>(
     let reply = serde_json::from_slice::<RemoteEffectReply<T>>(&bytes)
         .map_err(|_| ExchangeError::Ambiguous)?;
     match reply {
+        // `forwarded:false` is always before the write (the node's contract), so it is definite.
         RemoteEffectReply::Refused(reply) if !reply.forwarded => match reply.code.as_str() {
             "executor_unreachable" => Err(ExchangeError::Unreachable),
-            "not_found_or_denied" => Ok(WireReply::Error { code: reply.code }),
-            _ => Err(ExchangeError::Ambiguous),
+            _ => Err(ExchangeError::NodeRefused(bound_str(&reply.code))),
         },
         RemoteEffectReply::Forwarded(reply) if reply.forwarded => Ok(*reply.reply),
         _ => Err(ExchangeError::Ambiguous),
@@ -1663,6 +1667,7 @@ pub(super) fn remote_approval_review_reply(
             map_executor_error_code(&code),
         )),
         Err(ExchangeError::Withdrawn) => Err(ApprovalChannelError::Refused("denied")),
+        Err(ExchangeError::NodeRefused(_)) => Err(ApprovalChannelError::Refused("refused")),
         Err(_) => Err(ApprovalChannelError::Unreachable),
     }
 }
@@ -1695,7 +1700,9 @@ pub(super) fn remote_approval_decision_reply(
         Err(ExchangeError::Unreachable | ExchangeError::Unattested) => {
             Err(ApprovalChannelError::Unreachable)
         }
-        Err(ExchangeError::MalformedRequest) => Err(ApprovalChannelError::Refused("refused")),
+        Err(ExchangeError::MalformedRequest | ExchangeError::NodeRefused(_)) => {
+            Err(ApprovalChannelError::Refused("refused"))
+        }
         Ok(_) | Err(ExchangeError::Ambiguous) => Err(ApprovalChannelError::EffectUnknown),
     }
 }
@@ -1752,6 +1759,7 @@ fn classify(
             refused("executor_refused", Some("malformed_frame".into()))
         }
         Err(ExchangeError::Ambiguous) => ExecutorOutcome::EffectUnknown,
+        Err(ExchangeError::NodeRefused(code)) => refused("executor_refused", Some(code)),
         Ok(WireReply::Error { code }) => executor_refusal(code, false),
         Ok(WireReply::Ok { result })
             if result.request_id == request_id
@@ -1881,7 +1889,7 @@ pub(crate) fn exchange_line(
         } else {
             ExchangeError::Ambiguous
         };
-        poll_ready(stream.as_fd(), libc::POLLOUT, deadline).map_err(|_| error)?;
+        poll_ready(stream.as_fd(), libc::POLLOUT, deadline).map_err(|_| error.clone())?;
         match stream.write(&payload[written..]) {
             Ok(0) => return Err(error),
             Ok(count) => written += count,
@@ -1993,16 +2001,18 @@ mod tests {
             decode(r#"{"forwarded":false,"code":"executor_unreachable"}"#),
             Err(ExchangeError::Unreachable)
         ));
-        assert!(
-            matches!(decode(r#"{"forwarded":false,"code":"not_found_or_denied"}"#),
-            Ok(WireReply::Error { code }) if code == "not_found_or_denied")
-        );
+        for code in ["not_found_or_denied", "unrecognized"] {
+            let body = format!(r#"{{"forwarded":false,"code":"{code}"}}"#);
+            assert!(
+                matches!(decode(&body), Err(ExchangeError::NodeRefused(ref c)) if c == code),
+                "{body}"
+            );
+        }
         for body in [
             r#"{"forwarded":true,"outcome":"effect_unknown"}"#,
             r#"{"forwarded":false,"reply":{"status":"error","code":"grant_denied"}}"#,
             r#"{"forwarded":false,"code":"executor_unreachable","reply":null}"#,
             r#"{"forwarded":true,"forwarded":false,"code":"executor_unreachable"}"#,
-            r#"{"forwarded":false,"code":"unrecognized"}"#,
         ] {
             assert!(
                 matches!(decode(body), Err(ExchangeError::Ambiguous)),
@@ -2834,10 +2844,10 @@ mod tests {
         );
     }
 
-    // A1: the local switch admits interrupt and still refuses any other verb; a remote node keeps
-    // refusing it with the remote executors' message.
+    // A1: the local switch admits interrupt and still refuses any other verb; a remote node with
+    // an actor admits it too.
     #[test]
-    fn lc_interrupt_switch_admits_interrupt_locally_only() {
+    fn lc_interrupt_switch_admits_interrupt_locally_and_remotely() {
         let local = |verb: &str| {
             ExecutorConfig {
                 lifecycle_socket: "/run/xmsg/lifecycle.sock".into(),
@@ -2861,10 +2871,7 @@ mod tests {
             "actor":{"iss":"https://issuer.example.test","sub":"collector"}
         }))
         .unwrap();
-        assert_eq!(
-            remote.validate(true),
-            Err("mission_control.remote_executors node 'other.node': commands require observe and support only dispatch, stop or decide".into())
-        );
+        assert_eq!(remote.validate(true), Ok(()));
     }
 
     fn interrupt_row(vector: &str, request_id: &str) -> ExecutorSessionRow {
@@ -2997,7 +3004,7 @@ mod tests {
     }
 
     #[test]
-    fn lc_b2_replace_switch_admits_replace_locally_only() {
+    fn lc_b2_replace_switch_admits_replace_locally_and_remotely() {
         let local = |verb: &str| {
             let mut raw = serde_json::json!({
                 "node": "example.node",
@@ -3022,10 +3029,7 @@ mod tests {
             "actor":{"iss":"https://issuer.example.test","sub":"collector"}
         }))
         .unwrap();
-        assert_eq!(
-            remote.validate(true),
-            Err("mission_control.remote_executors node 'other.node': commands require observe and support only dispatch, stop or decide".into())
-        );
+        assert_eq!(remote.validate(true), Ok(()));
     }
 
     #[tokio::test]
@@ -3068,5 +3072,103 @@ mod tests {
                 expected
             );
         }
+    }
+
+    // R1: a remote config with an actor admits interrupt and replace; any other verb stays refused.
+    #[test]
+    fn r1_remote_switch_admits_interrupt_and_replace_with_an_actor() {
+        let remote = |verbs: &[&str]| {
+            serde_json::from_value::<RemoteExecutorConfig>(serde_json::json!({
+                "node":"other.node","observe":true,"commands":verbs,
+                "actor":{"iss":"https://issuer.example.test","sub":"collector"}
+            }))
+            .unwrap()
+            .validate(true)
+        };
+        assert_eq!(remote(&["interrupt", "replace"]), Ok(()));
+        assert_eq!(
+            remote(&["dispatch", "stop", "decide", "interrupt", "replace"]),
+            Ok(())
+        );
+        for verb in ["resume", "send", "steer", "approve"] {
+            assert_eq!(
+                remote(&[verb]),
+                Err("mission_control.remote_executors node 'other.node': commands require observe and support only dispatch, stop, decide, interrupt or replace".into()),
+                "{verb}"
+            );
+        }
+    }
+
+    // R6 (stubbed node answers): a node's `forwarded:false` answer is definite and keeps the
+    // node's code; only a forwarded executor reply goes through the executor's code table.
+    #[test]
+    fn r6_node_refusals_are_definite_and_keep_the_node_code() {
+        let target = LifecycleTarget::Turn {
+            session_id: "session-1".into(),
+            generation: 1,
+            turn_id: "turn-2".into(),
+        };
+        let outcome = |body: &str| {
+            classify(
+                remote_effect_reply(Ok(body.as_bytes().to_vec())),
+                "mc-1",
+                &target,
+                false,
+            )
+        };
+        for code in [
+            "rate_limited",
+            "future_code",
+            "stale_turn",
+            "not_found_or_denied",
+        ] {
+            assert_eq!(
+                outcome(&format!(r#"{{"forwarded":false,"code":"{code}"}}"#)),
+                refused("executor_refused", Some(code.into())),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            outcome(r#"{"forwarded":false,"code":"executor_unreachable"}"#),
+            refused("executor_unreachable", None)
+        );
+        for code in ["stale_turn", "stale_generation"] {
+            let body =
+                format!(r#"{{"forwarded":true,"reply":{{"status":"error","code":"{code}"}}}}"#);
+            assert_eq!(outcome(&body), refused("target_changed", None), "{code}");
+        }
+        assert_eq!(
+            outcome(r#"{"forwarded":true,"reply":{"status":"error","code":"grant_denied"}}"#),
+            refused("executor_refused", Some("grant_denied".into()))
+        );
+        assert_eq!(
+            outcome(r#"{"forwarded":true,"outcome":"effect_unknown"}"#),
+            ExecutorOutcome::EffectUnknown
+        );
+    }
+
+    // The same reply map serves remote decide and approval review: an unknown `forwarded:false`
+    // code is a refusal there too, never effect-unknown or unreachable.
+    #[test]
+    fn remote_decide_and_review_read_an_unknown_node_refusal_as_refused() {
+        let approval = super::super::command_wire::FrozenApproval {
+            approval_id: "approval-1".into(),
+            expires_at: 4_000_000_000_000,
+            generation: 1,
+            operation_digest: "0".repeat(64),
+            option_id: "allow".into(),
+            policy_revision: "1".into(),
+            session_id: "session-1".into(),
+            turn_id: "turn-2".into(),
+        };
+        let body = || Ok(br#"{"forwarded":false,"code":"future_code"}"#.to_vec());
+        assert_eq!(
+            remote_approval_decision_reply(body(), "mc-1", &approval),
+            Err(ApprovalChannelError::Refused("refused"))
+        );
+        assert_eq!(
+            remote_approval_review_reply(body()).map(|_| ()),
+            Err(ApprovalChannelError::Refused("refused"))
+        );
     }
 }

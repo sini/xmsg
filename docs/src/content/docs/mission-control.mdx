@@ -429,8 +429,9 @@ enabled only when all of these hold:
 
 Otherwise it is disabled with the reason: **No active turn**,
 **Terminal-backed session: interrupt is not supported**, **An interrupt is
-already open**, or **Interrupt is not enabled for this node**. Interrupt is
-offered only for the collector's own node, never for a remote executor.
+already open**, or **Interrupt is not enabled for this node**. A remote
+executor's sessions get the same control once its node enables it (planned, see
+[Remote Launch, Stop, Interrupt and Restart](#remote-launch-stop-interrupt-and-restart)).
 **Resume** is always disabled with **Not supported by the executor**.
 
 An admitted receipt says **Cancel requested**: the executor has recorded the
@@ -466,7 +467,7 @@ Confirming sends `replace` on `Execution{session_id, generation}` with
 `lifecycle_verbs` delegation (never `node_sessions`), and only when the
 session's interrupt is open.
 
-## Remote Launch and Stop
+## Remote Launch, Stop, Interrupt and Restart
 
 <Status id="mission-control.remote-executor-commands" />
 
@@ -482,6 +483,35 @@ original timestamp and is audited. During the connection phase, the receipt
 says **Waiting for the executor**. Once the collector writes the request,
 an uncertain receipt says the action **may have run**. Check the selected
 session before taking another action.
+
+### Planned remote interrupt and restart
+
+Remote **Interrupt turn** and **Restart** are planned and not yet released.
+
+Add `"interrupt"` and `"replace"` to the node's `commands` to offer them on
+that node's headless sessions, with the same exact session, generation and
+turn binding as on the collector's own node. The node's `execute` right covers
+both. The executor admits the verified owner identity,
+`remote:<collector peer>/<iss>#<sub>`, per verb:
+
+- **Interrupt** needs an `interrupt` grant on `{"kind": "node_sessions"}` for
+  any session on the node, including ones a local orchestrator dispatched, or
+  `interrupt` in the `lifecycle_verbs` of the template a session was launched
+  from, for sessions that same owner launched from Mission Control.
+- **Restart** has one route only: the session was launched from Mission Control
+  by the same owner identity through the same collector peer, from a template
+  whose `lifecycle_verbs` include `replace`, and that identity still holds
+  `dispatch` on the team. A `node_sessions` grant never admits `replace`. A
+  session launched by a local orchestrator or by another owner identity cannot
+  be restarted remotely. Restart can still be offered there, and the executor
+  then refuses it with `grant_denied`.
+
+As with Stop, an uncertain receipt for either says the action **may have run**:
+the request reached the node but its answer was lost. Mission Control does not
+resend it. The session row settles it on the next poll: the interrupt landed if
+the row's interrupt names the interrupted turn, and the restart landed if the
+generation moved on. A refusal from the node itself, before anything reached the
+executor, is always definite.
 
 ## Planned remote live view
 
