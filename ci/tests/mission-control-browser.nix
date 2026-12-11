@@ -36,6 +36,7 @@
               mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$out"
               cd "$src"
               node web/mc-roster/build.mjs --check | tee "$out/bundle-freshness.log"
+              node web/mc-next/build.mjs --check | tee "$out/mc-next-bundle-freshness.log"
               node --experimental-strip-types --test tests/mc_roster_unit.mjs | tee "$out/mc-roster-unit.log"
               python3 tests/tmjs_web_roster_browser.py \
                 --assets-dir assets/mc-roster \
@@ -50,6 +51,10 @@
                 --xmsg-bin "${package}/bin/xmsg" \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/tmjs-wr8b-live-acceptance.log"
+              python3 tests/mc_next_browser.py \
+                --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-next-browser.log"
+              python3 tests/mc_next_browser.py --mutants \
+                --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-next-mutants.log"
               PLAYWRIGHT_BROWSERS_PATH="${webkit}" \
                 __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json" \
                 LIBGL_ALWAYS_SOFTWARE=1 \
@@ -58,6 +63,11 @@
                 --xmsg-bin "${package}/bin/xmsg" \
                 --assets-dir assets/mc-roster \
                 --engine webkit | tee "$out/tmjs-wr8b-webkit-handoff.log"
+              PLAYWRIGHT_BROWSERS_PATH="${webkit}" \
+                __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json" \
+                LIBGL_ALWAYS_SOFTWARE=1 \
+                LD_LIBRARY_PATH="${pkgs.mesa}/lib:${pkgs.libglvnd}/lib" \
+                python3 tests/mc_next_browser.py --engine webkit | tee "$out/mc-next-webkit-ipad.log"
             '';
       };
     };

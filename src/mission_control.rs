@@ -43,6 +43,7 @@ pub(crate) mod limits;
 mod live_view;
 #[cfg(test)]
 mod live_view_tests;
+mod next_assets;
 mod pane_view;
 #[allow(
     dead_code,
@@ -1262,6 +1263,20 @@ impl Issuer {
         if route == assets::CSS_PATH && method == Method::GET {
             return response(StatusCode::OK, "text/css; charset=utf-8", assets::CSS_BYTES);
         }
+        if route == next_assets::JS_PATH && method == Method::GET {
+            return response(
+                StatusCode::OK,
+                "application/javascript; charset=utf-8",
+                next_assets::JS_BYTES,
+            );
+        }
+        if route == next_assets::CSS_PATH && method == Method::GET {
+            return response(
+                StatusCode::OK,
+                "text/css; charset=utf-8",
+                next_assets::CSS_BYTES,
+            );
+        }
         if route == "/favicon.ico" && method == Method::GET {
             return response(StatusCode::NO_CONTENT, "image/x-icon", "");
         }
@@ -1270,7 +1285,8 @@ impl Issuer {
         }
         if !matches!(
             route,
-            "/" | "/login"
+            "/" | "/next/"
+                | "/login"
                 | "/login/callback"
                 | "/login/finish"
                 | "/logout"
@@ -1336,7 +1352,7 @@ impl Issuer {
                         .to_string(),
                 )
             }
-            (Method::GET, "/") => match self.browser_reader(request.headers()).await {
+            (Method::GET, "/" | "/next/") => match self.browser_reader(request.headers()).await {
                 Some((handle, record)) => {
                     if matches!(
                         web_shell::sec_fetch_site(request.headers()),
@@ -1352,6 +1368,16 @@ impl Issuer {
                             .is_err()
                         {
                             return unavailable();
+                        }
+                        // The preview client renders from the WebSocket alone: no server-rendered rows.
+                        if route == "/next/" {
+                            return response(
+                                StatusCode::OK,
+                                "text/html; charset=utf-8",
+                                web_shell::next_shell(
+                                    record.grants.is_coarse_projection(record.class),
+                                ),
+                            );
                         }
                         let snapshot = hub.and_then(|h| {
                             let grants = transport::grants(&record);
