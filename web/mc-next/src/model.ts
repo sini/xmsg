@@ -9,7 +9,7 @@ import type { ChannelMessageRow, RosterStore } from "../../mc-roster/src/project
 import type { EndpointEntry } from "../../mc-roster/src/protocol.ts";
 import { listAgents } from "../../mc-roster/src/conversations.ts";
 import type { Agent } from "../../mc-roster/src/conversations.ts";
-import type { FetchJob } from "./client.ts";
+import type { Client, DecideTarget, FetchJob } from "./client.ts";
 
 export interface Conversation extends Agent {
   generation: number;
@@ -18,6 +18,11 @@ export interface Conversation extends Agent {
 
 export function generationOf(entry: EndpointEntry): number {
   return entry.activity?.incarnation ?? entry.descriptor.activity?.incarnation ?? 0;
+}
+
+/** The key the shared store's `executorDecisions` uses (the current client's Requests use the same). */
+export function decisionKey(node: string, session: string, generation: number): string {
+  return `${node}:${session}:${generation}`;
 }
 
 export function conversationKey(node: string, id: string, generation: number): string {
@@ -236,4 +241,83 @@ export function parseHash(hash: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * A request waiting on a person, shown in its conversation.
+ *   decide:  a verified executor approval (live, unexpired, with an approval_ref) this sign-in can decide here;
+ *   answer:  waiting on a person, but not decidable here: answer it in the session;
+ *   expired: the executor's approval window passed; not decidable, and not counted;
+ *   waiting: an observer sees that someone is waiting, with no action.
+ */
+export interface PendingRequest {
+  key: string;
+  kind: "decide" | "answer" | "expired" | "waiting";
+  what: string;
+  /** Milliseconds, server time. */
+  expiresAt?: number;
+  decide?: DecideTarget;
+}
+
+/**
+ * The requests in one conversation. Background, lost-contact, ended and unreported sessions have
+ * none: what they report is not a live wait. An executor approval shows only under the generation it
+ * was first seen with, and only its executor's newest generation at that address counts.
+ */
+export function requestsFor(client: Client, conv: Conversation, serverNow: number): PendingRequest[] {
+  const status = conv.status.status;
+  if (status === "offline" || status === "unknown" || status === "background") return [];
+  const store = client.store;
+  const out: PendingRequest[] = [];
+  const view = client.viewer ? undefined : store.executors.get(conv.node);
+  if (view && client.executorRead(conv.node) === "ok") {
+    const rows = view.sessions.filter((r) => r.address === conv.id);
+    const newest = Math.max(...rows.map((r) => r.generation));
+    for (const r of rows) {
+      if (r.generation !== newest || r.attention.state !== "awaiting_approval") continue;
+      const key = decisionKey(conv.node, r.session_id, r.generation);
+      if (client.requestBindings.get(key) !== conv.generation) continue;
+      const pa = r.attention.pending_approval;
+      const what = pa ? `approval for ${pa.tool_label}` : "an approval (no detail reported)";
+      const expiresAt = pa ? pa.expires_at * 1000 : undefined;
+      if (expiresAt !== undefined && expiresAt <= serverNow) out.push({ key, kind: "expired", what, expiresAt });
+      else if (pa?.approval_ref && client.has("commands") && view.commands?.includes("decide")) {
+        out.push({ key, kind: "decide", what, expiresAt, decide: {
+          node: conv.node, session: r.session_id, generation: r.generation,
+          toolLabel: pa.tool_label, expiresAt: pa.expires_at, approvalRef: pa.approval_ref,
+        } });
+      } else out.push({ key, kind: "answer", what, expiresAt });
+    }
+  }
+  const approval = out.length > 0;
+  for (const a of store.attention.values()) {
+    if (a.node !== conv.node || a.endpoint !== conv.id) continue;
+    if (a.kind !== "blocked_input" && (a.kind !== "blocked_permission" || approval)) continue;
+    out.push({ key: `att:${a.id}`, kind: client.viewer ? "waiting" : "answer",
+      what: a.kind === "blocked_input" ? "an input request" : "a permission request" });
+  }
+  return out;
+}
+
+/** True when a request in the list is live and waiting on a person (an expired one is not). */
+export function waitsOnPerson(requests: PendingRequest[]): boolean {
+  return requests.some((r) => r.kind !== "expired");
+}
+
+/**
+ * Whether "nobody is waiting" can be said: every node the grant shows had its executor read in full
+ * on this connection, and the fleet list is not truncated. Otherwise the nodes not read, by name.
+ */
+export function requestCoverage(client: Client): { complete: boolean; unread: string[] } {
+  const store = client.store;
+  if (client.viewer || !client.has("executor")) return { complete: false, unread: ["executor state is not part of this sign-in"] };
+  const unread: string[] = [];
+  for (const nv of store.nodes.values()) {
+    if (nv.status === "removed_retained" || nv.history_hidden || nv.endpoints.length === 0) continue;
+    const read = client.executorRead(nv.node);
+    if (read !== "ok") unread.push(`${nv.node} (${read.replace("_", " ")})`);
+  }
+  if (store.fleetTruncated) unread.push("the fleet list was truncated");
+  if (!store.subs.get("att")?.synced) unread.push("attention not read yet");
+  return { complete: unread.length === 0, unread };
 }

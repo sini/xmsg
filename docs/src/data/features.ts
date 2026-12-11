@@ -787,6 +787,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'web/mc-next/src/app.tsx', anchor: 'export function App' }],
 		note: 'Served beside the current view behind the same sign-in. Reads the existing protocol; adds no verb or grant.',
 	},
+	'mission-control.next-requests': {
+		id: 'mission-control.next-requests',
+		title: 'Requests in context in the /next/ preview client',
+		owner: 'sini',
+		plannedSince: '2026-12-11',
+		evidence: [{ path: 'web/mc-next/src/app.tsx', anchor: 'class RequestCards' }],
+		note: 'Reads executor state and decides through the existing decide command (prepare, then commit). Adds no verb or grant.',
+	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',
 		title: 'Mission Control dispatch and stop on the local executor',
