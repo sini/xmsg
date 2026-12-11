@@ -9303,6 +9303,7 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
         let servers = scope.spawn(|| {
             while !stop.load(Ordering::Acquire) {
                 if let Ok((mut stream, _)) = identity.accept() {
+                    stream.set_nonblocking(false).unwrap();
                     use std::io::{BufRead, BufReader};
                     let mut request = String::new();
                     BufReader::new(&stream).read_line(&mut request).unwrap();
@@ -9322,6 +9323,7 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
                     .unwrap();
                 }
                 if let Ok((stream, _)) = lifecycle.accept() {
+                    stream.set_nonblocking(false).unwrap();
                     service.handle_lifecycle_connection(stream).unwrap();
                 }
                 std::thread::sleep(Duration::from_millis(5));
