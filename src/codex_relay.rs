@@ -742,3 +742,318 @@ where
 
     RelayOutcome::Accepted { turn_id }
 }
+
+/// Typed input for one restricted `turn/interrupt` (Mission Control session control).
+///
+/// Built only by `session_control` after it resolved the root; nothing here is caller-chosen
+/// except the root the caller named, and the turn id is read from the owner app-server.
+#[derive(Debug, Clone)]
+pub struct CodexInterruptJob {
+    pub root_id: String,
+    pub codex_home: PathBuf,
+    pub owner_pid: u32,
+    pub owner_starttime: String,
+    pub request_id: String,
+    pub proc_root: PathBuf,
+    /// The bound activity row's `changed_at` (Unix seconds). A turn that started more than 1 s
+    /// after it is not the turn Mission Control showed.
+    pub changed_at: i64,
+}
+
+/// Outcome of one `turn/interrupt` attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InterruptOutcome {
+    /// The app-server answered `result` for exactly `turn_id`.
+    Done {
+        turn_id: String,
+        user_agent: Option<String>,
+    },
+    /// Nothing was written that could interrupt a turn.
+    Refused {
+        code: &'static str,
+        detail: String,
+        user_agent: Option<String>,
+    },
+    /// The owner, the lease, the activity binding or the turn moved: nothing was written.
+    TargetChanged { reason: String },
+    /// `turn/interrupt` bytes may have reached the app-server and no matching answer came back.
+    Unknown {
+        reason: String,
+        user_agent: Option<String>,
+    },
+}
+
+#[derive(Serialize)]
+struct TurnsListRequest<'a> {
+    jsonrpc: &'static str,
+    id: &'a str,
+    method: &'static str,
+    params: TurnsListParams<'a>,
+}
+
+#[derive(Serialize)]
+struct TurnsListParams<'a> {
+    #[serde(rename = "threadId")]
+    thread_id: &'a str,
+    limit: u32,
+}
+
+/// The only effect request the interrupt path can emit.
+#[derive(Serialize)]
+struct TurnInterruptRequest<'a> {
+    jsonrpc: &'static str,
+    id: &'a str,
+    method: &'static str,
+    params: TurnInterruptParams<'a>,
+}
+
+#[derive(Serialize)]
+struct TurnInterruptParams<'a> {
+    #[serde(rename = "threadId")]
+    thread_id: &'a str,
+    #[serde(rename = "turnId")]
+    turn_id: &'a str,
+}
+
+/// One JSON-RPC request and its matched response, before any effect request is written.
+async fn pre_effect_call<T: Serialize>(
+    stream: &mut UnixStream,
+    leftover: &mut Vec<u8>,
+    request: &T,
+    id: &str,
+    deadline: Instant,
+) -> std::result::Result<Value, String> {
+    let bytes = serde_json::to_vec(request).map_err(|e| format!("serialize: {e}"))?;
+    ws_write_text_frame(stream, &bytes, deadline).await?;
+    wait_for_matching_response(stream, leftover, id, deadline).await
+}
+
+/// Interrupts the one in-progress turn of `job.root_id` on the admitted owner app-server.
+///
+/// The turn is read from `thread/turns/list`, bound by `startedAt <= changed_at + 1`, and
+/// `revalidate` (lease and activity revision) runs before the connection and again with the
+/// peer immediately before the write. The answer is classified by `result` versus `error`
+/// under the matched id, never by error code or message.
+pub async fn interrupt_via_codex_relay<F>(
+    job: &CodexInterruptJob,
+    mut revalidate: F,
+) -> InterruptOutcome
+where
+    F: FnMut() -> std::result::Result<(), String>,
+{
+    let deadline = Instant::now() + RELAY_HANDOFF_TIMEOUT;
+    let refused = |code: &'static str, detail: String, user_agent: Option<String>| {
+        InterruptOutcome::Refused {
+            code,
+            detail,
+            user_agent,
+        }
+    };
+    if let Err(reason) = revalidate() {
+        return InterruptOutcome::TargetChanged { reason };
+    }
+    let sock_path = match resolve_validated_control_socket(&job.codex_home) {
+        Ok(p) => p,
+        Err(reason) => return refused("relay_unavailable", reason, None),
+    };
+    let mut stream = match timeout_at(deadline, UnixStream::connect(&sock_path)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return refused("relay_unavailable", format!("connect: {e}"), None),
+        Err(_) => return refused("relay_unavailable", "connect timeout".into(), None),
+    };
+    if let Err(reason) =
+        verify_stream_peer(&stream, &job.proc_root, job.owner_pid, &job.owner_starttime)
+    {
+        return InterruptOutcome::TargetChanged { reason };
+    }
+    let mut leftover = match ws_client_handshake(&mut stream, deadline).await {
+        Ok(buf) => buf,
+        Err(reason) => return refused("relay_unavailable", reason, None),
+    };
+    let init_id = format!("xmsg-init-{}", job.request_id);
+    let init = InitializeRequest {
+        jsonrpc: "2.0",
+        id: &init_id,
+        method: "initialize",
+        params: InitializeParams {
+            client_info: ClientInfo {
+                name: "xmsg-relay",
+                version: env!("CARGO_PKG_VERSION"),
+            },
+            capabilities: InitializeCapabilities {
+                experimental_api: false,
+            },
+        },
+    };
+    let init_resp =
+        match pre_effect_call(&mut stream, &mut leftover, &init, &init_id, deadline).await {
+            Ok(v) => v,
+            Err(reason) => return refused("relay_unavailable", reason, None),
+        };
+    let Some(init_result) = init_resp.get("result").filter(|v| !v.is_null()) else {
+        return refused("relay_unavailable", "initialize refused".into(), None);
+    };
+    let user_agent = init_result
+        .get("userAgent")
+        .and_then(Value::as_str)
+        .map(|agent| agent.chars().take(256).collect::<String>());
+    let initialized = InitializedNotification {
+        jsonrpc: "2.0",
+        method: "initialized",
+    };
+    let initialized = match serde_json::to_vec(&initialized) {
+        Ok(bytes) => bytes,
+        Err(e) => return refused("relay_unavailable", e.to_string(), user_agent),
+    };
+    if let Err(reason) = ws_write_text_frame(&mut stream, &initialized, deadline).await {
+        return refused("relay_unavailable", reason, user_agent);
+    }
+
+    let mut cursor: Option<String> = None;
+    let mut loaded = false;
+    for page in 1..=32 {
+        let list_id = format!("xmsg-list-{}-{page}", job.request_id);
+        let list = LoadedListRequest {
+            jsonrpc: "2.0",
+            id: &list_id,
+            method: "thread/loaded/list",
+            params: LoadedListParams {
+                cursor: cursor.as_deref(),
+            },
+        };
+        let resp =
+            match pre_effect_call(&mut stream, &mut leftover, &list, &list_id, deadline).await {
+                Ok(v) => v,
+                Err(reason) => return refused("relay_unavailable", reason, user_agent),
+            };
+        let Some(result) = resp.get("result").and_then(Value::as_object) else {
+            return refused(
+                "relay_unavailable",
+                "thread/loaded/list refused".into(),
+                user_agent,
+            );
+        };
+        loaded = result
+            .get("data")
+            .and_then(Value::as_array)
+            .is_some_and(|data| {
+                data.iter().any(|item| {
+                    item.as_str()
+                        .or_else(|| item.get("id").and_then(Value::as_str))
+                        == Some(job.root_id.as_str())
+                })
+            });
+        match result.get("nextCursor").and_then(Value::as_str) {
+            Some(next) if !loaded && !next.is_empty() => cursor = Some(next.to_string()),
+            _ => break,
+        }
+    }
+    if !loaded {
+        return refused("not_loaded", job.root_id.clone(), user_agent);
+    }
+
+    let turns_id = format!("xmsg-turns-{}", job.request_id);
+    let turns = TurnsListRequest {
+        jsonrpc: "2.0",
+        id: &turns_id,
+        method: "thread/turns/list",
+        params: TurnsListParams {
+            thread_id: &job.root_id,
+            limit: 4,
+        },
+    };
+    let resp = match pre_effect_call(&mut stream, &mut leftover, &turns, &turns_id, deadline).await
+    {
+        Ok(v) => v,
+        Err(reason) => return refused("relay_unavailable", reason, user_agent),
+    };
+    let Some(data) = resp
+        .get("result")
+        .and_then(|r| r.get("data"))
+        .and_then(Value::as_array)
+    else {
+        return refused(
+            "relay_unavailable",
+            "thread/turns/list refused".into(),
+            user_agent,
+        );
+    };
+    let Some(turn) = data
+        .iter()
+        .find(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
+    else {
+        return refused("no_active_turn", String::new(), user_agent);
+    };
+    let Some(turn_id) = turn.get("id").and_then(Value::as_str).map(str::to_owned) else {
+        return refused("turn_unverified", "turn without id".into(), user_agent);
+    };
+    let Some(started_at) = turn.get("startedAt").and_then(Value::as_i64) else {
+        return refused(
+            "turn_unverified",
+            "turn without startedAt".into(),
+            user_agent,
+        );
+    };
+    if started_at > job.changed_at.saturating_add(1) {
+        return InterruptOutcome::TargetChanged {
+            reason: format!(
+                "turn started at {started_at}, after the bound transition at {}",
+                job.changed_at
+            ),
+        };
+    }
+
+    if let Err(reason) =
+        verify_stream_peer(&stream, &job.proc_root, job.owner_pid, &job.owner_starttime)
+    {
+        return InterruptOutcome::TargetChanged { reason };
+    }
+    if let Err(reason) = revalidate() {
+        return InterruptOutcome::TargetChanged { reason };
+    }
+
+    let interrupt_id = format!("xmsg-interrupt-{}", job.request_id);
+    let interrupt = TurnInterruptRequest {
+        jsonrpc: "2.0",
+        id: &interrupt_id,
+        method: "turn/interrupt",
+        params: TurnInterruptParams {
+            thread_id: &job.root_id,
+            turn_id: &turn_id,
+        },
+    };
+    let bytes = match serde_json::to_vec(&interrupt) {
+        Ok(bytes) => bytes,
+        Err(e) => return refused("relay_unavailable", e.to_string(), user_agent),
+    };
+    if let Err(reason) = ws_write_text_frame(&mut stream, &bytes, deadline).await {
+        return InterruptOutcome::Unknown { reason, user_agent };
+    }
+    let resp = match wait_for_matching_response(&mut stream, &mut leftover, &interrupt_id, deadline)
+        .await
+    {
+        Ok(v) => v,
+        Err(reason) => return InterruptOutcome::Unknown { reason, user_agent },
+    };
+    if let Some(error) = resp.get("error").filter(|v| !v.is_null()) {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| error.to_string(), str::to_owned);
+        let mut end = message.len().min(256);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        return refused("upstream_refused", message[..end].to_owned(), user_agent);
+    }
+    if resp.get("result").is_none() {
+        return InterruptOutcome::Unknown {
+            reason: "turn/interrupt answer without result or error".into(),
+            user_agent,
+        };
+    }
+    InterruptOutcome::Done {
+        turn_id,
+        user_agent,
+    }
+}

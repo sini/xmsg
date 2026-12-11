@@ -31,6 +31,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		note: 'Off by default: needs a peer right, a node forward socket and an executor grant.',
 		plannedSince: '2026-12-06',
 	},
+	'mission-control.session-controls-external': {
+		id: 'mission-control.session-controls-external',
+		title: 'Stop and interrupt for sessions launched outside Mission Control',
+		owner: 'sini',
+		plannedSince: '2026-12-10',
+		evidence: [{ path: 'src/session_control.rs', anchor: 'pub async fn run' }],
+		note: 'Node side only: the local route and the forwarder verbs. The Mission Control controls are not built yet.',
+	},
 	'mission-control.remote-executor-commands': {
 		id: 'mission-control.remote-executor-commands',
 		title: 'Mission Control remote Launch and Stop',
