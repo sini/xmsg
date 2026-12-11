@@ -414,11 +414,11 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
   if (history.length) {
     items.push({ kind: "section", scope: "history", key: "section:history", label:
       `History at this address · read-only. ${earlier.length ? `Includes earlier generation ${earlier.join(", ")}. ` : ""}` +
-      "The server does not say which generation these messages belong to, so they are not part of this conversation." });
+      "Retained messages to and from this address; the server does not say which session generation they belong to." });
     items.push(...readingItems(history, history.map((r) => textOf.get(r.key)!), "history"));
   }
   if (history.length && !unknown) {
-    items.push({ kind: "section", scope: "bound", key: "section:bound", label: `This conversation · generation ${conv.generation}` });
+    items.push({ kind: "section", scope: "bound", key: "section:bound", label: "Live since you opened this session" });
   }
   items.push(...readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound"));
   const byId = new Map(all.map((c) => [c.id, c.name]));

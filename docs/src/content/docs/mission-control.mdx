@@ -249,11 +249,12 @@ In this first version you can:
   draft. A session that was replaced, or that your sign-in can no longer see, is not reopened. Kept
   positions belong to one sign-in: when someone else signs in on the same browser, they are deleted
   before anything opens.
-- **Keep generations apart.** A conversation belongs to one generation of a session. Messages the
-  page saw arrive while that generation was current are shown as the conversation. Older messages
-  at the same address, including those of a replaced generation, appear above them as read-only
-  **History at this address**. The server does not say which generation they belong to. A session
-  that reports no generation shows only that history, and keeps no draft or place.
+- **Read history and live messages apart.** Retained messages to and from the session are readable
+  as soon as you open it. They sit under a **History at this address** divider, read-only, because
+  the server does not say which generation of the session they belong to. They include those of a
+  replaced session at the same address. Messages that arrive while the page is open follow under
+  **Live since you opened this session**. A session that reports no generation shows only history,
+  and keeps no draft or place.
 - **See why text is missing.** Messages without text are kept out of the reading stream. Each run of
   them becomes one line, such as "3 messages without text · 14:02–14:05 UTC · why?". Open that line to
   see who sent them, when, and why there is no text: not recorded, removed at its node, or not
