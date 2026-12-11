@@ -988,7 +988,14 @@ class MissionControlClient {
         const msg = decodeServerMessage(
           ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
         );
-        if (this.authorityDropped(msg)) this.dropGrantScoped();
+        if (this.authorityDropped(msg)) {
+          this.dropGrantScoped();
+          // A narrower hello may narrow which exchanges are visible too: reload the channel under the new grant.
+          if (msg.type === "hello") {
+            this.store.clearChannel();
+            this.requestHistoryPage();
+          }
+        }
         if (this.receiveHarness(msg)) return;
         if (msg.type === "hello") {
           this.paneNodes.clear();

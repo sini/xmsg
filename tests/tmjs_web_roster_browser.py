@@ -277,8 +277,24 @@ def check_grant_scoped_caches(browser, origin, page, state):
     start = readmit(4403, {"activity"})
     verdicts["a-4403-same"] = absent(body) and not reads_since(start)
 
-    # (b) no navigation: a hello on the open connection granting less clears the caches.
+    # (b) no navigation: a hello on the open connection granting less clears the caches,
+    # and the channel's exchange metadata is reloaded under the new grant.
     read_body()
+    meta = page.locator("[data-channel-message='msg-g5t2-meta']")
+    ws_send_text(state.ws_conns[-1], json.dumps({
+        "v": 1, "type": "event", "sub": "fleet", "seq": 90, "replayed": False,
+        "cursor": "c-g5t2-90", "at": 1795000900000,
+        "delta": {
+            "kind": "exchange", "node": "laptop-a",
+            "event": {
+                "sequence": 9, "source_at": 1794990009, "observed_at": 1794990009,
+                "persisted_at": 1794990009, "kind": "message_recorded", "from": "a@laptop-a",
+                "to": "g5t2-peer", "message_id": "msg-g5t2-meta", "thread_id": "t-g5t2",
+                "available": "not_recorded",
+            },
+        },
+    }))
+    expect(meta).to_have_count(1, timeout=5000)
     ws_send_text(state.ws_conns[-1], json.dumps({
         "v": 1, "type": "hello", "re": 1, "protocol": 1, "capabilities": ["observe", "message_body"],
         "connection": "c_narrow", "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
@@ -286,6 +302,11 @@ def check_grant_scoped_caches(browser, origin, page, state):
         "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144, "max_json_depth": 16,
                    "subscriptions_per_connection": 16, "tick_interval_ms": 15000},
     }))
+    verdicts["b-channel"] = absent(meta)
+    page.locator("[data-channel-message='msg-hist-1']").wait_for(timeout=5000)
+    if row.count() == 0:
+        page.locator("[data-history-load='true']").click()
+    row.wait_for(timeout=5000)
     verdicts["b-hello"] = absent(body)
 
     # (c) a body read in flight when an authority error arrives: its late result never renders.

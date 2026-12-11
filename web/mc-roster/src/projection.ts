@@ -690,7 +690,7 @@ export class RosterStore {
     }
   }
 
-  private clearChannel(): void {
+  clearChannel(): void {
     this.channelRows = [];
     this.channelByKey.clear();
     this.channelTruncated = false;
