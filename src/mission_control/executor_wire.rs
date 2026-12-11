@@ -3432,7 +3432,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             remote.validate(true),
-            Err("mission_control.remote_executors node 'other.node': commands require observe and support only dispatch, stop or decide".into())
+            Err("mission_control.remote_executors node 'other.node': commands require observe and support only dispatch, stop, decide, interrupt or replace".into())
         );
     }
 

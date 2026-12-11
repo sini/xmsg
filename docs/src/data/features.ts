@@ -793,7 +793,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 			{ path: 'src/mission_control/command_store.rs', anchor: 'fn scrub_choice_answers(' },
 			{ path: 'web/mc-roster/src/commands.ts', anchor: 'export function choiceReceiptLabel(' },
 		],
-		note: 'Interrupt and choose are local only and off unless the node lists them; resume is not offered. Choose needs an executor that reports pending_choice and serves the choice read.',
+		note: 'Each verb is off unless the node lists it; choose is local only and needs an executor that reports pending_choice and serves the choice read; resume is not offered.',
 	},
 	'public-observer.selection': {
 		id: 'public-observer.selection',
