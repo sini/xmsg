@@ -569,6 +569,7 @@ export class RosterRenderer {
       },
       rerender: () => this.render(store, Date.now(), cb),
       onLoadMessageBody: cb.onLoadMessageBody,
+      onLoadTranscript: cb.onLoadTranscript,
       renderAgentDetail: (agent) => this.renderAgentDetail(store, agent, serverNow, cb),
       canSend: store.capabilities.includes("send"),
       sendState: cb.sendState,
