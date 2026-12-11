@@ -379,6 +379,27 @@ fn darwin_test_hold(point: &str) {
 #[inline(always)]
 fn darwin_test_hold(_point: &str) {}
 
+/// Test-only hold on the hook request right after it registers, while its process still
+/// carries the credentials, so a test can make the proc watcher register the same process then.
+#[cfg(any(test, feature = "test-hooks"))]
+pub mod hook_registration_test_hold {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static HOLD_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn set(hold: Duration) {
+        HOLD_MS.store(hold.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn hold() {
+        let ms = HOLD_MS.load(Ordering::SeqCst);
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 const DARWIN_AMBIGUITY_SETTLE: Duration = Duration::from_millis(500);
 
@@ -2501,18 +2522,19 @@ async fn register_from_subtree(
                         } else if let Some(existing) = store.read().unwrap().get(&reg.session_key) {
                             session_info.label = existing.label.clone();
                         }
-                        let registration_changed = {
+                        {
+                            // Decided and recorded under the db lock, as the hook request does: a
+                            // new registration clears the locator env, and so must never land
+                            // between the hook's env write and its store entry.
+                            let conn = db.lock();
                             let mut entries = store.write().unwrap();
                             let changed = entries.get(&reg.session_key).is_none_or(|info| {
                                 info.pid != reg.pid || info.starttime != session_info.starttime
                             });
                             entries.insert(reg.session_key.clone(), session_info);
-                            changed
-                        };
-                        if registration_changed {
-                            if let Ok(conn) = db.lock() {
+                            if let (true, Ok(conn)) = (changed, &conn) {
                                 let _ = crate::locator::record(
-                                    &conn,
+                                    conn,
                                     &reg.session_key,
                                     "agy",
                                     conv_id,
@@ -2969,25 +2991,6 @@ pub async fn run_register_server_with_listener(
                                 }
                                 match verify_registration_peer(&config_clone, my_uid, &peer, &req) {
                                     Ok(reg) => {
-                                        let registration_changed = store_clone
-                                            .read()
-                                            .unwrap()
-                                            .get(&reg.session_key)
-                                            .is_none_or(|info| {
-                                                info.pid != reg.pid
-                                                    || info.starttime != reg.starttime
-                                            });
-                                        if registration_changed || locator_env.is_some() {
-                                            if let Ok(conn) = db_clone.lock() {
-                                                let _ = crate::locator::record(
-                                                    &conn,
-                                                    &reg.session_key,
-                                                    "agy",
-                                                    &req.conversation_id,
-                                                    locator_env.as_ref(),
-                                                );
-                                            }
-                                        }
                                         let mut session_info = AgySessionInfo::new_with_credentials(
                                             req.conversation_id.clone(),
                                             reg.pid,
@@ -3000,16 +3003,44 @@ pub async fn run_register_server_with_listener(
                                         );
                                         if let Some(ref raw) = raw_label {
                                             session_info = session_info.with_label(Some(raw));
-                                        } else if let Some(existing) =
-                                            store_clone.read().unwrap().get(&reg.session_key)
-                                        {
-                                            session_info.label = existing.label.clone();
                                         }
                                         {
+                                            // The env write and the store entry are one step under
+                                            // the db lock. The proc watcher registers the same
+                                            // process under that lock and clears the env when the
+                                            // entry is new; between the two it would clear this one.
+                                            let conn = db_clone.lock();
                                             let mut store_lock = store_clone.write().unwrap();
+                                            let existing = store_lock.get(&reg.session_key);
+                                            let registration_changed =
+                                                existing.is_none_or(|info| {
+                                                    info.pid != reg.pid
+                                                        || info.starttime != reg.starttime
+                                                });
+                                            if raw_label.is_none() {
+                                                if let Some(existing) = existing {
+                                                    session_info.label = existing.label.clone();
+                                                }
+                                            }
+                                            if let (true, Ok(conn)) = (
+                                                registration_changed || locator_env.is_some(),
+                                                &conn,
+                                            ) {
+                                                let _ = crate::locator::record(
+                                                    conn,
+                                                    &reg.session_key,
+                                                    "agy",
+                                                    &req.conversation_id,
+                                                    locator_env.as_ref(),
+                                                );
+                                            }
                                             store_lock
                                                 .insert(reg.session_key.clone(), session_info);
                                         }
+                                        // Test-only: holds the request open so the proc watcher
+                                        // scans this process right after its registration.
+                                        #[cfg(any(test, feature = "test-hooks"))]
+                                        hook_registration_test_hold::hold().await;
                                         notify_agy_escrow();
                                         stand_down_counts_clone
                                             .write()
