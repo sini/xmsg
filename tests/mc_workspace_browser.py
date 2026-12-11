@@ -673,7 +673,6 @@ def screenshots(browser, origin, fx, out: Path, prefix: str):
                 page.wait_for_timeout(300)
                 page.goto(f"{origin}/#/workspace/agent/{WS1}/{ORCH}")
                 thread = page.locator(".mc-ws-thread")
-                thread.get_by_role("button", name="Show text").first.click()
                 expect(thread).to_contain_text("federation tests")
                 page.evaluate("window.scrollTo(0, 0)")
                 shot(page, f"owner-{scheme}-{size}-working")

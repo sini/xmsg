@@ -12,7 +12,10 @@ import hashlib
 import http.server
 import json
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,7 +23,7 @@ from pathlib import Path
 from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tmjs_web_roster_browser import CANONICAL_CSP, WS_GUID, ws_recv_frame, ws_send_text  # noqa: E402
+from tmjs_web_roster_browser import CANONICAL_CSP, WS_GUID, ws_recv_frame, ws_send_close, ws_send_text  # noqa: E402
 
 NOW_MS = 1795000000000
 NOW = NOW_MS // 1000
@@ -128,6 +131,44 @@ class Fixture:
         # False: the hello withholds `transcript` and `message_body`, as for a grant without them.
         self.body_caps = True
         self.prepared = {}
+        # Text reads: extra history rows, held answers, a code to answer instead, and one rate limit per id.
+        self.extra_history = []
+        self.hold_text = False
+        self.held = []
+        self.text_errors = {}
+        self.rate_limit_once = set()
+
+    def reset_text(self):
+        self.extra_history, self.hold_text, self.held, self.text_errors, self.rate_limit_once = [], False, [], {}, set()
+
+    def release(self, n=None):
+        """Answer the first n held text reads (all when n is None), in the order they were asked."""
+        with self.cond:
+            take = self.held[:n] if n is not None else list(self.held)
+            del self.held[:len(take)]
+        for conn, msg in take:
+            self.answer_text(conn, msg)
+
+    def answer_text(self, conn, msg):
+        mid = msg["message_id"]
+        if mid in self.rate_limit_once or mid in self.text_errors:
+            code = "rate_limited" if mid in self.rate_limit_once else self.text_errors[mid]
+            self.rate_limit_once.discard(mid)
+            ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": code, "fatal": False}))
+        elif msg["type"] == "message_body":
+            text = {"m-fed": "Run the federation tests on this branch. Reply with any failures.",
+                    "m-live": "Rebuild the buildbox closure and report the store path.",
+                    "m-docs": "Review the docs draft before the release notes.",
+                    "m-anon": "Check the release checklist."}.get(mid) or (f"Synthetic text {mid}." if mid.startswith(("m-x", "m-down")) else None)
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "message_body", "re": msg["id"], "node": msg["node"], "message_id": mid,
+                "body": {"created_at": NOW - 600, "text": text, "truncated": False} if text else None}))
+        else:
+            replies = [{"seq": 1, "message_id": "m-fed", "created_at": NOW - 420, "replier_session_id": "build-session",
+                        "text": "Federation tests pass on this branch.", "truncated": False}]
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "transcript", "re": msg["id"], "node": msg["node"], "message_id": mid,
+                "replies": replies if mid == "m-fed" else [], "has_more": False}))
 
     def shell(self) -> bytes:
         return (
@@ -162,21 +203,13 @@ class Fixture:
         elif t == "history":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000, "truncated": False,
-                "items": [{"kind": "exchange", "node": n, "event": e} for n, e in HISTORY]}))
-        elif t == "message_body":
-            text = {"m-fed": "Run the federation tests on this branch. Reply with any failures.",
-                    "m-live": "Rebuild the buildbox closure and report the store path.",
-                    "m-docs": "Review the docs draft before the release notes.",
-                    "m-anon": "Check the release checklist."}.get(msg["message_id"])
-            ws_send_text(conn, json.dumps({
-                "v": 1, "type": "message_body", "re": msg["id"], "node": msg["node"], "message_id": msg["message_id"],
-                "body": {"created_at": NOW - 600, "text": text, "truncated": False} if text else None}))
-        elif t == "transcript":
-            replies = [{"seq": 1, "message_id": "m-fed", "created_at": NOW - 420, "replier_session_id": "build-session",
-                        "text": "Federation tests pass on this branch.", "truncated": False}]
-            ws_send_text(conn, json.dumps({
-                "v": 1, "type": "transcript", "re": msg["id"], "node": msg["node"], "message_id": msg["message_id"],
-                "replies": replies if msg["message_id"] == "m-fed" else [], "has_more": False}))
+                "items": [{"kind": "exchange", "node": n, "event": e} for n, e in HISTORY + self.extra_history]}))
+        elif t in ("message_body", "transcript"):
+            with self.cond:
+                if self.hold_text:
+                    self.held.append((conn, msg))
+                    return
+            self.answer_text(conn, msg)
         elif t == "prepare" and msg["verb"] == "send":
             target = msg["target"]
             self.prepared[msg["request_id"]] = target["endpoint"]
@@ -420,8 +453,8 @@ def cell_empty_states(browser, origin, fx):
         agent_button(page, "release-notes-d4").click()
         expect(page.locator(".mc-timeline [data-empty-state='none']")).to_contain_text("No messages yet")
         page.locator("[data-thread='t:t-docs']").click()
-        # The node marks every send not_recorded; an owner who can fetch text is offered it, not "Metadata only".
-        expect(page.locator(".mc-timeline").get_by_role("button", name="Show text")).to_have_count(1)
+        # The node marks every send not_recorded; an owner who can read text sees it, not "Metadata only".
+        expect(page.locator(".mc-timeline .mc-body").first).to_have_text("Review the docs draft before the release notes.")
         expect(page.locator("[data-metadata-only]")).to_have_count(0)
         agent_button(page, "travel-notes-f9").click()
         expect(page.locator("[data-empty-state='stale']")).to_contain_text("stale since")
@@ -764,7 +797,6 @@ def screenshots(browser, origin, fx, out: Path):
         context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed",
                                   viewport={"width": size[0], "height": size[1]}, color_scheme=scheme)
         try:
-            page.locator(".mc-bubble").first.get_by_role("button", name="Show text").click()
             expect(page.locator(".mc-body").first).to_contain_text("federation tests")
             page.locator("[data-participant]").first.click()
             page.evaluate("window.scrollTo(0, 0)")
@@ -781,7 +813,7 @@ def screenshots(browser, origin, fx, out: Path):
     context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed",
                               viewport={"width": 1440, "height": 1100}, color_scheme="dark")
     try:
-        page.locator(".mc-bubble").first.get_by_role("button", name="Show text").click()
+        expect(page.locator(".mc-body").first).to_contain_text("federation tests")
         page.evaluate("window.scrollTo(0, 0)")
         n = 0
         for step, send in enumerate(live_exchange(fx)):
@@ -878,23 +910,32 @@ def cell_send_not_offered(browser, origin, fx):
         context.close()
 
 
+def reads(fx, start=0, kind=("message_body", "transcript")):
+    return [(f["type"], f["node"], f["message_id"]) for f in fx.frames[start:] if f.get("type") in kind]
+
+
+def wait_for(pred, ms=5000, what="condition"):
+    deadline = time.monotonic() + ms / 1000
+    while time.monotonic() < deadline:
+        if pred():
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
 def cell_text_owner(browser, origin, fx):
-    """An owner reads a send's text from the sender's node (even one marked not_recorded) and a reply's text."""
+    """An owner sees a send's text and a reply's text without a click, each read once from the right node."""
+    before = len(fx.frames)
     context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
     try:
         send = page.locator(".mc-bubble[data-message='msg:m-docs:']")
-        before = len(fx.frames)
-        send.get_by_role("button", name="Show text").click()
         expect(send.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.")
-        asked = [(f["node"], f["message_id"]) for f in fx.frames[before:] if f.get("type") == "message_body"]
-        assert asked == [(WS1, "m-docs")], asked
         page.locator("[data-thread='t:t-fed']").click()
         reply = page.locator(".mc-bubble[data-message='msg:m-fed:1']")
-        before = len(fx.frames)
-        reply.get_by_role("button", name="Show reply").click()
         expect(reply.locator(".mc-body")).to_have_text("Federation tests pass on this branch.")
-        asked = [(f["node"], f["message_id"]) for f in fx.frames[before:] if f.get("type") == "transcript"]
-        assert asked == [(BOX, "m-fed")], asked
+        expect(page.get_by_role("button", name=re.compile("^(Show (text|reply)|Retry)$"))).to_have_count(0)
+        asked = reads(fx, before)
+        assert ("message_body", WS1, "m-docs") in asked and ("transcript", BOX, "m-fed") in asked, asked
         assert not page.errors, page.errors
     finally:
         context.close()
@@ -902,19 +943,195 @@ def cell_text_owner(browser, origin, fx):
 
 def cell_text_sender_node(browser, origin, fx):
     """With no resolvable sender, the text comes from the node that recorded the send, not the first stage's node."""
-    context, page = open_page(browser, origin, fx)
+    context, page = open_page(browser, origin, fx, f"#/conversations/agent/{BOX}/{BUILD}")
     try:
-        # The arrival reaches the receiving node first, so stages[0] is not the sender's node.
+        # The arrival reaches the receiving node first, so stages[0] is not the sender's node: nothing is read yet.
+        before = len(fx.frames)
         fx.push(BOX, {k: v for k, v in event(30, NOW - 3, "arrival", None, BUILD, "m-anon", "not_recorded",
                                              outcome="delivered").items() if v is not None})
+        send = page.locator(".mc-bubble[data-message='msg:m-anon:']")
+        expect(send.locator("[data-text-failure]")).to_have_attribute("data-text-failure", "sender's node not reported")
+        page.wait_for_timeout(1500)
+        assert not [r for r in reads(fx, before) if r[2] == "m-anon"], reads(fx, before)
         fx.push(WS1, {k: v for k, v in event(31, NOW - 4, "message_recorded", None, BUILD, "m-anon", "not_recorded",
                                              outcome="accepted").items() if v is not None})
-        send = page.locator(".mc-bubble[data-message='msg:m-anon:']")
-        before = len(fx.frames)
-        send.get_by_role("button", name="Show text").click()
         expect(send.locator(".mc-body")).to_have_text("Check the release checklist.")
-        asked = [(f["node"], f["message_id"]) for f in fx.frames[before:] if f.get("type") == "message_body"]
-        assert asked == [(WS1, "m-anon")], asked
+        asked = [r for r in reads(fx, before) if r[2] == "m-anon"]
+        assert asked == [("message_body", WS1, "m-anon")], asked
+    finally:
+        context.close()
+
+
+def cell_text_concurrency(browser, origin, fx):
+    """At most three reads are in flight, the newest rows on screen go first, and an answer frees one slot."""
+    fx.extra_history = [(WS1, event(40 + i, NOW - 60 + i, "message_recorded", ORCH, REVIEW, f"m-x{i}", "not_recorded",
+                                    thread_id="t-x", outcome="delivered")) for i in range(1, 7)]
+    fx.hold_text = True
+    before = len(fx.frames)
+    context, page = open_page(browser, origin, fx, viewport={"width": 1440, "height": 2400})
+    try:
+        wait_for(lambda: len(fx.held) >= 3, what="three held reads")
+        page.wait_for_timeout(2500)  # two re-renders: no fourth read while three are held
+        asked = reads(fx, before)
+        assert len(asked) == 3, asked
+        assert [r[2] for r in asked] == ["m-x6", "m-x5", "m-x4"], asked
+        fx.release(1)
+        wait_for(lambda: len(reads(fx, before)) == 4, what="a fourth read after one answer")
+        page.wait_for_timeout(1500)
+        asked = reads(fx, before)
+        assert len(asked) == 4 and asked[3][2] == "m-x3", asked
+        fx.hold_text = False
+        fx.release()
+        expect(page.locator(".mc-bubble[data-message='msg:m-x1:'] .mc-body")).to_have_text("Synthetic text m-x1.", timeout=8000)
+    finally:
+        fx.reset_text()
+        context.close()
+
+
+def cell_text_cached(browser, origin, fx):
+    """A row is read once: re-renders and moving between conversations reuse the cache."""
+    before = len(fx.frames)
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
+    try:
+        body = page.locator(".mc-bubble[data-message='msg:m-docs:'] .mc-body")
+        expect(body).to_have_text("Review the docs draft before the release notes.")
+        page.wait_for_timeout(2500)
+        assert reads(fx, before) == [("message_body", WS1, "m-docs")], f"re-read across re-renders: {reads(fx, before)[:6]}"
+        page.locator("[data-thread='t:t-fed']").click()
+        expect(page.locator(".mc-bubble[data-message='msg:m-fed:1'] .mc-body")).to_have_text("Federation tests pass on this branch.")
+        page.locator("[data-thread='t:t-docs']").click()
+        expect(body).to_have_text("Review the docs draft before the release notes.")
+        page.wait_for_timeout(2500)
+        asked = reads(fx, before)
+        for r in set(asked):
+            assert asked.count(r) == 1, f"{r} read {asked.count(r)} times: {asked}"
+    finally:
+        context.close()
+
+
+def cell_text_rate_limited(browser, origin, fx):
+    """A rate-limited read waits without a failure line, every read backs off, then the text arrives."""
+    fx.rate_limit_once = {"m-docs"}
+    before = len(fx.frames)
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
+    try:
+        send = page.locator(".mc-bubble[data-message='msg:m-docs:']")
+        wait_for(lambda: [r for r in reads(fx, before) if r[2] == "m-docs"], what="the first read")
+        page.wait_for_timeout(3000)
+        expect(send).to_have_attribute("data-text-state", "waiting")
+        expect(send.locator("[data-text-failure]")).to_have_count(0)
+        assert "rate" not in send.inner_text(), send.inner_text()
+        assert len([r for r in reads(fx, before) if r[2] == "m-docs"]) == 1, reads(fx, before)
+        expect(send.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=20000)
+    finally:
+        fx.reset_text()
+        context.close()
+
+
+def cell_text_grant_change(browser, origin, fx):
+    """A revocation clears the text and reads nothing on that connection; a scope change drops a read in flight."""
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
+    try:
+        send = page.locator(".mc-bubble[data-message='msg:m-docs:']")
+        expect(send.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.")
+        before = len(fx.frames)
+        ws_send_text(fx.conns[-1], json.dumps({"v": 1, "type": "error", "code": "revoked", "fatal": False}))
+        expect(send.locator(".mc-body")).not_to_have_text("Review the docs draft before the release notes.")
+        page.wait_for_timeout(2500)
+        assert not reads(fx, before), reads(fx, before)
+        # Positive arm: a new connection whose hello admits the grant reads the text again.
+        conns = len(fx.conns)
+        ws_send_close(fx.conns[-1], 4401, "lease expired")
+        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="a reconnect")
+        expect(send.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=15000)
+    finally:
+        context.close()
+    fx.hold_text = True
+    before = len(fx.frames)
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
+    try:
+        wait_for(lambda: any(m["message_id"] == "m-docs" for _, m in fx.held), what="a held read")
+        conns = len(fx.conns)
+        ws_send_text(fx.conns[-1], json.dumps({"v": 1, "type": "gap", "sub": "fleet", "reset": True,
+                                               "reason": "scope_changed", "unknown_loss": False}))
+        fx.hold_text = False
+        fx.release()  # the late answer belongs to the old scope
+        page.wait_for_timeout(800)
+        assert len(fx.conns) == conns and not page.errors, "the gap did not apply on the open connection"
+        after_gap = len(fx.frames)
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "snapshot", "sub": "fleet", "part": 0, "final": True, "stream_epoch": "e2",
+            "cursor": "fleet_c2", "server_at": NOW_MS + 200, "truncated": False, "nodes": nodes()}))
+        send = page.locator(".mc-bubble[data-message='msg:m-docs:']")
+        expect(send.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=8000)
+        again = [r for r in reads(fx, after_gap) if r[2] == "m-docs"]
+        assert again == [("message_body", WS1, "m-docs")], f"no fresh read after the scope change: {reads(fx, before)}"
+    finally:
+        fx.reset_text()
+        context.close()
+
+
+def cell_text_reasons(browser, origin, fx):
+    """Unreadable text says why on one muted line; only a transient failure offers Retry."""
+    fx.extra_history = [
+        (WS1, event(50, NOW - 50, "message_recorded", ORCH, REVIEW, "m-gone", "not_recorded", thread_id="t-r", outcome="delivered")),
+        (WS1, event(51, NOW - 49, "message_recorded", ORCH, REVIEW, "m-deny", "not_recorded", thread_id="t-r", outcome="delivered")),
+        (WS1, event(52, NOW - 48, "message_recorded", ORCH, REVIEW, "m-down", "not_recorded", thread_id="t-r", outcome="delivered")),
+    ]
+    fx.text_errors = {"m-deny": "forbidden", "m-down": "unavailable"}
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-r")
+    try:
+        row = lambda mid: page.locator(f".mc-bubble[data-message='msg:{mid}:']")  # noqa: E731
+        for mid, why, retry in (("m-gone", "text not retained", 0), ("m-deny", "not permitted", 0),
+                                ("m-down", "node unreachable", 1)):
+            line = row(mid).locator("[data-text-failure]")
+            expect(line).to_have_attribute("data-text-failure", why)
+            expect(line).to_have_class(re.compile(r"\bmc-body-meta\b"))
+            expect(row(mid).locator("[data-text-retry]")).to_have_count(retry)
+        # A stale node is not read until asked; Retry reads it.
+        page.locator(".mc-convo-rail [data-agent]").filter(has_text="travel-notes-f9").click()
+        travel = page.locator(".mc-bubble[data-message='msg:m-travel:']")
+        expect(travel.locator("[data-text-failure]")).to_have_attribute("data-text-failure", "node unreachable")
+        assert not [r for r in reads(fx) if r[2] == "m-travel"], "a stale node was read without Retry"
+        fx.text_errors = {}
+        travel.locator("[data-text-retry]").click()
+        expect(travel.locator("[data-text-failure]")).to_have_attribute("data-text-failure", "text not retained")
+        page.locator("[data-thread='t:t-r']").click()
+        row("m-down").locator("[data-text-retry]").click()
+        expect(row("m-down").locator(".mc-body")).to_have_text("Synthetic text m-down.")
+    finally:
+        fx.reset_text()
+        context.close()
+
+
+def cell_text_selection(browser, origin, fx):
+    """Loaded text keeps its place and the reader's selection through the once-a-second re-render."""
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed", viewport={"width": 1440, "height": 1100})
+    try:
+        body = page.locator(".mc-bubble[data-message='msg:m-fed:'] .mc-body")
+        reply = page.locator(".mc-bubble[data-message='msg:m-fed:1'] .mc-body")
+        expect(body).to_contain_text("federation tests")
+        expect(reply).to_contain_text("Federation tests pass")
+        box = body.bounding_box()
+        page.evaluate("""() => {
+          const t = document.querySelector(".mc-bubble[data-message='msg:m-fed:'] .mc-body").firstChild;
+          getSelection().setBaseAndExtent(t, 4, t, 27);
+        }""")
+        page.wait_for_timeout(2500)
+        assert page.evaluate("getSelection().toString()") == "the federation tests on", page.evaluate("getSelection().toString()")
+        assert body.bounding_box() == box, (box, body.bounding_box())
+        page.evaluate("getSelection().removeAllRanges()")
+        rb = reply.bounding_box()
+        page.mouse.move(box["x"] + 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=4)
+        page.wait_for_timeout(1200)
+        page.mouse.move(rb["x"] + rb["width"] / 2, rb["y"] + rb["height"] / 2, steps=6)
+        page.wait_for_timeout(1200)
+        page.mouse.up()
+        page.wait_for_timeout(1200)
+        sel = page.evaluate("getSelection().toString()")
+        assert "federation tests on this branch" in sel and "Federation tests pass" in sel, f"selection lost: {sel!r}"
     finally:
         context.close()
 
@@ -971,11 +1188,92 @@ CELLS = [
     ("send: a refusal is rendered", cell_send_refused),
     ("send: a viewer gets no composer", cell_send_viewer),
     ("send: no server capability, or not a conversation, keeps it read-only", cell_send_not_offered),
-    ("text: an owner reads a send's text and a reply's text", cell_text_owner),
+    ("text: an owner sees a send's text and a reply's text without a click", cell_text_owner),
     ("text: a send's text comes from the recording node", cell_text_sender_node),
+    ("text: at most three reads in flight, newest on screen first", cell_text_concurrency),
+    ("text: a cached row is not read again", cell_text_cached),
+    ("text: a rate-limited read backs off and waits, never a failure", cell_text_rate_limited),
+    ("text: a grant change clears text and reads nothing until admitted", cell_text_grant_change),
+    ("text: unreadable text gives its reason; Retry only when transient", cell_text_reasons),
+    ("text: loaded text keeps its place and the selection across re-renders", cell_text_selection),
     ("text: without the capabilities, none is offered", cell_text_withheld),
     ("text: a viewer is offered none", cell_text_viewer),
 ]
+
+
+REPO = Path(__file__).resolve().parent.parent
+
+# (mutant, cell it must fail, file relative to web/mc-roster/src, exact text, replacement)
+MUTANTS = [
+    ("click-to-load", "text: an owner sees a send's text and a reply's text without a click", "conversations.ts",
+     "      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId });\n", ""),
+    ("no-concurrency-cap", "text: at most three reads in flight, newest on screen first", "main.ts",
+     "const TEXT_IN_FLIGHT = 3;", "const TEXT_IN_FLIGHT = 99;"),
+    ("oldest-first", "text: at most three reads in flight, newest on screen first", "main.ts",
+     "querySelectorAll<HTMLElement>(\"[data-text-want]\")).reverse();", "querySelectorAll<HTMLElement>(\"[data-text-want]\"));"),
+    ("refetch-cached", "text: a cached row is not read again", "conversations.ts",
+     "    if (texts.length) {\n",
+     "    if (texts.length) {\n      Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId });\n"),
+    ("rate-limit-as-failure", "text: a rate-limited read backs off and waits, never a failure", "main.ts",
+     "            // A rate-limited read is not a failure: the row waits, and every read waits for the backoff.\n"
+     "            if (msg.code === \"rate_limited\") {",
+     "            if (msg.code === \"rate_limited_never\") {"),
+    ("no-backoff", "text: a rate-limited read backs off and waits, never a failure", "main.ts",
+     "const TEXT_BACKOFF_MS = 15_000;", "const TEXT_BACKOFF_MS = 0;"),
+    ("revoke-refetches", "text: a grant change clears text and reads nothing until admitted", "main.ts",
+     "    this.store.clearGrantScoped();\n    this.textHalted = true;\n", "    this.store.clearGrantScoped();\n"),
+    ("scope-keeps-late-read", "text: a grant change clears text and reads nothing until admitted", "main.ts",
+     "          // The store dropped the text read under the old scope; reads in flight are abandoned with it.\n"
+     "          this.pendingMessageBodies.clear();\n", ""),
+    ("vague-reason", "text: unreadable text gives its reason; Retry only when transient", "conversations.ts",
+     "    return { why: \"not permitted\", transient: false };", "    return { why: \"text unavailable\", transient: true };"),
+    ("read-stale-node", "text: unreadable text gives its reason; Retry only when transient", "conversations.ts",
+     "    const unreachable = !st && nv !== undefined && nodeIsStale(store, nv);",
+     "    const unreachable = false;"),
+    ("selection-dropped", "text: loaded text keeps its place and the selection across re-renders", "render.ts",
+     "    textSelection?.();\n", ""),
+    ("tick-during-drag", "text: loaded text keeps its place and the selection across re-renders", "main.ts",
+     "      if (!this.pointerDown) this.renderNow();", "      this.renderNow();"),
+    ("read-guessed-node", "text: a send's text comes from the recording node", "conversations.ts",
+     "(!st && !unreachable && !guessed)", "(!st && !unreachable)"),
+]
+
+
+def build_mutant(name, fname, find, replace, workdir: Path) -> Path:
+    # copyfile, not copy2: under Nix the source is a read-only store path.
+    shutil.copytree(REPO / "web/mc-roster/src", workdir / "src", copy_function=shutil.copyfile)
+    target = workdir / "src" / fname
+    src = target.read_text()
+    if src.count(find) != 1:
+        raise SystemExit(f"mutant {name}: anchor found {src.count(find)} times in {fname}")
+    target.write_text(src.replace(find, replace))
+    out = workdir / "assets"
+    out.mkdir()
+    subprocess.run(["esbuild", str(workdir / "src/main.ts"), "--bundle", "--format=esm", "--target=es2022",
+                    "--minify", f"--outfile={out / 'mc-roster.mutant.js'}"], check=True, stderr=subprocess.DEVNULL)
+    shutil.copyfile(next((REPO / "assets/mc-roster").glob("*.css")), out / "mc-roster.mutant.css")
+    return out
+
+
+def run_cells(browser, assets, names):
+    fx = Fixture(assets)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(fx))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{srv.server_port}"
+    failed = []
+    try:
+        for name, cell in CELLS:
+            if names is not None and name not in names:
+                continue
+            try:
+                cell(browser, origin, fx)
+                print(f"PASS {name}", flush=True)
+            except Exception as err:  # each cell reports on its own, so a RED run names every failure
+                failed.append(name)
+                print(f"FAIL {name}: {(str(err) or repr(err)).splitlines()[0][:300]}", flush=True)
+    finally:
+        srv.shutdown()
+    return failed, fx, origin
 
 
 def main():
@@ -983,7 +1281,25 @@ def main():
     parser.add_argument("--chromium", required=True)
     parser.add_argument("--assets-dir", type=Path, required=True)
     parser.add_argument("--screenshots", type=Path)
+    parser.add_argument("--mutants", action="store_true", help="build each mutant of web/mc-roster and expect its cell to fail")
+    parser.add_argument("--cells", help="comma-separated cell-name prefixes")
     args = parser.parse_args()
+    if args.mutants:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=args.chromium,
+                                        args=["--no-sandbox", "--no-zygote", "--disable-dev-shm-usage", "--disable-gpu"])
+            survived = []
+            try:
+                for name, cell, fname, find, replace in MUTANTS:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        failed, _, _ = run_cells(browser, build_mutant(name, fname, find, replace, Path(tmp)), {cell})
+                    print(f"MUTANT {name} -> {cell}: {'RED' if failed else 'SURVIVED'}", flush=True)
+                    if not failed:
+                        survived.append(name)
+            finally:
+                browser.close()
+        print(f"mutants: {len(MUTANTS) - len(survived)}/{len(MUTANTS)} red", flush=True)
+        sys.exit(1 if survived else 0)
     fx = Fixture(args.assets_dir)
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(fx))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -995,6 +1311,8 @@ def main():
                                         args=["--no-sandbox", "--no-zygote", "--disable-dev-shm-usage", "--disable-gpu"])
             try:
                 for name, cell in CELLS:
+                    if args.cells and not any(name.startswith(c) for c in args.cells.split(",")):
+                        continue
                     try:
                         cell(browser, origin, fx)
                         print(f"PASS {name}")

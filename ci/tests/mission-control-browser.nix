@@ -44,6 +44,9 @@
               python3 tests/mc_conversations_browser.py \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-conversations-browser.log"
+              python3 tests/mc_conversations_browser.py --mutants \
+                --assets-dir assets/mc-roster \
+                --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-conversations-mutants.log"
               python3 tests/mc_workspace_browser.py \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-workspace-browser.log"

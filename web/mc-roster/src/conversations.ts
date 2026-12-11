@@ -141,6 +141,16 @@ export function deliveryOf(row: ChannelMessageRow, all: readonly ChannelMessageR
   return { state: "sent", detail: "no delivery report yet" };
 }
 
+/** Why a row's text cannot be shown, and whether trying again can help. No code: the node answered with none. */
+export function textFailure(code?: string): { why: string; transient: boolean } {
+  if (code === undefined) return { why: "text not retained", transient: false };
+  if (code === "forbidden" || code === "not_found_or_denied" || code === "capability_unavailable") {
+    return { why: "not permitted", transient: false };
+  }
+  if (code === "unavailable") return { why: "node unreachable", transient: true };
+  return { why: `text unavailable (${code})`, transient: true };
+}
+
 export function nodeOf(store: RosterStore, id?: string): string | null {
   if (!id) return null;
   const at = id.lastIndexOf("@");
@@ -468,6 +478,8 @@ export class ConversationsView {
     opts: { requests?: boolean; emptyText?: string } = {},
   ): HTMLElement {
     const box = el("div", "mc-timeline");
+    // An open conversation's text is read in full; the all-conversations timeline reads what is on screen.
+    if (cb.selection) box.dataset.textAll = "";
     if (agent && opts.requests !== false) {
       const req = [...store.attention.values()].filter((i) => i.node === agent.node && i.endpoint === agent.id &&
         (i.kind === "blocked_input" || i.kind === "blocked_permission"));
@@ -534,24 +546,16 @@ export class ConversationsView {
     return b;
   }
 
-  /** A send's text lives at the sender's node; the node marks every send `not_recorded`, so offer it whenever allowed. */
+  /** A send's text lives at the sender's node; the node marks every send `not_recorded`, so it is read whenever allowed. */
   private renderSendText(store: RosterStore, row: ChannelMessageRow, li: HTMLElement, fromNode: string | null, cb: ConversationCallbacks): void {
-    const node = fromNode ?? row.stages.find((s) => s.kind === "message_recorded")?.node ?? row.stages[0]?.node;
-    const canFetch = !cb.viewer && !!cb.onLoadMessageBody && store.capabilities.includes("message_body") && !!node && !!row.message_id;
-    const st = canFetch ? store.messageBodies.get(transcriptKey(node!, row.message_id!)) : undefined;
-    if (st?.body) {
-      li.appendChild(el("p", "mc-body", st.body.text));
-    } else if (st?.loading) {
-      li.appendChild(el("p", "mc-body mc-body-meta", "Loading text…"));
-    } else if (st) {
-      li.appendChild(el("p", "mc-body mc-body-meta", st.error ? `Text unavailable (${st.error})` : "Text purged or unavailable"));
-    } else if (canFetch) {
-      const btn = el("button", "mc-btn mc-btn-small", "Show text");
-      btn.type = "button";
-      btn.title = `Fetch the text from ${node}. The request is audited; Mission Control does not store it.`;
-      const messageId = row.message_id!;
-      btn.addEventListener("click", () => cb.onLoadMessageBody?.(node!, messageId));
-      li.appendChild(btn);
+    const known = fromNode ?? row.stages.find((s) => s.kind === "message_recorded")?.node;
+    const node = known ?? row.stages[0]?.node;
+    if (!cb.viewer && cb.onLoadMessageBody && store.capabilities.includes("message_body") && node && row.message_id) {
+      const messageId = row.message_id;
+      const st = store.messageBodies.get(transcriptKey(node, messageId));
+      // Only the sender's node holds the text: a guessed node is read on Retry, never on its own.
+      this.renderFetched(store, li, "body", node, messageId, st, st?.body ? [st.body] : [],
+        () => cb.onLoadMessageBody?.(node, messageId), known === undefined);
     } else if (row.available === "not_recorded") {
       const m = el("p", "mc-body mc-body-meta", "Metadata only: text not recorded");
       m.dataset.metadataOnly = "";
@@ -569,24 +573,48 @@ export class ConversationsView {
       li.appendChild(el("p", "mc-body mc-body-meta", "Text retained at its node; not shown here"));
       return;
     }
-    const st = store.transcripts.get(transcriptKey(node, row.message_id));
-    if (st?.loading) {
-      li.appendChild(el("p", "mc-body mc-body-meta", "Loading reply…"));
-    } else if (st?.replies && !st.error) {
-      // The transcript holds every reply to the message; this row is one of them.
-      const mine = st.replies.filter((r) => r.seq === row.reply_id);
-      const shown = mine.length ? mine : st.replies;
-      if (shown.length === 0) li.appendChild(el("p", "mc-body mc-body-meta", "Reply text purged or unavailable"));
-      for (const r of shown) li.appendChild(el("p", "mc-body", r.text + (r.truncated ? " (truncated)" : "")));
-    } else {
-      if (st?.error) li.appendChild(el("p", "mc-body mc-body-meta", `Reply unavailable (${st.error})`));
-      const btn = el("button", "mc-btn mc-btn-small", "Show reply");
-      btn.type = "button";
-      btn.title = `Fetch the reply from ${node}. The request is audited; Mission Control does not store it.`;
-      const messageId = row.message_id;
-      btn.addEventListener("click", () => cb.onLoadTranscript?.(node, messageId));
-      li.appendChild(btn);
+    const messageId = row.message_id;
+    const st = store.transcripts.get(transcriptKey(node, messageId));
+    // The transcript holds every reply to the message; this row is one of them.
+    const mine = st?.replies?.filter((r) => r.seq === row.reply_id) ?? [];
+    this.renderFetched(store, li, "reply", node, messageId, st, mine.length ? mine : st?.replies ?? [],
+      () => cb.onLoadTranscript?.(node, messageId), false);
+  }
+
+  /**
+   * A row's text without a click: the text, one muted line while it loads, or the honest reason it
+   * cannot be read. The client reads rows marked `data-text-want`; a stale node is not read until Retry.
+   */
+  private renderFetched(
+    store: RosterStore, li: HTMLElement, kind: "body" | "reply", node: string, messageId: string,
+    st: { loading: boolean; error?: string } | undefined, texts: { text: string; truncated: boolean }[], retry: () => void,
+    guessed: boolean,
+  ): void {
+    li.dataset.textState = texts.length ? "text" : st?.loading ? "loading" : st ? "failed" : "waiting";
+    if (texts.length) {
+      for (const t of texts) li.appendChild(el("p", "mc-body", t.text + (t.truncated ? " (truncated)" : "")));
+      return;
     }
+    const nv = store.nodes.get(node);
+    const unreachable = !st && nv !== undefined && nodeIsStale(store, nv);
+    if (st?.loading || (!st && !unreachable && !guessed)) {
+      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId });
+      li.appendChild(el("p", "mc-body mc-body-meta", "Loading text…"));
+      return;
+    }
+    const failure = st ? textFailure(st.error)
+      : { why: unreachable ? "node unreachable" : "sender's node not reported", transient: true };
+    const line = el("p", "mc-body mc-body-meta", failure.why);
+    line.dataset.textFailure = failure.why;
+    if (failure.transient) {
+      const btn = el("button", "mc-btn mc-btn-small", "Retry");
+      btn.type = "button";
+      btn.dataset.textRetry = "";
+      btn.title = `Read the text from ${node} again. The request is audited; Mission Control does not store it.`;
+      btn.addEventListener("click", retry);
+      line.append(" ", btn);
+    }
+    li.appendChild(line);
   }
 
   private renderBubble(
