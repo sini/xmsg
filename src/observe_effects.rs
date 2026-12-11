@@ -37,6 +37,7 @@ pub(crate) struct Message {
     peer: Option<String>,
     outbound_outcome: Option<String>,
     has_outbound: bool,
+    has_body: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -304,7 +305,12 @@ impl Message {
             message_id: Some(self.id.clone()),
             thread_id: (!self.thread.is_empty()).then(|| self.thread.clone()),
             outcome: Some(self.outcome.clone()),
-            body_availability: "not_recorded".into(),
+            body_availability: if self.has_body {
+                "retained_at_capture"
+            } else {
+                "not_recorded"
+            }
+            .into(),
             ..Default::default()
         }
     }
@@ -594,14 +600,14 @@ pub(crate) fn message_before(conn: &Connection, id: &str) -> Option<Option<Messa
 
 fn read_message(conn: &Connection, id: &str) -> rusqlite::Result<Option<Message>> {
     conn.query_row(
-        "SELECT m.id,m.created_at,CASE WHEN m.recipient_harness IN ('fed','system') OR o.id IS NOT NULL THEN '' ELSE m.session_id END,m.recipient_harness,m.return_session_id,m.return_host,m.thread_id,m.outcome,CASE WHEN o.resolved!=0 THEN o.target_ref ELSE NULL END,o.peer,o.outcome,o.id IS NOT NULL FROM messages m LEFT JOIN outbound o ON o.id=m.id WHERE m.id=?1",
+        "SELECT m.id,m.created_at,CASE WHEN m.recipient_harness IN ('fed','system') OR o.id IS NOT NULL THEN '' ELSE m.session_id END,m.recipient_harness,m.return_session_id,m.return_host,m.thread_id,m.outcome,CASE WHEN o.resolved!=0 THEN o.target_ref ELSE NULL END,o.peer,o.outcome,o.id IS NOT NULL,EXISTS(SELECT 1 FROM message_bodies b WHERE b.message_id=m.id) FROM messages m LEFT JOIN outbound o ON o.id=m.id WHERE m.id=?1",
         [id],
         |row| Ok(Message {
             id: row.get(0)?, created_at: row.get(1)?, recipient: row.get(2)?,
             recipient_harness: row.get(3)?, return_session: row.get(4)?,
             return_host: row.get(5)?, thread: row.get(6)?, outcome: row.get(7)?,
             remote_target: row.get(8)?, peer: row.get(9)?, outbound_outcome: row.get(10)?,
-            has_outbound: row.get(11)?,
+            has_outbound: row.get(11)?, has_body: row.get(12)?,
         }),
     ).optional()
 }
@@ -833,6 +839,94 @@ mod tests {
             thread_id: id.into(),
             return_host: None,
         }
+    }
+
+    fn send_body_label(captured: bool) -> String {
+        let (conn, sink) = fixture();
+        crate::message_body::install(&conn, captured.then_some(3600)).unwrap();
+        let tx = Transaction {
+            transaction: conn.unchecked_transaction().unwrap(),
+            capture: batch(&conn, &sink),
+            connection: &conn,
+        };
+        storage::insert_message(&tx, &message("send-body", "pending")).unwrap();
+        if captured {
+            tx.execute(
+                "INSERT INTO message_bodies VALUES ('send-body',1,'BODY_CANARY',0)",
+                [],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "message_recorded");
+        assert!(!serde_json::to_string(&*events)
+            .unwrap()
+            .contains("BODY_CANARY"));
+        events[0].body_availability.clone()
+    }
+
+    #[test]
+    fn body_label_captured_send() {
+        let actual = send_body_label(true);
+        eprintln!("capture-on send: {actual}");
+        assert_eq!(actual, "retained_at_capture");
+    }
+
+    #[test]
+    fn body_label_uncaptured_send() {
+        let actual = send_body_label(false);
+        eprintln!("capture-off send: {actual}");
+        assert_eq!(actual, "not_recorded");
+    }
+
+    #[test]
+    fn body_label_local_send_updates_after_recipient_resolution() {
+        let (conn, sink) = fixture();
+        crate::message_body::install(&conn, Some(3600)).unwrap();
+        let mut record = message("local-send", "pending");
+        record.session_id.clear();
+        record.recipient_harness.clear();
+        settle_operation(batch(&conn, &sink), &conn, || {
+            storage::insert_message(&conn, &record).unwrap();
+        });
+        let tx = Transaction {
+            transaction: conn.unchecked_transaction().unwrap(),
+            capture: batch(&conn, &sink),
+            connection: &conn,
+        };
+        storage::record_message_recipient(&tx, "local-send", "recipient", "claude").unwrap();
+        tx.execute(
+            "INSERT INTO message_bodies VALUES ('local-send',1,'BODY_CANARY',0)",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, "message_recorded");
+        assert_eq!(events[0].body_availability, "not_recorded");
+        assert_eq!(events[1].kind, "recipient_resolved");
+        assert_eq!(events[1].body_availability, "retained_at_capture");
+    }
+
+    #[test]
+    fn body_label_retained_reply() {
+        let (conn, sink) = fixture();
+        storage::insert_message(&conn, &message("parent", "delivered")).unwrap();
+        let tx = Transaction {
+            transaction: conn.unchecked_transaction().unwrap(),
+            capture: batch(&conn, &sink),
+            connection: &conn,
+        };
+        storage::insert_reply(&tx, "parent", "sender", "BODY_CANARY", None, None).unwrap();
+        tx.commit().unwrap();
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, "reply_recorded");
+        eprintln!("reply positive control: {}", events[0].body_availability);
+        assert_eq!(events[0].body_availability, "retained_at_capture");
     }
 
     #[test]
