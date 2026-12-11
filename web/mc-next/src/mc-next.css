@@ -68,6 +68,19 @@ a { color: var(--accent); }
 .mc-composer textarea { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0.4rem 0.5rem; resize: vertical; }
 .mc-note { margin: 0.25rem 0 0; font-size: 0.75rem; }
 .mc-muted { color: var(--muted); }
+.mc-needs { grid-column: 2; justify-self: start; font-size: 0.72rem; font-weight: 600; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 0.4rem; }
+.mc-req-summary { margin: 0 0 0.5rem; font-size: 0.85rem; color: var(--muted); }
+.mc-req-summary summary { cursor: pointer; }
+.mc-req-summary p { margin: 0.25rem 0 0; }
+.mc-requests { padding: 0.5rem 1rem; border-bottom: 1px solid var(--line); background: var(--panel); }
+.mc-req { max-width: 52rem; margin: 0 auto 0.4rem; padding: 0.5rem 0.75rem; border: 1px solid var(--warn); border-left-width: 4px; border-radius: 8px; background: var(--bg); }
+.mc-req-expired, .mc-req-waiting { border-color: var(--line); }
+.mc-req-head { margin: 0; }
+.mc-req-actions { display: flex; gap: 0.5rem; margin-top: 0.4rem; }
+.mc-req-actions .mc-btn { font-size: 0.95rem; padding: 0.35rem 0.9rem; min-height: 2.25rem; }
+.mc-btn-go { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.mc-btn:disabled { opacity: 0.55; cursor: default; }
+.mc-req-state, .mc-req-note { margin: 0.35rem 0 0; font-size: 0.85rem; }
 .mc-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 @media (max-width: 47.99rem) {
   .mc-body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
