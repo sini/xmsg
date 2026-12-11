@@ -588,6 +588,105 @@ def cell_honest_emptiness(browser, origin, fx):
             context.close()
 
 
+def cell_return_point(browser, origin, fx):
+    """Landing with no link returns an owner to the conversation they last had open, on desktop and phone."""
+    for viewport in ({"width": 1440, "height": 900}, {"width": 390, "height": 844}):
+        context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{BUILD}", viewport=viewport)
+        try:
+            pane_is(page, BOX, BUILD)
+            page.goto(f"{origin}/", wait_until="domcontentloaded")
+            pane_is(page, BOX, BUILD)
+            expect(page.locator("[data-mc-view='workspace']")).to_have_attribute("aria-pressed", "true")
+            expect(page.locator(".mc-ws-pane [data-source='xmsg']")).to_be_visible()
+            assert f"#/workspace/agent/{BOX}/" in page.url, page.url
+        finally:
+            context.close()
+    # A browser with no memory keeps the default view; a remembered session the grant no longer shows is not opened.
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        page.goto(f"{origin}/", wait_until="domcontentloaded")
+        page.wait_for_selector("[data-mc-conversations]", timeout=8000)
+        page.evaluate(f"localStorage.setItem('mc.workspace.lastSession', '#/workspace/agent/{BOX}/gone%40{BOX}')")
+        page.goto(f"{origin}/?again", wait_until="domcontentloaded")
+        expect(page.locator("[data-mc-view='workspace']")).to_have_attribute("aria-pressed", "true")
+        expect(page.locator(".mc-ws-pane [data-empty-state]")).to_have_attribute("data-empty-state", "none")
+    finally:
+        context.close()
+
+
+def cell_host_switch_keeps_selection(browser, origin, fx):
+    """Switching host never drops the selected session, from the keyboard or on a phone."""
+    context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}")
+    try:
+        host = page.locator(".mc-ws-host[data-workspace='workstation']")
+        host.focus()
+        page.keyboard.press("Enter")
+        expect(host).to_have_attribute("aria-pressed", "true")
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(4)
+        pane_is(page, BOX, OPS)
+        page.locator("[data-mc-view='conversations']").click()
+        page.locator("[data-mc-view='workspace']").click()
+        pane_is(page, BOX, OPS)
+        expect(host).to_have_attribute("aria-pressed", "true")
+    finally:
+        context.close()
+    context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}", viewport={"width": 390, "height": 844}, has_touch=True)
+    try:
+        page.locator("[data-ws-back]").tap()
+        page.locator(".mc-ws-host[data-workspace='workstation']").tap()
+        assert f"#/workspace/agent/{BOX}/" in page.url, page.url
+        # The selected session stays one tap away under Other sessions, still marked current.
+        current = page.locator(f"[data-others] [data-ws-agent='{key(BOX, OPS)}']")
+        expect(current).to_have_attribute("aria-current", "true")
+        current.tap()
+        pane_is(page, BOX, OPS)
+    finally:
+        context.close()
+
+
+def cell_request_one_hop(browser, origin, fx):
+    """A verified request opens in its session's conversation in one hop, and is decided through Requests."""
+    with executor(DECIDABLE):
+        context = browser.new_context()
+        page = context.new_page()
+        try:
+            page.goto(f"{origin}/#/requests", wait_until="domcontentloaded")
+            row = page.locator(f"[data-executor-request='{OPS_DECISION}']")
+            expect(row).to_be_visible(timeout=8000)
+            row.locator("[data-open-conversation]").click()
+            expect(page.locator("[data-mc-view='workspace']")).to_have_attribute("aria-pressed", "true")
+            pane_is(page, BOX, OPS)
+            expect(page.locator(".mc-ws-pane [data-source='xmsg']")).to_be_visible()
+            cta = page.locator(".mc-ws-pane [data-request-cta='decide']")
+            cta.focus()
+            page.keyboard.press("Enter")
+            expect(row).to_have_class(re.compile(r"\bmc-request-selected\b"))
+            page.wait_for_timeout(1200)
+            assert page.evaluate("document.activeElement.dataset.decideAction") == "approve"
+            before = len(fx.frames)
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(500)
+            decided = [f for f in fx.frames[before:] if f.get("type") == "prepare" and f.get("verb") == "decide"]
+            assert decided and "ops-session" in json.dumps(decided[0]), fx.frames[before:]
+            # A blocked session reported by attention opens the same way.
+            page.goto(f"{origin}/#/requests", wait_until="domcontentloaded")
+            page.locator("[data-request-id='att-ops'] [data-open-conversation]").click()
+            pane_is(page, BOX, OPS)
+        finally:
+            context.close()
+        context = browser.new_context(viewport={"width": 390, "height": 844})
+        page = context.new_page()
+        try:
+            page.goto(f"{origin}/#/requests", wait_until="domcontentloaded")
+            page.locator(f"[data-executor-request='{OPS_DECISION}'] [data-open-conversation]").click()
+            pane_is(page, BOX, OPS)
+            expect(page.locator(".mc-ws-pane")).to_be_visible()
+            expect(page.locator("[data-ws-back]")).to_be_visible()
+        finally:
+            context.close()
+
+
 def cell_first_message(browser, origin, fx):
     """Tablet landscape: the status and context blocks leave the first message high on the screen."""
     context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}", viewport={"width": 1180, "height": 820})
@@ -708,6 +807,9 @@ CELLS = [
     ("phone: one pane with a way back to every session", cell_phone),
     ("phone back: keeps filters and selection, clear in one tap", cell_phone_back_keeps_filters),
     ("honest emptiness: no verified requests vs nobody waiting", cell_honest_emptiness),
+    ("return point: landing opens the last conversation", cell_return_point),
+    ("host switching keeps the selected session", cell_host_switch_keeps_selection),
+    ("a verified request opens in its conversation in one hop", cell_request_one_hop),
     ("tablet landscape: the first message is high on screen", cell_first_message),
 ]
 

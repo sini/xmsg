@@ -1149,6 +1149,19 @@ export class RosterRenderer {
     return panel;
   }
 
+  /** One hop from a request to its session's conversation in the Workspace; deciding stays here. */
+  private conversationLink(node: string, selection: TreeSelection, cb: RenderCallbacks, key: string[]): HTMLButtonElement {
+    const button = el("button", "mc-btn mc-btn-small", "Open conversation");
+    button.type = "button";
+    button.dataset.openConversation = JSON.stringify(key);
+    button.addEventListener("click", () => {
+      cb.onSelectTree(node, selection);
+      this.view = "workspace";
+      cb.onSelectView("workspace");
+    });
+    return button;
+  }
+
   private sessionLink(
     node: string, selection: TreeSelection, cb: RenderCallbacks, key: string[], label = "Session detail",
   ): HTMLButtonElement {
@@ -1183,6 +1196,9 @@ export class RosterRenderer {
         const node = store.nodes.get(item.node);
         if (advertisedEndpoint(store, item.node, item.endpoint)) {
           row.appendChild(this.sessionLink(item.node, endpointSelection(item.node, item.endpoint), cb, ["attention", item.id]));
+          if (!this.viewer) {
+            row.appendChild(this.conversationLink(item.node, endpointSelection(item.node, item.endpoint), cb, ["attention", item.id]));
+          }
         }
         if (node && node.status !== "removed_retained") {
           const detail = el("button", "mc-btn mc-btn-small", "Node detail");
@@ -1259,6 +1275,7 @@ export class RosterRenderer {
           if (routed?.kind === "session" && routed.node === nodeName && routed.session === sess.session_id &&
               routed.generation === sess.generation) row.classList.add("mc-request-selected");
           row.appendChild(this.sessionLink(nodeName, selection, cb, ["approval", selection.key]));
+          if (sess.address) row.appendChild(this.conversationLink(nodeName, selection, cb, ["approval", selection.key]));
           const detail = el("button", "mc-btn mc-btn-small", "Node detail");
           detail.type = "button";
           detail.addEventListener("click", () => {
