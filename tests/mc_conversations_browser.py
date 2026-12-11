@@ -155,7 +155,8 @@ class Fixture:
         elif t == "message_body":
             text = {"m-fed": "Run the federation tests on this branch. Reply with any failures.",
                     "m-live": "Rebuild the buildbox closure and report the store path.",
-                    "m-docs": "Review the docs draft before the release notes."}.get(msg["message_id"])
+                    "m-docs": "Review the docs draft before the release notes.",
+                    "m-anon": "Check the release checklist."}.get(msg["message_id"])
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "message_body", "re": msg["id"], "node": msg["node"], "message_id": msg["message_id"],
                 "body": {"created_at": NOW - 600, "text": text, "truncated": False} if text else None}))
@@ -705,6 +706,25 @@ def cell_text_owner(browser, origin, fx):
         context.close()
 
 
+def cell_text_sender_node(browser, origin, fx):
+    """With no resolvable sender, the text comes from the node that recorded the send, not the first stage's node."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        # The arrival reaches the receiving node first, so stages[0] is not the sender's node.
+        fx.push(BOX, {k: v for k, v in event(30, NOW - 3, "arrival", None, BUILD, "m-anon", "not_recorded",
+                                             outcome="delivered").items() if v is not None})
+        fx.push(WS1, {k: v for k, v in event(31, NOW - 4, "message_recorded", None, BUILD, "m-anon", "not_recorded",
+                                             outcome="accepted").items() if v is not None})
+        send = page.locator(".mc-bubble[data-message='msg:m-anon:']")
+        before = len(fx.frames)
+        send.get_by_role("button", name="Show text").click()
+        expect(send.locator(".mc-body")).to_have_text("Check the release checklist.")
+        asked = [(f["node"], f["message_id"]) for f in fx.frames[before:] if f.get("type") == "message_body"]
+        assert asked == [(WS1, "m-anon")], asked
+    finally:
+        context.close()
+
+
 def cell_text_withheld(browser, origin, fx):
     """Without `message_body` and `transcript` in the hello, no text is offered and no text request is sent."""
     fx.body_caps = False
@@ -755,6 +775,7 @@ CELLS = [
     ("send: a viewer gets no composer", cell_send_viewer),
     ("send: no server capability, or not a conversation, keeps it read-only", cell_send_not_offered),
     ("text: an owner reads a send's text and a reply's text", cell_text_owner),
+    ("text: a send's text comes from the recording node", cell_text_sender_node),
     ("text: without the capabilities, none is offered", cell_text_withheld),
     ("text: a viewer is offered none", cell_text_viewer),
 ]
