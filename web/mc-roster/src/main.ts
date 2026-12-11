@@ -71,6 +71,8 @@ class MissionControlClient {
     expanded: Set<number>;
   } | null = null;
   private offeredLive = false;
+  /** The capabilities the last hello granted, across reconnects; a narrower hello is an authority drop. */
+  private grantedCapabilities: string[] = [];
   private readonly paneNodes = new Set<string>();
   private pane: {
     key: string;
@@ -428,6 +430,26 @@ class MissionControlClient {
     }
     this.renderNow();
     return true;
+  }
+
+  /** A fatal or authority error, or a hello granting less than the one before it. */
+  private authorityDropped(msg: ServerMessage): boolean {
+    if (msg.type === "error") {
+      return msg.fatal || ["revoked", "policy_changed", "lease_expired", "unauthenticated"].includes(msg.code);
+    }
+    if (msg.type !== "hello") return false;
+    const before = this.grantedCapabilities;
+    this.grantedCapabilities = msg.capabilities;
+    return before.some((cap) => !msg.capabilities.includes(cap));
+  }
+
+  /** Forget grant-scoped content and abandon every in-flight read, so nothing read under the old grant renders. */
+  private dropGrantScoped(): void {
+    this.store.clearGrantScoped();
+    this.pendingMessageBodies.clear();
+    this.pendingTranscripts.clear();
+    this.harnessView = null;
+    this.pane = null;
   }
 
   private requestMessageBody(node: string, messageId: string): void {
@@ -966,6 +988,7 @@ class MissionControlClient {
         const msg = decodeServerMessage(
           ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
         );
+        if (this.authorityDropped(msg)) this.dropGrantScoped();
         if (this.receiveHarness(msg)) return;
         if (msg.type === "hello") {
           this.paneNodes.clear();
@@ -1037,9 +1060,10 @@ class MissionControlClient {
             return;
           }
         } else if (msg.type === "transcript") {
-          this.pendingTranscripts.delete(msg.re);
+          // A read abandoned by an authority drop (or never made) is not rendered.
+          if (!this.pendingTranscripts.delete(msg.re)) return;
         } else if (msg.type === "message_body") {
-          this.pendingMessageBodies.delete(msg.re);
+          if (!this.pendingMessageBodies.delete(msg.re)) return;
         } else if (msg.type === "error" && msg.re !== undefined) {
           const pending = this.pendingCommands.get(msg.re);
           if (pending) {
@@ -1168,6 +1192,8 @@ class MissionControlClient {
   }
 
   private handleOpenClose(code: number): void {
+    // 4403 clears the same content through invalidateOnPolicyOrScope below.
+    if (code === 4401) this.dropGrantScoped();
     if (code === 4409) {
       this.store.stoppedIncompatible = true;
       this.store.reconnecting = false;
