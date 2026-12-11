@@ -875,7 +875,7 @@ fn forward_approval_review(
             .iter()
             .find(|option| option.kind == "allow_once" && field(&option.option_id))
             .map(|option| &option.option_id);
-        serde_json::json!({
+        let mut review = serde_json::json!({
             "approval_id": args.approval_id,
             "session_id": session_id,
             "generation": generation,
@@ -886,7 +886,11 @@ fn forward_approval_review(
             "allow_once_option_id": allow_once,
             "reject_once_option_id": reject_once_option(pending)
                 .filter(|option_id| field(option_id) && *option_id != "@cancel"),
-        })
+        });
+        if let Some(action) = pending.action() {
+            review["action"] = serde_json::json!(action);
+        }
+        review
     });
     serde_json::value::to_raw_value(&serde_json::json!({"status":"ok","result":result}))
         .map(Outcome::Forwarded)

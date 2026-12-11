@@ -140,6 +140,7 @@
       {"tests": 10, "desc": "Mission Control typed-choice switch, decode, row, outcome, binding, submit, entitlement, read, projection and at-rest cells"},
       {"tests": 4, "desc": "send body availability observation tests"},
       {"tests": 1, "desc": "Mission Control preview_next switch test (preview client served only when on)"},
+      {"tests": 5, "desc": "Mission Control approval action summary, strip, echo and forward tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

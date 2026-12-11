@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, transcriptKey } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
+import { formatPendingAction } from "../web/mc-roster/src/status.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -1175,6 +1176,31 @@ test("tmux metadata is decoded for executor snapshots and rejects invalid wire v
   assert.throws(() => decode({ startup_failure: { ...failure, local_log: true } }, {}), DecodeError);
   assert.throws(() => decode({ attach_command: ["tmux"] }, {}), DecodeError);
   assert.throws(() => decode({}, { backend: "unknown" }), DecodeError);
+});
+
+test("pending_approval.action decodes strictly and labels the request", () => {
+  const decodeAction = (action) => decodeServerMessage(JSON.stringify({
+    v: 1, type: "snapshot", sub: "exec", part: 0, final: true, stream_epoch: "test",
+    cursor: "cursor", server_at: 1, truncated: false, nodes: [],
+    executor: {
+      node: "local", delivery: "live", observed_at: 1, available: { state: "ok" }, truncated: false,
+      sessions: [{
+        session_id: "s", generation: 1, team_id: "t", harness: "claude", repo_identity: "r",
+        base_revision: "a".repeat(40), state: "working", ready: true, address: null, observed_at: 1,
+        attention: {
+          state: "awaiting_approval", stop_reason: null, not_supported: [], refused_permissions: 0,
+          pending_approval: { tool_label: "fetch", expires_at: 9, approval_ref: "a", ...(action ? { action } : {}) },
+        },
+      }],
+      templates: [],
+    },
+  })).executor.sessions[0].attention.pending_approval;
+  assert.equal(formatPendingAction(decodeAction(undefined)), "");
+  assert.equal(formatPendingAction(decodeAction({ subject: "h.example", more: 0 })), "h.example");
+  assert.equal(formatPendingAction(decodeAction({ subject: "curl", more: 3 })), "curl +3");
+  assert.equal(formatPendingAction(decodeAction({ more: 0, withheld: true })), "host withheld: inspect in the session");
+  assert.throws(() => decodeAction({ subject: "x", more: 0, title: "t" }), DecodeError);
+  assert.throws(() => decodeAction({ subject: "x", more: 1000 }), DecodeError);
 });
 
 test("attention.blocked decodes owner_onboarding_required strictly and rejects unknown fields", () => {

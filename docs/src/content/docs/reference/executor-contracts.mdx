@@ -957,12 +957,58 @@ A `status` reply's `StatusReport` carries `attention`, derived from the journal:
 | `refused_permissions` | How many native permission requests this generation answered with Cancel instead of parking |
 | `last_refused_permission` | The latest of those: `turn_id`, `tool_call_id`, `reason` (the executor error code, `turn_not_live` or `expired`) and `observed_at`; otherwise `null` |
 | `last_decision` | The newest decision recorded for this generation: `approval_id`, `decision` (`allow_once` or `deny`), `decider` ([who decided](#who-decided)) and `decided_at` (`null` for a decision recorded before that time was kept); otherwise `null` |
-| `pending_approval` | When `state` is `awaiting_approval`, a coarse `{ tool_label, expires_at, approval_ref }` summary of the oldest pending request (omitted otherwise; never carries `operation_digest`, `options`, or tool arguments) |
+| `pending_approval` | When `state` is `awaiting_approval`, a coarse `{ tool_label, expires_at, approval_ref }` summary of the oldest pending request, plus an optional [`action`](#pending-approval-action) (omitted otherwise; never carries `operation_digest`, `options`, the title or free-text tool arguments) |
 | `blocked` | A terminal starter held back before its composer: `{ reason, screen }` with `reason` `owner_onboarding_required` and `screen` `theme`, `terms` or `login`, for an Antigravity pane at a first-run screen only the owner can answer. It names the screen kind and never its text, belongs to that generation, and clears once the composer appears; omitted otherwise |
 | `stall` | Planned. The latest applicable teammate stall reason (`provider_refusal`, `awaiting_approval`, `process_exit`, `idle_unfinished` or `awaiting_choice`) and last activity time, omitted until the stall's due time. `awaiting_choice` appears while `state` is `working`; `idle_unfinished` with `turn_ended` or `context_exhausted`. `notice_registration_refused` is present when the lead notice is pending and the daemon has refused registration. |
 
 `turn_ended` is not a verified completed task, and no attention state is ever
 derived from message text.
+
+### Pending approval action
+
+<Status id="mission-control.approval-action" />
+
+`pending_approval.action` says what a parked request does, so the person
+deciding it is not approving blind. It is `{ subject?, more, withheld? }`,
+built on each read from the raw ACP request by its `toolCall.kind`:
+
+| Kind | `subject` | `more` |
+|---|---|---|
+| `execute` | The basename of the first whitespace token of `rawInput.command`, only when the command is a JSON string (an argv array gives no subject) | The number of remaining tokens |
+| `read`, `edit`, `delete`, `move` | The basename of `locations[0].path` | `locations.len() - 1`, never below 0 |
+| `fetch` | The lowercased host of `rawInput.url`, without userinfo, port, path or query | 0 |
+| any other kind | none | 0 |
+
+The rules:
+
+- Only those fields are read: never `title`, `content`, `rawInput.description`,
+  `options` or the digest. Of the command, only its first token and the token
+  count are read.
+- One rule covers every kind. A subject must match `^[A-Za-z0-9._+-]{1,64}$`;
+  otherwise it is dropped, never truncated, and `withheld` is `true`.
+- A subject is also dropped (`withheld: true`) when it contains one of the
+  case-sensitive prefixes `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
+  `github_pat_`, `glpat-`, `sk-`, `xoxa-`, `xoxb-`, `xoxp-`, `xoxr-`, `xoxs-`,
+  `AKIA`, `ASIA` or `AIza`, or a run of 24 or more ASCII letters and digits.
+  A host is checked before it is lowercased. A false drop (`disk-usage`
+  contains `sk-`) only loses the label.
+- `more` saturates at 999, so the serialized `action` is at most 96 bytes.
+- An empty `locations` list, an empty command or an unknown shape gives no
+  `action`.
+
+**What it does not guarantee.** A subject can still be a short secret: fewer
+than 24 letters and digits with no listed prefix, or a secret split by `.`,
+`_`, `+` or `-` into shorter runs (a UUID-shaped bearer token passes). So
+Mission Control re-applies the same rule on read, drops a subject that fails
+it without refusing the list, and sends `action` only to the owner and to
+browsers that may decide that approval. Other records that observe the
+executor get the row without `action`. It is never exported to the collector,
+the public projection or history. A Decide preparation echoes `approval_ref`
+and the `action` computed from the live pending request.
+
+Mission Control releases first: an older Mission Control refuses the new
+field and shows that node's executor as unreadable, so upgrade every Mission
+Control before the executor, and before the node's executor forward.
 
 ### Planned teammate stall signals
 

@@ -654,6 +654,10 @@ turn on that executor. The approval credential stays on the executor node.
 
 Review and confirmation bind the exact pending request. If the approval
 expires or changes, refresh the session before preparing a new decision.
+<Status id="mission-control.approval-action" /> A request in **Requests**
+also names what it does, such as `execute: curl +3` or `fetch: host withheld:
+inspect in the session`, and the review echoes the request's `approval_ref`
+and that [action](/reference/executor-contracts/#pending-approval-action).
 If the decision outcome is unknown, check the existing receipt or the
 session before acting again.
 

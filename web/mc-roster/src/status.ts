@@ -5,7 +5,7 @@
  */
 import { formatAgeMs, plainReason } from "./projection.ts";
 import type { RosterStore } from "./projection.ts";
-import type { EndpointEntry, ExecutorAttentionBlock, ExecutorSessionRow, NodeView } from "./protocol.ts";
+import type { EndpointEntry, ExecutorAttentionBlock, ExecutorPendingApproval, ExecutorSessionRow, NodeView } from "./protocol.ts";
 
 export type SessionStatus = "running" | "background" | "idle" | "needs_human" | "offline" | "unknown";
 
@@ -74,6 +74,18 @@ export function busConnection(row: ExecutorSessionRow): string {
 }
 
 /** A startup the executor holds for its owner, e.g. "Needs owner: agy terms screen". */
+/** The sanitized action of a pending approval; empty when the executor sent none. */
+export function formatPendingAction(approval: ExecutorPendingApproval): string {
+  const action = approval.action;
+  if (!action) return "";
+  const more = action.more > 0 ? ` +${action.more}` : "";
+  if (action.subject !== undefined) return `${action.subject}${more}`;
+  if (action.withheld) {
+    return `${approval.tool_label === "fetch" ? "host" : "detail"} withheld: inspect in the session${more}`;
+  }
+  return more ? `${action.more} more` : "";
+}
+
 export function formatAttentionBlocked(blocked: ExecutorAttentionBlock | null | undefined): string | undefined {
   if (blocked?.reason === "owner_onboarding_required") return `Needs owner: agy ${blocked.screen} screen`;
   return undefined;
