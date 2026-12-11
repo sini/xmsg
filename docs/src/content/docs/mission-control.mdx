@@ -101,10 +101,19 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   thread reads top to bottom in two lanes, the way the [landing page](/) shows an exchange. When the
   timeline pane is narrow, it reads as a single column. Each message shows who sent it to whom, the time, whether it
   crossed hosts, and its delivery state: **sent**, **queued**, **delivered**, **replied** or
-  **failed**. Message text appears only when you ask for it: **Show text** on a message fetches it from
-  the sender's node, and **Show reply** on a reply fetches it from the replier's node, each audited as
-  before. A node that kept no text answers **Text purged or unavailable**. Without the grant to read
-  text, a message is marked **Metadata only**. Open requests for input or
+  **failed**. Message and reply text appear inline, with no click: Mission Control reads a message's
+  text from the sender's node and a reply's text from the replier's node, each read audited as before
+  and none stored. It reads every message in the open agent or thread, and the messages on screen in
+  **All conversations**, newest first and a few at a time. Each message is read once and kept for the
+  tab, so the once-a-second refresh neither reloads nor moves text, and a text selection survives it.
+  The server allows 30 reads a minute per sign-in; past that, messages wait and load after a short
+  pause, without an error. Text that cannot be read says why on one muted line: **text not
+  retained** (the node kept none), **not permitted** (your grant does not reach it) or **node
+  unreachable** (the node is stale or did not answer). **node unreachable** offers **Retry**, and a
+  stale node is read only when you press it. A message whose sender's node has not reported it yet
+  shows **sender's node not reported** until it does; **Retry** asks the first node that reported it. When your grant is revoked, narrowed or rescoped, the
+  text read under it disappears, and nothing is read again until the new grant is admitted. Without
+  the grant to read text, a message is marked **Metadata only**. Open requests for input or
   permission appear above the agent's messages.
 - **Detail.** Selecting an agent, or clicking a participant's name in a message, opens that agent's
   session detail beside the timeline on a wide screen. On a tablet the conversation comes first:
@@ -382,7 +391,8 @@ delivery and replies. Source gaps and the history retention boundary remain
 visible while you investigate. **Load older** keeps your place in the
 thread. Participants outside your scope appear as **other node**.
 
-Reply exchanges in **Channel** and **Conversations** offer an on-demand **Show reply** action when
+Reply exchanges in **Channel** offer an on-demand **Show reply** action, and **Conversations** shows
+reply text inline, when
 both consents are present: the session carries both the `observe_full` and
 `transcript` grant permissions (included in the `owner` preset, absent from
 `operator`, `approver`, and `viewer`, and never granted to viewers) and the
@@ -398,8 +408,8 @@ collector database.
 
 ### On-demand message text
 
-Message exchanges in **Channel** offer **Show message** when the sending node
-captures message bodies. Three consents are needed:
+Message exchanges in **Channel** offer **Show message**, and **Conversations** shows the text
+inline, when the sending node captures message bodies. Three consents are needed:
 
 - The sending node runs with `--capture-message-bodies`
   (`programs.xmsg.messageBodies.capture = true`). It is off by default.

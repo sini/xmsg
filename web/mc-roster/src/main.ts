@@ -11,6 +11,9 @@ import { executorTargets, hostGroup } from "./tree.ts";
 import { formatRoute, parseRoute, type Route, type RouteSelection, type View } from "./route.ts";
 
 const PANE_REFRESH_MS = 5_000;
+/** Message text is read without a click, a few reads at a time; the server allows 30 a minute per sign-in. */
+const TEXT_IN_FLIGHT = 3;
+const TEXT_BACKOFF_MS = 15_000;
 const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
 const RECONNECT_CAP_MS = CLIENT_DEFAULTS.reconnect_cap_ms;
 const RECONNECT_MAX_ATTEMPTS = CLIENT_DEFAULTS.reconnect_max_attempts;
@@ -36,6 +39,7 @@ class MissionControlClient {
   private reconnectTimer: number | null = null;
   private syncResetTimer: number | null = null;
   private uiTickTimer: number | null = null;
+  private pointerDown = false;
   private openedThisAttempt = false;
   private readmit4401Active = false;
   private readmit4403Active = false;
@@ -57,6 +61,10 @@ class MissionControlClient {
   private readonly pendingSubscriptions = new Map<number, string>();
   private readonly pendingTranscripts = new Map<number, string>();
   private readonly pendingMessageBodies = new Map<number, string>();
+  private textBackoffUntil = 0;
+  private textTimer: number | null = null;
+  /** Set from a connection's open or a grant-scoped clear until a hello admits the grant: no text is read meanwhile. */
+  private textHalted = false;
   private readonly expandedNodes = new Set<string>();
   private readonly hiddenHosts = new Set<string>();
   private subscriptionLimit = 16;
@@ -128,8 +136,11 @@ class MissionControlClient {
     });
     this.renderNow();
     this.connect();
+    // A drag-select spans ticks, and a re-render mid-drag ends it: the tick waits for the release.
+    window.addEventListener("pointerdown", () => { this.pointerDown = true; }, true);
+    for (const t of ["pointerup", "pointercancel"]) window.addEventListener(t, () => { this.pointerDown = false; }, true);
     this.uiTickTimer = window.setInterval(() => {
-      this.renderNow();
+      if (!this.pointerDown) this.renderNow();
     }, 1000);
   }
 
@@ -324,6 +335,34 @@ class MissionControlClient {
       sendState: (agent) => this.sends.get(sendKey(agent.node, agent.id)),
       onSend: (agent, text) => this.sendMessage(agent, text),
     });
+    this.readText();
+  }
+
+  /**
+   * Reads the text of rows the view marked `data-text-want`: rows on screen first, then the rest of an
+   * open conversation, newest first in each, at most TEXT_IN_FLIGHT at a time. A row with any cached
+   * state (text, loading or a failure) is not marked, so each row is read once per cache lifetime.
+   */
+  private readText(): void {
+    if (this.viewer || this.textHalted || !this.store.wsOpen) return;
+    const wait = this.textBackoffUntil - Date.now();
+    if (wait > 0) {
+      this.textTimer ??= window.setTimeout(() => { this.textTimer = null; this.renderNow(); }, wait);
+      return;
+    }
+    const wanted = Array.from(document.querySelectorAll<HTMLElement>("[data-text-want]")).reverse();
+    const onScreen = (e: HTMLElement) => {
+      const r = e.getBoundingClientRect();
+      return r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+    };
+    const order = [...wanted.filter(onScreen), ...wanted.filter((e) => !onScreen(e) && e.closest("[data-text-all]"))];
+    for (const e of order) {
+      if (this.pendingMessageBodies.size + this.pendingTranscripts.size >= TEXT_IN_FLIGHT) return;
+      const { textWant, textNode, textMessage } = e.dataset;
+      if (!textNode || !textMessage) continue;
+      if (textWant === "body") this.requestMessageBody(textNode, textMessage, false);
+      else this.requestTranscript(textNode, textMessage, undefined, false);
+    }
   }
 
   private harnessTarget(): { node: string; session: string; key: string } | null {
@@ -461,6 +500,7 @@ class MissionControlClient {
   /** Forget grant-scoped content and abandon every in-flight read, so nothing read under the old grant renders. */
   private dropGrantScoped(): void {
     this.store.clearGrantScoped();
+    this.textHalted = true;
     this.pendingMessageBodies.clear();
     this.pendingTranscripts.clear();
     this.harnessView = null;
@@ -471,7 +511,7 @@ class MissionControlClient {
     this.choiceRequests.clear();
   }
 
-  private requestMessageBody(node: string, messageId: string): void {
+  private requestMessageBody(node: string, messageId: string, render = true): void {
     if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("message_body")) return;
     const key = transcriptKey(node, messageId);
     if (this.store.messageBodies.get(key)?.loading) return;
@@ -479,10 +519,10 @@ class MissionControlClient {
     this.pendingMessageBodies.set(id, key);
     this.store.messageBodies.set(key, { loading: true });
     this.sendJson({ v: 1, type: "message_body", id, node, message_id: messageId });
-    this.renderNow();
+    if (render) this.renderNow();
   }
 
-  private requestTranscript(node: string, messageId: string, after?: number): void {
+  private requestTranscript(node: string, messageId: string, after?: number, render = true): void {
     if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("transcript")) {
       return;
     }
@@ -507,7 +547,7 @@ class MissionControlClient {
       payload.after = after;
     }
     this.sendJson(payload);
-    this.renderNow();
+    if (render) this.renderNow();
   }
 
   private randomRequestId(): string {
@@ -1034,6 +1074,7 @@ class MissionControlClient {
     ws.addEventListener("open", () => {
       if (this.ws !== ws) return;
       this.openedThisAttempt = true;
+      this.textHalted = true;
       this.store.capabilities = [];
       this.store.wsOpen = true;
       this.store.reconnecting = false;
@@ -1114,6 +1155,8 @@ class MissionControlClient {
         }
         if (this.receiveHarness(msg)) return;
         if (msg.type === "hello") {
+          // The grant is admitted: text may be read under it.
+          this.textHalted = false;
           this.paneNodes.clear();
           if (msg.pane_view_node !== undefined) this.paneNodes.add(msg.pane_view_node);
           for (const node of msg.pane_view_nodes ?? []) this.paneNodes.add(node);
@@ -1205,14 +1248,27 @@ class MissionControlClient {
           const bKey = this.pendingMessageBodies.get(msg.re);
           if (bKey) {
             this.pendingMessageBodies.delete(msg.re);
-            this.store.messageBodies.set(bKey, { loading: false, error: msg.code });
+            // A rate-limited read is not a failure: the row waits, and every read waits for the backoff.
+            if (msg.code === "rate_limited") {
+              this.textBackoffUntil = Date.now() + TEXT_BACKOFF_MS;
+              this.store.messageBodies.delete(bKey);
+            } else {
+              this.store.messageBodies.set(bKey, { loading: false, error: msg.code });
+            }
             this.renderNow();
             return;
           }
           const tKey = this.pendingTranscripts.get(msg.re);
           if (tKey) {
             this.pendingTranscripts.delete(msg.re);
-            this.store.transcripts.set(tKey, { loading: false, error: msg.code });
+            const prev = this.store.transcripts.get(tKey);
+            if (msg.code === "rate_limited") {
+              this.textBackoffUntil = Date.now() + TEXT_BACKOFF_MS;
+              if (prev?.replies) this.store.transcripts.set(tKey, { loading: false, replies: prev.replies, hasMore: prev.hasMore });
+              else this.store.transcripts.delete(tKey);
+            } else {
+              this.store.transcripts.set(tKey, { loading: false, error: msg.code });
+            }
             this.renderNow();
             return;
           }
@@ -1220,6 +1276,11 @@ class MissionControlClient {
         const subscriptionChanged = this.receiveSubscription(msg);
         const commandChanged = this.receiveCommand(msg);
         const changed = this.store.applyMessage(msg, rawBytes, Date.now());
+        if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") {
+          // The store dropped the text read under the old scope; reads in flight are abandoned with it.
+          this.pendingMessageBodies.clear();
+          this.pendingTranscripts.clear();
+        }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.applyPendingRoute();
           this.readmit4401Active = false;

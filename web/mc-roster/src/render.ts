@@ -371,7 +371,9 @@ export class RosterRenderer {
       : undefined;
     const keepValue = keep ? (focused as HTMLElement).dataset[keep] : undefined;
     const keepSignals = insideRoster && focused.classList.contains("mc-signals-line");
+    const textSelection = this.textSelection();
     this.liveRoot.replaceChildren(frag);
+    textSelection?.();
     if (anchor && anchorTop !== undefined) {
       const restored = channelRows().find((row) => row.dataset.channelRowKey === anchor.dataset.channelRowKey);
       if (restored) window.scrollBy(0, restored.getBoundingClientRect().top - anchorTop);
@@ -436,6 +438,34 @@ export class RosterRenderer {
       }
     }
     this.flushAnnouncements(store);
+  }
+
+  /**
+   * A selection inside message text, as row and offset, and a function that selects the same text in
+   * the rebuilt DOM: every render replaces the DOM, and the reader's selection must survive it.
+   */
+  private textSelection(): (() => void) | null {
+    const sel = document.getSelection();
+    if (!sel || sel.isCollapsed || !sel.anchorNode || !sel.focusNode) return null;
+    const spot = (n: Node, offset: number) => {
+      const body = n.nodeType === Node.TEXT_NODE ? n.parentElement : null;
+      const row = body?.classList.contains("mc-body") ? body.closest<HTMLElement>("[data-message]") : null;
+      if (!body || !row || !this.liveRoot.contains(row)) return null;
+      return { row: row.dataset.message, index: Array.from(row.querySelectorAll(".mc-body")).indexOf(body), offset };
+    };
+    const a = spot(sel.anchorNode, sel.anchorOffset);
+    const f = spot(sel.focusNode, sel.focusOffset);
+    if (!a || !f) return null;
+    const find = (s: { row?: string; index: number; offset: number }) => {
+      const row = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-message]")).find((r) => r.dataset.message === s.row);
+      const text = row?.querySelectorAll(".mc-body")[s.index]?.firstChild;
+      return text?.nodeType === Node.TEXT_NODE ? { node: text, offset: Math.min(s.offset, text.textContent?.length ?? 0) } : null;
+    };
+    return () => {
+      const na = find(a);
+      const nf = find(f);
+      if (na && nf) document.getSelection()?.setBaseAndExtent(na.node, na.offset, nf.node, nf.offset);
+    };
   }
 
   private renderTree(store: RosterStore, cb: RenderCallbacks): HTMLElement {
