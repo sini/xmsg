@@ -843,7 +843,7 @@ CELLS = {
 WEBKIT_CELLS = ("bodies", "return-exact", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement")
 
-# (mutant, cell it must fail, file under web/mc-next/src, exact text, replacement)
+# (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
     ("trust-not-recorded", "bodies", "model.ts",
      '  if (!access.body) return { kind: "none", why: "this sign-in has no message_body grant" };',
@@ -858,9 +858,8 @@ MUTANTS = [
      "    else this.scrollToAnchor(anchor);", "    else this.scrollToAnchor(null);"),
     ("revoke-as-reconnect", "revoke", "client.ts",
      "      } else if (ev.code === 4401 || ev.code === 4403) {", "      } else if (ev.code === 4401) {"),
-    ("revoke-keeps-bodies", "replacement", "client.ts",
-     "    this.store.messageBodies.clear();\n    this.store.transcripts.clear();\n    this.bindings.clear();\n    this.emit(\"data\");",
-     "    this.bindings.clear();\n    this.emit(\"data\");"),
+    ("revoke-keeps-bodies", "replacement", "../../mc-roster/src/projection.ts",
+     "    this.clearGrantScoped();\n    this.nodes.clear();\n", "    this.nodes.clear();\n"),
     ("restore-unchecked", "replacement", "app.tsx",
      "    if (hit && route !== r) setRoute(r);", "    if (route !== r) setRoute(r);"),
     ("no-place-restore", "return-exact", "model.ts",
@@ -879,8 +878,8 @@ MUTANTS = [
      "  const unknown = conv.generation === 0;", "  const unknown = false;"),
     ("skip-principal-check", "other-principal", "model.ts",
      "  if (kept !== principal) forgetPlaces();\n", ""),
-    ("scope-change-keeps-text", "scope-reset", "client.ts",
-     '        if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") this.resetScope();\n', ""),
+    ("scope-change-keeps-text", "scope-reset", "../../mc-roster/src/projection.ts",
+     "    this.clearGrantScoped();\n    this.nodes.clear();\n", "    this.nodes.clear();\n"),
     ("host-switch-drops-selection", "host-switch", "app.tsx",
      "host={host} onHost={setHost} />", "host={host} onHost={(v) => { setHost(v); window.location.hash = \"\"; }} />"),
     ("drop-after-switch", "async-after-switch", "app.tsx",
