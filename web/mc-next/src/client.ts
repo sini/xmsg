@@ -12,7 +12,22 @@
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
 import type { ServerMessage } from "../../mc-roster/src/protocol.ts";
 import { RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
-import { adoptPrincipal } from "./model.ts";
+import { executorTargets } from "../../mc-roster/src/tree.ts";
+import { adoptPrincipal, decisionKey, generationOf } from "./model.ts";
+
+/** An executor-held approval, exactly as the executor reported it: what `decide` must name. */
+export interface DecideTarget {
+  node: string;
+  session: string;
+  generation: number;
+  toolLabel: string;
+  /** Seconds, as the executor reported it. */
+  expiresAt: number;
+  approvalRef: string;
+}
+
+/** What this connection knows about one node's executor: only "ok" is a complete read. */
+export type ExecutorRead = "ok" | "loading" | "unreachable" | "refused" | "not_read";
 
 export type Change = "data" | "status";
 type Listener = (change: Change) => void;
@@ -62,6 +77,20 @@ export class Client {
    * so history and replayed rows stay unbound.
    */
   readonly bindings = new Map<string, Map<string, number>>();
+  /**
+   * The conversation generation each pending approval was first seen under, by decision key. An
+   * approval belongs to the generation its endpoint reported when this tab first saw it, so a
+   * replacement (a new generation at the same address) never inherits it.
+   */
+  readonly requestBindings = new Map<string, number>();
+
+  /** Executor subscriptions on this connection, by node; and subscribe ids awaiting an answer. */
+  private executorSubs = new Map<string, string>();
+  private pendingSubs = new Map<number, string>();
+  private subscriptionLimit = 16;
+  /** In-flight decide frames by correlation id, and by request id for a pushed receipt. */
+  private decideById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny"; target: DecideTarget }>();
+  private decideByRequest = new Map<string, { key: string; choice: "approve" | "deny" }>();
 
   constructor(readonly viewer: boolean) {}
 
@@ -158,7 +187,21 @@ export class Client {
     // Also clears message bodies and replies (RosterStore.clearGrantScoped).
     this.store.clearAllForReauth();
     this.bindings.clear();
+    this.forgetExecutors();
     this.emit("data");
+  }
+
+  /**
+   * Drops executor subscriptions, request bindings and every in-flight decide with them. The store's
+   * executor views and decision states went with clearAllForReauth.
+   */
+  private forgetExecutors(): void {
+    for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
+    this.executorSubs.clear();
+    this.pendingSubs.clear();
+    this.requestBindings.clear();
+    this.decideById.clear();
+    this.decideByRequest.clear();
   }
 
   /**
@@ -172,6 +215,9 @@ export class Client {
     this.queue = [];
     this.inFlight = null;
     this.bindings.clear();
+    this.requestBindings.clear();
+    this.decideById.clear();
+    this.decideByRequest.clear();
   }
 
   private bind(msg: ServerMessage): void {
@@ -207,11 +253,13 @@ export class Client {
       this.opened = true;
       this.admitted = false;
       this.store.capabilities = [];
+      this.closeExecutors();
       this.store.wsOpen = true;
       this.store.reconnecting = false;
       this.send({
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
-        capabilities: this.viewer ? ["observe", "activity"] : ["observe", "activity", "transcript", "message_body"],
+        capabilities: this.viewer ? ["observe", "activity"]
+          : ["observe", "activity", "transcript", "message_body", "executor", "commands"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -232,7 +280,7 @@ export class Client {
         return;
       }
       try {
-        const msg = decodeServerMessage(ev.data, this.store.maxServerMessageBytes, false);
+        const msg = decodeServerMessage(ev.data, this.store.maxServerMessageBytes, !this.viewer && this.has("commands"));
         // Authority first: a lost grant answering an in-flight read is not a row error.
         if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
           this.dropProtected(msg.code);
@@ -253,10 +301,18 @@ export class Client {
         if (this.settleFetch(msg)) return;
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
         if (msg.type === "message_body" || msg.type === "transcript") return;
-        if (msg.type === "hello") adoptPrincipal(msg.actor.principal);
+        if (this.receiveExecutor(msg)) return;
+        if (msg.type === "hello") {
+          adoptPrincipal(msg.actor.principal);
+          this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
+        }
         if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") this.resetScope();
         this.bind(msg);
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
+        if (changed) {
+          this.syncExecutors();
+          this.bindRequests();
+        }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.attempt = 0;
           this.readmitting = false;
@@ -275,6 +331,7 @@ export class Client {
       this.ws = null;
       this.store.wsOpen = false;
       this.inFlight = null;
+      this.closeExecutors();
       if (ev.code === 4409) {
         this.stopped = "incompatible";
       } else if (ev.code === 4401 || ev.code === 4403) {
@@ -290,6 +347,166 @@ export class Client {
       }
       this.emit("data");
     });
+  }
+
+  /**
+   * The connection ended: its executor reads end with it. A decide that was committed but has no
+   * receipt is unknown, never assumed; one still preparing was never committed and is dropped.
+   */
+  private closeExecutors(): void {
+    for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
+    this.executorSubs.clear();
+    this.pendingSubs.clear();
+    this.store.executors.clear();
+    this.store.executorRejections.clear();
+    for (const [key, d] of this.store.executorDecisions) {
+      if (d.state === "committing") this.store.executorDecisions.set(key, { ...d, state: "effect_unknown" });
+      else if (d.state === "preparing") this.store.executorDecisions.delete(key);
+    }
+    this.decideById.clear();
+    this.decideByRequest.clear();
+  }
+
+  /** How completely this connection read a node's executor. */
+  executorRead(node: string): ExecutorRead {
+    if (this.store.executorRejections.has(node)) return "refused";
+    const sub = this.executorSubs.get(node);
+    if (!sub) return "not_read";
+    const view = this.store.executors.get(node);
+    if (!this.store.subs.get(sub)?.synced || !view) return "loading";
+    return view.available.state === "ok" ? "ok" : view.available.state;
+  }
+
+  /** One executor subscription per node the grant shows, up to the connection's limit (as Requests does). */
+  private syncExecutors(): void {
+    if (this.viewer || !this.admitted || !this.store.wsOpen || !this.has("executor")) return;
+    const targets = new Set(executorTargets(this.store, new Set(), new Set(), true, this.subscriptionLimit));
+    for (const [node, sub] of this.executorSubs) {
+      if (targets.has(node)) continue;
+      this.executorSubs.delete(node);
+      this.store.executors.delete(node);
+      this.store.subs.delete(sub);
+      this.send({ v: 1, type: "unsubscribe", id: this.nextId++, sub });
+    }
+    for (const node of targets) {
+      if (this.executorSubs.has(node)) continue;
+      const rec = this.store.allocSub("executor", node);
+      this.executorSubs.set(node, rec.sub);
+      const id = this.nextId++;
+      this.pendingSubs.set(id, rec.sub);
+      this.send({ v: 1, type: "subscribe", id, sub: rec.sub, scope: { kind: "executor", node } });
+    }
+  }
+
+  /** Binds each newly seen pending approval to the generation its endpoint reports now. */
+  private bindRequests(): void {
+    for (const [node, view] of this.store.executors) {
+      const endpoints = this.store.nodes.get(node)?.endpoints ?? [];
+      for (const row of view.sessions) {
+        if (row.attention.state !== "awaiting_approval" || !row.address) continue;
+        const key = decisionKey(node, row.session_id, row.generation);
+        if (this.requestBindings.has(key)) continue;
+        const entry = endpoints.find((e) => e.descriptor.id === row.address);
+        if (entry) this.requestBindings.set(key, generationOf(entry));
+      }
+    }
+  }
+
+  /** Executor subscription answers and decide replies. True when the message was one of them. */
+  private receiveExecutor(msg: ServerMessage): boolean {
+    if ((msg.type === "subscribed" || msg.type === "error") && msg.re !== undefined && this.pendingSubs.has(msg.re)) {
+      const sub = this.pendingSubs.get(msg.re)!;
+      this.pendingSubs.delete(msg.re);
+      const rec = this.store.subs.get(sub);
+      if (msg.type === "subscribed" || !rec?.node) return msg.type !== "subscribed";
+      this.store.subs.delete(sub);
+      if (this.executorSubs.get(rec.node) === sub) this.executorSubs.delete(rec.node);
+      this.store.executors.delete(rec.node);
+      this.store.executorRejections.set(rec.node, msg.code);
+      this.emit("data");
+      return true;
+    }
+    if (msg.type === "prepared" && msg.re !== undefined && this.decideById.has(msg.re)) {
+      const d = this.decideById.get(msg.re)!;
+      this.decideById.delete(msg.re);
+      const p = msg.presentation;
+      const param = (name: string) => p.params.find((e) => e.name === name)?.value;
+      if (msg.request_id !== d.requestId || p.verb !== "decide" || p.node !== d.target.node ||
+          p.selector.session_id !== d.target.session || p.selector.generation !== d.target.generation ||
+          param("decision") !== d.choice || param("approval_ref") !== d.target.approvalRef) {
+        this.decideByRequest.delete(d.requestId);
+        this.store.executorDecisions.set(d.key, { state: "refused", choice: d.choice, code: "prepared_mismatch", requestId: d.requestId });
+      } else {
+        // Prepared is not settlement: the decision is only sent; the receipt says what happened.
+        const id = this.nextId++;
+        this.decideById.set(id, d);
+        this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });
+        this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
+      }
+      this.emit("data");
+      return true;
+    }
+    if (msg.type === "receipt") {
+      const byId = msg.re !== undefined ? this.decideById.get(msg.re) : undefined;
+      const tracked = byId ?? this.decideByRequest.get(msg.request_id);
+      if (!tracked) return false;
+      if (msg.re !== undefined) this.decideById.delete(msg.re);
+      const base = { choice: tracked.choice, requestId: msg.request_id };
+      if (msg.re !== undefined && msg.outcome === "effect_unknown") {
+        // The commit's own answer: sent, not settled. The settled receipt is pushed.
+        this.store.executorDecisions.set(tracked.key, { ...base, state: "committing" });
+      } else if (msg.outcome === "admitted") {
+        this.decideByRequest.delete(msg.request_id);
+        this.store.executorDecisions.set(tracked.key, { ...base, state: "admitted" });
+      } else if (msg.outcome === "refused") {
+        this.decideByRequest.delete(msg.request_id);
+        this.store.executorDecisions.set(tracked.key, { ...base, state: "refused", code: msg.code ?? "denied" });
+      } else {
+        this.decideByRequest.delete(msg.request_id);
+        this.store.executorDecisions.set(tracked.key, { ...base, state: "effect_unknown", code: msg.outcome === "held" ? "held" : undefined });
+      }
+      this.emit("data");
+      return true;
+    }
+    if (msg.type === "error" && msg.re !== undefined && this.decideById.has(msg.re)) {
+      const d = this.decideById.get(msg.re)!;
+      this.decideById.delete(msg.re);
+      this.decideByRequest.delete(d.requestId);
+      this.store.executorDecisions.set(d.key, { state: "refused", choice: d.choice, code: msg.code, requestId: d.requestId });
+      this.emit("data");
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Approve or deny an executor-held approval through the existing `decide` command (prepare, then
+   * commit). It re-checks the request against the executor's current report first: a changed,
+   * expired or already-answered approval is not sent.
+   */
+  decide(target: DecideTarget, choice: "approve" | "deny"): void {
+    if (this.viewer || !this.store.wsOpen || !this.has("commands")) return;
+    const view = this.store.executors.get(target.node);
+    const row = view?.sessions.find((r) => r.session_id === target.session && r.generation === target.generation);
+    const pa = row?.attention.pending_approval;
+    if (this.executorRead(target.node) !== "ok" || row?.attention.state !== "awaiting_approval" ||
+        pa?.approval_ref !== target.approvalRef || pa.tool_label !== target.toolLabel || pa.expires_at !== target.expiresAt ||
+        pa.expires_at * 1000 <= this.store.nowServerMs(Date.now())) return;
+    const key = decisionKey(target.node, target.session, target.generation);
+    const existing = this.store.executorDecisions.get(key)?.state;
+    if (existing === "preparing" || existing === "committing" || existing === "admitted") return;
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const id = this.nextId++;
+    this.decideById.set(id, { key, requestId, choice, target });
+    this.decideByRequest.set(requestId, { key, choice });
+    this.store.executorDecisions.set(key, { state: "preparing", choice, requestId });
+    this.send({
+      v: 1, type: "prepare", id, request_id: requestId,
+      requested_at: Math.floor(this.store.nowServerMs(Date.now())), verb: "decide",
+      target: { node: target.node, selector: { kind: "execution", session_id: target.session, generation: target.generation } },
+      params: { decision: choice, tool_label: target.toolLabel, expires_at: target.expiresAt, approval_ref: target.approvalRef },
+    });
+    this.emit("data");
   }
 
   /** One fresh admission attempt after a lost grant; a second loss stops for a new sign-in. */

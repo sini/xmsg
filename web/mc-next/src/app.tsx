@@ -12,8 +12,9 @@ import { describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../m
 import { hostGroup } from "../../mc-roster/src/tree.ts";
 import type { Client, FetchJob } from "./client.ts";
 import {
-  type Access, type Conversation, type Place, type RowText, forgetPlaces, formatHash, listConversations,
-  loadPlace, parseHash, partition, purgeObsolete, recallLast, rememberLast, rowText, rowsFor, savePlace,
+  type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
+  listConversations, loadPlace, parseHash, partition, purgeObsolete, recallLast, rememberLast, requestCoverage,
+  requestsFor, rowText, rowsFor, savePlace, waitsOnPerson,
 } from "./model.ts";
 
 const CODE_WORDS: Record<string, string> = {
@@ -69,14 +70,35 @@ function SessionStatus({ client, node, id }: { client: Client; node: string; id:
   );
 }
 
-function Picker({ conversations, selected, host, onHost }: {
-  conversations: Conversation[]; selected: string | null; host: string; onHost: (h: string) => void;
+function RequestSummary({ client, waiting }: { client: Client; waiting: number }) {
+  const { complete, unread } = requestCoverage(client);
+  const who = client.viewer ? "waiting on a person" : waiting === 1 ? "needs you" : "need you";
+  if (waiting > 0) {
+    return (
+      <p class="mc-req-summary" data-requests="waiting">
+        {waiting} session{waiting === 1 ? "" : "s"} {who}{complete ? "" : " · not every host was read"}
+      </p>
+    );
+  }
+  if (complete) return <p class="mc-req-summary" data-requests="none">Nobody is waiting on you.</p>;
+  return (
+    <details class="mc-req-summary" data-requests="incomplete">
+      <summary>No verified requests</summary>
+      <p class="mc-muted">Not every host was read, so this does not mean nobody is waiting. Not read: {unread.join("; ")}.</p>
+    </details>
+  );
+}
+
+function Picker({ client, conversations, waiting, selected, host, onHost }: {
+  client: Client; conversations: Conversation[]; waiting: Set<string>; selected: string | null; host: string;
+  onHost: (h: string) => void;
 }) {
   const hosts = [...new Map(conversations.map((c) => [hostGroup(c.node).key, hostGroup(c.node).label])).entries()]
     .sort((a, b) => a[1].localeCompare(b[1]));
   const shown = conversations.filter((c) => host === "" || hostGroup(c.node).key === host);
   return (
     <nav class="mc-picker" aria-label="Sessions">
+      <RequestSummary client={client} waiting={waiting.size} />
       <label class="mc-host">
         <span>Host</span>
         <select data-host-select value={host} onChange={(e) => onHost((e.currentTarget as HTMLSelectElement).value)}>
@@ -91,6 +113,9 @@ function Picker({ conversations, selected, host, onHost }: {
               aria-current={c.key === selected ? "true" : undefined}>
               <span class={`mc-dot mc-dot-${c.status.status}`} aria-hidden="true" />
               <span class="mc-session-name">{c.name}</span>
+              {waiting.has(c.key)
+                ? <span class="mc-needs" data-needs-you>{client.viewer ? "waiting" : "needs you"}</span>
+                : null}
               <span class="mc-session-sub">{c.harness} · {c.host}</span>
             </a>
           </li>
@@ -384,6 +409,107 @@ class Composer extends Component<{ place: Place; onPlace: () => void; name: stri
   }
 }
 
+const REFUSALS: Record<string, string> = {
+  target_changed: "the session changed since this request was shown",
+  expired: "the approval expired",
+  already_decided: "it was already decided",
+  stale_approval: "the approval was replaced",
+  not_pending: "it is no longer pending",
+  executor_unreachable: "the executor could not be reached",
+  prepared_mismatch: "the server prepared something other than what you chose; nothing was sent",
+  forbidden: "this sign-in may not decide it",
+};
+
+/** Exactly where a decision stands: prepared is not settled, and only a receipt settles it. */
+function decisionText(state: string, choice: string, code?: string): string {
+  switch (state) {
+    case "preparing": return `Preparing your ${choice}; not sent to the executor yet.`;
+    case "committing": return `Sent your ${choice}; waiting for the executor's receipt. Not settled.`;
+    case "admitted": return `Receipt: the executor admitted your ${choice}. The card clears when the executor reports the request answered.`;
+    case "refused": return `Refused (${code ?? "denied"}): ${REFUSALS[code ?? ""] ?? (code ?? "denied").replace(/_/g, " ")}.`;
+    default: return code === "held"
+      ? `Held: the server holds your ${choice}; its outcome is not settled.`
+      : `Outcome unknown: no receipt settled your ${choice}. Check the session before deciding again.`;
+  }
+}
+
+/** The approval window, ticking on its own so the card around it never re-renders for the clock. */
+function Expiry({ client, at }: { client: Client; at: number }) {
+  const now = client.store.nowServerMs(useNow(client));
+  return <span class="mc-muted" data-expiry>{at > now ? `expires ${formatWhen(at, now)}` : "expired"}</span>;
+}
+
+const CURRENT_REQUESTS = "/#/requests";
+
+interface CardsProps {
+  client: Client;
+  requests: PendingRequest[];
+  sig: string;
+}
+
+/**
+ * The conversation's open requests. Kept apart from heartbeats: it re-renders only when a request
+ * or its decision changes, keys each card on the request, and never moves focus.
+ */
+class RequestCards extends Component<CardsProps> {
+  shouldComponentUpdate(next: CardsProps): boolean {
+    return next.sig !== this.props.sig;
+  }
+
+  render({ client, requests }: CardsProps) {
+    if (requests.length === 0) return null;
+    return (
+      <section class="mc-requests" aria-label="Requests in this conversation" data-requests-pane>
+        {requests.map((r) => <RequestCard key={r.key} client={client} req={r} />)}
+      </section>
+    );
+  }
+}
+
+function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
+  const head = { decide: "Needs your decision", answer: "Still open", expired: "Expired", waiting: "Waiting on a person" }[req.kind];
+  const d = req.decide;
+  const state = d ? client.store.executorDecisions.get(decisionKey(d.node, d.session, d.generation)) : undefined;
+  const busy = state?.state === "preparing" || state?.state === "committing" || state?.state === "admitted";
+  return (
+    <article class={`mc-req mc-req-${req.kind}`} data-request={req.key} data-request-kind={req.kind}>
+      <p class="mc-req-head">
+        <strong>{head}:</strong> {req.what}
+        {req.expiresAt !== undefined && req.kind !== "expired" ? <> · <Expiry client={client} at={req.expiresAt} /></> : null}
+      </p>
+      {d ? (
+        <div class="mc-req-actions">
+          <button type="button" class="mc-btn mc-btn-go" data-decide="approve" disabled={busy}
+            onClick={() => client.decide(d, "approve")}>Approve</button>
+          <button type="button" class="mc-btn" data-decide="deny" disabled={busy}
+            onClick={() => client.decide(d, "deny")}>Deny</button>
+        </div>
+      ) : null}
+      {state ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status">
+        {decisionText(state.state, state.choice, state.code)}</p> : null}
+      {req.kind === "answer" ? (
+        <p class="mc-req-note" data-answer-in-session>
+          Answer in the session (still open). <a href={CURRENT_REQUESTS} target="_blank" rel="noopener">Open the current Requests view</a>
+        </p>
+      ) : null}
+      {req.kind === "expired" ? (
+        <p class="mc-req-note" data-expired>
+          Expired at {formatWhen(req.expiresAt!, client.store.nowServerMs(Date.now()))}; not decidable here. If the session
+          still waits, answer it in the session. <a href={CURRENT_REQUESTS} target="_blank" rel="noopener">Current Requests view</a>
+        </p>
+      ) : null}
+      {req.kind === "waiting" ? <p class="mc-req-note mc-muted" data-no-action>Observers see who is waiting; they cannot act on requests.</p> : null}
+    </article>
+  );
+}
+
+function requestSig(client: Client, requests: PendingRequest[]): string {
+  return requests.map((r) => {
+    const d = r.decide && client.store.executorDecisions.get(decisionKey(r.decide.node, r.decide.session, r.decide.generation));
+    return `${r.key}:${r.kind}:${r.what}:${r.expiresAt ?? ""}:${d ? `${d.state}/${d.choice}/${d.code ?? ""}` : ""}`;
+  }).join("|");
+}
+
 const FOLDS = new Map<string, Map<string, boolean>>();
 
 function ConversationView({ client, conv, all }: { client: Client; conv: Conversation; all: Conversation[] }) {
@@ -428,6 +554,7 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
   const without = texts.filter((t) => t.kind === "none").length;
   const pending = texts.length - withText - without;
   const serverNow = store.nowServerMs(Date.now());
+  const requests = requestsFor(client, conv, serverNow);
   const transcriptHref = `/#/fleet/agent/${encodeURIComponent(conv.node)}/${encodeURIComponent(conv.id)}`;
 
   let state: ComponentChildren = null;
@@ -468,6 +595,7 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
             : null}
         </details>
       </header>
+      <RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />
       {state}
       <MessageList items={items} sig={signature(items, nameSig)} place={place} names={names} serverNow={serverNow}
         folds={folds} onWant={(job) => client.want(job)} onPlace={save} />
@@ -519,6 +647,8 @@ export function App({ client }: { client: Client }) {
     if (hit && route !== r) setRoute(r);
   }
   const selected = route ? all.find((c) => c.key === route) ?? null : null;
+  const serverNow = store.nowServerMs(Date.now());
+  const waiting = new Set(all.filter((c) => waitsOnPerson(requestsFor(client, c, serverNow))).map((c) => c.key));
   if (selected && selected.generation !== 0) rememberLast(selected.key);
 
   let main: ComponentChildren;
@@ -547,7 +677,7 @@ export function App({ client }: { client: Client }) {
         {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
       </header>
       <div class="mc-body">
-        <Picker conversations={all} selected={selected?.key ?? null} host={host} onHost={setHost} />
+        <Picker client={client} conversations={all} waiting={waiting} selected={selected?.key ?? null} host={host} onHost={setHost} />
         <main class="mc-main">{main}</main>
       </div>
     </div>
