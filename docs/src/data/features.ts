@@ -801,7 +801,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		owner: 'sini',
 		plannedSince: '2026-12-11',
 		evidence: [{ path: 'web/mc-next/src/app.tsx', anchor: 'class RequestCards' }],
-		note: 'Reads executor state and decides through the existing decide command (prepare, then commit). Adds no verb or grant.',
+		note: 'Reads executor state; decisions hand off to the current Requests view. Inline decide is built behind a flag that is off. Adds no verb or grant.',
 	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',

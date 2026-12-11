@@ -20,9 +20,28 @@ export function generationOf(entry: EndpointEntry): number {
   return entry.activity?.incarnation ?? entry.descriptor.activity?.incarnation ?? 0;
 }
 
-/** The key the shared store's `executorDecisions` uses (the current client's Requests use the same). */
-export function decisionKey(node: string, session: string, generation: number): string {
-  return `${node}:${session}:${generation}`;
+/**
+ * Inline Approve/Deny in the preview. Off: every request hands off to the current Requests view or the
+ * session. Turn on only once the executor attests the registration incarnation an approval belongs to
+ * and presents an authoritative action summary; until then the tests build with it on to keep the
+ * decision path honest.
+ */
+export const INLINE_DECIDE = false;
+
+/** One approval: its executor session generation and its approval_ref. Decision state is kept per approval. */
+export function decisionKey(node: string, session: string, generation: number, approvalRef: string): string {
+  return JSON.stringify([node, session, generation, approvalRef]);
+}
+
+/** Display-safe text from the wire: control and format characters escaped, length capped. */
+export function sanitize(text: string, max = 80): string {
+  const clean = text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+/** The current view's Requests row for one executor session (`#/requests/session/<node>/<session>/<gen>`). */
+export function requestsHref(node: string, session: string, generation: number): string {
+  return `/#/requests/session/${encodeURIComponent(node)}/${encodeURIComponent(session)}/${generation}`;
 }
 
 export function conversationKey(node: string, id: string, generation: number): string {
@@ -245,18 +264,21 @@ export function parseHash(hash: string): string | null {
 
 /**
  * A request waiting on a person, shown in its conversation.
- *   decide:  a verified executor approval (live, unexpired, with an approval_ref) this sign-in can decide here;
- *   answer:  waiting on a person, but not decidable here: answer it in the session;
+ *   decide:  a verified approval decided inline (INLINE_DECIDE, and seen to arrive live under this generation);
+ *   handoff: a verified approval (live, unexpired, with an approval_ref): decide it in the current Requests view;
+ *   answer:  waiting on a person, with no approval reference: answer it in the session;
  *   expired: the executor's approval window passed; not decidable, and not counted;
  *   waiting: an observer sees that someone is waiting, with no action.
  */
 export interface PendingRequest {
   key: string;
-  kind: "decide" | "answer" | "expired" | "waiting";
+  kind: "decide" | "handoff" | "answer" | "expired" | "waiting";
   what: string;
   /** Milliseconds, server time. */
   expiresAt?: number;
   decide?: DecideTarget;
+  /** The current view's Requests row, for a handoff. */
+  href?: string;
 }
 
 /**
@@ -275,18 +297,22 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
     const newest = Math.max(...rows.map((r) => r.generation));
     for (const r of rows) {
       if (r.generation !== newest || r.attention.state !== "awaiting_approval") continue;
-      const key = decisionKey(conv.node, r.session_id, r.generation);
-      if (client.requestBindings.get(key) !== conv.generation) continue;
       const pa = r.attention.pending_approval;
-      const what = pa ? `approval for ${pa.tool_label}` : "an approval (no detail reported)";
+      const key = decisionKey(conv.node, r.session_id, r.generation, pa?.approval_ref ?? "");
+      const binding = client.requestBindings.get(key);
+      if (binding?.generation !== conv.generation) continue;
+      const what = pa ? `approval for the ${sanitize(pa.tool_label)} tool` : "an approval (no detail reported)";
       const expiresAt = pa ? pa.expires_at * 1000 : undefined;
       if (expiresAt !== undefined && expiresAt <= serverNow) out.push({ key, kind: "expired", what, expiresAt });
-      else if (pa?.approval_ref && client.has("commands") && view.commands?.includes("decide")) {
+      else if (!pa?.approval_ref) out.push({ key, kind: "answer", what, expiresAt });
+      else if (INLINE_DECIDE && binding.live && client.has("commands") && view.commands?.includes("decide")) {
         out.push({ key, kind: "decide", what, expiresAt, decide: {
           node: conv.node, session: r.session_id, generation: r.generation,
           toolLabel: pa.tool_label, expiresAt: pa.expires_at, approvalRef: pa.approval_ref,
         } });
-      } else out.push({ key, kind: "answer", what, expiresAt });
+      } else {
+        out.push({ key, kind: "handoff", what, expiresAt, href: requestsHref(conv.node, r.session_id, r.generation) });
+      }
     }
   }
   const approval = out.length > 0;
