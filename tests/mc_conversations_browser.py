@@ -114,6 +114,8 @@ class Fixture:
         # Browser send: None offers no `send`; "admit" and "refuse" answer a commit that way.
         self.send_mode = None
         self.viewer = False
+        # False: the hello withholds `transcript` and `message_body`, as for a grant without them.
+        self.body_caps = True
         self.prepared = {}
 
     def shell(self) -> bytes:
@@ -139,7 +141,8 @@ class Fixture:
         if t == "hello":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1,
-                "capabilities": ["observe", "activity", "executor", "commands", "transcript", "message_body"]
+                "capabilities": ["observe", "activity", "executor", "commands"]
+                + (["transcript", "message_body"] if self.body_caps else [])
                 + (["send"] if self.send_mode else []),
                 "connection": "c_1", "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
@@ -151,10 +154,17 @@ class Fixture:
                 "items": [{"kind": "exchange", "node": n, "event": e} for n, e in HISTORY]}))
         elif t == "message_body":
             text = {"m-fed": "Run the federation tests on this branch. Reply with any failures.",
-                    "m-live": "Rebuild the buildbox closure and report the store path."}.get(msg["message_id"])
+                    "m-live": "Rebuild the buildbox closure and report the store path.",
+                    "m-docs": "Review the docs draft before the release notes."}.get(msg["message_id"])
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "message_body", "re": msg["id"], "node": msg["node"], "message_id": msg["message_id"],
                 "body": {"created_at": NOW - 600, "text": text, "truncated": False} if text else None}))
+        elif t == "transcript":
+            replies = [{"seq": 1, "message_id": "m-fed", "created_at": NOW - 420, "replier_session_id": "build-session",
+                        "text": "Federation tests pass on this branch.", "truncated": False}]
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "transcript", "re": msg["id"], "node": msg["node"], "message_id": msg["message_id"],
+                "replies": replies if msg["message_id"] == "m-fed" else [], "has_more": False}))
         elif t == "prepare" and msg["verb"] == "send":
             target = msg["target"]
             self.prepared[msg["request_id"]] = target["endpoint"]
@@ -381,8 +391,9 @@ def cell_empty_states(browser, origin, fx):
         agent_button(page, "release-notes-d4").click()
         expect(page.locator(".mc-timeline [data-empty-state='none']")).to_contain_text("No messages yet")
         page.locator("[data-thread='t:t-docs']").click()
-        expect(page.locator(".mc-timeline")).to_contain_text("Metadata only")
-        expect(page.locator("[data-metadata-only]")).to_have_count(1)
+        # The node marks every send not_recorded; an owner who can fetch text is offered it, not "Metadata only".
+        expect(page.locator(".mc-timeline").get_by_role("button", name="Show text")).to_have_count(1)
+        expect(page.locator("[data-metadata-only]")).to_have_count(0)
         agent_button(page, "travel-notes-f9").click()
         expect(page.locator("[data-empty-state='stale']")).to_contain_text("stale since")
         page.goto(f"{origin}/#/conversations/agent/{VAULT}/secret%40{VAULT}", wait_until="domcontentloaded")
@@ -672,6 +683,61 @@ def cell_send_not_offered(browser, origin, fx):
         context.close()
 
 
+def cell_text_owner(browser, origin, fx):
+    """An owner reads a send's text from the sender's node (even one marked not_recorded) and a reply's text."""
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
+    try:
+        send = page.locator(".mc-bubble[data-message='msg:m-docs:']")
+        before = len(fx.frames)
+        send.get_by_role("button", name="Show text").click()
+        expect(send.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.")
+        asked = [(f["node"], f["message_id"]) for f in fx.frames[before:] if f.get("type") == "message_body"]
+        assert asked == [(WS1, "m-docs")], asked
+        page.locator("[data-thread='t:t-fed']").click()
+        reply = page.locator(".mc-bubble[data-message='msg:m-fed:1']")
+        before = len(fx.frames)
+        reply.get_by_role("button", name="Show reply").click()
+        expect(reply.locator(".mc-body")).to_have_text("Federation tests pass on this branch.")
+        asked = [(f["node"], f["message_id"]) for f in fx.frames[before:] if f.get("type") == "transcript"]
+        assert asked == [(BOX, "m-fed")], asked
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_text_withheld(browser, origin, fx):
+    """Without `message_body` and `transcript` in the hello, no text is offered and no text request is sent."""
+    fx.body_caps = False
+    before = len(fx.frames)
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
+    try:
+        expect(page.locator(".mc-bubble[data-message='msg:m-docs:'] [data-metadata-only]")).to_have_count(1)
+        page.locator("[data-thread='t:t-fed']").click()
+        expect(page.locator(".mc-bubble[data-message='msg:m-fed:1']")).to_contain_text("Text retained at its node")
+        expect(page.get_by_role("button", name=re.compile("^Show (text|reply)$"))).to_have_count(0)
+        assert not [f for f in fx.frames[before:] if f.get("type") in ("message_body", "transcript")]
+    finally:
+        fx.body_caps = True
+        context.close()
+
+
+def cell_text_viewer(browser, origin, fx):
+    """A viewer is offered neither text, even at a routed thread from a server that offers both capabilities."""
+    fx.viewer = True
+    before = len(fx.frames)
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        page.goto(f"{origin}/#/conversations/thread/t%3At-fed", wait_until="domcontentloaded")
+        page.wait_for_selector(".mc-banner [data-signal='feed'][data-signal-state='connected']", timeout=8000)
+        page.wait_for_timeout(1500)
+        expect(page.get_by_role("button", name=re.compile("^Show (text|reply|message)$"))).to_have_count(0)
+        assert not [f for f in fx.frames[before:] if f.get("type") in ("message_body", "transcript")]
+    finally:
+        fx.viewer = False
+        context.close()
+
+
 CELLS = [
     ("names render instead of UUIDs", cell_names),
     ("detail follows the selection (no mixed node)", cell_selection),
@@ -688,6 +754,9 @@ CELLS = [
     ("send: a refusal is rendered", cell_send_refused),
     ("send: a viewer gets no composer", cell_send_viewer),
     ("send: no server capability, or not a conversation, keeps it read-only", cell_send_not_offered),
+    ("text: an owner reads a send's text and a reply's text", cell_text_owner),
+    ("text: without the capabilities, none is offered", cell_text_withheld),
+    ("text: a viewer is offered none", cell_text_viewer),
 ]
 
 
