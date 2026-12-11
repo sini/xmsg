@@ -13,7 +13,7 @@ import { hostGroup } from "../../mc-roster/src/tree.ts";
 import type { Client, FetchJob } from "./client.ts";
 import {
   type Access, type Conversation, type Place, type RowText, forgetPlaces, formatHash, listConversations,
-  loadPlace, parseHash, recallLast, rememberLast, rowText, rowsFor, savePlace,
+  loadPlace, parseHash, partition, purgeObsolete, recallLast, rememberLast, rowText, rowsFor, savePlace,
 } from "./model.ts";
 
 const CODE_WORDS: Record<string, string> = {
@@ -101,22 +101,26 @@ function Picker({ conversations, selected, host, onHost }: {
   );
 }
 
+/** "history": read-only rows at the address that no generation binding ties to this conversation. */
+type Scope = "history" | "bound";
+
 type Item =
-  | { kind: "msg"; row: ChannelMessageRow; text: RowText }
-  | { kind: "fold"; key: string; rows: { row: ChannelMessageRow; why: string }[] };
+  | { kind: "msg"; scope: Scope; row: ChannelMessageRow; text: RowText }
+  | { kind: "fold"; scope: Scope; key: string; rows: { row: ChannelMessageRow; why: string }[] }
+  | { kind: "section"; scope: Scope; key: string; label: string };
 
 /** Rows with text stay in the reading stream; each run of rows without text folds into one line. */
-export function readingItems(rows: ChannelMessageRow[], texts: RowText[]): Item[] {
+export function readingItems(rows: ChannelMessageRow[], texts: RowText[], scope: Scope): Item[] {
   const items: Item[] = [];
   rows.forEach((row, i) => {
     const text = texts[i];
     if (text.kind !== "none") {
-      items.push({ kind: "msg", row, text });
+      items.push({ kind: "msg", scope, row, text });
       return;
     }
     const last = items[items.length - 1];
     if (last?.kind === "fold") last.rows.push({ row, why: text.why });
-    else items.push({ kind: "fold", key: `fold:${row.key}`, rows: [{ row, why: text.why }] });
+    else items.push({ kind: "fold", scope, key: `fold:${scope}:${row.key}`, rows: [{ row, why: text.why }] });
   });
   return items;
 }
@@ -124,6 +128,7 @@ export function readingItems(rows: ChannelMessageRow[], texts: RowText[]): Item[
 function signature(items: Item[], names: string): string {
   return names + "\n" + items.map((it) => it.kind === "fold"
     ? `${it.key}:${it.rows.length}`
+    : it.kind === "section" ? `${it.key}:${it.label}`
     : `${it.row.key}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
 }
 
@@ -299,21 +304,23 @@ export class MessageList extends Component<ListProps> {
         aria-label="Messages" data-stream>
         <ol class="mc-items">
           {items.map((it) => it.kind === "msg"
-            ? <MessageRow key={it.row.key} row={it.row} text={it.text} names={names} serverNow={serverNow} />
-            : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
+            ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} />
+            : it.kind === "section"
+              ? <li key={it.key} class={`mc-section mc-section-${it.scope}`} data-item={it.key} data-section={it.scope}>{it.label}</li>
+              : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
         </ol>
       </div>
     );
   }
 }
 
-function MessageRow({ row, text, names, serverNow }: {
-  row: ChannelMessageRow; text: RowText; names: (a: string | undefined) => string; serverNow: number;
+function MessageRow({ scope, row, text, names, serverNow }: {
+  scope: Scope; row: ChannelMessageRow; text: RowText; names: (a: string | undefined) => string; serverNow: number;
 }) {
   const at = row.first_at * 1000;
   return (
     <li class={`mc-msg${row.reply_id !== undefined ? " mc-reply" : ""}${text.kind === "pending" ? " mc-pending" : ""}`}
-      data-item={row.key} data-pending={text.kind === "pending" ? "" : undefined}
+      data-item={row.key} data-scope={scope} data-pending={text.kind === "pending" ? "" : undefined}
       aria-busy={text.kind === "pending" ? "true" : undefined}>
       <div class="mc-msg-head">
         <span class="mc-who">{names(row.from)}</span>
@@ -339,7 +346,7 @@ function FoldRow({ item, names, serverNow, folds }: {
   const whys = new Map<string, number>();
   for (const r of item.rows) whys.set(r.why, (whys.get(r.why) ?? 0) + 1);
   return (
-    <li class="mc-fold" data-item={item.key} data-fold={item.key}>
+    <li class="mc-fold" data-item={item.key} data-fold={item.key} data-scope={item.scope}>
       <details open={folds.get(item.key) ?? false}
         onToggle={(e) => folds.set(item.key, (e.currentTarget as HTMLDetailsElement).open)}>
         <summary>
@@ -371,7 +378,7 @@ class Composer extends Component<{ place: Place; onPlace: () => void; name: stri
         <label for="mc-draft" class="mc-sr">Draft to {name}</label>
         <textarea id="mc-draft" data-draft rows={2} placeholder={`Draft to ${name}`} defaultValue={place.draft}
           onInput={(e) => { place.draft = (e.currentTarget as HTMLTextAreaElement).value; onPlace(); }} />
-        <p class="mc-muted mc-note">Drafts stay in this browser. Sending from the preview comes in a later slice; send from the current view.</p>
+        <p class="mc-muted mc-note">Drafts stay in this tab and are never stored. Sending from the preview comes in a later slice; send from the current view.</p>
       </form>
     );
   }
@@ -382,22 +389,38 @@ const FOLDS = new Map<string, Map<string, boolean>>();
 function ConversationView({ client, conv, all }: { client: Client; conv: Conversation; all: Conversation[] }) {
   const store = client.store;
   const epoch = useRef(client.epoch);
-  const place = useRef<Place>(loadPlace(conv.key) ?? { anchor: null, selection: null, draft: "" }).current;
+  // An unknown generation keeps and resumes nothing: no draft, no selection, no position.
+  const unknown = conv.generation === 0;
+  const place = useRef<Place>(unknown ? { anchor: null, selection: null, draft: "" } : loadPlace(conv.key)).current;
   const saveTimer = useRef<number | null>(null);
   const save = () => {
-    if (client.epoch !== epoch.current) return;
+    if (unknown || client.epoch !== epoch.current) return;
     if (saveTimer.current === null) {
       saveTimer.current = window.setTimeout(() => { saveTimer.current = null; if (client.epoch === epoch.current) savePlace(conv.key, place); }, 150);
     }
   };
-  useEffect(() => () => { if (client.epoch === epoch.current) savePlace(conv.key, place); }, []);
+  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); }, []);
   let folds = FOLDS.get(conv.key);
   if (!folds) FOLDS.set(conv.key, folds = new Map());
 
   const access: Access = { viewer: client.viewer, body: client.has("message_body"), transcript: client.has("transcript") };
   const rows = rowsFor(store, conv.id);
   const texts = rows.map((r) => rowText(store, r, access));
-  const items = readingItems(rows, texts);
+  const { bound, history } = partition(rows, conv, client.bindings);
+  const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
+  const earlier = [...new Set(history.map((r) => client.bindings.get(r.key)?.get(conv.id))
+    .filter((g): g is number => g !== undefined && g !== conv.generation))].sort((a, b) => a - b);
+  const items: Item[] = [];
+  if (history.length) {
+    items.push({ kind: "section", scope: "history", key: "section:history", label:
+      `History at this address · read-only. ${earlier.length ? `Includes earlier generation ${earlier.join(", ")}. ` : ""}` +
+      "The server does not say which generation these messages belong to, so they are not part of this conversation." });
+    items.push(...readingItems(history, history.map((r) => textOf.get(r.key)!), "history"));
+  }
+  if (history.length && !unknown) {
+    items.push({ kind: "section", scope: "bound", key: "section:bound", label: `This conversation · generation ${conv.generation}` });
+  }
+  items.push(...readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound"));
   const byId = new Map(all.map((c) => [c.id, c.name]));
   const names = (a: string | undefined) => (a ? byId.get(a) ?? "outside your grant" : "unknown");
   const nameSig = [...new Set(rows.flatMap((r) => [r.from, r.to]))].map(names).join(",");
@@ -448,7 +471,9 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
       {state}
       <MessageList items={items} sig={signature(items, nameSig)} place={place} names={names} serverNow={serverNow}
         folds={folds} onWant={(job) => client.want(job)} onPlace={save} />
-      <Composer place={place} onPlace={save} name={conv.name} />
+      {unknown
+        ? <p class="mc-muted mc-note mc-composer" data-no-draft>This session reports no generation, so Mission Control keeps no draft or place for it.</p>
+        : <Composer place={place} onPlace={save} name={conv.name} />}
     </section>
   );
 }
@@ -459,6 +484,7 @@ export function App({ client }: { client: Client }) {
   const [host, setHost] = useState("");
   const remembered = useRef<string | null>(route ? null : recallLast());
   const seenEpoch = useRef(client.epoch);
+  useState(() => purgeObsolete());
 
   useEffect(() => {
     const off = client.on((c) => {
@@ -487,7 +513,7 @@ export function App({ client }: { client: Client }) {
     if (hit && route !== r) setRoute(r);
   }
   const selected = route ? all.find((c) => c.key === route) ?? null : null;
-  if (selected) rememberLast(selected.key);
+  if (selected && selected.generation !== 0) rememberLast(selected.key);
 
   let main: ComponentChildren;
   if (client.authorityLost && !synced) {
