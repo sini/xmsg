@@ -95,7 +95,8 @@ fn basename(path: &str) -> Option<&str> {
 /// The host of an absolute URL, without userinfo, port, path or query.
 fn url_host(url: &str) -> Option<&str> {
     let (_, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
+    // WHATWG ends a special-scheme authority at a backslash too: `evil.example\@good.example` is `evil.example`.
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
     let host_port = authority.rsplit('@').next()?;
     let host = match host_port.rsplit_once(':') {
         Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,

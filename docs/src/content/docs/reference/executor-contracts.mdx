@@ -1002,8 +1002,9 @@ than 24 letters and digits with no listed prefix, or a secret split by `.`,
 Mission Control re-applies the same rule on read, drops a subject that fails
 it without refusing the list, and sends `action` only to the owner and to
 browsers that may decide that approval. Other records that observe the
-executor get the row without `action`. It is never exported to the collector,
-the public projection or history. A Decide preparation echoes `approval_ref`
+executor get the row without `action`. It is never in the observation export,
+the public projection or history. A remote node's executor forward carries it
+only to its owner's Mission Control, which strips it per subscriber. A Decide preparation echoes `approval_ref`
 and the `action` computed from the live pending request.
 
 Mission Control releases first: an older Mission Control refuses the new

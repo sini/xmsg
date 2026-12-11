@@ -741,12 +741,7 @@ impl Commands {
                 if backend == ExecutorBackend::Tmux {
                     presentation["params"] = json!([{"name":"mode","value":"graceful"}]);
                 }
-                // The stop review is not an approval review: it never carries the action summary.
-                let mut attention = row.attention.clone();
-                if let Some(approval) = attention.pending_approval.as_mut() {
-                    approval.action = None;
-                }
-                presentation["attention"] = json!(attention);
+                presentation["attention"] = review_attention(row);
             }
             (
                 ExecutorSelector::Turn {
@@ -770,7 +765,7 @@ impl Commands {
                 {
                     return Err("denied");
                 }
-                presentation["attention"] = json!(row.attention);
+                presentation["attention"] = review_attention(row);
             }
             (
                 ExecutorSelector::Execution {
@@ -797,7 +792,7 @@ impl Commands {
                     return Err("denied");
                 }
                 presentation["params"] = json!([{"name":"reason","value":"interrupted"}]);
-                presentation["attention"] = json!(row.attention);
+                presentation["attention"] = review_attention(row);
             }
             (
                 ExecutorSelector::Turn {
@@ -1036,6 +1031,15 @@ impl Reply {
         }
         Self { body, request }
     }
+}
+
+/// A lifecycle review is not an approval review: its attention never carries the action summary.
+fn review_attention(row: &super::executor_wire::ExecutorSessionRow) -> Value {
+    let mut attention = row.attention.clone();
+    if let Some(approval) = attention.pending_approval.as_mut() {
+        approval.action = None;
+    }
+    json!(attention)
 }
 
 pub(super) fn now_ms() -> i64 {
@@ -5360,6 +5364,66 @@ pub(super) mod tests {
             "second intents: picked values at rest"
         );
         assert!(no_connection(&listener).await, "a later intent resubmitted");
+    }
+
+    /// One awaiting-approval row whose pending approval carries an action summary.
+    fn observe_with_action(issuer: &Issuer, commands: &[&str], interrupted: bool) {
+        let mut row = json!({
+            "session_id":"session-1","generation":1,"turn_id":"turn-2","team_id":"team-a",
+            "harness":"codex","repo_identity":"approved-repo","base_revision":"a".repeat(40),
+            "state":"working","ready":true,"address":"worker@fixture.node","observed_at":now_ms(),
+            "attention":{"state":"awaiting_approval","stop_reason":null,"not_supported":[],
+                "refused_permissions":0,
+                "pending_approval":{"tool_label":"execute","expires_at":4_000_000_000_i64,
+                    "approval_ref":"appr-1","action":{"subject":"curl","more":1}}}
+        });
+        if interrupted {
+            row["interrupt"] = json!({"turn_id":"turn-2","state":"protocol_cancelled"});
+        }
+        let mut view = attested_view();
+        view.commands = commands.iter().map(|verb| (*verb).to_owned()).collect();
+        view.sessions.push(serde_json::from_value(row).unwrap());
+        issuer.observe_executor(&mut view);
+        assert_eq!(json!(view).to_string().matches("\"action\"").count(), 1);
+    }
+
+    fn assert_review_without_action(prepared: &Reply) {
+        assert_eq!(prepared.body["type"], "prepared", "{}", prepared.body);
+        let approval = &prepared.body["presentation"]["attention"]["pending_approval"];
+        assert_eq!(
+            approval["approval_ref"], "appr-1",
+            "the review was not read"
+        );
+        assert!(approval.get("action").is_none(), "{approval}");
+    }
+
+    /// The interrupt review is not an approval review, so it never carries the action summary.
+    #[tokio::test]
+    async fn interrupt_review_never_carries_the_action_summary() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, _listener) = interrupt_issuer(&oidc, &dir, &["interrupt"]).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        observe_with_action(&issuer, &["interrupt"], false);
+        let prepared = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_interrupt(11, 1, "turn-2"),
+        );
+        assert_review_without_action(&prepared.unwrap());
+    }
+
+    /// The restart review is not an approval review, so it never carries the action summary.
+    #[tokio::test]
+    async fn restart_review_never_carries_the_action_summary() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, _listener) = interrupt_issuer(&oidc, &dir, &["replace"]).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        observe_with_action(&issuer, &["replace"], true);
+        let prepared = prepare(&issuer, &native.record, "http", executor_replace(12, 1));
+        assert_review_without_action(&prepared.unwrap());
     }
 
     fn executor_replace(id: u128, generation: u64) -> PreparedRequest {
