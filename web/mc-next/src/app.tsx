@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { ChannelMessageRow } from "../../mc-roster/src/projection.ts";
 import { describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
-import type { Client, FetchJob } from "./client.ts";
+import { type Client, type FetchJob, decisionBusy } from "./client.ts";
 import {
   type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
   listConversations, loadPlace, parseHash, partition, purgeObsolete, recallLast, rememberLast, requestCoverage,
@@ -416,20 +416,29 @@ const REFUSALS: Record<string, string> = {
   stale_approval: "the approval was replaced",
   not_pending: "it is no longer pending",
   executor_unreachable: "the executor could not be reached",
-  prepared_mismatch: "the server prepared something other than what you chose; nothing was sent",
   forbidden: "this sign-in may not decide it",
 };
 
+/** Checks made here before commit; nothing was committed when one fails. */
+const NOT_SENT: Record<string, string> = {
+  local_mismatch: "the server prepared something other than what you chose (session, approval, tool or expiry)",
+  local_changed: "the request changed before your decision was committed (replaced, answered, changed or expired)",
+};
+
 /** Exactly where a decision stands: prepared is not settled, and only a receipt settles it. */
-function decisionText(state: string, choice: string, code?: string): string {
+function decisionText(state: string, choice: string, code: string | undefined, reconciled: boolean): string {
   switch (state) {
     case "preparing": return `Preparing your ${choice}; not sent to the executor yet.`;
     case "committing": return `Sent your ${choice}; waiting for the executor's receipt. Not settled.`;
     case "admitted": return `Receipt: the executor admitted your ${choice}. The card clears when the executor reports the request answered.`;
-    case "refused": return `Refused (${code ?? "denied"}): ${REFUSALS[code ?? ""] ?? (code ?? "denied").replace(/_/g, " ")}.`;
-    default: return code === "held"
-      ? `Held: the server holds your ${choice}; its outcome is not settled.`
-      : `Outcome unknown: no receipt settled your ${choice}. Check the session before deciding again.`;
+    case "refused": return code && NOT_SENT[code]
+      ? `Not sent: ${NOT_SENT[code]}.`
+      : `Refused (${code ?? "denied"}): ${REFUSALS[code ?? ""] ?? (code ?? "denied").replace(/_/g, " ")}.`;
+    default:
+      if (code === "held") return `Held: the server holds your ${choice}; its outcome is not settled. Do not decide again here.`;
+      return reconciled
+        ? `Outcome unknown: its receipt did not settle your ${choice}. Answer in the session; do not decide again here.`
+        : `Outcome unknown: no receipt settled your ${choice} yet; checking its original receipt. Do not decide again here.`;
   }
 }
 
@@ -440,6 +449,7 @@ function Expiry({ client, at }: { client: Client; at: number }) {
 }
 
 const CURRENT_REQUESTS = "/#/requests";
+const NO_SUMMARY = "Mission Control has no action summary or verified target for this approval; review it before deciding.";
 
 interface CardsProps {
   client: Client;
@@ -467,10 +477,11 @@ class RequestCards extends Component<CardsProps> {
 }
 
 function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
-  const head = { decide: "Needs your decision", answer: "Still open", expired: "Expired", waiting: "Waiting on a person" }[req.kind];
+  const head = { decide: "Needs your decision", handoff: "Needs your decision", answer: "Still open", expired: "Expired",
+    waiting: "Waiting on a person" }[req.kind];
   const d = req.decide;
-  const state = d ? client.store.executorDecisions.get(decisionKey(d.node, d.session, d.generation)) : undefined;
-  const busy = state?.state === "preparing" || state?.state === "committing" || state?.state === "admitted";
+  const state = d ? client.store.executorDecisions.get(decisionKey(d.node, d.session, d.generation, d.approvalRef)) : undefined;
+  const busy = decisionBusy(state?.state);
   return (
     <article class={`mc-req mc-req-${req.kind}`} data-request={req.key} data-request-kind={req.kind}>
       <p class="mc-req-head">
@@ -486,7 +497,13 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
         </div>
       ) : null}
       {state ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status">
-        {decisionText(state.state, state.choice, state.code)}</p> : null}
+        {decisionText(state.state, state.choice, state.code, client.wasReconciled(state.requestId))}</p> : null}
+      {req.kind === "handoff" ? (
+        <p class="mc-req-note" data-handoff>
+          {NO_SUMMARY} <a href={req.href} target="_blank" rel="noopener" data-decide-in-requests>Decide in Requests</a>
+          {" "}or answer in the session.
+        </p>
+      ) : null}
       {req.kind === "answer" ? (
         <p class="mc-req-note" data-answer-in-session>
           Answer in the session (still open). <a href={CURRENT_REQUESTS} target="_blank" rel="noopener">Open the current Requests view</a>
@@ -505,8 +522,9 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
 
 function requestSig(client: Client, requests: PendingRequest[]): string {
   return requests.map((r) => {
-    const d = r.decide && client.store.executorDecisions.get(decisionKey(r.decide.node, r.decide.session, r.decide.generation));
-    return `${r.key}:${r.kind}:${r.what}:${r.expiresAt ?? ""}:${d ? `${d.state}/${d.choice}/${d.code ?? ""}` : ""}`;
+    const d = r.decide && client.store.executorDecisions.get(
+      decisionKey(r.decide.node, r.decide.session, r.decide.generation, r.decide.approvalRef));
+    return `${r.key}:${r.kind}:${r.what}:${r.expiresAt ?? ""}:${d ? `${d.state}/${d.choice}/${d.code ?? ""}/${client.wasReconciled(d.requestId)}` : ""}`;
   }).join("|");
 }
 
