@@ -58,6 +58,9 @@ a { color: var(--accent); }
 .mc-time { margin-left: auto; }
 .mc-tag { font-size: 0.75rem; border: 1px solid var(--line); border-radius: 4px; padding: 0 0.3rem; }
 .mc-text { margin: 0.3rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.mc-section { margin: 0.8rem 0 0.3rem; padding-top: 0.4rem; border-top: 1px solid var(--line); font-size: 0.8rem; color: var(--muted); }
+.mc-section-history { border-top: 0; font-style: italic; }
+.mc-msg[data-scope="history"] { background: transparent; border-style: dashed; }
 .mc-fold { margin: 0.3rem 0; font-size: 0.8rem; color: var(--muted); }
 .mc-fold summary { cursor: pointer; padding: 0.15rem 0.25rem; }
 .mc-fold ul { margin: 0.2rem 0 0.2rem 1.25rem; padding: 0; }
