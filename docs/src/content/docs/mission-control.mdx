@@ -27,6 +27,7 @@ label means.
 - **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
 - **Planned Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
 - **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
+- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. [Preview client](#planned-preview-client-at-next).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
 ## The honest boundary
@@ -222,6 +223,50 @@ Workspace is built to scan the fleet and act on what is waiting.
   Delete closes a tab. Escape closes the session picker. After you choose a session from the picker
   or the phone list, focus moves to the picker or to **← Back to sessions**, whichever is on screen.
   Every control is at least 44 pixels tall for touch.
+
+## Planned preview client at `/next/`
+
+<Status id="mission-control.next-preview" />
+
+This page is built and tested but not yet deployed. It is the first part of a new Mission Control client
+that will replace the current one in steps. The current view at `/` stays as it is. Open the preview at
+`https://<your Mission Control host>/next/`. It uses the same sign-in, and needs no new setting or
+grant. **Current view** in its header returns to `/`.
+
+In this first version you can:
+
+- **Read a conversation.** Choose a host and a session from the list on the left. The conversation
+  shows each message's text and each reply's text. Text loads as messages scroll into view. Message
+  text uses the owner's message text read, and reply text uses the reply text read
+  ([on-demand message text](#on-demand-message-text), [on-demand reply text](#on-demand-reply-text)).
+- **Keep your place.** Within a browser tab, Mission Control keeps your scroll position, the text you
+  selected and your draft for each conversation. It keeps them when you switch session or host and
+  come back. Only the scroll position is kept after the tab closes, so a new tab or a reopened
+  browser returns to the same place in the conversation. Draft text is never written to browser storage.
+  Updates that arrive while you read never move the page, clear a selection or take focus from the
+  draft. A session that was replaced, or that your sign-in can no longer see, is not reopened. Kept
+  positions belong to one sign-in: when someone else signs in on the same browser, they are deleted
+  before anything opens.
+- **Keep generations apart.** A conversation belongs to one generation of a session. Messages the
+  page saw arrive while that generation was current are shown as the conversation. Older messages
+  at the same address, including those of a replaced generation, appear above them as read-only
+  **History at this address**. The server does not say which generation they belong to. A session
+  that reports no generation shows only that history, and keeps no draft or place.
+- **See why text is missing.** Messages without text are kept out of the reading stream. Each run of
+  them becomes one line, such as "3 messages without text · 14:02–14:05 UTC · why?". Open that line to
+  see who sent them, when, and why there is no text: not recorded, removed at its node, or not
+  allowed for this sign-in. A conversation with no messages says **No messages**. A conversation
+  whose messages all lack text says so once, with the reason.
+- **Tell the sources apart.** The page shows the xmsg conversation. **Harness transcript** is a
+  separate source and opens in the current view.
+- **See status.** The session's status line says when Mission Control lost contact with its node.
+  **Coverage** shows how many messages have text and how far back history goes.
+
+When your access is revoked or changes, the page clears every conversation, message text, selection,
+draft and kept position at once, and removes the conversation from the address bar. When a node is
+hidden from your view, the page drops every message text it has read, so nothing comes back
+without a fresh read. It then shows only what your new access allows. Drafts are not sent from
+the preview yet: send from the current view.
 
 ## Fleet tree
 

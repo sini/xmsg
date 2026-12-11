@@ -1,0 +1,557 @@
+/**
+ * The preview's views. Nothing here is rebuilt on a timer: the message list re-renders only when
+ * its own rows or texts change, the clocks and status lines tick in their own small components,
+ * and the draft is an uncontrolled textarea that no update rewrites. Selection, focus, scroll and
+ * draft are kept by that design, and the tests assert it.
+ */
+import { Component, Fragment, h } from "preact";
+import type { ComponentChildren } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
+import type { ChannelMessageRow } from "../../mc-roster/src/projection.ts";
+import { describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
+import { hostGroup } from "../../mc-roster/src/tree.ts";
+import type { Client, FetchJob } from "./client.ts";
+import {
+  type Access, type Conversation, type Place, type RowText, forgetPlaces, formatHash, listConversations,
+  loadPlace, parseHash, partition, purgeObsolete, recallLast, rememberLast, rowText, rowsFor, savePlace,
+} from "./model.ts";
+
+const CODE_WORDS: Record<string, string> = {
+  not_found_or_denied: "not found or denied",
+  forbidden: "not allowed by this grant",
+  unavailable: "the node did not answer",
+  capability_unavailable: "not offered by this server",
+};
+
+function plainWhy(why: string): string {
+  return why.replace(/\(([a-z_]+)\)/, (_, code: string) => `(${CODE_WORDS[code] ?? code.replace(/_/g, " ")})`);
+}
+
+/** Ticks once a second inside the component that shows a clock; nothing else re-renders. */
+function useNow(client: Client): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    const off = client.on((c) => { if (c === "status") setNow(Date.now()); });
+    return () => { clearInterval(t); off(); };
+  }, [client]);
+  return now;
+}
+
+function ConnectionStatus({ client }: { client: Client }) {
+  const now = useNow(client);
+  const store = client.store;
+  let text: string = store.connectionBadge(now);
+  if (client.stopped === "auth") text = "Signed out";
+  else if (client.stopped === "incompatible") text = "Needs a newer page: reload";
+  return (
+    <span class="mc-conn" data-connection={text} role="status">
+      {text}
+      {store.serverAtMs ? <span class="mc-muted"> · {formatWhen(store.nowServerMs(now), store.nowServerMs(now))}</span> : null}
+    </span>
+  );
+}
+
+/** The selected session's live status line: its own component, so heartbeats stop here. */
+function SessionStatus({ client, node, id }: { client: Client; node: string; id: string }) {
+  const now = useNow(client);
+  const store = client.store;
+  const nv = store.nodes.get(node);
+  const entry = nv?.endpoints.find((e) => e.descriptor.id === id);
+  if (!nv || !entry) return <span class="mc-status" data-session-status="gone">no longer reported</span>;
+  const stale = nodeIsStale(store, nv);
+  const reading = endpointStatus(entry, nv, stale);
+  const text = describeStatus(reading, store.nowServerMs(now));
+  return (
+    <span class={`mc-status mc-status-${reading.status}`} data-session-status={reading.status}>
+      {stale ? `Lost contact: ${text}` : text}
+    </span>
+  );
+}
+
+function Picker({ conversations, selected, host, onHost }: {
+  conversations: Conversation[]; selected: string | null; host: string; onHost: (h: string) => void;
+}) {
+  const hosts = [...new Map(conversations.map((c) => [hostGroup(c.node).key, hostGroup(c.node).label])).entries()]
+    .sort((a, b) => a[1].localeCompare(b[1]));
+  const shown = conversations.filter((c) => host === "" || hostGroup(c.node).key === host);
+  return (
+    <nav class="mc-picker" aria-label="Sessions">
+      <label class="mc-host">
+        <span>Host</span>
+        <select data-host-select value={host} onChange={(e) => onHost((e.currentTarget as HTMLSelectElement).value)}>
+          <option value="">All hosts</option>
+          {hosts.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+        </select>
+      </label>
+      <ul class="mc-sessions">
+        {shown.map((c) => (
+          <li key={c.key}>
+            <a href={formatHash(c)} class="mc-session" data-session={c.key}
+              aria-current={c.key === selected ? "true" : undefined}>
+              <span class={`mc-dot mc-dot-${c.status.status}`} aria-hidden="true" />
+              <span class="mc-session-name">{c.name}</span>
+              <span class="mc-session-sub">{c.harness} · {c.host}</span>
+            </a>
+          </li>
+        ))}
+        {shown.length === 0 ? <li class="mc-muted">No sessions on this host that your grant shows.</li> : null}
+      </ul>
+    </nav>
+  );
+}
+
+/** "history": read-only rows at the address that no generation binding ties to this conversation. */
+type Scope = "history" | "bound";
+
+type Item =
+  | { kind: "msg"; scope: Scope; row: ChannelMessageRow; text: RowText }
+  | { kind: "fold"; scope: Scope; key: string; rows: { row: ChannelMessageRow; why: string }[] }
+  | { kind: "section"; scope: Scope; key: string; label: string };
+
+/** Rows with text stay in the reading stream; each run of rows without text folds into one line. */
+export function readingItems(rows: ChannelMessageRow[], texts: RowText[], scope: Scope): Item[] {
+  const items: Item[] = [];
+  rows.forEach((row, i) => {
+    const text = texts[i];
+    if (text.kind !== "none") {
+      items.push({ kind: "msg", scope, row, text });
+      return;
+    }
+    const last = items[items.length - 1];
+    if (last?.kind === "fold") last.rows.push({ row, why: text.why });
+    else items.push({ kind: "fold", scope, key: `fold:${scope}:${row.key}`, rows: [{ row, why: text.why }] });
+  });
+  return items;
+}
+
+function signature(items: Item[], names: string): string {
+  return names + "\n" + items.map((it) => it.kind === "fold"
+    ? `${it.key}:${it.rows.length}`
+    : it.kind === "section" ? `${it.key}:${it.label}`
+    : `${it.row.key}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
+}
+
+interface ListProps {
+  items: Item[];
+  sig: string;
+  place: Place;
+  names: (address: string | undefined) => string;
+  serverNow: number;
+  folds: Map<string, boolean>;
+  onWant: (job: FetchJob) => void;
+  onPlace: () => void;
+}
+
+function textOffset(container: Element, node: Node, offset: number): number {
+  const r = document.createRange();
+  r.selectNodeContents(container);
+  r.setEnd(node, offset);
+  return r.toString().length;
+}
+
+function pointAt(container: Element, offset: number): [Node, number] {
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let left = offset;
+  let last: Node = container;
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const len = n.textContent?.length ?? 0;
+    if (left <= len) return [n, left];
+    left -= len;
+    last = n;
+  }
+  return [last, last.textContent?.length ?? 0];
+}
+
+/**
+ * The reading stream. A class component for getSnapshotBeforeUpdate: before any update it notes
+ * the first row in view, and after it puts that row back where it was (or keeps the bottom pinned).
+ */
+export class MessageList extends Component<ListProps> {
+  private box: HTMLElement | null = null;
+  private observer: IntersectionObserver | null = null;
+  private jobs = new Map<Element, FetchJob>();
+  private restoring = true;
+  private onSelection = () => this.recordSelection();
+  private onScroll = () => this.recordAnchor();
+  private onReaderInput = () => { this.restoring = false; };
+
+  shouldComponentUpdate(next: ListProps): boolean {
+    return next.sig !== this.props.sig;
+  }
+
+  componentDidMount(): void {
+    this.observer = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const job = e.isIntersecting ? this.jobs.get(e.target) : undefined;
+        if (job) this.props.onWant(job);
+      }
+    }, { root: this.box, rootMargin: "400px 0px" });
+    document.addEventListener("selectionchange", this.onSelection);
+    this.box?.addEventListener("scroll", this.onScroll, { passive: true });
+    // The reader's own scroll ends a restore still waiting for text: never fight their hand.
+    for (const ev of ["wheel", "touchstart", "keydown", "mousedown"]) {
+      this.box?.addEventListener(ev, this.onReaderInput, { passive: true });
+    }
+    this.restore();
+    this.observePending();
+  }
+
+  componentWillUnmount(): void {
+    this.observer?.disconnect();
+    document.removeEventListener("selectionchange", this.onSelection);
+    this.box?.removeEventListener("scroll", this.onScroll);
+    for (const ev of ["wheel", "touchstart", "keydown", "mousedown"]) this.box?.removeEventListener(ev, this.onReaderInput);
+  }
+
+  getSnapshotBeforeUpdate(): { row: string; offset: number } | null {
+    return this.restoring ? this.props.place.anchor : this.anchorNow();
+  }
+
+  componentDidUpdate(_p: ListProps, _s: unknown, anchor: { row: string; offset: number } | null): void {
+    if (this.restoring) this.restore();
+    else this.scrollToAnchor(anchor);
+    this.observePending();
+  }
+
+  /** The first row whose bottom is in view, or null when the reader is at the bottom. */
+  private anchorNow(): { row: string; offset: number } | null {
+    const box = this.box;
+    if (!box) return null;
+    if (box.scrollHeight - box.scrollTop - box.clientHeight < 4) return null;
+    const top = box.getBoundingClientRect().top;
+    for (const el of box.querySelectorAll<HTMLElement>("[data-item]")) {
+      const r = el.getBoundingClientRect();
+      if (r.bottom > top) return { row: el.dataset.item!, offset: r.top - top };
+    }
+    return null;
+  }
+
+  /** Puts the anchor row back; true once it and every row in view have their final height. */
+  private scrollToAnchor(anchor: { row: string; offset: number } | null): boolean {
+    const box = this.box;
+    if (!box) return false;
+    if (!anchor) {
+      box.scrollTop = box.scrollHeight;
+      return true;
+    }
+    const el = box.querySelector<HTMLElement>(`[data-item="${CSS.escape(anchor.row)}"]`);
+    if (!el) return false;
+    box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top - anchor.offset;
+    const view = box.getBoundingClientRect();
+    return ![...box.querySelectorAll("[data-pending]")].some((p) => {
+      const r = p.getBoundingClientRect();
+      return r.bottom > view.top && r.top < view.bottom;
+    });
+  }
+
+  /** Puts back the kept place once its rows (and their text) are on screen. */
+  private restore(): void {
+    const place = this.props.place;
+    const placed = this.scrollToAnchor(place.anchor);
+    const sel = place.selection;
+    let selected = sel === null;
+    if (sel && this.box) {
+      const a = this.box.querySelector(`[data-text="${CSS.escape(sel.anchorRow)}"]`);
+      const f = this.box.querySelector(`[data-text="${CSS.escape(sel.focusRow)}"]`);
+      if (a && f) {
+        const [an, ao] = pointAt(a, sel.anchorOffset);
+        const [fn, fo] = pointAt(f, sel.focusOffset);
+        window.getSelection()?.setBaseAndExtent(an, ao, fn, fo);
+        selected = true;
+      }
+    }
+    if (placed && selected) this.restoring = false;
+  }
+
+  private recordAnchor(): void {
+    if (this.restoring) return;
+    this.props.place.anchor = this.anchorNow();
+    this.props.onPlace();
+  }
+
+  private recordSelection(): void {
+    const s = window.getSelection();
+    const box = this.box;
+    if (!s || !box || s.rangeCount === 0 || !s.anchorNode || !s.focusNode) return;
+    if (!box.contains(s.anchorNode) || !box.contains(s.focusNode)) return;
+    if (this.restoring) return;
+    const a = (s.anchorNode instanceof Element ? s.anchorNode : s.anchorNode.parentElement)?.closest("[data-text]");
+    const f = (s.focusNode instanceof Element ? s.focusNode : s.focusNode.parentElement)?.closest("[data-text]");
+    this.props.place.selection = s.isCollapsed || !a || !f ? null : {
+      anchorRow: (a as HTMLElement).dataset.text!, anchorOffset: textOffset(a, s.anchorNode, s.anchorOffset),
+      focusRow: (f as HTMLElement).dataset.text!, focusOffset: textOffset(f, s.focusNode, s.focusOffset),
+    };
+    this.props.onPlace();
+  }
+
+  private observePending(): void {
+    if (!this.observer || !this.box) return;
+    this.observer.disconnect();
+    this.jobs.clear();
+    for (const el of this.box.querySelectorAll<HTMLElement>("[data-pending]")) {
+      const it = this.props.items.find((i) => i.kind === "msg" && i.row.key === el.dataset.item);
+      if (it?.kind === "msg" && it.text.kind === "pending") {
+        this.jobs.set(el, it.text.job);
+        this.observer.observe(el);
+      }
+    }
+  }
+
+  render({ items, names, serverNow, folds }: ListProps) {
+    return (
+      <div class="mc-stream" ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
+        aria-label="Messages" data-stream>
+        <ol class="mc-items">
+          {items.map((it) => it.kind === "msg"
+            ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} />
+            : it.kind === "section"
+              ? <li key={it.key} class={`mc-section mc-section-${it.scope}`} data-item={it.key} data-section={it.scope}>{it.label}</li>
+              : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
+        </ol>
+      </div>
+    );
+  }
+}
+
+function MessageRow({ scope, row, text, names, serverNow }: {
+  scope: Scope; row: ChannelMessageRow; text: RowText; names: (a: string | undefined) => string; serverNow: number;
+}) {
+  const at = row.first_at * 1000;
+  return (
+    <li class={`mc-msg${row.reply_id !== undefined ? " mc-reply" : ""}${text.kind === "pending" ? " mc-pending" : ""}`}
+      data-item={row.key} data-scope={scope} data-pending={text.kind === "pending" ? "" : undefined}
+      aria-busy={text.kind === "pending" ? "true" : undefined}>
+      <div class="mc-msg-head">
+        <span class="mc-who">{names(row.from)}</span>
+        <span class="mc-arrow" aria-hidden="true">→</span>
+        <span class="mc-who">{names(row.to)}</span>
+        {row.reply_id !== undefined ? <span class="mc-tag">reply</span> : null}
+        <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
+      </div>
+      {text.kind === "text"
+        ? <p class="mc-text" data-text={row.key}>{text.text}{text.truncated ? <em class="mc-muted"> (truncated at its node)</em> : null}</p>
+        : null}
+    </li>
+  );
+}
+
+function FoldRow({ item, names, serverNow, folds }: {
+  item: Extract<Item, { kind: "fold" }>; names: (a: string | undefined) => string; serverNow: number;
+  folds: Map<string, boolean>;
+}) {
+  const n = item.rows.length;
+  const first = formatWhen(item.rows[0].row.first_at * 1000, serverNow);
+  const last = formatWhen(item.rows[n - 1].row.first_at * 1000, serverNow);
+  const whys = new Map<string, number>();
+  for (const r of item.rows) whys.set(r.why, (whys.get(r.why) ?? 0) + 1);
+  return (
+    <li class="mc-fold" data-item={item.key} data-fold={item.key} data-scope={item.scope}>
+      <details open={folds.get(item.key) ?? false}
+        onToggle={(e) => folds.set(item.key, (e.currentTarget as HTMLDetailsElement).open)}>
+        <summary>
+          {n} message{n === 1 ? "" : "s"} without text · {first === last ? first : `${first}–${last}`} · why?
+        </summary>
+        <ul class="mc-why">
+          {[...whys].map(([why, count]) => <li key={why}>{count} × {plainWhy(why)}</li>)}
+        </ul>
+        <ul class="mc-fold-rows">
+          {item.rows.map(({ row }) => (
+            <li key={row.key}>{names(row.from)} → {names(row.to)} · {formatWhen(row.first_at * 1000, serverNow)}
+              {row.reply_id !== undefined ? " · reply" : ""}</li>
+          ))}
+        </ul>
+      </details>
+    </li>
+  );
+}
+
+/** The draft: uncontrolled, and never re-rendered for its conversation, so no update rewrites what is being typed. */
+class Composer extends Component<{ place: Place; onPlace: () => void; name: string }> {
+  shouldComponentUpdate(next: { place: Place; name: string }): boolean {
+    return next.place !== this.props.place || next.name !== this.props.name;
+  }
+
+  render({ place, onPlace, name }: { place: Place; onPlace: () => void; name: string }) {
+    return (
+      <form class="mc-composer" onSubmit={(e) => e.preventDefault()}>
+        <label for="mc-draft" class="mc-sr">Draft to {name}</label>
+        <textarea id="mc-draft" data-draft rows={2} placeholder={`Draft to ${name}`} defaultValue={place.draft}
+          onInput={(e) => { place.draft = (e.currentTarget as HTMLTextAreaElement).value; onPlace(); }} />
+        <p class="mc-muted mc-note">Drafts stay in this tab and are never stored. Sending from the preview comes in a later slice; send from the current view.</p>
+      </form>
+    );
+  }
+}
+
+const FOLDS = new Map<string, Map<string, boolean>>();
+
+function ConversationView({ client, conv, all }: { client: Client; conv: Conversation; all: Conversation[] }) {
+  const store = client.store;
+  const epoch = useRef(client.epoch);
+  // An unknown generation keeps and resumes nothing: no draft, no selection, no position.
+  const unknown = conv.generation === 0;
+  const place = useRef<Place>(unknown ? { anchor: null, selection: null, draft: "" } : loadPlace(conv.key)).current;
+  const saveTimer = useRef<number | null>(null);
+  const save = () => {
+    if (unknown || client.epoch !== epoch.current) return;
+    if (saveTimer.current === null) {
+      saveTimer.current = window.setTimeout(() => { saveTimer.current = null; if (client.epoch === epoch.current) savePlace(conv.key, place); }, 150);
+    }
+  };
+  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); }, []);
+  let folds = FOLDS.get(conv.key);
+  if (!folds) FOLDS.set(conv.key, folds = new Map());
+
+  const access: Access = { viewer: client.viewer, body: client.has("message_body"), transcript: client.has("transcript") };
+  const rows = rowsFor(store, conv.id);
+  const texts = rows.map((r) => rowText(store, r, access));
+  const { bound, history } = partition(rows, conv, client.bindings);
+  const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
+  const earlier = [...new Set(history.map((r) => client.bindings.get(r.key)?.get(conv.id))
+    .filter((g): g is number => g !== undefined && g !== conv.generation))].sort((a, b) => a - b);
+  const items: Item[] = [];
+  if (history.length) {
+    items.push({ kind: "section", scope: "history", key: "section:history", label:
+      `History at this address · read-only. ${earlier.length ? `Includes earlier generation ${earlier.join(", ")}. ` : ""}` +
+      "The server does not say which generation these messages belong to, so they are not part of this conversation." });
+    items.push(...readingItems(history, history.map((r) => textOf.get(r.key)!), "history"));
+  }
+  if (history.length && !unknown) {
+    items.push({ kind: "section", scope: "bound", key: "section:bound", label: `This conversation · generation ${conv.generation}` });
+  }
+  items.push(...readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound"));
+  const byId = new Map(all.map((c) => [c.id, c.name]));
+  const names = (a: string | undefined) => (a ? byId.get(a) ?? "outside your grant" : "unknown");
+  const nameSig = [...new Set(rows.flatMap((r) => [r.from, r.to]))].map(names).join(",");
+  const withText = texts.filter((t) => t.kind === "text").length;
+  const without = texts.filter((t) => t.kind === "none").length;
+  const pending = texts.length - withText - without;
+  const serverNow = store.nowServerMs(Date.now());
+  const transcriptHref = `/#/fleet/agent/${encodeURIComponent(conv.node)}/${encodeURIComponent(conv.id)}`;
+
+  let state: ComponentChildren = null;
+  if (client.viewer) state = <p class="mc-state" data-state="hidden">Observers do not receive message traffic.</p>;
+  else if (rows.length === 0 && !store.historyLoaded) state = <p class="mc-state" data-state="loading">Loading message history…</p>;
+  else if (rows.length === 0) state = <p class="mc-state" data-state="no-messages">No messages: {conv.name} has not sent or received a message that your grant shows. New ones appear as they happen.</p>;
+  else if (withText === 0 && pending === 0) {
+    const whys = [...new Set(texts.map((t) => (t.kind === "none" ? plainWhy(t.why) : "")))].join("; ");
+    state = <p class="mc-state" data-state="bodies-unavailable">Message text unavailable for all {rows.length} messages: {whys}.</p>;
+  }
+
+  return (
+    <section class="mc-conv" data-conversation={conv.key} aria-label={`Conversation with ${conv.name}`}>
+      <header class="mc-conv-head">
+        <h2>{conv.name}</h2>
+        <p class="mc-conv-meta">
+          <span>{conv.harness} on {conv.host}</span>
+          <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
+          <SessionStatus client={client} node={conv.node} id={conv.id} />
+        </p>
+        <nav class="mc-sources" aria-label="Sources">
+          <span class="mc-source mc-source-current" aria-current="page">xmsg conversation</span>
+          <a class="mc-source" data-transcript-link href={transcriptHref} target="_blank" rel="noopener">
+            Harness transcript (separate source, current view)
+          </a>
+        </nav>
+        <details class="mc-coverage" data-coverage>
+          <summary>Coverage</summary>
+          <p>{rows.length} message{rows.length === 1 ? "" : "s"} · {withText} with text · {without} without · {pending} loading</p>
+          <p class="mc-muted">
+            {store.historyRetainedFrom !== undefined
+              ? `Mission Control keeps history from ${formatWhen(store.historyRetainedFrom, serverNow)}; each node keeps its own window.`
+              : "History window not reported yet."}
+            {store.channelTruncated ? " Older rows beyond this tab's limit were dropped." : ""}
+          </p>
+          {store.historyCursor
+            ? <button type="button" class="mc-btn" onClick={() => client.requestHistory(store.historyCursor)}>Load older history</button>
+            : null}
+        </details>
+      </header>
+      {state}
+      <MessageList items={items} sig={signature(items, nameSig)} place={place} names={names} serverNow={serverNow}
+        folds={folds} onWant={(job) => client.want(job)} onPlace={save} />
+      {unknown
+        ? <p class="mc-muted mc-note mc-composer" data-no-draft>This session reports no generation, so Mission Control keeps no draft or place for it.</p>
+        : <Composer place={place} onPlace={save} name={conv.name} />}
+    </section>
+  );
+}
+
+export function App({ client }: { client: Client }) {
+  const [, setVersion] = useState(0);
+  const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
+  const [host, setHost] = useState("");
+  // Read only after the hello has checked whose places these are (adoptPrincipal).
+  const remembered = useRef<boolean>(!route);
+  const seenEpoch = useRef(client.epoch);
+  useState(() => purgeObsolete());
+
+  useEffect(() => {
+    const off = client.on((c) => {
+      if (c !== "data") return;
+      if (client.epoch !== seenEpoch.current) {
+        seenEpoch.current = client.epoch;
+        forgetPlaces();
+        FOLDS.clear();
+        if (client.authorityLost) {
+          // The conversation id leaves the address bar and this history entry too.
+          window.history.replaceState(null, "", window.location.pathname);
+          setRoute(null);
+        }
+      }
+      setVersion((v) => v + 1);
+    });
+    const onHash = () => { remembered.current = false; setRoute(parseHash(window.location.hash)); };
+    window.addEventListener("hashchange", onHash);
+    return () => { off(); window.removeEventListener("hashchange", onHash); };
+  }, [client]);
+
+  const store = client.store;
+  const synced = store.subs.get("fleet")?.synced === true;
+  const all = synced ? listConversations(store) : [];
+  // A remembered conversation reopens only when the grant still shows that exact generation.
+  if (synced && remembered.current) {
+    remembered.current = false;
+    const r = recallLast();
+    const hit = r ? all.find((c) => c.key === r) : undefined;
+    if (hit) window.history.replaceState(null, "", formatHash(hit));
+    if (hit && route !== r) setRoute(r);
+  }
+  const selected = route ? all.find((c) => c.key === route) ?? null : null;
+  if (selected && selected.generation !== 0) rememberLast(selected.key);
+
+  let main: ComponentChildren;
+  if (client.authorityLost && !synced) {
+    main = <p class="mc-state" data-state="revoked">Access changed ({client.authorityLost.replace(/_/g, " ")}). Protected content was cleared{client.stopped ? "." : "; checking what this sign-in can still see…"}</p>;
+  } else if (!synced) {
+    main = <p class="mc-state" data-state="connecting">Connecting to Mission Control…</p>;
+  } else if (selected) {
+    main = <ConversationView key={selected.key} client={client} conv={selected} all={all} />;
+  } else if (route) {
+    const [node, id] = JSON.parse(route) as [string, string, number];
+    const newer = all.find((c) => c.node === node && c.id === id);
+    main = newer
+      ? <p class="mc-state" data-state="generation-changed">That generation of the session is no longer current. <a href={formatHash(newer)}>Open generation {newer.generation}</a>.</p>
+      : <p class="mc-state" data-state="not-available">This conversation was not found, or is not available to this sign-in.</p>;
+  } else {
+    main = <p class="mc-state" data-state="none-selected">Choose a session to open its conversation.</p>;
+  }
+
+  return (
+    <div class="mc-app" data-mc-next>
+      <header class="mc-bar">
+        <h1>Mission Control <span class="mc-preview">preview</span></h1>
+        <ConnectionStatus client={client} />
+        <a class="mc-btn" href="/">Current view</a>
+        {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
+      </header>
+      <div class="mc-body">
+        <Picker conversations={all} selected={selected?.key ?? null} host={host} onHost={setHost} />
+        <main class="mc-main">{main}</main>
+      </div>
+    </div>
+  );
+}
+
+export { Fragment };
