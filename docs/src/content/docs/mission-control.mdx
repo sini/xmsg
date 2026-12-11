@@ -25,7 +25,7 @@ label means.
 - **Sign out right after signing in.** Sign out no longer fails with "request refused" in Safari, Chrome and other browsers. Each refused sign-out is now recorded in the audit log with its reason. [Sign in and sign out](#sign-in-and-sign-out).
 - **Sign out after a session ends.** Sign out works even when an upgrade, an administrator or expiry has already ended the session. A page that has lost its session offers Sign in, and a page restored from the browser's back-forward cache reloads. [Sign in and sign out](#sign-in-and-sign-out).
 - **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
-- **Planned Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
+- **Planned Workspace view.** Return to the conversation you were in, scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
 - **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
@@ -170,6 +170,14 @@ stays selected. The host you chose stays chosen too. It adds no data and no perm
 the other views already receive.
 
 Workspace is built to scan the fleet and act on what is waiting.
+
+- **The conversation you were in.** Opening Mission Control with no link returns you to the session
+  conversation you last had open in Workspace, in this browser. If your grant no longer shows that
+  session, Workspace opens without a selection. Switching host, or switching view and back, keeps the
+  selected session.
+- **From a request to its conversation.** In **Requests**, each request from a session you can see
+  has **Open conversation**, which opens that session in Workspace in one step. A request you can
+  decide is still decided in **Requests**: **Decide in Requests** takes you back to it.
 
 - **What each session needs.** Every session in the list shows its name, its harness and what it
   needs in plain words: **Working**, **Waiting on background work**, **Idle**, **Lost contact**

@@ -1,5 +1,7 @@
 import { PublicOverridePanel } from "./public-override.ts";
-import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
+import {
+  advertisedEndpoint, endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection,
+} from "./session-panel.ts";
 import { executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import { CLIENT_DEFAULTS, RosterStore, transcriptKey } from "./projection.ts";
@@ -10,6 +12,8 @@ import type { Agent, SendView } from "./conversations.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
 import { formatRoute, parseRoute, type Route, type RouteSelection, type View } from "./route.ts";
 
+/** Per-browser convenience only: the session an owner last had open, as a Workspace route. */
+const LAST_SESSION_KEY = "mc.workspace.lastSession";
 const PANE_REFRESH_MS = 5_000;
 const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
 const RECONNECT_CAP_MS = CLIENT_DEFAULTS.reconnect_cap_ms;
@@ -53,6 +57,8 @@ class MissionControlClient {
   private pendingRoute: Route | null = null;
   /** The hash this client last read or wrote; any other route in the URL is a pending user navigation. */
   private routeHash = "";
+  /** The landing route came from this browser's memory, so it is checked against the grant before use. */
+  private restoredRoute = false;
   private readonly executorSubs = new Map<string, string>();
   private readonly pendingSubscriptions = new Map<number, string>();
   private readonly pendingTranscripts = new Map<number, string>();
@@ -105,6 +111,7 @@ class MissionControlClient {
   }
 
   start(): void {
+    this.restoreLastSession();
     this.readRoute();
     window.addEventListener("hashchange", () => {
       this.readRoute();
@@ -137,6 +144,21 @@ class MissionControlClient {
       : { kind: "session", node, session: sel.id, generation: sel.generation };
   }
 
+  /** An owner who lands with no link returns to the conversation they last had open. */
+  private restoreLastSession(): void {
+    if (this.viewer || window.location.hash.length > 1) return;
+    let saved: string | null = null;
+    try {
+      saved = window.localStorage.getItem(LAST_SESSION_KEY);
+    } catch {
+      return;
+    }
+    const route = saved ? parseRoute(saved) : null;
+    if (!saved || route?.view !== "workspace" || route.selection?.kind !== "agent") return;
+    this.restoredRoute = true;
+    history.replaceState(history.state, "", saved);
+  }
+
   /** The view and selection follow the URL; `#live/...` keeps its own meaning and opens the Fleet view. */
   private readRoute(): void {
     this.routeHash = window.location.hash;
@@ -158,7 +180,10 @@ class MissionControlClient {
     this.pendingRoute = null;
     const s = route.selection;
     this.syncExecutorSubs();
-    if (!s) return;
+    // A remembered session the grant no longer shows opens the Workspace without a selection.
+    const restored = this.restoredRoute;
+    this.restoredRoute = false;
+    if (!s || (restored && s.kind === "agent" && !advertisedEndpoint(this.store, s.node, s.id))) return;
     if (s.kind === "thread") {
       if (this.viewer) return;
       this.thread = s.thread;
@@ -177,8 +202,16 @@ class MissionControlClient {
   private writeRoute(): void {
     if (liveHash() || this.pendingRoute) return;
     if (window.location.hash !== this.routeHash && parseRoute(window.location.hash)) return;
-    const hash = formatRoute({ view: this.view, selection: this.routeSelection() });
+    const selection = this.routeSelection();
+    const hash = formatRoute({ view: this.view, selection });
     if (window.location.hash !== hash) history.replaceState(history.state, "", hash);
+    if (hash !== this.routeHash && !this.viewer && selection?.kind === "agent") {
+      try {
+        window.localStorage.setItem(LAST_SESSION_KEY, formatRoute({ view: "workspace", selection }));
+      } catch {
+        // Storage can be blocked; landing then simply opens the default view.
+      }
+    }
     this.routeHash = hash;
   }
 
