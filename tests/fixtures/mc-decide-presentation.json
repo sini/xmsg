@@ -1,0 +1,10 @@
+{
+  "verb": "decide",
+  "node": "laptop-a",
+  "selector": { "kind": "execution", "session_id": "session-1", "generation": 1 },
+  "params": [
+    { "name": "decision", "value": "approve" },
+    { "name": "tool_label", "value": "execute" },
+    { "name": "expires_at", "value": "EXPIRES_AT" }
+  ]
+}

@@ -7085,6 +7085,34 @@ pub(super) mod tests {
         assert!(client_commits(&prepared, "appr-u5-1", &curl));
     }
 
+    /// The prepared `decide` presentation, exactly: the browser preview's test fixture
+    /// (tests/mc_next_browser.py) answers from the same golden file, so the two cannot drift.
+    #[tokio::test]
+    async fn decide_presentation_matches_the_shared_golden() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_approval_channel("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner_browser, _, _) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let prepared = prepare(
+            &issuer,
+            &owner_browser.record,
+            "ws",
+            decide_req(1002, now_ms(), "laptop-a", "approve", exp),
+        )
+        .unwrap();
+        let mut golden: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/mc-decide-presentation.json"
+        ))
+        .unwrap();
+        golden["params"][2]["value"] = json!(exp);
+        assert_eq!(prepared.body["presentation"], golden);
+    }
+
     #[tokio::test]
     async fn u5_owner_browser_decides_through_executor_approval_channel() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
