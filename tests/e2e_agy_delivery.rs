@@ -1171,6 +1171,11 @@ exit 0
     assert_eq!(send_json["outcome"], "queued");
     assert!(!argv_log.exists(), "must not deliver before hook registers");
 
+    // The hook's check arms the proc watcher, which then sees the hook process carrying agy
+    // credentials. Holding the hook's registration open for several watcher intervals makes the
+    // watcher's registration of the same process land inside it on every run: it must not clear
+    // the env the hook records.
+    xmsg::agy::hook_registration_test_hold::set(xmsg::agy::AGY_PROC_WATCH_INTERVAL * 5);
     // Run PreInvocation hook as a child of the attested agy root, with LS env vars.
     let xmsg_bin = env!("CARGO_BIN_EXE_xmsg");
     let mut hook = spawn::command(xmsg_bin)
@@ -1196,6 +1201,7 @@ exit 0
         .write_all(format!(r#"{{"conversationId":"{conv_id}"}}"#).as_bytes())
         .unwrap();
     let out = hook.wait_with_output().unwrap();
+    xmsg::agy::hook_registration_test_hold::set(Duration::ZERO);
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);

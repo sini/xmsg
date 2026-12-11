@@ -1190,8 +1190,14 @@ pub async fn run_agent_server_with_listener(
                                 let mut restored_creds = false;
                                 let registration_changed;
                                 {
+                                    // Decided and recorded under the db lock, as the agy hook request
+                                    // does, so this env clear cannot land after the hook's env write.
+                                    let db = state_clone.db.lock();
                                     let mut store_lock = state_clone.agy_store.write().unwrap();
                                     registration_changed = store_lock.get(&session_key).is_none_or(|info| info.pid != reg.pid || info.starttime != reg.starttime);
+                                    if let (true, Ok(db)) = (registration_changed, &db) {
+                                        let _ = crate::locator::record(db, &session_key, "agy", &conv_id, None);
+                                    }
                                     store_lock
                                         .entry(session_key.clone())
                                         .and_modify(|current| {
@@ -1263,9 +1269,6 @@ pub async fn run_agent_server_with_listener(
                                 crate::agy::notify_agy_escrow();
                                 if let Ok(db) = state_clone.db.lock() {
                                     let now = crate::storage::now_epoch_secs();
-                                    if registration_changed {
-                                        let _ = crate::locator::record(&db, &session_key, "agy", &conv_id, None);
-                                    }
                                     let _ = crate::storage::mark_live(
                                         &db,
                                         &session_key,
