@@ -3070,6 +3070,41 @@ pub(super) mod tests {
         })).unwrap()
     }
 
+    /// The stop review is not an approval review, so it never carries the action summary.
+    #[tokio::test]
+    async fn stop_review_never_carries_the_action_summary() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let remote: RemoteExecutorConfig = serde_json::from_value(json!({
+            "node":"fixture.node","observe":true,"commands":["stop"],
+            "actor":{"iss":"https://poll.fixture","sub":"poller"}
+        }))
+        .unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands =
+            Commands::configured(None).with_remotes(std::slice::from_ref(&remote));
+        let mut view = attested_view();
+        let mut row = attested_executor_session();
+        row.attention = serde_json::from_value(json!({
+            "state":"awaiting_approval","stop_reason":null,"not_supported":[],"refused_permissions":0,
+            "pending_approval":{"tool_label":"execute","expires_at":4_000_000_000_i64,
+                "approval_ref":"appr-1","action":{"subject":"curl","more":1}}
+        }))
+        .unwrap();
+        view.sessions.push(row);
+        issuer.observe_executor(&mut view);
+        assert_eq!(json!(view).to_string().matches("\"action\"").count(), 1);
+        let stop = prepare(&issuer, &owner.record, "ws", executor_stop(400, now_ms())).unwrap();
+        assert_eq!(stop.body["type"], "prepared");
+        let attention = &stop.body["presentation"]["attention"];
+        assert_eq!(attention["pending_approval"]["approval_ref"], "appr-1");
+        assert!(
+            attention["pending_approval"].get("action").is_none(),
+            "{attention}"
+        );
+    }
+
     #[tokio::test]
     async fn remote_executor_requires_an_owner_browser_and_an_unmasked_node() {
         use super::super::authority::{GrantPreset, Permission};
