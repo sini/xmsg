@@ -46,6 +46,14 @@
               python3 tests/mc_workspace_browser.py \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-workspace-browser.log"
+              # The iPad portrait path: WebKit at the 13-inch viewport with touch, an approximation, not the device.
+              PLAYWRIGHT_BROWSERS_PATH="${webkit}" \
+                __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json" \
+                LIBGL_ALWAYS_SOFTWARE=1 \
+                LD_LIBRARY_PATH="${pkgs.mesa}/lib:${pkgs.libglvnd}/lib" \
+                python3 tests/mc_workspace_browser.py \
+                --assets-dir assets/mc-roster \
+                --engine webkit | tee "$out/mc-workspace-webkit-ipad.log"
               python3 tests/tmjs_wr8b_live_acceptance.py \
                 --xmsg-bin "${package}/bin/xmsg" \
                 --assets-dir assets/mc-roster \

@@ -220,6 +220,8 @@ def make_handler(fx: Fixture):
             if self.headers.get("Upgrade", "").lower() == "websocket":
                 key = self.headers.get("Sec-WebSocket-Key", "")
                 accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+                # WebKit (Safari's engine) rejects a 101 on an HTTP/1.0 status line, the handler's default.
+                self.protocol_version = "HTTP/1.1"
                 self.send_response(101, "Switching Protocols")
                 for k, v in (("Upgrade", "websocket"), ("Connection", "Upgrade"), ("Sec-WebSocket-Accept", accept),
                              ("Sec-WebSocket-Protocol", "xmsg.mission-control.v1")):

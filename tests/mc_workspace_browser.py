@@ -780,6 +780,73 @@ def cell_request_one_hop(browser, origin, fx):
             context.close()
 
 
+# 13-inch iPad in CSS pixels. WebKit at this viewport with touch approximates Safari on the iPad; it is not the device.
+IPAD_PORTRAIT = {"width": 1032, "height": 1376}
+IPAD_LANDSCAPE = {"width": 1376, "height": 1032}
+
+
+def cell_ipad_portrait(browser, origin, fx):
+    """iPad portrait, approximated by WebKit at the 13-inch viewport with touch (not hardware).
+
+    A verified request opens its exact conversation and is decided through Requests (this proves the
+    existing decide prepare is sent, not that the decision settles); hosts switch and come back; the
+    device rotates and back; a reopen returns to the conversation; keyboard focus stays visible.
+    """
+    with executor(DECIDABLE):
+        context = browser.new_context(viewport=IPAD_PORTRAIT, has_touch=True)
+        page = context.new_page()
+        errors = []
+        page.on("pageerror", lambda e: errors.append(str(e)))
+        try:
+            page.goto(f"{origin}/#/requests", wait_until="domcontentloaded")
+            row = page.locator(f"[data-executor-request='{OPS_DECISION}']")
+            expect(row).to_be_visible(timeout=10000)
+            row.locator("[data-open-conversation]").tap()
+            pane_is(page, BOX, OPS)
+            expect(page.locator(".mc-ws-pane [data-source='xmsg']")).to_be_visible()
+            expect(page.locator(".mc-ws-rail")).to_be_visible()  # portrait iPad keeps the host rail
+            page.locator(".mc-ws-pane [data-request-cta='decide']").tap()
+            expect(row).to_have_class(re.compile(r"\bmc-request-selected\b"))
+            before = len(fx.frames)
+            row.locator("[data-decide-action='approve']").tap()
+            page.wait_for_timeout(600)
+            decided = [f for f in fx.frames[before:] if f.get("type") == "prepare" and f.get("verb") == "decide"]
+            assert decided and "ops-session" in json.dumps(decided[0]), fx.frames[before:]
+            # Switch hosts and come back: the conversation stays selected.
+            page.locator("[data-mc-view='workspace']").tap()
+            pane_is(page, BOX, OPS)
+            page.locator(".mc-ws-host[data-workspace='workstation']").tap()
+            pane_is(page, BOX, OPS)
+            page.locator(".mc-ws-host[data-workspace='']").tap()
+            expect(agent(page, BOX, OPS)).to_have_attribute("aria-current", "true")
+            if getattr(fx, "shots", None):
+                page.evaluate("window.scrollTo(0, 0)")
+                page.screenshot(path=str(fx.shots / "ipad-webkit-approx-portrait-1032x1376.png"), full_page=True)
+            # Rotate to landscape and back.
+            page.set_viewport_size(IPAD_LANDSCAPE)
+            pane_is(page, BOX, OPS)
+            expect(page.locator(".mc-ws-rail")).to_be_visible()
+            if getattr(fx, "shots", None):
+                page.evaluate("window.scrollTo(0, 0)")
+                page.screenshot(path=str(fx.shots / "ipad-webkit-approx-landscape-1376x1032.png"), full_page=True)
+            page.set_viewport_size(IPAD_PORTRAIT)
+            pane_is(page, BOX, OPS)
+            # Reopen with no link: the same conversation.
+            page.goto(f"{origin}/?reopen", wait_until="domcontentloaded")
+            pane_is(page, BOX, OPS)
+            # Keyboard (a hardware keyboard on the iPad): the jump moves focus to the visible request card.
+            page.locator("[data-needs-jump]").focus()
+            page.keyboard.press("Enter")
+            for moment in ("immediately", "after a render"):
+                got = page.evaluate("""() => { const e = document.activeElement;
+                    return e && e !== document.body ? { card: e.dataset.requestCard !== undefined, visible: e.offsetParent !== null } : null; }""")
+                assert got and got["card"] and got["visible"], (moment, got)
+                page.wait_for_timeout(1300)
+            assert not errors, errors
+        finally:
+            context.close()
+
+
 def cell_first_message(browser, origin, fx):
     """Tablet landscape: the status and context blocks leave the first message high on the screen."""
     context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}", viewport={"width": 1180, "height": 820})
@@ -906,29 +973,40 @@ CELLS = [
     ("host switching keeps the selected session", cell_host_switch_keeps_selection),
     ("a verified request opens in its conversation in one hop", cell_request_one_hop),
     ("tablet landscape: the first message is high on screen", cell_first_message),
+    ("iPad portrait (WebKit viewport approximation, not hardware)", cell_ipad_portrait),
 ]
+
+
+WEBKIT_ONLY = {cell_ipad_portrait}
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--chromium", required=True)
+    parser.add_argument("--chromium", help="Chromium executable; required for --engine chromium")
+    parser.add_argument("--engine", choices=("chromium", "webkit"), default="chromium",
+                        help="webkit runs the WebKit-only cells (the iPad approximation); chromium runs the rest")
     parser.add_argument("--assets-dir", type=Path, required=True)
     parser.add_argument("--screenshots", type=Path)
     parser.add_argument("--prefix", default="", help="file name prefix for --screenshots")
     parser.add_argument("--only", help="run the cells whose name contains this text")
     args = parser.parse_args()
+    if args.engine == "chromium" and not args.chromium:
+        parser.error("--chromium is required with --engine chromium")
     fx = WorkspaceFixture(args.assets_dir)
+    fx.shots = args.screenshots if args.engine == "webkit" else None
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(fx))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{srv.server_port}"
     failed = []
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(executable_path=args.chromium,
-                                        args=["--no-sandbox", "--no-zygote", "--disable-dev-shm-usage", "--disable-gpu"])
+            browser = p.webkit.launch() if args.engine == "webkit" else p.chromium.launch(
+                executable_path=args.chromium, args=["--no-sandbox", "--no-zygote", "--disable-dev-shm-usage", "--disable-gpu"])
             try:
                 for name, cell in CELLS:
                     if args.only and args.only not in name:
+                        continue
+                    if (cell in WEBKIT_ONLY) != (args.engine == "webkit"):
                         continue
                     try:
                         cell(browser, origin, fx)
@@ -936,7 +1014,7 @@ def main():
                     except Exception as err:  # each cell reports on its own, so a RED run names every failure
                         failed.append(name)
                         print(f"FAIL {name}: {(str(err) or repr(err)).splitlines()[0][:300]}")
-                if args.screenshots and not failed:
+                if args.screenshots and not failed and args.engine == "chromium":
                     screenshots(browser, origin, fx, args.screenshots, args.prefix)
                     print(f"screenshots written to {args.screenshots}")
             finally:
