@@ -482,7 +482,8 @@ export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
   const [host, setHost] = useState("");
-  const remembered = useRef<string | null>(route ? null : recallLast());
+  // Read only after the hello has checked whose places these are (adoptPrincipal).
+  const remembered = useRef<boolean>(!route);
   const seenEpoch = useRef(client.epoch);
   useState(() => purgeObsolete());
 
@@ -493,10 +494,15 @@ export function App({ client }: { client: Client }) {
         seenEpoch.current = client.epoch;
         forgetPlaces();
         FOLDS.clear();
+        if (client.authorityLost) {
+          // The conversation id leaves the address bar and this history entry too.
+          window.history.replaceState(null, "", window.location.pathname);
+          setRoute(null);
+        }
       }
       setVersion((v) => v + 1);
     });
-    const onHash = () => { remembered.current = null; setRoute(parseHash(window.location.hash)); };
+    const onHash = () => { remembered.current = false; setRoute(parseHash(window.location.hash)); };
     window.addEventListener("hashchange", onHash);
     return () => { off(); window.removeEventListener("hashchange", onHash); };
   }, [client]);
@@ -506,9 +512,9 @@ export function App({ client }: { client: Client }) {
   const all = synced ? listConversations(store) : [];
   // A remembered conversation reopens only when the grant still shows that exact generation.
   if (synced && remembered.current) {
-    const r = remembered.current;
-    remembered.current = null;
-    const hit = all.find((c) => c.key === r);
+    remembered.current = false;
+    const r = recallLast();
+    const hit = r ? all.find((c) => c.key === r) : undefined;
     if (hit) window.history.replaceState(null, "", formatHash(hit));
     if (hit && route !== r) setRoute(r);
   }

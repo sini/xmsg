@@ -138,6 +138,7 @@ class Fixture:
         self.revoke_at_read = 0     # answer the Nth body read with a correlated fatal `revoked`
         self.body_reads = 0
         self.legacy = False         # add a session that reports no activity, so no generation
+        self.principal = "p_1"
         self.extra_history = []
 
     def caps(self):
@@ -205,7 +206,7 @@ class Fixture:
         if t == "hello":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": self.caps(),
-                "connection": "c_1", "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
+                "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser"},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
                            "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": 15000}}))
@@ -474,6 +475,10 @@ def cell_revoke(run):
             assert secret not in whole, f"protected content {secret!r} still shown after revoke"
         kept = page.evaluate("Object.keys(localStorage).filter(k => k.startsWith('mc.next.'))")
         assert kept == [], f"places kept after revoke: {kept}"
+        # inner_text skips textarea values: the draft is checked on its own.
+        drafts = page.locator("[data-draft]")
+        assert drafts.count() == 0 or drafts.input_value() == "", "a draft survived the revoke"
+        assert "#/c/" not in page.url, f"the conversation id stayed in the address: {page.url}"
     finally:
         context.close()
 
@@ -652,6 +657,42 @@ def cell_unknown_generation(run):
         context.close()
 
 
+def cell_other_principal(run):
+    """Places kept in a closed tab are never restored to a different sign-in on the same browser."""
+    context, page = open_lead(run)
+    try:
+        page.locator("[data-stream]").evaluate("el => { el.scrollTop = 300; }")
+        page.locator("[data-draft]").fill("Synthetic draft from the first principal")
+        page.wait_for_timeout(600)
+        page.close()
+        run.fx.principal = "p_OTHER"
+        _, again = run.page(context=context)
+        expect(again.locator("[data-state='none-selected']")).to_be_visible()
+        kept = again.evaluate("Object.keys(localStorage).filter(k => k.startsWith('mc.next.pos:') || k === 'mc.next.last')")
+        assert kept == [], f"the first principal's places survived another principal's hello: {kept}"
+        again.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}")
+        expect(again.locator("[data-draft]")).to_have_value("")
+    finally:
+        context.close()
+
+
+def cell_scope_reset(run):
+    """A node masked and unmasked: no cached text returns without a fresh read."""
+    context, page = open_lead(run)
+    try:
+        run.fx.deny = True
+        run.fx.send({"v": 1, "type": "gap", "sub": "fleet", "reason": "scope_changed", "unknown_loss": False, "reset": True})
+        run.fx.send({"v": 1, "type": "snapshot", "sub": "fleet", "part": 0, "final": True, "stream_epoch": "e2",
+                     "cursor": "fleet_c2", "server_at": NOW_MS + 200, "truncated": False, "nodes": run.fx.nodes()})
+        expect(page.locator("[data-fold]").filter(has_text="not found or denied").first).to_be_attached(timeout=8000)
+        page.wait_for_timeout(800)
+        whole = page.locator("body").inner_text()
+        assert send_text(PAIRS - 1) not in whole and reply_text(PAIRS - 1) not in whole, \
+            "text cached before the scope change came back without a fresh read"
+    finally:
+        context.close()
+
+
 def cell_host_switch(run):
     """Switching host keeps the open conversation and its URL; the list shows the other host."""
     context, page = open_lead(run)
@@ -765,6 +806,8 @@ CELLS = {
     "authority-first": cell_authority_first,
     "same-address-replacement": cell_same_address_replacement,
     "unknown-generation": cell_unknown_generation,
+    "other-principal": cell_other_principal,
+    "scope-reset": cell_scope_reset,
     "host-switch": cell_host_switch,
     "async-after-switch": cell_async_after_switch,
     "grant-denied": cell_grant_denied,
@@ -790,7 +833,8 @@ MUTANTS = [
     ("revoke-as-reconnect", "revoke", "client.ts",
      "      } else if (ev.code === 4401 || ev.code === 4403) {", "      } else if (ev.code === 4401) {"),
     ("revoke-keeps-bodies", "replacement", "client.ts",
-     "    this.store.messageBodies.clear();\n    this.store.transcripts.clear();\n", ""),
+     "    this.store.messageBodies.clear();\n    this.store.transcripts.clear();\n    this.bindings.clear();\n    this.emit(\"data\");",
+     "    this.bindings.clear();\n    this.emit(\"data\");"),
     ("restore-unchecked", "replacement", "app.tsx",
      "    if (hit && route !== r) setRoute(r);", "    if (route !== r) setRoute(r);"),
     ("no-place-restore", "return-exact", "model.ts",
@@ -813,6 +857,10 @@ MUTANTS = [
      "bindings.get(row.key)?.get(conv.id) === conv.generation", "bindings.get(row.key)?.has(conv.id)"),
     ("unknown-generation-resumes", "unknown-generation", "app.tsx",
      "  const unknown = conv.generation === 0;", "  const unknown = false;"),
+    ("skip-principal-check", "other-principal", "model.ts",
+     "  if (kept !== principal) forgetPlaces();\n", ""),
+    ("scope-change-keeps-text", "scope-reset", "client.ts",
+     '        if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") this.resetScope();\n', ""),
     ("host-switch-drops-selection", "host-switch", "app.tsx",
      "host={host} onHost={setHost} />", "host={host} onHost={(v) => { setHost(v); window.location.hash = \"\"; }} />"),
     ("drop-after-switch", "async-after-switch", "app.tsx",

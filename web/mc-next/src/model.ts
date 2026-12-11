@@ -124,6 +124,8 @@ const POS_PREFIX = "mc.next.pos:";
 /** Earlier builds kept whole places, drafts included, under this prefix; they are deleted on load. */
 const OBSOLETE_PREFIX = "mc.next.place:";
 export const LAST_KEY = "mc.next.last";
+/** The principal whose sign-in wrote the kept places; another principal never reads them. */
+const PRINCIPAL_KEY = "mc.next.principal";
 const TAB = new Map<string, Place>();
 
 function storage(): Storage | null {
@@ -180,10 +182,28 @@ export function forgetPlaces(): void {
   try {
     for (let i = s.length - 1; i >= 0; i--) {
       const k = s.key(i);
-      if (k && (k.startsWith(POS_PREFIX) || k.startsWith(OBSOLETE_PREFIX) || k === LAST_KEY)) s.removeItem(k);
+      if (k && (k.startsWith(POS_PREFIX) || k.startsWith(OBSOLETE_PREFIX) || k === LAST_KEY || k === PRINCIPAL_KEY)) {
+        s.removeItem(k);
+      }
     }
   } catch {
     /* nothing kept */
+  }
+}
+
+/** Called on every hello: places kept for another (or an unknown) principal are forgotten first. */
+export function adoptPrincipal(principal: string): void {
+  let kept: string | null = null;
+  try {
+    kept = storage()?.getItem(PRINCIPAL_KEY) ?? null;
+  } catch {
+    kept = null;
+  }
+  if (kept !== principal) forgetPlaces();
+  try {
+    storage()?.setItem(PRINCIPAL_KEY, principal);
+  } catch {
+    /* nothing kept, so nothing to protect */
   }
 }
 

@@ -244,7 +244,9 @@ In this first version you can:
   come back. Only the scroll position is kept after the tab closes, so a new tab or a reopened
   browser returns to the same place in the conversation. Draft text is never written to browser storage.
   Updates that arrive while you read never move the page, clear a selection or take focus from the
-  draft. A session that was replaced, or that your sign-in can no longer see, is not reopened.
+  draft. A session that was replaced, or that your sign-in can no longer see, is not reopened. Kept
+  positions belong to one sign-in: when someone else signs in on the same browser, they are deleted
+  before anything opens.
 - **Keep generations apart.** A conversation belongs to one generation of a session. Messages the
   page saw arrive while that generation was current are shown as the conversation. Older messages
   at the same address, including those of a replaced generation, appear above them as read-only
@@ -260,8 +262,10 @@ In this first version you can:
 - **See status.** The session's status line says when Mission Control lost contact with its node.
   **Coverage** shows how many messages have text and how far back history goes.
 
-When your access is revoked or changes, the page clears every conversation, message text, selection
-and saved draft at once. It then shows only what your new access allows. Drafts are not sent from
+When your access is revoked or changes, the page clears every conversation, message text, selection,
+draft and kept position at once, and removes the conversation from the address bar. When a node is
+hidden from your view, the page drops every message text it has read, so nothing comes back
+without a fresh read. It then shows only what your new access allows. Drafts are not sent from
 the preview yet: send from the current view.
 
 ## Fleet tree
