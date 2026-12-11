@@ -39,6 +39,11 @@ def nodes():
     out[2]["endpoints"][0]["activity"] = act("blocked", NOW - 2400, block="input")
     if MODE["fleet"] != "default":
         out[1]["endpoints"][1]["activity"] = act("idle", NOW - 120)
+    if MODE["fleet"] == "replaced":
+        # fleet-ops-e2's execution was replaced: a new generation registered under a new address, same label.
+        out[1]["endpoints"][1] = endpoint(OPS_NEXT, BOX, "claude", "fleet-ops-e2", act("idle", NOW - 30))
+    if MODE["fleet"] == "revoked":
+        del out[1]["endpoints"][1]
     if MODE["fleet"] == "healthy":
         silent["activity"] = act("idle", NOW - 60)
         out[2].update(status="healthy", delivery="live", last_source_at=NOW_MS - 3000)
@@ -76,6 +81,13 @@ def with_approval(ref):
 
 
 DECIDABLE = with_approval("ar-1")
+OPS_NEXT = f"4d5e6f70-7777-4f08-b6e1-3d7a0c9f2e62@{BOX}"
+REPLACED = {**convo.EXECUTOR, "sessions": [*convo.EXECUTOR["sessions"], {
+    "session_id": "ops-session", "generation": 2, "team_id": "ops", "harness": "claude",
+    "repo_identity": "example/ops", "base_revision": "b" * 40, "state": "working",
+    "attention": {"state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0},
+    "ready": True, "address": OPS_NEXT, "observed_at": NOW_MS - 1000, "backend": "tmux",
+}]}
 UNAVAILABLE = with_approval(None)
 OPS_DECISION = f"{BOX}:ops-session:1"
 
@@ -615,6 +627,41 @@ def cell_return_point(browser, origin, fx):
         context.close()
 
 
+def cell_return_after_request(browser, origin, fx):
+    """The remembered conversation is the one opened last, also from Requests, and never its replacement."""
+    saved = "localStorage.getItem('mc.workspace.lastSession')"
+    context = browser.new_context()
+    page = context.new_page()
+    try:
+        with executor(DECIDABLE):
+            page.goto(f"{origin}/#/workspace/agent/{WS1}/{REVIEW}", wait_until="domcontentloaded")
+            pane_is(page, WS1, REVIEW)
+            page.goto(f"{origin}/#/requests", wait_until="domcontentloaded")
+            page.locator(f"[data-executor-request='{OPS_DECISION}'] [data-open-conversation]").click()
+            pane_is(page, BOX, OPS)
+            expect(page.locator(".mc-ws-pane")).to_be_visible()
+            page.goto(f"{origin}/?again", wait_until="domcontentloaded")
+            pane_is(page, BOX, OPS)
+            assert page.evaluate(saved) == f"#/workspace/agent/{BOX}/{OPS.replace('@', '%40')}", page.evaluate(saved)
+        # The execution was replaced (new generation, new address, same label): the memory does not follow it.
+        with fleet("replaced"), executor(REPLACED):
+            page.goto(f"{origin}/?replaced", wait_until="domcontentloaded")
+            expect(page.locator("[data-mc-view='workspace']")).to_have_attribute("aria-pressed", "true")
+            expect(agent(page, BOX, OPS_NEXT)).to_have_count(1)  # the replacement is on screen, not selected
+            expect(agent(page, BOX, OPS_NEXT)).to_have_attribute("aria-current", "false")
+            expect(page.locator(".mc-ws-pane [data-empty-state]")).to_have_attribute("data-empty-state", "none")
+            assert "/agent/" not in page.url, page.url
+        # The session is gone from the grant: the memory opens nothing and reveals nothing.
+        page.evaluate(f"localStorage.setItem('mc.workspace.lastSession', '#/workspace/agent/{BOX}/{OPS.replace('@', '%40')}')")
+        with fleet("revoked"):
+            page.goto(f"{origin}/?revoked", wait_until="domcontentloaded")
+            expect(page.locator("[data-mc-view='workspace']")).to_have_attribute("aria-pressed", "true")
+            expect(page.locator(".mc-ws-pane [data-empty-state]")).to_have_attribute("data-empty-state", "none")
+            expect(agent(page, BOX, OPS)).to_have_count(0)
+    finally:
+        context.close()
+
+
 def cell_host_switch_keeps_selection(browser, origin, fx):
     """Switching host never drops the selected session, from the keyboard or on a phone."""
     context, page = open_page(browser, origin, f"#/workspace/agent/{BOX}/{OPS}")
@@ -808,6 +855,7 @@ CELLS = [
     ("phone back: keeps filters and selection, clear in one tap", cell_phone_back_keeps_filters),
     ("honest emptiness: no verified requests vs nobody waiting", cell_honest_emptiness),
     ("return point: landing opens the last conversation", cell_return_point),
+    ("return point after Requests: the opened conversation, never its replacement", cell_return_after_request),
     ("host switching keeps the selected session", cell_host_switch_keeps_selection),
     ("a verified request opens in its conversation in one hop", cell_request_one_hop),
     ("tablet landscape: the first message is high on screen", cell_first_message),
