@@ -785,7 +785,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		owner: 'sini',
 		plannedSince: '2026-12-10',
 		evidence: [{ path: 'web/mc-next/src/app.tsx', anchor: 'export function App' }],
-		note: 'Served beside the current view behind the same sign-in. Reads the existing protocol; adds no verb or grant.',
+		note: 'Off by default: needs mission_control.preview_next. Same sign-in as the current view; adds no verb or grant.',
 	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',

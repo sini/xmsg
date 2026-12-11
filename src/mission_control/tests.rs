@@ -1444,54 +1444,6 @@ async fn callback_bridge_and_root_fetch_metadata_shells() {
     assert!(body.contains("id=\"mc-ssr\""));
     assert!(body.contains(assets::JS_PATH));
 
-    // 4b. The preview client at /next/: the same sign-in gate as `/`, its own bundle, no SSR rows.
-    for (hdrs, signed_in) in [
-        (
-            vec![("cookie", cookie_val), ("sec-fetch-site", "same-origin")],
-            true,
-        ),
-        (vec![("sec-fetch-site", "same-origin")], false),
-        (
-            vec![("cookie", cookie_val), ("sec-fetch-site", "cross-site")],
-            false,
-        ),
-    ] {
-        let (status, _, next_body) =
-            send_to_issuer(&issuer, Some(&hub), Method::GET, "/next/", hdrs, b"").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(next_body.contains(super::next_assets::JS_PATH), signed_in);
-        assert!(!next_body.contains("mc-ssr"));
-        assert!(!next_body.contains(assets::JS_PATH));
-    }
-    let (status, _, _) = send_to_issuer(
-        &issuer,
-        Some(&hub),
-        Method::GET,
-        "/next/?x=1",
-        vec![("cookie", cookie_val), ("sec-fetch-site", "same-origin")],
-        b"",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    for (path, ctype, bytes) in [
-        (
-            super::next_assets::JS_PATH,
-            "application/javascript; charset=utf-8",
-            super::next_assets::JS_BYTES,
-        ),
-        (
-            super::next_assets::CSS_PATH,
-            "text/css; charset=utf-8",
-            super::next_assets::CSS_BYTES,
-        ),
-    ] {
-        let (status, hdrs, served) =
-            send_to_issuer(&issuer, Some(&hub), Method::GET, path, vec![], b"").await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(hdrs[header::CONTENT_TYPE], ctype);
-        assert_eq!(served.as_bytes(), bytes);
-    }
-
     // 5. POST /logout returns 303 Location: /, Max-Age=0, and revokes the record
     let csrf_val = body
         .split("name=\"csrf\" value=\"")
@@ -4083,4 +4035,94 @@ fn reviewer_config_refuses_unbounded_links_and_reserved_idp_issuers() {
     settings.accepted_iss.clear();
     settings.issuer = authority::REVIEWER_ISSUER.into();
     assert!(settings.validate().is_err());
+}
+
+#[tokio::test]
+async fn next_preview_is_served_only_when_switched_on() {
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    // Off by default: /next/ and its assets answer exactly like an unknown path, signed in or not.
+    let directory = tempfile::tempdir().unwrap();
+    let off = issuer(&oidc, &directory, false).await;
+    let hub = upstream::ReadHub::new(&off.config().session_limits).unwrap();
+    // The gate runs before any sign-in check, so a cookie changes nothing.
+    let cookie_val = "mc_session=any";
+    let (unknown_status, _, unknown_body) =
+        send_to_issuer(&off, Some(&hub), Method::GET, "/no-such-page", vec![], b"").await;
+    assert_eq!(unknown_status, StatusCode::NOT_FOUND);
+    for asset in [
+        "/next/",
+        super::next_assets::JS_PATH,
+        super::next_assets::CSS_PATH,
+    ] {
+        for hdrs in [
+            vec![],
+            vec![("cookie", cookie_val), ("sec-fetch-site", "same-origin")],
+        ] {
+            let (status, _, body) =
+                send_to_issuer(&off, Some(&hub), Method::GET, asset, hdrs, b"").await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{asset} served with preview_next off"
+            );
+            assert_eq!(body, unknown_body);
+        }
+    }
+
+    // On: the same sign-in gate as `/`, its own bundle, no SSR rows.
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = config(&oidc.issuer());
+    settings.preview_next = true;
+    let issuer = issuer_with_config(&oidc, &directory, false, settings).await;
+    let hub = upstream::ReadHub::new(&issuer.config().session_limits).unwrap();
+    let cb = login(&issuer, &oidc).await;
+    let session_cookie = set_cookie_header(&cb, SESSION_COOKIE);
+    let cookie_val = session_cookie.split(';').next().unwrap();
+    for (hdrs, signed_in) in [
+        (
+            vec![("cookie", cookie_val), ("sec-fetch-site", "same-origin")],
+            true,
+        ),
+        (vec![("sec-fetch-site", "same-origin")], false),
+        (
+            vec![("cookie", cookie_val), ("sec-fetch-site", "cross-site")],
+            false,
+        ),
+    ] {
+        let (status, _, next_body) =
+            send_to_issuer(&issuer, Some(&hub), Method::GET, "/next/", hdrs, b"").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(next_body.contains(super::next_assets::JS_PATH), signed_in);
+        assert!(!next_body.contains("mc-ssr"));
+        assert!(!next_body.contains(assets::JS_PATH));
+    }
+    let (status, _, _) = send_to_issuer(
+        &issuer,
+        Some(&hub),
+        Method::GET,
+        "/next/?x=1",
+        vec![("cookie", cookie_val), ("sec-fetch-site", "same-origin")],
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (path, ctype, bytes) in [
+        (
+            super::next_assets::JS_PATH,
+            "application/javascript; charset=utf-8",
+            super::next_assets::JS_BYTES,
+        ),
+        (
+            super::next_assets::CSS_PATH,
+            "text/css; charset=utf-8",
+            super::next_assets::CSS_BYTES,
+        ),
+    ] {
+        let (status, hdrs, served) =
+            send_to_issuer(&issuer, Some(&hub), Method::GET, path, vec![], b"").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(hdrs[header::CONTENT_TYPE], ctype);
+        assert_eq!(served.as_bytes(), bytes);
+    }
 }

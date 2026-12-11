@@ -171,6 +171,9 @@ pub struct Config {
     pub delegated_rate_ceiling: u32,
     #[serde(default)]
     pub delegated_wildcards: bool,
+    /// Serves the preview client at `/next/` and its assets. Off by default: a 404 like any unknown path.
+    #[serde(default)]
+    pub preview_next: bool,
     #[serde(default = "slo")]
     pub revocation_slo_ms: u64,
     #[serde(default = "watchdog")]
@@ -1262,6 +1265,13 @@ impl Issuer {
         }
         if route == assets::CSS_PATH && method == Method::GET {
             return response(StatusCode::OK, "text/css; charset=utf-8", assets::CSS_BYTES);
+        }
+        if !self.config.preview_next
+            && (route == "/next/"
+                || route == next_assets::JS_PATH
+                || route == next_assets::CSS_PATH)
+        {
+            return response(StatusCode::NOT_FOUND, "text/plain", "not found\n");
         }
         if route == next_assets::JS_PATH && method == Method::GET {
             return response(

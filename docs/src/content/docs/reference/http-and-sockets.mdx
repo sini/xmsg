@@ -910,6 +910,11 @@ existing exact-pending, freshness, and replay checks.
 | `clock_skew_secs`, `jwks_refresh_secs` | 60 seconds and 3,600 seconds |
 | `revocation_slo_ms`, `authority_watchdog_ms` | 1,000 ms and 250 ms |
 | `delegated_rate_ceiling`, `delegated_wildcards` | `5` and `false` |
+| `preview_next` (preview) | `false` |
+
+`preview_next` serves the planned preview client at `/next/`, and its assets,
+behind the same sign-in as `/`. While it is `false`, `/next/` and the preview's
+asset paths answer `404 not found`, like any unknown path.
 
 Mission Control checks delegated rates when it mints a grant and when it
 authorizes a command. A stored rate below 1 or above the current
