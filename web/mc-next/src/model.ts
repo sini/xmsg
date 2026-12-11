@@ -40,6 +40,25 @@ export function rowsFor(store: RosterStore, id: string): ChannelMessageRow[] {
   return rows.sort((a, b) => a.first_at - b.first_at || a.key.localeCompare(b.key));
 }
 
+/**
+ * Splits an address's rows into this generation's conversation and history. A row is this
+ * generation's only when this tab saw it arrive live while the endpoint reported this generation.
+ * Everything else (history pages, replays, earlier generations) is read-only history at the
+ * address, never attributed to this generation. An unknown generation (0) binds nothing.
+ */
+export function partition(
+  rows: ChannelMessageRow[], conv: { id: string; generation: number },
+  bindings: Map<string, Map<string, number>>,
+): { bound: ChannelMessageRow[]; history: ChannelMessageRow[] } {
+  const bound: ChannelMessageRow[] = [];
+  const history: ChannelMessageRow[] = [];
+  for (const row of rows) {
+    const isBound = conv.generation !== 0 && bindings.get(row.key)?.get(conv.id) === conv.generation;
+    (isBound ? bound : history).push(row);
+  }
+  return { bound, history };
+}
+
 export type RowText =
   | { kind: "text"; text: string; truncated: boolean }
   | { kind: "pending"; job: FetchJob }
@@ -90,7 +109,10 @@ export function rowText(store: RosterStore, row: ChannelMessageRow, access: Acce
   return { kind: "text", text: b.body.text, truncated: b.body.truncated };
 }
 
-/** The reader's place in one conversation, kept per browser. */
+/**
+ * The reader's place in one conversation. Only the scroll anchor (row ids, no text) outlives the
+ * tab; the selection and the draft live in this tab's memory and go with it.
+ */
 export interface Place {
   /** Row key of the first row in view and its offset from the list top, or null when at the bottom. */
   anchor: { row: string; offset: number } | null;
@@ -98,8 +120,11 @@ export interface Place {
   draft: string;
 }
 
-const PLACE_PREFIX = "mc.next.place:";
+const POS_PREFIX = "mc.next.pos:";
+/** Earlier builds kept whole places, drafts included, under this prefix; they are deleted on load. */
+const OBSOLETE_PREFIX = "mc.next.place:";
 export const LAST_KEY = "mc.next.last";
+const TAB = new Map<string, Place>();
 
 function storage(): Storage | null {
   try {
@@ -109,31 +134,53 @@ function storage(): Storage | null {
   }
 }
 
-export function loadPlace(key: string): Place | null {
-  try {
-    const raw = storage()?.getItem(PLACE_PREFIX + key);
-    return raw ? (JSON.parse(raw) as Place) : null;
-  } catch {
-    return null;
-  }
-}
-
-export function savePlace(key: string, place: Place): void {
-  try {
-    storage()?.setItem(PLACE_PREFIX + key, JSON.stringify(place));
-  } catch {
-    /* storage full or blocked: the place lives for this tab only */
-  }
-}
-
-/** Revocation clears every kept place: a draft or selection may quote protected text. */
-export function forgetPlaces(): void {
+/** Deletes keys this client no longer writes. Call once at start. */
+export function purgeObsolete(): void {
   const s = storage();
   if (!s) return;
   try {
     for (let i = s.length - 1; i >= 0; i--) {
       const k = s.key(i);
-      if (k && (k.startsWith(PLACE_PREFIX) || k === LAST_KEY)) s.removeItem(k);
+      if (k?.startsWith(OBSOLETE_PREFIX)) s.removeItem(k);
+    }
+  } catch {
+    /* nothing kept */
+  }
+}
+
+export function loadPlace(key: string): Place {
+  const inTab = TAB.get(key);
+  if (inTab) return inTab;
+  let anchor: Place["anchor"] = null;
+  try {
+    const raw = storage()?.getItem(POS_PREFIX + key);
+    anchor = raw ? ((JSON.parse(raw) as { anchor: Place["anchor"] }).anchor ?? null) : null;
+  } catch {
+    anchor = null;
+  }
+  const place: Place = { anchor, selection: null, draft: "" };
+  TAB.set(key, place);
+  return place;
+}
+
+export function savePlace(key: string, place: Place): void {
+  TAB.set(key, place);
+  try {
+    storage()?.setItem(POS_PREFIX + key, JSON.stringify({ anchor: place.anchor }));
+  } catch {
+    /* storage full or blocked: the position lives for this tab only */
+  }
+}
+
+/** Revocation clears every kept place: a draft or selection may quote protected text. */
+export function forgetPlaces(): void {
+  TAB.clear();
+  const s = storage();
+  if (!s) return;
+  try {
+    for (let i = s.length - 1; i >= 0; i--) {
+      const k = s.key(i);
+      if (k && (k.startsWith(POS_PREFIX) || k.startsWith(OBSOLETE_PREFIX) || k === LAST_KEY)) s.removeItem(k);
     }
   } catch {
     /* nothing kept */

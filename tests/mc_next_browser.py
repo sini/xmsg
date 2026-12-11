@@ -44,6 +44,7 @@ QUIET = f"5a6b7c80-2222-4c2d-8a41-0b5d2e7f9c15@{WS1}"
 BUILD = f"9e41b7d2-5c3a-4f08-b6e1-3d7a0c9f2e58@{BOX}"
 AUDIT = f"2c3d4e50-3333-4f08-b6e1-3d7a0c9f2e59@{BOX}"
 TRAVEL = f"8a9b0c10-4444-4f08-b6e1-3d7a0c9f2e60@{LAP}"
+LEGACY = f"4d5e6f70-7777-4c2d-9a41-0b5d2e7f9c77@{WS1}"
 PAIRS = 12
 
 
@@ -58,6 +59,9 @@ def reply_text(i):
 AUDIT_TEXT = "Synthetic audit note: this text must never reach the page."
 TRAVEL_TEXT = "Synthetic travel note: booked the train for Tuesday."
 LATE_TEXT = "Synthetic late answer: this body arrives after the reader switched away."
+GEN1_TEXT = "Synthetic generation-one message: belongs to the replaced session."
+GEN2_TEXT = "Synthetic generation-two message: belongs to the new session."
+LEGACY_TEXT = "Synthetic legacy note: this session reports no generation."
 
 
 def act(state, at, rev=1, incarnation=1):
@@ -93,6 +97,7 @@ def history():
         seq += 1
         items.append((BOX, event(seq, at + 60, "reply_recorded", BUILD, LEAD, mid, "retained_at_capture",
                                  reply_id=1, thread_id=mid, outcome="pushed")))
+    items.append((WS1, event(seq + 50, NOW - 1500, "message_recorded", LEGACY, BUILD, "m-legacy", "not_recorded")))
     for j in range(3):
         seq += 1
         items.append((BOX, event(seq, NOW - 900 + j * 30, "message_recorded", AUDIT, BUILD, f"m-audit-{j}", "not_recorded")))
@@ -104,6 +109,9 @@ def history():
 BODIES = {f"m-{i}": send_text(i) for i in range(PAIRS)}
 BODIES["m-travel"] = TRAVEL_TEXT
 BODIES["m-late"] = LATE_TEXT
+BODIES["m-g1"] = GEN1_TEXT
+BODIES["m-g2"] = GEN2_TEXT
+BODIES["m-legacy"] = LEGACY_TEXT
 REPLIES = {f"m-{i}": reply_text(i) for i in range(PAIRS)}
 
 
@@ -127,6 +135,9 @@ class Fixture:
         self.delay = {}             # message_id -> seconds before its body answer
         self.deny = False           # every node now denies body and reply reads
         self.rate_limit_once = set()  # message_ids whose first body read is refused rate_limited
+        self.revoke_at_read = 0     # answer the Nth body read with a correlated fatal `revoked`
+        self.body_reads = 0
+        self.legacy = False         # add a session that reports no activity, so no generation
         self.extra_history = []
 
     def caps(self):
@@ -141,7 +152,8 @@ class Fixture:
              "exchanges": [], "source_gaps": [], "endpoints": [
                  endpoint(lead, WS1, "claude", "design-lead", act("working", NOW - 30, self.rev)),
                  endpoint(QUIET, WS1, "claude", "release-notes", act("idle", NOW - 900)),
-             ]},
+             ] + ([{"descriptor": {"id": LEGACY, "node": WS1, "kind": "instance", "harness": "claude",
+                                   "state": "registered", "label": "legacy-agent"}}] if self.legacy else [])},
             {"node": BOX, "status": "stale" if self.box_stale else "healthy", "delivery": "live",
              "last_source_at": NOW_MS - 4000, "history_hidden": False, "activity_authority": "complete",
              "endpoints_truncated": False, "exchanges": [], "source_gaps": [], "endpoints": [
@@ -203,6 +215,10 @@ class Fixture:
                 "truncated": False, "items": history() + self.extra_history}))
         elif t == "message_body":
             mid = msg["message_id"]
+            self.body_reads += 1
+            if self.revoke_at_read and self.body_reads == self.revoke_at_read:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": "revoked", "fatal": True}))
+                return
 
             def answer():
                 if mid in self.rate_limit_once:
@@ -514,26 +530,124 @@ def cell_return_exact(run):
         selected = page.evaluate("getSelection().toString()")
         assert selected == send_text(6)[10:30], selected
 
-        def check(p, when):
+        def check(p, when, in_tab):
             expect(p.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
             expect(p.locator(".mc-text").filter(has_text=send_text(6))).to_be_visible(timeout=8000)
-            p.wait_for_function("() => getSelection().toString().length > 0", timeout=8000)
+            if in_tab:
+                p.wait_for_function("() => getSelection().toString().length > 0", timeout=8000)
+            else:
+                p.wait_for_timeout(1500)
             got = p.locator("[data-stream]").evaluate(probe)
             assert got[0] == place[0] and abs(got[1] - place[1]) <= 2, f"{when}: place moved: {place} -> {got}"
             got_sel = p.evaluate("getSelection().toString()")
-            assert got_sel == selected, f"{when}: selection {selected!r} came back as {got_sel!r}"
-            expect(p.locator("[data-draft]")).to_have_value("Synthetic draft for the lead")
+            # Selection and draft are tab state; a new tab gets the position only.
+            want_sel, want_draft = (selected, "Synthetic draft for the lead") if in_tab else ("", "")
+            assert got_sel == want_sel, f"{when}: selection {want_sel!r} came back as {got_sel!r}"
+            expect(p.locator("[data-draft]")).to_have_value(want_draft)
 
         page.select_option("[data-host-select]", label="buildbox")
         page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}']").click()
         expect(page.locator(f"[data-conversation='{conv_key(BOX, BUILD)}']")).to_be_visible()
         page.select_option("[data-host-select]", label="workstation")
         page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD)}']").click()
-        check(page, "after the switch back")
+        check(page, "after the switch back", True)
         page.close()
         _, again = run.page(context=context)
-        check(again, "after reopening")
+        check(again, "after reopening", False)
         assert again.url.endswith(conv_hash(WS1, LEAD)), again.url
+    finally:
+        context.close()
+
+
+def cell_draft_tab_only(run):
+    """Draft text lives in the tab: it survives a switch, never reaches localStorage, and a new tab has none."""
+    seed = run.page()
+    seed[1].evaluate("""k => localStorage.setItem('mc.next.place:' + k,
+        JSON.stringify({anchor: null, selection: null, draft: 'Synthetic obsolete draft'}))""", conv_key(WS1, LEAD))
+    seed[0].close()
+    context, page = open_lead(run)
+    try:
+        page.locator("[data-draft]").fill("Synthetic tab-only draft text")
+        page.wait_for_timeout(400)
+        page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}']").click()
+        page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD)}']").click()
+        expect(page.locator("[data-draft]")).to_have_value("Synthetic tab-only draft text")
+        page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}']").click()
+        page.wait_for_timeout(400)
+        stored = page.evaluate("JSON.stringify(Object.entries(localStorage))")
+        assert "draft text" not in stored and "obsolete draft" not in stored, f"draft text in localStorage: {stored[:300]}"
+        _, again = run.page(conv_hash(WS1, LEAD), context=context)
+        expect(again.locator("[data-draft]")).to_have_value("")
+    finally:
+        context.close()
+
+
+def cell_authority_first(run):
+    """An authority error answering an in-flight read clears everything and sends no further read."""
+    run.fx.revoke_at_read = 4
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
+    try:
+        expect(page.locator("[data-state='revoked']")).to_be_visible(timeout=8000)
+        at = run.fx.body_reads
+        page.wait_for_timeout(1500)
+        reads = [f for f in run.fx.frames if f["type"] in ("message_body", "transcript")]
+        assert run.fx.body_reads == at, f"{run.fx.body_reads - at} more body reads after the authority error"
+        whole = page.locator("body").inner_text()
+        for secret in (send_text(PAIRS - 1), reply_text(PAIRS - 1), "design-lead"):
+            assert secret not in whole, f"protected {secret!r} still shown after a correlated authority error"
+        n = len(reads)
+        page.wait_for_timeout(800)
+        assert len([f for f in run.fx.frames if f["type"] in ("message_body", "transcript")]) == n
+    finally:
+        context.close()
+
+
+def live(run, mid, frm, to, seq):
+    run.fx.push({"kind": "exchange", "node": WS1,
+                 "event": event(seq, NOW + seq, "message_recorded", frm, to, mid, "not_recorded")})
+
+
+def cell_same_address_replacement(run):
+    """A new generation at the same address shows the old one's messages only as labelled history."""
+    context, page = open_lead(run)
+    try:
+        live(run, "m-g1", LEAD, BUILD, 901)
+        expect(page.locator("[data-scope='bound'] .mc-text").filter(has_text=GEN1_TEXT)).to_be_visible(timeout=5000)
+        page.locator("[data-draft]").fill("Synthetic generation-one draft")
+        page.wait_for_timeout(400)
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(LEAD, WS1, "claude", "design-lead", act("working", NOW + 5, 1, incarnation=2))})
+        expect(page.locator("[data-state='generation-changed']")).to_be_visible(timeout=5000)
+        page.locator("[data-state='generation-changed'] a").click()
+        expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD, 2)}']")).to_be_visible()
+        expect(page.locator("[data-scope='bound']")).to_have_count(0)
+        expect(page.locator("[data-scope='history'] .mc-text").filter(has_text=GEN1_TEXT)).to_be_visible()
+        expect(page.locator("[data-section='history']")).to_contain_text("earlier generation 1")
+        expect(page.locator("[data-draft]")).to_have_value("")
+        live(run, "m-g2", LEAD, BUILD, 902)
+        expect(page.locator("[data-scope='bound'] .mc-text").filter(has_text=GEN2_TEXT)).to_be_visible(timeout=5000)
+        expect(page.locator("[data-scope='bound'] .mc-text")).to_have_count(1)
+    finally:
+        context.close()
+
+
+def cell_unknown_generation(run):
+    """A session with no generation resumes nothing: history only, no draft, not remembered."""
+    run.fx.legacy = True
+    context, page = run.page(conv_hash(WS1, LEGACY, 0))
+    try:
+        expect(page.locator("[data-scope='history'] .mc-text").filter(has_text=LEGACY_TEXT)).to_be_visible(timeout=8000)
+        live(run, "m-late", LEGACY, BUILD, 903)
+        page.wait_for_timeout(1000)
+        expect(page.locator("[data-scope='bound']")).to_have_count(0)
+        expect(page.locator("[data-draft]")).to_have_count(0)
+        expect(page.locator("[data-no-draft]")).to_be_visible()
+        last = page.evaluate("localStorage.getItem('mc.next.last')")
+        assert last != conv_key(WS1, LEGACY, 0), "a session with no generation was remembered"
+        stored = page.evaluate("Object.keys(localStorage)")
+        assert not any(conv_key(WS1, LEGACY, 0) in k for k in stored), stored
     finally:
         context.close()
 
@@ -647,13 +761,18 @@ CELLS = {
     "revoke": cell_revoke,
     "replacement": cell_replacement,
     "return-exact": cell_return_exact,
+    "draft-tab-only": cell_draft_tab_only,
+    "authority-first": cell_authority_first,
+    "same-address-replacement": cell_same_address_replacement,
+    "unknown-generation": cell_unknown_generation,
     "host-switch": cell_host_switch,
     "async-after-switch": cell_async_after_switch,
     "grant-denied": cell_grant_denied,
     "lost-contact": cell_lost_contact,
     "empty-vs-unavailable": cell_empty_vs_unavailable,
 }
-WEBKIT_CELLS = ("bodies", "return-exact", "host-switch", "draft-focus", "scroll-stable")
+WEBKIT_CELLS = ("bodies", "return-exact", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+                "same-address-replacement")
 
 # (mutant, cell it must fail, file under web/mc-next/src, exact text, replacement)
 MUTANTS = [
@@ -675,12 +794,30 @@ MUTANTS = [
     ("restore-unchecked", "replacement", "app.tsx",
      "    if (hit && route !== r) setRoute(r);", "    if (route !== r) setRoute(r);"),
     ("no-place-restore", "return-exact", "model.ts",
-     "    const raw = storage()?.getItem(PLACE_PREFIX + key);", "    const raw = null;"),
+     "    const raw = storage()?.getItem(POS_PREFIX + key);", "    const raw = null;"),
+    ("draft-in-localstorage", "draft-tab-only", "model.ts",
+     "JSON.stringify({ anchor: place.anchor })", "JSON.stringify(place)"),
+    ("settle-before-authority", "authority-first", "client.ts",
+     """        // Authority first: a lost grant answering an in-flight read is not a row error.
+        if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
+          this.dropProtected(msg.code);
+          return;
+        }
+        if (this.settleFetch(msg)) return;""",
+     """        if (this.settleFetch(msg)) return;
+        if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
+          this.dropProtected(msg.code);
+          return;
+        }"""),
+    ("bind-by-address", "same-address-replacement", "model.ts",
+     "bindings.get(row.key)?.get(conv.id) === conv.generation", "bindings.get(row.key)?.has(conv.id)"),
+    ("unknown-generation-resumes", "unknown-generation", "app.tsx",
+     "  const unknown = conv.generation === 0;", "  const unknown = false;"),
     ("host-switch-drops-selection", "host-switch", "app.tsx",
      "host={host} onHost={setHost} />", "host={host} onHost={(v) => { setHost(v); window.location.hash = \"\"; }} />"),
     ("drop-after-switch", "async-after-switch", "app.tsx",
-     "  useEffect(() => () => { if (client.epoch === epoch.current) savePlace(conv.key, place); }, []);",
-     "  useEffect(() => () => { if (client.epoch === epoch.current) savePlace(conv.key, place); client.epoch++; }, []);"),
+     "  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); }, []);",
+     "  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); client.epoch++; }, []);"),
     ("no-fold", "grant-denied", "app.tsx",
      '    if (last?.kind === "fold") last.rows.push', '    if (false) last.rows.push'),
     ("lost-contact-hidden", "lost-contact", "app.tsx",
@@ -738,6 +875,8 @@ def screenshots(p, args, assets, out: Path):
             context = browser.new_context(viewport=viewport, color_scheme=scheme)
             run = Run(browser, origin, fx, viewport)
             context, page = open_lead(run, context=context)
+            live(run, "m-g2", LEAD, BUILD, 950)
+            page.locator(".mc-text").filter(has_text=GEN2_TEXT).wait_for(timeout=5000)
             page.locator("[data-fold] summary").first.click()
             page.locator("[data-draft]").fill("Synthetic draft: rerun module 11 with the new closure check.")
             page.wait_for_timeout(600)
