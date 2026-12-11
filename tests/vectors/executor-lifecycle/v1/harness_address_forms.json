@@ -1,0 +1,15 @@
+[
+  {
+    "state": "resolved",
+    "address": "11111111-2222-4333-8444-555555555555@fixture.node"
+  },
+  {
+    "state": "resolved",
+    "address": "11111111-2222-4333-8444-555555555555@fixture.node",
+    "state_epoch": "0123456789abcdef0123456789abcdef",
+    "incarnation": 3
+  },
+  {
+    "state": "pending"
+  }
+]

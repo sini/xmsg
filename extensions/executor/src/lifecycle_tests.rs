@@ -5325,6 +5325,7 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
             tool_label: "permission".into(),
             expires_at: pending.expires_at,
             approval_ref: Some(pending.approval_id.clone()),
+            action: None,
         })
     );
     let raw = serde_json::to_string(&reply).unwrap();
@@ -5368,6 +5369,7 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
             tool_label: "permission".into(),
             expires_at: pending.expires_at,
             approval_ref: Some(pending.approval_id.clone()),
+            action: None,
         })
     );
 
@@ -5415,6 +5417,7 @@ fn u2_list_carries_coarse_pending_approval_and_clears_on_expiry_or_decide() {
             tool_label: "execute".into(),
             expires_at: pending.expires_at,
             approval_ref: Some(pending.approval_id.clone()),
+            action: None,
         })
     );
     assert!(!serde_json::to_string(&exec_reply).unwrap().contains(secret));
@@ -7463,4 +7466,263 @@ fn refusal_and_cancelled_turns_and_an_open_interrupt_send_no_idle_notice() {
             .unwrap();
         assert!(stall_notices_at(&f, 2_000, true).is_empty(), "{open}");
     }
+}
+
+/// Per-run planted token: `len` bytes from `/dev/urandom`, mapped onto `alphabet`.
+fn planted_token(len: usize, alphabet: &[u8]) -> String {
+    use std::io::Read;
+    let mut bytes = vec![0u8; len];
+    std::fs::File::open("/dev/urandom")
+        .unwrap()
+        .read_exact(&mut bytes)
+        .unwrap();
+    bytes
+        .iter()
+        .map(|b| char::from(alphabet[usize::from(*b) % alphabet.len()]))
+        .collect()
+}
+const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const HEX: &[u8] = b"0123456789abcdef";
+
+/// A UUID-shaped planted token (`8-4-4-4-12` hex).
+fn uuid_token() -> String {
+    [8, 4, 4, 4, 12].map(|n| planted_token(n, HEX)).join("-")
+}
+
+/// How many 16-byte windows of `token` occur in `haystack`.
+fn substring_hits(haystack: &str, token: &str) -> usize {
+    (0..=token.len().saturating_sub(16))
+        .filter(|&i| haystack.contains(&token[i..i + 16]))
+        .count()
+}
+
+/// Parks one request, rewrites its raw ACP params, and returns the list reply and the raw record.
+fn action_reading(f: &Fixture, raw: &serde_json::Value, id: &str) -> (String, String) {
+    let mut pending = parked(f);
+    pending.raw = raw.clone();
+    let record = serde_json::to_string(&pending).unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE native_pending SET record=?1 WHERE approval_id=?2",
+            [record.clone(), pending.approval_id.clone()],
+        )
+        .unwrap();
+    let reply = f
+        .service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: id.into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 64 }),
+                deadline: None,
+            },
+            110,
+        )
+        .unwrap();
+    (serde_json::to_string(&reply).unwrap(), record)
+}
+
+fn action_of(reply: &str) -> serde_json::Value {
+    let reply: serde_json::Value = serde_json::from_str(reply).unwrap();
+    let pending = &reply["list"]["sessions"][0]["status"]["attention"]["pending_approval"];
+    assert!(pending.is_object(), "no pending approval");
+    pending
+        .get("action")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn awaiting_fixture() -> Fixture {
+    let mut f = fixture_with_control(false, i64::MAX, Some(16), None, None, &mut |control| {
+        control.stall_notice_limits.input_wait_secs = 0;
+    });
+    pending_decision_titled(&mut f, "untrusted tool title");
+    f
+}
+
+fn tool(kind: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut call = serde_json::json!({"toolCallId":"tool","kind":kind,"title":"t"});
+    call.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    serde_json::json!({"sessionId":"native","toolCall":call})
+}
+
+#[test]
+fn c4_pending_action_is_a_structural_projection_by_kind() {
+    let f = awaiting_fixture();
+    let hex = planted_token(32, HEX);
+    let short = planted_token(20, ALNUM);
+    let (uuid_a, uuid_b) = (uuid_token(), uuid_token());
+    let exec = |command: serde_json::Value| {
+        tool(
+            "execute",
+            serde_json::json!({"rawInput":{"command":command}}),
+        )
+    };
+    let read =
+        |locations: serde_json::Value| tool("read", serde_json::json!({"locations":locations}));
+    let cases: Vec<(serde_json::Value, serde_json::Value, Vec<&str>)> = vec![
+        (
+            exec(serde_json::json!(hex)),
+            serde_json::json!({"more":0,"withheld":true}),
+            vec![&hex],
+        ),
+        (
+            exec(serde_json::json!(format!(
+                "curl -H 'Authorization: Bearer {hex}' https://h/p?k={hex}"
+            ))),
+            serde_json::json!({"subject":"curl","more":5}),
+            vec![&hex],
+        ),
+        (
+            exec(serde_json::json!(format!("FOO={short} cmd"))),
+            serde_json::json!({"more":1,"withheld":true}),
+            vec![&short],
+        ),
+        (
+            read(serde_json::json!([{"path":"/a/b/id_x"}])),
+            serde_json::json!({"subject":"id_x","more":0}),
+            vec![],
+        ),
+        (read(serde_json::json!([])), serde_json::Value::Null, vec![]),
+        (
+            read(
+                serde_json::json!([{"path":"/a/b/id_x"},{"path":format!("/s/{short}")},{"path":"/c"}]),
+            ),
+            serde_json::json!({"subject":"id_x","more":2}),
+            vec![&short],
+        ),
+        (
+            tool(
+                "fetch",
+                serde_json::json!({"rawInput":{"url":format!("https://u:{short}@h.example:8443/p?k={hex}")}}),
+            ),
+            serde_json::json!({"subject":"h.example","more":0}),
+            vec![&short, &hex],
+        ),
+        (
+            exec(serde_json::json!([short, "x"])),
+            serde_json::Value::Null,
+            vec![&short],
+        ),
+        (
+            tool("execute", serde_json::json!({"title":short})),
+            serde_json::Value::Null,
+            vec![&short],
+        ),
+        (
+            exec(serde_json::json!(format!("/bin/{uuid_a}.{uuid_b}"))),
+            serde_json::json!({"more":0,"withheld":true}),
+            vec![&uuid_a, &uuid_b],
+        ),
+    ];
+    let mut swept = 0;
+    for (i, (raw, expected, planted)) in cases.iter().enumerate() {
+        let (reply, record) = action_reading(&f, raw, &format!("c4-{i}"));
+        assert_eq!(action_of(&reply), *expected, "case {i}");
+        for token in planted {
+            assert!(
+                substring_hits(&record, token) >= 1,
+                "case {i}: live control did not fire"
+            );
+            assert_eq!(
+                substring_hits(&reply, token),
+                0,
+                "case {i}: planted token leaked"
+            );
+            swept += 1;
+        }
+    }
+    assert_eq!(swept, 10);
+}
+
+#[test]
+fn c4t_token_shapes_are_withheld_and_the_residual_is_pinned() {
+    let f = awaiting_fixture();
+    let upper: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let secrets = [
+        format!("ghp_{}", planted_token(36, ALNUM)),
+        format!("github_pat_{}", planted_token(40, ALNUM)),
+        format!("sk-{}", planted_token(20, ALNUM)),
+        format!("xoxb-{}", planted_token(20, ALNUM)),
+        format!("AKIA{}", planted_token(16, upper)),
+        planted_token(32, ALNUM),
+    ];
+    let mut swept = 0;
+    for (i, secret) in secrets.iter().enumerate() {
+        let positions = [
+            tool(
+                "execute",
+                serde_json::json!({"rawInput":{"command":format!("{secret} --x")}}),
+            ),
+            tool(
+                "read",
+                serde_json::json!({"locations":[{"path":format!("/k/{secret}")}]}),
+            ),
+            tool(
+                "fetch",
+                serde_json::json!({"rawInput":{"url":format!("https://{secret}.example/")}}),
+            ),
+        ];
+        for (j, raw) in positions.iter().enumerate() {
+            let (reply, record) = action_reading(&f, raw, &format!("c4t-{i}-{j}"));
+            let action = action_of(&reply);
+            assert_eq!(action["withheld"], true, "shape {i} position {j}");
+            assert!(action.get("subject").is_none(), "shape {i} position {j}");
+            assert!(substring_hits(&record, secret) >= 1);
+            assert_eq!(
+                substring_hits(&reply, secret),
+                0,
+                "shape {i} position {j} leaked"
+            );
+            swept += 1;
+        }
+    }
+    assert_eq!(swept, 18);
+    // The documented residual: these pass on purpose. Widening the rule updates this cell.
+    let residual = [planted_token(20, ALNUM), uuid_token()];
+    for (i, token) in residual.iter().enumerate() {
+        let raw = tool("execute", serde_json::json!({"rawInput":{"command":token}}));
+        let (reply, _) = action_reading(&f, &raw, &format!("c4t-residual-{i}"));
+        assert!(
+            action_of(&reply) == serde_json::json!({"subject":token,"more":0}),
+            "residual {i} did not pass"
+        );
+    }
+}
+
+#[test]
+fn c0_harness_address_forms_match_the_executor_serializer() {
+    let forms: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+        "../../../tests/vectors/executor-lifecycle/v1/harness_address_forms.json"
+    ))
+    .unwrap();
+    let address = forms[0]["address"].as_str().unwrap().to_owned();
+    let resolved = serde_json::to_value(crate::protocol::HarnessAddressReport {
+        state: crate::protocol::HarnessAddressState::Resolved,
+        address: Some(address),
+        reason: None,
+    })
+    .unwrap();
+    let pending = serde_json::to_value(crate::protocol::HarnessAddressReport {
+        state: crate::protocol::HarnessAddressState::Pending,
+        address: None,
+        reason: None,
+    })
+    .unwrap();
+    assert_eq!(forms[0], resolved);
+    assert_eq!(forms[2], pending);
+    // The attested form adds only the two later fields, which readers accept before this
+    // executor emits them.
+    let mut attested = forms[1].clone();
+    let extra = attested.as_object_mut().unwrap();
+    assert!(extra.remove("state_epoch").is_some() && extra.remove("incarnation").is_some());
+    assert_eq!(attested, resolved);
 }

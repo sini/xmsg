@@ -2,6 +2,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+
+use crate::approval_action::ActionSummary;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -335,6 +337,9 @@ pub(crate) struct PendingApprovalSummary {
     pub expires_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_ref: Option<String>,
+    /// Re-validated on read; projected only to those who may decide the approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ActionSummary>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -717,6 +722,33 @@ pub(crate) struct StatusReport {
     /// Readiness for new work, distinct from bus `ready`; accepted, not shown in the row yet.
     #[serde(default)]
     pub ready_for_work: bool,
+    /// The harness address resolution; accepted so it cannot make the node unreadable, not shown.
+    #[serde(default)]
+    pub harness_address: Option<HarnessAddressMirror>,
+}
+
+/// Every field the executor's `HarnessAddressReport` can emit, the attested incarnation included.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code, reason = "strict mirror fields pinned by shared vectors")]
+pub(crate) struct HarnessAddressMirror {
+    pub state: HarnessAddressState,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub state_epoch: Option<String>,
+    #[serde(default)]
+    pub incarnation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HarnessAddressState {
+    Pending,
+    Resolved,
+    Refused,
 }
 
 #[derive(Debug, Deserialize)]
@@ -981,6 +1013,7 @@ impl ExecutorPoller {
                                         tool_label: allow_tool_label(&p.tool_label).to_owned(),
                                         expires_at: p.expires_at,
                                         approval_ref: p.approval_ref.map(|s| bound_str(&s)),
+                                        action: p.action.and_then(ActionSummary::revalidated),
                                     }),
                             },
                             ready: item.status.ready,
@@ -1115,6 +1148,10 @@ pub(crate) struct NativePendingView {
 }
 
 impl NativePendingView {
+    pub(crate) fn action(&self) -> Option<ActionSummary> {
+        crate::approval_action::summarize(&self.raw)
+    }
+
     pub(crate) fn tool_label(&self) -> &'static str {
         allow_tool_label(
             self.raw
@@ -1562,6 +1599,9 @@ pub(super) struct RemoteApprovalReview {
     pub tool_label: String,
     pub allow_once_option_id: Option<String>,
     pub reject_once_option_id: Option<String>,
+    /// Computed on the executor host from the live pending; re-validated by the reader.
+    #[serde(default)]
+    pub action: Option<ActionSummary>,
 }
 
 pub(super) fn remote_approval_review_reply(
@@ -2177,6 +2217,90 @@ mod tests {
             unknown_to_reader.is_err(),
             "the strict status decoder accepted a field it does not know"
         );
+        // (5) C0: every harness_address form the executor's serializer emits, the attested
+        // form included, decodes; the field is accepted and not projected.
+        let forms: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/harness_address_forms.json"
+        ))
+        .unwrap();
+        assert_eq!(forms.len(), 3);
+        for form in forms {
+            let decoded = row(&|status| status["harness_address"] = form.clone());
+            assert!(
+                decoded.is_ok(),
+                "harness_address {form} made the list unreadable: {:?}",
+                decoded.err()
+            );
+        }
+        let unknown_in_mirror = row(&|status| {
+            status["harness_address"] = serde_json::json!({"state":"resolved","bound":true});
+        });
+        assert!(
+            unknown_in_mirror.is_err(),
+            "the harness_address mirror is not strict"
+        );
+    }
+
+    /// C5: Mission Control re-applies the subject rule with no reference to kind, and a content
+    /// failure drops the subject without refusing the list.
+    #[test]
+    fn c5_pending_action_is_revalidated_and_never_refuses_the_list() {
+        let raw = include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply_owner_onboarding.json"
+        );
+        let project = |action: serde_json::Value| {
+            let mut reply: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let status = &mut reply["list"]["sessions"][0]["status"];
+            status["attention"]["state"] = serde_json::json!("awaiting_approval");
+            status["attention"]["pending_approval"] = serde_json::json!({
+                "tool_label":"execute","expires_at":4_000_000_000_i64,"approval_ref":"appr-1",
+                "action": action,
+            });
+            let parsed = serde_json::from_value::<ControlReply>(reply);
+            assert!(
+                parsed.is_ok(),
+                "a content failure refused the list: {:?}",
+                parsed.err()
+            );
+            let mut poller = ExecutorPoller::new("cortex".into(), PathBuf::from("/nonexistent"));
+            let view = poller.view(
+                "vec-list-1",
+                Ok(WireReply::Ok {
+                    result: parsed.unwrap(),
+                }),
+                1000,
+            );
+            assert_eq!(view.available, ExecutorAvailability::Ok);
+            let row = serde_json::to_value(&view.sessions[0]).unwrap();
+            row["attention"]["pending_approval"]["action"].clone()
+        };
+        let long = "a.".repeat(40);
+        for bad in [
+            "curl;rm",
+            long.as_str(),
+            "ghp_x",
+            "AKIA0",
+            "abcdefghijklmnopqrstuvwxyz",
+            "disk-usage",
+        ] {
+            assert_eq!(
+                project(serde_json::json!({"subject":bad,"more":1})),
+                serde_json::json!({"more":1,"withheld":true}),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            project(serde_json::json!({"subject":"curl","more":4000})),
+            serde_json::json!({"subject":"curl","more":999})
+        );
+        assert_eq!(
+            project(serde_json::json!({"subject":"curl","more":2})),
+            serde_json::json!({"subject":"curl","more":2})
+        );
+        assert_eq!(
+            project(serde_json::json!({"more":0,"withheld":true})),
+            serde_json::json!({"more":0,"withheld":true})
+        );
     }
 
     #[test]
@@ -2654,6 +2778,7 @@ mod tests {
                 tool_label: "execute".into(),
                 expires_at: 1795000060,
                 approval_ref: None,
+                action: None,
             })
         );
         let v2 = poller.poll_once(1500);
@@ -2663,6 +2788,7 @@ mod tests {
                 tool_label: "permission".into(),
                 expires_at: 1795000060,
                 approval_ref: None,
+                action: None,
             })
         );
         assert!(!serde_json::to_string(&v2)

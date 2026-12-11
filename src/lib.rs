@@ -8,6 +8,8 @@ pub mod agent;
 pub mod agy;
 #[cfg(feature = "daemon")]
 pub mod agy_transcript;
+#[cfg(feature = "client")]
+pub mod approval_action;
 #[cfg(feature = "daemon")]
 pub mod attachments;
 #[cfg(feature = "daemon")]

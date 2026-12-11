@@ -680,14 +680,16 @@ fn attention(
             .optional()
             .map_err(storage)?;
         row.map(|(approval_id, record, expires_at)| {
-            let tool_label = serde_json::from_str::<crate::approval::NativePending>(&record)
-                .ok()
+            let native = serde_json::from_str::<crate::approval::NativePending>(&record).ok();
+            let tool_label = native
+                .as_ref()
                 .map(|p| coarse_tool_label(&p.raw))
                 .unwrap_or_else(|| "permission".to_owned());
             crate::protocol::PendingApprovalSummary {
                 tool_label,
                 expires_at,
                 approval_ref: Some(approval_id),
+                action: native.and_then(|p| xmsg::approval_action::summarize(&p.raw)),
             }
         })
     } else {

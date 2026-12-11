@@ -93,6 +93,19 @@ pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut
         if !show_attach {
             session.attach_command = None;
         }
+        if let Some(approval) = session.attention.pending_approval.as_mut() {
+            if approval.action.is_some()
+                && !action_allowed(
+                    issuer,
+                    record,
+                    &view.node,
+                    &session.session_id,
+                    session.generation,
+                )
+            {
+                approval.action = None;
+            }
+        }
 
         let Some(approval) = session
             .attention
@@ -115,6 +128,18 @@ pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut
     view.commands.retain(|verb| {
         verb != "decide" || allowed_row || issuer.decide_allowed(record, &view.node, None)
     });
+}
+
+/// The action summary goes to the owner and to those who may decide that approval.
+fn action_allowed(
+    issuer: &Issuer,
+    record: &Record,
+    node: &str,
+    session_id: &str,
+    generation: u64,
+) -> bool {
+    matches!(record.grants, Grants::Owner)
+        || issuer.decide_allowed(record, node, Some((session_id, generation)))
 }
 
 pub(super) fn project_executor_delta<'a>(
@@ -511,5 +536,96 @@ mod decision_tests {
             .sessions
             .iter()
             .all(|row| row.attach_command.is_none()));
+    }
+
+    /// C4b: the action summary reaches only the owner and those who may decide that approval.
+    #[tokio::test]
+    async fn c4b_action_is_stripped_for_records_without_decide_authority() {
+        let now = crate::storage::now_epoch_secs();
+        let oidc = Fixture::new_at(now).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = config(&oidc.issuer());
+        settings.executor = Some(ExecutorConfig {
+            lifecycle_socket: directory.path().join("lifecycle.sock"),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["decide".into()],
+            poll_ms: 5_000,
+            approval_socket: Some(directory.path().join("approval.sock")),
+            approval_credential_file: Some(directory.path().join("approval.credential")),
+        });
+        let issuer = issuer_with_config(&oidc, &directory, false, settings).await;
+        let (owner, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+        let owner = owner.record;
+        let session = |id: &str| {
+            json!({
+                "session_id":id,"generation":2,"team_id":"fixture-team",
+                "harness":"claude","repo_identity":"fixture-repo","base_revision":"a".repeat(40),
+                "state":"awaiting_approval","ready":true,"address":format!("{id}@fixture.node"),
+                "observed_at":now*1000,
+                "attention":{"state":"awaiting_approval","stop_reason":null,"not_supported":[],
+                             "refused_permissions":0,
+                             "pending_approval":{"tool_label":"execute","expires_at":now+30,
+                                                 "approval_ref":id,
+                                                 "action":{"subject":"curl","more":2}}},
+            })
+        };
+        let parsed = serde_json::from_value::<ExecutorView>(json!({
+            "node":"fixture.node","delivery":"live","observed_at":now*1000,
+            "available":{"state":"ok"},"truncated":false,
+            "sessions":[session("in-scope"), session("outside")],"templates":[],
+        }));
+        assert!(
+            parsed.is_ok(),
+            "the view mirror refused action: {:?}",
+            parsed.err()
+        );
+        let mut view = parsed.unwrap();
+        issuer.observe_executor(&mut view);
+        let action_keys = |record: &Record| {
+            let mut projected = view.clone();
+            project_executor_view(&issuer, record, &mut projected);
+            let original = Delta::ExecutorChanged { view: view.clone() };
+            let delta = project_executor_delta(&issuer, record, &original);
+            let frames = [
+                serde_json::to_string(&projected).unwrap(),
+                serde_json::to_string(delta.as_ref()).unwrap(),
+            ];
+            frames
+                .iter()
+                .map(|frame| frame.matches("\"action\"").count())
+                .collect::<Vec<_>>()
+        };
+        let mut granted = owner.clone();
+        granted.grants = Grants::Granted {
+            preset: None,
+            permissions: vec![Permission::Observe, Permission::ExecutorObserve],
+            scope: vec![Scope::Executor {
+                node: "fixture.node".into(),
+            }],
+            grant_name: "executor-observer".into(),
+        };
+        assert!(granted.grants.allows_executor_node("fixture.node"));
+        let mut approver = owner.clone();
+        approver.grants = Grants::Granted {
+            preset: None,
+            permissions: vec![Permission::Approve],
+            scope: vec![Scope::Session {
+                node: "fixture.node".into(),
+                endpoint: "in-scope@fixture.node".into(),
+            }],
+            grant_name: "approve-one".into(),
+        };
+        assert_eq!(
+            action_keys(&granted),
+            [0, 0],
+            "a granted record without decide read action"
+        );
+        assert_eq!(action_keys(&owner), [2, 2], "the owner lost action");
+        assert_eq!(
+            action_keys(&approver),
+            [1, 1],
+            "the scoped approver's row lost action"
+        );
     }
 }

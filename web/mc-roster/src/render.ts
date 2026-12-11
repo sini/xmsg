@@ -21,7 +21,7 @@ import { ConversationsView, statusDot, type Agent, type ConversationCallbacks, t
 import { attachmentList, WorkspaceView } from "./workspace.ts";
 import type { RouteSelection, View } from "./route.ts";
 import {
-  busConnection, describeStatus, executorStatus, feedSignal, formatAttentionBlocked, nodeSignal, sessionAttachments, sessionSignal,
+  busConnection, describeStatus, executorStatus, feedSignal, formatAttentionBlocked, formatPendingAction, nodeSignal, sessionAttachments, sessionSignal,
 } from "./status.ts";
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -1246,7 +1246,8 @@ export class RosterRenderer {
           }
           if (sess.attention.state !== "awaiting_approval") continue;
           const pa = sess.attention.pending_approval;
-          const toolLabel = pa ? pa.tool_label : "permission";
+          const actionText = pa ? formatPendingAction(pa) : "";
+          const toolLabel = (pa ? pa.tool_label : "permission") + (actionText ? `: ${actionText}` : "");
           const expiryText = pa
             ? pa.expires_at * 1000 > serverNowMs
               ? `expires in ${formatAgeMs(pa.expires_at * 1000 - serverNowMs)}`

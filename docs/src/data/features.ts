@@ -23,6 +23,14 @@ export interface SiblingAllowlistEntry {
 }
 
 export const FEATURES: Record<string, FeatureEntry> = {
+	'mission-control.approval-action': {
+		id: 'mission-control.approval-action',
+		title: 'Sanitized action summary on pending approvals',
+		owner: 'sini',
+		evidence: [],
+		note: 'Mission Control releases before the executor and the executor-host forward.',
+		plannedSince: '2026-12-11',
+	},
 	'mission-control.remote-executors': {
 		id: 'mission-control.remote-executors',
 		title: 'Remote executor observation over federation',
