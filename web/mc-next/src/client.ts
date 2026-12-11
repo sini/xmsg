@@ -12,6 +12,7 @@
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
 import type { ServerMessage } from "../../mc-roster/src/protocol.ts";
 import { RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
+import { adoptPrincipal } from "./model.ts";
 
 export type Change = "data" | "status";
 type Listener = (change: Change) => void;
@@ -159,6 +160,20 @@ export class Client {
     this.emit("data");
   }
 
+  /**
+   * The grant's scope changed (a node was masked): the shared store drops the rows, and this drops
+   * every text read, binding and kept place with them, so nothing returns without a fresh read.
+   * The fleet gap does not name the node, so all of them go. Reads continue on this connection.
+   */
+  private resetScope(): void {
+    this.epoch++;
+    this.queue = [];
+    this.inFlight = null;
+    this.store.messageBodies.clear();
+    this.store.transcripts.clear();
+    this.bindings.clear();
+  }
+
   private bind(msg: ServerMessage): void {
     if (msg.type !== "event" || msg.replayed || msg.delta.kind !== "exchange") return;
     const ev = msg.delta.event as { message_id?: string; reply_id?: number; from?: string; to?: string };
@@ -224,6 +239,10 @@ export class Client {
           return;
         }
         if (this.settleFetch(msg)) return;
+        // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
+        if (msg.type === "message_body" || msg.type === "transcript") return;
+        if (msg.type === "hello") adoptPrincipal(msg.actor.principal);
+        if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") this.resetScope();
         this.bind(msg);
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
