@@ -387,7 +387,10 @@ export class RosterRenderer {
     }
     if (this.focusCurrentRail) {
       this.focusCurrentRail = false;
-      this.liveRoot.querySelector<HTMLElement>(".mc-convo-rail [aria-current='true'], .mc-ws-rail [aria-current='true']")?.focus({ preventScroll: true });
+      // A rail hidden by the selection (closed tablet picker, phone pane) hands focus to the control on screen.
+      Array.from(this.liveRoot.querySelectorAll<HTMLElement>(
+        ".mc-convo-rail [aria-current='true'], .mc-ws-rail [aria-current='true'], [data-ws-picker], [data-ws-back]"))
+        .find((e) => e.offsetParent !== null)?.focus({ preventScroll: true });
     }
     if (focusedView) {
       const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-mc-view]"))
