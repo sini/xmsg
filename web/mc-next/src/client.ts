@@ -13,7 +13,7 @@ import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roste
 import type { ServerMessage } from "../../mc-roster/src/protocol.ts";
 import { RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
-import { adoptPrincipal, decisionKey, generationOf } from "./model.ts";
+import { INLINE_DECIDE, adoptPrincipal, decisionKey, generationOf } from "./model.ts";
 
 /** An executor-held approval, exactly as the executor reported it: what `decide` must name. */
 export interface DecideTarget {
@@ -24,6 +24,11 @@ export interface DecideTarget {
   /** Seconds, as the executor reported it. */
   expiresAt: number;
   approvalRef: string;
+}
+
+/** A decision in these states blocks another for the same approval: in flight, admitted, or not settled. */
+export function decisionBusy(state: string | undefined): boolean {
+  return state === "preparing" || state === "committing" || state === "admitted" || state === "effect_unknown";
 }
 
 /** What this connection knows about one node's executor: only "ok" is a complete read. */
@@ -82,7 +87,12 @@ export class Client {
    * approval belongs to the generation its endpoint reported when this tab first saw it, so a
    * replacement (a new generation at the same address) never inherits it.
    */
-  readonly requestBindings = new Map<string, number>();
+  readonly requestBindings = new Map<string, { generation: number; live: boolean }>();
+  /**
+   * `live` is true only when this tab saw the approval arrive (an executor event) while its endpoint
+   * reported that generation. An approval first read from a snapshot is unattested: a fresh tab
+   * cannot tell an old approval from a replacement's at the same address, so it only hands off.
+   */
 
   /** Executor subscriptions on this connection, by node; and subscribe ids awaiting an answer. */
   private executorSubs = new Map<string, string>();
@@ -91,6 +101,9 @@ export class Client {
   /** In-flight decide frames by correlation id, and by request id for a pushed receipt. */
   private decideById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny"; target: DecideTarget }>();
   private decideByRequest = new Map<string, { key: string; choice: "approve" | "deny" }>();
+  /** Lookups of an unsettled decision's original receipt, by correlation id; and requests already looked up. */
+  private lookupById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny" }>();
+  private readonly reconciled = new Set<string>();
 
   constructor(readonly viewer: boolean) {}
 
@@ -202,6 +215,8 @@ export class Client {
     this.requestBindings.clear();
     this.decideById.clear();
     this.decideByRequest.clear();
+    this.lookupById.clear();
+    this.reconciled.clear();
   }
 
   /**
@@ -259,7 +274,7 @@ export class Client {
       this.send({
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
-          : ["observe", "activity", "transcript", "message_body", "executor", "commands"],
+          : ["observe", "activity", "transcript", "message_body", "executor", ...(INLINE_DECIDE ? ["commands"] : [])],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -311,13 +326,14 @@ export class Client {
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
         if (changed) {
           this.syncExecutors();
-          this.bindRequests();
+          this.bindRequests(msg.type === "event" && (msg.delta as { kind: string }).kind === "executor_changed");
         }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.attempt = 0;
           this.readmitting = false;
           this.authorityLost = null;
           if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) this.requestHistory();
+          this.reconcile();
         }
         this.emit(changed || msg.type === "hello" || msg.type === "snapshot" ? "data" : "status");
       } catch (err) {
@@ -365,6 +381,7 @@ export class Client {
     }
     this.decideById.clear();
     this.decideByRequest.clear();
+    this.lookupById.clear();
   }
 
   /** How completely this connection read a node's executor. */
@@ -398,17 +415,54 @@ export class Client {
     }
   }
 
-  /** Binds each newly seen pending approval to the generation its endpoint reports now. */
-  private bindRequests(): void {
+  /** Binds each newly seen pending approval to the generation its endpoint reports now; `live` when it arrived as an event. */
+  private bindRequests(live: boolean): void {
     for (const [node, view] of this.store.executors) {
       const endpoints = this.store.nodes.get(node)?.endpoints ?? [];
       for (const row of view.sessions) {
         if (row.attention.state !== "awaiting_approval" || !row.address) continue;
-        const key = decisionKey(node, row.session_id, row.generation);
+        const key = decisionKey(node, row.session_id, row.generation, row.attention.pending_approval?.approval_ref ?? "");
         if (this.requestBindings.has(key)) continue;
         const entry = endpoints.find((e) => e.descriptor.id === row.address);
-        if (entry) this.requestBindings.set(key, generationOf(entry));
+        if (entry) this.requestBindings.set(key, { generation: generationOf(entry), live });
       }
+    }
+  }
+
+  /**
+   * The approval as the executor reports it now, if it is still exactly the one targeted: same
+   * session generation, approval_ref, tool and expiry, unexpired, read in full, and its endpoint still
+   * at the generation the approval was bound to.
+   */
+  private stillCurrent(t: DecideTarget): boolean {
+    const row = this.store.executors.get(t.node)?.sessions.find((r) => r.session_id === t.session && r.generation === t.generation);
+    const pa = row?.attention.pending_approval;
+    const binding = this.requestBindings.get(decisionKey(t.node, t.session, t.generation, t.approvalRef));
+    const entry = row?.address ? this.store.nodes.get(t.node)?.endpoints.find((e) => e.descriptor.id === row.address) : undefined;
+    return this.executorRead(t.node) === "ok" && row?.attention.state === "awaiting_approval" &&
+      pa?.approval_ref === t.approvalRef && pa.tool_label === t.toolLabel && pa.expires_at === t.expiresAt &&
+      pa.expires_at * 1000 > this.store.nowServerMs(Date.now()) &&
+      binding?.live === true && entry !== undefined && generationOf(entry) === binding.generation;
+  }
+
+  /** True once this decision's original receipt was looked up and still did not settle it. */
+  wasReconciled(requestId: string): boolean {
+    return this.reconciled.has(requestId);
+  }
+
+  /**
+   * Unsettled decisions (unknown or held) are never retried as a new request. Each one's original
+   * receipt is looked up once on this connection; if that does not settle it, the card says to
+   * answer in the session.
+   */
+  private reconcile(): void {
+    if (!this.store.wsOpen || !this.has("commands")) return;
+    for (const [key, d] of this.store.executorDecisions) {
+      if (d.state !== "effect_unknown" || this.reconciled.has(d.requestId)) continue;
+      if ([...this.lookupById.values()].some((l) => l.requestId === d.requestId)) continue;
+      const id = this.nextId++;
+      this.lookupById.set(id, { key, requestId: d.requestId, choice: d.choice });
+      this.send({ v: 1, type: "lookup", id, request_id: d.requestId });
     }
   }
 
@@ -431,11 +485,17 @@ export class Client {
       this.decideById.delete(msg.re);
       const p = msg.presentation;
       const param = (name: string) => p.params.find((e) => e.name === name)?.value;
-      if (msg.request_id !== d.requestId || p.verb !== "decide" || p.node !== d.target.node ||
+      const mismatch = msg.request_id !== d.requestId || p.verb !== "decide" || p.node !== d.target.node ||
           p.selector.session_id !== d.target.session || p.selector.generation !== d.target.generation ||
-          param("decision") !== d.choice || param("approval_ref") !== d.target.approvalRef) {
+          param("decision") !== d.choice || param("approval_ref") !== d.target.approvalRef ||
+          param("tool_label") !== d.target.toolLabel || param("expires_at") !== d.target.expiresAt;
+      // Re-checked at commit time: the session may have been replaced, or the approval answered,
+      // changed or expired, while the prepare was in flight. Nothing is committed then.
+      const changed = !mismatch && !this.stillCurrent(d.target);
+      if (mismatch || changed) {
         this.decideByRequest.delete(d.requestId);
-        this.store.executorDecisions.set(d.key, { state: "refused", choice: d.choice, code: "prepared_mismatch", requestId: d.requestId });
+        this.store.executorDecisions.set(d.key, { state: "refused", choice: d.choice,
+          code: mismatch ? "local_mismatch" : "local_changed", requestId: d.requestId });
       } else {
         // Prepared is not settlement: the decision is only sent; the receipt says what happened.
         const id = this.nextId++;
@@ -446,10 +506,29 @@ export class Client {
       this.emit("data");
       return true;
     }
+    if (msg.type === "receipt" && msg.re !== undefined && this.lookupById.has(msg.re)) {
+      const l = this.lookupById.get(msg.re)!;
+      this.lookupById.delete(msg.re);
+      if (msg.request_id !== l.requestId) return true;
+      const base = { choice: l.choice, requestId: l.requestId };
+      if (msg.outcome === "admitted") this.store.executorDecisions.set(l.key, { ...base, state: "admitted" });
+      else if (msg.outcome === "refused") this.store.executorDecisions.set(l.key, { ...base, state: "refused", code: msg.code ?? "denied" });
+      else this.reconciled.add(l.requestId);
+      this.emit("data");
+      return true;
+    }
+    if (msg.type === "error" && msg.re !== undefined && this.lookupById.has(msg.re)) {
+      this.reconciled.add(this.lookupById.get(msg.re)!.requestId);
+      this.lookupById.delete(msg.re);
+      this.emit("data");
+      return true;
+    }
     if (msg.type === "receipt") {
       const byId = msg.re !== undefined ? this.decideById.get(msg.re) : undefined;
       const tracked = byId ?? this.decideByRequest.get(msg.request_id);
       if (!tracked) return false;
+      // A correlated answer still names its request: one for another request settles nothing.
+      if (byId && msg.request_id !== byId.requestId) return true;
       if (msg.re !== undefined) this.decideById.delete(msg.re);
       const base = { choice: tracked.choice, requestId: msg.request_id };
       if (msg.re !== undefined && msg.outcome === "effect_unknown") {
@@ -462,8 +541,10 @@ export class Client {
         this.decideByRequest.delete(msg.request_id);
         this.store.executorDecisions.set(tracked.key, { ...base, state: "refused", code: msg.code ?? "denied" });
       } else {
-        this.decideByRequest.delete(msg.request_id);
+        // Held keeps its tracking (its settled receipt may still be pushed); unknown is looked up once.
+        if (msg.outcome !== "held") this.decideByRequest.delete(msg.request_id);
         this.store.executorDecisions.set(tracked.key, { ...base, state: "effect_unknown", code: msg.outcome === "held" ? "held" : undefined });
+        if (msg.outcome !== "held") this.reconcile();
       }
       this.emit("data");
       return true;
@@ -485,16 +566,10 @@ export class Client {
    * expired or already-answered approval is not sent.
    */
   decide(target: DecideTarget, choice: "approve" | "deny"): void {
-    if (this.viewer || !this.store.wsOpen || !this.has("commands")) return;
-    const view = this.store.executors.get(target.node);
-    const row = view?.sessions.find((r) => r.session_id === target.session && r.generation === target.generation);
-    const pa = row?.attention.pending_approval;
-    if (this.executorRead(target.node) !== "ok" || row?.attention.state !== "awaiting_approval" ||
-        pa?.approval_ref !== target.approvalRef || pa.tool_label !== target.toolLabel || pa.expires_at !== target.expiresAt ||
-        pa.expires_at * 1000 <= this.store.nowServerMs(Date.now())) return;
-    const key = decisionKey(target.node, target.session, target.generation);
-    const existing = this.store.executorDecisions.get(key)?.state;
-    if (existing === "preparing" || existing === "committing" || existing === "admitted") return;
+    if (!INLINE_DECIDE || this.viewer || !this.store.wsOpen || !this.has("commands") || !this.stillCurrent(target)) return;
+    const key = decisionKey(target.node, target.session, target.generation, target.approvalRef);
+    // Unsettled (unknown or held) is never retried as a new request: it is reconciled or answered in the session.
+    if (decisionBusy(this.store.executorDecisions.get(key)?.state)) return;
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
     const id = this.nextId++;
     this.decideById.set(id, { key, requestId, choice, target });
