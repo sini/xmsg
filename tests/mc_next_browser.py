@@ -218,7 +218,25 @@ class Fixture:
             mid = msg["message_id"]
             self.body_reads += 1
             if self.revoke_at_read and self.body_reads == self.revoke_at_read:
+                self.refuse_upgrade = True
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": "revoked", "fatal": True}))
+
+                def stale_frames():
+                    # What the old connection might still carry: a fresh-looking snapshot, history and text.
+                    frames = [
+                        {"v": 1, "type": "snapshot", "sub": "fleet", "part": 0, "final": True, "stream_epoch": "e9",
+                         "cursor": "fleet_c9", "server_at": NOW_MS + 900, "truncated": False, "nodes": self.nodes()},
+                        {"v": 1, "type": "history_page", "re": 2, "retained_from": NOW_MS - 86_400_000,
+                         "truncated": False, "items": history()},
+                        {"v": 1, "type": "message_body", "re": msg["id"] + 2, "node": WS1, "message_id": "m-11",
+                         "body": {"created_at": NOW - 600, "text": send_text(PAIRS - 1), "truncated": False}},
+                    ]
+                    for f in frames:
+                        try:
+                            ws_send_text(conn, json.dumps(f))
+                        except OSError:
+                            return
+                threading.Timer(0.05, stale_frames).start()
                 return
 
             def answer():
@@ -597,6 +615,10 @@ def cell_authority_first(run):
         expect(page.locator("[data-state='revoked']")).to_be_visible(timeout=8000)
         at = run.fx.body_reads
         page.wait_for_timeout(1500)
+        # The old connection's later snapshot, history and text never repopulate the page.
+        expect(page.locator("[data-state='revoked']")).to_be_visible()
+        expect(page.locator(".mc-session")).to_have_count(0)
+        expect(page.locator("[data-connection='Signed out']")).to_be_visible(timeout=5000)
         reads = [f for f in run.fx.frames if f["type"] in ("message_body", "transcript")]
         assert run.fx.body_reads == at, f"{run.fx.body_reads - at} more body reads after the authority error"
         whole = page.locator("body").inner_text()
@@ -846,17 +868,11 @@ MUTANTS = [
     ("draft-in-localstorage", "draft-tab-only", "model.ts",
      "JSON.stringify({ anchor: place.anchor })", "JSON.stringify(place)"),
     ("settle-before-authority", "authority-first", "client.ts",
-     """        // Authority first: a lost grant answering an in-flight read is not a row error.
-        if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
-          this.dropProtected(msg.code);
-          return;
-        }
-        if (this.settleFetch(msg)) return;""",
-     """        if (this.settleFetch(msg)) return;
-        if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
-          this.dropProtected(msg.code);
-          return;
-        }"""),
+     "        // Authority first: a lost grant answering an in-flight read is not a row error.\n",
+     "        if (this.settleFetch(msg)) return;\n"),
+    ("accept-invalidated-connection", "authority-first", "client.ts",
+     "          this.ws = null;\n          this.store.wsOpen = false;\n          ws.close(4000, \"authority lost\");\n          this.readmit();\n",
+     ""),
     ("bind-by-address", "same-address-replacement", "model.ts",
      "bindings.get(row.key)?.get(conv.id) === conv.generation", "bindings.get(row.key)?.has(conv.id)"),
     ("unknown-generation-resumes", "unknown-generation", "app.tsx",

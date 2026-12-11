@@ -54,6 +54,8 @@ export class Client {
   private backoffUntil = 0;
   /** Set when authority is lost; no read is sent again until a new connection is admitted. */
   private halted = false;
+  /** False until this connection's own hello arrives; no projection frame applies before it. */
+  private admitted = false;
   /**
    * Which generation each row belongs to, per address, known only for rows this tab saw arrive
    * live while that endpoint reported that generation. The protocol binds no row to a generation,
@@ -205,7 +207,7 @@ export class Client {
     ws.addEventListener("open", () => {
       if (this.ws !== ws) return;
       this.opened = true;
-      this.halted = false;
+      this.admitted = false;
       this.store.capabilities = [];
       this.store.wsOpen = true;
       this.store.reconnecting = false;
@@ -236,6 +238,18 @@ export class Client {
         // Authority first: a lost grant answering an in-flight read is not a row error.
         if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
           this.dropProtected(msg.code);
+          // This connection's admission is over: nothing more it sends applies, and only a fresh
+          // hello on a new connection re-enables the projection and reads.
+          this.ws = null;
+          this.store.wsOpen = false;
+          ws.close(4000, "authority lost");
+          this.readmit();
+          return;
+        }
+        if (msg.type === "hello") {
+          this.admitted = true;
+          this.halted = false;
+        } else if (!this.admitted) {
           return;
         }
         if (this.settleFetch(msg)) return;
@@ -268,14 +282,7 @@ export class Client {
       } else if (ev.code === 4401 || ev.code === 4403) {
         // The grant changed or ended: nothing it protected stays on screen while we find out which.
         this.dropProtected(ev.reason || (ev.code === 4401 ? "lease_expired" : "revoked"));
-        if (this.readmitting) {
-          this.stopped = "auth";
-        } else {
-          this.readmitting = true;
-          this.store.reconnecting = true;
-          this.connect();
-          return;
-        }
+        if (this.readmit()) return;
       } else if (!this.opened && this.readmitting) {
         this.stopped = "auth";
       } else if (ev.code !== 1000) {
@@ -285,6 +292,20 @@ export class Client {
       }
       this.emit("data");
     });
+  }
+
+  /** One fresh admission attempt after a lost grant; a second loss stops for a new sign-in. */
+  private readmit(): boolean {
+    if (this.readmitting) {
+      this.stopped = "auth";
+      this.store.reconnecting = false;
+      this.emit("data");
+      return false;
+    }
+    this.readmitting = true;
+    this.store.reconnecting = true;
+    this.connect();
+    return true;
   }
 
   requestHistory(before?: string): void {
