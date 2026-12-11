@@ -1120,18 +1120,19 @@ def cell_text_selection(browser, origin, fx):
         page.wait_for_timeout(2500)
         assert page.evaluate("getSelection().toString()") == "the federation tests on", page.evaluate("getSelection().toString()")
         assert body.bounding_box() == box, (box, body.bounding_box())
-        page.evaluate("getSelection().removeAllRanges()")
-        rb = reply.bounding_box()
+        # A drag-select spans ticks: while a button is held the tick does not rebuild the DOM, and it resumes
+        # on release. The cell counts the rebuilds; a dragged selection read back proved host-dependent.
+        page.evaluate("""() => { window.__renders = 0;
+          new MutationObserver(() => window.__renders++).observe(document.getElementById("mc-live"), { childList: true }); }""")
         page.mouse.move(box["x"] + 2, box["y"] + box["height"] / 2)
         page.mouse.down()
         page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=4)
-        page.wait_for_timeout(1200)
-        page.mouse.move(rb["x"] + rb["width"] / 2, rb["y"] + rb["height"] / 2, steps=6)
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(2500)
+        held = page.evaluate("window.__renders")
         page.mouse.up()
-        page.wait_for_timeout(1200)
-        sel = page.evaluate("getSelection().toString()")
-        assert "federation tests on this branch" in sel and "Federation tests pass" in sel, f"selection lost: {sel!r}"
+        page.wait_for_timeout(1500)
+        assert held == 0, f"{held} re-renders while the button was held"
+        assert page.evaluate("window.__renders") > 0, "the tick did not resume after the release"
     finally:
         context.close()
 
