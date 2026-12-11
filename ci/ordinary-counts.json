@@ -143,6 +143,7 @@
       {"tests": 8, "desc": "Mission Control approval action summary, strip, echo, lifecycle review and forward tests"},
       {"tests": 8, "desc": "Mission Control embedded leaf send cells (L1-L7)"},
       {"tests": 2, "desc": "Mission Control embedded leaf listener and signal cells (L9, L10)", "platforms": ["linux"]},
+      {"tests": 1, "desc": "Mission Control decide presentation matches the shared browser-fixture golden"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
