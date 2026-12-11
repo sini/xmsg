@@ -465,6 +465,10 @@ class MissionControlClient {
     this.pendingTranscripts.clear();
     this.harnessView = null;
     this.pane = null;
+    // A choice's form is read under the grant too; its reads and answers are abandoned with it.
+    this.choices.clear();
+    this.choiceFrames.clear();
+    this.choiceRequests.clear();
   }
 
   private requestMessageBody(node: string, messageId: string): void {
