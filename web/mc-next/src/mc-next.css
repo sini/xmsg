@@ -80,6 +80,7 @@ a { color: var(--accent); }
 .mc-req-actions .mc-btn { font-size: 0.95rem; padding: 0.35rem 0.9rem; min-height: 2.25rem; }
 .mc-btn-go { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .mc-btn:disabled { opacity: 0.55; cursor: default; }
+.mc-req-action { margin: 0.25rem 0 0; font-family: ui-monospace, monospace; font-size: 0.85rem; overflow-wrap: anywhere; }
 .mc-req-state, .mc-req-note { margin: 0.35rem 0 0; font-size: 0.85rem; }
 .mc-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 @media (max-width: 47.99rem) {

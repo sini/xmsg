@@ -68,13 +68,18 @@ APPROVAL_REF = "ar-synthetic-1"
 DECIDE_GOLDEN = json.loads((REPO / "tests/fixtures/mc-decide-presentation.json").read_text())
 
 
-def decide_presentation(msg, presents_ref=False, tool=None):
-    """What the server presents for a decide prepare: the golden's fields and params, in its order.
-    `presents_ref` adds an approval_ref the real server does not send (a wire the inline path waits for)."""
+def decide_presentation(msg, action=None, omit_ref=False, tool=None, other_action=None):
+    """The server's prepared `decide` presentation: the golden's fields and params, in its order. The
+    server echoes approval_ref and the live approval's `action` (when it has one). `omit_ref` models a
+    server that does not name the approval; `tool` and `other_action` a presentation of another action."""
     p = dict(msg["params"], **({"tool_label": tool} if tool else {}))
-    names = [q["name"] for q in DECIDE_GOLDEN["params"]] + (["approval_ref"] if presents_ref else [])
+    p["action"] = other_action or action
+    names = [q["name"] for q in DECIDE_GOLDEN["params"]]
+    if "action" not in names:
+        names.append("action")
     return {"verb": msg["verb"], "node": msg["target"]["node"], "selector": msg["target"]["selector"],
-            "params": [{"name": n, "value": p[n]} for n in names]}
+            "params": [{"name": n, "value": p[n]} for n in names
+                       if not (n == "approval_ref" and omit_ref) and p.get(n) is not None]}
 
 
 def exec_row(session_id, generation, address, approval=None):
@@ -90,8 +95,12 @@ def exec_row(session_id, generation, address, approval=None):
             "address": address, "observed_at": NOW_MS - 1000, "backend": "tmux"}
 
 
-def approval(ref=APPROVAL_REF, tool="Bash", expires=NOW + 300):
-    return {"tool_label": tool, "expires_at": expires, **({"approval_ref": ref} if ref else {})}
+ACTION = {"subject": "git push origin main", "more": 2}
+
+
+def approval(ref=APPROVAL_REF, tool="Bash", expires=NOW + 300, action=ACTION):
+    return {"tool_label": tool, "expires_at": expires, **({"approval_ref": ref} if ref else {}),
+            **({"action": action} if action else {})}
 
 
 def exec_view(node, rows, available=None, commands=("stop", "decide")):
@@ -191,7 +200,6 @@ class Fixture:
         self.held = []
         self.held_prepared = []
         self.lookup_outcome = "effect_unknown"  # how a `lookup` of a decide's receipt is answered, or "error"
-        self.presents_ref = False   # True only in flag cells modelling a wire that names the approval
 
     def caps(self):
         base = ["observe", "activity"]
@@ -210,6 +218,14 @@ class Fixture:
         self.exec[node]["sessions"] = rows + [exec_row(session_id, generation, address, appr)]
         if push:
             self.push_exec(node)
+
+    def live_action(self, msg):
+        """The current approval's action for a prepare's target, as the server reads it at prepare."""
+        sel = msg["target"]["selector"]
+        for r in self.exec.get(msg["target"]["node"], {}).get("sessions", []):
+            if r["session_id"] == sel["session_id"] and r["generation"] == sel["generation"]:
+                return r["attention"].get("pending_approval", {}).get("action")
+        return None
 
     def release(self):
         """Sends the held settled receipts on the current connection."""
@@ -357,7 +373,9 @@ class Fixture:
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                 "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "b" * 64, "expires_at": NOW_MS + 60000,
                 # tamper: the server presents another action than the one shown
-                "presentation": decide_presentation(msg, self.presents_ref, "Write" if mode == "tamper" else None)}
+                "presentation": decide_presentation(
+                    msg, self.live_action(msg), omit_ref=mode == "omit-ref", tool="Write" if mode == "tamper" else None,
+                    other_action={"subject": "rm -rf /tmp/synthetic", "more": 0} if mode == "tamper-action" else None)}
             if mode == "hold-prepared":
                 self.held_prepared.append(prepared)
             else:
@@ -949,7 +967,7 @@ def cell_empty_vs_unavailable(run):
 
 # ----- slice 2: requests in context ------------------------------------------------------------
 # Inline decide is off by default (INLINE_DECIDE in model.ts): the default build hands every request
-# off. FLAG_CELLS run against a build with it on, to keep the decision path honest.
+# off; every executor request hands off until the executor attests its binding (Unit B).
 
 def card(page, kind=None):
     sel = "[data-requests-pane] [data-request]" + (f"[data-request-kind='{kind}']" if kind else "")
@@ -965,20 +983,21 @@ def frames_of(fx, kind):
 
 
 def cell_presentation_golden(run):
-    """The fixture's decide presentation is the real server's, field for field (the Rust test checks the
-    same golden against the server's prepare); it names no approval_ref."""
+    """The fixture's decide presentation is the real server's, field for field: the Rust test
+    decide_presentation_matches_the_shared_golden checks the same golden against the server's prepare."""
     msg = {"verb": "decide", "target": {"node": "laptop-a",
                                         "selector": {"kind": "execution", "session_id": "session-1", "generation": 1}},
            "params": {"decision": "approve", "tool_label": "execute", "expires_at": 1795000060,
                       "approval_ref": "appr-u5-1"}}
     want = json.loads(json.dumps(DECIDE_GOLDEN).replace('"EXPIRES_AT"', "1795000060"))
-    got = decide_presentation(msg)
+    action = next((q["value"] for q in want["params"] if q["name"] == "action"), None)
+    got = decide_presentation(msg, action)
     assert got == want, (got, want)
-    assert "approval_ref" not in json.dumps(got)
 
 
-def cell_flag_real_presentation(run):
-    """Against the real presentation (no approval_ref), an inline decision is never committed: it hands off."""
+def cell_flag_omit_ref(run):
+    """A prepared presentation that does not name the approval is never committed: it hands off."""
+    run.fx.decide_mode = "omit-ref"
     context, page = open_live_approval(run)
     try:
         card(page, "decide").locator("[data-decide='approve']").click()
@@ -1010,7 +1029,8 @@ def cell_request_handoff(run):
     try:
         c = card(page, "handoff")
         expect(c).to_contain_text("Needs your decision: approval for the Bash tool")
-        expect(c.locator("[data-handoff]")).to_contain_text("no action summary or verified target")
+        expect(c.locator("[data-action]")).to_have_text("Action: git push origin main and 2 more")
+        expect(c.locator("[data-unattested]")).to_contain_text("by its address only")
         expect(c.locator("[data-decide-in-requests]")).to_have_attribute(
             "href", f"/#/requests/session/{WS1}/lead-session/1")
         expect(page.locator("[data-decide]")).to_have_count(0)
@@ -1028,12 +1048,17 @@ def cell_request_handoff(run):
 
 
 def cell_request_sanitized(run):
-    """The tool label is shown escaped and capped: control and format characters never reach the card raw."""
-    context, page = open_live_approval(run, approval(tool="Ba‮sh\u0007" + "x" * 200), kind="handoff")
+    """The tool label and the action summary are escaped and capped: control and format characters never
+    reach the card raw. A withheld action says so."""
+    hostile = {"subject": "curl x\u202e\u0007" + "y" * 300, "more": 1}
+    context, page = open_live_approval(run, approval(tool="Ba\u202esh\u0007" + "x" * 200, action=hostile), kind="handoff")
     try:
         text = card(page, "handoff").inner_text()
-        assert "‮" not in text and "\u0007" not in text, repr(text[:120])
-        assert "\\u{202e}" in text and "…" in text, repr(text[:160])
+        assert "\u202e" not in text and "\u0007" not in text, repr(text[:160])
+        assert text.count("\\u{202e}") == 2 and "…" in text, repr(text[:400])
+        expect(card(page, "handoff").locator("[data-action]")).to_contain_text("and 1 more")
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref="ar-synthetic-2", action={"withheld": True, "more": 0}))
+        expect(card(page, "handoff").locator("[data-action]")).to_have_text("Action: details withheld by the executor", timeout=5000)
     finally:
         context.close()
 
@@ -1089,28 +1114,50 @@ def cell_request_not_counted(run):
         context.close()
 
 
-def cell_request_replaced(run):
-    """An approval never shows under a replacement: not a new generation at its address, not after a reload."""
+def cell_inline_unattested(run):
+    """Built with inline decide on, but no attested binding: every request still hands off. A live approval,
+    a fresh tab's snapshot, and the same address re-registered as generation 2 (where the old approval
+    still shows, matched by address only, and says so); a replacement at a new address shows none."""
     context, page = open_live_approval(run, kind="handoff")
     try:
+        expect(page.locator("[data-decide]")).to_have_count(0)
         run.fx.push({"kind": "endpoint_upserted", "node": WS1,
                      **endpoint(LEAD, WS1, "claude", "design-lead", act("working", NOW + 5, 1, incarnation=2))})
         expect(page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD, 2)}']")).to_be_visible(timeout=5000)
         page.evaluate("h => { window.location.hash = h; }", conv_hash(WS1, LEAD, 2))
         expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD, 2)}']")).to_be_visible()
-        page.wait_for_timeout(500)
-        expect(card(page)).to_have_count(0)
-        expect(marker(page, WS1, LEAD, 2)).to_have_count(0)
+        expect(card(page, "handoff").locator("[data-unattested]")).to_be_visible(timeout=5000)
+        expect(page.locator("[data-decide]")).to_have_count(0)
     finally:
         context.close()
-    run.fx.lead_incarnation = 2
-    run.fx.exec[WS1]["sessions"] = [exec_row("lead-session", 1, LEAD, approval()), exec_row("lead-session", 2, LEAD)]
-    context, page = run.page(conv_hash(WS1, LEAD, 2))
+    context, page = run.page(conv_hash(WS1, LEAD))
     try:
-        expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD, 2)}']")).to_be_visible()
+        expect(card(page, "handoff")).to_be_visible(timeout=8000)
+        expect(page.locator("[data-decide]")).to_have_count(0)
+    finally:
+        context.close()
+    run.fx.replaced = True
+    context, page = run.page(conv_hash(WS1, LEAD2))
+    try:
+        expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD2)}']")).to_be_visible()
         page.wait_for_timeout(800)
         expect(card(page)).to_have_count(0)
-        expect(page.locator("[data-needs-you]")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_request_choice(run):
+    """A typed choice the executor holds is a request too: it hands off, and marks the session."""
+    rows = [r for r in run.fx.exec[BOX]["sessions"] if r["session_id"] != "build-session"]
+    run.fx.exec[BOX]["sessions"] = rows + [{**exec_row("build-session", 3, BUILD),
+                                           "pending_choice": {"choice_id": "ch-1", "expires_at": NOW + 300, "selects": 1}}]
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        c = card(page, "handoff")
+        expect(c).to_be_visible(timeout=8000)
+        expect(c).to_contain_text("a question with choices")
+        expect(c.locator("[data-decide-in-requests]")).to_have_attribute("href", f"/#/requests/session/{BOX}/build-session/3")
+        expect(marker(page, BOX, BUILD)).to_be_visible()
     finally:
         context.close()
 
@@ -1192,7 +1239,6 @@ def status_of(page):
 
 def cell_flag_decide(run):
     """A live approval decided inline: prepare, commit, and only the receipt settles it."""
-    run.fx.presents_ref = True
     run.fx.decide_mode = "hold"
     context, page = open_live_approval(run)
     try:
@@ -1217,27 +1263,9 @@ def cell_flag_decide(run):
         context.close()
 
 
-def cell_flag_fresh_tab(run):
-    """A fresh tab never acts on an approval it read from a snapshot (it may be a predecessor's): handoff
-    only. One that arrives live while the tab watches is decidable."""
-    run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), push=False)
-    context, page = run.page(conv_hash(WS1, LEAD))
-    try:
-        expect(card(page, "handoff")).to_be_visible(timeout=8000)
-        expect(page.locator("[data-decide]")).to_have_count(0)
-        page.evaluate("h => { window.location.hash = h; }", conv_hash(BOX, BUILD))
-        expect(page.locator(f"[data-conversation='{conv_key(BOX, BUILD)}']")).to_be_visible()
-        page.wait_for_timeout(300)
-        run.fx.set_approval(BOX, "build-session", 3, BUILD, approval(ref="ar-build-1"))
-        expect(card(page, "decide")).to_be_visible(timeout=5000)
-    finally:
-        context.close()
-
-
 def cell_flag_changed_before_commit(run):
     """Revalidated before commit: a replacement between prepare and commit, or a prepared presentation of
     another action, commits nothing."""
-    run.fx.presents_ref = True
     run.fx.decide_mode = "hold-prepared"
     context, page = open_live_approval(run)
     try:
@@ -1256,6 +1284,12 @@ def cell_flag_changed_before_commit(run):
         card(page, "decide").locator("[data-decide='deny']").click()
         expect(status_of(page)).to_have_attribute("data-decide-code", "local_mismatch", timeout=5000)
         expect(status_of(page)).to_contain_text("Not sent")
+        assert not frames_of(run.fx, "commit"), "committed against a presentation of another tool"
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref="ar-synthetic-3"))
+        expect(card(page, "decide").locator("[data-decide-status]")).to_have_count(0, timeout=5000)
+        run.fx.decide_mode = "tamper-action"
+        card(page, "decide").locator("[data-decide='approve']").click()
+        expect(status_of(page)).to_have_attribute("data-decide-code", "local_mismatch", timeout=5000)
         assert not frames_of(run.fx, "commit"), "committed against a presentation of another action"
     finally:
         context.close()
@@ -1263,7 +1297,6 @@ def cell_flag_changed_before_commit(run):
 
 def cell_flag_mismatched_receipt(run):
     """A receipt correlated to the commit but naming another request settles nothing."""
-    run.fx.presents_ref = True
     run.fx.decide_mode = "mismatch"
     context, page = open_live_approval(run)
     try:
@@ -1279,7 +1312,6 @@ def cell_flag_mismatched_receipt(run):
 
 def cell_flag_next_approval(run):
     """A successive approval in the same executor generation never inherits the last one's decision."""
-    run.fx.presents_ref = True
     context, page = open_live_approval(run)
     try:
         card(page, "decide").locator("[data-decide='approve']").click()
@@ -1295,7 +1327,6 @@ def cell_flag_next_approval(run):
 def cell_flag_drop_unknown(run):
     """Committed, then the connection drops: unknown, no new-request retry; the original receipt is looked
     up, and if it does not settle it the card says to answer in the session. A lookup that settles it is shown."""
-    run.fx.presents_ref = True
     run.fx.decide_mode = "hold"
     context, page = open_live_approval(run)
     try:
@@ -1328,7 +1359,6 @@ def cell_flag_drop_unknown(run):
 
 def cell_flag_outcomes(run):
     """Refused (target_changed) and a refused prepare are shown exactly; a pushed unknown blocks retry."""
-    run.fx.presents_ref = True
     context, page = open_live_approval(run)
     try:
         c = card(page, "decide")
@@ -1353,7 +1383,6 @@ def cell_flag_outcomes(run):
 def cell_flag_revoke(run):
     """Revoked during an open decision: the card and the decision in flight are cleared; a late receipt
     revives nothing; a refused readmit leaves nothing behind."""
-    run.fx.presents_ref = True
     run.fx.decide_mode = "hold"
     context, page = open_live_approval(run)
     try:
@@ -1364,8 +1393,8 @@ def cell_flag_revoke(run):
         expect(card(page)).to_have_count(0)
         expect(marker(page, WS1, LEAD)).to_be_visible(timeout=8000)
         page.evaluate("h => { window.location.hash = h; }", conv_hash(WS1, LEAD))
-        # Re-read from a snapshot after readmission: unattested, so handoff, with no decision state.
-        expect(card(page, "handoff")).to_be_visible(timeout=8000)
+        # Re-read after readmission: no decision state carried over.
+        expect(card(page, "decide")).to_be_visible(timeout=8000)
         expect(card(page).locator("[data-decide-status]")).to_have_count(0)
         run.fx.release()
         page.wait_for_timeout(600)
@@ -1406,14 +1435,14 @@ CELLS = {
     "request-not-decidable": cell_request_not_decidable,
     "request-expired": cell_request_expired,
     "request-not-counted": cell_request_not_counted,
-    "request-replaced": cell_request_replaced,
+    "request-choice": cell_request_choice,
+    "inline-unattested": cell_inline_unattested,
     "request-viewer": cell_request_viewer,
     "request-coverage": cell_request_coverage,
     "request-heartbeat-focus": cell_request_heartbeat_focus,
     "presentation-golden": cell_presentation_golden,
-    "flag-real-presentation": cell_flag_real_presentation,
+    "flag-omit-ref": cell_flag_omit_ref,
     "flag-decide": cell_flag_decide,
-    "flag-fresh-tab": cell_flag_fresh_tab,
     "flag-changed-before-commit": cell_flag_changed_before_commit,
     "flag-mismatched-receipt": cell_flag_mismatched_receipt,
     "flag-next-approval": cell_flag_next_approval,
@@ -1423,9 +1452,17 @@ CELLS = {
 }
 WEBKIT_CELLS = ("bodies", "return-exact", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus")
-# Built with INLINE_DECIDE on (the default build hands every request off).
-FLAG_EDIT = ("model.ts", "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;")
-FLAG_CELLS = {name for name in CELLS if name.startswith("flag-")}
+# inline-* cells build with INLINE_DECIDE on; flag-* cells also stub the attestation seam (Unit B) to
+# attest by address, to exercise the decision path. The default build hands every request off.
+INLINE_EDIT = ("model.ts", "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;")
+ATTEST_EDIT = ("model.ts", "export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {\n  return undefined;",
+               "export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {\n  return generationOf(_entry);")
+
+
+def build_edits(cell):
+    if cell.startswith("flag-"):
+        return [INLINE_EDIT, ATTEST_EDIT]
+    return [INLINE_EDIT] if cell.startswith("inline-") else []
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
@@ -1480,6 +1517,17 @@ MUTANTS = [
      "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;"),
     ("no-needs-you-marker", "request-handoff", "app.tsx",
      "              {waiting.has(c.key)", "              {false && waiting.has(c.key)"),
+    ("raw-action", "request-sanitized", "model.ts",
+     "  return `${sanitize(action.subject, 160)}", "  return `${action.subject}"),
+    ("choice-ignored", "request-choice", "model.ts",
+     "      if (choice && choice.expires_at * 1000 > serverNow) {", "      if (false) {"),
+    ("attest-by-address", "inline-unattested", "model.ts",
+     "export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {\n  return undefined;",
+     "export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {\n  return generationOf(_entry);"),
+    ("action-unchecked", "flag-changed-before-commit", "client.ts",
+     " ||\n          JSON.stringify(param(\"action\") ?? null) !== JSON.stringify(d.target.action ?? null);", ";"),
+    ("revoke-keeps-decision", "flag-revoke", "../../mc-roster/src/projection.ts",
+     "    this.executorDecisions.clear();\n    this.selectedNode = null;\n", "    this.selectedNode = null;\n"),
     ("raw-tool-label", "request-sanitized", "model.ts",
      "`approval for the ${sanitize(pa.tool_label)} tool`", "`approval for the ${pa.tool_label} tool`"),
     ("handoff-without-ref", "request-not-decidable", "model.ts",
@@ -1488,26 +1536,19 @@ MUTANTS = [
      "      if (expiresAt !== undefined && expiresAt <= serverNow)", "      if (false)"),
     ("count-background-lost-unknown", "request-not-counted", "model.ts",
      '  if (status === "offline" || status === "unknown" || status === "background") return [];\n', ""),
-    ("request-by-address", "request-replaced", "model.ts",
-     "      if (binding?.generation !== conv.generation) continue;\n", "      if (!binding) continue;\n"),
-    ("any-executor-generation", "request-replaced", "model.ts",
-     "      if (r.generation !== newest || r.attention.state", "      if (r.attention.state"),
     ("viewer-gets-actions", "request-viewer", "model.ts",
      'kind: client.viewer ? "waiting" : "answer",', 'kind: "answer",'),
     ("coverage-ignores-unread", "request-coverage", "model.ts",
      "  return { complete: unread.length === 0, unread };", "  return { complete: true, unread };"),
     ("request-card-remount", "request-heartbeat-focus", "app.tsx",
      "<RequestCards client={client}", "<RequestCards key={Date.now()} client={client}"),
-    ("presentation-ref-optional", "flag-real-presentation", "client.ts",
+    ("presentation-ref-optional", "flag-omit-ref", "client.ts",
      '      const unverifiable = param("approval_ref") === undefined;',
      '      const unverifiable = false;'),
     ("prepared-as-settled", "flag-decide", "client.ts",
      '        this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });\n'
      '        this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
      '        this.store.executorDecisions.set(d.key, { state: "admitted", choice: d.choice, requestId: d.requestId });\n'),
-    ("snapshot-binding-attested", "flag-fresh-tab", "client.ts",
-     "if (entry) this.requestBindings.set(key, { generation: generationOf(entry), live });",
-     "if (entry) this.requestBindings.set(key, { generation: generationOf(entry), live: true });"),
     ("commit-without-revalidate", "flag-changed-before-commit", "client.ts",
      "      const changed = !mismatch && !this.stillCurrent(d.target);", "      const changed = false;"),
     ("presentation-tool-unchecked", "flag-changed-before-commit", "client.ts",
@@ -1522,8 +1563,6 @@ MUTANTS = [
      "          this.reconcile();\n        }", "        }"),
     ("refused-as-unknown", "flag-outcomes", "client.ts",
      '      } else if (msg.outcome === "refused") {', '      } else if (msg.outcome === "refused_never") {'),
-    ("revoke-keeps-attestation", "flag-revoke", "client.ts",
-     "    this.pendingSubs.clear();\n    this.requestBindings.clear();\n", "    this.pendingSubs.clear();\n"),
 ]
 
 
@@ -1620,7 +1659,7 @@ def main():
         if args.mutants:
             survived = []
             for name, cell, fname, find, replace in MUTANTS:
-                edits = ([FLAG_EDIT] if cell in FLAG_CELLS else []) + [(fname, find, replace)]
+                edits = build_edits(cell) + [(fname, find, replace)]
                 with tempfile.TemporaryDirectory() as tmp:
                     assets = build_mutant(name, edits, Path(tmp))
                     failed = run_cells(p, args, assets, [cell], DESKTOP)
@@ -1635,12 +1674,16 @@ def main():
         names = args.cells.split(",") if args.cells else (
             list(CELLS) if args.engine == "chromium" else list(WEBKIT_CELLS))
         viewport = DESKTOP if args.engine == "chromium" else IPAD_PORTRAIT
-        plain = [n for n in names if n not in FLAG_CELLS]
-        flagged = [n for n in names if n in FLAG_CELLS]
-        failed = run_cells(p, args, args.assets_dir, plain, viewport) if plain else []
-        if flagged:
+        failed = []
+        for edits in ([], [INLINE_EDIT], [INLINE_EDIT, ATTEST_EDIT]):
+            group = [n for n in names if build_edits(n) == edits]
+            if not group:
+                continue
+            if not edits:
+                failed += run_cells(p, args, args.assets_dir, group, viewport)
+                continue
             with tempfile.TemporaryDirectory() as tmp:
-                failed += run_cells(p, args, build_mutant("inline-decide-on", [FLAG_EDIT], Path(tmp)), flagged, viewport)
+                failed += run_cells(p, args, build_mutant("+".join(e[2][:30] for e in edits), edits, Path(tmp)), group, viewport)
         print(f"{len(names) - len(failed)}/{len(names)} cells passed [{args.engine}]", flush=True)
         sys.exit(1 if failed else 0)
 
