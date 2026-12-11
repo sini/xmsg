@@ -6,7 +6,7 @@
  */
 import { transcriptKey } from "../../mc-roster/src/projection.ts";
 import type { ChannelMessageRow, RosterStore } from "../../mc-roster/src/projection.ts";
-import type { EndpointEntry } from "../../mc-roster/src/protocol.ts";
+import type { EndpointEntry, ExecutorPendingAction, ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
 import { listAgents } from "../../mc-roster/src/conversations.ts";
 import type { Agent } from "../../mc-roster/src/conversations.ts";
 import type { Client, DecideTarget, FetchJob } from "./client.ts";
@@ -264,7 +264,7 @@ export function parseHash(hash: string): string | null {
 
 /**
  * A request waiting on a person, shown in its conversation.
- *   decide:  a verified approval decided inline (INLINE_DECIDE, and seen to arrive live under this generation);
+ *   decide:  a verified approval decided inline (INLINE_DECIDE, and attested to this conversation's generation);
  *   handoff: a verified approval (live, unexpired, with an approval_ref): decide it in the current Requests view;
  *   answer:  waiting on a person, with no approval reference: answer it in the session;
  *   expired: the executor's approval window passed; not decidable, and not counted;
@@ -279,6 +279,9 @@ export interface PendingRequest {
   decide?: DecideTarget;
   /** The current view's Requests row, for a handoff. */
   href?: string;
+  action?: ExecutorPendingAction;
+  /** No attested binding ties it to this conversation's generation: it matched by address only. */
+  unattested?: boolean;
 }
 
 /**
@@ -292,27 +295,32 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
   const store = client.store;
   const out: PendingRequest[] = [];
   const view = client.viewer ? undefined : store.executors.get(conv.node);
-  if (view && client.executorRead(conv.node) === "ok") {
-    const rows = view.sessions.filter((r) => r.address === conv.id);
-    const newest = Math.max(...rows.map((r) => r.generation));
-    for (const r of rows) {
-      if (r.generation !== newest || r.attention.state !== "awaiting_approval") continue;
+  const entry = store.nodes.get(conv.node)?.endpoints.find((e) => e.descriptor.id === conv.id);
+  if (view && entry && client.executorRead(conv.node) === "ok") {
+    // Matched by address only: the executor does not attest which registration incarnation a session
+    // row belongs to, so every request found here hands off unless attestedGeneration says otherwise.
+    for (const r of view.sessions.filter((row) => row.address === conv.id)) {
+      const href = requestsHref(conv.node, r.session_id, r.generation);
+      const choice = r.pending_choice;
+      if (choice && choice.expires_at * 1000 > serverNow) {
+        out.push({ key: decisionKey(conv.node, r.session_id, r.generation, `choice:${choice.choice_id}`), kind: "handoff",
+          what: "a question with choices", expiresAt: choice.expires_at * 1000, href, unattested: true });
+      }
+      if (r.attention.state !== "awaiting_approval") continue;
       const pa = r.attention.pending_approval;
       const key = decisionKey(conv.node, r.session_id, r.generation, pa?.approval_ref ?? "");
-      const binding = client.requestBindings.get(key);
-      if (binding?.generation !== conv.generation) continue;
       const what = pa ? `approval for the ${sanitize(pa.tool_label)} tool` : "an approval (no detail reported)";
+      const action = pa?.action;
       const expiresAt = pa ? pa.expires_at * 1000 : undefined;
-      if (expiresAt !== undefined && expiresAt <= serverNow) out.push({ key, kind: "expired", what, expiresAt });
-      else if (!pa?.approval_ref) out.push({ key, kind: "answer", what, expiresAt });
-      else if (INLINE_DECIDE && binding.live && client.has("commands") && view.commands?.includes("decide")) {
-        out.push({ key, kind: "decide", what, expiresAt, decide: {
-          node: conv.node, session: r.session_id, generation: r.generation,
-          toolLabel: pa.tool_label, expiresAt: pa.expires_at, approvalRef: pa.approval_ref,
+      const attested = attestedGeneration(r, entry) === conv.generation;
+      if (expiresAt !== undefined && expiresAt <= serverNow) out.push({ key, kind: "expired", what, expiresAt, action });
+      else if (!pa?.approval_ref) out.push({ key, kind: "answer", what, expiresAt, action, unattested: !attested });
+      else if (INLINE_DECIDE && attested && client.has("commands") && view.commands?.includes("decide")) {
+        out.push({ key, kind: "decide", what, expiresAt, action, decide: {
+          node: conv.node, session: r.session_id, generation: r.generation, convGeneration: conv.generation,
+          toolLabel: pa.tool_label, expiresAt: pa.expires_at, approvalRef: pa.approval_ref, action: pa.action,
         } });
-      } else {
-        out.push({ key, kind: "handoff", what, expiresAt, href: requestsHref(conv.node, r.session_id, r.generation) });
-      }
+      } else out.push({ key, kind: "handoff", what, expiresAt, action, href, unattested: !attested });
     }
   }
   const approval = out.length > 0;
@@ -323,6 +331,22 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
       what: a.kind === "blocked_input" ? "an input request" : "a permission request" });
   }
   return out;
+}
+
+/**
+ * The registration incarnation the executor attests a session row belongs to. The executor does not
+ * attest one yet (Unit B), so no request is tied to a conversation generation and none is decided inline.
+ */
+export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {
+  return undefined;
+}
+
+/** The approval's action summary in plain words, escaped; never the raw wire text. */
+export function actionText(action: ExecutorPendingAction | undefined): string | null {
+  if (!action) return null;
+  if (action.withheld) return "details withheld by the executor";
+  if (!action.subject) return action.more ? `${action.more} action${action.more === 1 ? "" : "s"}` : null;
+  return `${sanitize(action.subject, 160)}${action.more ? ` and ${action.more} more` : ""}`;
 }
 
 /** True when a request in the list is live and waiting on a person (an expired one is not). */

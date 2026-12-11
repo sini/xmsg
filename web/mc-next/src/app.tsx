@@ -14,7 +14,7 @@ import { type Client, type FetchJob, decisionBusy } from "./client.ts";
 import {
   type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
   listConversations, loadPlace, parseHash, partition, purgeObsolete, recallLast, rememberLast, requestCoverage,
-  requestsFor, requestsHref, rowText, rowsFor, savePlace, waitsOnPerson,
+  actionText, requestsFor, requestsHref, rowText, rowsFor, savePlace, waitsOnPerson,
 } from "./model.ts";
 
 const CODE_WORDS: Record<string, string> = {
@@ -450,7 +450,7 @@ function Expiry({ client, at }: { client: Client; at: number }) {
 }
 
 const CURRENT_REQUESTS = "/#/requests";
-const NO_SUMMARY = "Mission Control has no action summary or verified target for this approval; review it before deciding.";
+const UNATTESTED = "Matched to this conversation by its address only: the executor does not attest which generation of the session it belongs to.";
 
 interface CardsProps {
   client: Client;
@@ -489,6 +489,11 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
         <strong>{head}:</strong> {req.what}
         {req.expiresAt !== undefined && req.kind !== "expired" ? <> · <Expiry client={client} at={req.expiresAt} /></> : null}
       </p>
+      {req.what.startsWith("approval") ? (
+        <p class="mc-req-action" data-action>
+          {actionText(req.action) ? <>Action: {actionText(req.action)}</> : "No action summary reported."}
+        </p>
+      ) : null}
       {d ? (
         <div class="mc-req-actions">
           <button type="button" class="mc-btn mc-btn-go" data-decide="approve" disabled={busy}
@@ -507,10 +512,11 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
       ) : null}
       {req.kind === "handoff" ? (
         <p class="mc-req-note" data-handoff>
-          {NO_SUMMARY} <a href={req.href} target="_blank" rel="noopener" data-decide-in-requests>Decide in Requests</a>
+          <a href={req.href} target="_blank" rel="noopener" data-decide-in-requests>Decide in Requests</a>
           {" "}or answer in the session.
         </p>
       ) : null}
+      {req.unattested ? <p class="mc-req-note mc-muted" data-unattested>{UNATTESTED}</p> : null}
       {req.kind === "answer" ? (
         <p class="mc-req-note" data-answer-in-session>
           Answer in the session (still open). <a href={CURRENT_REQUESTS} target="_blank" rel="noopener">Open the current Requests view</a>
@@ -531,7 +537,7 @@ function requestSig(client: Client, requests: PendingRequest[]): string {
   return requests.map((r) => {
     const d = r.decide && client.store.executorDecisions.get(
       decisionKey(r.decide.node, r.decide.session, r.decide.generation, r.decide.approvalRef));
-    return `${r.key}:${r.kind}:${r.what}:${r.expiresAt ?? ""}:${d ? `${d.state}/${d.choice}/${d.code ?? ""}/${client.wasReconciled(d.requestId)}` : ""}`;
+    return `${r.key}:${r.kind}:${r.what}:${JSON.stringify(r.action ?? null)}:${r.unattested ?? ""}:${r.expiresAt ?? ""}:${d ? `${d.state}/${d.choice}/${d.code ?? ""}/${client.wasReconciled(d.requestId)}` : ""}`;
   }).join("|");
 }
 
