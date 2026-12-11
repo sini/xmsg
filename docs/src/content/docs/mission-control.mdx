@@ -27,7 +27,7 @@ label means.
 - **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
 - **Planned Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
 - **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
-- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host and come back. [Preview client](#planned-preview-client-at-next).
+- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. [Preview client](#planned-preview-client-at-next).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
 ## The honest boundary
@@ -239,11 +239,17 @@ In this first version you can:
   shows each message's text and each reply's text. Text loads as messages scroll into view. Message
   text uses the owner's message text read, and reply text uses the reply text read
   ([on-demand message text](#on-demand-message-text), [on-demand reply text](#on-demand-reply-text)).
-- **Keep your place.** Mission Control keeps your scroll position, the text you selected and your
-  draft for each conversation in this browser. It keeps them when you switch session or host, when
-  you come back, and when you open `/next/` again. Updates that arrive while you read never move the
-  page, clear a selection or take focus from the draft. A session that was replaced, or that your
-  sign-in can no longer see, is not reopened.
+- **Keep your place.** Within a browser tab, Mission Control keeps your scroll position, the text you
+  selected and your draft for each conversation. It keeps them when you switch session or host and
+  come back. Only the scroll position is kept after the tab closes, so a new tab or a reopened
+  browser returns to the same place in the conversation. Draft text is never written to browser storage.
+  Updates that arrive while you read never move the page, clear a selection or take focus from the
+  draft. A session that was replaced, or that your sign-in can no longer see, is not reopened.
+- **Keep generations apart.** A conversation belongs to one generation of a session. Messages the
+  page saw arrive while that generation was current are shown as the conversation. Older messages
+  at the same address, including those of a replaced generation, appear above them as read-only
+  **History at this address**. The server does not say which generation they belong to. A session
+  that reports no generation shows only that history, and keeps no draft or place.
 - **See why text is missing.** Messages without text are kept out of the reading stream. Each run of
   them becomes one line, such as "3 messages without text · 14:02–14:05 UTC · why?". Open that line to
   see who sent them, when, and why there is no text: not recorded, removed at its node, or not

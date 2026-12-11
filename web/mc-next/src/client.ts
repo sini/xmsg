@@ -51,6 +51,14 @@ export class Client {
   private queue: FetchJob[] = [];
   private inFlight: { id: number; job: FetchJob; epoch: number } | null = null;
   private backoffUntil = 0;
+  /** Set when authority is lost; no read is sent again until a new connection is admitted. */
+  private halted = false;
+  /**
+   * Which generation each row belongs to, per address, known only for rows this tab saw arrive
+   * live while that endpoint reported that generation. The protocol binds no row to a generation,
+   * so history and replayed rows stay unbound.
+   */
+  readonly bindings = new Map<string, Map<string, number>>();
 
   constructor(readonly viewer: boolean) {}
 
@@ -81,7 +89,7 @@ export class Client {
   }
 
   private pump(): void {
-    if (this.inFlight || !this.store.wsOpen || this.queue.length === 0) return;
+    if (this.halted || this.inFlight || !this.store.wsOpen || this.queue.length === 0) return;
     const wait = this.backoffUntil - Date.now();
     if (wait > 0) {
       if (this.timer === null) this.timer = window.setTimeout(() => { this.timer = null; this.pump(); }, wait);
@@ -139,6 +147,7 @@ export class Client {
 
   /** Clears everything the grant protected: rows, names, bodies and replies, and pending fetches. */
   private dropProtected(reason: string): void {
+    this.halted = true;
     this.epoch++;
     this.authorityLost = reason;
     this.queue = [];
@@ -146,7 +155,24 @@ export class Client {
     this.store.clearAllForReauth();
     this.store.messageBodies.clear();
     this.store.transcripts.clear();
+    this.bindings.clear();
     this.emit("data");
+  }
+
+  private bind(msg: ServerMessage): void {
+    if (msg.type !== "event" || msg.replayed || msg.delta.kind !== "exchange") return;
+    const ev = msg.delta.event as { message_id?: string; reply_id?: number; from?: string; to?: string };
+    if (!ev.message_id) return;
+    const key = `msg:${ev.message_id}:${ev.reply_id ?? ""}`;
+    const bound = this.bindings.get(key) ?? new Map<string, number>();
+    for (const address of [ev.from, ev.to]) {
+      if (!address || bound.has(address)) continue;
+      const node = address.slice(address.lastIndexOf("@") + 1);
+      const entry = this.store.nodes.get(node)?.endpoints.find((e) => e.descriptor.id === address);
+      const generation = entry?.activity?.incarnation ?? entry?.descriptor.activity?.incarnation;
+      if (generation !== undefined) bound.set(address, generation);
+    }
+    this.bindings.set(key, bound);
   }
 
   private connect(): void {
@@ -164,6 +190,7 @@ export class Client {
     ws.addEventListener("open", () => {
       if (this.ws !== ws) return;
       this.opened = true;
+      this.halted = false;
       this.store.capabilities = [];
       this.store.wsOpen = true;
       this.store.reconnecting = false;
@@ -191,11 +218,13 @@ export class Client {
       }
       try {
         const msg = decodeServerMessage(ev.data, this.store.maxServerMessageBytes, false);
-        if (this.settleFetch(msg)) return;
+        // Authority first: a lost grant answering an in-flight read is not a row error.
         if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
           this.dropProtected(msg.code);
           return;
         }
+        if (this.settleFetch(msg)) return;
+        this.bind(msg);
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.attempt = 0;
