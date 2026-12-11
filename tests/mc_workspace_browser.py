@@ -588,6 +588,54 @@ def cell_honest_emptiness(browser, origin, fx):
             context.close()
 
 
+def cell_keyboard_focus_visible(browser, origin, fx):
+    """Keyboard selection leaves focus on a control that is on screen, now and after the next render."""
+    where = """() => { const e = document.activeElement;
+        if (!e || e === document.body) return null;
+        return { keys: Object.keys(e.dataset), visible: e.offsetParent !== null }; }"""
+
+    def focus_on(page, attr):
+        for moment in ("immediately", "after a render"):
+            got = page.evaluate(where)
+            assert got and got["visible"] and attr in got["keys"], (moment, got)
+            page.wait_for_timeout(1300)
+
+    # Tablet portrait: open the picker from the keyboard, Tab to a session, Enter.
+    context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}", viewport={"width": 820, "height": 1180})
+    try:
+        page.locator("[data-ws-picker]").focus()
+        page.keyboard.press("Enter")
+        page.keyboard.press("Tab")
+        assert page.evaluate("document.activeElement.dataset.wsAgent") is not None
+        page.keyboard.press("Enter")
+        expect(page.locator(".mc-ws-rail")).to_be_hidden()
+        focus_on(page, "wsPicker")
+    finally:
+        context.close()
+    # Phone: select from the list, then go back.
+    context, page = open_page(browser, origin, "#/workspace", viewport={"width": 390, "height": 844})
+    try:
+        agent(page, BOX, BUILD).focus()
+        page.keyboard.press("Enter")
+        pane_is(page, BOX, BUILD)
+        focus_on(page, "wsBack")
+        page.keyboard.press("Enter")
+        expect(page.locator(".mc-ws-rail")).to_be_visible()
+        focus_on(page, "wsAgent")
+    finally:
+        context.close()
+    # Wide: focus stays on the selected rail row.
+    context, page = open_page(browser, origin, "#/workspace", viewport={"width": 1440, "height": 900})
+    try:
+        agent(page, BOX, BUILD).focus()
+        page.keyboard.press("Enter")
+        pane_is(page, BOX, BUILD)
+        focus_on(page, "wsAgent")
+        assert page.evaluate("document.activeElement.dataset.wsAgent") == key(BOX, BUILD)
+    finally:
+        context.close()
+
+
 def cell_first_message(browser, origin, fx):
     """Tablet landscape: the status and context blocks leave the first message high on the screen."""
     context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}", viewport={"width": 1180, "height": 820})
@@ -708,6 +756,7 @@ CELLS = [
     ("phone: one pane with a way back to every session", cell_phone),
     ("phone back: keeps filters and selection, clear in one tap", cell_phone_back_keeps_filters),
     ("honest emptiness: no verified requests vs nobody waiting", cell_honest_emptiness),
+    ("keyboard selection leaves focus on a visible control", cell_keyboard_focus_visible),
     ("tablet landscape: the first message is high on screen", cell_first_message),
 ]
 
