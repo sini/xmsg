@@ -806,6 +806,8 @@ impl Export {
 struct Send {
     directory: tempfile::TempDir,
     _provider: Provider,
+    // Read only by the Linux-only cells (L9, L10).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     collector: Running,
     address: SocketAddr,
     config: PathBuf,
@@ -818,6 +820,7 @@ struct Send {
     client: reqwest::Client,
     /// The embedded leaf's state and runtime directories, and its node (`send.leaf` wires).
     leaf_state: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     leaf_runtime: PathBuf,
     leaf_node: String,
 }
@@ -839,11 +842,12 @@ enum Wire {
 
 /// The collector under test: the shipped binary, or (L4b) `run_with` in this process.
 enum Running {
-    Child(Collector),
+    Child(#[cfg_attr(not(target_os = "linux"), allow(dead_code))] Collector),
     Task { _task: AbortTask },
 }
 
 impl Running {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn child(&mut self) -> &mut Child {
         match self {
             Self::Child(collector) => &mut collector.0,
