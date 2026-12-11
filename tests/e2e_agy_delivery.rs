@@ -1172,9 +1172,15 @@ exit 0
     assert!(!argv_log.exists(), "must not deliver before hook registers");
 
     // Run PreInvocation hook as a child of the attested agy root, with LS env vars.
+    // Delay the hook child past AGY_PROC_WATCH_INTERVAL (100ms) so the watcher wins the race
+    // first and the hook's "check" path must fill locator_metadata.env.
     let xmsg_bin = env!("CARGO_BIN_EXE_xmsg");
-    let mut hook = spawn::command(xmsg_bin)
+    let mut hook = spawn::command("sh")
         .args([
+            "-c",
+            "sleep 0.25; exec \"$@\"",
+            "_",
+            xmsg_bin,
             "register",
             "agy",
             "--hook",
