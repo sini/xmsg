@@ -2688,6 +2688,8 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         fed_state: fed_state.clone(),
     });
 
+    xmsg::session_control::install(&state);
+
     {
         let codex_homes = if args.codex_homes.is_empty() {
             if let Ok(env_home) = std::env::var("CODEX_HOME") {

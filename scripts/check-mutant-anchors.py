@@ -12,6 +12,7 @@ checks += [
     (root / "tests/enroll_hub_mutants.py",),
     (root / "tests/enroll_mutants.py", "--cases", root / "tests/enroll_mutants.json"),
     (root / "tests/enroll_mutants.py", "--cases", root / "tests/e2e_mutants.json"),
+    (root / "tests/enroll_mutants.py", "--cases", root / "tests/session_control_mutants.json"),
     (root / "tests/claude_install_mutants.py", "--manifest", root / "tests/claude_install_mutants.json"),
     (root / "tests/claude_install_mutants.py", "--manifest", root / "tests/claude_install_review_mutants.json"),
 ]

@@ -1212,6 +1212,17 @@ each is off by default.
    collector's original Unix-ms `requested_at` for either effect. A
    `targets` list limits the route to named session IDs. It refuses both
    `list` and `dispatch`, since neither names an existing session.
+   <Status id="mission-control.session-controls-external" />: **granting a
+   collector `execute` also lets it stop and interrupt the sessions you
+   launched by hand on that node** (`session_stop` for Claude and agy,
+   `session_interrupt` for a Codex turn), not only executor sessions. A peer
+   that already holds `execute` gains this with no change on the node; the one
+   switch is the collector's own `commands`. The node runs these two verbs
+   itself rather than forwarding them to the executor, so the forward socket
+   must still be configured. Their `requested_at` must be at most 120 s old
+   and at most 30 s in the future, and a `targets` list names the session key
+   (the part of the address before `@`). See
+   [session control](/reference/http-and-sockets/#session-control-for-sessions-launched-outside-mission-control).
    `xmsg check-peers` and `xmsg doctor` warn, by name, about any `allow` item
    this version does not know; such an item grants nothing.
 2. **The node's forward socket.** Start the node with

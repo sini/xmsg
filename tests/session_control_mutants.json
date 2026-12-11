@@ -1,0 +1,281 @@
+[
+  {
+    "label": "M-X1-claude-compare",
+    "oracle": "X1 a Claude registration whose start differs from the live process or the bound incarnation is target_changed",
+    "target": "lib",
+    "test": "session_control::tests::x1_resolve_refuses_a_mismatched_or_missing_registration",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "            if !crate::process::claude_start_token_matches(proc_root, &start, &entry.proc_start)\n                || start.parse::<u64>().ok() != Some(c.incarnation)\n            {",
+        "replacement": "            if false {"
+      }
+    ],
+    "expected_literal": "right: \"target_changed\""
+  },
+  {
+    "label": "M-X2-start-compare-skipped",
+    "oracle": "X2 the start compare after pidfd_open refuses a reused pid",
+    "target": "lib",
+    "test": "session_control::tests::x2_pidfd_start_compare_carries_the_safety",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "                Ok(start) if start == ident.start => {}\n                Ok(_) => return Err(\"target_changed\"),",
+        "replacement": "                Ok(_) => {}",
+        "start": "fn pin(",
+        "end": "use crate::process::StartTimeProbe;"
+      }
+    ],
+    "expected_literal": "right: \"target_changed\""
+  },
+  {
+    "label": "M-X2-unreadable-refuses",
+    "oracle": "X2/D2 an unreadable fdinfo (Unreadable) proceeds on the compare alone",
+    "target": "lib",
+    "test": "session_control::tests::x2_pidfd_start_compare_carries_the_safety",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "                    PidfdState::Visible(q) if q != ident.pid => Err(\"target_changed\"),",
+        "replacement": "                    PidfdState::Visible(q) if q != ident.pid => Err(\"target_changed\"),\n                    PidfdState::Unreadable => Err(\"target_changed\"),"
+      }
+    ],
+    "expected_literal": "x2-unreadable"
+  },
+  {
+    "label": "M-X2-no-pid-line-refuses",
+    "oracle": "X2/D2 an fdinfo without a Pid: line (Dead) proceeds on the compare alone",
+    "target": "lib",
+    "test": "session_control::tests::x2_pidfd_start_compare_carries_the_safety",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "                    PidfdState::Visible(q) if q != ident.pid => Err(\"target_changed\"),",
+        "replacement": "                    PidfdState::Visible(q) if q != ident.pid => Err(\"target_changed\"),\n                    PidfdState::Dead => Err(\"target_changed\"),"
+      }
+    ],
+    "expected_literal": "x2-no-pid-line"
+  },
+  {
+    "label": "M-X3-no-kill",
+    "oracle": "X3 the detached escalation sends SIGKILL after the grace",
+    "target": "lib",
+    "test": "session_control::tests::x3_escalation_kills_a_term_ignoring_child_after_the_grace",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "    match signal(ctx, &pin, ident, libc::SIGKILL) {",
+        "replacement": "    match signal(ctx, &pin, ident, 0) {"
+      }
+    ],
+    "expected_literal": "still_running"
+  },
+  {
+    "label": "M-X4-pre-kill-recheck",
+    "oracle": "X4 the fallback re-proves the exact start token before SIGKILL",
+    "target": "lib",
+    "test": "session_control::tests::x4_fallback_rechecks_the_exact_token_and_sees_a_zombie_as_exited",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "                Ok(start) if start == ident.start => {}\n                Ok(_) => return Delivery::Gone,",
+        "replacement": "                Ok(_) => {}"
+      }
+    ],
+    "expected_literal": "exited_term"
+  },
+  {
+    "label": "M-X4-exit-probe",
+    "oracle": "X4/C6 the fallback exit test applies the zombie rule (discriminates on macOS; equivalent on Linux, where probe_starttime applies it too)",
+    "target": "lib",
+    "test": "session_control::tests::x4_fallback_rechecks_the_exact_token_and_sees_a_zombie_as_exited",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "        Pin::Token => match crate::process::starttime(ctx.proc_root(), ident.pid) {\n            Ok(start) => start != ident.start,\n            Err(error) => error.kind() == std::io::ErrorKind::NotFound,\n        },",
+        "replacement": "        Pin::Token => match crate::process::probe_starttime(ctx.proc_root(), ident.pid) {\n            Ok(crate::process::StartTimeProbe::Known(start)) => start != ident.start,\n            Ok(crate::process::StartTimeProbe::Gone) => true,\n            _ => false,\n        },"
+      }
+    ],
+    "expected_literal": "the zombie got KILL"
+  },
+  {
+    "label": "M-X5-codex-stop",
+    "oracle": "X5 session_stop for Codex is not_supported and signals nothing",
+    "target": "lib",
+    "test": "session_control::tests::x5_guards_refuse_before_any_signal",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "        (Verb::Stop, Harness::Codex) => Fin::none(\"not_supported\").detail(\"shared_app_server\"),\n",
+        "replacement": ""
+      }
+    ],
+    "expected_literal": "right: \"not_supported\""
+  },
+  {
+    "label": "M-X6-pairing",
+    "oracle": "X6 the closed pairings refuse with no audit intent",
+    "target": "lib",
+    "test": "session_control::tests::x6_pairings_are_closed",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "        _ => return Err(\"bad_request\"),",
+        "replacement": "        _ => {}",
+        "start": "    match (verb, harness, target.revision) {",
+        "end": "    let Some((key, at))"
+      }
+    ],
+    "expected_literal": "right: \"bad_request\""
+  },
+  {
+    "label": "M-X7-started-at",
+    "oracle": "X7 a turn started after the bound transition is never interrupted",
+    "target": "lib",
+    "test": "session_control::tests::x7_interrupt_binds_the_exact_turn",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/codex_relay.rs",
+        "needle": "    if started_at > job.changed_at.saturating_add(1) {",
+        "replacement": "    if false {"
+      }
+    ],
+    "expected_literal": "right: \"target_changed\""
+  },
+  {
+    "label": "M-X8-lookup",
+    "oracle": "X8 a repeated request id replays and never acts again",
+    "target": "lib",
+    "test": "session_control::tests::x8_replay_never_acts_twice",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "        Ok(Some((_, state, receipt))) => return replay(&checked.request_id, &state, receipt),",
+        "replacement": "        Ok(Some(_)) => {}"
+      }
+    ],
+    "expected_literal": "audit_unavailable"
+  },
+  {
+    "label": "M-X9-intent-after",
+    "oracle": "X9 the intent row is committed before the first signal",
+    "target": "lib",
+    "test": "session_control::tests::x9_intent_precedes_the_signal",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "    if ctx.seams.fail_intent || write_intent(ctx, &checked, &digest, caller).is_err() {\n        return refused(\"audit_unavailable\");\n    }\n",
+        "replacement": ""
+      },
+      {
+        "file": "src/session_control.rs",
+        "needle": "    let receipt = fin.receipt(&checked.request_id, ctx.grace());",
+        "replacement": "    let _ = write_intent(ctx, &checked, &digest, caller);\n    let receipt = fin.receipt(&checked.request_id, ctx.grace());"
+      }
+    ],
+    "expected_literal": "with no audit row"
+  },
+  {
+    "label": "M-X10-tcp-route",
+    "oracle": "X10 the route is absent from the TCP router",
+    "target": "lib",
+    "test": "session_control::tests::x10_route_authority",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/http.rs",
+        "needle": "        .route(\"/v1/messages\", post(send_handler))",
+        "replacement": "        .route(\"/v1/messages\", post(send_handler))\n        .route(\"/v1/session-control\", post(session_control_handler))"
+      }
+    ],
+    "expected_literal": "right: 404"
+  },
+  {
+    "label": "M-X10-non-positive-guard",
+    "oracle": "X10/P1 a caller whose start cannot be read is refused",
+    "target": "lib",
+    "test": "session_control::tests::x10_route_authority",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/http.rs",
+        "needle": "    require_local_positive_non_plugin_owner(&state, &peer, \"session control\")?;",
+        "replacement": "    require_local_non_plugin_owner(&state, &peer, \"session control\")?;"
+      }
+    ],
+    "expected_literal": "an unreadable caller start was admitted"
+  },
+  {
+    "label": "M-X11-resume-by-pid",
+    "oracle": "X11 a restart abandons an escalation and sends nothing",
+    "target": "lib",
+    "test": "session_control::tests::x11_restart_abandons_escalation_without_a_signal",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "pub fn recover(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {\n",
+        "replacement": "pub fn recover(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {\n    let mut stmt = conn.prepare(\"SELECT pid FROM session_control WHERE state='escalating'\")?;\n    for pid in stmt.query_map([], |r| r.get::<_, i64>(0))?.flatten() {\n        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };\n    }\n"
+      }
+    ],
+    "expected_literal": "restart recovery signalled the process"
+  },
+  {
+    "label": "M-X12-dedupe",
+    "oracle": "X12/D1 a second Stop during an escalation joins it and sends no TERM",
+    "target": "lib",
+    "test": "session_control::tests::x12_second_stop_joins_the_pending_escalation",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/session_control.rs",
+        "needle": "    match escalating(ctx, &ident) {",
+        "replacement": "    match Ok::<Option<String>, ()>(None) {"
+      }
+    ],
+    "expected_literal": "right: \"x12-a\""
+  },
+  {
+    "label": "M-R1-observe-right",
+    "oracle": "R1 the session verbs need the execute right",
+    "target": "lib",
+    "test": "session_control::tests::r1_forwarder_session_verbs",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/executor_forward.rs",
+        "needle": "        \"dispatch\" | \"stop\" | \"session_stop\" | \"session_interrupt\" => Some(\"execute\"),",
+        "replacement": "        \"session_stop\" | \"session_interrupt\" => Some(\"executor_observe\"),\n        \"dispatch\" | \"stop\" => Some(\"execute\"),"
+      }
+    ],
+    "expected_literal": "no_right"
+  },
+  {
+    "label": "M-R1-session-none",
+    "oracle": "R1/C3 a targets-scoped peer reaches a listed session key",
+    "target": "lib",
+    "test": "session_control::tests::r1_forwarder_session_verbs",
+    "test_file": "src/session_control_tests.rs",
+    "edits": [
+      {
+        "file": "src/executor_forward.rs",
+        "needle": "            if verb.starts_with(\"session_\") {",
+        "replacement": "            if false {"
+      }
+    ],
+    "expected_literal": "outside_targets"
+  }
+]

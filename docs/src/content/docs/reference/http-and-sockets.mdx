@@ -154,6 +154,53 @@ and leaf routers return `404`.
   `is_plugin_process == Ok(false)`), declining indeterminate or plugin callers with
   `pairing.caller_indeterminate`.
 
+### Session control for sessions launched outside Mission Control
+
+<Status id="mission-control.session-controls-external" />
+
+`POST /v1/session-control` is mounted **only** on the Unix HTTP router (`http.sock`); TCP
+`--listen` returns `404`. It requires the same strict positive local caller check as the pairing
+routes: a same-UID caller whose PID and start time are read, and positively not a plugin process.
+The node forwarder accepts the same request as the verbs `session_stop` and `session_interrupt`
+from a peer holding `execute` (see [fleet observer](/operations/fleet-observer/)).
+
+The body is `{"request": <request>, "actor": "<display name, recorded only>"}`:
+
+```json
+{"version": 1, "request_id": "mc-<32 hex>", "verb": "session_stop",
+ "target": {"address": "<key>@<this node>", "harness": "claude", "incarnation": 123456},
+ "args": {}}
+```
+
+- `session_stop` takes `claude` or `agy`. It sends SIGTERM to the single registered process
+  (never its process group), waits up to 3 s, and answers. A process still running then gets
+  SIGKILL 65 s after the TERM, so the harness's own exit hooks (Claude's SessionEnd hooks) can
+  finish. On Linux the process is pinned with a pidfd for the whole time; elsewhere its exact
+  start time is re-checked immediately before each signal. A second stop of the same process
+  while one is escalating joins it and sends nothing. If the daemon restarts inside the 65 s, the
+  escalation is abandoned and nothing more is sent, so the force does not happen.
+- `session_stop` with `codex` is refused with `not_supported` (`shared_app_server`): a Codex
+  root's registered owner is the app-server shared by every root on that home.
+- `session_interrupt` takes `codex` only, with the activity `revision` it was bound at. It reads
+  the root's one in-progress turn from the owner app-server and sends `turn/interrupt` for exactly
+  that turn, refusing a turn that started after the bound state change.
+
+`incarnation` is the activity incarnation: the process start token for Claude and agy, the root
+generation for Codex. Every answer carries `effect`:
+
+| `effect` | Meaning |
+|---|---|
+| `none` | Nothing was done; `code` says why: `bad_request`, `target_shape`, `target_changed`, `bad_target`, `foreign_uid`, `identity_unavailable`, `not_supported`, `signal_failed`, `no_active_turn`, `turn_unverified`, `not_loaded`, `upstream_refused`, `relay_unavailable`, `request_conflict`, `audit_unavailable`. |
+| `done` | Stop: `{"exited": true, "signal": "term"}`, or `{"exited": false, "signal": "term", "escalation": "pending", "force_after_s": 65}` (with `joined` naming the first request when it joined one). Interrupt: `{"turn_id"}`; the turn ends on a later activity poll. |
+| `unknown` | The effect may have happened, and is never retried. |
+
+Each request is recorded in the daemon's `session_control` table before any signal or interrupt
+is sent. The same `request_id` again returns the stored answer with `"replayed": true` and acts
+no further; the same id with a different body is `request_conflict`. A stop's row moves from
+`escalating` to `final` with `final_state` `exited_term`, `exited_kill`, `still_running`, or
+`unverified` (the start time could not be read before the KILL, so none was sent), or to
+`abandoned` after a restart.
+
 ### Read-only local recipient snapshot
 
 <Status id="xmsg.recipient-snapshot" />

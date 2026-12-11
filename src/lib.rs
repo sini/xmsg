@@ -166,6 +166,8 @@ pub mod process_identity;
 #[cfg(feature = "daemon")]
 pub mod public_selection;
 #[cfg(feature = "daemon")]
+pub mod session_control;
+#[cfg(feature = "daemon")]
 mod transcript;
 #[cfg(feature = "daemon")]
 mod transcript_fs;

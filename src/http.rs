@@ -183,6 +183,7 @@ pub fn build_unix_router_with_enrollment(
                 .route("/v1/pairing/remove", post(pairing_remove_handler))
                 .route("/v1/pairing/block", post(pairing_block_handler))
                 .route("/v1/pairing/unblock", post(pairing_unblock_handler))
+                .route("/v1/session-control", post(session_control_handler))
                 .layer(DefaultBodyLimit::max(4096))
                 .with_state(state),
         )
@@ -554,6 +555,35 @@ async fn harnesses_reload_handler(
     }
     reg.reload().map_err(AppError::BadRequest)?;
     Ok(Json(json!({ "status": "ok", "reloaded": true })))
+}
+
+/// `POST /v1/session-control`: stop or interrupt a session launched outside Mission Control.
+/// Unix socket only, same UID, and the caller positively proved not to be a plugin process.
+async fn session_control_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, AppError> {
+    require_local_positive_non_plugin_owner(&state, &peer, "session control")?;
+    let caller = http_peer(&peer)
+        .and_then(|cred| {
+            let pid = cred.pid?;
+            let start = crate::process::starttime(&state.agy_config.proc_root, pid).ok()?;
+            Some(format!("local:{pid}/{start}"))
+        })
+        .unwrap_or_else(|| "local:unknown".into());
+    let Ok(body) = serde_json::from_slice::<crate::session_control::LocalBody>(&body) else {
+        return Ok(Json(json!({"effect": "none", "code": "bad_request"})));
+    };
+    let ctx = crate::session_control::Context::new(state.clone());
+    let caller = crate::session_control::Caller {
+        entry: "local",
+        caller,
+        actor: body.actor.chars().take(512).collect(),
+    };
+    Ok(Json(
+        crate::session_control::run(&ctx, body.request.get(), &caller).await,
+    ))
 }
 
 async fn harnesses_revoke_handler(

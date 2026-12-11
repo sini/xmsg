@@ -148,7 +148,7 @@ enum PeerPin {
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PidfdState {
+pub(crate) enum PidfdState {
     /// Exited / reaped process (`Pid: -1` in `/proc/self/fdinfo/<pidfd>`), or malformed /
     /// missing `Pid:` in a readable `fdinfo`.
     Dead,
@@ -244,7 +244,6 @@ pub fn set_force_pidfd_fdinfo_file_for_test(file: Option<std::path::PathBuf>) {
 
 #[cfg(target_os = "linux")]
 fn pidfd_state(fd: &std::os::fd::OwnedFd) -> PidfdState {
-    use std::os::fd::AsRawFd;
     let forced = FORCE_PIDFD_PID.load(std::sync::atomic::Ordering::SeqCst);
     if forced != i64::MIN {
         return match forced {
@@ -255,13 +254,17 @@ fn pidfd_state(fd: &std::os::fd::OwnedFd) -> PidfdState {
             _ => PidfdState::Dead,
         };
     }
-    let fdinfo_path = FORCE_PIDFD_FDINFO_FILE
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_else(|| {
-            std::path::PathBuf::from(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
-        });
+    let forced_file = FORCE_PIDFD_FDINFO_FILE.lock().unwrap().clone();
+    pidfd_state_from(fd, forced_file.as_deref())
+}
+
+/// [`PidfdState`] of `fd`, read from `fdinfo` when given, else from `/proc/self/fdinfo/<fd>`.
+#[cfg(target_os = "linux")]
+pub(crate) fn pidfd_state_from(fd: &std::os::fd::OwnedFd, fdinfo: Option<&Path>) -> PidfdState {
+    use std::os::fd::AsRawFd;
+    let fdinfo_path = fdinfo.map(Path::to_path_buf).unwrap_or_else(|| {
+        std::path::PathBuf::from(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+    });
     let Ok(content) = fs::read_to_string(fdinfo_path) else {
         return PidfdState::Unreadable;
     };
@@ -701,6 +704,22 @@ pub fn claude_start_token_matches(proc_root: &Path, token: &str, expected: &str)
     }
     let _ = proc_root;
     false
+}
+
+/// The real UID of `pid`: the first `Uid:` field of `<proc_root>/<pid>/status`, or
+/// `pbi_ruid` from `proc_pidinfo(2)` on live macOS.
+pub(crate) fn real_uid(proc_root: &Path, pid: u32) -> io::Result<u32> {
+    if is_live(proc_root) {
+        #[cfg(target_os = "macos")]
+        return macos::bsdinfo(pid).map(|info| info.pbi_ruid);
+    }
+    let status = fs::read_to_string(proc_root.join(pid.to_string()).join("status"))?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|uid| uid.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no Uid line"))
 }
 
 /// The children of `pid`. On a procfs root, from `<pid>/task/<tid>/children` over all of its

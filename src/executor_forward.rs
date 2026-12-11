@@ -5,7 +5,8 @@
 //! After the write the only answers are the executor's reply or `effect_unknown`.
 //!
 //! `list`, `status` and `result` require `executor_observe`. `dispatch` and `stop` require
-//! `execute`; `approve` and `approval_review` require the `approve` right and the node-local approval channel.
+//! `execute`, as do `session_stop` and `session_interrupt`, which `session_control` runs
+//! in-process for sessions launched outside Mission Control; `approve` and `approval_review` require the `approve` right and the node-local approval channel.
 //! `pane` requires the pane peer right and an owner actor. It uses a dedicated executor
 //! request and rechecks peer authority after capture. Effects carry the collector's
 //! original Unix-millisecond timestamp. Forwarding is off
@@ -231,6 +232,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
         "interrupt",
         "resume",
         "replace",
+        "session_stop",
+        "session_interrupt",
     ]
     .into_iter()
     .find(|verb| *verb == inner.verb)
@@ -263,10 +266,20 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
     } else {
         None
     };
+    // A session verb names its session as `<key>@<node>`, so `targets` scopes the key.
     let session = inner
         .target
         .as_ref()
-        .and_then(|target| target["session_id"].as_str())
+        .and_then(|target| {
+            if verb.starts_with("session_") {
+                target["address"]
+                    .as_str()
+                    .and_then(|address| address.rsplit_once('@'))
+                    .map(|(key, _)| key)
+            } else {
+                target["session_id"].as_str()
+            }
+        })
         .filter(|id| field(id))
         .map(str::to_owned);
     if verb == "list" && inner.target.is_some() {
@@ -289,7 +302,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
 fn right(verb: &str) -> Option<&'static str> {
     match verb {
         "list" | "status" | "result" => Some("executor_observe"),
-        "dispatch" | "stop" => Some("execute"),
+        "dispatch" | "stop" | "session_stop" | "session_interrupt" => Some("execute"),
         "approve" | "approval_review" => Some("approve"),
         "events" => Some("live_view"),
         "pane" => Some("pane"),
@@ -576,6 +589,9 @@ pub(crate) fn forward_with_reason(
             deadline,
             recheck,
         ),
+        "session_stop" | "session_interrupt" => {
+            forward_session(db, call, peer, &principal, requested_at, recheck)
+        }
         _ => forward_lifecycle(
             &target.config,
             call,
@@ -605,6 +621,49 @@ pub(crate) fn forward_with_reason(
 }
 
 type ForwardResult = Result<Outcome, (&'static str, Outcome)>;
+
+/// A session verb's `requested_at` may be at most this old.
+const SESSION_MAX_AGE_MS: i64 = 120_000;
+/// ... and at most this far in the future.
+const SESSION_MAX_SKEW_MS: i64 = 30_000;
+
+/// `session_stop` and `session_interrupt`, run in-process by `session_control` rather than
+/// forwarded to the executor socket. Freshness is checked here; replay, identity and the effect
+/// are `session_control`'s.
+fn forward_session(
+    db: &Arc<Db>,
+    call: &Decoded,
+    peer: &str,
+    principal: &str,
+    requested_at: i64,
+    recheck: impl Fn() -> bool,
+) -> ForwardResult {
+    let age = chrono::Utc::now().timestamp_millis() - requested_at;
+    if !(-SESSION_MAX_SKEW_MS..=SESSION_MAX_AGE_MS).contains(&age) {
+        return Err(("deadline_expired", Outcome::Refused));
+    }
+    let Some(ctx) = crate::session_control::context_for(db) else {
+        return Err(("session_control_off", Outcome::Refused));
+    };
+    if !recheck() {
+        return Err(("peers_changed", Outcome::Refused));
+    }
+    let caller = crate::session_control::Caller {
+        entry: "forward",
+        caller: format!("{principal} via {peer}"),
+        actor: principal.to_owned(),
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return Err(("session_control_off", Outcome::Refused));
+    };
+    let receipt = runtime.block_on(crate::session_control::run(
+        &ctx,
+        call.request.get(),
+        &caller,
+    ));
+    Ok(RawValue::from_string(receipt.to_string())
+        .map_or(Outcome::EffectUnknown, Outcome::Forwarded))
+}
 
 fn reserve_pane_attempt(attempts: &Mutex<VecDeque<Instant>>) -> bool {
     let Ok(mut attempts) = attempts.lock() else {

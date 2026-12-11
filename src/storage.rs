@@ -484,6 +484,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
         conn.execute_batch(crate::message_body::SCHEMA)?;
         conn.execute_batch(crate::executor_forward::SCHEMA)?;
+        conn.execute_batch(crate::session_control::SCHEMA)?;
         conn.execute_batch(crate::public_selection::SCHEMA)?;
         conn.execute_batch(crate::activity::SCHEMA)?;
         conn.execute_batch(crate::pairing::store::SCHEMA)?;
@@ -661,6 +662,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     tx.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
     tx.execute_batch(crate::message_body::SCHEMA)?;
     tx.execute_batch(crate::executor_forward::SCHEMA)?;
+    tx.execute_batch(crate::session_control::SCHEMA)?;
     tx.execute_batch(crate::public_selection::SCHEMA)?;
     tx.execute_batch(crate::activity::SCHEMA)?;
     tx.execute_batch(crate::pairing::store::SCHEMA)?;
