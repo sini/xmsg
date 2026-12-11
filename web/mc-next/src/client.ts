@@ -13,17 +13,21 @@ import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roste
 import type { ServerMessage } from "../../mc-roster/src/protocol.ts";
 import { RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
-import { INLINE_DECIDE, adoptPrincipal, decisionKey, generationOf } from "./model.ts";
+import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey } from "./model.ts";
+import type { ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
 
 /** An executor-held approval, exactly as the executor reported it: what `decide` must name. */
 export interface DecideTarget {
   node: string;
   session: string;
   generation: number;
+  /** The conversation generation the executor attested this approval to. */
+  convGeneration: number;
   toolLabel: string;
   /** Seconds, as the executor reported it. */
   expiresAt: number;
   approvalRef: string;
+  action?: ExecutorPendingAction;
 }
 
 /** A decision in these states blocks another for the same approval: in flight, admitted, or not settled. */
@@ -87,7 +91,6 @@ export class Client {
    * approval belongs to the generation its endpoint reported when this tab first saw it, so a
    * replacement (a new generation at the same address) never inherits it.
    */
-  readonly requestBindings = new Map<string, { generation: number; live: boolean }>();
   /**
    * `live` is true only when this tab saw the approval arrive (an executor event) while its endpoint
    * reported that generation. An approval first read from a snapshot is unattested: a fresh tab
@@ -205,14 +208,13 @@ export class Client {
   }
 
   /**
-   * Drops executor subscriptions, request bindings and every in-flight decide with them. The store's
+   * Drops executor subscriptions and every in-flight decide with them. The store's
    * executor views and decision states went with clearAllForReauth.
    */
   private forgetExecutors(): void {
     for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
     this.executorSubs.clear();
     this.pendingSubs.clear();
-    this.requestBindings.clear();
     this.decideById.clear();
     this.decideByRequest.clear();
     this.lookupById.clear();
@@ -230,7 +232,6 @@ export class Client {
     this.queue = [];
     this.inFlight = null;
     this.bindings.clear();
-    this.requestBindings.clear();
     this.decideById.clear();
     this.decideByRequest.clear();
   }
@@ -326,7 +327,6 @@ export class Client {
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
         if (changed) {
           this.syncExecutors();
-          this.bindRequests(msg.type === "event" && (msg.delta as { kind: string }).kind === "executor_changed");
         }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.attempt = 0;
@@ -415,35 +415,22 @@ export class Client {
     }
   }
 
-  /** Binds each newly seen pending approval to the generation its endpoint reports now; `live` when it arrived as an event. */
-  private bindRequests(live: boolean): void {
-    for (const [node, view] of this.store.executors) {
-      const endpoints = this.store.nodes.get(node)?.endpoints ?? [];
-      for (const row of view.sessions) {
-        if (row.attention.state !== "awaiting_approval" || !row.address) continue;
-        const key = decisionKey(node, row.session_id, row.generation, row.attention.pending_approval?.approval_ref ?? "");
-        if (this.requestBindings.has(key)) continue;
-        const entry = endpoints.find((e) => e.descriptor.id === row.address);
-        if (entry) this.requestBindings.set(key, { generation: generationOf(entry), live });
-      }
-    }
-  }
-
   /**
    * The approval as the executor reports it now, if it is still exactly the one targeted: same
-   * session generation, approval_ref, tool and expiry, unexpired, read in full, and its endpoint still
-   * at the generation the approval was bound to.
+   * session generation, approval_ref, tool, action and expiry, unexpired, read in full, and still
+   * attested to the conversation generation it was shown under.
    */
   private stillCurrent(t: DecideTarget): boolean {
     const row = this.store.executors.get(t.node)?.sessions.find((r) => r.session_id === t.session && r.generation === t.generation);
     const pa = row?.attention.pending_approval;
-    const binding = this.requestBindings.get(decisionKey(t.node, t.session, t.generation, t.approvalRef));
     const entry = row?.address ? this.store.nodes.get(t.node)?.endpoints.find((e) => e.descriptor.id === row.address) : undefined;
     return this.executorRead(t.node) === "ok" && row?.attention.state === "awaiting_approval" &&
       pa?.approval_ref === t.approvalRef && pa.tool_label === t.toolLabel && pa.expires_at === t.expiresAt &&
+      JSON.stringify(pa.action ?? null) === JSON.stringify(t.action ?? null) &&
       pa.expires_at * 1000 > this.store.nowServerMs(Date.now()) &&
-      binding?.live === true && entry !== undefined && generationOf(entry) === binding.generation;
+      entry !== undefined && attestedGeneration(row, entry) === t.convGeneration;
   }
+
 
   /** True once this decision's original receipt was looked up and still did not settle it. */
   wasReconciled(requestId: string): boolean {
@@ -491,7 +478,8 @@ export class Client {
       const mismatch = unverifiable || msg.request_id !== d.requestId || p.verb !== "decide" || p.node !== d.target.node ||
           p.selector.session_id !== d.target.session || p.selector.generation !== d.target.generation ||
           param("decision") !== d.choice || param("approval_ref") !== d.target.approvalRef ||
-          param("tool_label") !== d.target.toolLabel || param("expires_at") !== d.target.expiresAt;
+          param("tool_label") !== d.target.toolLabel || param("expires_at") !== d.target.expiresAt ||
+          JSON.stringify(param("action") ?? null) !== JSON.stringify(d.target.action ?? null);
       // Re-checked at commit time: the session may have been replaced, or the approval answered,
       // changed or expired, while the prepare was in flight. Nothing is committed then.
       const changed = !mismatch && !this.stillCurrent(d.target);

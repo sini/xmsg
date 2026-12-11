@@ -5,6 +5,7 @@
   "params": [
     { "name": "decision", "value": "approve" },
     { "name": "tool_label", "value": "execute" },
-    { "name": "expires_at", "value": "EXPIRES_AT" }
+    { "name": "expires_at", "value": "EXPIRES_AT" },
+    { "name": "approval_ref", "value": "appr-u5-1" }
   ]
 }
