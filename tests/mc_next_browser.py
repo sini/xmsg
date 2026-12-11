@@ -63,6 +63,18 @@ GEN1_TEXT = "Synthetic generation-one message: belongs to the replaced session."
 GEN2_TEXT = "Synthetic generation-two message: belongs to the new session."
 LEGACY_TEXT = "Synthetic legacy note: this session reports no generation."
 APPROVAL_REF = "ar-synthetic-1"
+# The real server's prepared `decide` presentation, shared with the Rust test
+# decide_presentation_matches_the_shared_golden (src/mission_control/command.rs).
+DECIDE_GOLDEN = json.loads((REPO / "tests/fixtures/mc-decide-presentation.json").read_text())
+
+
+def decide_presentation(msg, presents_ref=False, tool=None):
+    """What the server presents for a decide prepare: the golden's fields and params, in its order.
+    `presents_ref` adds an approval_ref the real server does not send (a wire the inline path waits for)."""
+    p = dict(msg["params"], **({"tool_label": tool} if tool else {}))
+    names = [q["name"] for q in DECIDE_GOLDEN["params"]] + (["approval_ref"] if presents_ref else [])
+    return {"verb": msg["verb"], "node": msg["target"]["node"], "selector": msg["target"]["selector"],
+            "params": [{"name": n, "value": p[n]} for n in names]}
 
 
 def exec_row(session_id, generation, address, approval=None):
@@ -179,6 +191,7 @@ class Fixture:
         self.held = []
         self.held_prepared = []
         self.lookup_outcome = "effect_unknown"  # how a `lookup` of a decide's receipt is answered, or "error"
+        self.presents_ref = False   # True only in flag cells modelling a wire that names the approval
 
     def caps(self):
         base = ["observe", "activity"]
@@ -340,15 +353,11 @@ class Fixture:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": mode.split(":", 1)[1],
                                                "fatal": False}))
                 return
-            p = dict(msg["params"])
-            if mode == "tamper":
-                p["tool_label"] = "Write"  # the server presents another action than the one shown
             prepared = {
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                 "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "b" * 64, "expires_at": NOW_MS + 60000,
-                "presentation": {"verb": msg["verb"], "node": msg["target"]["node"], "selector": msg["target"]["selector"],
-                                 "params": [{"name": k, "value": p[k]} for k in
-                                            ("decision", "tool_label", "expires_at", "approval_ref") if k in p]}}
+                # tamper: the server presents another action than the one shown
+                "presentation": decide_presentation(msg, self.presents_ref, "Write" if mode == "tamper" else None)}
             if mode == "hold-prepared":
                 self.held_prepared.append(prepared)
             else:
@@ -955,6 +964,34 @@ def frames_of(fx, kind):
     return [f for f in fx.frames if f["type"] == kind]
 
 
+def cell_presentation_golden(run):
+    """The fixture's decide presentation is the real server's, field for field (the Rust test checks the
+    same golden against the server's prepare); it names no approval_ref."""
+    msg = {"verb": "decide", "target": {"node": "laptop-a",
+                                        "selector": {"kind": "execution", "session_id": "session-1", "generation": 1}},
+           "params": {"decision": "approve", "tool_label": "execute", "expires_at": 1795000060,
+                      "approval_ref": "appr-u5-1"}}
+    want = json.loads(json.dumps(DECIDE_GOLDEN).replace('"EXPIRES_AT"', "1795000060"))
+    got = decide_presentation(msg)
+    assert got == want, (got, want)
+    assert "approval_ref" not in json.dumps(got)
+
+
+def cell_flag_real_presentation(run):
+    """Against the real presentation (no approval_ref), an inline decision is never committed: it hands off."""
+    context, page = open_live_approval(run)
+    try:
+        card(page, "decide").locator("[data-decide='approve']").click()
+        expect(status_of(page)).to_have_attribute("data-decide-code", "local_unverifiable", timeout=5000)
+        expect(status_of(page)).to_contain_text("Not sent")
+        expect(card(page).locator("[data-decide-in-requests]")).to_have_attribute(
+            "href", f"/#/requests/session/{WS1}/lead-session/1")
+        page.wait_for_timeout(400)
+        assert not frames_of(run.fx, "commit"), "committed a decision the presentation does not tie to the approval"
+    finally:
+        context.close()
+
+
 def open_live_approval(run, appr=None, kind="decide"):
     """Opens the lead, then the approval arrives live (an executor event), as this tab watches."""
     context, page = run.page(conv_hash(WS1, LEAD))
@@ -1155,6 +1192,7 @@ def status_of(page):
 
 def cell_flag_decide(run):
     """A live approval decided inline: prepare, commit, and only the receipt settles it."""
+    run.fx.presents_ref = True
     run.fx.decide_mode = "hold"
     context, page = open_live_approval(run)
     try:
@@ -1199,6 +1237,7 @@ def cell_flag_fresh_tab(run):
 def cell_flag_changed_before_commit(run):
     """Revalidated before commit: a replacement between prepare and commit, or a prepared presentation of
     another action, commits nothing."""
+    run.fx.presents_ref = True
     run.fx.decide_mode = "hold-prepared"
     context, page = open_live_approval(run)
     try:
@@ -1224,6 +1263,7 @@ def cell_flag_changed_before_commit(run):
 
 def cell_flag_mismatched_receipt(run):
     """A receipt correlated to the commit but naming another request settles nothing."""
+    run.fx.presents_ref = True
     run.fx.decide_mode = "mismatch"
     context, page = open_live_approval(run)
     try:
@@ -1239,6 +1279,7 @@ def cell_flag_mismatched_receipt(run):
 
 def cell_flag_next_approval(run):
     """A successive approval in the same executor generation never inherits the last one's decision."""
+    run.fx.presents_ref = True
     context, page = open_live_approval(run)
     try:
         card(page, "decide").locator("[data-decide='approve']").click()
@@ -1254,6 +1295,7 @@ def cell_flag_next_approval(run):
 def cell_flag_drop_unknown(run):
     """Committed, then the connection drops: unknown, no new-request retry; the original receipt is looked
     up, and if it does not settle it the card says to answer in the session. A lookup that settles it is shown."""
+    run.fx.presents_ref = True
     run.fx.decide_mode = "hold"
     context, page = open_live_approval(run)
     try:
@@ -1286,6 +1328,7 @@ def cell_flag_drop_unknown(run):
 
 def cell_flag_outcomes(run):
     """Refused (target_changed) and a refused prepare are shown exactly; a pushed unknown blocks retry."""
+    run.fx.presents_ref = True
     context, page = open_live_approval(run)
     try:
         c = card(page, "decide")
@@ -1310,6 +1353,7 @@ def cell_flag_outcomes(run):
 def cell_flag_revoke(run):
     """Revoked during an open decision: the card and the decision in flight are cleared; a late receipt
     revives nothing; a refused readmit leaves nothing behind."""
+    run.fx.presents_ref = True
     run.fx.decide_mode = "hold"
     context, page = open_live_approval(run)
     try:
@@ -1366,6 +1410,8 @@ CELLS = {
     "request-viewer": cell_request_viewer,
     "request-coverage": cell_request_coverage,
     "request-heartbeat-focus": cell_request_heartbeat_focus,
+    "presentation-golden": cell_presentation_golden,
+    "flag-real-presentation": cell_flag_real_presentation,
     "flag-decide": cell_flag_decide,
     "flag-fresh-tab": cell_flag_fresh_tab,
     "flag-changed-before-commit": cell_flag_changed_before_commit,
@@ -1452,6 +1498,9 @@ MUTANTS = [
      "  return { complete: unread.length === 0, unread };", "  return { complete: true, unread };"),
     ("request-card-remount", "request-heartbeat-focus", "app.tsx",
      "<RequestCards client={client}", "<RequestCards key={Date.now()} client={client}"),
+    ("presentation-ref-optional", "flag-real-presentation", "client.ts",
+     '      const unverifiable = param("approval_ref") === undefined;',
+     '      const unverifiable = false;'),
     ("prepared-as-settled", "flag-decide", "client.ts",
      '        this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });\n'
      '        this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
