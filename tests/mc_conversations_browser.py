@@ -755,8 +755,11 @@ def cell_light(browser, origin, fx):
     context, page = open_page(browser, origin, fx, color_scheme="light")
     try:
         assert page.evaluate("getComputedStyle(document.body).backgroundColor") == "rgb(252, 250, 247)"
-        assert page.locator(".mc-rail-name").first.evaluate("e => getComputedStyle(e).color") == "rgb(30, 26, 22)"
-        assert page.locator(".mc-bubble").first.evaluate("e => getComputedStyle(e).backgroundColor") == "rgb(252, 250, 247)"
+        # Query and read in one call: a re-render between a locator's resolve and its evaluate detaches the
+        # element, and a detached element's computed style is empty.
+        style = "([sel, prop]) => getComputedStyle(document.querySelector(sel))[prop]"
+        assert page.evaluate(style, [".mc-rail-name", "color"]) == "rgb(30, 26, 22)"
+        assert page.evaluate(style, [".mc-bubble", "backgroundColor"]) == "rgb(252, 250, 247)"
     finally:
         context.close()
 
