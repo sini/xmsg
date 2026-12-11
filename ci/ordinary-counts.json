@@ -141,6 +141,7 @@
       {"tests": 4, "desc": "send body availability observation tests"},
       {"tests": 1, "desc": "Mission Control preview_next switch test (preview client served only when on)"},
       {"tests": 5, "desc": "Mission Control approval action summary, strip, echo and forward tests"},
+      {"tests": 6, "desc": "Mission Control approval action summary, strip, echo, stop review and forward tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
