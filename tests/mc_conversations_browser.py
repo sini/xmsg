@@ -1140,6 +1140,22 @@ def cell_text_selection(browser, origin, fx):
         context.close()
 
 
+def cell_text_reply_exact(browser, origin, fx):
+    """A reply row shows only its own reply: a seq missing from the loaded page reads as a placeholder."""
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed")
+    try:
+        expect(page.locator(".mc-bubble[data-message='msg:m-fed:1'] .mc-body")).to_have_text("Federation tests pass on this branch.")
+        # A second reply whose seq the node's page (seq 1 only) does not hold.
+        fx.push(BOX, event(13, NOW - 1, "reply_recorded", BUILD, ORCH, "m-fed", "retained_at_capture",
+                           thread_id="t-fed", reply_id=2, outcome="pushed"))
+        other = page.locator(".mc-bubble[data-message='msg:m-fed:2']")
+        expect(other.locator("[data-text-failure]")).to_have_attribute("data-text-failure", "This reply is not on the loaded page")
+        expect(other).not_to_contain_text("Federation tests pass on this branch.")
+        expect(other.locator("[data-text-retry]")).to_have_count(0)
+    finally:
+        context.close()
+
+
 def cell_text_withheld(browser, origin, fx):
     """Without `message_body` and `transcript` in the hello, no text is offered and no text request is sent."""
     fx.body_caps = False
@@ -1199,6 +1215,7 @@ CELLS = [
     ("text: a rate-limited read backs off and waits, never a failure", cell_text_rate_limited),
     ("text: a grant change clears text and reads nothing until admitted", cell_text_grant_change),
     ("text: unreadable text gives its reason; Retry only when transient", cell_text_reasons),
+    ("text: a reply row shows only its own reply", cell_text_reply_exact),
     ("text: loaded text keeps its place and the selection across re-renders", cell_text_selection),
     ("text: without the capabilities, none is offered", cell_text_withheld),
     ("text: a viewer is offered none", cell_text_viewer),
@@ -1238,6 +1255,10 @@ MUTANTS = [
      "    textSelection?.();\n", ""),
     ("tick-during-drag", "text: loaded text keeps its place and the selection across re-renders", "main.ts",
      "      if (!this.pointerDown) this.renderNow();", "      this.renderNow();"),
+    ("reply-list-fallback", "text: a reply row shows only its own reply", "conversations.ts",
+     "    if (!mine.length && st && !st.loading && !st.error && st.replies?.length) {",
+     "    if (!mine.length && st?.replies?.length) {\n"
+     "      for (const r of st.replies) li.appendChild(el(\"p\", \"mc-body\", r.text));\n      return;\n    }\n    if (false) {"),
     ("read-guessed-node", "text: a send's text comes from the recording node", "conversations.ts",
      "(!st && !unreachable && !guessed)", "(!st && !unreachable)"),
 ]

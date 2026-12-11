@@ -575,9 +575,16 @@ export class ConversationsView {
     }
     const messageId = row.message_id;
     const st = store.transcripts.get(transcriptKey(node, messageId));
-    // The transcript holds every reply to the message; this row is one of them.
+    // The transcript page holds replies to the message; this row shows only its own seq, never another's.
     const mine = st?.replies?.filter((r) => r.seq === row.reply_id) ?? [];
-    this.renderFetched(store, li, "reply", node, messageId, st, mine.length ? mine : st?.replies ?? [],
+    if (!mine.length && st && !st.loading && !st.error && st.replies?.length) {
+      const line = el("p", "mc-body mc-body-meta", "This reply is not on the loaded page");
+      line.dataset.textFailure = line.textContent ?? "";
+      li.dataset.textState = "failed";
+      li.appendChild(line);
+      return;
+    }
+    this.renderFetched(store, li, "reply", node, messageId, st, mine,
       () => cb.onLoadTranscript?.(node, messageId), false);
   }
 
