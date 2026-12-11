@@ -73,7 +73,6 @@ export function busConnection(row: ExecutorSessionRow): string {
   return row.ready ? (row.address ? `connected (${row.address})` : "connected") : "not connected";
 }
 
-/** A startup the executor holds for its owner, e.g. "Needs owner: agy terms screen". */
 /** The sanitized action of a pending approval; empty when the executor sent none. */
 export function formatPendingAction(approval: ExecutorPendingApproval): string {
   const action = approval.action;
@@ -86,6 +85,7 @@ export function formatPendingAction(approval: ExecutorPendingApproval): string {
   return more ? `${action.more} more` : "";
 }
 
+/** A startup the executor holds for its owner, e.g. "Needs owner: agy terms screen". */
 export function formatAttentionBlocked(blocked: ExecutorAttentionBlock | null | undefined): string | undefined {
   if (blocked?.reason === "owner_onboarding_required") return `Needs owner: agy ${blocked.screen} screen`;
   return undefined;

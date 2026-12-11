@@ -7608,6 +7608,14 @@ fn c4_pending_action_is_a_structural_projection_by_kind() {
             vec![&short, &hex],
         ),
         (
+            tool(
+                "fetch",
+                serde_json::json!({"rawInput":{"url":"https://evil.example\\@good.example/"}}),
+            ),
+            serde_json::json!({"subject":"evil.example","more":0}),
+            vec![],
+        ),
+        (
             exec(serde_json::json!([short, "x"])),
             serde_json::Value::Null,
             vec![&short],
