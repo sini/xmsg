@@ -199,15 +199,30 @@ class MissionControlClient {
     this.selectNode(s.node);
   }
 
+  /**
+   * The conversation a selection shows, as the endpoint the grant advertises. An executor selection
+   * (opened from Requests) is remembered as the endpoint at that execution's bus address, never as its
+   * session id and generation, so a later replacement under a new address is never opened in its place.
+   */
+  private resolvedConversation(selection: RouteSelection | null): RouteSelection | null {
+    if (selection?.kind === "agent") return selection;
+    if (selection?.kind !== "session") return null;
+    const row = this.store.executors.get(selection.node)?.sessions
+      .find((r) => r.session_id === selection.session && r.generation === selection.generation);
+    return row?.address && advertisedEndpoint(this.store, selection.node, row.address)
+      ? { kind: "agent", node: selection.node, id: row.address } : null;
+  }
+
   private writeRoute(): void {
     if (liveHash() || this.pendingRoute) return;
     if (window.location.hash !== this.routeHash && parseRoute(window.location.hash)) return;
     const selection = this.routeSelection();
     const hash = formatRoute({ view: this.view, selection });
     if (window.location.hash !== hash) history.replaceState(history.state, "", hash);
-    if (hash !== this.routeHash && !this.viewer && selection?.kind === "agent") {
+    const remembered = hash !== this.routeHash && !this.viewer ? this.resolvedConversation(selection) : null;
+    if (remembered) {
       try {
-        window.localStorage.setItem(LAST_SESSION_KEY, formatRoute({ view: "workspace", selection }));
+        window.localStorage.setItem(LAST_SESSION_KEY, formatRoute({ view: "workspace", selection: remembered }));
       } catch {
         // Storage can be blocked; landing then simply opens the default view.
       }
