@@ -284,12 +284,17 @@ Requests, or answer in the session.
 - **A card in the conversation.** When the session's executor holds a tool approval or a question with
   choices, a card above the messages says what it is and when it expires. For an approval, the card
   shows the executor's summary of the action, such as the command it would run, or says the details
-  were withheld. The session is marked **needs you** in the list on the left. **Decide in Requests**
-  opens that request in the current view.
+  were withheld. **Open in Requests** opens that exact request (that session and generation) in the
+  current view. If it is no longer pending, or a newer generation replaced it, the current view says so
+  and selects no other request.
+- **"Request at this address" is not "needs you".** A request matched only by the session's address is
+  marked **request at this address** in the list on the left, with its own count. It shows that a live
+  request is waiting at that address, not that this conversation needs you.
 - **Why there is no Approve here yet.** Mission Control matches a request to a conversation by the
   session's address. The executor does not yet say which generation of a session a request belongs to,
   so a request can show under a replacement session at the same address. The card says so. Until the
-  executor provides that link, the preview hands every decision off.
+  executor provides that link, the preview hands every decision off, and no executor request marks a
+  session **needs you**.
 - **Only live, verified requests count.** A request counts only when the executor reports it now,
   before it expires. A session that is waiting on background work, that Mission Control lost contact
   with, or that reports no activity never shows as needing you. An expired approval shows as expired.

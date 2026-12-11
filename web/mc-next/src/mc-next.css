@@ -69,6 +69,7 @@ a { color: var(--accent); }
 .mc-note { margin: 0.25rem 0 0; font-size: 0.75rem; }
 .mc-muted { color: var(--muted); }
 .mc-needs { grid-column: 2; justify-self: start; font-size: 0.72rem; font-weight: 600; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 0.4rem; }
+.mc-at-address { grid-column: 2; justify-self: start; font-size: 0.72rem; color: var(--muted); border: 1px dashed var(--muted); border-radius: 999px; padding: 0 0.4rem; }
 .mc-req-summary { margin: 0 0 0.5rem; font-size: 0.85rem; color: var(--muted); }
 .mc-req-summary summary { cursor: pointer; }
 .mc-req-summary p { margin: 0.25rem 0 0; }

@@ -161,10 +161,14 @@ REPLIES = {f"m-{i}": reply_text(i) for i in range(PAIRS)}
 
 
 class Fixture:
-    def __init__(self, assets: Path):
+    def __init__(self, assets: Path, roster: Path = REPO / "assets/mc-roster"):
         self.assets = assets
         self.js = next(p.name for p in assets.iterdir() if p.name.endswith(".js"))
         self.css = next(p.name for p in assets.iterdir() if p.name.endswith(".css"))
+        # The current client (web/mc-roster), served at "/" so "Open in Requests" can be followed.
+        self.roster = roster
+        self.roster_js = next(p.name for p in roster.iterdir() if p.name.endswith(".js"))
+        self.roster_css = next(p.name for p in roster.iterdir() if p.name.endswith(".css"))
         self.cond = threading.Condition()
         self.reset()
 
@@ -206,6 +210,14 @@ class Fixture:
         if self.viewer:
             return base
         return base + (["transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
+
+    def roster_shell(self) -> bytes:
+        return (
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+            f"<title>Mission Control</title><link rel=\"stylesheet\" href=\"/assets/{self.roster_css}\">"
+            f"<script defer src=\"/assets/{self.roster_js}\"></script></head><body><main>"
+            "<div id=\"mc-live\"></div><div id=\"mc-ssr\"></div></main></body></html>"
+        ).encode()
 
     def push_exec(self, node):
         """An executor_changed event carrying the node's whole executor view."""
@@ -460,11 +472,15 @@ def make_handler(fx: Fixture):
                 except OSError:
                     pass
                 return
-            if path in ("/next/", "/"):
+            if path == "/next/":
                 self._send(200, "text/html; charset=utf-8", fx.shell())
-            elif path in (f"/assets/{fx.js}", f"/assets/{fx.css}"):
+            elif path == "/":
+                self._send(200, "text/html; charset=utf-8", fx.roster_shell())
+            elif path in (f"/assets/{fx.js}", f"/assets/{fx.css}", f"/assets/{fx.roster_js}", f"/assets/{fx.roster_css}"):
                 ctype = "application/javascript" if path.endswith(".js") else "text/css"
-                self._send(200, f"{ctype}; charset=utf-8", (fx.assets / path.rsplit("/", 1)[1]).read_bytes())
+                name = path.rsplit("/", 1)[1]
+                base = fx.roster if name.startswith("mc-roster.") else fx.assets
+                self._send(200, f"{ctype}; charset=utf-8", (base / name).read_bytes())
             else:
                 self._send(404, "text/plain", b"not found")
 
@@ -978,6 +994,10 @@ def marker(page, node, eid, gen=1):
     return page.locator(f".mc-session[data-session='{conv_key(node, eid, gen)}'] [data-needs-you]")
 
 
+def at_address(page, node, eid, gen=1):
+    return page.locator(f".mc-session[data-session='{conv_key(node, eid, gen)}'] [data-at-address]")
+
+
 def frames_of(fx, kind):
     return [f for f in fx.frames if f["type"] == kind]
 
@@ -1003,7 +1023,7 @@ def cell_flag_omit_ref(run):
         card(page, "decide").locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-code", "local_unverifiable", timeout=5000)
         expect(status_of(page)).to_contain_text("Not sent")
-        expect(card(page).locator("[data-decide-in-requests]")).to_have_attribute(
+        expect(card(page).locator("[data-open-in-requests]")).to_have_attribute(
             "href", f"/#/requests/session/{WS1}/lead-session/1")
         page.wait_for_timeout(400)
         assert not frames_of(run.fx, "commit"), "committed a decision the presentation does not tie to the approval"
@@ -1028,20 +1048,22 @@ def cell_request_handoff(run):
     context, page = open_live_approval(run, kind="handoff")
     try:
         c = card(page, "handoff")
-        expect(c).to_contain_text("Needs your decision: approval for the Bash tool")
+        expect(c).to_contain_text("Request at this address: approval for the Bash tool")
         expect(c.locator("[data-action]")).to_have_text("Action: git push origin main and 2 more")
         expect(c.locator("[data-unattested]")).to_contain_text("by its address only")
-        expect(c.locator("[data-decide-in-requests]")).to_have_attribute(
+        expect(c.locator("[data-open-in-requests]")).to_have_attribute(
             "href", f"/#/requests/session/{WS1}/lead-session/1")
         expect(page.locator("[data-decide]")).to_have_count(0)
-        expect(marker(page, WS1, LEAD)).to_have_text("needs you")
-        expect(marker(page, BOX, BUILD)).to_have_count(0)
-        expect(page.locator("[data-requests='waiting']")).to_contain_text("1 session needs you")
+        # An address-only match is not "needs you": its own marker and count.
+        expect(marker(page, WS1, LEAD)).to_have_count(0)
+        expect(at_address(page, WS1, LEAD)).to_have_text("request at this address")
+        expect(page.locator("[data-requests='waiting']")).to_have_count(0)
+        expect(page.locator("[data-requests='at-address']")).to_contain_text("1 session with a request at this address")
         hello = frames_of(run.fx, "hello")[0]
         assert "commands" not in hello["capabilities"] and "executor" in hello["capabilities"], hello
         run.fx.set_approval(WS1, "lead-session", 1, LEAD, None)
         expect(card(page)).to_have_count(0, timeout=5000)
-        expect(marker(page, WS1, LEAD)).to_have_count(0)
+        expect(at_address(page, WS1, LEAD)).to_have_count(0)
         assert not frames_of(run.fx, "prepare") and not page.errors, page.errors
     finally:
         context.close()
@@ -1070,10 +1092,11 @@ def cell_request_not_decidable(run):
     try:
         c = card(page, "answer")
         expect(c).to_be_visible(timeout=8000)
-        expect(c).to_contain_text("Still open: approval for the Bash tool")
+        expect(c).to_contain_text("Request at this address: approval for the Bash tool")
         expect(c.locator("[data-answer-in-session]")).to_contain_text("Answer in the session (still open)")
-        expect(page.locator("[data-decide], [data-decide-in-requests]")).to_have_count(0)
-        expect(marker(page, BOX, BUILD)).to_be_visible()
+        expect(page.locator("[data-decide], [data-open-in-requests]")).to_have_count(0)
+        expect(at_address(page, BOX, BUILD)).to_be_visible()
+        expect(marker(page, BOX, BUILD)).to_have_count(0)
     finally:
         context.close()
 
@@ -1085,7 +1108,7 @@ def cell_request_expired(run):
     try:
         expect(card(page, "expired")).to_be_visible(timeout=8000)
         expect(card(page, "expired").locator("[data-expired]")).to_contain_text("not decidable here")
-        expect(page.locator("[data-decide], [data-decide-in-requests]")).to_have_count(0)
+        expect(page.locator("[data-decide], [data-open-in-requests]")).to_have_count(0)
         expect(marker(page, WS1, LEAD)).to_have_count(0)
         expect(page.locator("[data-requests='waiting']")).to_have_count(0)
     finally:
@@ -1146,6 +1169,34 @@ def cell_inline_unattested(run):
         context.close()
 
 
+def cell_request_open_target(run):
+    """"Open in Requests" names one exact executor session generation. Followed while it is pending, the
+    current view selects that row; followed after a newer generation superseded it, it says so and selects
+    no other row, never the live one that replaced it."""
+    run.fx.set_approval(BOX, "build-session", 3, BUILD, approval(), push=False)
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        link = card(page, "handoff").locator("[data-open-in-requests]")
+        expect(link).to_have_attribute("href", f"/#/requests/session/{BOX}/build-session/3", timeout=8000)
+        href = link.get_attribute("href")
+        page.goto(f"{run.origin}{href}")
+        row3 = page.locator(f"[data-executor-request='{BOX}:build-session:3']")
+        expect(row3).to_have_class(__import__("re").compile(r"\bmc-request-selected\b"), timeout=10000)
+        expect(page.locator("[data-request-gone]")).to_have_count(0)
+        # The executor replaces generation 3 with generation 4, also awaiting approval.
+        run.fx.exec[BOX]["sessions"] = [exec_row("build-session", 4, BUILD, approval(ref="ar-build-4"))]
+        page.goto(f"{run.origin}/next/")
+        page.goto(f"{run.origin}{href}")
+        row4 = page.locator(f"[data-executor-request='{BOX}:build-session:4']")
+        expect(row4).to_be_visible(timeout=10000)
+        expect(page.locator("[data-request-gone]")).to_contain_text("build-session#3")
+        expect(page.locator("[data-request-gone]")).to_contain_text("superseded")
+        expect(page.locator(".mc-request-selected")).to_have_count(0)
+        assert "/build-session/3" in page.url, f"the link was retargeted: {page.url}"
+    finally:
+        context.close()
+
+
 def cell_request_choice(run):
     """A typed choice the executor holds is a request too: it hands off, and marks the session."""
     rows = [r for r in run.fx.exec[BOX]["sessions"] if r["session_id"] != "build-session"]
@@ -1156,8 +1207,9 @@ def cell_request_choice(run):
         c = card(page, "handoff")
         expect(c).to_be_visible(timeout=8000)
         expect(c).to_contain_text("a question with choices")
-        expect(c.locator("[data-decide-in-requests]")).to_have_attribute("href", f"/#/requests/session/{BOX}/build-session/3")
-        expect(marker(page, BOX, BUILD)).to_be_visible()
+        expect(c.locator("[data-open-in-requests]")).to_have_attribute("href", f"/#/requests/session/{BOX}/build-session/3")
+        expect(at_address(page, BOX, BUILD)).to_be_visible()
+        expect(marker(page, BOX, BUILD)).to_have_count(0)
     finally:
         context.close()
 
@@ -1175,7 +1227,7 @@ def cell_request_viewer(run):
         expect(c).to_be_visible(timeout=8000)
         expect(c).to_contain_text("Waiting on a person: a permission request")
         expect(c.locator("[data-no-action]")).to_be_visible()
-        expect(page.locator("[data-decide], [data-answer-in-session], [data-decide-in-requests]")).to_have_count(0)
+        expect(page.locator("[data-decide], [data-answer-in-session], [data-open-in-requests]")).to_have_count(0)
         expect(marker(page, WS1, LEAD)).to_have_text("waiting")
         hello = frames_of(run.fx, "hello")[0]
         assert "executor" not in hello["capabilities"] and "commands" not in hello["capabilities"], hello
@@ -1206,14 +1258,14 @@ def cell_request_heartbeat_focus(run):
     """Heartbeats never take focus from an open request, and a request arriving never takes it from the draft."""
     context, page = open_live_approval(run, kind="handoff")
     try:
-        link = card(page, "handoff").locator("[data-decide-in-requests]")
+        link = card(page, "handoff").locator("[data-open-in-requests]")
         link.focus()
         card(page, "handoff").evaluate("el => { el.__probe = 'kept'; }")
         for _ in range(3):
             heartbeats(run.fx, 1, 200, page)
             run.fx.push_exec(WS1)
             page.wait_for_timeout(200)
-        assert page.evaluate("document.activeElement && document.activeElement.hasAttribute('data-decide-in-requests')"), \
+        assert page.evaluate("document.activeElement && document.activeElement.hasAttribute('data-open-in-requests')"), \
             "a heartbeat took focus from the open request"
         assert card(page, "handoff").evaluate("el => el.__probe") == "kept", "the request card was rebuilt"
         run.fx.set_approval(WS1, "lead-session", 1, LEAD, None)
@@ -1436,6 +1488,7 @@ CELLS = {
     "request-expired": cell_request_expired,
     "request-not-counted": cell_request_not_counted,
     "request-choice": cell_request_choice,
+    "request-open-target": cell_request_open_target,
     "inline-unattested": cell_inline_unattested,
     "request-viewer": cell_request_viewer,
     "request-coverage": cell_request_coverage,
@@ -1513,9 +1566,15 @@ MUTANTS = [
     ("unavailable-as-empty", "empty-vs-unavailable", "app.tsx",
      "  else if (rows.length === 0) state =", "  else if (withText === 0) state ="),
     # slice 2: requests in context (flag-* cells build with INLINE_DECIDE on, then the mutant)
+    ("address-match-counts", "request-handoff", "model.ts",
+     "  return requests.some((r) => r.kind !== \"expired\" && !r.unattested);", "  return requests.some((r) => r.kind !== \"expired\");"),
+    ("open-retargets-by-session", "request-open-target", "../../mc-roster/src/render.ts",
+     " &&\n              routed.generation === sess.generation) row.classList.add", ") row.classList.add"),
+    ("no-gone-notice", "request-open-target", "../../mc-roster/src/render.ts",
+     "        panel.appendChild(gone);\n", ""),
     ("inline-on-by-default", "request-handoff", "model.ts",
      "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;"),
-    ("no-needs-you-marker", "request-handoff", "app.tsx",
+    ("no-needs-you-marker", "request-viewer", "app.tsx",
      "              {waiting.has(c.key)", "              {false && waiting.has(c.key)"),
     ("raw-action", "request-sanitized", "model.ts",
      "  return `${sanitize(action.subject, 160)}", "  return `${action.subject}"),
@@ -1566,8 +1625,8 @@ MUTANTS = [
 ]
 
 
-def serve(assets):
-    fx = Fixture(assets)
+def serve(assets, roster=REPO / "assets/mc-roster"):
+    fx = Fixture(assets, roster)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(fx))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return fx, server, f"http://127.0.0.1:{server.server_address[1]}"
@@ -1579,8 +1638,8 @@ def launch(p, engine, chromium):
     return p.chromium.launch(executable_path=chromium, args=["--no-sandbox"])
 
 
-def run_cells(p, args, assets, names, viewport):
-    fx, server, origin = serve(assets)
+def run_cells(p, args, assets, names, viewport, roster=REPO / "assets/mc-roster"):
+    fx, server, origin = serve(assets, roster)
     browser = launch(p, args.engine, args.chromium)
     failed = []
     try:
@@ -1641,7 +1700,16 @@ def build_mutant(name, edits, workdir: Path) -> Path:
     out = workdir / "assets"
     subprocess.run(["node", str(workdir / "web/mc-next/build.mjs"), "--out-dir", str(out)], check=True,
                    stdout=subprocess.DEVNULL)
+    if any(fname.startswith("../../mc-roster/") for fname, _, _ in edits):
+        # The current client too, built in the copy (its build writes assets/ and src/ under its root).
+        (workdir / "src/mission_control").mkdir(parents=True, exist_ok=True)
+        subprocess.run(["node", str(workdir / "web/mc-roster/build.mjs")], check=True, stdout=subprocess.DEVNULL)
     return out
+
+
+def roster_of(assets: Path) -> Path:
+    built = assets.parent / "assets/mc-roster"
+    return built if built.is_dir() else REPO / "assets/mc-roster"
 
 
 def main():
@@ -1662,7 +1730,7 @@ def main():
                 edits = build_edits(cell) + [(fname, find, replace)]
                 with tempfile.TemporaryDirectory() as tmp:
                     assets = build_mutant(name, edits, Path(tmp))
-                    failed = run_cells(p, args, assets, [cell], DESKTOP)
+                    failed = run_cells(p, args, assets, [cell], DESKTOP, roster_of(assets))
                 print(f"MUTANT {name} -> {cell}: {'RED' if failed else 'SURVIVED'}", flush=True)
                 if not failed:
                     survived.append(name)

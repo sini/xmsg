@@ -1378,6 +1378,19 @@ export class RosterRenderer {
         }
       }
     }
+    // A link to one exact session generation never lands on another: if that request is gone, say so.
+    const routed = cb.routeSelection;
+    if (!this.viewer && routed?.kind === "session" && store.executors.get(routed.node)?.available.state === "ok") {
+      const row = store.executors.get(routed.node)!.sessions.find(
+        (r) => r.session_id === routed.session && r.generation === routed.generation);
+      if (!row || (row.attention.state !== "awaiting_approval" && !row.pending_choice)) {
+        const gone = el("p", "mc-request-gone",
+          `The request you opened (${routed.node} · ${routed.session}#${routed.generation}) is no longer pending, ` +
+          "or that session generation was superseded. No other request was selected.");
+        gone.setAttribute("data-request-gone", `${routed.node}:${routed.session}:${routed.generation}`);
+        panel.appendChild(gone);
+      }
+    }
     panel.appendChild(requests.childElementCount ? requests : el("p", "mc-muted", "No open requests."));
     if (coverage.childElementCount) {
       panel.appendChild(el("h3", undefined, "Coverage"));
