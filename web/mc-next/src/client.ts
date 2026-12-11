@@ -155,24 +155,22 @@ export class Client {
     this.authorityLost = reason;
     this.queue = [];
     this.inFlight = null;
+    // Also clears message bodies and replies (RosterStore.clearGrantScoped).
     this.store.clearAllForReauth();
-    this.store.messageBodies.clear();
-    this.store.transcripts.clear();
     this.bindings.clear();
     this.emit("data");
   }
 
   /**
-   * The grant's scope changed (a node was masked): the shared store drops the rows, and this drops
-   * every text read, binding and kept place with them, so nothing returns without a fresh read.
-   * The fleet gap does not name the node, so all of them go. Reads continue on this connection.
+   * The grant's scope changed (a node was masked): the shared store drops the rows and the text it
+   * read (RosterStore.clearGrantScoped); this drops the pending reads, bindings and kept places with
+   * them, so nothing returns without a fresh read. The fleet gap does not name the node, so all of
+   * them go. Reads continue on this connection.
    */
   private resetScope(): void {
     this.epoch++;
     this.queue = [];
     this.inFlight = null;
-    this.store.messageBodies.clear();
-    this.store.transcripts.clear();
     this.bindings.clear();
   }
 
