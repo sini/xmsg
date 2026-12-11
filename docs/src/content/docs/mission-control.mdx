@@ -100,8 +100,10 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   thread reads top to bottom in two lanes, the way the [landing page](/) shows an exchange. When the
   timeline pane is narrow, it reads as a single column. Each message shows who sent it to whom, the time, whether it
   crossed hosts, and its delivery state: **sent**, **queued**, **delivered**, **replied** or
-  **failed**. Message text appears only when its node retained it and you ask for it (**Show text**,
-  audited as before). Otherwise the message is marked **Metadata only**. Open requests for input or
+  **failed**. Message text appears only when you ask for it: **Show text** on a message fetches it from
+  the sender's node, and **Show reply** on a reply fetches it from the replier's node, each audited as
+  before. A node that kept no text answers **Text purged or unavailable**. Without the grant to read
+  text, a message is marked **Metadata only**. Open requests for input or
   permission appear above the agent's messages.
 - **Detail.** Selecting an agent, or clicking a participant's name in a message, opens that agent's
   session detail beside the timeline on a wide screen. On a tablet the conversation comes first:
@@ -329,7 +331,7 @@ delivery and replies. Source gaps and the history retention boundary remain
 visible while you investigate. **Load older** keeps your place in the
 thread. Participants outside your scope appear as **other node**.
 
-Reply exchanges in **Channel** offer an on-demand **Show reply** action when
+Reply exchanges in **Channel** and **Conversations** offer an on-demand **Show reply** action when
 both consents are present: the session carries both the `observe_full` and
 `transcript` grant permissions (included in the `owner` preset, absent from
 `operator`, `approver`, and `viewer`, and never granted to viewers) and the
