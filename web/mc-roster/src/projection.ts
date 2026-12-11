@@ -275,8 +275,15 @@ export class RosterStore {
     }
   }
 
-  clearAllForReauth(): void {
+  /** Forget content read under a grant (message text, transcripts, a live view) before that grant may have narrowed. */
+  clearGrantScoped(): void {
+    this.messageBodies.clear();
+    this.transcripts.clear();
     this.live = null;
+  }
+
+  clearAllForReauth(): void {
+    this.clearGrantScoped();
     this.nodes.clear();
     this.nodeOrder = [];
     this.attention.clear();

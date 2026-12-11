@@ -114,6 +114,9 @@ class FixtureState:
         self.next_stop_connecting = False
         self.executor_view = None
         self.exact_navigation = False
+        self.withhold_caps = set()
+        self.hold_message_body = False
+        self.held_message_bodies = []
 
     def wait_for_ws_conns(self, expected: int, timeout: float = 5.0) -> None:
         with self.ws_cond:
@@ -201,6 +204,119 @@ def navigation_nodes():
         }}] if index < 2 else [],
         "endpoints_truncated": False, "exchanges": [], "source_gaps": [],
     } for index, node in enumerate(nodes)]
+
+
+def message_body_frame(request) -> str:
+    return json.dumps({
+        "v": 1, "type": "message_body", "re": request["id"],
+        "node": request["node"], "message_id": request["message_id"],
+        "body": {
+            "created_at": 1794990000,
+            "text": "body-ok <img src=x onerror=window.__pwn=1>",
+            "truncated": True,
+        },
+    })
+
+
+def check_grant_scoped_caches(browser, origin, page, state):
+    """G5T2: text read under a grant never renders after that grant drops (4403, 4401, a narrower hello,
+    an authority error with a read in flight). Each cell records its verdict so one run shows every cell."""
+    verdicts = {}
+    body = page.locator("[data-message-body='true']")
+    reply = page.locator("[data-transcript-body='true']")
+    row = page.locator("[data-channel-message='msg-hist-0']")
+
+    def absent(locator, ms=1500):
+        try:
+            expect(locator).to_have_count(0, timeout=ms)
+            return True
+        except AssertionError:
+            return False
+
+    def read_body():
+        # Positive control for the next cell: the text renders under the grant it was read under.
+        state.hold_message_body = False
+        row.wait_for(timeout=5000)
+        if body.count() == 0:
+            row.locator("[data-message-body-load='true']").click()
+        expect(body).to_contain_text("body-ok", timeout=5000)
+
+    def reads_since(start):
+        return [m for m in state.client_frames[start:] if m.get("type") in ("message_body", "transcript")]
+
+    def readmit(code, withhold):
+        conns = len(state.ws_conns)
+        state.withhold_caps = set(withhold)
+        start = len(state.client_frames)
+        ws_send_close(state.ws_conns[-1], code, "grant narrowed")
+        state.wait_for_ws_conns(conns + 1)
+        # A 4403 drops the channel; the re-admit reloads the newest page, and msg-hist-0 sits one page older.
+        page.locator("[data-channel-message='msg-hist-1']").wait_for(timeout=5000)
+        if row.count() == 0:
+            page.locator("[data-history-load='true']").click()
+        row.wait_for(timeout=5000)
+        return start
+
+    page.locator("button[data-mc-view='channel']").click()
+    page.wait_for_selector("[data-mc-channel='true']", timeout=5000)
+    expect(body).to_contain_text("body-ok", timeout=5000)
+    expect(reply).to_contain_text("reply-ok", timeout=5000)
+
+    # (a) 4403 with a narrower re-admit: the text and the reply are gone and are not fetched again.
+    start = readmit(4403, {"activity"})
+    gone = absent(body) and absent(reply)
+    verdicts["a-4403"] = gone and row.locator("[data-message-body-load='true']").count() == 1 and not reads_since(start)
+
+    # (a') 4401: the same content is dropped before the cursor-resuming re-admit renders.
+    read_body()
+    start = readmit(4401, {"activity"})
+    verdicts["a-4401"] = absent(body) and not reads_since(start)
+
+    # (b) no navigation: a hello on the open connection granting less clears the caches.
+    read_body()
+    ws_send_text(state.ws_conns[-1], json.dumps({
+        "v": 1, "type": "hello", "re": 1, "protocol": 1, "capabilities": ["observe", "message_body"],
+        "connection": "c_narrow", "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
+        "lease_expires_at": 1795000010000, "server_at": 1795000000000,
+        "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144, "max_json_depth": 16,
+                   "subscriptions_per_connection": 16, "tick_interval_ms": 15000},
+    }))
+    verdicts["b-hello"] = absent(body)
+
+    # (c) a body read in flight when an authority error arrives: its late result never renders.
+    # A fresh client, so the cell starts from an empty cache whatever the cells above found.
+    state.withhold_caps = set()
+    ctx = browser.new_context()
+    page = ctx.new_page()
+    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
+    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+    page.locator("button[data-mc-view='channel']").click()
+    page.locator("[data-channel-message='msg-hist-1']").wait_for(timeout=5000)
+    page.locator("[data-history-load='true']").click()
+    body = page.locator("[data-message-body='true']")
+    row = page.locator("[data-channel-message='msg-hist-0']")
+    row.wait_for(timeout=5000)
+    state.hold_message_body = True
+    state.held_message_bodies = []
+    row.locator("[data-message-body-load='true']").click()
+    deadline = time.monotonic() + 5
+    while not state.held_message_bodies and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(state.held_message_bodies) == 1, state.held_message_bodies
+    ws = state.ws_conns[-1]
+    ws_send_text(ws, json.dumps({"v": 1, "type": "error", "code": "policy_changed", "fatal": False}))
+    ws_send_text(ws, message_body_frame(state.held_message_bodies[0]))
+    # The body is absent before the late frame too, so give the client time to apply it first.
+    # shortcut: a fixed wait on a local socket; replace with a frame barrier if this ever flakes.
+    page.wait_for_timeout(1000)
+    verdicts["c-inflight"] = body.count() == 0
+    state.hold_message_body = False
+    ctx.close()
+
+    for name, ok in verdicts.items():
+        print(f"G5T2 cell {name}: {'PASS' if ok else 'FAIL'}")
+    assert all(verdicts.values()), verdicts
+    state.withhold_caps = set()
 
 
 def make_handler(state: FixtureState):
@@ -381,6 +497,7 @@ def make_handler(state: FixtureState):
                                 caps.append("commands")
                             if state.grant_live_view and "live_view" in msg["capabilities"]:
                                 caps.append("live_view")
+                            caps = [c for c in caps if c not in state.withhold_caps]
                             pane_capability = {}
                             if (state.pane_view_node or state.pane_view_nodes) and "pane_view" in msg["capabilities"]:
                                 caps.append("pane_view")
@@ -553,15 +670,10 @@ def make_handler(state: FixtureState):
                                     ],
                                 }))
                         elif msg.get("type") == "message_body":
-                            ws_send_text(conn, json.dumps({
-                                "v": 1, "type": "message_body", "re": msg["id"],
-                                "node": msg["node"], "message_id": msg["message_id"],
-                                "body": {
-                                    "created_at": 1794990000,
-                                    "text": "body-ok <img src=x onerror=window.__pwn=1>",
-                                    "truncated": True,
-                                },
-                            }))
+                            if state.hold_message_body:
+                                state.held_message_bodies.append(msg)
+                            else:
+                                ws_send_text(conn, message_body_frame(msg))
                         elif msg.get("type") == "transcript":
                             ws_send_text(conn, json.dumps({
                                 "v": 1, "type": "transcript", "re": msg["id"],
@@ -2686,9 +2798,11 @@ def main():
                     page.wait_for_selector("[data-mc-graph='true']", timeout=5000)
                     page.locator("[data-graph-window='24h']").click()
                     expect(page.get_by_role("table", name="Reported traffic edges").get_by_role("row", name="a@laptop-a c@desktop-b 1")).to_have_count(1, timeout=5000)
-                    ctx.close()
-
                     print("WR-1..WR-8a + LC-11 + U2 + NV + X4 + X5 + X6 browser gate PASS")
+
+                    check_grant_scoped_caches(browser, origin, page, state)
+                    ctx.close()
+                    print("G5T2 grant-scoped caches cleared on authority drop browser gate PASS")
                 finally:
                     browser.close()
         except Exception:
