@@ -27,7 +27,7 @@ label means.
 - **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
 - **Planned Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
 - **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
-- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. [Preview client](#planned-preview-client-at-next).
+- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. Requests waiting on you appear in their conversation, where an owner can approve or deny them. [Preview client](#planned-preview-client-at-next).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
 ## The honest boundary
@@ -272,6 +272,39 @@ draft and kept position at once, and removes the conversation from the address b
 hidden from your view, the page drops every message text it has read, so nothing comes back
 without a fresh read. It then shows only what your new access allows. Drafts are not sent from
 the preview yet: send from the current view.
+
+### Requests in the preview
+
+<Status id="mission-control.next-requests" />
+
+The preview shows a request in the conversation it belongs to. It uses the existing executor reads and
+the existing `decide` command, and needs no new setting or grant.
+
+- **A card in the conversation.** When the session's executor holds a tool approval for you, a card
+  above the messages says what it is for and when it expires. If your sign-in may decide it, the card
+  has **Approve** and **Deny**. The session is marked **needs you** in the list on the left.
+- **Only live, verified requests count.** A request counts only when the executor reports it now,
+  with an approval reference, before it expires. A session that is waiting on background work, that
+  Mission Control lost contact with, or that reports no activity never shows as needing you. An expired
+  approval shows as expired, with no buttons. A request belongs to the session generation it was first
+  seen with: a replacement session, even at the same address, never shows its predecessor's request.
+- **What the card says after you decide.** **Approve** or **Deny** prepares the decision, then sends
+  it. The card shows exactly where it stands: being prepared, sent and waiting for a receipt, admitted
+  by the executor (with a receipt), refused with the server's reason (for example `target_changed`,
+  when the session changed), or unknown when no receipt settled it, such as when the connection dropped.
+  A prepared decision is never shown as settled. The card clears when the executor reports the
+  request answered.
+- **When the preview cannot decide.** An approval without a reference, a question that needs typed
+  input, and a block seen only from the session's activity say **Answer in the session (still
+  open)**, with a link to the current view's Requests.
+- **"No verified requests".** The list on the left says **Nobody is waiting on you** only when every
+  host's executor was read. Until then it says **No verified requests** and names the hosts it could
+  not read.
+- **Observers** see which sessions are waiting on a person, with no buttons. They never receive
+  executor details.
+- Status updates never take focus from an open request or from your draft, and a new request appearing
+  never moves focus. When your access is revoked, every request card and any decision in progress is
+  cleared.
 
 ## Fleet tree
 

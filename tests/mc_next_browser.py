@@ -62,6 +62,30 @@ LATE_TEXT = "Synthetic late answer: this body arrives after the reader switched 
 GEN1_TEXT = "Synthetic generation-one message: belongs to the replaced session."
 GEN2_TEXT = "Synthetic generation-two message: belongs to the new session."
 LEGACY_TEXT = "Synthetic legacy note: this session reports no generation."
+APPROVAL_REF = "ar-synthetic-1"
+
+
+def exec_row(session_id, generation, address, approval=None):
+    """One executor session; `approval` is a pending_approval object (awaiting approval) or None (working)."""
+    waiting = approval is not None
+    attention = {"state": "awaiting_approval" if waiting else "working", "stop_reason": None, "not_supported": [],
+                 "refused_permissions": 0}
+    if approval:
+        attention["pending_approval"] = approval
+    return {"session_id": session_id, "generation": generation, "team_id": "synthetic", "harness": "claude",
+            "repo_identity": "example/synthetic", "base_revision": "a" * 40,
+            "state": "awaiting_approval" if waiting else "working", "attention": attention, "ready": True,
+            "address": address, "observed_at": NOW_MS - 1000, "backend": "tmux"}
+
+
+def approval(ref=APPROVAL_REF, tool="Bash", expires=NOW + 300):
+    return {"tool_label": tool, "expires_at": expires, **({"approval_ref": ref} if ref else {})}
+
+
+def exec_view(node, rows, available=None, commands=("stop", "decide")):
+    return {"node": node, "delivery": "live", "observed_at": NOW_MS - 1000,
+            "available": available or {"state": "ok"}, "truncated": False, "commands": list(commands),
+            "templates": [], "sessions": rows}
 
 
 def act(state, at, rev=1, incarnation=1):
@@ -140,10 +164,43 @@ class Fixture:
         self.legacy = False         # add a session that reports no activity, so no generation
         self.principal = "p_1"
         self.extra_history = []
+        self.viewer = False
+        self.activity = {}          # endpoint id -> activity override
+        self.lead_incarnation = 1
+        # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
+        self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
+                     BOX: exec_view(BOX, [exec_row("build-session", 3, BUILD)]),
+                     LAP: exec_view(LAP, [], available={"state": "unreachable"})}
+        self.exec_subs = {}
+        self.attention = []
+        # How a decide is answered: admit, hold (the settled receipt waits for release()),
+        # refuse:<code>, unknown, prepare-error:<code>.
+        self.decide_mode = "admit"
+        self.held = []
 
     def caps(self):
         base = ["observe", "activity"]
-        return base + (["transcript", "message_body"] if self.bodies else [])
+        if self.viewer:
+            return base
+        return base + (["transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
+
+    def push_exec(self, node):
+        """An executor_changed event carrying the node's whole executor view."""
+        self.seq += 1
+        self.send({"v": 1, "type": "event", "sub": self.exec_subs[node], "seq": self.seq, "cursor": f"x{self.seq}",
+                   "at": NOW_MS, "delta": {"kind": "executor_changed", **self.exec[node]}})
+
+    def set_approval(self, node, session_id, generation, address, appr, push=True):
+        rows = [r for r in self.exec[node]["sessions"] if r["session_id"] != session_id or r["generation"] != generation]
+        self.exec[node]["sessions"] = rows + [exec_row(session_id, generation, address, appr)]
+        if push:
+            self.push_exec(node)
+
+    def release(self):
+        """Sends the held settled receipts on the current connection."""
+        held, self.held = self.held, []
+        for receipt in held:
+            self.send(receipt)
 
     def nodes(self):
         lead = LEAD2 if self.replaced else LEAD
@@ -151,29 +208,32 @@ class Fixture:
             {"node": WS1, "status": "healthy", "delivery": "live", "last_source_at": NOW_MS - 2000,
              "history_hidden": False, "activity_authority": "complete", "endpoints_truncated": False,
              "exchanges": [], "source_gaps": [], "endpoints": [
-                 endpoint(lead, WS1, "claude", "design-lead", act("working", NOW - 30, self.rev)),
+                 endpoint(lead, WS1, "claude", "design-lead", self.activity.get(
+                     lead, act("working", NOW - 30, self.rev, incarnation=self.lead_incarnation))),
                  endpoint(QUIET, WS1, "claude", "release-notes", act("idle", NOW - 900)),
              ] + ([{"descriptor": {"id": LEGACY, "node": WS1, "kind": "instance", "harness": "claude",
                                    "state": "registered", "label": "legacy-agent"}}] if self.legacy else [])},
             {"node": BOX, "status": "stale" if self.box_stale else "healthy", "delivery": "live",
              "last_source_at": NOW_MS - 4000, "history_hidden": False, "activity_authority": "complete",
              "endpoints_truncated": False, "exchanges": [], "source_gaps": [], "endpoints": [
-                 endpoint(BUILD, BOX, "codex", "nix-builder", act("working", NOW - 20, self.rev)),
+                 endpoint(BUILD, BOX, "codex", "nix-builder", self.activity.get(BUILD, act("working", NOW - 20, self.rev))),
                  endpoint(AUDIT, BOX, "claude", "ops-audit", act("idle", NOW - 120)),
              ]},
             {"node": LAP, "status": "stale", "delivery": "delayed", "last_source_at": NOW_MS - 2_400_000,
              "history_hidden": False, "activity_authority": "complete", "endpoints_truncated": False,
              "exchanges": [], "source_gaps": [], "endpoints": [
-                 endpoint(TRAVEL, LAP, "claude", "travel-notes", act("idle", NOW - 2400)),
+                 endpoint(TRAVEL, LAP, "claude", "travel-notes", self.activity.get(TRAVEL, act("idle", NOW - 2400))),
              ]},
         ]
 
     def shell(self) -> bytes:
+        role = ' data-viewer="true"' if self.viewer else ""
         return (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
             f"<title>Mission Control (preview)</title><link rel=\"stylesheet\" href=\"/assets/{self.css}\">"
-            f"<script defer src=\"/assets/{self.js}\"></script></head><body><div id=\"mc-next\"></div></body></html>"
+            f"<script defer src=\"/assets/{self.js}\"></script></head><body><div id=\"mc-next\""
+            f"{role}></div></body></html>"
         ).encode()
 
     def send(self, obj):
@@ -267,6 +327,40 @@ class Fixture:
                         "text": REPLIES[mid], "truncated": False}] if mid in REPLIES else []
             ws_send_text(conn, json.dumps({"v": 1, "type": "transcript", "re": msg["id"], "node": msg["node"],
                                            "message_id": mid, "replies": replies, "has_more": False}))
+        elif t == "prepare":
+            mode = self.decide_mode
+            if mode.startswith("prepare-error:"):
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": mode.split(":", 1)[1],
+                                               "fatal": False}))
+                return
+            p = msg["params"]
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
+                "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "b" * 64, "expires_at": NOW_MS + 60000,
+                "presentation": {"verb": msg["verb"], "node": msg["target"]["node"], "selector": msg["target"]["selector"],
+                                 "params": [{"name": k, "value": p[k]} for k in
+                                            ("decision", "tool_label", "expires_at", "approval_ref") if k in p]}}))
+        elif t == "commit":
+            rid = msg["request_id"]
+            receipt = {"v": 1, "type": "receipt", "request_id": rid, "receipt_id": "receipt_" + rid, "at": NOW_MS + 400}
+            ws_send_text(conn, json.dumps({**receipt, "re": msg["id"], "outcome": "effect_unknown"}))
+            mode = self.decide_mode
+            if mode == "hold":
+                self.held.append({**receipt, "outcome": "admitted"})
+            elif mode == "unknown":
+                ws_send_text(conn, json.dumps({**receipt, "outcome": "effect_unknown"}))
+            elif mode.startswith("refuse:"):
+                ws_send_text(conn, json.dumps({**receipt, "outcome": "refused", "code": mode.split(":", 1)[1]}))
+            else:
+                ws_send_text(conn, json.dumps({**receipt, "outcome": "admitted"}))
+        elif t == "subscribe" and msg["scope"]["kind"] == "executor":
+            node = msg["scope"]["node"]
+            self.exec_subs[node] = msg["sub"]
+            ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"],
+                                           "mode": "snapshot", "stream_epoch": "e1"}))
+            ws_send_text(conn, json.dumps({"v": 1, "type": "snapshot", "sub": msg["sub"], "part": 0, "final": True,
+                                           "stream_epoch": "e1", "cursor": f"x_{node}_c1", "server_at": NOW_MS + 100,
+                                           "truncated": False, "nodes": [], "executor": self.exec[node]}))
         elif t == "subscribe":
             kind = msg["scope"]["kind"]
             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"],
@@ -276,7 +370,7 @@ class Fixture:
             if kind == "fleet":
                 snap["nodes"] = self.nodes()
             elif kind == "attention":
-                snap["attention"] = []
+                snap["attention"] = self.attention
             ws_send_text(conn, json.dumps(snap))
 
 
@@ -819,6 +913,279 @@ def cell_empty_vs_unavailable(run):
         context.close()
 
 
+# ----- slice 2: requests in context ------------------------------------------------------------
+
+def card(page, kind=None):
+    sel = "[data-requests-pane] [data-request]" + (f"[data-request-kind='{kind}']" if kind else "")
+    return page.locator(sel)
+
+
+def marker(page, node, eid, gen=1):
+    return page.locator(f".mc-session[data-session='{conv_key(node, eid, gen)}'] [data-needs-you]")
+
+
+def decide_frames(fx, kind):
+    return [f for f in fx.frames if f["type"] == kind]
+
+
+def open_with_approval(run, appr=None, **kw):
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, appr or approval(), push=False)
+    context, page = run.page(conv_hash(WS1, LEAD), **kw)
+    expect(card(page, "decide")).to_be_visible(timeout=8000)
+    return context, page
+
+
+def cell_request_decide(run):
+    """A verified approval is a card in its conversation and a marker in the picker; a decision is
+    prepared and committed on the existing route, and only its receipt settles it."""
+    run.fx.decide_mode = "hold"
+    context, page = open_with_approval(run)
+    try:
+        c = card(page, "decide")
+        expect(c).to_contain_text("Needs your decision: approval for Bash")
+        expect(marker(page, WS1, LEAD)).to_have_text("needs you")
+        expect(marker(page, BOX, BUILD)).to_have_count(0)
+        expect(page.locator("[data-requests='waiting']")).to_contain_text("1 session needs you")
+        c.locator("[data-decide='approve']").click()
+        status = c.locator("[data-decide-status]")
+        expect(status).to_have_attribute("data-decide-status", "committing", timeout=5000)
+        expect(status).to_contain_text("Not settled")
+        page.wait_for_timeout(500)
+        assert "Receipt" not in c.inner_text(), "a prepared decision was shown as settled"
+        expect(c.locator("[data-decide='approve']")).to_be_disabled()
+        prepares = decide_frames(run.fx, "prepare")
+        assert len(prepares) == 1, prepares
+        pr = prepares[0]
+        assert pr["verb"] == "decide" and pr["target"] == {
+            "node": WS1, "selector": {"kind": "execution", "session_id": "lead-session", "generation": 1}}, pr
+        assert pr["params"] == {"decision": "approve", "tool_label": "Bash", "expires_at": NOW + 300,
+                                "approval_ref": APPROVAL_REF}, pr["params"]
+        commits = decide_frames(run.fx, "commit")
+        assert len(commits) == 1 and commits[0]["request_id"] == pr["request_id"], commits
+        run.fx.release()
+        expect(status).to_have_attribute("data-decide-status", "admitted", timeout=5000)
+        expect(status).to_contain_text("Receipt: the executor admitted your approve")
+        # The executor reports the request answered: the card and the marker clear.
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, None)
+        expect(card(page)).to_have_count(0, timeout=5000)
+        expect(marker(page, WS1, LEAD)).to_have_count(0)
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_request_outcomes(run):
+    """Refused (target_changed), unknown, a refused prepare and a connection lost mid-commit, each shown exactly."""
+    context, page = open_with_approval(run)
+    try:
+        c = card(page, "decide")
+        status = c.locator("[data-decide-status]")
+        for mode, button, state, code, words in (
+            ("refuse:target_changed", "approve", "refused", "target_changed", "Refused (target_changed): the session changed"),
+            ("unknown", "deny", "effect_unknown", "", "Outcome unknown: no receipt settled your deny"),
+            ("prepare-error:forbidden", "approve", "refused", "forbidden", "Refused (forbidden)"),
+        ):
+            run.fx.decide_mode = mode
+            c.locator(f"[data-decide='{button}']").click()
+            expect(status).to_have_attribute("data-decide-status", state, timeout=5000)
+            expect(status).to_have_attribute("data-decide-code", code)
+            expect(status).to_contain_text(words)
+        # Committed, then the connection drops before any settled receipt: unknown, never assumed.
+        run.fx.decide_mode = "hold"
+        c.locator("[data-decide='approve']").click()
+        expect(status).to_have_attribute("data-decide-status", "committing", timeout=5000)
+        ws_send_close(run.fx.conns[-1], 1011, "server restart")
+        expect(card(page, "decide").locator("[data-decide-status]")).to_have_attribute(
+            "data-decide-status", "effect_unknown", timeout=10000)
+        expect(card(page, "decide")).to_contain_text("Outcome unknown")
+    finally:
+        context.close()
+
+
+def cell_request_not_decidable(run):
+    """An approval without an approval_ref is still open, answered in the session; it is never decided here."""
+    run.fx.set_approval(BOX, "build-session", 3, BUILD, approval(ref=None), push=False)
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        c = card(page, "answer")
+        expect(c).to_be_visible(timeout=8000)
+        expect(c).to_contain_text("Still open: approval for Bash")
+        expect(c.locator("[data-answer-in-session]")).to_contain_text("Answer in the session (still open)")
+        expect(c.locator("[data-answer-in-session] a")).to_have_attribute("href", "/#/requests")
+        expect(page.locator("[data-decide]")).to_have_count(0)
+        expect(marker(page, BOX, BUILD)).to_be_visible()
+        assert not decide_frames(run.fx, "prepare")
+    finally:
+        context.close()
+
+
+def cell_request_expired(run):
+    """An expired approval is shown as expired: no action, and it does not count as needing you."""
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(expires=NOW - 60), push=False)
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        expect(card(page, "expired")).to_be_visible(timeout=8000)
+        expect(card(page, "expired").locator("[data-expired]")).to_contain_text("not decidable here")
+        expect(page.locator("[data-decide]")).to_have_count(0)
+        expect(marker(page, WS1, LEAD)).to_have_count(0)
+        expect(page.locator("[data-requests='waiting']")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_request_not_counted(run):
+    """Background, lost-contact and unreported sessions never count as needing you, even with an approval."""
+    run.fx.legacy = True
+    run.fx.activity[BUILD] = {**act("working", NOW - 20), "reason": "background"}
+    run.fx.exec[LAP] = exec_view(LAP, [])
+    run.fx.set_approval(BOX, "build-session", 3, BUILD, approval(), push=False)
+    run.fx.set_approval(LAP, "travel-session", 1, TRAVEL, approval(), push=False)
+    run.fx.set_approval(WS1, "legacy-session", 1, LEGACY, approval(), push=False)
+    context, page = run.page()
+    try:
+        page.wait_for_timeout(1000)
+        expect(page.locator("[data-needs-you]")).to_have_count(0)
+        expect(page.locator("[data-requests='waiting']")).to_have_count(0)
+        for node, eid, gen in ((BOX, BUILD, 1), (LAP, TRAVEL, 1), (WS1, LEGACY, 0)):
+            page.evaluate("h => { window.location.hash = h; }", conv_hash(node, eid, gen))
+            expect(page.locator(f"[data-conversation='{conv_key(node, eid, gen)}']")).to_be_visible()
+            page.wait_for_timeout(300)
+            expect(card(page)).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_request_replaced(run):
+    """An approval never shows under a replacement: not a new generation at its address, not after a reload."""
+    context, page = open_with_approval(run)
+    try:
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(LEAD, WS1, "claude", "design-lead", act("working", NOW + 5, 1, incarnation=2))})
+        expect(page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD, 2)}']")).to_be_visible(timeout=5000)
+        page.evaluate("h => { window.location.hash = h; }", conv_hash(WS1, LEAD, 2))
+        expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD, 2)}']")).to_be_visible()
+        page.wait_for_timeout(500)
+        expect(card(page)).to_have_count(0)
+        expect(marker(page, WS1, LEAD, 2)).to_have_count(0)
+    finally:
+        context.close()
+    # A fresh page after the executor replaced the session at the same address: only the newest counts.
+    run.fx.lead_incarnation = 2
+    run.fx.exec[WS1]["sessions"] = [exec_row("lead-session", 1, LEAD, approval()), exec_row("lead-session", 2, LEAD)]
+    context, page = run.page(conv_hash(WS1, LEAD, 2))
+    try:
+        expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD, 2)}']")).to_be_visible()
+        page.wait_for_timeout(800)
+        expect(card(page)).to_have_count(0)
+        expect(page.locator("[data-needs-you]")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_request_revoke(run):
+    """Revoked during an open card: the card and any decision in flight are cleared; a late receipt
+    revives nothing; a refused readmit leaves nothing behind."""
+    run.fx.decide_mode = "hold"
+    context, page = open_with_approval(run)
+    try:
+        card(page, "decide").locator("[data-decide='approve']").click()
+        expect(card(page).locator("[data-decide-status]")).to_have_attribute("data-decide-status", "committing", timeout=5000)
+        ws_send_close(run.fx.conns[-1], 4403, "revoked")
+        # Readmitted under the same grant. The conversation left the address (slice 1); reopened, the
+        # executor still holds the approval, so the card returns, with no decision state carried over.
+        expect(page.locator("[data-state='none-selected']")).to_be_visible(timeout=8000)
+        expect(card(page)).to_have_count(0)
+        expect(marker(page, WS1, LEAD)).to_be_visible(timeout=8000)
+        page.evaluate("h => { window.location.hash = h; }", conv_hash(WS1, LEAD))
+        expect(card(page, "decide")).to_be_visible(timeout=8000)
+        page.wait_for_timeout(300)
+        expect(card(page).locator("[data-decide-status]")).to_have_count(0)
+        expect(card(page).locator("[data-decide='approve']")).to_be_enabled()
+        run.fx.release()  # the old request's settled receipt, arriving late on the new connection
+        page.wait_for_timeout(600)
+        expect(card(page).locator("[data-decide-status]")).to_have_count(0)
+        run.fx.refuse_upgrade = True
+        ws_send_close(run.fx.conns[-1], 4403, "revoked")
+        expect(page.locator("[data-state='revoked']")).to_be_visible(timeout=5000)
+        expect(page.locator("[data-connection='Signed out']")).to_be_visible(timeout=5000)
+        expect(page.locator("[data-request]")).to_have_count(0)
+        whole = page.locator("body").inner_text()
+        for secret in ("approval for Bash", "design-lead", "needs you"):
+            assert secret not in whole, f"{secret!r} still shown after revoke"
+    finally:
+        context.close()
+
+
+def cell_request_viewer(run):
+    """An observer sees who is waiting, with no action, and never asks for executor state or commands."""
+    run.fx.viewer = True
+    run.fx.activity[LEAD] = {**act("blocked", NOW - 30), "block": "permission"}
+    run.fx.attention = [{"id": "att-1", "kind": "blocked_permission", "node": WS1, "endpoint": LEAD, "since": NOW - 30,
+                         "detail": {"delivery": "live"}}]
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), push=False)
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        c = card(page, "waiting")
+        expect(c).to_be_visible(timeout=8000)
+        expect(c).to_contain_text("Waiting on a person: a permission request")
+        expect(c.locator("[data-no-action]")).to_be_visible()
+        expect(page.locator("[data-decide], [data-answer-in-session]")).to_have_count(0)
+        expect(marker(page, WS1, LEAD)).to_have_text("waiting")
+        hello = next(f for f in run.fx.frames if f["type"] == "hello")
+        assert "executor" not in hello["capabilities"] and "commands" not in hello["capabilities"], hello
+        assert not [f for f in run.fx.frames if f["type"] == "subscribe" and f["scope"]["kind"] == "executor"]
+        assert not decide_frames(run.fx, "prepare")
+    finally:
+        context.close()
+
+
+def cell_request_coverage(run):
+    """"No verified requests" while a host's executor is unread; "nobody is waiting" only once every host is read."""
+    context, page = run.page()
+    try:
+        summary = page.locator("[data-requests]")
+        expect(summary).to_have_attribute("data-requests", "incomplete", timeout=8000)
+        expect(summary).to_contain_text("No verified requests")
+        assert "Nobody is waiting" not in page.locator("body").inner_text()
+        summary.locator("summary").click()
+        expect(summary).to_contain_text(f"{LAP} (unreachable)")
+        run.fx.exec[LAP] = exec_view(LAP, [])
+        run.fx.push_exec(LAP)
+        expect(summary).to_have_attribute("data-requests", "none", timeout=5000)
+        expect(summary).to_contain_text("Nobody is waiting on you.")
+    finally:
+        context.close()
+
+
+def cell_request_heartbeat_focus(run):
+    """Heartbeats never take focus from an open decision, and a request arriving never takes it from the draft."""
+    context, page = open_with_approval(run)
+    try:
+        approve = card(page, "decide").locator("[data-decide='approve']")
+        approve.focus()
+        card(page, "decide").evaluate("el => { el.__probe = 'kept'; }")
+        for _ in range(3):
+            heartbeats(run.fx, 1, 200, page)
+            run.fx.push_exec(WS1)  # the executor's own repeated report of the same approval
+            page.wait_for_timeout(200)
+        assert page.evaluate("document.activeElement && document.activeElement.dataset.decide === 'approve'"), \
+            "a heartbeat took focus from the open decision"
+        assert card(page, "decide").evaluate("el => el.__probe") == "kept", "the request card was rebuilt"
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, None)
+        expect(card(page)).to_have_count(0, timeout=5000)
+        draft = page.locator("[data-draft]")
+        draft.click()
+        page.keyboard.type("Synthetic note typed while ", delay=20)
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(tool="Edit"))
+        page.keyboard.type("a request arrives", delay=20)
+        expect(card(page, "decide")).to_contain_text("approval for Edit", timeout=5000)
+        assert page.evaluate("document.activeElement && document.activeElement.hasAttribute('data-draft')"), \
+            "the arriving request took focus from the draft"
+        expect(draft).to_have_value("Synthetic note typed while a request arrives")
+    finally:
+        context.close()
+
+
 CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
@@ -839,9 +1206,19 @@ CELLS = {
     "grant-denied": cell_grant_denied,
     "lost-contact": cell_lost_contact,
     "empty-vs-unavailable": cell_empty_vs_unavailable,
+    "request-decide": cell_request_decide,
+    "request-outcomes": cell_request_outcomes,
+    "request-not-decidable": cell_request_not_decidable,
+    "request-expired": cell_request_expired,
+    "request-not-counted": cell_request_not_counted,
+    "request-replaced": cell_request_replaced,
+    "request-revoke": cell_request_revoke,
+    "request-viewer": cell_request_viewer,
+    "request-coverage": cell_request_coverage,
+    "request-heartbeat-focus": cell_request_heartbeat_focus,
 }
 WEBKIT_CELLS = ("bodies", "return-exact", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
-                "same-address-replacement")
+                "same-address-replacement", "request-decide", "request-not-decidable", "request-heartbeat-focus")
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
@@ -891,6 +1268,38 @@ MUTANTS = [
      "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),
     ("unavailable-as-empty", "empty-vs-unavailable", "app.tsx",
      "  else if (rows.length === 0) state =", "  else if (withText === 0) state ="),
+    # slice 2: requests in context
+    ("prepared-as-settled", "request-decide", "client.ts",
+     '        this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });\n'
+     '        this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
+     '        this.store.executorDecisions.set(d.key, { state: "admitted", choice: d.choice, requestId: d.requestId });\n'),
+    ("no-needs-you-marker", "request-decide", "app.tsx",
+     "              {waiting.has(c.key)", "              {false && waiting.has(c.key)"),
+    ("decide-wrong-ref", "request-decide", "client.ts",
+     "approval_ref: target.approvalRef },", 'approval_ref: target.approvalRef + "-other" },'),
+    ("refused-as-unknown", "request-outcomes", "client.ts",
+     '      } else if (msg.outcome === "refused") {', '      } else if (msg.outcome === "refused_never") {'),
+    ("lost-commit-forgotten", "request-outcomes", "client.ts",
+     '      if (d.state === "committing") this.store.executorDecisions.set(key, { ...d, state: "effect_unknown" });',
+     '      if (d.state === "committing") this.store.executorDecisions.delete(key);'),
+    ("decide-without-ref", "request-not-decidable", "model.ts",
+     '      else if (pa?.approval_ref && client.has("commands")', '      else if (pa && client.has("commands")'),
+    ("expired-counts", "request-expired", "model.ts",
+     "      if (expiresAt !== undefined && expiresAt <= serverNow)", "      if (false)"),
+    ("count-background-lost-unknown", "request-not-counted", "model.ts",
+     '  if (status === "offline" || status === "unknown" || status === "background") return [];\n', ""),
+    ("request-by-address", "request-replaced", "model.ts",
+     "      if (client.requestBindings.get(key) !== conv.generation) continue;\n", ""),
+    ("any-executor-generation", "request-replaced", "model.ts",
+     "      if (r.generation !== newest || r.attention.state", "      if (r.attention.state"),
+    ("revoke-keeps-decision", "request-revoke", "../../mc-roster/src/projection.ts",
+     "    this.executorDecisions.clear();\n    this.selectedNode = null;\n", "    this.selectedNode = null;\n"),
+    ("viewer-gets-actions", "request-viewer", "model.ts",
+     'kind: client.viewer ? "waiting" : "answer",', 'kind: "answer",'),
+    ("coverage-ignores-unread", "request-coverage", "model.ts",
+     "  return { complete: unread.length === 0, unread };", "  return { complete: true, unread };"),
+    ("request-card-remount", "request-heartbeat-focus", "app.tsx",
+     "<RequestCards client={client}", "<RequestCards key={Date.now()} client={client}"),
 ]
 
 
@@ -951,9 +1360,67 @@ def screenshots(p, args, assets, out: Path):
             page.screenshot(path=str(path))
             print(f"screenshot {path}", flush=True)
             context.close()
+        request_screenshots(browser, origin, fx, viewport, label, out)
     finally:
         browser.close()
         server.shutdown()
+
+
+def request_screenshots(browser, origin, fx, viewport, label, out: Path):
+    """Slice 2: the request card in its states, light and dark (the extra states in light only)."""
+    def shot(name, scheme, setup, act=None, hash_=conv_hash(WS1, LEAD)):
+        fx.reset()
+        setup()
+        run = Run(browser, origin, fx, viewport)
+        context, page = run.page(hash_, context=browser.new_context(viewport=viewport, color_scheme=scheme))
+        page.locator("[data-request]").first.wait_for(timeout=8000)
+        if act:
+            act(page)
+        page.wait_for_timeout(700)
+        path = out / f"slice2-{label}-{scheme}-{name}.png"
+        page.screenshot(path=str(path))
+        print(f"screenshot {path}", flush=True)
+        context.close()
+
+    def decidable():
+        fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), push=False)
+
+    def held():
+        decidable()
+        fx.decide_mode = "hold"
+
+    def approve(page):
+        page.locator("[data-decide='approve']").click()
+        page.locator("[data-decide-status='committing']").wait_for(timeout=5000)
+
+    def settle(page):
+        approve(page)
+        fx.release()
+        page.locator("[data-decide-status='admitted']").wait_for(timeout=5000)
+
+    def refused():
+        decidable()
+        fx.decide_mode = "refuse:target_changed"
+
+    def refuse(page):
+        page.locator("[data-decide='approve']").click()
+        page.locator("[data-decide-status='refused']").wait_for(timeout=5000)
+
+    def viewer():
+        fx.viewer = True
+        fx.activity[LEAD] = {**act("blocked", NOW - 30), "block": "permission"}
+        fx.attention = [{"id": "att-1", "kind": "blocked_permission", "node": WS1, "endpoint": LEAD,
+                         "since": NOW - 30, "detail": {"delivery": "live"}}]
+
+    for scheme in ("light", "dark"):
+        shot("decide", scheme, decidable)
+        shot("sent-not-settled", scheme, held, approve)
+        shot("receipt", scheme, held, settle)
+    shot("refused-target-changed", "light", refused, refuse)
+    shot("answer-in-session", "light", lambda: fx.set_approval(BOX, "build-session", 3, BUILD, approval(ref=None), push=False),
+         hash_=conv_hash(BOX, BUILD))
+    shot("expired", "light", lambda: fx.set_approval(WS1, "lead-session", 1, LEAD, approval(expires=NOW - 60), push=False))
+    shot("viewer", "light", viewer)
 
 
 def build_mutant(name, fname, find, replace, workdir: Path) -> Path:
