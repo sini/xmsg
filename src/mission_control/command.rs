@@ -27,12 +27,15 @@ const _: () = assert!(std::mem::size_of::<UnattestedSubmitter>() == 0);
 struct DecideReview {
     approval: FrozenApproval,
     tool_label: String,
+    /// Computed from the live pending, never from the view, so the echo describes the approval frozen.
+    action: Option<crate::approval_action::ActionSummary>,
     option_available: bool,
 }
 
 impl DecideReview {
     fn local(pending: executor_wire::NativePendingView, choice: DecideChoice) -> Self {
         let tool_label = pending.tool_label().to_owned();
+        let action = pending.action();
         let option_id = match choice {
             DecideChoice::Approve => pending
                 .options
@@ -49,6 +52,7 @@ impl DecideReview {
         };
         Self {
             tool_label,
+            action,
             option_available: option_id.is_some(),
             approval: FrozenApproval {
                 approval_id: pending.approval_id,
@@ -74,6 +78,9 @@ impl DecideReview {
         };
         Self {
             tool_label: pending.tool_label,
+            action: pending
+                .action
+                .and_then(crate::approval_action::ActionSummary::revalidated),
             option_available: option_id.is_some(),
             approval: FrozenApproval {
                 approval_id: pending.approval_id,
@@ -734,7 +741,12 @@ impl Commands {
                 if backend == ExecutorBackend::Tmux {
                     presentation["params"] = json!([{"name":"mode","value":"graceful"}]);
                 }
-                presentation["attention"] = json!(row.attention);
+                // The stop review is not an approval review: it never carries the action summary.
+                let mut attention = row.attention.clone();
+                if let Some(approval) = attention.pending_approval.as_mut() {
+                    approval.action = None;
+                }
+                presentation["attention"] = json!(attention);
             }
             (
                 ExecutorSelector::Turn {
@@ -1854,6 +1866,15 @@ impl Issuer {
                         };
                         let tool_label = decide.params.tool_label.clone();
                         let shown_expires_at = decide.params.expires_at;
+                        let mut params = vec![
+                            json!({"name":"decision","value":decision_str}),
+                            json!({"name":"tool_label","value":tool_label}),
+                            json!({"name":"expires_at","value":shown_expires_at}),
+                            json!({"name":"approval_ref","value":pending.approval.approval_id}),
+                        ];
+                        if let Some(action) = &pending.action {
+                            params.push(json!({"name":"action","value":action}));
+                        }
                         let frozen = FrozenDecide {
                             approval: pending.approval,
                             request: decide,
@@ -1862,11 +1883,7 @@ impl Issuer {
                         let presentation = json!({
                             "verb":"decide","node":target_node,
                             "selector":target_selector,
-                            "params":[
-                                {"name":"decision","value":decision_str},
-                                {"name":"tool_label","value":tool_label},
-                                {"name":"expires_at","value":shown_expires_at}
-                            ]
+                            "params":params
                         });
                         (StoredCommandRequest::Decide(frozen), presentation)
                     }
@@ -6862,6 +6879,113 @@ pub(super) mod tests {
         }
     }
 
+    /// The client's presentation check (`receiveExecutor`): the echoed `approval_ref` equals the
+    /// card's, and the echoed `action` equals what the card showed (absent equals absent).
+    fn client_commits(prepared: &Reply, approval_ref: &str, shown_action: &Value) -> bool {
+        let params = prepared.body["presentation"]["params"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let param = |name: &str| {
+            params
+                .iter()
+                .find(|param| param["name"] == name)
+                .map_or(Value::Null, |param| param["value"].clone())
+        };
+        param("approval_ref") == json!(approval_ref) && param("action") == *shown_action
+    }
+
+    /// C7a: prepare echoes `approval_ref` and an `action` computed from the live pending.
+    #[tokio::test]
+    async fn c7a_prepare_echoes_approval_ref_and_the_live_action() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_approval_channel("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let owner = owner.record;
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let live = |raw: Value| {
+            json!({
+                "approval_id": "appr-u5-1",
+                "binding": { "identity": { "session_id": "session-1", "generation": 1 } },
+                "turn_id": "turn-1",
+                "operation_digest": "a".repeat(64),
+                "policy_revision": 1,
+                "expires_at": exp,
+                "options": [
+                    { "option_id": "opt-allow", "kind": "allow_once", "name": "Allow once" },
+                    { "option_id": "opt-deny", "kind": "reject_once", "name": "Deny once" }
+                ],
+                "raw": raw,
+            })
+        };
+        let curl = json!({"subject":"curl","more":2});
+        let mut id = 7300_u128;
+        let mut prepare_now = || {
+            id += 1;
+            prepare(
+                &issuer,
+                &owner,
+                "ws",
+                decide_req(id, now_ms(), "laptop-a", "approve", exp),
+            )
+            .unwrap()
+        };
+        // A live request with no summary echoes approval_ref and no action.
+        let prepared = prepare_now();
+        assert!(
+            client_commits(&prepared, "appr-u5-1", &Value::Null),
+            "{}",
+            prepared.body["presentation"]
+        );
+        *fake.pending_override.lock().unwrap() = Some(live(json!({
+            "toolCall": {"kind":"execute","title":"t","rawInput":{"command":"curl -sS https://h.example/x"}}
+        })));
+        // S1: the card matches the live request; a stale view row for another approval exists.
+        let view_row = |approval_ref: &str, action: Value| {
+            let now = crate::storage::now_epoch_secs();
+            serde_json::from_value::<ExecutorView>(json!({
+                "node":"laptop-a","delivery":"live","observed_at":now*1000,
+                "available":{"state":"ok"},"truncated":false,"templates":[],
+                "sessions":[{
+                    "session_id":"session-1","generation":1,"team_id":"t","harness":"claude",
+                    "repo_identity":"r","base_revision":"a".repeat(40),"state":"awaiting_approval",
+                    "ready":true,"address":null,"observed_at":now*1000,
+                    "attention":{"state":"awaiting_approval","stop_reason":null,"not_supported":[],
+                        "refused_permissions":0,
+                        "pending_approval":{"tool_label":"execute","expires_at":exp,
+                            "approval_ref":approval_ref,"action":action}},
+                }],
+            }))
+            .unwrap()
+        };
+        issuer.commands.executor_view.lock().unwrap().insert(
+            "laptop-a".into(),
+            view_row("appr-old", json!({"subject":"ls","more":0})),
+        );
+        let prepared = prepare_now();
+        assert!(
+            client_commits(&prepared, "appr-u5-1", &curl),
+            "{}",
+            prepared.body["presentation"]
+        );
+        // S2: the view lags for the same approval; a card built from it must not commit.
+        issuer.commands.executor_view.lock().unwrap().insert(
+            "laptop-a".into(),
+            view_row("appr-u5-1", json!({"subject":"ls","more":0})),
+        );
+        let prepared = prepare_now();
+        assert!(!client_commits(
+            &prepared,
+            "appr-u5-1",
+            &json!({"subject":"ls","more":0})
+        ));
+        assert!(client_commits(&prepared, "appr-u5-1", &curl));
+    }
+
     #[tokio::test]
     async fn u5_owner_browser_decides_through_executor_approval_channel() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
@@ -6886,7 +7010,12 @@ pub(super) mod tests {
         )
         .unwrap();
         let serialized_prepared = serde_json::to_string(&prepared.body).unwrap();
-        assert!(!serialized_prepared.contains("appr-u5-1"));
+        // The approval_ref the request named is echoed back for the client's check; nothing else of the pending.
+        assert_eq!(
+            prepared.body["presentation"]["params"][3],
+            json!({"name":"approval_ref","value":"appr-u5-1"})
+        );
+        assert_eq!(serialized_prepared.matches("appr-u5-1").count(), 1);
         assert!(!serialized_prepared.contains("opt-allow"));
         assert!(!serialized_prepared.contains("should-never-reach-browser"));
         assert!(!serialized_prepared.contains(&"a".repeat(64)));

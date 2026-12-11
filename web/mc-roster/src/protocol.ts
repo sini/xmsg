@@ -438,10 +438,17 @@ export type ExecutorAvailability =
   | { state: "unreachable" }
   | { state: "refused"; code: string };
 
+export interface ExecutorPendingAction {
+  subject?: string;
+  more: number;
+  withheld?: boolean;
+}
+
 export interface ExecutorPendingApproval {
   tool_label: string;
   expires_at: number;
   approval_ref?: string;
+  action?: ExecutorPendingAction;
 }
 
 export interface ExecutorAttentionBlock {
@@ -1155,7 +1162,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       const pa = asObject(
         att.pending_approval,
         "executor.session.attention.pending_approval",
-        new Set(["tool_label", "expires_at", "approval_ref"]),
+        new Set(["tool_label", "expires_at", "approval_ref", "action"]),
       );
       attention.pending_approval = {
         tool_label: asString(pa.tool_label, "executor.session.attention.pending_approval.tool_label"),
@@ -1164,6 +1171,15 @@ function decodeExecutorView(raw: unknown): ExecutorView {
           ? { approval_ref: asString(pa.approval_ref, "executor.session.attention.pending_approval.approval_ref") }
           : {}),
       };
+      if (pa.action !== undefined && pa.action !== null) {
+        const ctx = "executor.session.attention.pending_approval.action";
+        const act = asObject(pa.action, ctx, new Set(["subject", "more", "withheld"]));
+        attention.pending_approval.action = {
+          more: asInt(act.more, `${ctx}.more`, 0, 999),
+          ...(act.subject !== undefined ? { subject: asString(act.subject, `${ctx}.subject`) } : {}),
+          ...(act.withheld !== undefined ? { withheld: asBool(act.withheld, `${ctx}.withheld`) } : {}),
+        };
+      }
     }
     if (att.blocked !== undefined && att.blocked !== null) {
       const blocked = asObject(

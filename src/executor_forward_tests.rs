@@ -1225,6 +1225,39 @@ async fn remote_approval_review_refuses_before_connecting() {
 }
 
 #[tokio::test]
+async fn remote_approval_review_carries_the_action_computed_on_the_node() {
+    let (node, _dir, listener) = approval_node();
+    let expires = chrono::Utc::now().timestamp() + 60;
+    let mut pending = pending_approval(expires);
+    pending["result"]["raw"] = json!({"toolCall":{"kind":"execute","title":"private-title",
+        "rawInput":{"command":"curl -H private-header https://h.example/"}}});
+    let mut withheld = pending.clone();
+    withheld["result"]["raw"] = json!({"toolCall":{"kind":"fetch",
+        "rawInput":{"url":"https://ghp_private.example/"}}});
+    let handoff = std::thread::spawn(move || {
+        [
+            reply_to_approval_call(&listener, &pending),
+            reply_to_approval_call(&listener, &withheld),
+        ]
+    });
+    let body = approval_review();
+    let response = post(&node.fed, &node.router, &body).await;
+    assert_eq!(
+        response["reply"]["result"]["action"],
+        json!({"subject":"curl","more":3}),
+        "{response}"
+    );
+    let response = post(&node.fed, &node.router, &body).await;
+    assert_eq!(
+        response["reply"]["result"]["action"],
+        json!({"more":0,"withheld":true}),
+        "{response}"
+    );
+    assert!(!response.to_string().contains("private"));
+    handoff.join().unwrap();
+}
+
+#[tokio::test]
 async fn remote_approval_review_projects_only_safe_fields_and_checks_binding() {
     let (node, _dir, listener) = approval_node();
     let expires = chrono::Utc::now().timestamp() + 60;

@@ -1342,6 +1342,9 @@ pub struct PendingApprovalSummary {
     pub expires_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_ref: Option<String>,
+    /// One allowlisted token from a fixed position of the request, never free text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<xmsg::approval_action::ActionSummary>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

@@ -785,6 +785,14 @@ Mission Control reads every `forwarded: false` code other than
 commands, remote Decide and approval review alike, and never as
 `effect_unknown`.
 
+<Status id="mission-control.approval-action" /> The node's `approval_review`
+result also carries an optional `action`, the
+[sanitized action summary](/reference/executor-contracts/#pending-approval-action)
+computed on the node from the live pending request; Mission Control
+re-applies the subject rule to it. Mission Control's reader is strict, so
+every Mission Control that reviews a node's approvals upgrades before that
+node's executor forward.
+
 ## Harness transcript transport
 
 An authenticated collector can post a bounded JSON request to
