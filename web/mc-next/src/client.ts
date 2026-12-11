@@ -485,7 +485,10 @@ export class Client {
       this.decideById.delete(msg.re);
       const p = msg.presentation;
       const param = (name: string) => p.params.find((e) => e.name === name)?.value;
-      const mismatch = msg.request_id !== d.requestId || p.verb !== "decide" || p.node !== d.target.node ||
+      // The server's decide presentation names no approval_ref (it keeps the reference out of the
+      // prepared reply), so the commit could not be tied to the approval shown: hand off instead.
+      const unverifiable = param("approval_ref") === undefined;
+      const mismatch = unverifiable || msg.request_id !== d.requestId || p.verb !== "decide" || p.node !== d.target.node ||
           p.selector.session_id !== d.target.session || p.selector.generation !== d.target.generation ||
           param("decision") !== d.choice || param("approval_ref") !== d.target.approvalRef ||
           param("tool_label") !== d.target.toolLabel || param("expires_at") !== d.target.expiresAt;
@@ -495,7 +498,7 @@ export class Client {
       if (mismatch || changed) {
         this.decideByRequest.delete(d.requestId);
         this.store.executorDecisions.set(d.key, { state: "refused", choice: d.choice,
-          code: mismatch ? "local_mismatch" : "local_changed", requestId: d.requestId });
+          code: unverifiable ? "local_unverifiable" : mismatch ? "local_mismatch" : "local_changed", requestId: d.requestId });
       } else {
         // Prepared is not settlement: the decision is only sent; the receipt says what happened.
         const id = this.nextId++;

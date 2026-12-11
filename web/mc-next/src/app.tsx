@@ -14,7 +14,7 @@ import { type Client, type FetchJob, decisionBusy } from "./client.ts";
 import {
   type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
   listConversations, loadPlace, parseHash, partition, purgeObsolete, recallLast, rememberLast, requestCoverage,
-  requestsFor, rowText, rowsFor, savePlace, waitsOnPerson,
+  requestsFor, requestsHref, rowText, rowsFor, savePlace, waitsOnPerson,
 } from "./model.ts";
 
 const CODE_WORDS: Record<string, string> = {
@@ -421,6 +421,7 @@ const REFUSALS: Record<string, string> = {
 
 /** Checks made here before commit; nothing was committed when one fails. */
 const NOT_SENT: Record<string, string> = {
+  local_unverifiable: "the server's prepared decision does not name the approval, so Mission Control cannot tie it to this one",
   local_mismatch: "the server prepared something other than what you chose (session, approval, tool or expiry)",
   local_changed: "the request changed before your decision was committed (replaced, answered, changed or expired)",
 };
@@ -498,6 +499,12 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
       ) : null}
       {state ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status">
         {decisionText(state.state, state.choice, state.code, client.wasReconciled(state.requestId))}</p> : null}
+      {state?.code === "local_unverifiable" && d ? (
+        <p class="mc-req-note" data-handoff>
+          <a href={requestsHref(d.node, d.session, d.generation)} target="_blank" rel="noopener" data-decide-in-requests>Decide in Requests</a>
+          {" "}or answer in the session.
+        </p>
+      ) : null}
       {req.kind === "handoff" ? (
         <p class="mc-req-note" data-handoff>
           {NO_SUMMARY} <a href={req.href} target="_blank" rel="noopener" data-decide-in-requests>Decide in Requests</a>
