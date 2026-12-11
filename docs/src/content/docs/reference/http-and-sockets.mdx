@@ -306,8 +306,12 @@ reads add no arrival event. Like the other journal events, arrival is best-effor
 observation: a full or unavailable sidecar cannot change inbox delivery success.
 
 Endpoint references stay absent when their node cannot be established. The
-`body_availability` hint describes capture time: original send bodies are not
-retained, and a retained reply at capture time is no promise that it still exists.
+`body_availability` hint describes what the node observed when recording the
+event. A send is `retained_at_capture` when its body had been stored, and
+`not_recorded` when no stored body was present. For a local send, the first event
+can precede body capture, and a later recipient-resolution or outcome event can
+report the retained body. Replies continue to be marked `retained_at_capture`.
+Retention can remove the body before a client fetches it.
 
 ---
 
