@@ -263,9 +263,9 @@ export function parseHash(hash: string): string | null {
 }
 
 /**
- * A request waiting on a person, shown in its conversation.
- *   decide:  a verified approval decided inline (INLINE_DECIDE, and attested to this conversation's generation);
- *   handoff: a verified approval (live, unexpired, with an approval_ref): decide it in the current Requests view;
+ * A request shown in a conversation.
+ *   decide:  an approval decided inline (INLINE_DECIDE, and attested to this conversation's generation);
+ *   handoff: a live, unexpired executor request with a reference: open it in the current Requests view;
  *   answer:  waiting on a person, with no approval reference: answer it in the session;
  *   expired: the executor's approval window passed; not decidable, and not counted;
  *   waiting: an observer sees that someone is waiting, with no action.
@@ -286,8 +286,8 @@ export interface PendingRequest {
 
 /**
  * The requests in one conversation. Background, lost-contact, ended and unreported sessions have
- * none: what they report is not a live wait. An executor approval shows only under the generation it
- * was first seen with, and only its executor's newest generation at that address counts.
+ * none: what they report is not a live wait. Executor requests are matched by the session's address
+ * only, so each is marked unattested unless attestedGeneration ties it to this generation.
  */
 export function requestsFor(client: Client, conv: Conversation, serverNow: number): PendingRequest[] {
   const status = conv.status.status;
@@ -313,7 +313,7 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
       const action = pa?.action;
       const expiresAt = pa ? pa.expires_at * 1000 : undefined;
       const attested = attestedGeneration(r, entry) === conv.generation;
-      if (expiresAt !== undefined && expiresAt <= serverNow) out.push({ key, kind: "expired", what, expiresAt, action });
+      if (expiresAt !== undefined && expiresAt <= serverNow) out.push({ key, kind: "expired", what, expiresAt, action, unattested: !attested });
       else if (!pa?.approval_ref) out.push({ key, kind: "answer", what, expiresAt, action, unattested: !attested });
       else if (INLINE_DECIDE && attested && client.has("commands") && view.commands?.includes("decide")) {
         out.push({ key, kind: "decide", what, expiresAt, action, decide: {
@@ -351,7 +351,13 @@ export function actionText(action: ExecutorPendingAction | undefined): string | 
 
 /** True when a request in the list is live and waiting on a person (an expired one is not). */
 export function waitsOnPerson(requests: PendingRequest[]): boolean {
-  return requests.some((r) => r.kind !== "expired");
+  // An address-only match shows a live request at this address; it does not prove this conversation needs you.
+  return requests.some((r) => r.kind !== "expired" && !r.unattested);
+}
+
+/** True when a live request matched this conversation by its address only. */
+export function requestAtAddress(requests: PendingRequest[]): boolean {
+  return requests.some((r) => r.kind !== "expired" && r.unattested === true);
 }
 
 /**

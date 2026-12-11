@@ -86,17 +86,6 @@ export class Client {
    * so history and replayed rows stay unbound.
    */
   readonly bindings = new Map<string, Map<string, number>>();
-  /**
-   * The conversation generation each pending approval was first seen under, by decision key. An
-   * approval belongs to the generation its endpoint reported when this tab first saw it, so a
-   * replacement (a new generation at the same address) never inherits it.
-   */
-  /**
-   * `live` is true only when this tab saw the approval arrive (an executor event) while its endpoint
-   * reported that generation. An approval first read from a snapshot is unattested: a fresh tab
-   * cannot tell an old approval from a replacement's at the same address, so it only hands off.
-   */
-
   /** Executor subscriptions on this connection, by node; and subscribe ids awaiting an answer. */
   private executorSubs = new Map<string, string>();
   private pendingSubs = new Map<number, string>();

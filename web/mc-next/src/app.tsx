@@ -13,7 +13,7 @@ import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, decisionBusy } from "./client.ts";
 import {
   type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
-  listConversations, loadPlace, parseHash, partition, purgeObsolete, recallLast, rememberLast, requestCoverage,
+  listConversations, loadPlace, requestAtAddress, parseHash, partition, purgeObsolete, recallLast, rememberLast, requestCoverage,
   actionText, requestsFor, requestsHref, rowText, rowsFor, savePlace, waitsOnPerson,
 } from "./model.ts";
 
@@ -70,13 +70,22 @@ function SessionStatus({ client, node, id }: { client: Client; node: string; id:
   );
 }
 
-function RequestSummary({ client, waiting }: { client: Client; waiting: number }) {
+function RequestSummary({ client, waiting, atAddress }: { client: Client; waiting: number; atAddress: number }) {
   const { complete, unread } = requestCoverage(client);
   const who = client.viewer ? "waiting on a person" : waiting === 1 ? "needs you" : "need you";
+  const at = atAddress ? `${atAddress} with a request at this address (not verified as needing you)` : "";
   if (waiting > 0) {
     return (
       <p class="mc-req-summary" data-requests="waiting">
-        {waiting} session{waiting === 1 ? "" : "s"} {who}{complete ? "" : " · not every host was read"}
+        {waiting} session{waiting === 1 ? "" : "s"} {who}{at ? ` · ${at}` : ""}{complete ? "" : " · not every host was read"}
+      </p>
+    );
+  }
+  if (atAddress > 0) {
+    return (
+      <p class="mc-req-summary" data-requests="at-address">
+        No verified requests · {atAddress} session{atAddress === 1 ? "" : "s"} with a request at this address
+        {complete ? "" : " · not every host was read"}
       </p>
     );
   }
@@ -89,8 +98,8 @@ function RequestSummary({ client, waiting }: { client: Client; waiting: number }
   );
 }
 
-function Picker({ client, conversations, waiting, selected, host, onHost }: {
-  client: Client; conversations: Conversation[]; waiting: Set<string>; selected: string | null; host: string;
+function Picker({ client, conversations, waiting, atAddress, selected, host, onHost }: {
+  client: Client; conversations: Conversation[]; waiting: Set<string>; atAddress: Set<string>; selected: string | null; host: string;
   onHost: (h: string) => void;
 }) {
   const hosts = [...new Map(conversations.map((c) => [hostGroup(c.node).key, hostGroup(c.node).label])).entries()]
@@ -98,7 +107,7 @@ function Picker({ client, conversations, waiting, selected, host, onHost }: {
   const shown = conversations.filter((c) => host === "" || hostGroup(c.node).key === host);
   return (
     <nav class="mc-picker" aria-label="Sessions">
-      <RequestSummary client={client} waiting={waiting.size} />
+      <RequestSummary client={client} waiting={waiting.size} atAddress={atAddress.size} />
       <label class="mc-host">
         <span>Host</span>
         <select data-host-select value={host} onChange={(e) => onHost((e.currentTarget as HTMLSelectElement).value)}>
@@ -115,7 +124,7 @@ function Picker({ client, conversations, waiting, selected, host, onHost }: {
               <span class="mc-session-name">{c.name}</span>
               {waiting.has(c.key)
                 ? <span class="mc-needs" data-needs-you>{client.viewer ? "waiting" : "needs you"}</span>
-                : null}
+                : atAddress.has(c.key) ? <span class="mc-at-address" data-at-address>request at this address</span> : null}
               <span class="mc-session-sub">{c.harness} · {c.host}</span>
             </a>
           </li>
@@ -478,8 +487,9 @@ class RequestCards extends Component<CardsProps> {
 }
 
 function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
-  const head = { decide: "Needs your decision", handoff: "Needs your decision", answer: "Still open", expired: "Expired",
-    waiting: "Waiting on a person" }[req.kind];
+  const head = req.unattested && req.kind !== "expired" ? "Request at this address"
+    : { decide: "Needs your decision", handoff: "Needs your decision", answer: "Still open", expired: "Expired",
+      waiting: "Waiting on a person" }[req.kind];
   const d = req.decide;
   const state = d ? client.store.executorDecisions.get(decisionKey(d.node, d.session, d.generation, d.approvalRef)) : undefined;
   const busy = decisionBusy(state?.state);
@@ -506,13 +516,13 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
         {decisionText(state.state, state.choice, state.code, client.wasReconciled(state.requestId))}</p> : null}
       {state?.code === "local_unverifiable" && d ? (
         <p class="mc-req-note" data-handoff>
-          <a href={requestsHref(d.node, d.session, d.generation)} target="_blank" rel="noopener" data-decide-in-requests>Decide in Requests</a>
+          <a href={requestsHref(d.node, d.session, d.generation)} target="_blank" rel="noopener" data-open-in-requests>Open in Requests</a>
           {" "}or answer in the session.
         </p>
       ) : null}
       {req.kind === "handoff" ? (
         <p class="mc-req-note" data-handoff>
-          <a href={req.href} target="_blank" rel="noopener" data-decide-in-requests>Decide in Requests</a>
+          <a href={req.href} target="_blank" rel="noopener" data-open-in-requests>Open in Requests</a>
           {" "}or answer in the session.
         </p>
       ) : null}
@@ -679,7 +689,9 @@ export function App({ client }: { client: Client }) {
   }
   const selected = route ? all.find((c) => c.key === route) ?? null : null;
   const serverNow = store.nowServerMs(Date.now());
-  const waiting = new Set(all.filter((c) => waitsOnPerson(requestsFor(client, c, serverNow))).map((c) => c.key));
+  const requests = new Map(all.map((c) => [c.key, requestsFor(client, c, serverNow)]));
+  const waiting = new Set(all.filter((c) => waitsOnPerson(requests.get(c.key)!)).map((c) => c.key));
+  const atAddress = new Set(all.filter((c) => !waiting.has(c.key) && requestAtAddress(requests.get(c.key)!)).map((c) => c.key));
   if (selected && selected.generation !== 0) rememberLast(selected.key);
 
   let main: ComponentChildren;
@@ -708,7 +720,7 @@ export function App({ client }: { client: Client }) {
         {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
       </header>
       <div class="mc-body">
-        <Picker client={client} conversations={all} waiting={waiting} selected={selected?.key ?? null} host={host} onHost={setHost} />
+        <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} selected={selected?.key ?? null} host={host} onHost={setHost} />
         <main class="mc-main">{main}</main>
       </div>
     </div>
