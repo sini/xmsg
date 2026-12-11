@@ -272,6 +272,11 @@ def check_grant_scoped_caches(browser, origin, page, state):
     start = readmit(4401, {"activity"})
     verdicts["a-4401"] = absent(body) and not reads_since(start)
 
+    # (a'') 4403 re-admitting the same capability names: the policy change may narrow what they reach.
+    read_body()
+    start = readmit(4403, {"activity"})
+    verdicts["a-4403-same"] = absent(body) and not reads_since(start)
+
     # (b) no navigation: a hello on the open connection granting less clears the caches.
     read_body()
     ws_send_text(state.ws_conns[-1], json.dumps({
