@@ -51,6 +51,15 @@ pub(super) fn signin_shell(community: &[(String, String)]) -> String {
     )
 }
 
+/// The preview client (`web/mc-next`), served at `/next/` behind the same sign-in as `/`.
+pub(super) fn next_shell(viewer: bool) -> String {
+    let (js, css) = (super::next_assets::JS_PATH, super::next_assets::CSS_PATH);
+    let role = if viewer { " data-viewer=\"true\"" } else { "" };
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Mission Control (preview)</title><link rel=\"stylesheet\" href=\"{css}\"><script defer src=\"{js}\"></script></head><body><div id=\"mc-next\"{role}></div></body></html>"
+    )
+}
+
 pub(super) fn no_data_shell() -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\"><a class=\"mc-btn\" href=\"/\">Open Mission Control</a></nav></header><p class=\"mc-muted\">Open Mission Control directly to view fleet state.</p></main></body></html>"
