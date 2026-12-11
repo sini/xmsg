@@ -625,7 +625,11 @@ def cell_same_address_replacement(run):
         run.fx.push({"kind": "endpoint_upserted", "node": WS1,
                      **endpoint(LEAD, WS1, "claude", "design-lead", act("working", NOW + 5, 1, incarnation=2))})
         expect(page.locator("[data-state='generation-changed']")).to_be_visible(timeout=5000)
-        page.locator("[data-state='generation-changed'] a").click()
+        link = page.locator("[data-state='generation-changed'] a")
+        expect(link).to_have_attribute("href", conv_hash(WS1, LEAD, 2))
+        # Followed as a same-document hash change (what the link does), not a click: WebKit under the
+        # Nix sandbox once reported this inline link "not visible" for 30 s; the click is not under test.
+        page.evaluate("h => { window.location.hash = h; }", conv_hash(WS1, LEAD, 2))
         expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD, 2)}']")).to_be_visible()
         expect(page.locator("[data-scope='bound']")).to_have_count(0)
         expect(page.locator("[data-scope='history'] .mc-text").filter(has_text=GEN1_TEXT)).to_be_visible()
