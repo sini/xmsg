@@ -1062,8 +1062,9 @@ def cell_return_exact_delayed(run):
     context, page = open_lead(run)
     try:
         stream = page.locator("[data-stream]")
-        target = page.locator(".mc-text").filter(has_text=send_text(4))
-        target.evaluate("el => el.scrollIntoView({ block: 'center' })")
+        target = page.locator("[data-item='msg:m-1:']")
+        target.evaluate("el => el.scrollIntoView({ block: 'start' })")
+        expect(target.locator("[data-text]")).to_be_visible(timeout=8000)
         wait_quiet(page, 600)
         probe = """el => { const top = el.getBoundingClientRect().top;
             const r = [...el.querySelectorAll('[data-item]')].find(x => x.getBoundingClientRect().bottom > top);
