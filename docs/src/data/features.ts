@@ -114,6 +114,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-12',
 		evidence: [{ path: 'src/observe/harness_live.rs', anchor: 'pub(crate) struct HistoryFence' }],
 	},
+	'mc.direct-projection-stream': {
+		id: 'mc.direct-projection-stream',
+		title: 'Direct node observation projection streaming',
+		owner: 'sini',
+		plannedSince: '2026-12-12',
+		evidence: [{ path: 'src/observe_collector.rs', anchor: 'async fn stream_source' }],
+	},
 	'service.hello-capabilities': {
 		id: 'service.hello-capabilities',
 		title: 'Registered service capability advertisement',
