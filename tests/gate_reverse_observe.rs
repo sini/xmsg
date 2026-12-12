@@ -8160,3 +8160,39 @@ async fn legacy_leaf_can_refuse_the_batch_as_one_control() {
     assert_eq!(answer.0, 501);
     assert_eq!(xmsg::observe_relay::test_hooks::pending(&f.state), 0);
 }
+
+#[tokio::test]
+async fn text_batch_above_legacy_push_cap_uses_its_own_ingress() {
+    let (f, address, _listener) = push_fixture(false).await;
+    let items: Vec<_> = (0..100)
+        .map(|i| {
+            json!({
+                "message_id": format!("m-{i:03}-{}", "x".repeat(240)),
+            })
+        })
+        .collect();
+    let query = json!({"v":2,"items":items}).to_string();
+    let raw = g538_body(
+        &f,
+        &f.hub,
+        xmsg::observe_relay::Kind::Texts,
+        &query,
+        Value::Null,
+    );
+    assert!(raw.len() > 8192 + 16 * 1024);
+    assert_eq!(send_push_raw(address, &f.hub, &f.leaf, &raw).await.0, 400);
+
+    let (status, bytes) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.uri("texts"),
+            query.into_bytes(),
+            &[],
+        )
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(page["node"], f.leaf.node);
+    assert_eq!(page["items"].as_array().unwrap().len(), 100);
+}

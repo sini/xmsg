@@ -20,7 +20,8 @@ pub struct Route {
 }
 
 const MAX_TEXT_CONTROL: usize = MAX_CONTROL + 2 * crate::observe_texts::REQUEST_BYTES;
-const MAX_PUSH_BODY: usize = MAX_TEXT_CONTROL + 16 * 1024;
+const MAX_PUSH_BODY: usize = MAX_CONTROL + 16 * 1024;
+const MAX_TEXT_PUSH_BODY: usize = MAX_TEXT_CONTROL + 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transport {
@@ -551,16 +552,28 @@ pub(crate) fn router(fs: Arc<FedState>) -> Router {
         )
         .route("/fed/v2/observe/relay/answer/{id}", post(answer))
         .route("/fed/v2/observe/relay/push", post(push))
+        .route("/fed/v2/observe/relay/push-texts", post(push_texts))
         .with_state(shared(&fs))
 }
 async fn push(State(state): State<Arc<RelayState>>, request: Request) -> Response {
-    match push_inner(state, request).await {
+    match push_inner(state, request, false).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
 
-async fn push_inner(state: Arc<RelayState>, request: Request) -> Result<Response, Failure> {
+async fn push_texts(State(state): State<Arc<RelayState>>, request: Request) -> Response {
+    match push_inner(state, request, true).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn push_inner(
+    state: Arc<RelayState>,
+    request: Request,
+    texts: bool,
+) -> Result<Response, Failure> {
     if request.uri().query().is_some() {
         return Err(Failure::Invalid);
     }
@@ -579,11 +592,19 @@ async fn push_inner(state: Arc<RelayState>, request: Request) -> Result<Response
     }
     let witness =
         PollWitness::from_authenticated_peer(&peer, &tls.config).map_err(|_| Failure::Denied)?;
-    let body = axum::body::to_bytes(request.into_body(), MAX_PUSH_BODY)
+    let maximum = if texts {
+        MAX_TEXT_PUSH_BODY
+    } else {
+        MAX_PUSH_BODY
+    };
+    let body = axum::body::to_bytes(request.into_body(), maximum)
         .await
         .map_err(|_| Failure::Invalid)?;
     let push: PushRequest = serde_json::from_slice(&body).map_err(|_| Failure::Invalid)?;
     let mut control = push.control;
+    if texts != (control.read == Kind::Texts) {
+        return Err(Failure::Invalid);
+    }
     if let Some(spki) = push.collector_spki {
         if let Some(existing) = &control.collector_spki {
             if !existing.eq_ignore_ascii_case(&spki) {
@@ -721,7 +742,13 @@ async fn push_dispatch(
         executor,
     };
     let req_body = serde_json::to_vec(&push).map_err(|_| Failure::Invalid)?;
-    if req_body.len() > MAX_PUSH_BODY {
+    let texts = binding.control.read == Kind::Texts;
+    let maximum = if texts {
+        MAX_TEXT_PUSH_BODY
+    } else {
+        MAX_PUSH_BODY
+    };
+    if req_body.len() > maximum {
         return Err(Failure::Invalid);
     }
     let target_entry = binding
@@ -767,7 +794,12 @@ async fn push_dispatch(
             }
         }
         let _connection = Abort(connection);
-        let request = hyper::Request::post("/fed/v2/observe/relay/push")
+        let route = if texts {
+            "/fed/v2/observe/relay/push-texts"
+        } else {
+            "/fed/v2/observe/relay/push"
+        };
+        let request = hyper::Request::post(route)
             .header("host", &target_entry.name)
             .header("content-type", "application/json")
             .body(http_body_util::Full::new(bytes::Bytes::from(req_body)))
