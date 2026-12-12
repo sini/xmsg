@@ -1044,7 +1044,7 @@ def cell_return_exact_delayed(run):
             return [r.dataset.item, Math.round(r.getBoundingClientRect().top - top)]; }"""
         place = stream.evaluate(probe)
         page.close()
-        run.fx.delay = {"m-1": 0.6, "m-0": 2.0}
+        run.fx.delay = {"m-1": 1.5, "m-0": 3.0}
         _, again = run.page(context=context)
         expect(again.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
         expect(again.locator(".mc-text").filter(has_text=send_text(4))).to_be_visible(timeout=8000)
