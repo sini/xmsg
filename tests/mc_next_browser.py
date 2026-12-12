@@ -199,6 +199,7 @@ class Fixture:
 
     def reset(self):
         self.conns = []
+        self.closed_conns = []
         self.frames = []
         self.seq = 100
         self.rev = 1
@@ -248,7 +249,7 @@ class Fixture:
         if self.viewer:
             return base
         return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
-                + (["harness_live"] if self.harness_live else [])
+                + (["harness_live_lane"] if self.harness_live else [])
                 + (["text_batch"] if self.batch and self.bodies else []) + (
             ["send"] if self.send_cap else []))
 
@@ -391,8 +392,10 @@ class Fixture:
     def reply(self, conn, msg):
         t = msg.get("type")
         if t == "hello":
+            offered = msg.get("capabilities")
+            caps = (["harness_live"] if self.harness_live else []) if offered == ["harness_live"] else self.caps()
             ws_send_text(conn, json.dumps({
-                "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": self.caps(),
+                "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": caps,
                 "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser"},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
@@ -632,6 +635,10 @@ def make_handler(fx: Fixture):
                             fx.reply(conn, msg)
                 except OSError:
                     pass
+                finally:
+                    with fx.cond:
+                        fx.closed_conns.append(conn)
+                        fx.cond.notify_all()
                 return
             if path == "/next/":
                 self._send(200, "text/html; charset=utf-8", fx.shell())
@@ -1358,6 +1365,7 @@ def cell_transcript_live(run):
         assert not frames_of(run.fx, "harness_transcript")
 
         ws_send_close(run.fx.conns[-1], 1011, "source disconnected")
+        expect(pane.locator("[data-live-transcript-state='reconnecting']")).to_contain_text("Live unavailable, resuming")
         second = wait_live_open(run.fx, 2)
         assert second["query"]["checkpoint"] == {"incarnation": first_epoch, "offset": 5}, second
         live_frame(run.fx, second, first_epoch, [(5, "Live text"), (6, "Replayed text")], 6)
@@ -1415,7 +1423,7 @@ def cell_transcript_live_follow(run):
         context.close()
 
 
-def cell_transcript_live_revoked(run):
+def exercise_transcript_lane_revocation(run, lane):
     run.fx.harness_live = True
     context, page = run.page(conv_hash(BOX, BUILD))
     try:
@@ -1423,15 +1431,27 @@ def cell_transcript_live_revoked(run):
         request = wait_live_open(run.fx, 1)
         live_frame(run.fx, request, "01J00000000000000000000001", [(4, "Protected live text")], 4, snapshot=True)
         expect(page.get_by_text("Protected live text")).to_have_count(1)
+        assert len(run.fx.conns) == 2
+        lanes = tuple(run.fx.conns)
         run.fx.refuse_upgrade = True
-        ws_send_text(run.fx.conns[-1], json.dumps({
+        ws_send_text(lanes[lane], json.dumps({
             "v": 1, "type": "error", "code": "revoked", "fatal": True
         }))
         expect(page.get_by_text("Protected live text")).to_have_count(0)
         expect(page.locator("[data-state='revoked']")).to_be_visible()
         assert len(frames_of(run.fx, "harness_live")) == 1
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: all(conn in run.fx.closed_conns for conn in lanes), timeout=5)
     finally:
         context.close()
+
+
+def cell_transcript_live_revoked(run):
+    exercise_transcript_lane_revocation(run, 1)
+
+
+def cell_transcript_control_revoked(run):
+    exercise_transcript_lane_revocation(run, 0)
 
 
 def cell_transcript_live_legacy(run):
@@ -2285,6 +2305,7 @@ CELLS = {
     "transcript-live": cell_transcript_live,
     "transcript-live-follow": cell_transcript_live_follow,
     "transcript-live-revoked": cell_transcript_live_revoked,
+    "transcript-control-revoked": cell_transcript_control_revoked,
     "transcript-live-legacy": cell_transcript_live_legacy,
     "fold-reason-inline": cell_fold_reason_inline,
     "availability-words": cell_availability_words,
@@ -2337,8 +2358,9 @@ def build_edits(cell):
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ('live-only-revoke', 'transcript-live-revoked', 'client.ts', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          this.loseAuthority(msg.code);\n          return;', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          ws.close(1000, "transcript revoked");\n          return;'),
     ('live-omit-checkpoint', 'transcript-live', 'client.ts', 'query: { session, checkpoint: view.checkpoint ?? null }', 'query: { session, checkpoint: null }'),
-    ('live-ignore-source', 'transcript-live', 'client.ts', '    if (f.node !== view.node || f.session !== view.session) return true;', '    if (false) return true;'),
+    ('live-ignore-source', 'transcript-live', 'client.ts', '    if (f.node !== view.node || f.session !== view.session) return;', '    if (false) return;'),
     ('live-reapply-replay', 'transcript-live', 'client.ts', 'const fresh = previous ? p.rows.filter((row) => row.offset > previous.offset) : p.rows;', 'const fresh = p.rows;'),
     ('live-follow-offscreen', 'transcript-live-follow', 'app.tsx', '    if (following.current) jump();', '    if (true) jump();'),
     ('legacy-auto-fallback', 'text-mixed-versions', 'model.ts', '    if (t.error === "unsupported") return { kind: "unsupported", job: { ...job, legacy: true } };', '    if (t.error === "unsupported") return { kind: "pending", job: { ...job, legacy: true } };'),

@@ -109,7 +109,7 @@ const UUID = /^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$/;
 export function harnessTarget(client: Client, c: Conversation, preferLive = true): { node: string; session: string; live: boolean } | string {
   if (client.viewer) return "Observers do not receive harness transcripts.";
   const d = c.entry.descriptor;
-  const live = preferLive && d.harness === "codex" && client.has("harness_live");
+  const live = preferLive && d.harness === "codex" && client.has("harness_live_lane");
   if (!live && !client.has("harness_transcript")) return "This sign-in has no harness transcript grant.";
   const session = d.id.endsWith(`@${c.node}`) ? d.id.slice(0, -(c.node.length + 1)) : "";
   if (d.kind !== "instance" || !["codex", "claude", "agy"].includes(d.harness) || !UUID.test(session)) {

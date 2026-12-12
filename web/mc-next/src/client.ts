@@ -164,6 +164,8 @@ export class Client {
   harness: HarnessView | null = null;
   harnessLive: HarnessLiveView | null = null;
   private harnessLiveTimer: number | undefined;
+  private harnessLiveSocket: WebSocket | null = null;
+  private harnessLiveAttempt = 0;
   private harnessLivePrincipal: string | undefined;
 
   constructor(readonly viewer: boolean) {}
@@ -350,6 +352,15 @@ export class Client {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
   }
 
+  private loseAuthority(reason: string): void {
+    const control = this.ws;
+    this.dropProtected(reason);
+    this.ws = null;
+    this.store.wsOpen = false;
+    control?.close(4000, "authority lost");
+    this.readmit();
+  }
+
   /** Clears everything the grant protected: rows, names, bodies and replies, and pending fetches. */
   private dropProtected(reason: string): void {
     this.halted = true;
@@ -443,7 +454,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_live", "message_body", "text_batch", "executor", "commands", "send"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_live_lane", "message_body", "text_batch", "executor", "commands", "send"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -467,13 +478,7 @@ export class Client {
         const msg = decodeServerMessage(ev.data, this.store.maxServerMessageBytes, !this.viewer && this.has("commands"));
         // Authority first: a lost grant answering an in-flight read is not a row error.
         if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
-          this.dropProtected(msg.code);
-          // This connection's admission is over: nothing more it sends applies, and only a fresh
-          // hello on a new connection re-enables the projection and reads.
-          this.ws = null;
-          this.store.wsOpen = false;
-          ws.close(4000, "authority lost");
-          this.readmit();
+          this.loseAuthority(msg.code);
           return;
         }
         if (msg.type === "hello") {
@@ -483,14 +488,13 @@ export class Client {
           return;
         }
         if (this.settleFetch(msg)) return;
-        if (this.settleHarnessLive(msg)) return;
         if (this.settleHarness(msg)) return;
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
-        if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript" || msg.type === "text_item" || msg.type === "text_batch_done") return;
+        if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript" || msg.type === "harness_live" || msg.type === "harness_live_end" || msg.type === "text_item" || msg.type === "text_batch_done") return;
         if (this.receiveSend(msg)) return;
         if (this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
-          if (this.harnessLivePrincipal !== msg.actor.principal || !msg.capabilities.includes("harness_live")) {
+          if (this.harnessLivePrincipal !== msg.actor.principal || !msg.capabilities.includes("harness_live_lane")) {
             this.closeHarnessLive();
           }
           this.harnessLivePrincipal = msg.actor.principal;
@@ -524,10 +528,6 @@ export class Client {
       this.store.wsOpen = false;
       this.inFlight = null;
       this.harness = null;
-      if (this.harnessLive?.request) {
-        this.harnessLive.request = undefined;
-        this.harnessLive.state = "reconnecting";
-      }
       this.batch = null;
       this.closeExecutors();
       this.closeSends();
@@ -913,18 +913,71 @@ export class Client {
   }
 
   watchHarnessLive(key: string, node: string, session: string): void {
-    if (!this.admitted || this.viewer || this.halted || !this.store.wsOpen || !this.has("harness_live")) return;
+    if (!this.admitted || this.viewer || this.halted || !this.store.wsOpen || !this.has("harness_live_lane")) return;
     if (this.harnessLive?.key !== key) {
       this.closeHarnessLive();
       this.harnessLive = { key, node, session, rows: [], state: "opening" };
     }
     const view = this.harnessLive!;
-    if (view.request || this.harnessLiveTimer !== undefined
+    if (this.harnessLiveSocket || this.harnessLiveTimer !== undefined
       || view.state === "gap" || view.state === "unsupported" || view.state === "error") return;
-    const id = this.nextId++;
-    view.request = { id, sub: `harness-${id}` };
-    this.send({ v: 1, type: "harness_live", id, sub: view.request.sub, node,
-      query: { session, checkpoint: view.checkpoint ?? null } });
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${window.location.host}/v1/mission-control/session`, "xmsg.mission-control.v1");
+    this.harnessLiveSocket = ws;
+    ws.addEventListener("open", () => {
+      if (this.harnessLiveSocket !== ws) return;
+      ws.send(JSON.stringify({
+        v: 1, type: "hello", id: this.nextId++, protocol: 1,
+        capabilities: ["harness_live"], require: ["harness_live"],
+      }));
+    });
+    ws.addEventListener("message", (event) => {
+      if (this.harnessLiveSocket !== ws || typeof event.data !== "string") return;
+      try {
+        const msg = decodeServerMessage(event.data, this.store.maxServerMessageBytes);
+        if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {
+          this.loseAuthority(msg.code);
+          return;
+        }
+        if (msg.type === "hello") {
+          if (msg.actor.principal !== this.harnessLivePrincipal) {
+            this.loseAuthority("policy_changed");
+            return;
+          }
+          if (!msg.capabilities.includes("harness_live") || view.request) {
+            ws.close(4000, "stream unavailable");
+            return;
+          }
+          const id = this.nextId++;
+          view.request = { id, sub: `harness-${id}` };
+          ws.send(JSON.stringify({ v: 1, type: "harness_live", id, sub: view.request.sub, node,
+            query: { session, checkpoint: view.checkpoint ?? null } }));
+        } else {
+          this.settleHarnessLive(ws, view, msg);
+        }
+      } catch {
+        ws.close(4000, "invalid live transcript frame");
+      }
+    });
+    ws.addEventListener("close", (event) => {
+      if (this.harnessLiveSocket !== ws) return;
+      this.harnessLiveSocket = null;
+      view.request = undefined;
+      if (event.code === 4401 || event.code === 4403) {
+        this.loseAuthority(event.code === 4401 ? "lease_expired" : "revoked");
+        return;
+      }
+      if (event.code === 4409) view.state = "unsupported";
+      if (view.state !== "gap" && view.state !== "unsupported" && view.state !== "error") {
+        view.state = "reconnecting";
+        const delay = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** this.harnessLiveAttempt++);
+        this.harnessLiveTimer = window.setTimeout(() => {
+          this.harnessLiveTimer = undefined;
+          if (this.harnessLive === view) this.watchHarnessLive(view.key, view.node, view.session);
+        }, delay);
+      }
+      this.emit("data");
+    });
     this.emit("data");
   }
 
@@ -933,10 +986,14 @@ export class Client {
     if (!view || (key !== undefined && view.key !== key)) return;
     if (this.harnessLiveTimer !== undefined) window.clearTimeout(this.harnessLiveTimer);
     this.harnessLiveTimer = undefined;
-    if (view.request && this.admitted) {
-      this.send({ v: 1, type: "unsubscribe", id: this.nextId++, sub: view.request.sub });
-    }
+    this.harnessLiveAttempt = 0;
+    const ws = this.harnessLiveSocket;
+    this.harnessLiveSocket = null;
     this.harnessLive = null;
+    if (ws?.readyState === WebSocket.OPEN && view.request) {
+      ws.send(JSON.stringify({ v: 1, type: "unsubscribe", id: this.nextId++, sub: view.request.sub }));
+    }
+    ws?.close(1000, "transcript closed");
   }
 
   restartHarnessLive(key: string, node: string, session: string): void {
@@ -944,37 +1001,27 @@ export class Client {
     this.watchHarnessLive(key, node, session);
   }
 
-  private settleHarnessLive(msg: ServerMessage): boolean {
-    const view = this.harnessLive;
-    const request = view?.request;
+  private settleHarnessLive(ws: WebSocket, view: HarnessLiveView, msg: ServerMessage): void {
+    const request = view.request;
     if (msg.type === "harness_live_end") {
-      if (view && request?.sub === msg.sub) {
-        view.request = undefined;
-        if (view.state !== "gap") {
-          view.state = "reconnecting";
-          this.harnessLiveTimer = window.setTimeout(() => {
-            this.harnessLiveTimer = undefined;
-            if (this.harnessLive === view) this.watchHarnessLive(view.key, view.node, view.session);
-          }, 1_000);
-        }
-        this.emit("data");
+      if (request?.sub === msg.sub) ws.close(1000, "stream ended");
+      return;
+    }
+    if (msg.type === "error" && request && msg.re === request.id) {
+      if (msg.code !== "rate_limited") {
+        view.rows = [];
+        view.checkpoint = undefined;
+        view.state = msg.code === "unsupported" ? "unsupported" : "error";
+        view.error = msg.code;
       }
-      return true;
-    }
-    if (msg.type === "error" && view && request && msg.re === request.id) {
-      view.request = undefined;
-      view.rows = [];
-      view.checkpoint = undefined;
-      view.state = msg.code === "unsupported" ? "unsupported" : "error";
-      view.error = msg.code;
+      ws.close(1000, "stream refused");
       this.emit("data");
-      return true;
+      return;
     }
-    if (msg.type !== "harness_live") return false;
-    if (!view || !request || msg.re !== request.id || msg.sub !== request.sub) return true;
-    if (view.state === "gap") return true;
+    if (msg.type !== "harness_live" || !request || msg.re !== request.id || msg.sub !== request.sub) return;
+    if (view.state === "gap") return;
     const f = msg.frame;
-    if (f.node !== view.node || f.session !== view.session) return true;
+    if (f.node !== view.node || f.session !== view.session) return;
     const p = f.page;
     const previous = view.checkpoint;
     const fresh = previous ? p.rows.filter((row) => row.offset > previous.offset) : p.rows;
@@ -985,16 +1032,15 @@ export class Client {
       view.state = "gap";
       view.rows = [];
       view.checkpoint = undefined;
-      this.send({ v: 1, type: "unsubscribe", id: this.nextId++, sub: request.sub });
-      view.request = undefined;
+      ws.close(1000, "resume gap");
     } else {
       view.rows = [...view.rows, ...fresh].slice(-LIVE_HARNESS_ROWS);
       view.checkpoint = { incarnation: p.incarnation, offset: f.snapshot ? p.watermark
         : fresh[fresh.length - 1]?.offset ?? previous?.offset ?? 0 };
       view.state = "live";
+      this.harnessLiveAttempt = 0;
     }
     this.emit("data");
-    return true;
   }
 
   requestHistory(before?: string): void {
