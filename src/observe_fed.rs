@@ -116,6 +116,7 @@ struct ExportState {
     fed: Arc<FedState>,
     slots: Arc<Semaphore>,
     harness_live_slots: Arc<Semaphore>,
+    event_stream_slots: Arc<Semaphore>,
     public_slots: Arc<PublicReadSlots>,
     #[cfg(any(test, feature = "test-hooks"))]
     controls: Arc<test_hooks::Controls>,
@@ -239,11 +240,13 @@ pub fn router(fed: Arc<FedState>) -> Router {
         controls: test_hooks::controls(&fed),
         slots: read_slots(&fed),
         harness_live_slots: Arc::new(Semaphore::new(4)),
+        event_stream_slots: Arc::new(Semaphore::new(MAX_READS)),
         public_slots: public_read_slots(&fed),
         fed,
     });
     Router::new()
         .route("/fed/v2/observe/events", get(events))
+        .route(crate::observe_event_stream::PATH, get(event_stream))
         .route("/fed/v2/observe/history", get(history))
         .route("/fed/v2/observe/snapshot", get(snapshot))
         .route("/fed/v2/observe/reply", get(reply))
@@ -894,6 +897,201 @@ async fn harness_transcript_inner(
             ("cache-control", "no-store"),
         ],
         body,
+    )
+        .into_response())
+}
+
+struct EventStream {
+    state: Arc<ExportState>,
+    admission: Admission,
+    requester: Arc<AuthenticatedPeer>,
+    observer: Arc<crate::observe::Observer>,
+    scope: Scope,
+    deadline: std::time::Instant,
+    _slot: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl EventStream {
+    fn current(&self) -> bool {
+        current(&self.state, &self.admission).is_ok()
+            && self
+                .state
+                .fed
+                .authorize_peer_op(
+                    &self.admission.peers,
+                    &self.requester,
+                    crate::pairing::auth::Operation::Observe,
+                    &crate::pairing::auth::Resource::default(),
+                )
+                .is_ok()
+    }
+
+    async fn page(
+        self: Arc<Self>,
+        query: ExportQuery,
+        ceiling: Option<i64>,
+    ) -> Result<(crate::observe_export::ExportPage, Option<i64>, bool), AppError> {
+        tokio::task::spawn_blocking(move || {
+            use crate::observe_export::{ExportGap, Reason};
+            let mut journal = query.journal_query(&self.scope).map_err(|_| bad_query())?;
+            if query.epoch.is_none() && query.scope.is_none() {
+                journal.after = None;
+            }
+            let (source, live_head) = self
+                .observer
+                .page_until(journal, ceiling)
+                .map_err(|_| unavailable())?;
+            let head = source.head;
+            let mut page = crate::observe_export::project_page(
+                source,
+                &query,
+                &self.scope,
+                crate::storage::now_epoch_secs(),
+            )
+            .map_err(|_| unavailable())?;
+            let boundary = page.gaps.iter().any(|gap| {
+                matches!(
+                    gap.reason,
+                    Reason::CursorAhead
+                        | Reason::CursorEvicted
+                        | Reason::EpochChanged
+                        | Reason::ScopeChanged
+                )
+            });
+            if boundary {
+                page.events.clear();
+                page.next = live_head;
+                page.has_more = false;
+                return Ok((page, None, true));
+            }
+            let next_ceiling = page.has_more.then_some(head);
+            if next_ceiling.is_none() && page.next < head {
+                if !page
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.reason == Reason::SequenceGap)
+                {
+                    page.gaps.push(ExportGap {
+                        reason: Reason::SequenceGap,
+                        unknown_loss: true,
+                    });
+                }
+                page.next = head;
+            }
+            page.has_more = page.has_more || page.next < live_head;
+            Ok((page, next_ceiling, false))
+        })
+        .await
+        .map_err(|_| unavailable())?
+    }
+}
+
+async fn event_stream(
+    State(state): State<Arc<ExportState>>,
+    request: Request,
+) -> Result<Response, AppError> {
+    use crate::observe_event_stream::{Frame, FRAME_BYTES};
+    let requester = request
+        .extensions()
+        .get::<Arc<AuthenticatedPeer>>()
+        .cloned()
+        .ok_or_else(denied)?;
+    let admission = admit(&state, &request)?;
+    query_shape(&request)?;
+    let Query(query) =
+        Query::<ExportQuery>::try_from_uri(request.uri()).map_err(|_| bad_query())?;
+    query.validate().map_err(|_| bad_query())?;
+    let scope = Scope::new(
+        &state.fed.node_name,
+        &admission.peer,
+        admission.config.targets.as_deref(),
+        query.labels && admission.config.observe_labels,
+    )
+    .map_err(|_| denied())?;
+    let observer = crate::observe::for_db(&state.fed.db).ok_or_else(unavailable)?;
+    let commits = observer.subscribe_commits();
+    let slot = state
+        .event_stream_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::RateLimited("event stream busy".into()))?;
+    let stream = Arc::new(EventStream {
+        state,
+        admission,
+        requester,
+        observer,
+        scope,
+        deadline: std::time::Instant::now() + Duration::from_secs(300),
+        _slot: slot,
+    });
+    let frames = futures_util::stream::unfold(
+        (stream, query, commits, None, true, false, false),
+        |(stream, mut query, mut commits, ceiling, first, draining, ended)| async move {
+            if ended || std::time::Instant::now() >= stream.deadline {
+                return None;
+            }
+            if !first && !draining {
+                let _ = tokio::time::timeout(Duration::from_secs(5), commits.changed()).await;
+            }
+            if !stream.current() {
+                let denied = Ok::<_, std::convert::Infallible>(b"{\"type\":\"denied\"}\n".to_vec());
+                return Some((denied, (stream, query, commits, None, false, false, true)));
+            }
+            // Hints are coalesced. Keep the ceiling until the page cursor has drained it.
+            commits.borrow_and_update();
+            let (page, next_ceiling, boundary) =
+                stream.clone().page(query.clone(), ceiling).await.ok()?;
+            let caught_up = !page.has_more;
+            let quiet = !first
+                && !boundary
+                && caught_up
+                && page.next == query.after
+                && page.events.is_empty()
+                && page.gaps.is_empty();
+            query.epoch = Some(page.epoch.clone());
+            query.scope = Some(page.scope.clone());
+            query.after = page.next;
+            let frame = if quiet {
+                Frame::Heartbeat {
+                    node: page.node,
+                    epoch: page.epoch,
+                    scope: page.scope,
+                    next: page.next,
+                }
+            } else {
+                Frame::Page {
+                    page: serde_json::to_value(page).ok()?,
+                    boundary,
+                }
+            };
+            #[cfg(any(test, feature = "test-hooks"))]
+            stream.state.controls.before_emit.pause().await;
+            let ended = !stream.current();
+            let mut bytes = serde_json::to_vec(&if ended { Frame::Denied } else { frame }).ok()?;
+            bytes.push(b'\n');
+            if bytes.len() > FRAME_BYTES {
+                return None;
+            }
+            Some((
+                Ok::<_, std::convert::Infallible>(bytes),
+                (
+                    stream,
+                    query,
+                    commits,
+                    next_ceiling,
+                    false,
+                    !caught_up,
+                    ended,
+                ),
+            ))
+        },
+    );
+    Ok((
+        [
+            ("content-type", "application/x-ndjson"),
+            ("cache-control", "no-store"),
+        ],
+        axum::body::Body::from_stream(frames),
     )
         .into_response())
 }
@@ -1632,7 +1830,11 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
     })
     .await
     .map_err(|_| unavailable())??;
-    let response = Json(page).into_response();
+    let response = (
+        [(crate::observe_event_stream::CAPABILITY_HEADER, "1")],
+        Json(page),
+    )
+        .into_response();
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.before_emit.pause().await;
     current(&state, &admission)?;

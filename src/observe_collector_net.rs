@@ -294,6 +294,8 @@ pub struct Source {
     slot: Arc<Semaphore>,
     effect_slot: Arc<Semaphore>,
     harness_live_slot: Arc<Semaphore>,
+    event_stream_slot: Arc<Semaphore>,
+    pub(crate) event_stream_supported: AtomicBool,
     last_start: Mutex<Option<Instant>>,
     text_unsupported_at: Mutex<Option<Instant>>,
     projection_cooldown: Mutex<Option<Instant>>,
@@ -302,8 +304,10 @@ pub struct Source {
 pub struct Client {
     pub sources: Vec<Source>,
     pub observe_poll_interval: Duration,
+    pub(crate) snapshot_interval: Duration,
     slots: Arc<Semaphore>,
     harness_live_slots: Arc<Semaphore>,
+    event_stream_slots: Arc<Semaphore>,
 }
 
 struct Leases {
@@ -503,6 +507,82 @@ impl HarnessLiveConnection {
     }
 }
 
+}
+
+pub(crate) enum StreamUpdate {
+    Page(crate::observe_collector_decode::DecodedPage, bool),
+    Heartbeat(crate::observe_collector_store::Cursor),
+}
+
+pub(crate) struct EventConnection {
+    incoming: hyper::body::Incoming,
+    pending: Vec<u8>,
+    node: String,
+    _driver: Driver,
+    _leases: Leases,
+}
+
+impl EventConnection {
+    pub(crate) async fn next(&mut self) -> Result<StreamUpdate, Error> {
+        use crate::observe_event_stream::{Frame, FRAME_BYTES};
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let frame = loop {
+                if let Some(newline) = self.pending.iter().position(|b| *b == b'\n') {
+                    if newline >= FRAME_BYTES {
+                        return Err(Error::Malformed);
+                    }
+                    let line: Vec<_> = self.pending.drain(..=newline).collect();
+                    break serde_json::from_slice::<Frame>(&line).map_err(|_| Error::Malformed)?;
+                }
+                let next = self
+                    .incoming
+                    .frame()
+                    .await
+                    .ok_or(Error::Unavailable)?
+                    .map_err(|_| Error::Unavailable)?;
+                if let Some(data) = next.data_ref() {
+                    if self.pending.len() + data.len() > 2 * FRAME_BYTES {
+                        return Err(Error::Malformed);
+                    }
+                    self.pending.extend_from_slice(data);
+                }
+            };
+            match frame {
+                Frame::Denied => Err(Error::Denied),
+                Frame::Page { page, boundary } => {
+                    let bytes = serde_json::to_vec(&page).map_err(|_| Error::Malformed)?;
+                    let page = crate::observe_collector_decode::decode_page(&bytes)
+                        .map_err(|_| Error::Malformed)?;
+                    if page.page.node != self.node
+                        || (boundary
+                            && (!page.page.events.is_empty()
+                                || page.page.gaps.is_empty()
+                                || page.page.has_more))
+                    {
+                        return Err(Error::Malformed);
+                    }
+                    Ok(StreamUpdate::Page(page, boundary))
+                }
+                Frame::Heartbeat {
+                    node,
+                    epoch,
+                    scope,
+                    next,
+                } if node == self.node => Ok(StreamUpdate::Heartbeat(
+                    crate::observe_collector_store::Cursor {
+                        epoch: Some(epoch),
+                        scope: Some(scope),
+                        next,
+                    },
+                )),
+                Frame::Heartbeat { .. } => Err(Error::Malformed),
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+}
+
 impl Client {
     pub fn new(config: &Config) -> Result<Self, Error> {
         let (chain, key) = credentials(&config.client_cert, &config.client_key)?;
@@ -583,6 +663,8 @@ impl Client {
                 slot: Arc::new(Semaphore::new(1)),
                 effect_slot: Arc::new(Semaphore::new(1)),
                 harness_live_slot: Arc::new(Semaphore::new(1)),
+                event_stream_slot: Arc::new(Semaphore::new(1)),
+                event_stream_supported: AtomicBool::new(false),
                 last_start: Mutex::new(None),
                 text_unsupported_at: Mutex::new(None),
                 projection_cooldown: Mutex::new(None),
@@ -592,17 +674,141 @@ impl Client {
             sources,
             slots: Arc::new(Semaphore::new(8)),
             harness_live_slots: Arc::new(Semaphore::new(4)),
+            event_stream_slots: Arc::new(Semaphore::new(config.sources.len())),
             observe_poll_interval: Duration::from_millis(config.observe_poll_ms),
+            snapshot_interval: Duration::from_secs(30),
         })
+    }
+
+    pub(crate) async fn event_stream(
+        &self,
+        index: usize,
+        cursor: &crate::observe_collector_store::Cursor,
+    ) -> Result<EventConnection, Error> {
+        let source = self.sources.get(index).ok_or(Error::Configuration)?;
+        if !source.supported || source.relay.is_some() {
+            return Err(Error::Unsupported);
+        }
+        let leases = Leases {
+            _global: self
+                .event_stream_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Pending)?,
+            _node: source
+                .event_stream_slot
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Pending)?,
+        };
+        let mut url = reqwest::Url::parse(&format!(
+            "https://collector.invalid{}",
+            crate::observe_event_stream::PATH,
+        ))
+        .map_err(|_| Error::Configuration)?;
+        {
+            let mut query = url.query_pairs_mut();
+            query
+                .append_pair("v", "2")
+                .append_pair("limit", "200")
+                .append_pair("labels", if source.labels { "true" } else { "false" })
+                .append_pair("after", &cursor.next.to_string());
+            if let Some(epoch) = &cursor.epoch {
+                query.append_pair("epoch", epoch);
+            }
+            if let Some(scope) = &cursor.scope {
+                query.append_pair("scope", scope);
+            }
+        }
+        let request = hyper::Request::get(format!(
+            "{}?{}",
+            url.path(),
+            url.query().unwrap_or_default()
+        ))
+        .header("host", &source.server_name)
+        .body(Full::new(Bytes::new()))
+        .map_err(|_| Error::Configuration)?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (tls, leases) = connect_peer(source, leases).await?;
+            let mut builder = hyper::client::conn::http1::Builder::new();
+            builder.max_buf_size(16 * 1024);
+            let (mut sender, connection) = builder
+                .handshake(hyper_util::rt::TokioIo::new(tls))
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            let driver = Driver(tokio::spawn(async {
+                let _ = connection.await;
+            }));
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            match response.status() {
+                hyper::StatusCode::NOT_FOUND | hyper::StatusCode::NOT_IMPLEMENTED => {
+                    return Err(Error::Unsupported)
+                }
+                hyper::StatusCode::FORBIDDEN | hyper::StatusCode::UNAUTHORIZED => {
+                    return Err(Error::Denied)
+                }
+                hyper::StatusCode::TOO_MANY_REQUESTS => {
+                    let seconds = response
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|value| value.to_str().ok())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(2)
+                        .clamp(2, 60);
+                    return Err(Error::RateLimited(seconds));
+                }
+                hyper::StatusCode::OK => {}
+                _ => return Err(Error::Unavailable),
+            }
+            if response
+                .headers()
+                .get("content-type")
+                .and_then(|h| h.to_str().ok())
+                != Some("application/x-ndjson")
+                || response
+                    .headers()
+                    .get("content-encoding")
+                    .is_some_and(|v| v != "identity")
+            {
+                return Err(Error::Malformed);
+            }
+            Ok(EventConnection {
+                incoming: response.into_body(),
+                pending: Vec::new(),
+                node: source.node.clone(),
+                _driver: driver,
+                _leases: leases,
+            })
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 
     pub async fn snapshot(
         &self,
         index: usize,
     ) -> Result<crate::observe_export::ExportSnapshot, Error> {
+        self.snapshot_with_gate(index, true).await
+    }
+
+    pub(crate) async fn revalidate_snapshot(
+        &self,
+        index: usize,
+    ) -> Result<crate::observe_export::ExportSnapshot, Error> {
+        self.snapshot_with_gate(index, false).await
+    }
+
+    async fn snapshot_with_gate(
+        &self,
+        index: usize,
+        paced: bool,
+    ) -> Result<crate::observe_export::ExportSnapshot, Error> {
         let source = self.sources.get(index).ok_or(Error::Configuration)?;
         let path = format!("/fed/v2/observe/snapshot?v=2&labels={}", source.labels);
-        let bytes = self.get(index, path).await?;
+        let bytes = self.get_with_gate(index, path, paced, None).await?;
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
 
@@ -1241,6 +1447,8 @@ impl Client {
         if !source.supported {
             return Err(Error::Unsupported);
         }
+        let direct_snapshot =
+            source.relay.is_none() && path.starts_with("/fed/v2/observe/snapshot?");
         let text_batch = path == "/fed/v2/observe/texts";
         let versioned_harness = path == "/fed/v2/observe/harness-transcript"
             && body.as_ref().is_some_and(|body| {
@@ -1248,6 +1456,7 @@ impl Client {
                     .is_ok_and(|query| query.newest_first)
             });
         let projection_poll = enforce_poll_gate
+            || direct_snapshot
             || path == "/fed/v2/observe/executor-list"
             || (path == "/fed/v2/executor/call"
                 && !effect.as_ref().is_some_and(|write| write.effect_slot));
@@ -1318,6 +1527,15 @@ impl Client {
                     .send_request(request)
                     .await
                     .map_err(|_| Error::Unavailable)?;
+                if direct_snapshot
+                    && response.status() == hyper::StatusCode::OK
+                    && response
+                        .headers()
+                        .get(crate::observe_event_stream::CAPABILITY_HEADER)
+                        .is_some_and(|version| version == "1")
+                {
+                    source.event_stream_supported.store(true, Ordering::Release);
+                }
                 if response.status() == hyper::StatusCode::CONFLICT {
                     return Err(Error::StaleCursor);
                 }

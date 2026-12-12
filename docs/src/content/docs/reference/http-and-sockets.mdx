@@ -414,6 +414,19 @@ branch and is not yet in a release.
 
 ### Node observation export
 
+**Planned projection streaming.** An authenticated direct snapshot that
+advertises `x-xmsg-observe-events-stream: 1` supports
+`GET /fed/v2/observe/events/stream`. The query takes the same epoch, scope and
+cursor as the event page. A single response carries bounded event pages and
+idle coverage heartbeats. The collector reconnects from its last committed
+cursor. On a retained-history gap it revalidates inventory and takes a fresh
+source boundary. Heartbeats refresh liveness without advancing the cursor.
+
+The collector continues to refresh its endpoint inventory. Older nodes and
+relays keep paced event polling. A denied stream masks the source until it
+can be revalidated.
+
+
 The planned conversation history response sets `end_of_available_history` at
 the end of an authorized source page when there is no continuation or replay
 gap. That marks exhaustion of the available observation index for this source

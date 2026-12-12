@@ -206,6 +206,11 @@ impl Fixture {
         self.old_relay_routes.store(true, Ordering::SeqCst);
     }
 
+    pub(crate) fn set_raw_responses(&self, responses: Vec<Vec<u8>>) {
+        assert!(!responses.is_empty());
+        *self.reply.lock().unwrap() = responses.into();
+    }
+
     pub(crate) fn set_response(&self, status: &str, headers: &str, body: &[u8]) {
         self.set_responses(&[(status, headers, body)]);
     }
@@ -406,6 +411,8 @@ async fn node_and_global_reservations_survive_forced_races() {
             slot: Arc::new(Semaphore::new(1)),
             effect_slot: Arc::new(Semaphore::new(1)),
             harness_live_slot: Arc::new(Semaphore::new(1)),
+            event_stream_slot: Arc::new(Semaphore::new(1)),
+            event_stream_supported: AtomicBool::new(false),
             last_start: Mutex::new(None),
             text_unsupported_at: Mutex::new(None),
             projection_cooldown: Mutex::new(None),
@@ -1159,6 +1166,8 @@ async fn mixed_direct_and_relay_share_global_admission() {
             slot: Arc::new(Semaphore::new(1)),
             effect_slot: Arc::new(Semaphore::new(1)),
             harness_live_slot: Arc::new(Semaphore::new(1)),
+            event_stream_slot: Arc::new(Semaphore::new(1)),
+            event_stream_supported: AtomicBool::new(false),
             last_start: Mutex::new(None),
             text_unsupported_at: Mutex::new(None),
             projection_cooldown: Mutex::new(None),
@@ -1535,6 +1544,7 @@ async fn ca_relay_source_yields_leaf_descriptor() {
 async fn gate431_reply_text_exempt_from_poll_gate() {
     let client = Client {
         observe_poll_interval: Duration::from_secs(2),
+        snapshot_interval: Duration::from_secs(30),
         sources: vec![Source {
             node: "n1".into(),
             labels: false,
@@ -1546,12 +1556,15 @@ async fn gate431_reply_text_exempt_from_poll_gate() {
             slot: Arc::new(Semaphore::new(1)),
             effect_slot: Arc::new(Semaphore::new(1)),
             harness_live_slot: Arc::new(Semaphore::new(1)),
+            event_stream_slot: Arc::new(Semaphore::new(1)),
+            event_stream_supported: AtomicBool::new(false),
             last_start: Mutex::new(None),
             text_unsupported_at: Mutex::new(None),
             projection_cooldown: Mutex::new(None),
         }],
         slots: Arc::new(Semaphore::new(8)),
         harness_live_slots: Arc::new(Semaphore::new(4)),
+        event_stream_slots: Arc::new(Semaphore::new(1)),
     };
 
     // 1. reply_text must not populate last_start.

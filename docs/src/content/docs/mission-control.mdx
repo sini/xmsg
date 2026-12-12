@@ -514,6 +514,13 @@ cannot replay that position, the preview shows a gap and offers **Load latest
 transcript**. When a source supports transcript pages only, the preview uses
 the read-only pager.
 
+### Planned direct node streaming
+
+On capable direct nodes, the collector receives observation events through a
+subscription. It catches up from the last committed position after reconnecting.
+If the node can no longer replay that position, Mission Control reports a
+source gap. Endpoint inventory and executor status still refresh separately.
+
 ### On-demand reply text
 
 In **Channel**, each message groups the stages reported by the sending and
