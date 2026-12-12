@@ -209,6 +209,7 @@ class Fixture:
         self.box_stale = False
         self.reachable_laptop = False
         self.delay = {}             # message_id -> seconds before its body answer
+        self.body_gates = {}        # message_id -> (request arrived, allow response)
         self.deny = False           # every node now denies body and reply reads
         self.rate_limit_once = set()  # message_ids whose first body read is refused rate_limited
         self.revoke_at_read = 0     # answer the Nth body read with a correlated fatal `revoked`
@@ -439,7 +440,16 @@ class Fixture:
                     ws_send_text(conn, json.dumps(out))
                 except OSError:
                     pass
-            if mid in self.delay:
+            if mid in self.body_gates:
+                arrived, allow = self.body_gates[mid]
+
+                def answer_when_released():
+                    arrived.set()
+                    if allow.wait(15):
+                        answer()
+
+                threading.Thread(target=answer_when_released, daemon=True).start()
+            elif mid in self.delay:
                 threading.Timer(self.delay[mid], answer).start()
             else:
                 answer()
@@ -1370,15 +1380,22 @@ def cell_availability_words_delayed_read(run):
     run.fx.extra_history = [{"kind": "exchange", "node": BOX, "event": event(
         600 + j, NOW - 600 + j, "message_recorded", AUDIT, BUILD, mid,
         "retained_at_capture" if mid == "m-null-rac" else "not_recorded")} for j, mid in enumerate(CODE_SENTENCES)]
-    run.fx.delay = {"m-code-internal": 0.4}
+    arrived, allow = threading.Event(), threading.Event()
+    run.fx.body_gates["m-code-internal"] = (arrived, allow)
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
+        assert arrived.wait(8), "the middle body read never reached the fixture"
         summary = page.locator("[data-fold] summary")
+        expect(summary).to_have_count(1)
+        expect(summary).to_contain_text("(loading ")
+        expect(page.locator("[data-item='msg:m-code-internal:']")).to_have_count(0)
+        allow.set()
         expect(summary).to_contain_text(f"{3 + len(CODE_SENTENCES)} messages without text:", timeout=8000)
         expect(summary).to_contain_text("not found or denied for this sign-in (3)")
         for mid, words in CODE_SENTENCES.items():
             expect(summary).to_contain_text(f"{words} (1)")
     finally:
+        allow.set()
         context.close()
 
 
