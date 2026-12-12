@@ -5316,7 +5316,7 @@ async fn fed_reply_handler(
                     };
                     let _ = storage::insert_message(&tx, &pushed);
                 } else {
-                    crate::surface::record_pushed_reply(
+                    let _ = crate::surface::record_pushed_reply(
                         &tx,
                         orig,
                         &reply.id,
@@ -7722,7 +7722,7 @@ pub fn spawn_outbound_reply_poller(
                                     crate::observe_effects::autocommit_registered(
                                         &db,
                                         |observed_connection| {
-                                            crate::surface::record_pushed_reply(
+                                            let _ = crate::surface::record_pushed_reply(
                                                 observed_connection,
                                                 &orig,
                                                 &reply_id,
@@ -7730,7 +7730,7 @@ pub fn spawn_outbound_reply_poller(
                                                 &r.text,
                                                 (replier_ret_harness, &r.replier_session_id),
                                                 Some(&peer_name),
-                                            )
+                                            );
                                         },
                                     );
                                 }
