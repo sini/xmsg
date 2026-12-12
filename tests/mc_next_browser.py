@@ -1365,6 +1365,23 @@ def cell_availability_words(run):
         context.close()
 
 
+def cell_availability_words_delayed_read(run):
+    """A late-settling body read in the middle of textless rows must never split the fold."""
+    run.fx.extra_history = [{"kind": "exchange", "node": BOX, "event": event(
+        600 + j, NOW - 600 + j, "message_recorded", AUDIT, BUILD, mid,
+        "retained_at_capture" if mid == "m-null-rac" else "not_recorded")} for j, mid in enumerate(CODE_SENTENCES)]
+    run.fx.delay = {"m-code-internal": 0.4}
+    context, page = run.page(conv_hash(BOX, AUDIT))
+    try:
+        summary = page.locator("[data-fold] summary")
+        expect(summary).to_contain_text(f"{3 + len(CODE_SENTENCES)} messages without text:", timeout=8000)
+        expect(summary).to_contain_text("not found or denied for this sign-in (3)")
+        for mid, words in CODE_SENTENCES.items():
+            expect(summary).to_contain_text(f"{words} (1)")
+    finally:
+        context.close()
+
+
 # ----- slice 2: requests in context ------------------------------------------------------------
 # Inline decide is off by default (INLINE_DECIDE in model.ts): the default build hands every request
 # off; every executor request hands off until the executor attests its binding (Unit B).
@@ -2110,6 +2127,7 @@ CELLS = {
     "transcript-readonly": cell_transcript_readonly,
     "fold-reason-inline": cell_fold_reason_inline,
     "availability-words": cell_availability_words,
+    "availability-words-delayed-read": cell_availability_words_delayed_read,
     "request-handoff": cell_request_handoff,
     "request-sanitized": cell_request_sanitized,
     "request-not-decidable": cell_request_not_decidable,
@@ -2208,7 +2226,9 @@ MUTANTS = [
      "  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); }, []);",
      "  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); client.epoch++; }, []);"),
     ("no-fold", "grant-denied", "app.tsx",
-     '    if (last?.kind === "fold") last.rows.push', '    if (false) last.rows.push'),
+     '    if (run.some((r) => r.text.kind === "pending")) {', '    if (true) {'),
+    ("fold-split-on-pending", "availability-words-delayed-read", "app.tsx",
+     '    if (text.kind === "text") {', '    if (text.kind !== "none") {'),
     ("lost-contact-hidden", "lost-contact", "app.tsx",
      "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),
     ("unavailable-as-empty", "empty-vs-unavailable", "app.tsx",
