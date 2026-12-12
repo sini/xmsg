@@ -88,6 +88,7 @@ pub mod observe_collector_web;
 pub mod observe_effects;
 #[cfg(feature = "daemon")]
 mod observe_event_stream;
+#[cfg(feature = "daemon")]
 pub mod observe_export;
 #[cfg(feature = "daemon")]
 pub mod observe_fed;
