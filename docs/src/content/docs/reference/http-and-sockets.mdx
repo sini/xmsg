@@ -764,6 +764,64 @@ their WebSocket when the `message_body` capability is offered. The answer has
 type `message_body` and carries `body`, or an error with the code `forbidden`,
 `rate_limited`, `not_found_or_denied`, `unavailable` or `internal`.
 
+### Planned: batched text reads
+
+A page of message and reply text is read in one request at each end.
+
+**Node route.** `POST /fed/v2/observe/texts` takes a strict JSON body
+`{"v":2,"items":[{"message_id"},{"message_id","seq"}]}` with 1 to 100 items. An
+item without `seq` is a message body; an item with `seq` is exactly that reply of
+`message_id`. The route requires `observe` and `observe_transcript`, spends one
+rate token and one read slot, and answers every item in request order:
+`{"v":2,"node","items":[{"message_id","seq"?,"status","body"? | "reply"?}]}`.
+`status` is `ok`, `denied` (capture is off on this node), `unavailable`, or
+`deferred` (the 1 MiB response or the time budget ran out first; the collector
+asks for it again). Each body item writes the same audit row, and applies the
+same `targets` rule, as `GET /fed/v2/observe/message`. Each reply item applies
+the same `targets` rule as `GET /fed/v2/observe/reply`. The route is
+owner audience only, and relays do not forward it. Mission Control uses the
+single-id reads for a relayed leaf and for a node that answers `404` (an older
+release).
+
+**WebSocket frame.** When the `text_batch` capability is offered, a client sends
+
+```json
+{"v":1,"type":"text_batch","id":7,"items":[
+  {"node":"alice.workstation","message_id":"m-1"},
+  {"node":"alice.buildbox","message_id":"m-1","seq":2}]}
+```
+
+with 1 to 100 items. Mission Control checks each item exactly as the single
+`message_body` and `transcript` reads do. It then groups the items by origin node
+and sends one `/fed/v2/observe/texts` request per origin, at most eight origins
+at a time. This runs outside the connection's control loop, so commands, other
+reads and heartbeats never wait on a node. Each item is answered as soon as its
+origin answers:
+
+```json
+{"v":1,"type":"text_item","re":7,"node":"alice.workstation","message_id":"m-1","body":{"created_at":1,"text":"…","truncated":false}}
+{"v":1,"type":"text_item","re":7,"node":"alice.buildbox","message_id":"m-1","seq":2,"code":"unavailable"}
+{"v":1,"type":"text_batch_done","re":7}
+```
+
+A `text_item` carries exactly one of `body` (a message), `reply` (a reply, with
+`seq`) or `code`. `body` or `reply` is `null` when the node retains no text. The
+codes are those of the single reads: `forbidden`, `rate_limited`,
+`not_found_or_denied`, `unavailable` and `internal`. An unreachable origin
+answers its own rows `unavailable` when its request times out, without
+delaying other rows, and is not retried. A third batch while two are in flight
+is refused with `rate_limited` for the whole frame.
+
+**Budget and memory.** A batch spends one token of the per-session transcript
+budget, and none when every item is answered from memory. Mission Control keeps
+each successful read in memory for 30 seconds, at most 4,096 entries. An entry
+serves only the same credential, principal, grants and grant generation. It is
+dropped when that credential's session is revoked or its grant changes, and it
+is never written to disk or logged. Every item, including one answered from
+memory, writes the `message_body_fetch` or `transcript_fetch` audit row before
+any text is sent. The single `message_body` and `transcript` requests keep
+working for clients that do not offer `text_batch`.
+
 ## Remote executor call
 
 <Status id="mission-control.remote-executors" />

@@ -177,12 +177,16 @@ export function rowText(store: RosterStore, row: ChannelMessageRow, access: Acce
     const stage = row.stages.find((s) => s.kind === "reply_recorded" || s.kind === "reply") ?? row.stages[0];
     if (!stage) return { kind: "none", why: "no node reported this reply" };
     const t = store.transcripts.get(transcriptKey(stage.node, row.message_id));
-    const job: FetchJob = { kind: "reply", node: stage.node, messageId: row.message_id };
+    const batch = store.capabilities.includes("text_batch");
+    // Through text_batch a reply is read by its exact seq; otherwise as a page of its message's replies.
+    const job: FetchJob = batch ? { kind: "reply", node: stage.node, messageId: row.message_id, seq: row.reply_id }
+      : { kind: "reply", node: stage.node, messageId: row.message_id };
     if (!t) return { kind: "pending", job };
     const reply = t.replies?.find((r) => r.seq === row.reply_id);
     if (reply) return { kind: "text", text: reply.text, truncated: reply.truncated };
     if (t.loading) return { kind: "pending", job };
     if (t.error) return { kind: "none", why: `reply:${t.error}` };
+    if (batch && !t.asked?.includes(row.reply_id)) return { kind: "pending", job };
     if (t.hasMore && t.replies?.length) return { kind: "pending", job: { ...job, after: t.replies[t.replies.length - 1].seq } };
     return { kind: "none", why: "reply text purged or not retained at its node" };
   }

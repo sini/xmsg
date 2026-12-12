@@ -198,6 +198,7 @@ class Fixture:
         self.seq = 100
         self.rev = 1
         self.bodies = True          # the grant includes message_body and transcript
+        self.batch = False          # the hello offers text_batch: a page of rows in one request
         self.replaced = False       # the lead session was replaced by LEAD2 (same label)
         self.refuse_upgrade = False
         self.box_stale = False
@@ -236,8 +237,9 @@ class Fixture:
         base = ["observe", "activity"]
         if self.viewer:
             return base
-        return  base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"] + (
-            ["send"] if self.send_cap else [])
+        return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
+                + (["text_batch"] if self.batch and self.bodies else []) + (
+            ["send"] if self.send_cap else []))
 
     def roster_shell(self) -> bytes:
         return (
@@ -432,6 +434,25 @@ class Fixture:
                 threading.Timer(self.delay[mid], answer).start()
             else:
                 answer()
+        elif t == "text_batch":
+            for item in msg["items"]:
+                mid, seq = item["message_id"], item.get("seq")
+                out = {"v": 1, "type": "text_item", "re": msg["id"], "node": item["node"], "message_id": mid}
+                if seq is not None:
+                    out["seq"] = seq
+                if mid in self.rate_limit_once:
+                    self.rate_limit_once.discard(mid)
+                    out["code"] = "rate_limited"
+                elif "audit" in mid or self.deny:
+                    out["code"] = "not_found_or_denied"
+                elif seq is None:
+                    text = BODIES.get(mid)
+                    out["body"] = {"created_at": NOW - 600, "text": text, "truncated": False} if text else None
+                else:
+                    out["reply"] = ({"seq": 1, "message_id": mid, "created_at": NOW - 500, "replier_session_id": "s-build",
+                                     "text": REPLIES[mid], "truncated": False} if mid in REPLIES and seq == 1 else None)
+                ws_send_text(conn, json.dumps(out))
+            ws_send_text(conn, json.dumps({"v": 1, "type": "text_batch_done", "re": msg["id"]}))
         elif t == "transcript":
             mid = msg["message_id"]
             if self.deny:
@@ -642,6 +663,32 @@ def cell_bodies(run):
         assert bodies and all(f["node"] == sender.get(f["message_id"], WS1) for f in bodies), bodies[:3]
         tx = [f for f in run.fx.frames if f["type"] == "transcript"]
         assert tx and all(f["node"] == BOX for f in tx), tx[:3]
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_text_batch(run):
+    """With text_batch, the rows on screen are read as a page, never one read per row; a rate-limited row
+    waits and is read again; a denied row keeps its own reason."""
+    run.fx.batch = True
+    run.fx.rate_limit_once = {f"m-{PAIRS - 2}"}
+    context, page = open_lead(run)
+    try:
+        expect(page.locator(".mc-text").filter(has_text=send_text(PAIRS - 1))).to_be_visible(timeout=8000)
+        # m-10's first answer is rate limited (its reply row, the first item naming m-10): it waits, then is read again.
+        expect(page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 2))).to_be_visible(timeout=25000)
+        singles = [f for f in run.fx.frames if f["type"] in ("message_body", "transcript")]
+        assert not singles, f"per-row reads beside text_batch: {singles[:3]}"
+        batches = [f for f in run.fx.frames if f["type"] == "text_batch"]
+        items = [i for f in batches for i in f["items"]]
+        assert {"node": BOX, "message_id": f"m-{PAIRS - 1}", "seq": 1} in items, items[:6]
+        print(f"  text_batch requests: {len(batches)}, rows each: {[len(f['items']) for f in batches]}", flush=True)
+        first = batches[0]["items"]
+        assert len(first) > 1, f"the first request named one row: {first}"
+        # One request for the page, one for the row whose answer was rate limited.
+        assert len(batches) == 2, f"{len(batches)} text_batch requests: {[len(f['items']) for f in batches]}"
+        assert batches[1]["items"] == [{"node": BOX, "message_id": f"m-{PAIRS - 2}", "seq": 1}], batches[1]["items"]
         assert not page.errors, page.errors
     finally:
         context.close()
@@ -1939,6 +1986,7 @@ def cell_send_no_echo(run):
 CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
+    "text-batch": cell_text_batch,
     "drag-select": cell_drag_select,
     "draft-focus": cell_draft_focus,
     "scroll-stable": cell_scroll_stable,
@@ -2014,6 +2062,9 @@ MUTANTS = [
     ("trust-not-recorded", "bodies", "model.ts",
      '  if (!access.body) return { kind: "none", why: "this sign-in has no message_body grant" };',
      '  if (!access.body || row.available === "not_recorded") return { kind: "none", why: "not recorded" };'),
+    ("batch-fanout", "text-batch", "client.ts",
+     '    if (this.has("text_batch") && this.pumpBatch()) return;', '    if (false && this.pumpBatch()) return;'),
+    ("batch-one-row", "text-batch", "client.ts", "const BATCH_ROWS = 100;", "const BATCH_ROWS = 1;"),
     ("rate-limit-as-unavailable", "rate-limited", "client.ts",
      '      if (msg.code === "rate_limited") {', '      if (msg.code === "rate_limited_never") {'),
     ("remount-on-heartbeat", "drag-select", "app.tsx",

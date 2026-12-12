@@ -260,6 +260,7 @@ async fn session(
         "transcript",
         "harness_transcript",
         "message_body",
+        "text_batch",
     ]
     .into_iter()
     .filter(|name| {
@@ -281,6 +282,9 @@ async fn session(
         *name != "message_body"
             || (community && public_messages)
             || super::authority::allows_message_body(&record, None)
+    })
+    .filter(|name| {
+        *name != "text_batch" || transcript || super::authority::allows_message_body(&record, None)
     })
     .filter(|name| {
         *name != "harness_transcript"
@@ -371,6 +375,9 @@ async fn session(
         Result<super::harness_transcript::Capture, Code>,
     );
     let mut harness_reads = tokio::task::JoinSet::<HarnessRead>::new();
+    let text_batch = capabilities.contains(&"text_batch");
+    let mut text_batches = tokio::task::JoinSet::<()>::new();
+    let (text_out, mut text_in) = mpsc::channel::<super::text_batch::Frame>(256);
     let (remote_results, mut remote_pages) =
         mpsc::channel::<RemotePage>(limits.subscriptions_per_connection.max(1));
     let mut remote_sequence = 0;
@@ -389,6 +396,7 @@ async fn session(
             biased;
             invalidated = writer.live.change() => {
                 live.clear();
+                hub.text_cache.forget_record(&record.record_id);
                 if let Some(change) = invalidated { finish(&mut socket, change).await; }
                 return;
             }
@@ -591,6 +599,24 @@ async fn session(
                                     };
                                     (id, node, session, result)
                                 });
+                            }
+                            Ok(ClientMessage::TextBatch { id, items, .. }) => {
+                                // Read outside this loop: controls, other reads and heartbeats
+                                // never wait on an origin.
+                                let refused = if !text_batch {
+                                    Some(Code::Forbidden)
+                                } else if text_batches.len() >= super::text_batch::BATCHES_PER_CONNECTION {
+                                    Some(Code::RateLimited)
+                                } else {
+                                    None
+                                };
+                                if let Some(code) = refused {
+                                    if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                text_batches.spawn(super::text_batch::run(
+                                    issuer.clone(), hub.clone(), record.clone(), limits.clone(), id, items, text_out.clone(),
+                                ));
                             }
                             Ok(ClientMessage::MessageBody { id, node, message_id, .. }) if community => {
                                 let refused = match send_public_message_body(
@@ -976,6 +1002,24 @@ async fn session(
                 }
                 if send_value(&mut socket,&writer,json!({"v":1,"type":"tick","server_at":stamp()})).await.is_err() { break; }
             }
+            Some((node, mut payload)) = text_in.recv() => {
+                // The mask is checked again at handoff; a node masked since the read sends no text.
+                let nodes: Vec<&str> = node.as_deref().into_iter().collect();
+                let text = payload.to_string();
+                match send(&mut socket, &writer, &nodes, None, text).await {
+                    Ok(()) => {}
+                    Err(WriteFailure::Ended) => break,
+                    Err(WriteFailure::ScopeBeforeHandoff) => {
+                        if let Some(object) = payload.as_object_mut() {
+                            object.remove("body");
+                            object.remove("reply");
+                            object.insert("code".into(), json!(Code::NotFoundOrDenied));
+                        }
+                        if send_value(&mut socket, &writer, payload).await.is_err() { break; }
+                    }
+                }
+            }
+            Some(_) = text_batches.join_next(), if !text_batches.is_empty() => {}
         }
     }
     live.clear();

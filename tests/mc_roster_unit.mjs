@@ -1579,3 +1579,41 @@ test("choose: submit readiness, answer order, outcome and delivery labels, and s
     v: 1, type: "choice_view", re: 3, node: "local", session_id: "s", generation: 1, turn_id: "t", choice_id: "c", outcome: "unavailable",
   }), 262144, false), DecodeError);
 });
+
+test("text_batch: text_item decodes strictly and applies per row; a reply key stays loading while seqs are pending", () => {
+  const max = 1 << 20;
+  const item = (o) => JSON.stringify({ v: 1, type: "text_item", re: 7, node: "n1", message_id: "m1", ...o });
+  const body = { created_at: 1, text: "body text", truncated: false };
+  const reply = (seq) => ({ seq, message_id: "m1", created_at: 2, replier_session_id: "s", text: `reply ${seq}`, truncated: false });
+  assert.equal(decodeServerMessage(item({ body }), max).body.text, "body text");
+  assert.equal(decodeServerMessage(item({ body: null }), max).body, null);
+  assert.equal(decodeServerMessage(item({ seq: 2, reply: reply(2) }), max).reply.seq, 2);
+  assert.equal(decodeServerMessage(item({ seq: 2, code: "unavailable" }), max).code, "unavailable");
+  for (const bad of [
+    {},                                  // no answer
+    { body, code: "unavailable" },       // two answers
+    { seq: 2, body },                    // a reply row answering a body
+    { reply: reply(2) },                 // a body row answering a reply
+    { seq: 2, reply: reply(3) },         // another seq's reply
+    { code: "made_up" },                 // an unknown code
+    { body, extra: 1 },                  // an unknown key
+  ]) {
+    assert.throws(() => decodeServerMessage(item(bad), max), DecodeError, JSON.stringify(bad));
+  }
+  assert.equal(decodeServerMessage(JSON.stringify({ v: 1, type: "text_batch_done", re: 7 }), max).type, "text_batch_done");
+
+  const store = new RosterStore();
+  const key = transcriptKey("n1", "m1");
+  store.transcripts.set(key, { loading: true });
+  store.applyTextItem(decodeServerMessage(item({ seq: 2, reply: reply(2) }), max), true);
+  assert.equal(store.transcripts.get(key).loading, true);
+  store.applyTextItem(decodeServerMessage(item({ seq: 1, reply: reply(1) }), max), false);
+  const st = store.transcripts.get(key);
+  assert.deepEqual([st.loading, st.replies.map((r) => r.seq), st.asked], [false, [1, 2], [2, 1]]);
+  store.applyTextItem(decodeServerMessage(item({ seq: 3, reply: null }), max), false);
+  assert.deepEqual(store.transcripts.get(key).asked, [2, 1, 3]);
+  store.applyTextItem(decodeServerMessage(item({ body }), max), false);
+  assert.equal(store.messageBodies.get(key).body.text, "body text");
+  store.applyTextItem(decodeServerMessage(item({ code: "forbidden" }), max), false);
+  assert.equal(store.messageBodies.get(key).error, "forbidden");
+});

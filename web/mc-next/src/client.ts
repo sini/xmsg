@@ -2,15 +2,17 @@
  * The preview client's connection: the existing Mission Control WebSocket protocol, decoded by the
  * shared strict decoders and projected by the shared RosterStore. It adds no request type.
  *
- * Message text comes from two existing reads, fetched lazily for rows on screen:
+ * Message text is fetched lazily for rows on screen. Where the server offers `text_batch`, the
+ * queued rows go as one page request (sent messages by message id, replies by message id and exact
+ * seq) and each row's answer arrives as its origin node answers. Otherwise the two single reads:
  *   a sent message:  `message_body` (node, message_id) on the sender's node;
  *   a reply:         `transcript` (node, message_id) on the node that recorded the reply.
  * Both share the server's per-sign-in transcript budget (30 a minute by default; a refused attempt
- * does not count), so the queue sends one at a time, and a `rate_limited` answer backs off and
- * retries. It is never shown as "unavailable".
+ * does not count; a batch counts once), so one request is in flight at a time, and a
+ * `rate_limited` answer backs off and retries. It is never shown as "unavailable".
  */
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
-import type { HarnessPage, ServerMessage } from "../../mc-roster/src/protocol.ts";
+import type { HarnessPage, ServerMessage, TextItem } from "../../mc-roster/src/protocol.ts";
 import { RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
@@ -71,6 +73,8 @@ export interface FetchJob {
   node: string;
   messageId: string;
   after?: number;
+  /** A reply's exact seq: read alone through `text_batch`. */
+  seq?: number;
 }
 
 /** One session's harness transcript page, read with the existing `harness_transcript` request. */
@@ -83,12 +87,15 @@ export interface HarnessView {
 }
 
 const RATE_BACKOFF_MS = 15_000;
+/** One text_batch: a page of rows, well inside the 16 KiB client frame. */
+const BATCH_ROWS = 100;
+const BATCH_BYTES = 12 * 1024;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_CAP_MS = 30_000;
 const AUTHORITY_CODES = new Set(["revoked", "policy_changed", "lease_expired", "unauthenticated"]);
 
 export function jobKey(job: FetchJob): string {
-  return `${job.kind}\0${transcriptKey(job.node, job.messageId)}`;
+  return `${job.kind}\0${transcriptKey(job.node, job.messageId)}\0${job.seq ?? ""}`;
 }
 
 export class Client {
@@ -109,6 +116,9 @@ export class Client {
   private timer: number | null = null;
   private queue: FetchJob[] = [];
   private inFlight: { id: number; job: FetchJob; epoch: number } | null = null;
+  /** The text_batch in flight: its jobs by key, and reply seqs still unanswered per message. */
+  private pumpQueued = false;
+  private batch: { id: number; jobs: Map<string, FetchJob>; left: Map<string, number>; epoch: number } | null = null;
   private backoffUntil = 0;
   /** Set when authority is lost; no read is sent again until a new connection is admitted. */
   private halted = false;
@@ -161,18 +171,25 @@ export class Client {
   want(job: FetchJob): void {
     if (this.viewer) return;
     const key = jobKey(job);
-    if (this.inFlight && jobKey(this.inFlight.job) === key) return;
+    if ((this.inFlight && jobKey(this.inFlight.job) === key) || this.batch?.jobs.has(key)) return;
     this.queue = [job, ...this.queue.filter((j) => jobKey(j) !== key)];
-    this.pump();
+    // Rows asked for together (one scroll, one render) go out together, as one page.
+    if (this.pumpQueued) return;
+    this.pumpQueued = true;
+    queueMicrotask(() => {
+      this.pumpQueued = false;
+      this.pump();
+    });
   }
 
   private pump(): void {
-    if (this.halted || this.inFlight || !this.store.wsOpen || this.queue.length === 0) return;
+    if (this.halted || this.inFlight || this.batch || !this.store.wsOpen || this.queue.length === 0) return;
     const wait = this.backoffUntil - Date.now();
     if (wait > 0) {
       if (this.timer === null) this.timer = window.setTimeout(() => { this.timer = null; this.pump(); }, wait);
       return;
     }
+    if (this.has("text_batch") && this.pumpBatch()) return;
     const job = this.queue.shift()!;
     const id = this.nextId++;
     this.inFlight = { id, job, epoch: this.epoch };
@@ -188,8 +205,100 @@ export class Client {
     }
   }
 
+  /** Sends the queued bodies and exact replies as one text_batch. False when none can go that way. */
+  private pumpBatch(): boolean {
+    const jobs = new Map<string, FetchJob>();
+    const left = new Map<string, number>();
+    const items: { node: string; message_id: string; seq?: number }[] = [];
+    let bytes = 64;
+    const rest: FetchJob[] = [];
+    for (const job of this.queue) {
+      const batchable = job.kind === "body" || job.seq !== undefined;
+      const item = job.seq === undefined ? { node: job.node, message_id: job.messageId }
+        : { node: job.node, message_id: job.messageId, seq: job.seq };
+      const size = JSON.stringify(item).length + 1;
+      if (!batchable || items.length >= BATCH_ROWS || bytes + size > BATCH_BYTES) {
+        rest.push(job);
+        continue;
+      }
+      bytes += size;
+      items.push(item);
+      jobs.set(jobKey(job), job);
+      if (job.kind === "reply") {
+        const key = transcriptKey(job.node, job.messageId);
+        left.set(key, (left.get(key) ?? 0) + 1);
+      }
+    }
+    if (!items.length) return false;
+    this.queue = rest;
+    const id = this.nextId++;
+    this.batch = { id, jobs, left, epoch: this.epoch };
+    for (const job of jobs.values()) {
+      const key = transcriptKey(job.node, job.messageId);
+      if (job.kind === "body") this.store.messageBodies.set(key, { loading: true });
+      else this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: true });
+    }
+    this.send({ v: 1, type: "text_batch", id, items });
+    return true;
+  }
+
+  /** Settles a text_batch frame. Returns true when the message belonged to the batch in flight. */
+  private settleBatch(msg: ServerMessage): boolean {
+    const b = this.batch;
+    if (!b || !("re" in msg) || msg.re !== b.id) return false;
+    if (msg.type === "text_item") {
+      if (b.epoch === this.epoch) this.applyItem(b, msg);
+      return true;
+    }
+    if (msg.type !== "text_batch_done" && msg.type !== "error") return false;
+    this.batch = null;
+    if (msg.type === "error" && msg.code === "rate_limited") this.backoffUntil = Date.now() + RATE_BACKOFF_MS;
+    if (b.epoch === this.epoch) {
+      // A row the batch did not answer is not left loading; a refused batch is asked again later.
+      for (const job of b.jobs.values()) {
+        const key = transcriptKey(job.node, job.messageId);
+        const st = job.kind === "body" ? this.store.messageBodies.get(key) : this.store.transcripts.get(key);
+        if (!st?.loading) continue;
+        if (msg.type === "error" && msg.code !== "rate_limited") {
+          if (job.kind === "body") this.store.messageBodies.set(key, { loading: false, error: msg.code });
+          else this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: false, error: msg.code });
+          continue;
+        }
+        if (job.kind === "body") this.store.messageBodies.delete(key);
+        else this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: false });
+        if (msg.type === "error") this.queue.push(job);
+      }
+      this.emit("data");
+    }
+    this.pump();
+    return true;
+  }
+
+  private applyItem(b: NonNullable<Client["batch"]>, msg: TextItem): void {
+    const key = transcriptKey(msg.node, msg.message_id);
+    const job: FetchJob = msg.seq === undefined ? { kind: "body", node: msg.node, messageId: msg.message_id }
+      : { kind: "reply", node: msg.node, messageId: msg.message_id, seq: msg.seq };
+    b.jobs.delete(jobKey(job));
+    let pending = false;
+    if (msg.seq !== undefined) {
+      const left = (b.left.get(key) ?? 1) - 1;
+      b.left.set(key, left);
+      pending = left > 0;
+    }
+    if (msg.code === "rate_limited") {
+      this.backoffUntil = Date.now() + RATE_BACKOFF_MS;
+      if (msg.seq === undefined) this.store.messageBodies.delete(key);
+      else this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: pending });
+      this.queue.push(job);
+    } else {
+      this.store.applyTextItem(msg, pending);
+    }
+    this.emit("data");
+  }
+
   /** Settles the in-flight fetch. Returns true when the message was its answer. */
   private settleFetch(msg: ServerMessage): boolean {
+    if (this.settleBatch(msg)) return true;
     const f = this.inFlight;
     if (!f || !("re" in msg) || msg.re !== f.id) return false;
     if (msg.type !== "message_body" && msg.type !== "transcript" && msg.type !== "error") return false;
@@ -230,6 +339,7 @@ export class Client {
     this.authorityLost = reason;
     this.queue = [];
     this.inFlight = null;
+    this.batch = null;
     // Also clears message bodies and replies (RosterStore.clearGrantScoped).
     this.store.clearAllForReauth();
     this.bindings.clear();
@@ -266,6 +376,7 @@ export class Client {
     this.epoch++;
     this.queue = [];
     this.inFlight = null;
+    this.batch = null;
     this.bindings.clear();
     this.harness = null;
     this.decideById.clear();
@@ -312,7 +423,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "message_body", "executor", "commands", "send"],
+          : ["observe", "activity", "transcript", "harness_transcript", "message_body", "text_batch", "executor", "commands", "send"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -354,7 +465,7 @@ export class Client {
         if (this.settleFetch(msg)) return;
         if (this.settleHarness(msg)) return;
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
-        if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript") return;
+        if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript" || msg.type === "text_item" || msg.type === "text_batch_done") return;
         if (this.receiveSend(msg)) return;
         if (this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
@@ -388,6 +499,7 @@ export class Client {
       this.store.wsOpen = false;
       this.inFlight = null;
       this.harness = null;
+      this.batch = null;
       this.closeExecutors();
       this.closeSends();
       if (ev.code === 4409) {

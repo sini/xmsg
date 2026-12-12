@@ -4,7 +4,7 @@ import { choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, re
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import { CLIENT_DEFAULTS, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
-import type { ExecutorSessionRow, HarnessPage, ServerMessage } from "./protocol.ts";
+import type { ExecutorSessionRow, HarnessPage, ServerMessage, TextItem } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import type { Agent, SendView } from "./conversations.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
@@ -14,6 +14,9 @@ const PANE_REFRESH_MS = 5_000;
 /** Message text is read without a click, a few reads at a time; the server allows 30 a minute per sign-in. */
 const TEXT_IN_FLIGHT = 3;
 const TEXT_BACKOFF_MS = 15_000;
+/** A text_batch names at most one page of rows, and stays well inside the 16 KiB client frame. */
+const TEXT_BATCH_ROWS = 100;
+const TEXT_BATCH_BYTES = 12 * 1024;
 const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
 const RECONNECT_CAP_MS = CLIENT_DEFAULTS.reconnect_cap_ms;
 const RECONNECT_MAX_ATTEMPTS = CLIENT_DEFAULTS.reconnect_max_attempts;
@@ -62,6 +65,9 @@ class MissionControlClient {
   private readonly pendingTranscripts = new Map<number, string>();
   private readonly pendingMessageBodies = new Map<number, string>();
   private textBackoffUntil = 0;
+  /** The text_batch in flight: its id, its rows' keys, and the reply seqs still unanswered per message. */
+  private textBatch: { id: number; bodies: Set<string>; replies: Map<string, number> } | null = null;
+  private textRender: number | null = null;
   private textTimer: number | null = null;
   /** Set from a connection's open or a grant-scoped clear until a hello admits the grant: no text is read meanwhile. */
   private textHalted = false;
@@ -356,6 +362,10 @@ class MissionControlClient {
       return r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
     };
     const order = [...wanted.filter(onScreen), ...wanted.filter((e) => !onScreen(e) && e.closest("[data-text-all]"))];
+    if (this.store.capabilities.includes("text_batch")) {
+      this.readTextBatch(order);
+      return;
+    }
     for (const e of order) {
       if (this.pendingMessageBodies.size + this.pendingTranscripts.size >= TEXT_IN_FLIGHT) return;
       const { textWant, textNode, textMessage } = e.dataset;
@@ -363,6 +373,96 @@ class MissionControlClient {
       if (textWant === "body") this.requestMessageBody(textNode, textMessage, false);
       else this.requestTranscript(textNode, textMessage, undefined, false);
     }
+  }
+
+  /** One text_batch for the wanted rows, on screen first; the next page is read when it is done. */
+  private readTextBatch(order: HTMLElement[]): void {
+    if (this.textBatch) return;
+    const caps = this.store.capabilities;
+    const items: { node: string; message_id: string; seq?: number }[] = [];
+    const seen = new Set<string>();
+    const bodies = new Set<string>();
+    const replies = new Map<string, number>();
+    let bytes = 64;
+    for (const e of order) {
+      if (items.length >= TEXT_BATCH_ROWS) break;
+      const { textWant, textNode, textMessage, textSeq } = e.dataset;
+      if (!textNode || !textMessage) continue;
+      const key = transcriptKey(textNode, textMessage);
+      if (textWant === "body" ? !caps.includes("message_body") : !caps.includes("transcript")) continue;
+      if (textWant !== "body" && textSeq === undefined) {
+        // A reply row that names no seq is read as a page, as before.
+        if (this.pendingTranscripts.size < TEXT_IN_FLIGHT) this.requestTranscript(textNode, textMessage, undefined, false);
+        continue;
+      }
+      const seq = textWant === "body" ? undefined : Number(textSeq);
+      const item = seq === undefined ? { node: textNode, message_id: textMessage } : { node: textNode, message_id: textMessage, seq };
+      const itemKey = `${key}\0${seq ?? ""}`;
+      if (seen.has(itemKey)) continue;
+      bytes += JSON.stringify(item).length + 1;
+      if (bytes > TEXT_BATCH_BYTES) break;
+      seen.add(itemKey);
+      items.push(item);
+      if (seq === undefined) bodies.add(key);
+      else replies.set(key, (replies.get(key) ?? 0) + 1);
+    }
+    if (!items.length) return;
+    const id = this.nextId++;
+    for (const key of bodies) this.store.messageBodies.set(key, { loading: true });
+    for (const key of replies.keys()) this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: true });
+    this.textBatch = { id, bodies, replies };
+    this.sendJson({ v: 1, type: "text_batch", id, items });
+  }
+
+  /** Ends the batch in flight: a row it did not answer is not left loading. */
+  private settleTextBatch(code?: string): void {
+    const batch = this.textBatch;
+    if (!batch) return;
+    this.textBatch = null;
+    if (code === "rate_limited") this.textBackoffUntil = Date.now() + TEXT_BACKOFF_MS;
+    const failed = code && code !== "rate_limited" ? { loading: false, error: code } : null;
+    for (const key of batch.bodies) {
+      if (!this.store.messageBodies.get(key)?.loading) continue;
+      if (failed) this.store.messageBodies.set(key, failed);
+      else this.store.messageBodies.delete(key);
+    }
+    for (const key of batch.replies.keys()) {
+      const st = this.store.transcripts.get(key);
+      if (!st?.loading) continue;
+      if (failed) this.store.transcripts.set(key, { ...st, ...failed });
+      else if (st.replies?.length || st.asked?.length) this.store.transcripts.set(key, { ...st, loading: false });
+      else this.store.transcripts.delete(key);
+    }
+  }
+
+  private receiveTextItem(msg: TextItem): void {
+    const batch = this.textBatch;
+    if (!batch || msg.re !== batch.id) return;
+    const key = transcriptKey(msg.node, msg.message_id);
+    let pending = false;
+    if (msg.seq !== undefined) {
+      const left = (batch.replies.get(key) ?? 1) - 1;
+      batch.replies.set(key, left);
+      pending = left > 0;
+    } else {
+      batch.bodies.delete(key);
+    }
+    if (msg.code === "rate_limited") {
+      // A rate-limited row is not a failure: it waits, and every read waits for the backoff.
+      this.textBackoffUntil = Date.now() + TEXT_BACKOFF_MS;
+      if (msg.seq === undefined) this.store.messageBodies.delete(key);
+      else {
+        const st = this.store.transcripts.get(key);
+        if (st && (st.replies?.length || st.asked?.length)) this.store.transcripts.set(key, { ...st, loading: pending });
+        else if (!pending) this.store.transcripts.delete(key);
+      }
+    } else {
+      this.store.applyTextItem(msg, pending);
+    }
+    this.textRender ??= requestAnimationFrame(() => {
+      this.textRender = null;
+      this.renderNow();
+    });
   }
 
   private harnessTarget(): { node: string; session: string; key: string } | null {
@@ -510,6 +610,7 @@ class MissionControlClient {
     this.textHalted = true;
     this.pendingMessageBodies.clear();
     this.pendingTranscripts.clear();
+    this.textBatch = null;
     this.harnessView = null;
     this.pane = null;
     // A choice's form is read under the grant too; its reads and answers are abandoned with it.
@@ -1105,6 +1206,7 @@ class MissionControlClient {
               "transcript",
               "harness_transcript",
               "message_body",
+              "text_batch",
               ...(this.offeredLive ? ["live_view"] : []),
               "pane_view",
             ],
@@ -1238,6 +1340,19 @@ class MissionControlClient {
           if (!this.pendingTranscripts.delete(msg.re)) return;
         } else if (msg.type === "message_body") {
           if (!this.pendingMessageBodies.delete(msg.re)) return;
+        } else if (msg.type === "text_item") {
+          this.receiveTextItem(msg);
+          return;
+        } else if (msg.type === "text_batch_done") {
+          if (this.textBatch?.id === msg.re) {
+            this.settleTextBatch();
+            this.renderNow();
+          }
+          return;
+        } else if (msg.type === "error" && msg.re !== undefined && msg.re === this.textBatch?.id) {
+          this.settleTextBatch(msg.code);
+          this.renderNow();
+          return;
         } else if (msg.type === "error" && msg.re !== undefined) {
           const pending = this.pendingCommands.get(msg.re);
           if (pending) {
@@ -1287,6 +1402,7 @@ class MissionControlClient {
           // The store dropped the text read under the old scope; reads in flight are abandoned with it.
           this.pendingMessageBodies.clear();
           this.pendingTranscripts.clear();
+          this.textBatch = null;
         }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.applyPendingRoute();

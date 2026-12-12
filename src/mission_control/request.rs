@@ -88,6 +88,21 @@ pub(super) enum Request {
         node: String,
         message_id: String,
     },
+    /// A page of message bodies (no `seq`) and exact replies (`seq`), answered per item.
+    TextBatch {
+        v: u8,
+        id: u32,
+        items: Vec<TextItem>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TextItem {
+    pub node: String,
+    pub message_id: String,
+    #[serde(default)]
+    pub seq: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,8 +178,14 @@ pub(super) fn decode_for_role_with_public(
                 reply,
             })
         }
+        "text_batch" if viewer => {
+            return Err(RequestError {
+                code: Code::Forbidden,
+                reply,
+            })
+        }
         "hello" | "subscribe" | "unsubscribe" | "history" | "pane_view" | "transcript"
-        | "harness_transcript" | "message_body" => {}
+        | "harness_transcript" | "message_body" | "text_batch" => {}
         "prepare" | "commit" | "lookup" => {
             return Err(RequestError {
                 code: Code::Unsupported,
@@ -265,6 +286,20 @@ pub(super) fn decode_for_role_with_public(
             || message_id.len() > 256
             || !message_id.bytes().all(|b| b.is_ascii_graphic())
             || after.is_some_and(|a| a < 0) =>
+        {
+            return Err(bad(reply));
+        }
+        Request::TextBatch { items, .. }
+            if items.is_empty()
+                || items.len() > crate::observe_texts::MAX_ITEMS
+                || !items.iter().all(|item| {
+                    super::authority::valid_node(&item.node)
+                        && crate::observe_texts::TextQuery {
+                            message_id: item.message_id.clone(),
+                            seq: item.seq,
+                        }
+                        .valid()
+                }) =>
         {
             return Err(bad(reply));
         }
