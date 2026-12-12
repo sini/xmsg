@@ -452,7 +452,7 @@ type HarnessAddressRow = (
     Option<String>,
 );
 
-fn verify_successor_harness_address(
+pub(crate) fn verify_successor_harness_address(
     tx: &Transaction<'_>,
     successor: &ExecRef,
 ) -> Result<Option<String>, ErrorCode> {

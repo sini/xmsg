@@ -545,6 +545,15 @@ export interface ExecutorSessionRow {
   pending_choice?: { choice_id: string; expires_at: number; selects: number };
   /** The newest settled typed choice and what became of it. */
   last_choice?: { choice_id: string; state: string };
+  /** The conversation the executor attests this row to, while it is exactly the node's current activity. */
+  binding?: ExecutorBinding;
+}
+
+/** An attested executor row's conversation: endpoint id, state_epoch and activity incarnation. */
+export interface ExecutorBinding {
+  endpoint: string;
+  state_epoch: string;
+  incarnation: number;
 }
 
 /** A parked choice's live form, read on demand and never kept. Free-text properties are absent. */
@@ -1170,6 +1179,7 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         "ready_for_work",
         "pending_choice",
         "last_choice",
+        "binding",
       ]),
     );
     const att = asObject(
@@ -1294,6 +1304,14 @@ function decodeExecutorView(raw: unknown): ExecutorView {
       row.last_choice = {
         choice_id: asString(last.choice_id, "executor.session.last_choice.choice_id"),
         state: asString(last.state, "executor.session.last_choice.state"),
+      };
+    }
+    if (s.binding !== undefined) {
+      const b = asObject(s.binding, "executor.session.binding", new Set(["endpoint", "state_epoch", "incarnation"]));
+      row.binding = {
+        endpoint: asString(b.endpoint, "executor.session.binding.endpoint"),
+        state_epoch: asString(b.state_epoch, "executor.session.binding.state_epoch"),
+        incarnation: asInt(b.incarnation, "executor.session.binding.incarnation", 0),
       };
     }
     return row;

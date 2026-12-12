@@ -333,6 +333,7 @@ service client's `AgentClient` use it:
 | `{"action":"codex_revoke","session_id","revoked"?}` | `{"status":"ok"}` (`xmsg register codex --revoke`/`--unrevoke` and `xmsg unregister --codex-session`; `revoked` defaults to `true`) |
 | `{"action":"activity","schema_version","harness","event","session",…}` | `{"ok":true}`, written once the server has checked the peer and, for Claude, attested its ancestry; a refused peer's connection is closed with no reply. Sent by `xmsg activity hook` and `xmsg register claude --hook` (<Status id="fleet-observer.activity-export" />) |
 | `{"action":"mcp_start","schema_version"?,"label"?,…}` | Sent once by `xmsg mcp` at startup to register its session; not for other clients |
+| `{"action":"executor_launch_lookup","schema_version","nonce","pane_pid"}` | `{"status":"ok","address","node","activity"?}`; the executor's launch lookup, not for other clients. <Status id="mission-control.approval-binding" /> `activity` is `{ state_epoch, incarnation }` only for one live bare-id Claude tag whose activity row the pane's own live process owns ([attested activity](/reference/executor-contracts/#attested-activity-on-harness_address)) |
 
 ---
 
@@ -1055,6 +1056,15 @@ Both HTTP bindings accept the same scope in the path.
 Percent-encode the session endpoint path segment. The `executor` scope
 delivers `snapshot.executor` and `executor_changed` replacement views
 (`delivery: delayed`).
+<Status id="mission-control.approval-binding" /> A session row can carry
+`binding: { endpoint, state_epoch, incarnation }`, the conversation its
+executor [attests](/reference/executor-contracts/#attested-activity-on-harness_address)
+it to. Mission Control emits it only for a resolved harness address on the
+row's own node, and only while that address, `state_epoch` and incarnation
+match the node's current activity exactly (the same check a send target
+passes); the endpoint is the matched endpoint's id. A Decide's prepared
+presentation echoes the frozen row's `binding` while that row still shows the
+same `approval_ref`, and nothing otherwise.
 
 A `snapshot` is applied at its `final` part. A later `event` carries a
 collector sequence and an opaque cursor. SSE sends a single JSON

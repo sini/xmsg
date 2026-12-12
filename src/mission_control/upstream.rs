@@ -282,6 +282,21 @@ impl ReadHub {
         Ok(())
     }
 
+    /// Binds each row of an executor view to the conversation its harness address attests,
+    /// against this hub's current node records.
+    pub(super) fn bind_executor(&self, view: &mut super::executor_wire::ExecutorView) {
+        let state = self.state.lock().ok();
+        for row in &mut view.sessions {
+            row.binding = state.as_ref().and_then(|state| {
+                super::send::executor_binding(
+                    state.hub.nodes_ref(),
+                    &view.node,
+                    row.harness_address.as_ref(),
+                )
+            });
+        }
+    }
+
     pub(crate) fn accept_executor(
         &self,
         view: super::executor_wire::ExecutorView,
@@ -1040,6 +1055,65 @@ fn milliseconds(seconds: i64) -> i64 {
 mod tests {
     use super::*;
     use crate::mission_control::authority::Scope;
+
+    /// C9 wiring: the hub binds an executor view's rows against its own current node records.
+    #[test]
+    fn c9_read_hub_binds_executor_rows_against_its_current_node() {
+        const ID: &str = "0199cecf-0123-7000-8000-000000000123";
+        const EPOCH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let address = format!("{ID}@n1");
+        let hub = ReadHub::new(&super::super::limits::ReadLimits::default()).unwrap();
+        let node: Node = serde_json::from_value(serde_json::json!({
+            "node":"n1","status":"healthy","delivery":"live","history_hidden":false,
+            "endpoints":[{
+                "descriptor":{"id":address,"node":"n1","kind":"instance","harness":"claude",
+                    "state":"registered"},
+                "activity":{"state":"idle","state_epoch":EPOCH,"incarnation":3,"revision":1,
+                    "changed_at":1,"fresh_at":1},
+                "activity_stale":false
+            }],
+            "endpoints_truncated":false,"exchanges":[],"source_gaps":[]
+        }))
+        .unwrap();
+        hub.state
+            .lock()
+            .unwrap()
+            .hub
+            .apply(node, Vec::new(), Vec::new(), 1, Instant::now())
+            .unwrap();
+        let mut view: super::super::executor_wire::ExecutorView =
+            serde_json::from_value(serde_json::json!({
+                "node":"n1","delivery":"live","observed_at":1,"available":{"state":"ok"},
+                "truncated":false,"templates":[],"sessions":[{
+                    "session_id":"s-1","generation":1,"team_id":"t","harness":"claude",
+                    "repo_identity":"r","base_revision":"a".repeat(40),"state":"working",
+                    "ready":true,"address":null,"observed_at":1,
+                    "attention":{"state":"working","stop_reason":null,"not_supported":[],
+                        "refused_permissions":0}
+                }]
+            }))
+            .unwrap();
+        view.sessions[0].harness_address = Some(
+            serde_json::from_value(serde_json::json!({
+                "state":"resolved","address":address,"state_epoch":EPOCH,"incarnation":3
+            }))
+            .unwrap(),
+        );
+        hub.bind_executor(&mut view);
+        let bound = serde_json::to_value(&view.sessions[0]).unwrap();
+        assert_eq!(
+            bound["binding"],
+            serde_json::json!({"endpoint":address,"state_epoch":EPOCH,"incarnation":3})
+        );
+        assert!(bound.get("harness_address").is_none(), "{bound}");
+        view.sessions[0]
+            .harness_address
+            .as_mut()
+            .unwrap()
+            .incarnation = Some(2);
+        hub.bind_executor(&mut view);
+        assert_eq!(view.sessions[0].binding, None, "a stale binding is dropped");
+    }
 
     #[test]
     fn live_and_delayed_sources_produce_the_same_view_shape() {

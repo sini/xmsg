@@ -407,6 +407,23 @@ pub(crate) struct ExecutorSessionRow {
     /// The newest settled typed choice and its state; projected per record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_choice: Option<LastChoice>,
+    /// The executor's harness address resolution, kept in this process to build `binding`.
+    #[serde(skip)]
+    pub harness_address: Option<HarnessAddressMirror>,
+    /// The conversation this row is attested to, while that is exactly the node's current
+    /// activity (`send::executor_binding`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ExecutorBinding>,
+}
+
+/// An executor row's attested conversation: the endpoint id, the daemon's `state_epoch` and the
+/// activity incarnation, as `send::resolve` matched them against the node's current record.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExecutorBinding {
+    pub endpoint: String,
+    pub state_epoch: String,
+    pub incarnation: u64,
 }
 
 /// A pending typed choice as a browser row shows it: its id, expiry and question count. The
@@ -832,13 +849,13 @@ pub(crate) struct StatusReport {
     pub ready_for_work: bool,
     #[serde(default)]
     pub last_choice: Option<LastChoice>,
-    /// The harness address resolution; accepted so it cannot make the node unreadable, not shown.
+    /// The harness address resolution; never shown, only bound against the node (`binding`).
     #[serde(default)]
     pub harness_address: Option<HarnessAddressMirror>,
 }
 
 /// Every field the executor's `HarnessAddressReport` can emit, the attested incarnation included.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[allow(dead_code, reason = "strict mirror fields pinned by shared vectors")]
 pub(crate) struct HarnessAddressMirror {
@@ -853,7 +870,7 @@ pub(crate) struct HarnessAddressMirror {
     pub incarnation: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HarnessAddressState {
     Pending,
@@ -1164,6 +1181,8 @@ impl ExecutorPoller {
                                 choice_id: bound_str(&c.choice_id),
                                 state: bound_str(&c.state),
                             }),
+                            harness_address: item.status.harness_address,
+                            binding: None,
                         });
                     }
                     let mut templates = Vec::new();

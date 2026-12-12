@@ -78,15 +78,18 @@ SENT_MID = "m-sent-1"
 SENDER = f"mission-control@{WS1}"
 
 
-def decide_presentation(msg, action=None, omit_ref=False, tool=None, other_action=None):
+def decide_presentation(msg, action=None, omit_ref=False, tool=None, other_action=None, binding=None):
     """The server's prepared `decide` presentation: the golden's fields and params, in its order. The
-    server echoes approval_ref and the live approval's `action` (when it has one). `omit_ref` models a
-    server that does not name the approval; `tool` and `other_action` a presentation of another action."""
+    server echoes approval_ref, the live approval's `action` (when it has one) and the frozen row's
+    attested `binding` (when it has one). `omit_ref` models a server that does not name the approval;
+    `tool` and `other_action` a presentation of another action."""
     p = dict(msg["params"], **({"tool_label": tool} if tool else {}))
     p["action"] = other_action or action
+    p["binding"] = binding
     names = [q["name"] for q in DECIDE_GOLDEN["params"]]
-    if "action" not in names:
-        names.append("action")
+    for extra in ("action", "binding"):
+        if extra not in names:
+            names.append(extra)
     return {"verb": msg["verb"], "node": msg["target"]["node"], "selector": msg["target"]["selector"],
             "params": [{"name": n, "value": p[n]} for n in names
                        if not (n == "approval_ref" and omit_ref) and p.get(n) is not None]}
@@ -102,8 +105,9 @@ def send_presentation(msg, text=None):
     return {k: values[k] for k in SEND_GOLDEN}
 
 
-def exec_row(session_id, generation, address, approval=None):
-    """One executor session; `approval` is a pending_approval object (awaiting approval) or None (working)."""
+def exec_row(session_id, generation, address, approval=None, binding=None):
+    """One executor session; `approval` is a pending_approval object (awaiting approval) or None (working);
+    `binding` the conversation the executor attests the row to, if any."""
     waiting = approval is not None
     attention = {"state": "awaiting_approval" if waiting else "working", "stop_reason": None, "not_supported": [],
                  "refused_permissions": 0}
@@ -112,7 +116,13 @@ def exec_row(session_id, generation, address, approval=None):
     return {"session_id": session_id, "generation": generation, "team_id": "synthetic", "harness": "claude",
             "repo_identity": "example/synthetic", "base_revision": "a" * 40,
             "state": "awaiting_approval" if waiting else "working", "attention": attention, "ready": True,
-            "address": address, "observed_at": NOW_MS - 1000, "backend": "tmux"}
+            "address": address, "observed_at": NOW_MS - 1000, "backend": "tmux",
+            **({"binding": binding} if binding else {})}
+
+
+def bound(endpoint_id, incarnation=1, state_epoch="e1"):
+    """An executor row's attested binding to one conversation."""
+    return {"endpoint": endpoint_id, "state_epoch": state_epoch, "incarnation": incarnation}
 
 
 ACTION = {"subject": "git push origin main", "more": 2}
@@ -222,6 +232,7 @@ class Fixture:
         self.lead_incarnation = 1
         self.ended = False          # add an ended (released) session on the workstation, active a moment ago
         self.harness_error = None   # answer harness_transcript reads with this error code
+        self.attest = False         # set_approval rows carry an exact binding to their address's current generation
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
         self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
                      BOX: exec_view(BOX, [exec_row("build-session", 3, BUILD)]),
@@ -262,19 +273,31 @@ class Fixture:
         self.send({"v": 1, "type": "event", "sub": self.exec_subs[node], "seq": self.seq, "cursor": f"x{self.seq}",
                    "at": NOW_MS, "delta": {"kind": "executor_changed", **self.exec[node]}})
 
-    def set_approval(self, node, session_id, generation, address, appr, push=True):
+    def set_approval(self, node, session_id, generation, address, appr, push=True, binding=None):
         rows = [r for r in self.exec[node]["sessions"] if r["session_id"] != session_id or r["generation"] != generation]
-        self.exec[node]["sessions"] = rows + [exec_row(session_id, generation, address, appr)]
+        if binding is None and self.attest:
+            binding = bound(address, self.lead_incarnation if address == LEAD else 1)
+        self.exec[node]["sessions"] = rows + [exec_row(session_id, generation, address, appr, binding)]
         if push:
             self.push_exec(node)
 
-    def live_action(self, msg):
-        """The current approval's action for a prepare's target, as the server reads it at prepare."""
+    def live_row(self, msg):
         sel = msg["target"]["selector"]
         for r in self.exec.get(msg["target"]["node"], {}).get("sessions", []):
             if r["session_id"] == sel["session_id"] and r["generation"] == sel["generation"]:
-                return r["attention"].get("pending_approval", {}).get("action")
+                return r
         return None
+
+    def live_action(self, msg):
+        """The current approval's action for a prepare's target, as the server reads it at prepare."""
+        r = self.live_row(msg)
+        return r["attention"].get("pending_approval", {}).get("action") if r else None
+
+    def live_binding(self, msg):
+        """The frozen row's binding, as the server echoes it: only while that row shows the approval."""
+        r = self.live_row(msg)
+        pa = r["attention"].get("pending_approval", {}) if r else {}
+        return r.get("binding") if r and pa.get("approval_ref") == msg["params"].get("approval_ref") else None
 
     def release(self):
         """Sends the held settled receipts on the current connection."""
@@ -537,7 +560,9 @@ class Fixture:
                 # tamper: the server presents another action than the one shown
                 "presentation": decide_presentation(
                     msg, self.live_action(msg), omit_ref=mode == "omit-ref", tool="Write" if mode == "tamper" else None,
-                    other_action={"subject": "rm -rf /tmp/synthetic", "more": 0} if mode == "tamper-action" else None)}
+                    other_action={"subject": "rm -rf /tmp/synthetic", "more": 0} if mode == "tamper-action" else None,
+                    binding=None if mode == "omit-binding" else
+                    bound(LEAD, 2) if mode == "tamper-binding" else self.live_binding(msg))}
             if mode == "hold-prepared":
                 self.held_prepared.append(prepared)
             else:
@@ -1628,6 +1653,64 @@ def cell_inline_unattested(run):
         context.close()
 
 
+def cell_inline_attested(run):
+    """C6, built with inline decide on. A request is decided inline only in the conversation its row is
+    attested to, exactly: endpoint, state_epoch and incarnation. Attested to I1, the I1 conversation shows
+    Decide with its action; once the address re-registers as I2, a fresh tab shows no Decide in I2; the
+    same incarnation under another state_epoch shows none; an address-only row (no binding) shows none."""
+    run.fx.attest = True
+    context, page = open_live_approval(run)
+    try:
+        expect(card(page, "decide").locator("[data-action]")).to_have_text("Action: git push origin main and 2 more")
+        expect(card(page, "decide").locator("[data-unattested]")).to_have_count(0)
+        expect(marker(page, WS1, LEAD)).to_be_visible()
+    finally:
+        context.close()
+    # The same address re-registered as incarnation 2; the row stays attested to 1. A fresh tab in I2.
+    run.fx.lead_incarnation = 2
+    context, page = run.page(conv_hash(WS1, LEAD, 2))
+    try:
+        expect(card(page, "handoff").locator("[data-unattested]")).to_be_visible(timeout=8000)
+        expect(page.locator("[data-decide]")).to_have_count(0)
+        expect(marker(page, WS1, LEAD, 2)).to_have_count(0)
+    finally:
+        context.close()
+    # The same incarnation under another state_epoch (the daemon's activity store was reset).
+    run.fx.lead_incarnation = 1
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), push=False, binding=bound(LEAD, 1, state_epoch="e0"))
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        expect(card(page, "handoff").locator("[data-unattested]")).to_be_visible(timeout=8000)
+        expect(page.locator("[data-decide]")).to_have_count(0)
+    finally:
+        context.close()
+    # Address only: the seam never attests by address.
+    run.fx.attest = False
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), push=False)
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        expect(card(page, "handoff").locator("[data-unattested]")).to_be_visible(timeout=8000)
+        expect(page.locator("[data-decide]")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_flag_binding_echo(run):
+    """A prepared presentation whose binding is not the conversation's, or that names none, commits nothing."""
+    for mode in ("tamper-binding", "omit-binding"):
+        run.fx.reset()
+        run.fx.attest = True
+        run.fx.decide_mode = mode
+        context, page = open_live_approval(run)
+        try:
+            card(page, "decide").locator("[data-decide='approve']").click()
+            expect(status_of(page)).to_have_attribute("data-decide-code", "local_mismatch", timeout=5000)
+            page.wait_for_timeout(300)
+            assert not frames_of(run.fx, "commit"), f"{mode}: committed under another binding"
+        finally:
+            context.close()
+
+
 def cell_request_open_target(run):
     """"Open in Requests" names one exact executor session generation. Followed while it is pending, the
     current view selects that row; followed after a newer generation superseded it, it says so and selects
@@ -2195,6 +2278,7 @@ CELLS = {
     "request-choice": cell_request_choice,
     "request-open-target": cell_request_open_target,
     "inline-unattested": cell_inline_unattested,
+    "inline-attested": cell_inline_attested,
     "request-viewer": cell_request_viewer,
     "request-coverage": cell_request_coverage,
     "request-heartbeat-focus": cell_request_heartbeat_focus,
@@ -2217,21 +2301,18 @@ CELLS = {
     "send-unavailable": cell_send_unavailable,
     "send-revoke": cell_send_revoke,
     "send-no-echo": cell_send_no_echo,
+    "flag-binding-echo": cell_flag_binding_echo,
 }
 WEBKIT_CELLS = ("bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives")
-# inline-* cells build with INLINE_DECIDE on; flag-* cells also stub the attestation seam (Unit B) to
-# attest by address, to exercise the decision path. The default build hands every request off.
+# inline-* and flag-* cells build with INLINE_DECIDE on; flag-* cells' executor rows carry an exact
+# attested binding (Fixture.attest), to exercise the decision path. The default build hands every request off.
 INLINE_EDIT = ("model.ts", "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;")
-ATTEST_EDIT = ("model.ts", "export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {\n  return undefined;",
-               "export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {\n  return generationOf(_entry);")
 
 
 def build_edits(cell):
-    if cell.startswith("flag-"):
-        return [INLINE_EDIT, ATTEST_EDIT]
-    return [INLINE_EDIT] if cell.startswith("inline-") else []
+    return [INLINE_EDIT] if cell.startswith(("inline-", "flag-")) else []
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
@@ -2333,8 +2414,22 @@ MUTANTS = [
     ("choice-ignored", "request-choice", "model.ts",
      "      if (choice && choice.expires_at * 1000 > serverNow) {", "      if (false) {"),
     ("attest-by-address", "inline-unattested", "model.ts",
-     "export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {\n  return undefined;",
-     "export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {\n  return generationOf(_entry);"),
+     "  const b = row.binding;\n", "  if (row.address === entry.descriptor.id) return generationOf(entry);\n  const b = row.binding;\n"),
+    ("attest-by-address-c6", "inline-attested", "model.ts",
+     "  const b = row.binding;\n", "  if (row.address === entry.descriptor.id) return generationOf(entry);\n  const b = row.binding;\n"),
+    ("any-executor-generation", "inline-attested", "model.ts",
+     "  if (b.incarnation !== a.incarnation) return undefined;\n", ""),
+    ("ignore-state-epoch", "inline-attested", "model.ts",
+     "  if (b.state_epoch !== a.state_epoch) return undefined;\n", ""),
+    ("first-seen-binding", "inline-attested", "model.ts",
+     "  if (!b || !a || b.endpoint !== entry.descriptor.id) return undefined;\n",
+     "  if (!a || (b?.endpoint ?? row.address) !== entry.descriptor.id) return undefined;\n"
+     "  const seen = `${row.session_id}/${row.generation}`;\n"
+     "  if (!FIRST_SEEN.has(seen)) FIRST_SEEN.set(seen, a.incarnation);\n"
+     "  return FIRST_SEEN.get(seen) === a.incarnation ? a.incarnation : undefined;\n"
+     "}\nconst FIRST_SEEN = new Map<string, number>();\nfunction unusedSeam(b: any, a: any): number | undefined {\n"),
+    ("binding-echo-unchecked", "flag-binding-echo", "client.ts",
+     "          !sameBinding(param(\"binding\"), d.target.binding) ||\n", ""),
     ("action-unchecked", "flag-changed-before-commit", "client.ts",
      " ||\n          JSON.stringify(param(\"action\") ?? null) !== JSON.stringify(d.target.action ?? null);", ";"),
     ("revoke-keeps-decision", "flag-revoke", "../../mc-roster/src/projection.ts",
@@ -2432,6 +2527,7 @@ def run_cells(p, args, assets, names, viewport, roster=REPO / "assets/mc-roster"
     try:
         for name in names:
             fx.reset()
+            fx.attest = name.startswith("flag-")
             try:
                 CELLS[name](Run(browser, origin, fx, viewport))
                 print(f"PASS {name} [{args.engine} {viewport['width']}x{viewport['height']}]", flush=True)
@@ -2530,7 +2626,7 @@ def main():
             list(CELLS) if args.engine == "chromium" else list(WEBKIT_CELLS))
         viewport = DESKTOP if args.engine == "chromium" else IPAD_PORTRAIT
         failed = []
-        for edits in ([], [INLINE_EDIT], [INLINE_EDIT, ATTEST_EDIT]):
+        for edits in ([], [INLINE_EDIT]):
             group = [n for n in names if build_edits(n) == edits]
             if not group:
                 continue

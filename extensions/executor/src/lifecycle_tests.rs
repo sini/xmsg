@@ -7717,20 +7717,57 @@ fn c0_harness_address_forms_match_the_executor_serializer() {
         state: crate::protocol::HarnessAddressState::Resolved,
         address: Some(address),
         reason: None,
+        state_epoch: None,
+        incarnation: None,
     })
     .unwrap();
     let pending = serde_json::to_value(crate::protocol::HarnessAddressReport {
         state: crate::protocol::HarnessAddressState::Pending,
         address: None,
         reason: None,
+        state_epoch: None,
+        incarnation: None,
+    })
+    .unwrap();
+    let attested = serde_json::to_value(crate::protocol::HarnessAddressReport {
+        state: crate::protocol::HarnessAddressState::Resolved,
+        address: forms[1]["address"].as_str().map(str::to_owned),
+        reason: None,
+        state_epoch: forms[1]["state_epoch"].as_str().map(str::to_owned),
+        incarnation: forms[1]["incarnation"].as_u64(),
     })
     .unwrap();
     assert_eq!(forms[0], resolved);
+    assert_eq!(forms[1], attested);
     assert_eq!(forms[2], pending);
-    // The attested form adds only the two later fields, which readers accept before this
-    // executor emits them.
-    let mut attested = forms[1].clone();
-    let extra = attested.as_object_mut().unwrap();
-    assert!(extra.remove("state_epoch").is_some() && extra.remove("incarnation").is_some());
-    assert_eq!(attested, resolved);
+}
+
+/// C3: the journal migration adds the attestation columns to a pre-change database in place,
+/// keeping every row.
+#[test]
+fn c3_harness_address_migration_keeps_every_row() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE harness_addresses(session_id TEXT NOT NULL,generation INTEGER NOT NULL,address TEXT,pid INTEGER,start INTEGER,boot TEXT,state TEXT NOT NULL,reason TEXT,PRIMARY KEY(session_id,generation));
+         INSERT INTO harness_addresses VALUES('s-1',1,'a@n',10,20,'boot','resolved',NULL),('s-2',3,NULL,NULL,NULL,NULL,'refused','none');",
+    )
+    .unwrap();
+    let rows = |db: &rusqlite::Connection| -> Vec<String> {
+        let mut query = db
+            .prepare("SELECT json_array(session_id,generation,address,pid,start,boot,state,reason,activity_epoch,activity_incarnation) FROM harness_addresses ORDER BY session_id")
+            .unwrap();
+        query
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let want = vec![
+        r#"["s-1",1,"a@n",10,20,"boot","resolved",null,null,null]"#.to_owned(),
+        r#"["s-2",3,null,null,null,null,"refused","none",null,null]"#.to_owned(),
+    ];
+    crate::execution::initialize(&db).unwrap();
+    assert_eq!(rows(&db), want);
+    crate::execution::initialize(&db).unwrap();
+    assert_eq!(rows(&db), want, "the migration is idempotent");
 }

@@ -18,7 +18,7 @@ import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
 import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey } from "./model.ts";
 import type { Conversation } from "./model.ts";
-import type { ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
+import type { ExecutorBinding, ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
 
 /** An executor-held approval, exactly as the executor reported it: what `decide` must name. */
 export interface DecideTarget {
@@ -32,6 +32,15 @@ export interface DecideTarget {
   expiresAt: number;
   approvalRef: string;
   action?: ExecutorPendingAction;
+  /** The executor's attested binding the card was shown under; the prepared echo must name it. */
+  binding: ExecutorBinding;
+}
+
+/** The prepared echo names exactly the binding the card was shown under; an absent echo never matches. */
+function sameBinding(echoed: unknown, shown: ExecutorBinding): boolean {
+  const e = echoed as Partial<ExecutorBinding> | null | undefined;
+  return typeof e === "object" && e !== null && e.endpoint === shown.endpoint &&
+    e.state_epoch === shown.state_epoch && e.incarnation === shown.incarnation;
 }
 
 /** A decision in these states blocks another for the same approval: in flight, admitted, or not settled. */
@@ -578,7 +587,7 @@ export class Client {
   private stillCurrent(t: DecideTarget): boolean {
     const row = this.store.executors.get(t.node)?.sessions.find((r) => r.session_id === t.session && r.generation === t.generation);
     const pa = row?.attention.pending_approval;
-    const entry = row?.address ? this.store.nodes.get(t.node)?.endpoints.find((e) => e.descriptor.id === row.address) : undefined;
+    const entry = row?.binding ? this.store.nodes.get(t.node)?.endpoints.find((e) => e.descriptor.id === row.binding?.endpoint) : undefined;
     return this.executorRead(t.node) === "ok" && row?.attention.state === "awaiting_approval" &&
       pa?.approval_ref === t.approvalRef && pa.tool_label === t.toolLabel && pa.expires_at === t.expiresAt &&
       JSON.stringify(pa.action ?? null) === JSON.stringify(t.action ?? null) &&
@@ -634,6 +643,7 @@ export class Client {
           p.selector.session_id !== d.target.session || p.selector.generation !== d.target.generation ||
           param("decision") !== d.choice || param("approval_ref") !== d.target.approvalRef ||
           param("tool_label") !== d.target.toolLabel || param("expires_at") !== d.target.expiresAt ||
+          !sameBinding(param("binding"), d.target.binding) ||
           JSON.stringify(param("action") ?? null) !== JSON.stringify(d.target.action ?? null);
       // Re-checked at commit time: the session may have been replaced, or the approval answered,
       // changed or expired, while the prepare was in flight. Nothing is committed then.
