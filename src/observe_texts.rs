@@ -22,6 +22,8 @@ pub struct TextQuery {
     pub message_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<crate::recipient_body::Receipt>,
 }
 
 impl TextQuery {
@@ -30,6 +32,10 @@ impl TextQuery {
             && self.message_id.len() <= 256
             && self.message_id.bytes().all(|b| b.is_ascii_graphic())
             && self.seq.is_none_or(|seq| seq >= 1)
+            && self
+                .receipt
+                .as_ref()
+                .is_none_or(|receipt| self.seq.is_none() && receipt.valid())
     }
 }
 
@@ -97,6 +103,13 @@ impl TextResult {
             && (self.status != TextStatus::CaptureDisabled || query.seq.is_none())
             && (self.status == TextStatus::Ok
                 || (self.body.is_none() && self.reply.is_none() && self.endpoints.is_none()))
+            && query.receipt.as_ref().is_none_or(|receipt| {
+                self.status != TextStatus::Ok
+                    || (self.body.is_some()
+                        && self.endpoints.as_ref().is_some_and(|(from, to)| {
+                            from == &receipt.sender && to == &receipt.recipient
+                        }))
+            })
             && match query.seq {
                 None => self.reply.is_none(),
                 Some(seq) => {
@@ -310,10 +323,12 @@ mod tests {
     #[test]
     fn requests_are_bounded_and_answers_are_matched() {
         let body = TextQuery {
+            receipt: None,
             message_id: "m-1".into(),
             seq: None,
         };
         let reply = TextQuery {
+            receipt: None,
             message_id: "m-1".into(),
             seq: Some(2),
         };
@@ -333,11 +348,13 @@ mod tests {
         }
         .valid());
         assert!(!TextQuery {
+            receipt: None,
             message_id: "m 1".into(),
             seq: None
         }
         .valid());
         assert!(!TextQuery {
+            receipt: None,
             message_id: "m".into(),
             seq: Some(0)
         }

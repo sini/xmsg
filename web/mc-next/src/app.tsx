@@ -496,7 +496,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
         <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
       </div>
       {text.kind === "text"
-        ? <p class="mc-text" data-text={row.key}>{text.text}{text.truncated ? <em class="mc-muted"> (truncated at its node)</em> : null}</p>
+        ? <p class="mc-text" data-text={row.key}>{text.text}{text.recipientCopy ? <em class="mc-muted"> (recipient copy)</em> : null}{text.truncated ? <em class="mc-muted"> (truncated at its node)</em> : null}</p>
         : text.kind === "deferred" || text.kind === "unsupported" ? <>
           {text.kind === "unsupported" ? <span class="mc-muted">This node does not support batched text. </span> : null}
           <button type="button" onClick={() => onWant(text.job)}>Load text</button>
@@ -1099,7 +1099,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
 
   const access: Access = { viewer: client.viewer, body: client.has("message_body"), transcript: client.has("transcript") };
   const rows = rowsFor(store, conv.id);
-  const texts = rows.map((r) => rowText(store, r, access));
+  const texts = rows.map((r) => rowText(store, r, access, conv.id));
   const { bound, history } = partition(rows, conv, client.bindings);
   const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
   const earlier = [...new Set(history.map((r) => client.bindings.get(r.key)?.get(conv.id))

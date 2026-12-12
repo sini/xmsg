@@ -669,6 +669,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     tx.execute_batch(crate::session_context::SCHEMA)?;
     tx.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
     tx.execute_batch(crate::message_body::SCHEMA)?;
+    tx.execute_batch(crate::recipient_body::SCHEMA)?;
     tx.execute_batch(crate::executor_forward::SCHEMA)?;
     tx.execute_batch(crate::public_selection::SCHEMA)?;
     tx.execute_batch(crate::activity::SCHEMA)?;

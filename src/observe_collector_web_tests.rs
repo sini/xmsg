@@ -65,6 +65,7 @@ fn hostile_view() -> NodeView {
         origin_hub: None,
         epoch: "epoch".into(),
         event: ExportEvent {
+            recipient_receipt: None,
             sequence: 1,
             source_at: None,
             observed_at: 100,

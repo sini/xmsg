@@ -10,6 +10,7 @@ import type {
   NodeView,
   ServerMessage,
   MessageBodyText,
+  RecipientReceipt,
   TextItem,
   TranscriptReply,
 } from "./protocol.ts";
@@ -177,6 +178,7 @@ export interface ChannelMessageRow {
   first_at: number;
   latest_at: number;
   available: string;
+  recipientReceipt?: RecipientReceipt;
 }
 
 export interface ChannelGapRow {
@@ -189,6 +191,23 @@ export interface ChannelGapRow {
 }
 
 export type ChannelRow = ChannelMessageRow | ChannelGapRow;
+
+export function bodyTextKey(node: string, messageId: string, receipt?: RecipientReceipt): string {
+  return receipt ? JSON.stringify([node, messageId, receipt.sender, receipt.recipient, receipt.state_epoch, receipt.incarnation])
+    : transcriptKey(node, messageId);
+}
+
+export function recipientCopy(store: RosterStore, row: ChannelMessageRow, selected?: string): RecipientReceipt | null | undefined {
+  const receipt = row.recipientReceipt;
+  if (!receipt || !store.capabilities.includes("recipient_body") || (selected && receipt.recipient !== selected)) return undefined;
+  const node = receipt.recipient.slice(receipt.recipient.lastIndexOf("@") + 1);
+  const view = store.nodes.get(node);
+  const current = view?.status === "healthy" && !view.history_hidden && !view.via_hub
+    && view.endpoints.some((e) => e.descriptor.id === receipt.recipient && e.activity_stale === false
+      && e.activity?.incarnation === receipt.incarnation && e.activity.state_epoch === receipt.state_epoch);
+  return current ? receipt : null;
+}
+
 
 export interface ExecutorDecisionState {
   state: "preparing" | "committing" | "admitted" | "refused" | "effect_unknown";
@@ -324,7 +343,7 @@ export class RosterStore {
   }
 
   applyTextItem(msg: TextItem): void {
-    const key = transcriptKey(msg.node, msg.message_id);
+    const key = bodyTextKey(msg.node, msg.message_id, msg.receipt);
     if (msg.seq === undefined) {
       this.messageBodies.set(key, msg.code !== undefined ? { loading: false, error: msg.code } : { loading: false, body: msg.body ?? null });
     } else {
@@ -766,7 +785,7 @@ export class RosterStore {
 
   private recordChannelExchange(nodeName: string, ev: ExportEvent): void {
     const at = ev.source_at ?? ev.observed_at;
-    const key = ev.message_id ? `msg:${ev.message_id}:${ev.reply_id ?? ""}` : `ev:${nodeName}:${ev.sequence}`;
+    let key = ev.message_id ? `msg:${ev.message_id}:${ev.reply_id ?? ""}` : `ev:${nodeName}:${ev.sequence}`;
     const stage: ChannelStage = {
       node: nodeName,
       kind: ev.kind,
@@ -778,6 +797,13 @@ export class RosterStore {
       reason: ev.reason,
       available: ev.available,
     };
+    const receipt = ev.recipient_receipt?.sender === ev.from && ev.recipient_receipt?.recipient === ev.to
+      ? ev.recipient_receipt : undefined;
+    const prior = this.channelByKey.get(key);
+    if (ev.message_id && prior && (receipt || prior.recipientReceipt) &&
+        ((ev.from && prior.from && ev.from !== prior.from) || (ev.to && prior.to && ev.to !== prior.to))) {
+      key = `${key}:${JSON.stringify([ev.from, ev.to])}`;
+    }
     const existing = this.channelByKey.get(key);
     if (existing) {
       if (
@@ -788,6 +814,7 @@ export class RosterStore {
         return;
       }
       existing.stages.push(stage);
+      if (receipt) existing.recipientReceipt = receipt;
       if (!existing.from && ev.from) existing.from = ev.from;
       if (!existing.to && ev.to) existing.to = ev.to;
       if (!existing.thread_id && ev.thread_id) existing.thread_id = ev.thread_id;
@@ -800,6 +827,7 @@ export class RosterStore {
       rowKind: "message",
       key,
       message_id: ev.message_id,
+      recipientReceipt: receipt,
       reply_id: ev.reply_id,
       thread_id: ev.thread_id,
       from: ev.from,

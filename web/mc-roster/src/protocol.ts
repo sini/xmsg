@@ -304,7 +304,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -408,6 +408,23 @@ export interface EndpointEntry {
   activity_stale?: boolean;
 }
 
+export interface RecipientReceipt {
+  sender: string;
+  recipient: string;
+  state_epoch: string;
+  incarnation: number;
+}
+
+function decodeRecipientReceipt(value: unknown): RecipientReceipt {
+  const o = asObject(value, "receipt", new Set(["sender", "recipient", "state_epoch", "incarnation"]));
+  return {
+    sender: asString(o.sender, "receipt.sender"),
+    recipient: asString(o.recipient, "receipt.recipient"),
+    state_epoch: asString(o.state_epoch, "receipt.state_epoch"),
+    incarnation: asInt(o.incarnation, "receipt.incarnation", 1),
+  };
+}
+
 export interface ExportEvent {
   sequence: number;
   source_at?: number;
@@ -423,6 +440,7 @@ export interface ExportEvent {
   reason?: string;
   available: string;
   activity?: ActivityDescriptor;
+  recipient_receipt?: RecipientReceipt;
 }
 
 export interface ExportGap {
@@ -671,6 +689,7 @@ export interface TextItem {
   body?: MessageBodyText | null;
   reply?: TranscriptReply | null;
   code?: string;
+  receipt?: RecipientReceipt;
 }
 
 export interface MessageBodyText {
@@ -930,6 +949,7 @@ const EXPORT_EVENT_KEYS = new Set([
   "reason",
   "available",
   "activity",
+  "recipient_receipt",
 ]);
 const EXPORT_GAP_KEYS = new Set(["reason", "unknown_loss"]);
 const NODE_VIEW_KEYS = new Set([
@@ -1031,6 +1051,7 @@ export function decodeExportEvent(v: unknown): ExportEvent {
   if (o.outcome !== undefined) out.outcome = asEnum(o.outcome, OUTCOME, "event.outcome");
   if (o.reason !== undefined) out.reason = asEnum(o.reason, GAP_REASON, "event.reason");
   if (o.activity !== undefined) out.activity = decodeActivity(o.activity);
+  if (o.recipient_receipt !== undefined) out.recipient_receipt = decodeRecipientReceipt(o.recipient_receipt);
   return out;
 }
 
@@ -1784,7 +1805,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       };
     }
     case "text_item": {
-      asObject(o, "text_item", new Set(["v", "type", "re", "node", "message_id", "seq", "body", "reply", "code"]));
+      asObject(o, "text_item", new Set(["v", "type", "re", "node", "message_id", "seq", "body", "reply", "code", "receipt"]));
       const out: TextItem = {
         v: 1,
         type: "text_item",
@@ -1795,6 +1816,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       if (o.seq !== undefined) out.seq = asInt(o.seq, "text_item.seq", 1);
       const answers = [o.body, o.reply, o.code].filter((a) => a !== undefined).length;
       if (answers !== 1) throw new DecodeError("text_item must carry exactly one of body, reply or code");
+      if (o.receipt !== undefined) out.receipt = decodeRecipientReceipt(o.receipt);
       if (o.code !== undefined) out.code = asEnum(o.code, ERROR_CODE, "text_item.code");
       else if (out.seq === undefined) {
         if (o.body === undefined) throw new DecodeError("text_item: a body row answers body");

@@ -375,6 +375,9 @@ impl Projection<'_> {
             }
             _ => false,
         });
+        if redacted {
+            projected.recipient_receipt = None;
+        }
         (reporting_granted && (!redacted || visible)).then_some(projected)
     }
 
@@ -645,6 +648,7 @@ mod tests {
             )
         };
         let event = ExportEvent {
+            recipient_receipt: None,
             sequence: 1,
             source_at: None,
             observed_at: 1,
@@ -809,6 +813,7 @@ mod tests {
             endpoint: "reader@laptop".into(),
         };
         let event = ExportEvent {
+            recipient_receipt: None,
             sequence: 1,
             source_at: None,
             observed_at: 1,

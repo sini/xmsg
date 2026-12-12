@@ -117,7 +117,7 @@ impl Harness {
         send(
             &mut socket,
             json!({"v":1,"type":"hello","id":1,"protocol":1,
-                "capabilities":["observe","transcript","message_body","text_batch","commands"]}),
+                "capabilities":["observe","transcript","message_body","text_batch","commands","recipient_body"]}),
         )
         .await;
         let hello = next(&mut socket).await;
@@ -198,6 +198,7 @@ struct Stub {
     peak: AtomicUsize,
     delay: Duration,
     defer_tail: bool,
+    pause: Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>,
 }
 
 impl Stub {
@@ -213,6 +214,11 @@ impl TranscriptFetcher for Stub {
             .unwrap()
             .push((node.to_owned(), items.len()));
         Box::pin(async move {
+            let pause = self.pause.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.0.notify_one();
+                pause.1.notified().await;
+            }
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
@@ -276,6 +282,10 @@ fn answer(node: &str, query: &TextQuery) -> TextResult {
             text,
             truncated: false,
         }),
+        endpoints: query
+            .receipt
+            .as_ref()
+            .map(|receipt| (receipt.sender.clone(), receipt.recipient.clone())),
         ..TextResult::status(query, TextStatus::Ok)
     }
 }
@@ -322,6 +332,7 @@ async fn cold_page_one_request_per_origin_and_offline_origin_delays_only_its_row
         .iter()
         .filter(|(n, _, _)| *n == live_node)
         .map(|(_, m, seq)| TextQuery {
+            receipt: None,
             message_id: m.clone(),
             seq: *seq,
         })
@@ -698,10 +709,12 @@ async fn legacy_batch_endpoint_does_not_fall_back_to_single_reads() {
     source.set_responses(&[("404 Not Found", "", b"")]);
     let items = [
         TextQuery {
+            receipt: None,
             message_id: "m-1".into(),
             seq: None,
         },
         TextQuery {
+            receipt: None,
             message_id: "m-2".into(),
             seq: Some(3),
         },
@@ -749,5 +762,87 @@ async fn oversized_origin_page_releases_partial_results_without_draining_the_tai
     assert_eq!(stub.batches(), 1);
     let next = read_batch(&mut socket, 3, &[("large.node", "m-2", None)]).await;
     assert_eq!(next[0]["body"]["text"], "text large.node m-2 None");
+    assert_eq!(stub.batches(), 2);
+}
+
+#[tokio::test]
+async fn recipient_copy_reads_only_the_authorized_receiver_with_an_exact_witness() {
+    use crate::observe_collector_net::{tests::Fixture, Client};
+    let upstream = Fixture::new().await;
+    let config = upstream.load().unwrap();
+    let receiver = &config.sources[0].node;
+    let stub = Arc::new(Stub::default());
+    let h = harness(&[receiver], stub.clone()).await;
+    h.hub
+        .set_harness_transcript_client(Arc::new(Client::new(&config).unwrap()));
+    let receipt = crate::recipient_body::Receipt {
+        sender: "origin@gateway.node".into(),
+        recipient: format!("worker@{receiver}"),
+        state_epoch: "a".repeat(32),
+        incarnation: 1,
+    };
+    let mut view = node(receiver);
+    view.endpoints.push(
+        serde_json::from_value(json!({
+            "descriptor": {"node": receiver, "id": receipt.recipient, "kind":"instance",
+                "harness":"codex","state":"registered"},
+            "activity":{"state_epoch":receipt.state_epoch,"incarnation":1,"revision":1,
+                "state":"idle","changed_at":1,"fresh_at":1},
+            "activity_stale":false
+        }))
+        .unwrap(),
+    );
+    view.exchanges.push(
+        serde_json::from_value(json!({"event":{
+            "sequence":1,"observed_at":1,"persisted_at":1,"kind":"arrival",
+            "message_id":"m-receipt","from":receipt.sender,"to":receipt.recipient,
+            "available":"not_recorded","recipient_receipt":receipt
+        }}))
+        .unwrap(),
+    );
+    h.hub.seed_nodes_for_test(vec![view.clone()]);
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    let request = |id, message_id| {
+        json!({"v":1,"type":"text_batch","id":id,
+        "items":[{"node":receiver,"message_id":message_id,"receipt":receipt}]})
+    };
+    send(&mut socket, request(2, "m-receipt")).await;
+    let positive = next(&mut socket).await;
+    assert!(has_text(&positive), "{positive}");
+    assert_eq!(next(&mut socket).await["type"], "text_batch_done");
+    assert_eq!(*stub.batches.lock().unwrap(), vec![(receiver.clone(), 1)]);
+
+    send(&mut socket, request(3, "m-no-witness")).await;
+    assert_eq!(next(&mut socket).await["code"], "not_found_or_denied");
+    assert_eq!(next(&mut socket).await["type"], "text_batch_done");
+
+    let mut replacement = view.clone();
+    replacement.endpoints[0]
+        .activity
+        .as_mut()
+        .unwrap()
+        .incarnation += 1;
+    h.hub.seed_nodes_for_test(vec![replacement.clone()]);
+    send(&mut socket, request(4, "m-receipt")).await;
+    assert_eq!(next(&mut socket).await["code"], "not_found_or_denied");
+    assert_eq!(next(&mut socket).await["type"], "text_batch_done");
+    assert_eq!(
+        stub.batches(),
+        1,
+        "invalid witnesses must not reach the receiver"
+    );
+
+    h.hub.seed_nodes_for_test(vec![view]);
+    let pause: Arc<(tokio::sync::Notify, tokio::sync::Notify)> = Arc::default();
+    *stub.pause.lock().unwrap() = Some(pause.clone());
+    send(&mut socket, request(5, "m-receipt")).await;
+    timeout(WAIT, pause.0.notified())
+        .await
+        .expect("a warm repeat must recheck at the receiver");
+    h.hub.seed_nodes_for_test(vec![replacement]);
+    pause.1.notify_one();
+    let refused = next(&mut socket).await;
+    assert!(!has_text(&refused), "{refused}");
+    assert_eq!(refused["code"], "not_found_or_denied");
     assert_eq!(stub.batches(), 2);
 }

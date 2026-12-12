@@ -310,6 +310,7 @@ async fn cli_fixture(ca_mode: bool) {
         epoch: "fixture-epoch".into(),
         scope: scope.fingerprint().into(),
         events: vec![ExportEvent {
+            recipient_receipt: None,
             sequence: 1,
             source_at: Some(now),
             observed_at: now,

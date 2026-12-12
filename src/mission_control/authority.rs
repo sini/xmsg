@@ -612,6 +612,7 @@ CREATE INDEX IF NOT EXISTS audit_record_action_at ON audit(record_id, action, at
 /// One audit row of a batched text read.
 pub(crate) struct TextAudit<'a> {
     pub body: bool,
+    pub recipient_copy: bool,
     pub node: &'a str,
     pub message_id: &'a str,
     pub after: Option<i64>,
@@ -1748,8 +1749,8 @@ impl Authority {
                 ("transcript_fetch", "transcript")
             };
             tx.execute(
-                "INSERT INTO audit(at, action, principal, record_id, on_behalf_of, node, verb, request_id, after_cursor, outcome)
-                 VALUES (?1, ?8, ?2, ?3, ?4, ?5, ?9, ?6, ?10, ?7)",
+                "INSERT INTO audit(at, action, principal, record_id, on_behalf_of, node, verb, request_id, after_cursor, outcome, via)
+                 VALUES (?1, ?8, ?2, ?3, ?4, ?5, ?9, ?6, ?10, ?7, ?11)",
                 params![
                     now(),
                     record.principal,
@@ -1761,6 +1762,7 @@ impl Authority {
                     action,
                     verb,
                     row.after.map(|cursor| cursor.to_string()),
+                    row.recipient_copy.then_some("recipient_copy"),
                 ],
             )?;
         }

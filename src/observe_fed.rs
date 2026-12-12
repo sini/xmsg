@@ -911,13 +911,14 @@ async fn events_inner(state: Arc<ExportState>, request: Request) -> Result<Respo
     let Query(query) =
         Query::<ExportQuery>::try_from_uri(request.uri()).map_err(|_| bad_query())?;
     query.validate().map_err(|_| bad_query())?;
-    let scope = Scope::new(
+    let mut scope = Scope::new(
         &state.fed.node_name,
         &admission.peer,
         admission.config.targets.as_deref(),
         query.labels && admission.config.observe_labels,
     )
     .map_err(|_| unavailable())?;
+    scope.recipient_receipts = admission.config.observe_transcript;
     let journal_query = query.journal_query(&scope).map_err(|_| bad_query())?;
     let reservation = state.slots.clone().try_acquire_owned();
     #[cfg(any(test, feature = "test-hooks"))]
@@ -1519,21 +1520,42 @@ pub(crate) fn read_texts(
         if std::time::Instant::now() >= deadline {
             break;
         }
-        let result = match item.seq {
-            None => match crate::message_body::export(db, scope, peer, route, &item.message_id) {
-                Ok(found) => TextResult {
-                    body: found.body,
-                    endpoints: found.endpoints,
-                    ..TextResult::status(item, TextStatus::Ok)
-                },
-                Err(crate::message_body::ReadError::Disabled) => {
-                    TextResult::status(item, TextStatus::CaptureDisabled)
+        let result = match (item.seq, item.receipt.as_ref()) {
+            (None, Some(receipt)) if route == "direct" => {
+                match crate::recipient_body::export(
+                    db,
+                    std::path::Path::new(crate::process::LIVE_PROC_ROOT),
+                    scope,
+                    peer,
+                    &item.message_id,
+                    receipt,
+                ) {
+                    Ok(Some(body)) => TextResult {
+                        body: Some(body),
+                        endpoints: Some((receipt.sender.clone(), receipt.recipient.clone())),
+                        ..TextResult::status(item, TextStatus::Ok)
+                    },
+                    Ok(None) => TextResult::status(item, TextStatus::Denied),
+                    Err(_) => TextResult::status(item, TextStatus::Unavailable),
                 }
-                Err(crate::message_body::ReadError::Unavailable) => {
-                    TextResult::status(item, TextStatus::Unavailable)
+            }
+            (_, Some(_)) => TextResult::status(item, TextStatus::Denied),
+            (None, None) => {
+                match crate::message_body::export(db, scope, peer, route, &item.message_id) {
+                    Ok(found) => TextResult {
+                        body: found.body,
+                        endpoints: found.endpoints,
+                        ..TextResult::status(item, TextStatus::Ok)
+                    },
+                    Err(crate::message_body::ReadError::Disabled) => {
+                        TextResult::status(item, TextStatus::CaptureDisabled)
+                    }
+                    Err(crate::message_body::ReadError::Unavailable) => {
+                        TextResult::status(item, TextStatus::Unavailable)
+                    }
                 }
-            },
-            Some(seq) => match exact_reply(db, scope, &item.message_id, seq) {
+            }
+            (Some(seq), None) => match exact_reply(db, scope, &item.message_id, seq) {
                 Ok(found) => TextResult {
                     reply: found.replies.into_iter().find(|reply| reply.seq == seq),
                     endpoints: found.endpoints,

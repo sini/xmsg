@@ -13,8 +13,8 @@ import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/s
  * `rate_limited` answer backs off and retries. It is never shown as "unavailable".
  */
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
-import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem } from "../../mc-roster/src/protocol.ts";
-import { exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
+import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt } from "../../mc-roster/src/protocol.ts";
+import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
 import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey } from "./model.ts";
@@ -86,6 +86,7 @@ export interface FetchJob {
   legacy?: boolean;
   /** A reply's exact seq: read alone through `text_batch`. */
   seq?: number;
+  receipt?: RecipientReceipt;
 }
 
 /** One session's harness transcript page, read with the existing `harness_transcript` request. */
@@ -123,7 +124,7 @@ const RECONNECT_CAP_MS = 30_000;
 const AUTHORITY_CODES = new Set(["revoked", "policy_changed", "lease_expired", "unauthenticated"]);
 
 export function jobKey(job: FetchJob): string {
-  return `${job.kind}\0${transcriptKey(job.node, job.messageId)}\0${job.seq ?? ""}`;
+  return `${job.kind}\0${bodyTextKey(job.node, job.messageId, job.receipt)}\0${job.seq ?? ""}`;
 }
 
 export class Client {
@@ -226,7 +227,7 @@ export class Client {
     const job = this.queue.shift()!;
     const id = this.nextId++;
     this.inFlight = { id, job, epoch: this.epoch };
-    const key = transcriptKey(job.node, job.messageId);
+    const key = bodyTextKey(job.node, job.messageId, job.receipt);
     if (job.legacy) {
       if (this.store.legacyTextState(job)?.error === "unsupported") {
         this.store.startLegacyText(job);
@@ -249,12 +250,12 @@ export class Client {
   /** Sends the queued bodies and exact replies as one text_batch. False when none can go that way. */
   private pumpBatch(): boolean {
     const jobs = new Map<string, FetchJob>();
-    const items: { node: string; message_id: string; seq?: number }[] = [];
+    const items: { node: string; message_id: string; seq?: number; receipt?: RecipientReceipt }[] = [];
     let bytes = 64;
     const rest: FetchJob[] = [];
     for (const job of this.queue) {
       const batchable = !job.legacy && (job.kind === "body" || job.seq !== undefined);
-      const item = job.seq === undefined ? { node: job.node, message_id: job.messageId }
+      const item = job.seq === undefined ? { node: job.node, message_id: job.messageId, receipt: job.receipt }
         : { node: job.node, message_id: job.messageId, seq: job.seq };
       const size = JSON.stringify(item).length + 1;
       if (!batchable || items.length >= BATCH_ROWS || bytes + size > BATCH_BYTES) {
@@ -270,7 +271,7 @@ export class Client {
     const id = this.nextId++;
     this.batch = { id, jobs, epoch: this.epoch };
     for (const job of jobs.values()) {
-      const key = transcriptKey(job.node, job.messageId);
+      const key = bodyTextKey(job.node, job.messageId, job.receipt);
       if (job.kind === "body") this.store.messageBodies.set(key, { loading: true });
       else if (job.seq !== undefined) this.store.exactReplies.set(exactReplyKey(job.node, job.messageId, job.seq), { loading: true });
     }
@@ -292,7 +293,7 @@ export class Client {
     if (b.epoch === this.epoch) {
       // A row the batch did not answer is not left loading; a refused batch is asked again later.
       for (const job of b.jobs.values()) {
-        const key = transcriptKey(job.node, job.messageId);
+        const key = bodyTextKey(job.node, job.messageId, job.receipt);
         const replyKey = job.kind === "reply" && job.seq !== undefined ? exactReplyKey(job.node, job.messageId, job.seq) : null;
         const st = replyKey === null ? this.store.messageBodies.get(key) : this.store.exactReplies.get(replyKey);
         if (!st?.loading) continue;
@@ -312,8 +313,8 @@ export class Client {
   }
 
   private applyItem(b: NonNullable<Client["batch"]>, msg: TextItem): void {
-    const key = transcriptKey(msg.node, msg.message_id);
-    const job: FetchJob = msg.seq === undefined ? { kind: "body", node: msg.node, messageId: msg.message_id }
+    const key = bodyTextKey(msg.node, msg.message_id, msg.receipt);
+    const job: FetchJob = msg.seq === undefined ? { kind: "body", node: msg.node, messageId: msg.message_id, receipt: msg.receipt }
       : { kind: "reply", node: msg.node, messageId: msg.message_id, seq: msg.seq };
     if (!b.jobs.delete(jobKey(job))) return;
     if (msg.code === "rate_limited") {
@@ -467,7 +468,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "executor", "commands", "send"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });

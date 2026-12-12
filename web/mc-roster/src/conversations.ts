@@ -3,9 +3,9 @@
  * and a detail pane that always belongs to that selection. It reads the same projection as the
  * other views; it adds no data and no permission.
  */
-import { exactReplyKey, formatAgeMs, transcriptKey } from "./projection.ts";
+import { bodyTextKey, exactReplyKey, formatAgeMs, recipientCopy, transcriptKey } from "./projection.ts";
 import type { ChannelMessageRow, RosterStore } from "./projection.ts";
-import type { EndpointEntry } from "./protocol.ts";
+import type { EndpointEntry, RecipientReceipt } from "./protocol.ts";
 import type { RouteSelection } from "./route.ts";
 import { hostGroup } from "./tree.ts";
 import {
@@ -226,7 +226,7 @@ export interface ConversationCallbacks {
   rerender: () => void;
   onLoadMessageBody?: (node: string, messageId: string) => void;
   onLoadTranscript?: (node: string, messageId: string) => void;
-  onContinueText?: (node: string, messageId: string, seq?: number) => void;
+  onContinueText?: (node: string, messageId: string, seq?: number, receipt?: RecipientReceipt) => void;
   /** Detail for the selected agent; the renderer owns sessions, commands and approvals. */
   renderAgentDetail: (agent: Agent) => HTMLElement;
   /** The server offered `send` (UX only). */
@@ -625,14 +625,19 @@ export class ConversationsView {
 
   /** A send's text lives at the sender's node; the node marks every send `not_recorded`, so it is read whenever allowed. */
   private renderSendText(store: RosterStore, row: ChannelMessageRow, li: HTMLElement, fromNode: string | null, cb: ConversationCallbacks): void {
-    const known = fromNode ?? row.stages.find((s) => s.kind === "message_recorded")?.node;
+    const receipt = recipientCopy(store, row);
+    if (receipt === null) {
+      li.appendChild(el("p", "mc-body mc-body-meta", "The recipient’s session changed"));
+      return;
+    }
+    const known = receipt?.recipient.split("@").at(-1) ?? fromNode ?? row.stages.find((s) => s.kind === "message_recorded")?.node;
     const node = known ?? row.stages[0]?.node;
     if (!cb.viewer && cb.onLoadMessageBody && store.capabilities.includes("message_body") && node && row.message_id) {
       const messageId = row.message_id;
-      const st = store.messageBodies.get(transcriptKey(node, messageId));
+      const st = store.messageBodies.get(bodyTextKey(node, messageId, receipt));
       // Only the sender's node holds the text: a guessed node is read on Retry, never on its own.
       this.renderFetched(store, li, "body", node, messageId, st, st?.body ? [st.body] : [],
-        () => store.capabilities.includes("text_batch") ? cb.onContinueText?.(node, messageId) : cb.onLoadMessageBody?.(node, messageId), known === undefined);
+        () => store.capabilities.includes("text_batch") ? cb.onContinueText?.(node, messageId, undefined, receipt) : cb.onLoadMessageBody?.(node, messageId), known === undefined, undefined, receipt);
     } else if (row.available === "not_recorded") {
       const m = el("p", "mc-body mc-body-meta", "Metadata only: text not recorded");
       m.dataset.metadataOnly = "";
@@ -674,17 +679,18 @@ export class ConversationsView {
   private renderFetched(
     store: RosterStore, li: HTMLElement, kind: "body" | "reply", node: string, messageId: string,
     st: { loading: boolean; error?: string } | undefined, texts: { text: string; truncated: boolean }[], retry: () => void,
-    guessed: boolean, seq?: number,
+    guessed: boolean, seq?: number, receipt?: RecipientReceipt,
   ): void {
     li.dataset.textState = texts.length ? "text" : st?.loading ? "loading" : st ? "failed" : "waiting";
     if (texts.length) {
+      if (receipt) li.appendChild(el("span", "mc-muted", "Recipient copy"));
       for (const t of texts) li.appendChild(el("p", "mc-body", t.text + (t.truncated ? " (truncated)" : "")));
       return;
     }
     const nv = store.nodes.get(node);
     const unreachable = !st && nv !== undefined && nodeIsStale(store, nv);
     if (st?.loading || (!st && !unreachable && !guessed)) {
-      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId, ...(seq !== undefined ? { textSeq: String(seq) } : {}) });
+      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId, ...(receipt ? { textReceipt: JSON.stringify(receipt) } : {}), ...(seq !== undefined ? { textSeq: String(seq) } : {}) });
       li.appendChild(el("p", "mc-body mc-body-meta", "Loading text…"));
       return;
     }
@@ -692,7 +698,7 @@ export class ConversationsView {
       : { why: unreachable ? "node unreachable" : "sender's node not reported", transient: true };
     const line = el("p", "mc-body mc-body-meta", failure.why);
     line.dataset.textFailure = failure.why;
-    if (failure.transient || st?.error === "unsupported") {
+    if (failure.transient || (!receipt && st?.error === "unsupported")) {
       const btn = el("button", "mc-btn mc-btn-small", st?.error === "deferred" || st?.error === "unsupported" ? "Load text" : "Retry");
       btn.type = "button";
       btn.dataset.textRetry = "";

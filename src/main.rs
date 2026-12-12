@@ -455,6 +455,14 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_CAPTURE_MESSAGE_BODIES")]
     pub capture_message_bodies: bool,
 
+    /// Keep exact local recipient copies of authenticated direct inbound messages.
+    #[arg(
+        long,
+        env = "XMSG_CAPTURE_RECIPIENT_MESSAGE_BODIES",
+        requires = "capture_message_bodies"
+    )]
+    pub capture_recipient_message_bodies: bool,
+
     /// How long captured message bodies are kept, in seconds (default 7 days: 604800)
     #[arg(long, env = "XMSG_MESSAGE_BODY_RETENTION_SECS", default_value_t = xmsg::message_body::DEFAULT_RETENTION_SECS, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
     pub message_body_retention_secs: u64,
@@ -2198,6 +2206,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
                 .then_some(args.message_body_retention_secs),
         )
         .map_err(|e| format!("failed to apply the message body capture policy: {e}"))?;
+        xmsg::recipient_body::install(&conn, args.capture_recipient_message_bodies)?;
         if deleted > 0 {
             tracing::info!(deleted, "purged stored message bodies");
         }

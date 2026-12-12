@@ -38,6 +38,7 @@ pub(crate) struct Message {
     outbound_outcome: Option<String>,
     has_outbound: bool,
     has_body: bool,
+    recipient_receipt: Option<crate::recipient_body::Receipt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -303,6 +304,7 @@ impl Message {
             }),
             to: self.recipient(node),
             message_id: Some(self.id.clone()),
+            recipient_receipt: self.recipient_receipt.clone(),
             thread_id: (!self.thread.is_empty()).then(|| self.thread.clone()),
             outcome: Some(self.outcome.clone()),
             body_availability: if self.has_body {
@@ -600,7 +602,7 @@ pub(crate) fn message_before(conn: &Connection, id: &str) -> Option<Option<Messa
 
 fn read_message(conn: &Connection, id: &str) -> rusqlite::Result<Option<Message>> {
     conn.query_row(
-        "SELECT m.id,m.created_at,CASE WHEN m.recipient_harness IN ('fed','system') OR o.id IS NOT NULL THEN '' ELSE m.session_id END,m.recipient_harness,m.return_session_id,m.return_host,m.thread_id,m.outcome,CASE WHEN o.resolved!=0 THEN o.target_ref ELSE NULL END,o.peer,o.outcome,o.id IS NOT NULL,EXISTS(SELECT 1 FROM message_bodies b WHERE b.message_id=m.id) FROM messages m LEFT JOIN outbound o ON o.id=m.id WHERE m.id=?1",
+        "SELECT m.id,m.created_at,CASE WHEN m.recipient_harness IN ('fed','system') OR o.id IS NOT NULL THEN '' ELSE m.session_id END,m.recipient_harness,m.return_session_id,m.return_host,m.thread_id,m.outcome,CASE WHEN o.resolved!=0 THEN o.target_ref ELSE NULL END,o.peer,o.outcome,o.id IS NOT NULL,EXISTS(SELECT 1 FROM message_bodies b WHERE b.message_id=m.id),(SELECT receipt FROM recipient_message_bodies b WHERE b.message_id=m.id) FROM messages m LEFT JOIN outbound o ON o.id=m.id WHERE m.id=?1",
         [id],
         |row| Ok(Message {
             id: row.get(0)?, created_at: row.get(1)?, recipient: row.get(2)?,
@@ -608,6 +610,7 @@ fn read_message(conn: &Connection, id: &str) -> rusqlite::Result<Option<Message>
             return_host: row.get(5)?, thread: row.get(6)?, outcome: row.get(7)?,
             remote_target: row.get(8)?, peer: row.get(9)?, outbound_outcome: row.get(10)?,
             has_outbound: row.get(11)?, has_body: row.get(12)?,
+            recipient_receipt: row.get::<_, Option<String>>(13)?.and_then(|receipt| serde_json::from_str(&receipt).ok()),
         }),
     ).optional()
 }

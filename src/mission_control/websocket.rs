@@ -267,6 +267,7 @@ async fn session(
         "message_body",
         "text_batch",
         "body_capture_reasons",
+        "recipient_body",
     ]
     .into_iter()
     .filter(|name| {
@@ -285,8 +286,8 @@ async fn session(
     .filter(|name| *name != "pane_view" || pane_config.is_some() || !remote_pane_nodes.is_empty())
     .filter(|name| *name != "transcript" || transcript)
     .filter(|name| {
-        *name != "message_body"
-            || (community && public_messages)
+        !matches!(*name, "message_body" | "recipient_body")
+            || (*name == "message_body" && community && public_messages)
             || super::authority::allows_message_body(&record, None)
     })
     .filter(|name| {
@@ -405,6 +406,7 @@ async fn session(
 
     let text_batch = capabilities.contains(&"text_batch");
     let body_capture_reasons = capabilities.contains(&"body_capture_reasons");
+    let recipient_body = capabilities.contains(&"recipient_body");
     let mut text_batches = tokio::task::JoinSet::<()>::new();
     let (text_out, mut text_in) = mpsc::channel::<super::text_batch::Frame>(256);
     let (remote_results, mut remote_pages) =
@@ -715,7 +717,7 @@ async fn session(
                             Ok(ClientMessage::TextBatch { id, items, .. }) => {
                                 // Read outside this loop: controls, other reads and heartbeats
                                 // never wait on an origin.
-                                let refused = if !text_batch {
+                                let refused = if !text_batch || (!recipient_body && items.iter().any(|item| item.receipt.is_some())) {
                                     Some(Code::Forbidden)
                                 } else if text_batches.len() >= super::text_batch::BATCHES_PER_CONNECTION {
                                     Some(Code::RateLimited)
@@ -1120,14 +1122,27 @@ async fn session(
                 }
                 if send_value(&mut socket,&writer,json!({"v":1,"type":"tick","server_at":stamp()})).await.is_err() { break; }
             }
-            Some((node, mut payload)) = text_in.recv() => {
+            Some((node, mut payload, receipt)) = text_in.recv() => {
                 if !body_capture_reasons && payload["code"] == json!(Code::CaptureDisabled) {
                     payload["code"] = json!(Code::NotFoundOrDenied);
                 }
                 // The mask is checked again at handoff; a node masked since the read sends no text.
                 let nodes: Vec<&str> = node.as_deref().into_iter().collect();
                 let text = payload.to_string();
-                match send(&mut socket, &writer, &nodes, None, text).await {
+                let result = if let (Some(node), Some(receipt), Some(message_id)) = (
+                    node.as_deref(), receipt.as_ref(), payload["message_id"].as_str(),
+                ) {
+                    send_audited_frame(&mut socket, &writer, &nodes, text, None, false, |state, _| {
+                        state.command_record(&record.record_id).is_ok_and(|current| {
+                            current.policy_generation == record.policy_generation
+                                && super::authority::allows_message_body(&current, Some(node))
+                                && super::text_batch::recipient_current(&hub, node, message_id, receipt)
+                        })
+                    }).await
+                } else {
+                    send(&mut socket, &writer, &nodes, None, text).await
+                };
+                match result {
                     Ok(()) => {}
                     Err(WriteFailure::Ended) => break,
                     Err(WriteFailure::ScopeBeforeHandoff) => {
