@@ -2137,7 +2137,7 @@ fn assert_audit_holds_no_body(db: &rusqlite::Connection, canary: &str) {
 async fn open_projection_stream(
     fixture: &Fixture,
     suffix: &str,
-) -> (hyper::body::Incoming, tokio::task::JoinHandle<()>) {
+) -> (ProjectionFrames, tokio::task::JoinHandle<()>) {
     let (mut sender, task) = fixture.connect().await;
     let request = hyper::Request::get(format!("/fed/v2/observe/events/stream?v=2&limit=2{suffix}"))
         .header("host", "localhost")
@@ -2148,16 +2148,38 @@ async fn open_projection_stream(
         .unwrap()
         .unwrap();
     assert_eq!(response.status(), 200);
-    (response.into_body(), task)
+    (
+        ProjectionFrames {
+            body: response.into_body(),
+            pending: Vec::new(),
+        },
+        task,
+    )
 }
 
-async fn stream_frame(body: &mut hyper::body::Incoming) -> Value {
-    let frame = tokio::time::timeout(Duration::from_secs(8), body.frame())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    serde_json::from_slice(frame.data_ref().unwrap()).unwrap()
+struct ProjectionFrames {
+    body: hyper::body::Incoming,
+    pending: Vec<u8>,
+}
+
+async fn stream_frame(stream: &mut ProjectionFrames) -> Value {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(end) = stream.pending.iter().position(|byte| *byte == b'\n') {
+                let frame: Vec<_> = stream.pending.drain(..=end).collect();
+                return serde_json::from_slice(&frame).unwrap();
+            }
+            let frame = stream
+                .body
+                .frame()
+                .await
+                .expect("stream ended before its next frame")
+                .unwrap();
+            stream.pending.extend_from_slice(frame.data_ref().unwrap());
+        }
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -2271,4 +2293,106 @@ async fn projection_stream_rechecks_authority_before_release() {
     let (denied, ()) = tokio::join!(stream_frame(&mut body), revoke);
     assert_eq!(denied, json!({"type":"denied"}));
     task.abort();
+}
+
+#[tokio::test]
+async fn projection_stream_regrants_from_a_purged_cursor_over_retained_pages() {
+    use xmsg::observe_collector_store::{Cursor, NodePolicy, Store};
+    let fixture = Fixture::new(&["observe"]).await;
+    let node = &fixture.state.node_name;
+    let store = Store::open(
+        &fixture.directory.path().join("collector"),
+        vec![NodePolicy {
+            node: node.clone(),
+            labels: false,
+            supported: true,
+            relay: None,
+        }],
+        Arc::new(xmsg::storage::now_epoch_secs),
+    )
+    .unwrap();
+
+    let (mut stream, task) = open_projection_stream(&fixture, "").await;
+    let initial = stream_frame(&mut stream).await;
+    store
+        .ingest_page(
+            node,
+            &Cursor::default(),
+            serde_json::from_value(initial["page"].clone()).unwrap(),
+        )
+        .unwrap();
+    assert!(!store.view(Some(node), 200).unwrap()[0].events.is_empty());
+
+    fixture.configure(|peer| peer["allow"] = json!([]));
+    assert_eq!(stream_frame(&mut stream).await, json!({"type":"denied"}));
+    store.deny(node).unwrap();
+    let denied = store.view(Some(node), 200).unwrap();
+    assert!(denied[0].events.is_empty() && denied[0].latest_snapshot.is_none());
+    let purged = store.cursor(node).unwrap();
+    assert!(purged.epoch.is_none() && purged.scope.is_none() && purged.next == 0);
+    drop(stream);
+    task.abort();
+
+    fixture.observer.publish(
+        (0..205)
+            .map(|i| Observation {
+                kind: "message_recorded".into(),
+                from: Some(format!("new-sender@{node}")),
+                to: Some(format!("new-receiver@{node}")),
+                message_id: Some(format!("regranted-{i}")),
+                body_availability: "not_recorded".into(),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    fixture.observer.publish(vec![Observation::default()]);
+    assert!(fixture.observer.wait_flushed_for_test());
+    fixture.configure(|peer| {
+        peer["allow"] = json!(["observe"]);
+        peer["targets"] = json!(["new-sender", "new-receiver"]);
+    });
+    let (status, inventory) = fixture.request("/fed/v2/observe/snapshot?v=2").await;
+    assert_eq!(status, 200, "{inventory}");
+    store
+        .ingest_snapshot(node, serde_json::from_value(inventory.clone()).unwrap())
+        .unwrap();
+
+    let (mut regranted, task) = open_projection_stream(&fixture, "&after=0").await;
+    let mut visible = 0;
+    for _ in 0..105 {
+        let frame = stream_frame(&mut regranted).await;
+        assert_eq!(frame["type"], "page");
+        assert_eq!(frame["page"]["scope"], inventory["scope"]);
+        let page: xmsg::observe_export::ExportPage =
+            serde_json::from_value(frame["page"].clone()).unwrap();
+        visible += page.events.len();
+        assert!(page.events.iter().all(|event| event
+            .message_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("regranted-"))));
+        let more = page.has_more;
+        store
+            .ingest_page(node, &store.cursor(node).unwrap(), page)
+            .unwrap();
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(visible, 205);
+    let head = store.cursor(node).unwrap().next;
+    let heartbeat = stream_frame(&mut regranted).await;
+    assert_eq!(heartbeat["type"], "heartbeat");
+    assert_eq!(heartbeat["next"], head);
+    fixture.observer.publish(vec![Observation::default()]);
+    assert!(fixture.observer.wait_flushed_for_test());
+    let new_loss = stream_frame(&mut regranted).await;
+    assert_eq!(new_loss["type"], "page");
+    assert_eq!(new_loss["page"]["next"], head);
+    assert!(new_loss["page"]["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|gap| gap["reason"] == "queue_loss"));
+    task.abort();
+    assert!(store.cursor(node).unwrap().next > 200);
 }
