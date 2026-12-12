@@ -590,6 +590,7 @@ struct Export {
     polls: Arc<AtomicUsize>,
     /// The source refuses the collector (403), which masks its node.
     deny: Arc<std::sync::atomic::AtomicBool>,
+    unavailable: Arc<std::sync::atomic::AtomicBool>,
     _task: AbortTask,
 }
 
@@ -683,6 +684,8 @@ impl Export {
         let polls = Arc::new(AtomicUsize::new(0));
         let deny = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let refuse = deny.clone();
+        let unavailable = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed = unavailable.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (snap, evs, seen, page_node, page_scope) = (
@@ -700,6 +703,7 @@ impl Export {
                         let Ok((tcp, _)) = accepted else { continue };
                         let (acceptor, snap, evs, seen, page_node, page_scope, refuse) =
                             (acceptor.clone(), snap.clone(), evs.clone(), seen.clone(), page_node.clone(), page_scope.clone(), refuse.clone());
+                        let failed = failed.clone();
                         tasks.spawn(async move {
                             let Ok(tls) = acceptor.accept(tcp).await else { return };
                             let service = service_fn(move |request: Request<Incoming>| {
@@ -709,6 +713,11 @@ impl Export {
                                     let mut denied = Response::new(Full::new(Bytes::new()));
                                     *denied.status_mut() = StatusCode::FORBIDDEN;
                                     return std::future::ready(Ok::<_, Infallible>(denied));
+                                }
+                                if failed.load(Ordering::SeqCst) {
+                                    let mut response = Response::new(Full::new(Bytes::new()));
+                                    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                                    return std::future::ready(Ok::<_, Infallible>(response));
                                 }
                                 let bytes = if resource.starts_with("/fed/v2/observe/snapshot") {
                                     let mut current = snap.lock().unwrap().clone();
@@ -758,6 +767,7 @@ impl Export {
             events,
             polls,
             deny,
+            unavailable,
             _task: AbortTask(task),
         }
     }
@@ -1762,8 +1772,41 @@ impl Send {
             .await;
         assert_eq!(status, StatusCode::OK, "{prepared}");
         assert_eq!(prepared["type"], "prepared", "{prepared}");
-        let (status, committed) = self.commit(&self.handle, &prepared).await;
+        self.commit_and_wait(request_id, &prepared).await
+    }
+
+    async fn wait_observed_status(&self, expected: &str) {
+        let url = format!(
+            "http://{}/v1/mission-control/snapshot/node/{}",
+            self.address, self.export.node
+        );
+        timeout(DEADLINE, async {
+            loop {
+                let response = self
+                    .client
+                    .get(&url)
+                    .bearer_auth(&self.handle)
+                    .send()
+                    .await
+                    .unwrap();
+                let snapshot: Value = response.json().await.unwrap();
+                if snapshot["nodes"][0]["status"] == expected {
+                    return;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("observation never reached {expected}"));
+    }
+
+    async fn commit_and_wait(&self, request_id: &str, prepared: &Value) -> Value {
+        let (status, committed) = self.commit(&self.handle, prepared).await;
         assert_eq!(status, StatusCode::OK, "{committed}");
+        self.wait_for_settlement(request_id).await
+    }
+
+    async fn wait_for_settlement(&self, request_id: &str) -> Value {
         for _ in 0..300 {
             if !self.settlements(request_id).is_empty() {
                 let (status, receipt) = self.lookup(&self.handle, request_id).await;
@@ -2069,13 +2112,14 @@ async fn l4b_leaf_starting_or_exited_refuses_executor_unreachable() {
 }
 
 /// L5 (with Fix 2's prepare cap): (c) a text whose JSON encoding passes the 32 KiB cap is refused
-/// at prepare with no intent, while one under it prepares; (a) the hub stops after the leaf
-/// starts, so the leaf cannot say whether it stored the message: the send settles
-/// `effect_unknown`, once, and is never sent again.
+/// at prepare with no intent, while one under it prepares. A send fenced by an unavailable
+/// observation is refused before crossing the wire. A send whose hub loses the response
+/// after receiving the request settles `effect_unknown` once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l5_hub_down_settles_effect_unknown_once() {
-    let mut send = Send::start_with(Wire::Leaf).await;
-    let (_recipient, _inbox) = send.claim_x().await;
+    const SENT: &str = "5a00000000000000000000000000000b";
+    let hub = mid_body_hub(true).await;
+    let send = Send::start_with(Wire::LeafHub(hub.address, hub.directory.clone())).await;
 
     let (status, prepared) = send
         .post(
@@ -2107,16 +2151,53 @@ async fn l5_hub_down_settles_effect_unknown_once() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "L5c: {refused}");
     assert!(refused.get("intent").is_none(), "L5c: {refused}");
 
-    let _ = send.daemon.child.kill();
-    let _ = send.daemon.child.wait();
-    let receipt = send.commit_to_x(REQUEST_ID).await;
-    assert_eq!(receipt["outcome"], "effect_unknown", "L5a: {receipt}");
-    sleep(Duration::from_secs(2)).await;
-    let rows = send.settlements(REQUEST_ID);
-    assert_eq!(rows.len(), 1, "L5a: one settlement: {rows:?}");
-    assert_eq!(rows[0]["outcome"], "effect_unknown", "L5a: {rows:?}");
-    // Retained for the drop guard: the daemon is already reaped.
-    let _ = &mut send;
+    let (status, prepared) = send
+        .prepare(&send.handle, REQUEST_ID, &send.target(X, INCARNATION))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!(prepared["type"], "prepared", "{prepared}");
+    send.export.unavailable.store(true, Ordering::SeqCst);
+    send.wait_observed_status("stale").await;
+    let (status, receipt) = send.commit(&send.handle, &prepared).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    assert_eq!(receipt["outcome"], "refused", "before handoff: {receipt}");
+    assert_eq!(receipt["code"], "denied", "{receipt}");
+    assert_eq!(hub.posts.load(Ordering::SeqCst), 0);
+
+    send.export.unavailable.store(false, Ordering::SeqCst);
+    send.wait_observed_status("healthy").await;
+    let (status, prepared) = send
+        .prepare(&send.handle, SENT, &send.target(X, INCARNATION))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{prepared}");
+    assert_eq!(prepared["type"], "prepared", "{prepared}");
+    let (status, committed) = send.commit(&send.handle, &prepared).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    timeout(DEADLINE, async {
+        while hub.posts.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("hub must receive the request before losing the response");
+    hub.drop_response.as_ref().unwrap().notify_one();
+    let receipt = send.wait_for_settlement(SENT).await;
+    assert_eq!(
+        receipt["outcome"], "effect_unknown",
+        "after handoff: {receipt}"
+    );
+    let (status, replayed) = send.commit(&send.handle, &prepared).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["outcome"], "effect_unknown", "{replayed}");
+    assert_eq!(replayed["receipt_id"], receipt["receipt_id"]);
+    let rows = send.settlements(SENT);
+    assert_eq!(rows.len(), 1, "one settlement: {rows:?}");
+    assert_eq!(rows[0]["outcome"], "effect_unknown", "{rows:?}");
+    assert_eq!(
+        hub.posts.load(Ordering::SeqCst),
+        1,
+        "replay must not redrive"
+    );
 }
 
 /// A hub that answers every request with a 2xx status and then drops the connection mid-body, as
@@ -2125,10 +2206,11 @@ struct MidBodyHub {
     address: SocketAddr,
     directory: Arc<std::sync::OnceLock<PathBuf>>,
     posts: Arc<AtomicUsize>,
+    drop_response: Option<Arc<tokio::sync::Notify>>,
     _task: AbortTask,
 }
 
-async fn mid_body_hub() -> MidBodyHub {
+async fn mid_body_hub(hold_before_reply: bool) -> MidBodyHub {
     use rustls::pki_types::pem::PemObject;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -2137,9 +2219,12 @@ async fn mid_body_hub() -> MidBodyHub {
     let directory = Arc::new(std::sync::OnceLock::<PathBuf>::new());
     let posts = Arc::new(AtomicUsize::new(0));
     let (dir, seen) = (directory.clone(), posts.clone());
+    let drop_response = hold_before_reply.then(|| Arc::new(tokio::sync::Notify::new()));
+    let gate = drop_response.clone();
     let task = tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
             let (dir, seen) = (dir.clone(), seen.clone());
+            let gate = gate.clone();
             tokio::spawn(async move {
                 let Some(dir) = dir.get() else { return };
                 let certs = rustls::pki_types::CertificateDer::pem_file_iter(dir.join("node.pem"))
@@ -2167,7 +2252,28 @@ async fn mid_body_hub() -> MidBodyHub {
                     }
                 }
                 if request.starts_with(b"POST /fed/v2/messages") {
+                    let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                    let headers = std::str::from_utf8(&request[..header_end]).unwrap();
+                    let body_len = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .expect("federated POST has a length");
+                    while request.len() < header_end + body_len {
+                        match stream.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buffer[..n]),
+                        }
+                    }
                     seen.fetch_add(1, Ordering::SeqCst);
+                    if let Some(gate) = gate {
+                        gate.notified().await;
+                        return;
+                    }
                 }
                 let _ = stream
                     .write_all(
@@ -2183,6 +2289,7 @@ async fn mid_body_hub() -> MidBodyHub {
         address,
         directory,
         posts,
+        drop_response,
         _task: AbortTask(task),
     }
 }
@@ -2191,7 +2298,7 @@ async fn mid_body_hub() -> MidBodyHub {
 /// hub may have stored the message, so the send settles `effect_unknown`, never `refused`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l5b_hub_reset_mid_body_settles_effect_unknown() {
-    let hub = mid_body_hub().await;
+    let hub = mid_body_hub(false).await;
     let send = Send::start_with(Wire::LeafHub(hub.address, hub.directory.clone())).await;
     let receipt = send.commit_to_x(REQUEST_ID).await;
     assert!(
