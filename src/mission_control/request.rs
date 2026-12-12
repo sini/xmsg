@@ -81,7 +81,7 @@ pub(super) enum Request {
         id: u32,
         sub: String,
         node: String,
-        query: crate::observe::harness_live::Query,
+        query: crate::observe::harness_live::Selection,
     },
     Transcript {
         v: u8,

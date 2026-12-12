@@ -159,7 +159,7 @@ fn single_text_code(error: crate::observe_collector_net::Error) -> super::reques
 pub(super) struct HarnessRegistration {
     source_at: Option<i64>,
     context: Option<u64>,
-    activity: Option<u64>,
+    pub(super) activity: Option<crate::observe::harness_live::ActivityWitness>,
 }
 
 pub(crate) struct ReadHub {
@@ -561,28 +561,22 @@ impl ReadHub {
         if view.status != Status::Healthy || view.history_hidden {
             return None;
         }
-        let endpoint = view
-            .endpoints
-            .iter()
-            .map(|entry| &entry.descriptor)
-            .find(|entry| {
-                entry.id == address
-                    && entry.kind == EndpointKind::Instance
-                    && if live_codex {
-                        // The projection can know a Codex UUID before the source proves a live root.
-                        entry.harness == Harness::Codex
-                            && matches!(
-                                entry.state,
-                                RegistrationState::Registered | RegistrationState::Seen
-                            )
-                    } else {
-                        entry.state == RegistrationState::Registered
-                            && matches!(
-                                entry.harness,
-                                Harness::Codex | Harness::Claude | Harness::Agy
-                            )
-                    }
-            })?;
+        let entry = view.endpoints.iter().find(|entry| {
+            let d = &entry.descriptor;
+            d.id == address
+                && d.kind == EndpointKind::Instance
+                && if live_codex {
+                    d.harness == Harness::Codex
+                        && matches!(
+                            d.state,
+                            RegistrationState::Registered | RegistrationState::Seen
+                        )
+                } else {
+                    d.state == RegistrationState::Registered
+                        && matches!(d.harness, Harness::Codex | Harness::Claude | Harness::Agy)
+                }
+        })?;
+        let endpoint = &entry.descriptor;
         let registration = HarnessRegistration {
             source_at: endpoint.source_at,
             context: endpoint
@@ -590,7 +584,11 @@ impl ReadHub {
                 .as_ref()
                 .filter(|ctx| !ctx.stale)
                 .map(|ctx| ctx.generation),
-            activity: endpoint.activity.as_ref().map(|state| state.incarnation),
+            activity: entry
+                .activity
+                .as_ref()
+                .or(endpoint.activity.as_ref())
+                .and_then(crate::observe::harness_live::ActivityWitness::from_activity),
         };
         let client = self.harness_client.lock().ok()?.clone()?;
         let route = client.harness_route(node)?;

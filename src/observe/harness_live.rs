@@ -64,12 +64,12 @@ pub(crate) struct Page {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Query {
+pub(crate) struct Selection {
     pub session: String,
     pub checkpoint: Option<Checkpoint>,
 }
 
-impl Query {
+impl Selection {
     pub fn validate(&self) -> Result<(), ReadError> {
         if !crate::claim::is_uuid_shaped(&self.session)
             || self
@@ -80,6 +80,68 @@ impl Query {
             return Err(ReadError::InvalidCursor);
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ActivityWitness {
+    pub state_epoch: String,
+    pub incarnation: u64,
+}
+
+impl ActivityWitness {
+    pub(crate) fn from_activity(activity: &crate::activity::ActivityDescriptor) -> Option<Self> {
+        (activity.is_valid() && activity.incarnation != 0).then(|| Self {
+            state_epoch: activity.state_epoch.clone(),
+            incarnation: activity.incarnation,
+        })
+    }
+
+    fn valid(&self) -> bool {
+        self.incarnation != 0
+            && self.state_epoch.len() == 32
+            && self
+                .state_epoch
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Query {
+    pub selection: Selection,
+    pub activity: ActivityWitness,
+}
+
+impl Query {
+    pub(crate) fn validate(&self) -> Result<(), ReadError> {
+        self.selection.validate()?;
+        self.activity
+            .valid()
+            .then_some(())
+            .ok_or(ReadError::InvalidCursor)
+    }
+
+    pub(crate) fn activity_current(&self, fs: &crate::fed::FedState) -> bool {
+        crate::activity::runtime_snapshot_state(&fs.db, &self.selection.session)
+            .as_ref()
+            .and_then(ActivityWitness::from_activity)
+            .as_ref()
+            == Some(&self.activity)
+    }
+
+    pub(crate) fn generation_current(&self, fs: &crate::fed::FedState) -> bool {
+        if !crate::codex::runtime_initialized(&fs.db) {
+            return false;
+        }
+        crate::codex::for_db(&fs.db)
+            .try_lock()
+            .is_ok_and(|runtime| {
+                runtime.store.transcript_generation(&self.selection.session)
+                    == Some(self.activity.incarnation)
+            })
     }
 }
 
@@ -165,7 +227,8 @@ pub(crate) fn capture(
     let runtime = runtime.try_lock().map_err(|_| ReadError::Busy)?;
     let generation = runtime
         .store
-        .transcript_generation(&query.session)
+        .transcript_generation(&query.selection.session)
+        .filter(|generation| *generation == query.activity.incarnation)
         .and_then(|g| i64::try_from(g).ok())
         .ok_or(ReadError::Unavailable)?;
     let epoch: String = db
@@ -175,7 +238,7 @@ pub(crate) fn capture(
             |row| row.get(0),
         )
         .map_err(storage)?;
-    let index_key = format!("{epoch}/{}", query.session);
+    let index_key = format!("{epoch}/{}", query.selection.session);
     let previous = progress(&db, &index_key, generation)?;
     let after = previous
         .as_ref()
@@ -189,7 +252,7 @@ pub(crate) fn capture(
         crate::codex::transcript::read_live_span(
             &runtime.store,
             &runtime.config,
-            &query.session,
+            &query.selection.session,
             after,
         )
     };
@@ -197,7 +260,7 @@ pub(crate) fn capture(
         Ok(span) => (span, false),
         Err(ReadError::Changed) if after.is_some() => match read(None) {
             Ok(span) => (span, true),
-            Err(ReadError::Changed) if query.checkpoint.is_some() && current() => {
+            Err(ReadError::Changed) if query.selection.checkpoint.is_some() && current() => {
                 let old = previous.as_ref().ok_or(ReadError::Changed)?;
                 return Ok(Page {
                     incarnation: old.incarnation.clone(),
@@ -228,7 +291,7 @@ pub(crate) fn capture(
             )?
         }
     };
-    let page = page(&db, &state, query.checkpoint.as_ref())?;
+    let page = page(&db, &state, query.selection.checkpoint.as_ref())?;
     if !current() {
         return Err(ReadError::Unavailable);
     }

@@ -3197,55 +3197,60 @@ async fn exercise_u6_collector(canary: &str) {
     let hub = collector.command_read_hub().clone();
     hub.set_harness_transcript_client(client);
     let now = now_epoch_secs();
-    hub.accept_poll(
-        NodeView {
-            failure: None,
+    let view = |state_epoch: String| NodeView {
+        failure: None,
+        origin_hub: None,
+        history_hidden: false,
+        has_stored_history: false,
+        node: node.clone(),
+        status: NodeStatus::Healthy,
+        events: Vec::new(),
+        latest_snapshot: Some(CachedSnapshot {
             origin_hub: None,
-            history_hidden: false,
-            has_stored_history: false,
-            node: node.clone(),
-            status: NodeStatus::Healthy,
-            events: Vec::new(),
-            latest_snapshot: Some(CachedSnapshot {
-                origin_hub: None,
-                received_at: now,
-                source_age_seconds: 0,
-                receipt_age_seconds: 0,
-                snapshot: ExportSnapshot {
-                    v: 2,
+            received_at: now,
+            source_age_seconds: 0,
+            receipt_age_seconds: 0,
+            snapshot: ExportSnapshot {
+                v: 2,
+                node: node.clone(),
+                scope: "0".repeat(64),
+                observed_at: now,
+                endpoints: vec![EndpointDescriptor {
+                    id: format!("{SESSION}@{node}"),
                     node: node.clone(),
-                    scope: "0".repeat(64),
-                    observed_at: now,
-                    endpoints: vec![EndpointDescriptor {
-                        id: format!("{SESSION}@{node}"),
-                        node: node.clone(),
-                        kind: EndpointKind::Instance,
-                        harness: Harness::Codex,
-                        state: RegistrationState::Registered,
-                        source_at: Some(now),
-                        label: None,
-                        context: None,
-                        activity: None,
-                    }],
-                    truncated: false,
-                    available: SnapshotAvailability::Available,
-                    activity: crate::activity::SnapshotActivity {
-                        status: crate::activity::ActivityStatus::Disabled,
-                        complete: true,
-                    },
+                    kind: EndpointKind::Instance,
+                    harness: Harness::Codex,
+                    state: RegistrationState::Registered,
+                    source_at: Some(now),
+                    label: None,
+                    context: None,
+                    activity: Some(crate::activity::ActivityDescriptor {
+                        state: crate::activity::ActivityState::Idle,
+                        block: None,
+                        reason: None,
+                        incarnation: 1,
+                        state_epoch,
+                        revision: 1,
+                        changed_at: now,
+                        fresh_at: now,
+                    }),
+                }],
+                truncated: false,
+                available: SnapshotAvailability::Available,
+                activity: crate::activity::SnapshotActivity {
+                    status: crate::activity::ActivityStatus::Disabled,
+                    complete: true,
                 },
-            }),
-            cursor: None,
-            gaps: Vec::new(),
-            truncated: false,
-            backfill: false,
-            last_activity: None,
-        },
-        Some(now),
-        false,
-        now,
-    )
-    .unwrap();
+            },
+        }),
+        cursor: None,
+        gaps: Vec::new(),
+        truncated: false,
+        backfill: false,
+        last_activity: None,
+    };
+    hub.accept_poll(view("a".repeat(32)), Some(now), false, now)
+        .unwrap();
     let body = serde_json::json!({
         "events": [{"kind":"message","role":"user","content":{"text":canary,"truncated":false}}],
         "ignored_records": 0, "oversized_records": 0, "malformed_records": 0,
@@ -3463,7 +3468,7 @@ async fn exercise_u6_collector(canary: &str) {
     socket
         .send(Message::Text(
             serde_json::json!({
-                "v":1,"type":"hello","id":1,"protocol":1,"capabilities":["observe","harness_live"]
+                "v":1,"type":"hello","id":1,"protocol":1,"capabilities":["harness_live"]
             })
             .to_string()
             .into(),
@@ -3471,10 +3476,7 @@ async fn exercise_u6_collector(canary: &str) {
         .await
         .unwrap();
     let hello = receive(socket.next().await.unwrap().unwrap());
-    assert_eq!(
-        hello["capabilities"],
-        serde_json::json!(["observe", "harness_live"])
-    );
+    assert_eq!(hello["capabilities"], serde_json::json!(["harness_live"]));
 
     let open = |id| {
         Message::Text(
@@ -3521,6 +3523,34 @@ async fn exercise_u6_collector(canary: &str) {
         .unwrap()
         .conn
         .execute_batch("DROP TRIGGER reject_live_release")
+        .unwrap();
+
+    let requests = source.requests.load(std::sync::atomic::Ordering::SeqCst);
+    source.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    socket.send(open(8)).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        source.wait_for_requests(requests + 1),
+    )
+    .await
+    .unwrap();
+    hub.accept_poll(view("b".repeat(32)), Some(now), false, now)
+        .unwrap();
+    source
+        .hold
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let stale = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let stale = receive(stale);
+    assert_eq!(
+        stale["code"], "not_found_or_denied",
+        "replaced activity epoch: {stale}"
+    );
+    assert!(!stale.to_string().contains(canary));
+    hub.accept_poll(view("a".repeat(32)), Some(now), false, now)
         .unwrap();
 
     socket.send(open(3)).await.unwrap();
@@ -3578,11 +3608,106 @@ async fn exercise_u6_collector(canary: &str) {
         "unsubscribed"
     );
     drop(socket);
+    let gate = arm_projection(&issuer, false);
+    let connect = |offered: Vec<&'static str>| {
+        let url = url.clone();
+        let origin = issuer.config.public_origin.clone();
+        let cookie = format!("__Host-mc_session={}", owner.handle);
+        async move {
+            let mut upgrade = url.as_str().into_client_request().unwrap();
+            upgrade
+                .headers_mut()
+                .insert("origin", origin.parse().unwrap());
+            upgrade.headers_mut().insert(
+                "sec-websocket-protocol",
+                "xmsg.mission-control.v1".parse().unwrap(),
+            );
+            upgrade
+                .headers_mut()
+                .insert("cookie", cookie.parse().unwrap());
+            let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+            socket
+                .send(Message::Text(
+                    serde_json::json!({
+                        "v":1,"type":"hello","id":1,"protocol":1,"capabilities":offered
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let hello = receive(socket.next().await.unwrap().unwrap());
+            (socket, hello)
+        }
+    };
+    let (mut controls, hello) = connect(vec!["observe", "harness_live"]).await;
+    let mixed = hello["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("harness_live"));
+    let mut data = if mixed {
+        None
+    } else {
+        let (socket, hello) = connect(vec!["harness_live"]).await;
+        assert_eq!(hello["capabilities"], serde_json::json!(["harness_live"]));
+        Some(socket)
+    };
+    source.set_response(
+        "200 OK",
+        "Content-Type: application/x-ndjson\r\n",
+        format!("{stream}\n").as_bytes(),
+    );
+    data.as_mut()
+        .unwrap_or(&mut controls)
+        .send(open(10))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.ready.notified())
+        .await
+        .unwrap();
+    controls
+        .send(Message::Text(
+            serde_json::json!({
+                "v":1,"type":"unsubscribe","id":11,"sub":"control"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let receipt = tokio::time::timeout(Duration::from_millis(700), async {
+        loop {
+            let frame = receive(controls.next().await.unwrap().unwrap());
+            if frame["re"] == 11 {
+                break frame;
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        receipt.expect("transcript flush blocked the control lane")["type"],
+        "unsubscribed"
+    );
+    let stalled = data
+        .as_mut()
+        .expect("control connection negotiated the transcript lane");
+    let closed = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Message::Close(Some(frame)) = stalled.next().await.unwrap().unwrap() {
+                break frame;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(closed.reason, "harness_live_resume_required");
+    let (replacement_data, _) = connect(vec!["harness_live"]).await;
+    data = Some(replacement_data);
     let limit = issuer
         .config
         .session_limits
         .transcript_requests_per_token_per_min;
-    for _ in 6..limit {
+    for _ in 8..limit {
         hub.budgets
             .take(
                 &owner.record,
@@ -3649,6 +3774,38 @@ async fn exercise_u6_collector(canary: &str) {
     std::fs::write(&control, canary).unwrap();
     assert!(has_canary(collector.files_path()));
     std::fs::remove_file(control).unwrap();
+
+    issuer.authority.revoke(&owner.record.record_id).unwrap();
+    let mut data = data.unwrap();
+    let control_invalidated = async {
+        while let Some(message) = controls.next().await {
+            let Ok(message) = message else { break };
+            if message.is_close() {
+                return;
+            }
+            if message.is_text() && receive(message)["code"] == "revoked" {
+                return;
+            }
+        }
+        panic!("control lane did not report revocation");
+    };
+    let live_invalidated = async {
+        while let Some(message) = data.next().await {
+            let Ok(message) = message else { break };
+            if message.is_close() {
+                return;
+            }
+            if message.is_text() && receive(message)["code"] == "revoked" {
+                return;
+            }
+        }
+        panic!("transcript lane did not report revocation");
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(control_invalidated, live_invalidated);
+    })
+    .await
+    .unwrap();
 }
 
 #[test]

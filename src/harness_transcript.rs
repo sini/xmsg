@@ -461,7 +461,9 @@ CREATE TABLE IF NOT EXISTS harness_transcript_audit (
     sequence INTEGER PRIMARY KEY, at INTEGER NOT NULL, peer TEXT NOT NULL,
     session TEXT NOT NULL, page INTEGER NOT NULL, disposition TEXT NOT NULL,
     response_bytes INTEGER NOT NULL
-);";
+);
+CREATE INDEX IF NOT EXISTS harness_live_audit_rows ON harness_transcript_audit(sequence)
+WHERE disposition IN ('live_open','live_released');";
 
 fn audit(
     fs: &FedState,
@@ -478,20 +480,38 @@ fn audit(
     Ok(())
 }
 
-pub(crate) fn audit_live(fs: &FedState, peer: &str, session: &str) -> Result<(), ReadError> {
-    audit(
-        fs,
-        peer,
-        &Query {
-            session: session.to_owned(),
-            scope: String::new(),
-            cursor: None,
-            page: 0,
-            audience: crate::observe_export::Audience::Owner,
-        },
-        "live_open",
-        0,
+pub(crate) fn audit_live(
+    fs: &FedState,
+    peer: &str,
+    session: &str,
+    released: Option<usize>,
+) -> Result<(), ReadError> {
+    let mut db = fs.db.lock().map_err(|_| ReadError::Unavailable)?;
+    let tx = db.transaction().map_err(|_| ReadError::Unavailable)?;
+    let disposition = if released.is_some() {
+        "live_released"
+    } else {
+        "live_open"
+    };
+    tx.execute(
+        "INSERT INTO harness_transcript_audit(at,peer,session,page,disposition,response_bytes)
+         VALUES (?1,?2,?3,0,?4,?5)",
+        rusqlite::params![
+            crate::storage::now_epoch_secs(),
+            peer,
+            session,
+            disposition,
+            released.unwrap_or(0) as i64
+        ],
     )
+    .map_err(|_| ReadError::Unavailable)?;
+    tx.execute(
+        "DELETE FROM harness_transcript_audit WHERE disposition IN ('live_open','live_released')
+         AND sequence <= (SELECT sequence FROM harness_transcript_audit
+         WHERE disposition IN ('live_open','live_released') ORDER BY sequence DESC LIMIT 1 OFFSET 4096)",
+        [],
+    ).map_err(|_| ReadError::Unavailable)?;
+    tx.commit().map_err(|_| ReadError::Unavailable)
 }
 
 pub(crate) fn read_page(
