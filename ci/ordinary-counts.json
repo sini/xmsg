@@ -168,6 +168,8 @@
       {"tests": 7, "desc": "direct observation event stream fence, restart, liveness and authority tests"},
       {"tests": 1, "platforms": ["linux"], "desc": "recipient copy bound to the attested session incarnation"},
       {"tests": 1, "desc": "recipient text batch uses only its attested receiver"},
+      {"tests": 1, "platforms": ["linux"], "desc": "recipient text batch node peer and audit recheck"},
+      {"tests": 1, "desc": "recipient arrival projects the verified sender identity"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

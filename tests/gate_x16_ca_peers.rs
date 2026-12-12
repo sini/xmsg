@@ -298,6 +298,37 @@ async fn test_oracle_1_ca_peer_accepted_and_delivered() {
     let (_sock, received) =
         create_claude_session_fixture(&node_b.sessions_dir, "sess-target", "sess-target");
 
+    #[cfg(target_os = "linux")]
+    let recipient = {
+        let pid = std::process::id();
+        let path = node_b.sessions_dir.join(format!("{pid}-sess-target.json"));
+        let session: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let recipient = session["sessionId"].as_str().unwrap().to_owned();
+        let proc_root = &node_b.fed_state.agy_config.proc_root;
+        let start: i64 = xmsg::process::starttime(proc_root, pid)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let boot = xmsg::process_identity::boot_id_for_proc_root(proc_root).unwrap();
+        let db = node_b.fed_state.db.lock().unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        xmsg::recipient_body::install(&db, true).unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO session_activity_meta VALUES (1, ?1, 1)",
+            ["0123456789abcdef0123456789abcdef"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_activity
+             (address,harness,incarnation,owner_pid,owner_started_at,owner_boot_id,
+              state,open_correlations,changed_at,fresh_at)
+             VALUES (?1,'claude',1,?2,?3,?4,'idle','[]',1,1)",
+            rusqlite::params![recipient, pid, start, boot],
+        )
+        .unwrap();
+        recipient
+    };
+
     let mut a_peers = PeersMap::empty();
     a_peers
         .insert_with_anchors(
@@ -337,6 +368,30 @@ async fn test_oracle_1_ca_peer_accepted_and_delivered() {
     let msgs = received.lock().unwrap();
     assert_eq!(msgs.len(), 1, "Expected 1 message delivered to target");
     assert!(msgs[0].contains("hello ca federation"));
+    #[cfg(target_os = "linux")]
+    {
+        assert!(node_a
+            .fed_state
+            .current_peers()
+            .get_peer_config("server-b")
+            .unwrap()
+            .allow
+            .iter()
+            .all(|operation| operation != "observe"));
+        let db = node_b.fed_state.db.lock().unwrap();
+        let (receipt, text): (String, String) = db
+            .query_row(
+                "SELECT receipt,text FROM recipient_message_bodies WHERE message_id=?1",
+                [&envelope.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let receipt: xmsg::recipient_body::Receipt = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(receipt.sender, "test-sess@client-a.test");
+        assert_eq!(receipt.recipient, format!("{recipient}@server-b"));
+        assert_eq!(receipt.incarnation, 1);
+        assert_eq!(text, "hello ca federation");
+    }
 }
 
 // -----------------------------------------------------------------------------

@@ -293,15 +293,21 @@ impl Message {
         Observation {
             source_at: Some(self.created_at),
             kind: kind.to_string(),
-            from: self.return_session.as_deref().and_then(|id| {
-                endpoint(
-                    id,
-                    self.return_host
-                        .as_deref()
-                        .filter(|h| !h.is_empty())
-                        .unwrap_or(node),
-                )
-            }),
+            from: self
+                .recipient_receipt
+                .as_ref()
+                .map(|receipt| receipt.sender.clone())
+                .or_else(|| {
+                    self.return_session.as_deref().and_then(|id| {
+                        endpoint(
+                            id,
+                            self.return_host
+                                .as_deref()
+                                .filter(|h| !h.is_empty())
+                                .unwrap_or(node),
+                        )
+                    })
+                }),
             to: self.recipient(node),
             message_id: Some(self.id.clone()),
             recipient_receipt: self.recipient_receipt.clone(),
@@ -912,6 +918,43 @@ mod tests {
         assert_eq!(events[0].body_availability, "not_recorded");
         assert_eq!(events[1].kind, "recipient_resolved");
         assert_eq!(events[1].body_availability, "retained_at_capture");
+    }
+
+    #[test]
+    fn recipient_outcome_uses_the_canonical_sender_from_the_receipt() {
+        let (conn, sink) = fixture();
+        let mut incoming = message("inbound", "accepted");
+        incoming.return_host = Some("transport-alias".into());
+        storage::insert_message(&conn, &incoming).unwrap();
+        let receipt = crate::recipient_body::Receipt {
+            sender: "sender@gateway.example".into(),
+            recipient: "recipient@local.example".into(),
+            state_epoch: "a".repeat(32),
+            incarnation: 1,
+        };
+        let tx = Transaction {
+            transaction: conn.unchecked_transaction().unwrap(),
+            capture: batch(&conn, &sink),
+            connection: &conn,
+        };
+        tx.execute(
+            "INSERT INTO recipient_message_bodies VALUES ('inbound',1,?1,'BODY_CANARY',0)",
+            [serde_json::to_string(&receipt).unwrap()],
+        )
+        .unwrap();
+        storage::update_message_outcome(&tx, "inbound", "delivered").unwrap();
+        tx.commit().unwrap();
+        let events = sink.0.lock().unwrap();
+        let arrival = events
+            .iter()
+            .find(|event| event.kind == "outcome_changed")
+            .unwrap();
+        assert_eq!(arrival.recipient_receipt.as_ref(), Some(&receipt));
+        assert_eq!(arrival.from.as_deref(), Some(receipt.sender.as_str()));
+        assert_eq!(arrival.to.as_deref(), Some(receipt.recipient.as_str()));
+        assert!(!serde_json::to_string(&*events)
+            .unwrap()
+            .contains("BODY_CANARY"));
     }
 
     #[test]
