@@ -203,7 +203,7 @@ export function readingItems(rows: ChannelMessageRow[], texts: RowText[], scope:
   };
   rows.forEach((row, i) => {
     const text = texts[i];
-    if (text.kind === "text") {
+    if (text.kind !== "none" && text.kind !== "pending") {
       flush();
       items.push({ kind: "msg", scope, row, text });
     } else {

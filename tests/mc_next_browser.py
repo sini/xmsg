@@ -2228,7 +2228,7 @@ MUTANTS = [
     ("no-fold", "grant-denied", "app.tsx",
      '    if (!run.some((r) => r.text.kind === "none")) {', '    if (true) {'),
     ("fold-split-on-pending", "availability-words-delayed-read", "app.tsx",
-     '    if (text.kind === "text") {', '    if (text.kind !== "none") {'),
+     '    if (text.kind !== "none" && text.kind !== "pending") {', '    if (text.kind !== "none") {'),
     ("lost-contact-hidden", "lost-contact", "app.tsx",
      "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),
     ("unavailable-as-empty", "empty-vs-unavailable", "app.tsx",
