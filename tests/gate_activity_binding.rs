@@ -120,7 +120,6 @@ fn claude_frame_binds_against_a_claude_format_session_file() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
     use std::os::unix::fs::PermissionsExt;
@@ -144,7 +143,7 @@ async fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
         presence_dir: tmp.path().join("agy-presence"),
         brain_dir: tmp.path().join("agy-brain"),
         proc_locks_path: tmp.path().join("agy-locks"),
-        proc_root: PathBuf::from("/proc"),
+        proc_root: PathBuf::from(xmsg::process::LIVE_PROC_ROOT),
         ..Default::default()
     };
     let state = Arc::new(xmsg::http::AppState {
