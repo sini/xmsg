@@ -225,6 +225,7 @@ pub fn router(fed: Arc<FedState>) -> Router {
     });
     Router::new()
         .route("/fed/v2/observe/events", get(events))
+        .route("/fed/v2/observe/history", get(history))
         .route("/fed/v2/observe/snapshot", get(snapshot))
         .route("/fed/v2/observe/reply", get(reply))
         .route("/fed/v2/observe/message", get(message))
@@ -733,6 +734,52 @@ async fn events_inner(state: Arc<ExportState>, request: Request) -> Result<Respo
     state.controls.before_emit.pause().await;
     current(&state, &admission)?;
     Ok(response)
+}
+
+async fn history(State(state): State<Arc<ExportState>>, request: Request) -> Response {
+    let operation = async move {
+        let admission = admit(&state, &request)?;
+        query_shape(&request)?;
+        let Query(query) =
+            Query::<crate::observe_export::HistoryQuery>::try_from_uri(request.uri())
+                .map_err(|_| bad_query())?;
+        query.validate().map_err(|_| bad_query())?;
+        let scope = Scope::new(
+            &state.fed.node_name,
+            &admission.peer,
+            admission.config.targets.as_deref(),
+            false,
+        )
+        .map_err(|_| denied())?;
+        let slot = state
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
+        let observer = crate::observe::for_db(&state.fed.db).ok_or_else(unavailable)?;
+        let page = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            crate::observe_export::history_export(
+                &observer,
+                &query,
+                &scope,
+                crate::storage::now_epoch_secs(),
+            )
+            .map_err(|error| match error {
+                crate::observe_export::Error::BadQuery => bad_query(),
+                _ => unavailable(),
+            })
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        let response = Json(page).into_response();
+        current(&state, &admission)?;
+        Ok::<_, AppError>(response)
+    };
+    match tokio::time::timeout(REQUEST_BUDGET, operation).await {
+        Ok(result) => result.unwrap_or_else(IntoResponse::into_response),
+        Err(_) => unavailable().into_response(),
+    }
 }
 
 async fn snapshot(State(state): State<Arc<ExportState>>, request: Request) -> Response {

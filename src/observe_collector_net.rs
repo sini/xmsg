@@ -544,6 +544,77 @@ impl Client {
         crate::observe_collector_decode::decode_page(&bytes).map_err(|_| Error::Malformed)
     }
 
+    /// Resolve one lane from the authenticated page already read for this source index.
+    /// Callers must use a page admitted by the existing observation transport.
+    pub fn resolve_history_origin(
+        &self,
+        index: usize,
+        metadata: &crate::observe_export::ExportPage,
+        thread: &str,
+    ) -> Option<crate::observe::history_membership::SourceIdentity> {
+        use crate::observe::history_membership::{AuthenticatedOrigin, SourceIdentity, StreamKind};
+        let source = self.sources.get(index)?;
+        if !metadata
+            .events
+            .iter()
+            .any(|event| event.thread_id.as_deref() == Some(thread))
+        {
+            return None;
+        }
+        let provenance = if source.relay.is_some() {
+            AuthenticatedOrigin::Relayed { leaf: &source.node }
+        } else {
+            AuthenticatedOrigin::Direct(&source.node)
+        };
+        provenance.bind(SourceIdentity {
+            origin: metadata.node.clone(),
+            source: thread.to_owned(),
+            stream: StreamKind::Xmsg,
+            incarnation: metadata.epoch.clone(),
+        })
+    }
+
+    /// Read one already authorized thread from its authenticated observation origin.
+    /// The versioned export is the capability witness; a legacy route may be absent.
+    pub async fn history_from_origin(
+        &self,
+        identity: &crate::observe::history_membership::SourceIdentity,
+        query: &crate::observe_export::HistoryQuery,
+    ) -> Result<crate::observe_export::HistoryExport, Error> {
+        use crate::observe::history_membership::StreamKind;
+        query.validate().map_err(|_| Error::Configuration)?;
+        if identity.stream != StreamKind::Xmsg || identity.source != query.thread {
+            return Err(Error::Configuration);
+        }
+        let index = self
+            .sources
+            .iter()
+            .position(|source| source.node == identity.origin)
+            .ok_or(Error::Unavailable)?;
+        let mut url = reqwest::Url::parse("https://collector.invalid/fed/v2/observe/history")
+            .map_err(|_| Error::Configuration)?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs
+                .append_pair("v", &query.v.to_string())
+                .append_pair("thread", &query.thread)
+                .append_pair("limit", &query.limit.to_string());
+            if let Some(before) = &query.before {
+                pairs.append_pair("before", before);
+            }
+        }
+        let path = format!("{}?{}", url.path(), url.query().unwrap_or_default());
+        let bytes = self.get_with_gate(index, path, false, None).await?;
+        let page: crate::observe_export::HistoryExport =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)?;
+        page.validate(&identity.origin, query)
+            .map_err(|_| Error::Malformed)?;
+        if page.epoch != identity.incarnation {
+            return Err(Error::StaleCursor);
+        }
+        Ok(page)
+    }
+
     pub async fn reply_text(
         &self,
         node: &str,

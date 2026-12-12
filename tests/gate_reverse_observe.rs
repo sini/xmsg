@@ -7932,3 +7932,100 @@ async fn public_body_queue_rechecks_consent_before_posting() {
     assert_eq!(g538_count(&bytes, canary), 0);
     worker.stop().await;
 }
+
+#[tokio::test]
+async fn history_relay_keeps_origin_thread_and_frozen_cursor() {
+    use xmsg::observe_export::{HistoryExport, HistoryQuery};
+
+    let f = RelayFixture::new().await;
+    let seed = |index: u8, thread: &str| {
+        f._observer.publish(vec![xmsg::observe::Observation {
+            kind: "message_recorded".into(),
+            from: Some(format!("sender@{}", f.leaf.node)),
+            to: Some(format!("receiver@{}", f.leaf.node)),
+            thread_id: Some(thread.into()),
+            message_id: Some(format!("record-{index}")),
+            body_availability: "not_recorded".into(),
+            ..Default::default()
+        }]);
+        assert!(f._observer.flush_for_test(Duration::from_secs(3)));
+    };
+    seed(1, "history-thread");
+    seed(2, "history-thread");
+    seed(3, "other-thread");
+    let _worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let request_uri = |cursor: Option<&str>| {
+        let mut url = reqwest::Url::parse(&format!(
+            "https://fixture.invalid/{}",
+            f.uri("history").trim_start_matches('/')
+        ))
+        .unwrap();
+        {
+            let mut p = url.query_pairs_mut();
+            p.append_pair("v", "1")
+                .append_pair("thread", "history-thread")
+                .append_pair("limit", "1");
+            if let Some(cursor) = cursor {
+                p.append_pair("before", cursor);
+            }
+        }
+        format!("{}?{}", url.path(), url.query().unwrap())
+    };
+    let get = async |uri: String| {
+        let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        serde_json::from_slice::<HistoryExport>(&body).unwrap()
+    };
+    let tail = get(request_uri(None)).await;
+    assert_eq!(tail.node, f.leaf.node);
+    assert_eq!(tail.v, 1);
+    assert_eq!(tail.events[0].message_id.as_deref(), Some("record-2"));
+    let query = HistoryQuery {
+        v: 1,
+        thread: "history-thread".into(),
+        limit: 1,
+        before: None,
+    };
+    assert!(tail.validate(&f.hub.node, &query).is_err());
+    seed(4, "history-thread");
+    let back = get(request_uri(tail.before.as_deref())).await;
+    assert_eq!(back.watermark, tail.watermark);
+    assert_eq!(back.events[0].message_id.as_deref(), Some("record-1"));
+    assert!(back.before.is_none());
+    let mut token: Value = serde_json::from_str(tail.before.as_deref().unwrap()).unwrap();
+    token["cursor"]["epoch"] = json!("prior-registration");
+    let reset = get(request_uri(Some(&token.to_string()))).await;
+    assert!(reset.gap);
+    assert!(reset.events.is_empty());
+}
+
+#[tokio::test]
+async fn history_relay_distinguishes_unavailable_and_explicit_legacy() {
+    let f = RelayFixture::new().await;
+    let uri = format!("{}?v=1&thread=example&limit=1", f.uri("history"));
+    let response = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(response.0, 503);
+    let caller = f.request(&f.collector, "GET", &uri, vec![], &[]);
+    let leaf = async {
+        let request = control(&f).await;
+        let answer = f
+            .request(
+                &f.leaf,
+                "POST",
+                &format!(
+                    "/fed/v2/observe/relay/answer/{}",
+                    request["id"].as_str().unwrap()
+                ),
+                vec![],
+                &[
+                    ("xmsg-observe-kind", "history"),
+                    ("xmsg-observe-status", "unsupported"),
+                ],
+            )
+            .await;
+        assert_eq!(answer.0, 501);
+    };
+    let (response, ()) = tokio::join!(caller, leaf);
+    assert_eq!(response.0, 501);
+}

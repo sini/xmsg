@@ -1052,6 +1052,212 @@ pub fn project_page(
     encoded_size(&output, MAX_BYTES)?;
     Ok(output)
 }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryQuery {
+    pub v: u8,
+    pub thread: String,
+    pub limit: usize,
+    pub before: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryToken {
+    scope: String,
+    thread: String,
+    cursor: crate::observe::history::HistoryCursor,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryExport {
+    pub v: u8,
+    pub node: String,
+    pub epoch: String,
+    pub thread: String,
+    pub watermark: i64,
+    pub events: Vec<ExportEvent>,
+    pub before: Option<String>,
+    pub gap: bool,
+}
+
+impl HistoryQuery {
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.v != crate::observe::history_membership::HISTORY_PAGE_VERSION
+            || !(1..=100).contains(&self.limit)
+            || self.thread.len() > 128
+            || correlation(&Some(self.thread.clone())).is_none()
+            || self.before.as_ref().is_some_and(|value| value.len() > 512)
+        {
+            return Err(Error::BadQuery);
+        }
+        Ok(())
+    }
+}
+
+impl HistoryExport {
+    pub fn validate(&self, node: &str, query: &HistoryQuery) -> Result<(), Error> {
+        if self.node != node
+            || self.v != query.v
+            || self.thread != query.thread
+            || self.epoch.is_empty()
+            || self.epoch.len() > 128
+            || self.watermark < 0
+            || self.events.len() > query.limit
+            || self.events.iter().any(|event| {
+                event.thread_id.as_deref() != Some(query.thread.as_str())
+                    || event.sequence <= 0
+                    || event.sequence > self.watermark
+            })
+            || self
+                .events
+                .windows(2)
+                .any(|pair| pair[0].sequence <= pair[1].sequence)
+            || (self.gap && (!self.events.is_empty() || self.before.is_some()))
+            || self.before.as_ref().is_some_and(|token| token.len() > 512)
+        {
+            return Err(Error::InvalidSource);
+        }
+        let prior: Option<HistoryToken> = query
+            .before
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| Error::BadQuery)?;
+        let next: Option<HistoryToken> = self
+            .before
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| Error::InvalidSource)?;
+        if !self.gap
+            && prior.as_ref().is_some_and(|prior| {
+                prior.thread != self.thread
+                    || prior.cursor.epoch != self.epoch
+                    || prior.cursor.watermark != self.watermark
+                    || self
+                        .events
+                        .iter()
+                        .any(|event| event.sequence >= prior.cursor.before)
+            })
+        {
+            return Err(Error::InvalidSource);
+        }
+        if next.as_ref().is_some_and(|next| {
+            next.thread != self.thread
+                || next.cursor.epoch != self.epoch
+                || next.cursor.watermark != self.watermark
+                || next.cursor.before < 1
+                || next.cursor.before > self.watermark
+                || self
+                    .events
+                    .last()
+                    .is_some_and(|event| next.cursor.before > event.sequence)
+                || prior.as_ref().is_some_and(|prior| {
+                    next.cursor.before >= prior.cursor.before || next.scope != prior.scope
+                })
+        }) {
+            return Err(Error::InvalidSource);
+        }
+        Ok(())
+    }
+}
+
+pub fn history_export(
+    observer: &crate::observe::Observer,
+    query: &HistoryQuery,
+    scope: &Scope,
+    now: i64,
+) -> Result<HistoryExport, Error> {
+    query.validate()?;
+    let token: Option<HistoryToken> = query
+        .before
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|_| Error::BadQuery)?;
+    if token
+        .as_ref()
+        .is_some_and(|token| token.scope != scope.fingerprint() || token.thread != query.thread)
+    {
+        return Err(Error::BadQuery);
+    }
+    let page = observer
+        .history_page_for(
+            token.as_ref().map(|token| &token.cursor),
+            query.limit,
+            Some(&query.thread),
+        )
+        .map_err(|error| match error {
+            crate::observe::Error::BadQuery => Error::BadQuery,
+            crate::observe::Error::Unavailable => Error::InvalidSource,
+        })?;
+    let mut events = page.events;
+    events.reverse();
+    let projected = if let (Some(first), Some(last)) = (events.first(), events.last()) {
+        let after = first.sequence - 1;
+        let newest = last.sequence;
+        let project_query = ExportQuery {
+            v: 2,
+            epoch: Some(page.epoch.clone()),
+            after,
+            limit: query.limit,
+            scope: Some(scope.fingerprint().to_owned()),
+            labels: false,
+        };
+        let mut projected = project_page(
+            crate::observe::Page {
+                node: observer.node().to_owned(),
+                epoch: page.epoch.clone(),
+                events,
+                next: newest,
+                floor: 1,
+                head: page.watermark,
+                has_more: false,
+                gaps: Vec::new(),
+                losses: Default::default(),
+                available: true,
+                initial_omitted: 0,
+            },
+            &project_query,
+            scope,
+            now,
+        )?;
+        if projected.has_more || projected.next != newest {
+            return Err(Error::InvalidSource);
+        }
+        projected.events.reverse();
+        projected.events
+    } else {
+        Vec::new()
+    };
+    let before = page
+        .next
+        .map(|cursor| {
+            serde_json::to_string(&HistoryToken {
+                scope: scope.fingerprint().to_owned(),
+                thread: query.thread.clone(),
+                cursor,
+            })
+        })
+        .transpose()
+        .map_err(|_| Error::InvalidSource)?;
+    let result = HistoryExport {
+        v: query.v,
+        node: observer.node().to_owned(),
+        epoch: page.epoch,
+        thread: query.thread.clone(),
+        watermark: page.watermark,
+        events: projected,
+        before,
+        gap: page.gap,
+    };
+    result.validate(scope.node(), query)?;
+    encoded_size(&result, MAX_BYTES)?;
+    Ok(result)
+}
+
 fn bounded_label(value: &str) -> String {
     let mut end = value.len().min(256);
     while !value.is_char_boundary(end) {
