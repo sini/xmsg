@@ -2397,7 +2397,7 @@ MUTANTS = [
      "        // Authority first: a lost grant answering an in-flight read is not a row error.\n",
      "        if (this.settleFetch(msg)) return;\n"),
     ("accept-invalidated-connection", "authority-first", "client.ts",
-     "          this.ws = null;\n          this.store.wsOpen = false;\n          ws.close(4000, \"authority lost\");\n          this.readmit();\n",
+     "    this.ws = null;\n    this.store.wsOpen = false;\n    control?.close(4000, \"authority lost\");\n    this.readmit();\n",
      ""),
     ("bind-by-address", "same-address-replacement", "model.ts",
      "bindings.get(row.key)?.get(conv.id) === conv.generation", "bindings.get(row.key)?.has(conv.id)"),
