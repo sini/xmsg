@@ -107,6 +107,7 @@ const BUDGET: Duration = Duration::from_secs(5);
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Events,
+    History,
     Snapshot,
     Reply,
     HarnessTranscript,
@@ -117,6 +118,7 @@ impl Kind {
     fn parse(value: &str) -> Result<Self, Failure> {
         match value {
             "events" => Ok(Self::Events),
+            "history" => Ok(Self::History),
             "snapshot" => Ok(Self::Snapshot),
             "reply" => Ok(Self::Reply),
             "harness-transcript" => Ok(Self::HarnessTranscript),
@@ -128,6 +130,7 @@ impl Kind {
     fn text(self) -> &'static str {
         match self {
             Self::Events => "events",
+            Self::History => "history",
             Self::Snapshot => "snapshot",
             Self::Reply => "reply",
             Self::HarnessTranscript => "harness-transcript",
@@ -157,6 +160,13 @@ impl Kind {
             .parse()
             .map_err(|_| Failure::Invalid)?;
         match self {
+            Self::History => {
+                let axum::extract::Query(query) =
+                    axum::extract::Query::<crate::observe_export::HistoryQuery>::try_from_uri(&uri)
+                        .map_err(|_| Failure::Invalid)?;
+                query.validate().map_err(|_| Failure::Invalid)?;
+                Ok(false)
+            }
             Self::Events => {
                 let axum::extract::Query(q) =
                     axum::extract::Query::<ExportQuery>::try_from_uri(&uri)
@@ -1303,6 +1313,25 @@ fn validate_dto(
     )
     .map_err(|_| Failure::Invalid)?;
     match control.read {
+        Kind::History => {
+            let uri: axum::http::Uri = format!("/observe?{}", control.query)
+                .parse()
+                .map_err(|_| Failure::Invalid)?;
+            let axum::extract::Query(query) =
+                axum::extract::Query::<crate::observe_export::HistoryQuery>::try_from_uri(&uri)
+                    .map_err(|_| Failure::Invalid)?;
+            let page: crate::observe_export::HistoryExport =
+                serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+            page.validate(&node, &query).map_err(|_| Failure::Invalid)?;
+            if scope.has_targets()
+                && page.events.iter().any(|event| {
+                    !event.from.as_deref().is_some_and(|id| scope.allows(id))
+                        || !event.to.as_deref().is_some_and(|id| scope.allows(id))
+                })
+            {
+                return Err(Failure::Denied);
+            }
+        }
         Kind::Events => {
             let page = crate::observe_collector_decode::decode_page(body)
                 .map_err(|_| Failure::Invalid)?
@@ -2435,6 +2464,23 @@ async fn leaf_read(
         #[cfg(any(test, feature = "test-hooks"))]
         io_controls.before_io.pause_blocking();
         match read {
+            Kind::History => {
+                let axum::extract::Query(query) =
+                    axum::extract::Query::<crate::observe_export::HistoryQuery>::try_from_uri(&uri)
+                        .map_err(|_| Failure::Invalid)?;
+                let observer = crate::observe::for_db(&source.db).ok_or(Failure::Unreachable)?;
+                let page = crate::observe_export::history_export(
+                    &observer,
+                    &query,
+                    &scope,
+                    crate::storage::now_epoch_secs(),
+                )
+                .map_err(|error| match error {
+                    crate::observe_export::Error::BadQuery => Failure::Invalid,
+                    _ => Failure::Unreachable,
+                })?;
+                serde_json::to_vec(&page).map_err(|_| Failure::Invalid)
+            }
             Kind::Events => {
                 let axum::extract::Query(query) =
                     axum::extract::Query::<ExportQuery>::try_from_uri(&uri)

@@ -33,6 +33,15 @@ impl Observer {
         cursor: Option<&HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPage, Error> {
+        self.history_page_for(cursor, limit, None)
+    }
+
+    pub(crate) fn history_page_for(
+        &self,
+        cursor: Option<&HistoryCursor>,
+        limit: usize,
+        thread: Option<&str>,
+    ) -> Result<HistoryPage, Error> {
         if !(1..=MAX_PAGE_EVENTS).contains(&limit)
             || cursor.is_some_and(|cursor| {
                 cursor.before < 1
@@ -48,11 +57,16 @@ impl Observer {
         if !self.shared.available.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
         }
-        read(&self.path, cursor, limit).map_err(|_| Error::Unavailable)
+        read(&self.path, cursor, limit, thread).map_err(|_| Error::Unavailable)
     }
 }
 
-fn read(path: &Path, cursor: Option<&HistoryCursor>, limit: usize) -> JournalResult<HistoryPage> {
+fn read(
+    path: &Path,
+    cursor: Option<&HistoryCursor>,
+    limit: usize,
+    thread: Option<&str>,
+) -> JournalResult<HistoryPage> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::from_secs(5))?;
     let snapshot = conn.unchecked_transaction()?;
@@ -89,10 +103,16 @@ fn read(path: &Path, cursor: Option<&HistoryCursor>, limit: usize) -> JournalRes
     let mut statement = snapshot.prepare(
         "SELECT sequence,payload FROM observer_events
          WHERE sequence <= ?1 AND (?2 IS NULL OR sequence < ?2)
+         AND (?4 IS NULL OR json_extract(payload, '$.thread_id') = ?4)
          ORDER BY sequence DESC LIMIT ?3",
     )?;
     let before = cursor.map(|cursor| cursor.before);
-    let mut rows = statement.query(params![result.watermark, before, (limit + 1) as i64])?;
+    let mut rows = statement.query(params![
+        result.watermark,
+        before,
+        (limit + 1) as i64,
+        thread
+    ])?;
     let mut bytes = 1024;
     while let Some(row) = rows.next()? {
         let sequence: i64 = row.get(0)?;

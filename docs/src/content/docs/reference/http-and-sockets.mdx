@@ -380,6 +380,7 @@ loopback routes:
 | `/fed/v2/replies` | `POST` | Delivers a reply back to the originating node. |
 | `/fed/v2/messages/{id}/replies` | `GET` | Pulls stored replies for a message sent by an outbound-linked or leaf node. |
 | `/fed/v2/observe/events`, `/fed/v2/observe/snapshot` | `GET` | Bounded stored metadata for a peer with an explicit `observe` grant. |
+| `/fed/v2/observe/history` | `GET` | Planned source-owned conversation metadata pages for a peer with an explicit `observe` grant. |
 | `/fed/v2/sessions` | `GET` | Returns this node's filtered recipient list for mesh `list`. |
 | `/fed/v2/routed/sessions` | `GET` | Planned: [routed `list`](/concepts/federation/#routed-list). A route member names the member it lists in `x-xmsg-routed-node`; the hub asks that member, naming the attested asker in `x-xmsg-routed-origin`. Returns the same body as `/fed/v2/sessions?v=3`, or the hub's view of the member as an error. |
 | `/fed/v2/inbox`, `/fed/v2/inbox/{id}/ack` | `GET`, `POST` | Long-polls and acknowledges items in a leaf or outbound-linked peer's hub mailbox. |
@@ -428,6 +429,17 @@ ACK or body/transcript readers. Outbound-only leaves are unsupported. See
 | `limit` | `100` | `1..200`. |
 | `scope` | absent | If present, 64 lowercase hex characters; required with positive `after`. |
 | `labels` | `false` | Labels require both request opt-in and `observe_labels` on the grant. |
+
+**Planned history pages.** `GET /fed/v2/observe/history?v=1&thread=<id>&limit=100`
+reads the newest retained events for the exact thread from the authenticated
+origin. The response's `v: 1` identifies this history capability. Its node,
+journal epoch and watermark bind the page to one source snapshot. Send the
+opaque `before` token back with the same thread to read earlier events. Event
+offsets are descending and exclusive across continuations. A source reset or
+retention loss returns a gap. A scoped page may contain fewer visible events
+than requested and still carry a continuation. The same peer scope applies
+through an authenticated observe relay. The page contains metadata. Existing
+content reads still apply their separate authorization and audit rules.
 
 `GET /fed/v2/observe/events?v=2&after=0&limit=100` starts a retained-history
 backfill, including when `after` is omitted. Continue with the response's `epoch`,
