@@ -53,7 +53,7 @@ def endpoint(eid, node, harness, label, activity, context=None):
     return {"descriptor": d, "activity": activity}
 
 
-def nodes(reachable_laptop=False):
+def nodes():
     return [
         {"node": WS1, "status": "healthy", "delivery": "live", "last_source_at": NOW_MS - 2000,
          "history_hidden": False, "activity_authority": "complete", "endpoints_truncated": False,
@@ -69,9 +69,7 @@ def nodes(reachable_laptop=False):
              endpoint(BUILD, BOX, "codex", "nix-config-b5", act("working", NOW - 20, reason="background")),
              endpoint(OPS, BOX, "claude", "fleet-ops-e2", act("blocked", NOW - 120, block="permission")),
          ]},
-        {"node": LAP, "status": "healthy" if reachable_laptop else "stale",
-             "delivery": "live" if reachable_laptop else "delayed",
-             "last_source_at": NOW_MS - (2000 if reachable_laptop else 2_400_000),
+        {"node": LAP, "status": "stale", "delivery": "delayed", "last_source_at": NOW_MS - 2_400_000,
          "history_hidden": False, "activity_authority": "complete", "endpoints_truncated": False,
          "exchanges": [], "source_gaps": [], "endpoints": [
              endpoint(TRAVEL, LAP, "claude", "travel-notes-f9", act("idle", NOW - 2400)),
@@ -327,7 +325,11 @@ class Fixture:
             snap = {"v": 1, "type": "snapshot", "sub": msg["sub"], "part": 0, "final": True, "stream_epoch": "e1",
                     "cursor": f"{msg['sub']}_c1", "server_at": NOW_MS + 100, "truncated": False, "nodes": []}
             if kind == "fleet":
-                snap["nodes"] = nodes(self.reachable_laptop)
+                snap["nodes"] = nodes()
+                if self.reachable_laptop:
+                    for node in snap["nodes"]:
+                        if node["node"] == LAP:
+                            node.update(status="healthy", delivery="live", last_source_at=NOW_MS - 2000)
             elif kind == "node":
                 snap["nodes"] = [n for n in nodes() if n["node"] == msg["scope"]["node"]]
             elif kind == "attention":
