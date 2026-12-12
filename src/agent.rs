@@ -5510,7 +5510,9 @@ mod tests {
             crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
             crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS + 100
         );
-        assert!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS <= 200);
+        const {
+            assert!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS <= 200);
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("wedged.sock");
