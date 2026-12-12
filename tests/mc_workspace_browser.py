@@ -126,8 +126,10 @@ def pane_for(node, eid):
     return json.dumps(["agent", node, eid], separators=(",", ":"))
 
 
-def open_page(browser, origin, hash_="#/workspace", **ctx):
+def open_page(browser, origin, hash_="#/workspace", unavailable=False, **ctx):
     context = browser.new_context(**ctx)
+    if unavailable:
+        context.add_init_script(convo.SHOW_UNAVAILABLE)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -197,7 +199,7 @@ def cell_host_kept(browser, origin, fx):
 
 def cell_needs_in_list(browser, origin, fx):
     """Each row says what the session needs, in plain words, with how fresh that is."""
-    context, page = open_page(browser, origin)
+    context, page = open_page(browser, origin, unavailable=True)
     try:
         want = {
             (WS1, ORCH): ("working", "Working"),
@@ -218,7 +220,7 @@ def cell_needs_in_list(browser, origin, fx):
 
 
 def cell_states(browser, origin, fx):
-    context, page = open_page(browser, origin)
+    context, page = open_page(browser, origin, unavailable=True)
     try:
         want = {
             (WS1, ORCH): ("running", r"^running, verified 3\ds ago$"),
@@ -250,7 +252,7 @@ def cell_states(browser, origin, fx):
 
 def cell_not_blockers(browser, origin, fx):
     """Idle, background work and lost contact are never blockers; a stale session's last report is shown apart."""
-    context, page = open_page(browser, origin, f"#/workspace/agent/{LAP}/{TRAVEL}")
+    context, page = open_page(browser, origin, f"#/workspace/agent/{LAP}/{TRAVEL}", unavailable=True)
     try:
         pane_is(page, LAP, TRAVEL)
         expect(page.locator("[data-needs-jump]")).to_have_attribute("data-needs-jump", "1")
@@ -279,7 +281,9 @@ def cell_needs_jump(browser, origin, fx):
         page.wait_for_timeout(1200)  # focus survives the once-a-second re-render
         assert page.evaluate("document.activeElement.dataset.requestCard") == "", "focus is not on the request card"
         page.locator("[data-needs-jump]").click()
-        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(8)
+        # Five listed; the stale laptop's two and the never-reporting session wait behind the unavailable line.
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(5)
+        expect(page.locator("[data-unavailable-toggle]")).to_have_attribute("data-unavailable-toggle", "3")
     finally:
         context.close()
 
@@ -363,7 +367,7 @@ def cell_empty_thread(browser, origin, fx):
 def cell_composer_owner_claude(browser, origin, fx):
     """The #597 composer, same gate: an owner at a Claude session with the server's `send`."""
     fx.send_mode = "admit"
-    context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}")
+    context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}", unavailable=True)
     try:
         composer = page.locator(".mc-ws-pane form[data-composer='send']")
         expect(composer).to_have_count(1)
@@ -432,7 +436,7 @@ def cell_keyboard(browser, origin, fx):
 
 def cell_portrait(browser, origin, fx):
     """Portrait tablet: no rail, a 44px picker, a full-width pane; the tab strip keeps the current tab whole."""
-    context, page = open_page(browser, origin, viewport={"width": 820, "height": 1180}, has_touch=True)
+    context, page = open_page(browser, origin, viewport={"width": 820, "height": 1180}, has_touch=True, unavailable=True)
     try:
         expect(page.locator(".mc-ws-rail")).to_be_hidden()
         picker = page.locator("[data-ws-picker]")
@@ -540,7 +544,8 @@ def cell_phone_back_keeps_filters(browser, origin, fx):
         expect(clear).to_be_visible()
         assert box(page, "[data-clear-filters]")["height"] >= 44
         clear.tap()
-        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(8)
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(5)
+        expect(page.locator("[data-unavailable-toggle]")).to_have_attribute("data-unavailable-toggle", "3")
         expect(page.locator("[data-clear-filters]")).to_have_count(0)
         # Back never dropped the selection: a wider screen shows the same session.
         assert f"#/workspace/agent/{WS1}/" in page.url, page.url
@@ -554,7 +559,7 @@ def cell_phone_back_keeps_filters(browser, origin, fx):
 def cell_honest_emptiness(browser, origin, fx):
     """No verified request is not "nobody is waiting" while a session is lost or unknown; no flag is invented."""
     with fleet("quiet"):
-        context, page = open_page(browser, origin, f"#/workspace/agent/{LAP}/{TRAVEL}")
+        context, page = open_page(browser, origin, f"#/workspace/agent/{LAP}/{TRAVEL}", unavailable=True)
         try:
             none = page.locator("[data-needs-jump]")
             expect(none).to_have_attribute("data-needs-jump", "0")

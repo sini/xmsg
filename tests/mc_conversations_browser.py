@@ -137,6 +137,8 @@ class Fixture:
         self.held = []
         self.text_errors = {}
         self.rate_limit_once = set()
+        # Attention items served after the fixture's own, e.g. a request held by an unavailable agent.
+        self.extra_attention = []
 
     def reset_text(self):
         self.extra_history, self.hold_text, self.held, self.text_errors, self.rate_limit_once = [], False, [], {}, set()
@@ -278,7 +280,7 @@ class Fixture:
                      "since": NOW_MS - 120000, "detail": {"delivery": "live"}},
                     {"id": "att-lap", "kind": "node_stale", "node": LAP, "since": NOW_MS - 2_400_000,
                      "detail": {"delivery": "delayed"}},
-                ]
+                ] + self.extra_attention
             elif kind == "executor":
                 node = msg["scope"]["node"]
                 snap["executor"] = EXECUTOR if node == BOX else {**EXECUTOR, "node": node, "sessions": [], "commands": []}
@@ -336,8 +338,14 @@ def make_handler(fx: Fixture):
     return Handler
 
 
-def open_page(browser, origin, fx, hash_="", **ctx):
+SHOW_UNAVAILABLE = "sessionStorage.setItem('mc-show-unavailable', '1')"
+
+
+def open_page(browser, origin, fx, hash_="", unavailable=False, **ctx):
+    """unavailable=True opens the tab with unavailable agents expanded, as a reader who chose to show them."""
     context = browser.new_context(**ctx)
+    if unavailable:
+        context.add_init_script(SHOW_UNAVAILABLE)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -352,7 +360,7 @@ def agent_button(page, name):
 
 
 def cell_names(browser, origin, fx):
-    context, page = open_page(browser, origin, fx)
+    context, page = open_page(browser, origin, fx, unavailable=True)
     try:
         rail = page.locator(".mc-convo-rail")
         for name in ("xmsg-design-2a", "nix-config-b5", "fleet-ops-e2", "travel-notes-f9"):
@@ -419,7 +427,7 @@ def cell_selection(browser, origin, fx):
 
 
 def cell_signals(browser, origin, fx):
-    context, page = open_page(browser, origin, fx)
+    context, page = open_page(browser, origin, fx, unavailable=True)
     try:
         banner = page.locator(".mc-banner")
         for key, label in (("feed", "Live feed"), ("nodes", "Node reports"), ("sessions", "Sessions")):
@@ -445,7 +453,7 @@ def cell_signals(browser, origin, fx):
 
 
 def cell_empty_states(browser, origin, fx):
-    context, page = open_page(browser, origin, fx)
+    context, page = open_page(browser, origin, fx, unavailable=True)
     try:
         expect(page.locator("[data-empty-state='retention']")).to_contain_text(
             "Mission Control keeps history from 2026-11-17 ")
@@ -740,7 +748,8 @@ def cell_keyboard(browser, origin, fx):
         rail_current(page, json.loads(first))
         page.wait_for_timeout(1200)  # focus survives the once-a-second re-render
         rail_current(page, json.loads(first))
-        for _ in range(page.locator(".mc-convo-rail [data-agent]").count()):
+        # Past every agent row and the unavailable line, onto the first conversation.
+        for _ in range(page.locator(".mc-convo-rail [data-agent], .mc-convo-rail [data-unavailable-toggle]").count()):
             page.keyboard.press("ArrowDown")
         page.keyboard.press(" ")
         key = json.loads(page.evaluate("document.activeElement.dataset.railKey"))
@@ -902,7 +911,7 @@ def cell_send_not_offered(browser, origin, fx):
     finally:
         context.close()
     fx.send_mode = "admit"
-    context, page = open_page(browser, origin, fx)
+    context, page = open_page(browser, origin, fx, unavailable=True)
     try:
         page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
@@ -1082,7 +1091,7 @@ def cell_text_reasons(browser, origin, fx):
         (WS1, event(52, NOW - 48, "message_recorded", ORCH, REVIEW, "m-down", "not_recorded", thread_id="t-r", outcome="delivered")),
     ]
     fx.text_errors = {"m-deny": "forbidden", "m-down": "unavailable"}
-    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-r")
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-r", unavailable=True)
     try:
         row = lambda mid: page.locator(f".mc-bubble[data-message='msg:{mid}:']")  # noqa: E731
         for mid, why, retry in (("m-gone", "text not retained", 0), ("m-deny", "not permitted", 0),
@@ -1189,6 +1198,177 @@ def cell_text_viewer(browser, origin, fx):
         context.close()
 
 
+MARK = "sel => { const es = [...document.querySelectorAll(sel)]; es.forEach(e => { e.mcMark = true; }); return es.length; }"
+# How many of the elements now matching sel carry the mark, and how many match.
+MARKED = "sel => { const es = [...document.querySelectorAll(sel)]; return [es.filter(e => e.mcMark).length, es.length]; }"
+RAIL_ROWS = ".mc-convo-rail li[data-keep]"
+WS_ROWS = ".mc-ws-rail li[data-keep]"
+
+
+def push_endpoint(fx, node, eid, harness, label, activity):
+    fx.seq += 1
+    ws_send_text(fx.conns[-1], json.dumps({
+        "v": 1, "type": "event", "sub": "fleet", "seq": fx.seq, "cursor": f"c{fx.seq}", "at": NOW_MS,
+        "delta": {"kind": "endpoint_upserted", "node": node, "activity": activity,
+                  "descriptor": {"id": eid, "node": node, "kind": "instance", "harness": harness,
+                                 "state": "registered", "label": label}}}))
+
+
+def cell_stable_rows(browser, origin, fx):
+    """Five ticks with unchanged data keep every agent row's node; the banner, unkeyed, is rebuilt (the
+    control that the ticks ran), and a relative time updates its own text node in place."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        page.wait_for_timeout(1200)
+        rows = page.evaluate(MARK, RAIL_ROWS)
+        assert rows >= 5, rows
+        page.evaluate(MARK, ".mc-banner")
+        page.wait_for_timeout(5500)
+        assert page.evaluate(MARKED, RAIL_ROWS) == [rows, rows], page.evaluate(MARKED, RAIL_ROWS)
+        assert page.evaluate(MARKED, ".mc-banner") == [0, 1], "no tick ran: the banner was never rebuilt"
+        page.locator("[data-mc-view='workspace']").click()
+        page.wait_for_selector(WS_ROWS)
+        page.wait_for_timeout(1200)
+        rows = page.evaluate(MARK, WS_ROWS)
+        # A seconds-granular age, so five ticks must change it.
+        live = "[...document.querySelectorAll('.mc-ws-rail [data-ws-agent] [data-live]')].find(e => /\\d+s$/.test(e.textContent)).firstChild"
+        before = page.evaluate(f"() => {{ const t = {live}; t.mcMark = true; return t.data; }}")
+        page.wait_for_timeout(5500)
+        assert page.evaluate(MARKED, WS_ROWS) == [rows, rows], page.evaluate(MARKED, WS_ROWS)
+        after = page.evaluate("() => { const e = [...document.querySelectorAll('.mc-ws-rail [data-ws-agent] [data-live]')]"
+                              ".map(e => e.firstChild).find(t => t.mcMark); return e ? [true, e.data] : [false, null]; }")
+        assert after[0] and after[1] != before, ("the relative time did not update in place", before, after)
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_stable_one_row(browser, origin, fx):
+    """One agent's state changes: that row alone is replaced; every other row keeps its node."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        page.wait_for_timeout(1200)
+        rows = page.evaluate(MARK, RAIL_ROWS)
+        key = json.dumps(["agent", WS1, REVIEW], separators=(",", ":"))
+        push_endpoint(fx, WS1, REVIEW, "codex", "docs-review-c1", act("idle", NOW - 300, reason="scheduled_wake"))
+        expect(agent_button(page, "docs-review-c1")).to_contain_text("idle, scheduled wake")
+        page.wait_for_timeout(2200)
+        marks = page.evaluate("""([sel, key]) => [...document.querySelectorAll(sel)]
+            .map(e => [e.dataset.keep, e.mcMark === true])""", [RAIL_ROWS, key])
+        assert len(marks) == rows, marks
+        assert [k for k, m in marks if not m] == [key], marks
+    finally:
+        context.close()
+
+
+def cell_stable_focus_scroll(browser, origin, fx):
+    """A focused agent row and the page's scroll position survive the ticks."""
+    context, page = open_page(browser, origin, fx, viewport={"width": 1180, "height": 420})
+    try:
+        page.wait_for_timeout(1200)
+        b = agent_button(page, "nix-config-b5")
+        b.evaluate("e => { e.mcMark = true; e.focus(); }")
+        page.evaluate("window.scrollTo(0, 120)")
+        y = page.evaluate("scrollY")
+        assert y > 0, "the page does not scroll at this size"
+        page.wait_for_timeout(3500)
+        assert page.evaluate("document.activeElement.mcMark === true"), "focus moved to another node"
+        assert page.evaluate("scrollY") == y, (y, page.evaluate("scrollY"))
+    finally:
+        context.close()
+
+
+def cell_unavailable_hidden(browser, origin, fx):
+    """Ended, stale and unreachable agents are hidden by default, behind one line that says how many."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        rail = page.locator(".mc-convo-rail")
+        expect(rail).to_contain_text("xmsg-design-2a")
+        toggle = rail.locator("[data-unavailable-toggle]")
+        expect(toggle).to_have_attribute("data-unavailable-toggle", "2")
+        expect(toggle).to_have_text("2 unavailable (show)")
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(rail.locator("[data-agent]")).to_have_count(5)
+        names = " ".join(rail.locator("[data-agent]").all_inner_texts())
+        assert "travel-notes-f9" not in names and "agy session" not in names, names
+        page.locator("[data-mc-view='workspace']").click()
+        expect(page.locator(".mc-ws-rail [data-unavailable-toggle]")).to_have_text("2 unavailable (show)")
+        expect(page.locator("[data-fleet-freshness]")).to_contain_text("Showing 5 of 7 sessions")
+    finally:
+        context.close()
+
+
+def cell_unavailable_toggle(browser, origin, fx):
+    """The line expands in place, and the tab, not the browser, remembers it."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        rail = page.locator(".mc-convo-rail")
+        rail.locator("[data-unavailable-toggle]").click()
+        expect(rail.locator("[data-unavailable-toggle]")).to_have_text("2 unavailable (hide)")
+        expect(rail.locator("[data-unavailable-toggle]")).to_have_attribute("aria-expanded", "true")
+        expect(agent_button(page, "travel-notes-f9")).to_be_visible()
+        expect(rail.locator("[data-agent]")).to_have_count(7)
+        assert page.evaluate("document.activeElement.dataset.unavailableToggle") == "2", "focus left the toggle"
+        page.reload(wait_until="domcontentloaded")
+        expect(agent_button(page, "travel-notes-f9")).to_be_visible()
+    finally:
+        context.close()
+    context, page = open_page(browser, origin, fx)
+    try:
+        expect(page.locator(".mc-convo-rail [data-unavailable-toggle]")).to_have_text("2 unavailable (show)")
+        expect(agent_button(page, "travel-notes-f9")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_unavailable_held(browser, origin, fx):
+    """An unavailable agent that holds a pending request is never hidden."""
+    fx.extra_attention = [{"id": "att-travel", "kind": "blocked_input", "node": LAP, "endpoint": TRAVEL,
+                           "since": NOW_MS - 60000, "detail": {"delivery": "delayed"}}]
+    context, page = open_page(browser, origin, fx)
+    try:
+        expect(page.locator(".mc-convo-rail ul[data-keep='agents']")).to_contain_text("travel-notes-f9")
+        expect(page.locator(".mc-convo-rail [data-unavailable-toggle]")).to_have_text("1 unavailable (show)")
+    finally:
+        fx.extra_attention = []
+        context.close()
+
+
+def cell_unavailable_order(browser, origin, fx):
+    """Active sessions list a session needing a person first, then by most recent activity."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        order = lambda: [json.loads(k)[1] for k in page.locator(".mc-convo-rail ul[data-keep='agents'] [data-agent]")
+                         .evaluate_all("bs => bs.map(b => b.dataset.agent)")]
+        assert order() == [OPS, BUILD, ORCH, REVIEW, QUIET], order()
+        push_endpoint(fx, WS1, QUIET, "claude", "release-notes-d4", act("idle", NOW - 1))
+        expect(agent_button(page, "release-notes-d4")).to_contain_text("idle")
+        page.wait_for_function("() => document.querySelector(\".mc-convo-rail ul[data-keep='agents'] li:nth-child(2)\")"
+                               "?.textContent.includes('release-notes-d4')", timeout=4000)
+        assert order() == [OPS, QUIET, BUILD, ORCH, REVIEW], order()
+    finally:
+        context.close()
+
+
+def cell_unavailable_host(browser, origin, fx):
+    """In Workspace, a host filter narrows the listed sessions and the unavailable line alike."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        page.locator("[data-mc-view='workspace']").click()
+        toggle = page.locator(".mc-ws-rail [data-unavailable-toggle]")
+        expect(toggle).to_have_attribute("data-unavailable-toggle", "2")
+        page.locator(".mc-ws-host[data-workspace='workstation']").click()
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(3)
+        expect(toggle).to_have_count(0)
+        page.locator(".mc-ws-host[data-workspace='laptop']").click()
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(0)
+        expect(toggle).to_have_attribute("data-unavailable-toggle", "2")
+        toggle.click()
+        expect(page.locator(".mc-ws-unavailable [data-ws-agent]")).to_have_count(2)
+    finally:
+        context.close()
+
+
 CELLS = [
     ("names render instead of UUIDs", cell_names),
     ("detail follows the selection (no mixed node)", cell_selection),
@@ -1219,6 +1399,14 @@ CELLS = [
     ("text: loaded text keeps its place and the selection across re-renders", cell_text_selection),
     ("text: without the capabilities, none is offered", cell_text_withheld),
     ("text: a viewer is offered none", cell_text_viewer),
+    ("stable: agent rows keep their nodes across five ticks", cell_stable_rows),
+    ("stable: one changed agent replaces only its row", cell_stable_one_row),
+    ("stable: focus and scroll persist across ticks", cell_stable_focus_scroll),
+    ("unavailable: hidden by default and counted", cell_unavailable_hidden),
+    ("unavailable: the toggle shows them, for this tab", cell_unavailable_toggle),
+    ("unavailable: one with a pending request stays visible", cell_unavailable_held),
+    ("unavailable: active sessions first, most recent activity first", cell_unavailable_order),
+    ("unavailable: the host filter narrows both groups", cell_unavailable_host),
 ]
 
 
@@ -1261,6 +1449,20 @@ MUTANTS = [
      "      for (const r of st.replies) li.appendChild(el(\"p\", \"mc-body\", r.text));\n      return;\n    }\n    if (false) {"),
     ("read-guessed-node", "text: a send's text comes from the recording node", "conversations.ts",
      "(!st && !unreachable && !guessed)", "(!st && !unreachable)"),
+    ("full-rebuild", "stable: agent rows keep their nodes across five ticks", "render.ts",
+     "    patchChildren(this.liveRoot, frag);\n", "    this.liveRoot.replaceChildren(frag);\n"),
+    ("full-rebuild", "stable: one changed agent replaces only its row", "render.ts",
+     "    patchChildren(this.liveRoot, frag);\n", "    this.liveRoot.replaceChildren(frag);\n"),
+    ("full-rebuild", "stable: focus and scroll persist across ticks", "render.ts",
+     "    patchChildren(this.liveRoot, frag);\n", "    this.liveRoot.replaceChildren(frag);\n"),
+    ("unavailable-shown", "unavailable: hidden by default and counted", "conversations.ts",
+     "  return sessionStorage.getItem(SHOW_UNAVAILABLE) === \"1\";", "  return sessionStorage.getItem(SHOW_UNAVAILABLE) !== \"0\";"),
+    ("held-hidden", "unavailable: one with a pending request stays visible", "conversations.ts",
+     "(!active(a) && !held(a) ? hidden : shown)", "(!active(a) ? hidden : shown)"),
+    ("no-active-sort", "unavailable: active sessions first, most recent activity first", "conversations.ts",
+     "  shown.sort(", "  void ("),
+    ("fold-ignores-host", "unavailable: the host filter narrows both groups", "workspace.ts",
+     "hidden.filter((a) => this.workspace === null || a.host === this.workspace)", "hidden"),
 ]
 
 

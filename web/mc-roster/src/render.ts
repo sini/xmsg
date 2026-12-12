@@ -22,6 +22,7 @@ import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, Harn
 import { STALL_LABELS } from "./protocol.ts";
 import { ConversationsView, statusDot, type Agent, type ConversationCallbacks, type SendView } from "./conversations.ts";
 import { attachmentList, WorkspaceView } from "./workspace.ts";
+import { patchChildren } from "./keyed.ts";
 import type { RouteSelection, View } from "./route.ts";
 import {
   busConnection, describeStatus, executorStatus, feedSignal, formatAttentionBlocked, formatPendingAction, nodeSignal, sessionAttachments, sessionSignal,
@@ -197,6 +198,8 @@ export class RosterRenderer {
   private channelGroupByThread = true;
   private graphWindowMs = TRAFFIC_WINDOW_MS;
   private trafficSelection: TrafficSelection | null = null;
+  /** The newest callbacks: a kept row's listener re-renders with these, never with its own render's. */
+  private latest: RenderCallbacks | null = null;
 
   constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.liveRoot = liveRoot;
@@ -210,6 +213,7 @@ export class RosterRenderer {
   }
 
   render(store: RosterStore, nowClientMs: number, cb: RenderCallbacks): void {
+    this.latest = cb;
     const fleetSub = store.subs.get("fleet");
     const hasSynced = Boolean(fleetSub?.synced);
 
@@ -372,7 +376,7 @@ export class RosterRenderer {
     const keepValue = keep ? (focused as HTMLElement).dataset[keep] : undefined;
     const keepSignals = insideRoster && focused.classList.contains("mc-signals-line");
     const textSelection = this.textSelection();
-    this.liveRoot.replaceChildren(frag);
+    patchChildren(this.liveRoot, frag);
     textSelection?.();
     if (anchor && anchorTop !== undefined) {
       const restored = channelRows().find((row) => row.dataset.channelRowKey === anchor.dataset.channelRowKey);
@@ -598,7 +602,7 @@ export class RosterRenderer {
       serverNow, nowClient, viewer: this.viewer, selection: cb.routeSelection, filter: this.conversationFilter,
       onFilter: (text) => {
         this.conversationFilter = text;
-        this.render(store, Date.now(), cb);
+        this.render(store, Date.now(), this.latest ?? cb);
       },
       onSelectAgent: (node, id) => {
         this.focusCurrentRail = true;
@@ -612,7 +616,7 @@ export class RosterRenderer {
         this.focusCurrentRail = true;
         cb.onClearSelection();
       },
-      rerender: () => this.render(store, Date.now(), cb),
+      rerender: () => this.render(store, Date.now(), this.latest ?? cb),
       onLoadMessageBody: cb.onLoadMessageBody,
       onLoadTranscript: cb.onLoadTranscript,
       renderAgentDetail: (agent) => this.renderAgentDetail(store, agent, serverNow, cb),
@@ -633,6 +637,7 @@ export class RosterRenderer {
     box.appendChild(el("p", "mc-muted", `${agent.harness} on ${agent.host}`));
     const status = el("p", "mc-status-line", describeStatus(agent.status, serverNow));
     status.dataset.sessionStatus = agent.status.status;
+    status.dataset.live = "";
     box.appendChild(status);
 
     const ctx = agent.entry.descriptor.context;
@@ -648,9 +653,13 @@ export class RosterRenderer {
     const view = store.capabilities.includes("executor") ? store.executors.get(agent.node) : undefined;
     const executor = view?.sessions.find((row) => row.address === agent.id);
     const executorLive = view?.available.state === "ok";
+    // The actions below close over this session; a kept detail must not outlive a change to it.
+    box.dataset.executor = executor ? JSON.stringify([executor.session_id, executor.generation, executor.turn_id ?? null]) : "";
     if (executor) {
       const reading = executorStatus(executor, executorLive);
-      box.appendChild(el("p", "mc-muted", `Executor: ${describeStatus(reading, serverNow)}`));
+      const line = el("p", "mc-muted", `Executor: ${describeStatus(reading, serverNow)}`);
+      line.dataset.live = "";
+      box.appendChild(line);
       const work = el("p", "mc-muted", workReadiness(executor));
       work.dataset.workReadiness = executor.interrupt?.state ?? (executor.ready_for_work ? "ready" : "not_ready");
       box.appendChild(work);
@@ -662,7 +671,9 @@ export class RosterRenderer {
       box.appendChild(el("h4", undefined, "Waiting on a person"));
       const ul = el("ul", "mc-plain-list");
       for (const r of requests) {
-        ul.appendChild(el("li", undefined, `${r.kind === "blocked_input" ? "Needs input" : "Needs permission"} · ${formatAgeMs(serverNow - r.since)} ago`));
+        const li = el("li", undefined, `${r.kind === "blocked_input" ? "Needs input" : "Needs permission"} · ${formatAgeMs(serverNow - r.since)} ago`);
+        li.dataset.live = "";
+        ul.appendChild(li);
       }
       if (executor?.attention.state === "awaiting_approval") {
         ul.appendChild(el("li", undefined, `Needs approval (${executor.attention.pending_approval?.tool_label ?? "permission"}): decide it in Requests`));
@@ -742,8 +753,11 @@ export class RosterRenderer {
     const diag = el("details", "mc-diagnostics");
     diag.appendChild(el("summary", undefined, "Diagnostics"));
     const dl = el("dl");
-    const add = (k: string, v: string | number | undefined) => {
-      if (v !== undefined) dl.append(el("dt", undefined, k), el("dd", "mc-mono", String(v)));
+    const add = (k: string, v: string | number | undefined, live = false) => {
+      if (v === undefined) return;
+      const dd = el("dd", "mc-mono", String(v));
+      if (live) dd.dataset.live = "";
+      dl.append(el("dt", undefined, k), dd);
     };
     const d = agent.entry.descriptor;
     const act = agent.entry.activity;
@@ -756,7 +770,7 @@ export class RosterRenderer {
     add("node status", node?.status);
     add("node delivery", node?.delivery);
     add("via hub", node?.via_hub);
-    add("node last report", node?.last_source_at !== undefined ? `${formatAgeMs(serverNow - node.last_source_at)} ago` : undefined);
+    add("node last report", node?.last_source_at !== undefined ? `${formatAgeMs(serverNow - node.last_source_at)} ago` : undefined, true);
     add("executor session", executor ? `${executor.session_id}#${executor.generation}` : undefined);
     add("executor backend", executor?.backend ?? (executor ? "headless" : undefined));
     diag.appendChild(dl);

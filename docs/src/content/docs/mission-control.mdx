@@ -97,6 +97,17 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   label shows its harness and a short ID, marked "label unavailable from this node". Below the agents,
   **Conversations** lists threads by their participants' names. The filter matches names, harnesses
   and hosts.
+- **Active sessions first.** By default the list shows only active sessions: a live registration
+  with a current reading of working, waiting on background work, idle or needing a person. Those that
+  need a person come first, then the rest by most recent activity. Every other session (ended, lost
+  contact, stale or unreachable, never reporting activity, or a past registration) waits behind one
+  line that counts them, for example **2 unavailable (show)**. Select it to list them in place; select
+  it again to hide them. The choice lasts for the browser tab. A session that still holds a request,
+  needs attention or is selected always stays in the main list.
+- **Steady while you read.** The page refreshes every second, but an agent row is redrawn only when
+  something it shows changes, such as its state or label. A relative time such as "30s" updates on its
+  own. Hover, keyboard focus and the scroll position stay where they are, and so does the detail pane
+  while its content is unchanged.
 - **Timeline.** **All conversations** reads as one column, oldest first. A selected agent or
   thread reads top to bottom in two lanes, the way the [landing page](/) shows an exchange. When the
   timeline pane is narrow, it reads as a single column. Each message shows who sent it to whom, the time, whether it
@@ -191,6 +202,11 @@ Workspace is built to scan the fleet and act on what is waiting.
   Each line says how old that reading is. Above the list, one line says how many sessions and hosts
   you see and how fresh the newest report is, so an empty or filtered list never reads as an empty
   fleet.
+- **Unavailable sessions.** As in **Conversations**, only active sessions are listed, most recently
+  active first; the rest wait behind one line, for example **3 unavailable (show)**, and the line
+  above the list reads "Showing 5 of 8 sessions" while they are hidden. A host filter narrows both the
+  listed sessions and the unavailable ones. A session with a request waiting on a person, or the
+  selected one, is never hidden.
 - **Requests that wait on a person.** Only a session that is waiting on a person right now counts.
   Idle sessions, background work and a node that lost contact never do; a session that lost
   contact shows its last report separately (for example "last observed needs input").

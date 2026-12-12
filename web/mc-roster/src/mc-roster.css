@@ -938,3 +938,6 @@ main:has(.mc-ws) .mc-views { margin-bottom: 0.5rem; }
 @media (max-width: 51.25rem) {
   .mc-ws-others { display: grid; }
 }
+
+/* The collapsed line in front of unavailable agents: quieter than a row, the same touch target. */
+.mc-unavailable-toggle { color: var(--sl-color-gray-3); font-size: 0.85rem; align-content: center; }

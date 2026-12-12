@@ -99,6 +99,58 @@ export function listAgents(store: RosterStore): Agent[] {
     a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
 }
 
+const SHOW_UNAVAILABLE = "mc-show-unavailable";
+
+/** Whether this tab shows unavailable agents; the choice lasts for the tab, not the browser. */
+export function showUnavailable(): boolean {
+  return sessionStorage.getItem(SHOW_UNAVAILABLE) === "1";
+}
+
+const ACTIVE = new Set(["needs_human", "running", "background", "idle"]);
+
+/**
+ * Only active sessions are listed by default: a live registration with a current activity reading.
+ * The rest (ended, lost, stale, unreachable, never reporting, or historical) go behind one line. One
+ * that holds a request, needs attention or is selected is never hidden. Active sessions list those
+ * that need a person first, then by most recent activity.
+ */
+export function splitUnavailable(store: RosterStore, agents: readonly Agent[], selected?: Agent): { shown: Agent[]; hidden: Agent[] } {
+  const held = (a: Agent) => a === selected ||
+    [...store.attention.values()].some((r) => r.node === a.node && r.endpoint === a.id) ||
+    Boolean(store.executors.get(a.node)?.sessions.some((r) => r.address === a.id &&
+      (r.attention.state === "awaiting_approval" || r.attention.blocked)));
+  const shown: Agent[] = [];
+  const hidden: Agent[] = [];
+  const active = (a: Agent) => a.entry.descriptor.state === "registered" && ACTIVE.has(a.status.status);
+  for (const a of agents) (!active(a) && !held(a) ? hidden : shown).push(a);
+  shown.sort((a, b) => Number(b.status.status === "needs_human") - Number(a.status.status === "needs_human") ||
+    (b.status.verifiedAt ?? 0) - (a.status.verifiedAt ?? 0));
+  return { shown, hidden };
+}
+
+/** "N unavailable (show)": expands the hidden agents in place. */
+export function unavailableToggle(count: number, rerender: () => void): HTMLElement {
+  const open = showUnavailable();
+  const b = el("button", "mc-rail-item mc-unavailable-toggle", `${count} unavailable (${open ? "hide" : "show"})`);
+  b.type = "button";
+  b.dataset.keep = "unavailable-toggle";
+  b.dataset.unavailableToggle = String(count);
+  b.dataset.railKey = "unavailable-toggle";
+  b.setAttribute("aria-expanded", String(open));
+  b.addEventListener("click", () => {
+    sessionStorage.setItem(SHOW_UNAVAILABLE, showUnavailable() ? "0" : "1");
+    rerender();
+  });
+  return b;
+}
+
+/** Marks an element as a keyed container for the patch in keyed.ts. */
+export function keepContainer<T extends HTMLElement>(e: T, key: string): T {
+  e.dataset.keep = key;
+  e.dataset.keepChildren = "";
+  return e;
+}
+
 export function threadKey(row: ChannelMessageRow): string {
   if (row.thread_id) return `t:${row.thread_id}`;
   return `p:${[row.from ?? "?", row.to ?? "?"].sort().join("|")}`;
@@ -235,9 +287,9 @@ export class ConversationsView {
     const agent = sel?.kind === "agent" ? agents.find((a) => a.node === sel.node && a.id === sel.id) : undefined;
     const thread = sel?.kind === "thread" ? threads.find((t) => t.key === sel.thread) : undefined;
 
-    const shell = el("div", "mc-convo");
+    const shell = keepContainer(el("div", "mc-convo"), "convo");
     shell.dataset.mcConversations = "";
-    shell.appendChild(this.renderRail(agents, threads, byId, cb));
+    shell.appendChild(this.renderRail(store, agents, agent, threads, byId, cb));
 
     const main = el("section", "mc-convo-main");
     main.setAttribute("aria-label", "Timeline");
@@ -301,6 +353,7 @@ export class ConversationsView {
       const detail = el("aside", "mc-convo-detail");
       detail.setAttribute("aria-label", "Selection detail");
       detail.dataset.detailFor = selKey;
+      detail.dataset.keep = `detail:${selKey}`;
       const close = el("button", "mc-btn mc-btn-small mc-drawer-close", "Close details");
       close.type = "button";
       close.dataset.drawerClose = "";
@@ -391,8 +444,11 @@ export class ConversationsView {
     return at >= 0 ? `agent on ${id.slice(at + 1)}` : "agent outside your view";
   }
 
-  private renderRail(agents: Agent[], threads: Thread[], byId: Map<string, Agent>, cb: ConversationCallbacks): HTMLElement {
-    const rail = el("nav", "mc-convo-rail");
+  private renderRail(
+    store: RosterStore, agents: Agent[], selected: Agent | undefined, threads: Thread[], byId: Map<string, Agent>,
+    cb: ConversationCallbacks,
+  ): HTMLElement {
+    const rail = keepContainer(el("nav", "mc-convo-rail"), "convo-rail");
     rail.setAttribute("aria-label", "Agents and conversations");
     // Arrow keys move between rail entries; Enter or Space selects (they are buttons).
     rail.addEventListener("keydown", (event) => {
@@ -422,10 +478,13 @@ export class ConversationsView {
     rail.appendChild(all);
 
     rail.appendChild(el("h3", "mc-rail-head", "Agents"));
-    const list = el("ul", "mc-rail-list");
-    const shown = agents.filter((a) => !q || `${a.name} ${a.harness} ${a.host}`.toLowerCase().includes(q));
-    for (const a of shown) {
+    const matches = (a: Agent) => !q || `${a.name} ${a.harness} ${a.host}`.toLowerCase().includes(q);
+    const split = splitUnavailable(store, agents, selected);
+    const shown = split.shown.filter(matches);
+    const hidden = split.hidden.filter(matches);
+    const row = (a: Agent) => {
       const li = el("li");
+      li.dataset.keep = JSON.stringify(["agent", a.node, a.id]);
       const b = el("button", "mc-rail-item");
       b.type = "button";
       b.dataset.agent = JSON.stringify([a.node, a.id]);
@@ -439,28 +498,41 @@ export class ConversationsView {
       if (!a.label) b.appendChild(el("span", "mc-rail-sub mc-rail-note", "label unavailable from this node"));
       b.addEventListener("click", () => cb.onSelectAgent(a.node, a.id));
       li.appendChild(b);
-      list.appendChild(li);
-    }
+      return li;
+    };
+    const list = keepContainer(el("ul", "mc-rail-list"), "agents");
+    list.append(...shown.map(row));
     rail.appendChild(list);
-    if (shown.length === 0) {
+    if (hidden.length) {
+      rail.appendChild(unavailableToggle(hidden.length, cb.rerender));
+      if (showUnavailable()) {
+        const away = keepContainer(el("ul", "mc-rail-list mc-rail-unavailable"), "agents-unavailable");
+        away.append(...hidden.map(row));
+        rail.appendChild(away);
+      }
+    }
+    if (shown.length === 0 && hidden.length === 0) {
       rail.appendChild(emptyState(agents.length ? "none" : "hidden", agents.length
         ? "No agent matches the filter."
         : "No agents visible to you: no node in your grant reports a session."));
     }
 
     rail.appendChild(el("h3", "mc-rail-head", "Conversations"));
-    const tlist = el("ul", "mc-rail-list");
+    const tlist = keepContainer(el("ul", "mc-rail-list"), "threads");
     const tshown = threads.filter((t) => !q || this.threadTitle(t, byId).toLowerCase().includes(q));
     for (const t of tshown) {
       const li = el("li");
+      li.dataset.keep = JSON.stringify(["thread", t.key]);
       const b = el("button", "mc-rail-item");
       b.type = "button";
       b.dataset.thread = t.key;
       b.dataset.railKey = JSON.stringify(["thread", t.key]);
       b.setAttribute("aria-current", String(sel?.kind === "thread" && sel.thread === t.key));
       b.appendChild(el("span", "mc-rail-name", this.threadTitle(t, byId)));
-      b.appendChild(el("span", "mc-rail-sub",
-        `${t.rows.length} message${t.rows.length === 1 ? "" : "s"} · ${formatAgeMs(cb.serverNow - t.lastAt * 1000)} ago`));
+      const sub = el("span", "mc-rail-sub",
+        `${t.rows.length} message${t.rows.length === 1 ? "" : "s"} · ${formatAgeMs(cb.serverNow - t.lastAt * 1000)} ago`);
+      sub.dataset.live = "";
+      b.appendChild(sub);
       b.addEventListener("click", () => cb.onSelectThread(t.key));
       li.appendChild(b);
       tlist.appendChild(li);
