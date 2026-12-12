@@ -341,6 +341,7 @@ export class MessageList extends Component<ListProps> {
     const el = box.querySelector<HTMLElement>(`[data-item="${CSS.escape(anchor.row)}"]`);
     if (!el) return false;
     box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top - anchor.offset;
+    if (el.hasAttribute("data-pending")) return false;
     const view = box.getBoundingClientRect();
     return ![...box.querySelectorAll("[data-pending]")].some((p) => {
       const r = p.getBoundingClientRect();
@@ -351,6 +352,7 @@ export class MessageList extends Component<ListProps> {
   /** Puts back the kept place once its rows (and their text) are on screen. */
   private restore(): void {
     const place = this.props.place;
+    this.adjusting = true;
     const placed = this.scrollToAnchor(place.anchor);
     const sel = place.selection;
     let selected = sel === null;
@@ -365,6 +367,7 @@ export class MessageList extends Component<ListProps> {
       }
     }
     if (placed && selected) this.restoring = false;
+    requestAnimationFrame(() => { this.adjusting = false; });
   }
 
   private repinAnchor(): void {

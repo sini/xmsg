@@ -1048,6 +1048,7 @@ def cell_return_exact_delayed(run):
         _, again = run.page(context=context)
         expect(again.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
         expect(again.locator(".mc-text").filter(has_text=send_text(4))).to_be_visible(timeout=8000)
+        expect(again.locator(f"[data-item='{place[0]}'] [data-text]")).to_be_visible(timeout=8000)
         # Pre-arrival: m-1 is still pending and the restored anchor already matches `place`.
         expect(again.locator("[data-item='msg:m-1:']")).to_have_attribute("data-pending", "")
         expect(again.locator("[data-item='msg:m-1:'] [data-text]")).to_have_count(0)
