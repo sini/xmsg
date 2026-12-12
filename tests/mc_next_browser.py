@@ -17,6 +17,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1142,7 +1143,7 @@ def cell_dot_tooltip(run):
         stale_dot = page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}'] .mc-dot")
         expect(stale_dot).to_have_attribute("title", "Unknown · activity report aged out", timeout=5000)
         expect(stale_dot).to_have_attribute("aria-label", "Unknown · activity report aged out")
-        legacy_dot = page.locator(f".mc-session[data-session='{conv_key(WS1, LEGACY)}'] .mc-dot")
+        legacy_dot = page.locator(f".mc-session[data-session='{conv_key(WS1, LEGACY, 0)}'] .mc-dot")
         expect(legacy_dot).to_have_attribute("title", re.compile(r"^Activity unavailable · "))
         expect(legacy_dot).to_have_attribute("aria-label", re.compile(r"^Activity unavailable · "))
     finally:
@@ -1175,7 +1176,7 @@ def cell_idle_vs_unknown_dot(run):
     context, page = open_lead(run)
     try:
         idle_dot = page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}'] .mc-dot-idle")
-        unknown_dot = page.locator(f".mc-session[data-session='{conv_key(WS1, LEGACY)}'] .mc-dot-unknown")
+        unknown_dot = page.locator(f".mc-session[data-session='{conv_key(WS1, LEGACY, 0)}'] .mc-dot-unknown")
         expect(idle_dot).to_have_count(1)
         expect(unknown_dot).to_have_count(1)
         idle_style = idle_dot.evaluate("el => ({ bg: getComputedStyle(el).backgroundColor, border: getComputedStyle(el).borderTopStyle })")
