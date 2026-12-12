@@ -404,7 +404,7 @@ async fn test_oracle_2b_caller_hangup_still_settles() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_oracle_3_reply_with_key_retried_delivers_once() {
     let tmp = tempdir().unwrap();
-    let node = Node::start(tmp.path(), &[]);
+    let node = Node::start_with(tmp.path(), &[], &["--capture-message-bodies"]);
     // The replier is this test process; the sender is a Claude fake whose child sends.
     let replier_inbox = inbox(Duration::ZERO);
     claude_file(
@@ -474,6 +474,19 @@ async fn test_oracle_3_reply_with_key_retried_delivers_once() {
         replies.as_array().unwrap().len(),
         1,
         "one stored reply: {replies}"
+    );
+    let reply_id = first["reply"]["pushedMessageId"]
+        .as_str()
+        .expect("pushed reply id");
+    let db = rusqlite::Connection::open(tmp.path().join("xmsg.db")).unwrap();
+    let scope =
+        xmsg::observe_export::Scope::new(&xmsg::node::local_node_name(), "observer", None, false)
+            .unwrap();
+    let exported = xmsg::message_body::export(&db, &scope, "observer", "direct", reply_id).unwrap();
+    assert_eq!(
+        exported.body.as_ref().map(|body| body.text.as_str()),
+        Some("answer"),
+        "a local reply's pushed message has a captured body"
     );
     sender.end();
 }

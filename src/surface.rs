@@ -3733,9 +3733,9 @@ pub(crate) fn record_pushed_reply(
     text: &str,
     replier: (&str, &str),
     return_host: Option<&str>,
-) {
+) -> rusqlite::Result<()> {
     let (Some(harness), Some(session_id)) = (&msg.return_harness, &msg.return_session_id) else {
-        return;
+        return Ok(());
     };
     let pushed = MessageRecord {
         id: reply_id.to_string(),
@@ -3754,7 +3754,27 @@ pub(crate) fn record_pushed_reply(
         },
         return_host: return_host.map(str::to_string),
     };
-    let _ = storage::insert_message(db, &pushed);
+    if return_host.is_none() {
+        insert_local_pushed_reply(db, &pushed, text)
+    } else {
+        storage::insert_message(db, &pushed)
+    }
+}
+
+fn insert_local_pushed_reply(
+    db: &rusqlite::Connection,
+    pushed: &MessageRecord,
+    text: &str,
+) -> rusqlite::Result<()> {
+    crate::message_body::capture(db, &pushed.id, text, pushed.created_at)?;
+    storage::insert_message(db, pushed)
+}
+
+fn forget_local_pushed_reply(db: &rusqlite::Connection, id: &str) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    crate::message_body::forget(&tx, id)?;
+    storage::delete_message(&tx, id)?;
+    tx.commit()
 }
 
 struct ReplyDelivery<'a> {
@@ -3895,6 +3915,8 @@ pub(crate) async fn stage_codex_reply(
                 {
                     return Err(AppError::Conflict("reply return provenance differs".into()));
                 }
+            } else if return_host.is_none() {
+                insert_local_pushed_reply(&tx, &pushed, text).map_err(db_err)?;
             } else {
                 storage::insert_message(&tx, &pushed).map_err(db_err)?;
             }
@@ -4188,7 +4210,7 @@ async fn deliver_reply(
                             },
                             return_host: Some(state.node_name.clone()),
                         };
-                        let _ = storage::insert_message(&tx, &pushed);
+                        insert_local_pushed_reply(&tx, &pushed, text).map_err(db_err)?;
                     } else {
                         record_pushed_reply(
                             &tx,
@@ -4198,7 +4220,8 @@ async fn deliver_reply(
                             text,
                             (&caller.harness, &caller.session_id),
                             None,
-                        );
+                        )
+                        .map_err(db_err)?;
                     }
                     let now = storage::now_epoch_secs();
                     let _ = storage::insert_outbound(
@@ -4263,7 +4286,7 @@ async fn deliver_reply(
                             let _ = crate::observe_effects::autocommit_registered(
                                 &db,
                                 |observed_connection| {
-                                    crate::storage::delete_message(observed_connection, &reply_id)
+                                    forget_local_pushed_reply(observed_connection, &reply_id)
                                 },
                             );
                             let _ = storage::delete_outbound(&db, &reply_id);
@@ -4299,7 +4322,7 @@ async fn deliver_reply(
                 }
             } else if let Ok(db) = state.db.lock() {
                 let _ = crate::observe_effects::autocommit_registered(&db, |observed_connection| {
-                    crate::storage::delete_message(observed_connection, &reply_id)
+                    forget_local_pushed_reply(observed_connection, &reply_id)
                 });
                 let _ = storage::delete_outbound(&db, &reply_id);
             }
@@ -4307,7 +4330,9 @@ async fn deliver_reply(
         }
         None if !has_inbox || is_forwarded => (None, None),
         None => {
-            if let Ok(db) = state.db.lock() {
+            {
+                let db = state.db.lock().map_err(db_err)?;
+                let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
                 if caller_is_sender {
                     let pushed = MessageRecord {
                         id: reply_id.to_string(),
@@ -4326,23 +4351,20 @@ async fn deliver_reply(
                         },
                         return_host: None,
                     };
-                    let _ =
-                        crate::observe_effects::autocommit_registered(&db, |observed_connection| {
-                            crate::storage::insert_message(observed_connection, &pushed)
-                        });
+                    insert_local_pushed_reply(&tx, &pushed, text).map_err(db_err)?;
                 } else {
-                    crate::observe_effects::autocommit_registered(&db, |conn| {
-                        record_pushed_reply(
-                            conn,
-                            &msg,
-                            &reply_id,
-                            &replier_label,
-                            text,
-                            (&caller.harness, &caller.session_id),
-                            None,
-                        );
-                    });
+                    record_pushed_reply(
+                        &tx,
+                        &msg,
+                        &reply_id,
+                        &replier_label,
+                        text,
+                        (&caller.harness, &caller.session_id),
+                        None,
+                    )
+                    .map_err(db_err)?;
                 }
+                tx.commit().map_err(db_err)?;
             }
             let replier_origin = Sender::Session(caller.clone()).origin(&state.node_name);
             let (outcome, err) = push_reply_with_error(
@@ -4361,7 +4383,7 @@ async fn deliver_reply(
                 if let Ok(db) = state.db.lock() {
                     let _ =
                         crate::observe_effects::autocommit_registered(&db, |observed_connection| {
-                            crate::storage::delete_message(observed_connection, &reply_id)
+                            forget_local_pushed_reply(observed_connection, &reply_id)
                         });
                 }
             }
