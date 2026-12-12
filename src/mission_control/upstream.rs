@@ -75,7 +75,8 @@ pub(crate) trait TranscriptFetcher: Send + Sync {
         node: &'a str,
         items: &'a [crate::observe_texts::TextQuery],
     ) -> TextsFuture<'a> {
-        Box::pin(fetch_texts_singly(self, node, items))
+        let _ = (node, items);
+        Box::pin(async { Err(crate::observe_collector_net::Error::Unsupported) })
     }
 
     fn fetch_message_body<'a>(
@@ -130,56 +131,14 @@ pub(crate) trait TranscriptFetcher: Send + Sync {
     }
 }
 
-/// The single-id fallback: one read at a time (a node answers one read per peer at once). The
-/// first failure that is not about the item itself (a timeout, an unreachable node) ends the
-/// walk, and every item left answers `unavailable`: no retry, no read queued behind a dead node.
-pub(crate) async fn fetch_texts_singly<F: TranscriptFetcher + ?Sized>(
-    fetcher: &F,
-    node: &str,
-    items: &[crate::observe_texts::TextQuery],
-) -> Result<Vec<crate::observe_texts::TextResult>, crate::observe_collector_net::Error> {
-    use crate::observe_collector_net::Error;
-    use crate::observe_texts::{TextResult, TextStatus};
-    let mut out = Vec::with_capacity(items.len());
-    let mut dead = false;
-    for item in items {
-        if dead {
-            out.push(TextResult::status(item, TextStatus::Unavailable));
-            continue;
-        }
-        let read = match item.seq {
-            None => fetcher
-                .fetch_message_body(node, &item.message_id)
-                .await
-                .map(|found| TextResult {
-                    body: found.body,
-                    ..TextResult::status(item, TextStatus::Ok)
-                }),
-            Some(seq) => fetcher
-                .fetch_replies(node, &item.message_id, Some(seq - 1))
-                .await
-                .map(|page| TextResult {
-                    reply: page.replies.into_iter().find(|r| r.seq == seq),
-                    ..TextResult::status(item, TextStatus::Ok)
-                }),
-        };
-        out.push(match read {
-            Ok(result) => result,
-            Err(Error::Denied) => TextResult::status(item, TextStatus::Denied),
-            Err(Error::Configuration) => return Err(Error::Configuration),
-            Err(_) => {
-                dead = true;
-                TextResult::status(item, TextStatus::Unavailable)
-            }
-        });
-    }
-    Ok(out)
-}
-
 pub(super) fn fetch_code(err: crate::observe_collector_net::Error) -> super::request::Code {
     match err {
         crate::observe_collector_net::Error::Configuration => {
             super::request::Code::NotFoundOrDenied
+        }
+        crate::observe_collector_net::Error::Unsupported
+        | crate::observe_collector_net::Error::EndpointNotFound => {
+            super::request::Code::Unsupported
         }
         _ => super::request::Code::Unavailable,
     }

@@ -373,7 +373,13 @@ class Fixture:
                 out = {"v": 1, "type": "text_item", "re": msg["id"], "node": item["node"], "message_id": mid}
                 if seq is not None:
                     out["seq"] = seq
-                if mid in self.rate_limit_once:
+                if mid == "m-mixed" and seq is not None:
+                    if seq == 1:
+                        out["code"] = "unavailable"
+                    else:
+                        out["reply"] = {"seq": seq, "message_id": mid, "created_at": NOW,
+                                        "replier_session_id": "s-build", "text": f"Mixed reply {seq}", "truncated": False}
+                elif mid in self.rate_limit_once:
                     self.rate_limit_once.discard(mid)
                     out["code"] = "rate_limited"
                 elif "audit" in mid or self.deny:
@@ -601,6 +607,29 @@ def cell_text_batch(run):
         assert len(batches) == 2, f"{len(batches)} text_batch requests: {[len(f['items']) for f in batches]}"
         assert batches[1]["items"] == [{"node": BOX, "message_id": f"m-{PAIRS - 2}", "seq": 1}], batches[1]["items"]
         assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_text_mixed_sequences(run):
+    run.fx.batch = True
+    def reply(seq):
+        return {"kind": "exchange", "node": BOX, "event": event(
+            850 + seq, NOW - 5 + seq, "reply_recorded", BUILD, LEAD, "m-mixed",
+            "retained_at_capture", reply_id=seq, outcome="pushed")}
+    run.fx.extra_history = [reply(1), reply(2)]
+    context, page = open_lead(run)
+    try:
+        expect(page.locator("[data-text='msg:m-mixed:2']")).to_have_text("Mixed reply 2")
+        bad = page.locator("[data-fold='fold:history:msg:m-mixed:1']")
+        expect(bad).to_have_count(1)
+        before = len(run.fx.frames)
+        run.fx.push(reply(3))
+        page.evaluate("document.querySelector('[data-stream]').scrollTop = 1e9")
+        expect(page.locator("[data-text='msg:m-mixed:3']")).to_have_text("Mixed reply 3")
+        queries = [i for frame in run.fx.frames[before:] if frame.get("type") == "text_batch" for i in frame["items"]]
+        assert queries == [{"node": BOX, "message_id": "m-mixed", "seq": 3}], queries
+        expect(bad).to_have_count(1)
     finally:
         context.close()
 
@@ -1513,6 +1542,7 @@ CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
     "text-batch": cell_text_batch,
+    "text-mixed-seqs": cell_text_mixed_sequences,
     "drag-select": cell_drag_select,
     "draft-focus": cell_draft_focus,
     "scroll-stable": cell_scroll_stable,
@@ -1572,6 +1602,9 @@ MUTANTS = [
      '  if (!access.body || row.available === "not_recorded") return { kind: "none", why: "not recorded" };'),
     ("batch-fanout", "text-batch", "client.ts",
      '    if (this.has("text_batch") && this.pumpBatch()) return;', '    if (false && this.pumpBatch()) return;'),
+    ("whole-key-reply-error", "text-mixed-seqs", "model.ts",
+     'const t = batch ? store.exactReplies.get(exactReplyKey(stage.node, row.message_id, row.reply_id))',
+     'const t = batch ? (store.exactReplies.get(exactReplyKey(stage.node, row.message_id, row.reply_id)) ?? store.exactReplies.get(exactReplyKey(stage.node, row.message_id, 1)))'),
     ("batch-one-row", "text-batch", "client.ts", "const BATCH_ROWS = 100;", "const BATCH_ROWS = 1;"),
     ("rate-limit-as-unavailable", "rate-limited", "client.ts",
      '      if (msg.code === "rate_limited") {', '      if (msg.code === "rate_limited_never") {'),

@@ -1162,7 +1162,7 @@ async fn texts_inner(
     request: Request,
     log_peer: &mut Option<String>,
 ) -> Result<Response, AppError> {
-    use crate::observe_texts::{TextResult, TextStatus, TextsRequest, TextsResponse};
+    use crate::observe_texts::{TextStatus, TextsRequest, TextsResponse};
 
     let deadline = std::time::Instant::now() + REQUEST_BUDGET - Duration::from_millis(500);
     let admission = admit_peer(&state, &request)?;
@@ -1201,52 +1201,15 @@ async fn texts_inner(
     let payload = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let db = reader.db.lock().map_err(|_| unavailable())?;
-        let mut bytes = 256usize;
-        let mut out = Vec::with_capacity(items.len());
-        for item in &items {
-            if bytes >= crate::observe_texts::RESPONSE_BYTES
-                || std::time::Instant::now() >= deadline
-            {
-                out.push(TextResult::status(item, TextStatus::Deferred));
-                continue;
-            }
-            let mut result = match item.seq {
-                None => match crate::message_body::export(
-                    &db,
-                    &scope,
-                    &peer,
-                    "direct",
-                    &item.message_id,
-                ) {
-                    Ok(found) => TextResult {
-                        body: found.body,
-                        ..TextResult::status(item, TextStatus::Ok)
-                    },
-                    Err(crate::message_body::ReadError::Disabled) => {
-                        TextResult::status(item, TextStatus::Denied)
-                    }
-                    Err(crate::message_body::ReadError::Unavailable) => {
-                        TextResult::status(item, TextStatus::Unavailable)
-                    }
-                },
-                Some(seq) => match exact_reply(&db, &scope, &item.message_id, seq) {
-                    Ok(reply) => TextResult {
-                        reply,
-                        ..TextResult::status(item, TextStatus::Ok)
-                    },
-                    Err(()) => TextResult::status(item, TextStatus::Unavailable),
-                },
-            };
-            let size = serde_json::to_vec(&result).map_or(usize::MAX, |b| b.len() + 1);
-            if bytes.saturating_add(size) > crate::observe_texts::RESPONSE_BYTES {
-                result = TextResult::status(item, TextStatus::Deferred);
-                bytes = crate::observe_texts::RESPONSE_BYTES;
-            } else {
-                bytes += size;
-            }
-            out.push(result);
-        }
-        Ok::<_, AppError>(out)
+        read_texts(
+            &db,
+            &scope,
+            &peer,
+            "direct",
+            &items,
+            deadline,
+            crate::observe_texts::RESPONSE_BYTES,
+        )
     })
     .await
     .map_err(|_| unavailable())??;
@@ -1267,13 +1230,75 @@ async fn texts_inner(
     Ok(response)
 }
 
+pub(crate) fn read_texts(
+    db: &rusqlite::Connection,
+    scope: &Scope,
+    peer: &str,
+    route: &str,
+    items: &[crate::observe_texts::TextQuery],
+    deadline: std::time::Instant,
+    budget: usize,
+) -> Result<Vec<crate::observe_texts::TextResult>, AppError> {
+    use crate::observe_texts::{TextResult, TextStatus};
+    let mut out: Vec<_> = items
+        .iter()
+        .map(|item| TextResult::status(item, TextStatus::Deferred))
+        .collect();
+    let size = |row: &TextResult| {
+        serde_json::to_vec(row)
+            .map(|bytes| bytes.len() + 1)
+            .map_err(|_| unavailable())
+    };
+    let mut bytes = out
+        .iter()
+        .try_fold(256usize, |total, row| Ok::<_, AppError>(total + size(row)?))?;
+    if bytes > budget {
+        return Err(unavailable());
+    }
+    for (item, row) in items.iter().zip(&mut out) {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let result = match item.seq {
+            None => match crate::message_body::export(db, scope, peer, route, &item.message_id) {
+                Ok(found) => TextResult {
+                    body: found.body,
+                    endpoints: found.endpoints,
+                    ..TextResult::status(item, TextStatus::Ok)
+                },
+                Err(crate::message_body::ReadError::Disabled) => {
+                    TextResult::status(item, TextStatus::Denied)
+                }
+                Err(crate::message_body::ReadError::Unavailable) => {
+                    TextResult::status(item, TextStatus::Unavailable)
+                }
+            },
+            Some(seq) => match exact_reply(db, scope, &item.message_id, seq) {
+                Ok(found) => TextResult {
+                    reply: found.replies.into_iter().find(|reply| reply.seq == seq),
+                    endpoints: found.endpoints,
+                    ..TextResult::status(item, TextStatus::Ok)
+                },
+                Err(()) => TextResult::status(item, TextStatus::Unavailable),
+            },
+        };
+        let new_bytes = bytes - size(row)? + size(&result)?;
+        if new_bytes > budget {
+            break;
+        }
+        bytes = new_bytes;
+        *row = result;
+    }
+    Ok(out)
+}
+
 /// Exactly reply `seq` of `message_id`, through the single-id reply read's lookup and projection.
 fn exact_reply(
     db: &rusqlite::Connection,
     scope: &Scope,
     message_id: &str,
     seq: i64,
-) -> Result<Option<crate::observe_export::ExportReplyItem>, ()> {
+) -> Result<crate::observe_export::ExportRepliesResponse, ()> {
     let mut records = crate::storage::get_replies_after(db, message_id, seq - 1)
         .map_err(|_| ())?
         .into_iter()
@@ -1292,12 +1317,12 @@ fn exact_reply(
         message_id.to_owned()
     };
     let endpoints = crate::storage::get_message_endpoints(db, &lookup_id).map_err(|_| ())?;
-    Ok(
-        crate::observe_export::project_replies(scope, message_id, endpoints.as_ref(), records)
-            .replies
-            .into_iter()
-            .find(|r| r.seq == seq),
-    )
+    Ok(crate::observe_export::project_replies(
+        scope,
+        message_id,
+        endpoints.as_ref(),
+        records,
+    ))
 }
 
 fn public_body_denied() -> AppError {

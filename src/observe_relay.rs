@@ -19,7 +19,8 @@ pub struct Route {
     pub collector: String,
 }
 
-const MAX_PUSH_BODY: usize = MAX_CONTROL + 16 * 1024;
+const MAX_TEXT_CONTROL: usize = MAX_CONTROL + 2 * crate::observe_texts::REQUEST_BYTES;
+const MAX_PUSH_BODY: usize = MAX_TEXT_CONTROL + 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transport {
@@ -110,6 +111,7 @@ pub enum Kind {
     Snapshot,
     Reply,
     HarnessTranscript,
+    Texts,
     Message,
     ExecutorList,
 }
@@ -120,6 +122,7 @@ impl Kind {
             "snapshot" => Ok(Self::Snapshot),
             "reply" => Ok(Self::Reply),
             "harness-transcript" => Ok(Self::HarnessTranscript),
+            "texts" => Ok(Self::Texts),
             "message" => Ok(Self::Message),
             "executor-list" => Ok(Self::ExecutorList),
             _ => Err(Failure::Invalid),
@@ -131,14 +134,22 @@ impl Kind {
             Self::Snapshot => "snapshot",
             Self::Reply => "reply",
             Self::HarnessTranscript => "harness-transcript",
+            Self::Texts => "texts",
             Self::Message => "message",
             Self::ExecutorList => "executor-list",
         }
     }
     fn requires_transcript(self) -> bool {
-        matches!(self, Self::Reply | Self::HarnessTranscript | Self::Message)
+        matches!(
+            self,
+            Self::Reply | Self::HarnessTranscript | Self::Message | Self::Texts
+        )
     }
     fn labels(self, query: &str) -> Result<bool, Failure> {
+        if self == Self::Texts {
+            texts_query(query)?;
+            return Ok(false);
+        }
         if query.len() > MAX_QUERY {
             return Err(Failure::Invalid);
         }
@@ -185,7 +196,7 @@ impl Kind {
                 q.validate().map_err(|_| Failure::Invalid)?;
                 Ok(false)
             }
-            Self::HarnessTranscript | Self::ExecutorList => Err(Failure::Invalid),
+            Self::HarnessTranscript | Self::ExecutorList | Self::Texts => Err(Failure::Invalid),
         }
     }
 }
@@ -217,7 +228,11 @@ impl Control {
             || serde_json::to_vec(self)
                 .map_err(|_| Failure::Invalid)?
                 .len()
-                > MAX_CONTROL
+                > if self.read == Kind::Texts {
+                    MAX_TEXT_CONTROL
+                } else {
+                    MAX_CONTROL
+                }
         {
             return Err(Failure::Invalid);
         }
@@ -831,7 +846,10 @@ async fn relay_inner(
     let deadline = state.now() + BUDGET;
     let kind = Kind::parse(&kind)?;
     let posted = request.method() == axum::http::Method::POST;
-    let expects_post = matches!(kind, Kind::HarnessTranscript | Kind::ExecutorList);
+    let expects_post = matches!(
+        kind,
+        Kind::HarnessTranscript | Kind::ExecutorList | Kind::Texts
+    );
     if posted != expects_post || (posted && request.uri().query().is_some()) {
         return Err(Failure::Invalid);
     }
@@ -884,6 +902,21 @@ async fn relay_inner(
             let val: serde_json::Value =
                 serde_json::from_slice(&body).map_err(|_| Failure::Invalid)?;
             (String::new(), Some(val))
+        } else if kind == Kind::Texts {
+            grant(&tls.config, false, true)?;
+            let body = tokio::time::timeout_at(
+                deadline,
+                axum::body::to_bytes(request.into_body(), crate::observe_texts::REQUEST_BYTES),
+            )
+            .await
+            .map_err(|_| Failure::Unreachable)?
+            .map_err(|_| Failure::Invalid)?;
+            let raw = std::str::from_utf8(&body).map_err(|_| Failure::Invalid)?;
+            let input = texts_query(raw)?;
+            (
+                serde_json::to_string(&input).map_err(|_| Failure::Invalid)?,
+                None,
+            )
         } else {
             grant(&tls.config, false, true)?;
             let body = tokio::time::timeout_at(
@@ -1303,6 +1336,37 @@ fn validate_dto(
     )
     .map_err(|_| Failure::Invalid)?;
     match control.read {
+        Kind::Texts => {
+            let requested = texts_query(&control.query)?;
+            let result: crate::observe_texts::TextsResponse =
+                serde_json::from_slice(body).map_err(|_| Failure::Invalid)?;
+            if result.node != node
+                || result.v != requested.v
+                || result.items.len() != requested.items.len()
+                || !result
+                    .items
+                    .iter()
+                    .zip(&requested.items)
+                    .all(|(item, query)| item.answers(query))
+            {
+                return Err(Failure::Invalid);
+            }
+            if scope.has_targets()
+                && result.items.iter().any(|item| {
+                    let invalid_endpoints = match item.endpoints.as_ref() {
+                        Some((from, to)) => !scope.allows(from) || !scope.allows(to),
+                        None => item.body.is_some() || item.reply.is_some(),
+                    };
+                    invalid_endpoints
+                        || item
+                            .reply
+                            .as_ref()
+                            .is_some_and(|reply| !scope.allows(&reply.replier_session_id))
+                })
+            {
+                return Err(Failure::Denied);
+            }
+        }
         Kind::Events => {
             let page = crate::observe_collector_decode::decode_page(body)
                 .map_err(|_| Failure::Invalid)?
@@ -2343,6 +2407,18 @@ pub(crate) async fn spawn_answer(
         }
     }
 }
+fn texts_query(raw: &str) -> Result<crate::observe_texts::TextsRequest, Failure> {
+    if raw.len() > crate::observe_texts::REQUEST_BYTES {
+        return Err(Failure::Invalid);
+    }
+    let query: crate::observe_texts::TextsRequest =
+        serde_json::from_str(raw).map_err(|_| Failure::Invalid)?;
+    if !query.valid() {
+        return Err(Failure::Invalid);
+    }
+    Ok(query)
+}
+
 fn harness_query(raw: &str) -> Result<crate::harness_transcript::Query, Failure> {
     let query: crate::harness_transcript::Query =
         serde_json::from_str(raw).map_err(|_| Failure::Invalid)?;
@@ -2414,6 +2490,35 @@ async fn leaf_read(
         .await
         .map_err(|_| Failure::Unreachable)?;
     }
+    if control.read == Kind::Texts {
+        let query = texts_query(&control.query)?;
+        leaf_current(&fs, &admission, control)?;
+        let deadline = std::time::Instant::now() + Duration::from_millis(control.remaining_ms);
+        let route = format!("relay:{}", control.hub);
+        return tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let db = fs.db.lock().map_err(|_| Failure::Unreachable)?;
+            let peer = &admission.config.name;
+            let items = crate::observe_fed::read_texts(
+                &db,
+                &scope,
+                peer,
+                &route,
+                &query.items,
+                deadline,
+                MAX_BYTES,
+            )
+            .map_err(|_| Failure::Unreachable)?;
+            serde_json::to_vec(&crate::observe_texts::TextsResponse {
+                v: query.v,
+                node: fs.node_name.clone(),
+                items,
+            })
+            .map_err(|_| Failure::Invalid)
+        })
+        .await
+        .map_err(|_| Failure::Unreachable)?;
+    }
     let uri: axum::http::Uri = format!("/observe?{}", control.query)
         .parse()
         .map_err(|_| Failure::Invalid)?;
@@ -2469,7 +2574,7 @@ async fn leaf_read(
                 )
                 .map_err(|_| Failure::Invalid)
             }
-            Kind::HarnessTranscript => Err(Failure::Invalid),
+            Kind::HarnessTranscript | Kind::Texts => Err(Failure::Invalid),
             Kind::Reply => {
                 if !leaf_admission.config.observe_transcript {
                     return Err(Failure::Denied);

@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, transcriptKey } from "../web/mc-roster/src/projection.ts";
+import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 import { formatPendingAction } from "../web/mc-roster/src/status.ts";
 
@@ -1604,16 +1604,18 @@ test("text_batch: text_item decodes strictly and applies per row; a reply key st
 
   const store = new RosterStore();
   const key = transcriptKey("n1", "m1");
-  store.transcripts.set(key, { loading: true });
-  store.applyTextItem(decodeServerMessage(item({ seq: 2, reply: reply(2) }), max), true);
-  assert.equal(store.transcripts.get(key).loading, true);
-  store.applyTextItem(decodeServerMessage(item({ seq: 1, reply: reply(1) }), max), false);
-  const st = store.transcripts.get(key);
-  assert.deepEqual([st.loading, st.replies.map((r) => r.seq), st.asked], [false, [1, 2], [2, 1]]);
-  store.applyTextItem(decodeServerMessage(item({ seq: 3, reply: null }), max), false);
-  assert.deepEqual(store.transcripts.get(key).asked, [2, 1, 3]);
-  store.applyTextItem(decodeServerMessage(item({ body }), max), false);
+  store.exactReplies.set(exactReplyKey("n1", "m1", 1), { loading: true });
+  store.applyTextItem(decodeServerMessage(item({ seq: 2, reply: reply(2) }), max));
+  assert.equal(store.exactReplies.get(exactReplyKey("n1", "m1", 1)).loading, true);
+  store.applyTextItem(decodeServerMessage(item({ seq: 1, code: "unavailable" }), max));
+  assert.equal(store.exactReplies.get(exactReplyKey("n1", "m1", 2)).replies[0].seq, 2);
+  assert.equal(store.exactReplies.get(exactReplyKey("n1", "m1", 1)).error, "unavailable");
+  assert.equal(store.exactReplies.has(exactReplyKey("n1", "m1", 3)), false);
+  store.applyTextItem(decodeServerMessage(item({ seq: 3, reply: null }), max));
+  assert.deepEqual(store.exactReplies.get(exactReplyKey("n1", "m1", 3)).replies, []);
+  assert.equal(store.transcripts.has(key), false);
+  store.applyTextItem(decodeServerMessage(item({ body }), max));
   assert.equal(store.messageBodies.get(key).body.text, "body text");
-  store.applyTextItem(decodeServerMessage(item({ code: "forbidden" }), max), false);
+  store.applyTextItem(decodeServerMessage(item({ code: "forbidden" }), max));
   assert.equal(store.messageBodies.get(key).error, "forbidden");
 });

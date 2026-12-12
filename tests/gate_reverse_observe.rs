@@ -7932,3 +7932,80 @@ async fn public_body_queue_rechecks_consent_before_posting() {
     assert_eq!(g538_count(&bytes, canary), 0);
     worker.stop().await;
 }
+
+#[tokio::test]
+async fn text_batch_uses_one_control_for_a_capable_leaf() {
+    use std::sync::atomic::Ordering;
+    let f = RelayFixture::new().await;
+    for state in [&f.state, &f.leaf_state] {
+        reload(state, |config| {
+            config["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+        });
+    }
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        xmsg::message_body::install(&db, Some(3600)).unwrap();
+        for id in ["m-one", "m-two"] {
+            db.execute(
+                "INSERT INTO message_bodies VALUES (?1,?2,?3,0)",
+                rusqlite::params![id, xmsg::storage::now_epoch_secs(), id],
+            )
+            .unwrap();
+        }
+    }
+    let _worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let controls = xmsg::observe_relay::test_hooks::controls(&f.leaf_state);
+    let before = controls.controls_received.load(Ordering::Acquire);
+    let body =
+        serde_json::to_vec(&json!({"v":2,"items":[{"message_id":"m-one"},{"message_id":"m-two"}]}))
+            .unwrap();
+    let (status, bytes) = f
+        .request(&f.collector, "POST", &f.uri("texts"), body, &[])
+        .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["node"], f.leaf.node);
+    assert_eq!(result["items"][0]["body"]["text"], "m-one");
+    assert_eq!(result["items"][1]["body"]["text"], "m-two");
+    assert_eq!(
+        controls.controls_received.load(Ordering::Acquire) - before,
+        1
+    );
+}
+
+#[tokio::test]
+async fn legacy_leaf_can_refuse_the_batch_as_one_control() {
+    let f = RelayFixture::new().await;
+    reload(&f.state, |config| {
+        config["peers"][&f.collector.node]["observe_transcript"] = json!(true);
+    });
+    let uri = f.uri("texts");
+    let body =
+        serde_json::to_vec(&json!({"v":2,"items":[{"message_id":"m-one"},{"message_id":"m-two"}]}))
+            .unwrap();
+    let caller = f.request(&f.collector, "POST", &uri, body, &[]);
+    let old_leaf = async {
+        let query = control(&f).await;
+        assert_eq!(query["read"], "texts");
+        let (status, _) = f
+            .request(
+                &f.leaf,
+                "POST",
+                &format!(
+                    "/fed/v2/observe/relay/answer/{}",
+                    query["id"].as_str().unwrap()
+                ),
+                vec![],
+                &[
+                    ("xmsg-observe-kind", "texts"),
+                    ("xmsg-observe-status", "unsupported"),
+                ],
+            )
+            .await;
+        assert_eq!(status, 501);
+    };
+    let (answer, ()) = tokio::join!(caller, old_leaf);
+    assert_eq!(answer.0, 501);
+    assert_eq!(xmsg::observe_relay::test_hooks::pending(&f.state), 0);
+}

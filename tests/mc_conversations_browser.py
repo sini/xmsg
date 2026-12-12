@@ -183,7 +183,13 @@ class Fixture:
             out = {"v": 1, "type": "text_item", "re": msg["id"], "node": item["node"], "message_id": mid}
             if seq is not None:
                 out["seq"] = seq
-            if mid in self.rate_limit_once or mid in self.text_errors:
+            if mid == "m-mixed" and seq is not None:
+                if seq == 1:
+                    out["code"] = "unavailable"
+                else:
+                    out["reply"] = {"seq": seq, "message_id": mid, "created_at": NOW,
+                                    "replier_session_id": "build-session", "text": f"Mixed reply {seq}", "truncated": False}
+            elif mid in self.rate_limit_once or mid in self.text_errors:
                 out["code"] = "rate_limited" if mid in self.rate_limit_once else self.text_errors[mid]
                 self.rate_limit_once.discard(mid)
             elif seq is None:
@@ -1219,6 +1225,33 @@ def cell_text_batch(browser, origin, fx):
         context.close()
 
 
+def cell_text_mixed_sequences(browser, origin, fx):
+    fx.batch_caps = True
+    def reply(seq):
+        return event(850 + seq, NOW - 5 + seq, "reply_recorded", BUILD, ORCH, "m-mixed",
+                     "retained_at_capture", thread_id="t-fed", reply_id=seq, outcome="pushed")
+    fx.extra_history = [(BOX, reply(1)), (BOX, reply(2))]
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed",
+                              viewport={"width": 1440, "height": 2400})
+    try:
+        target = lambda seq: page.locator(f".mc-bubble[data-message='msg:m-mixed:{seq}']")
+        expect(target(1).locator("[data-text-failure]")).to_have_attribute("data-text-failure", "node unreachable")
+        expect(target(2)).to_contain_text("Mixed reply 2")
+        before = len(fx.frames)
+        fx.push(BOX, reply(3))
+        page.evaluate("""document.querySelector("[data-message='msg:m-mixed:3']")?.scrollIntoView()""")
+        expect(target(3)).to_contain_text("Mixed reply 3")
+        queries = [i for frame in fx.frames[before:] if frame.get("type") == "text_batch" for i in frame["items"]]
+        assert queries == [{"node": BOX, "message_id": "m-mixed", "seq": 3}], queries
+        expect(target(1).locator("[data-text-failure]")).to_have_count(1)
+        expect(target(2).locator("[data-text-failure]")).to_have_count(0)
+        expect(target(3).locator("[data-text-failure]")).to_have_count(0)
+    finally:
+        context.close()
+        fx.batch_caps = False
+        fx.reset_text()
+
+
 def cell_text_withheld(browser, origin, fx):
     """Without `message_body` and `transcript` in the hello, no text is offered and no text request is sent."""
     fx.body_caps = False
@@ -1281,6 +1314,7 @@ CELLS = [
     ("text: a reply row shows only its own reply", cell_text_reply_exact),
     ("text: loaded text keeps its place and the selection across re-renders", cell_text_selection),
     ("text: text_batch reads a page in one request, each reply by its seq", cell_text_batch),
+    ("text: mixed reply results leave a later sequence readable", cell_text_mixed_sequences),
     ("text: without the capabilities, none is offered", cell_text_withheld),
     ("text: a viewer is offered none", cell_text_viewer),
 ]
@@ -1320,15 +1354,18 @@ MUTANTS = [
     ("tick-during-drag", "text: loaded text keeps its place and the selection across re-renders", "main.ts",
      "      if (!this.pointerDown) this.renderNow();", "      this.renderNow();"),
     ("reply-list-fallback", "text: a reply row shows only its own reply", "conversations.ts",
-     "    if (!mine.length && st && !st.loading && !st.error && (asked || (st.replies?.length && !store.capabilities.includes(\"text_batch\")))) {",
+     "    if (!mine.length && st && !st.loading && !st.error && (exact || st.replies?.length)) {",
      "    if (!mine.length && st?.replies?.length) {\n"
      "      for (const r of st.replies) li.appendChild(el(\"p\", \"mc-body\", r.text));\n      return;\n    }\n    if (false) {"),
     ("per-row-fanout", "text: text_batch reads a page in one request, each reply by its seq", "main.ts",
      "    if (this.store.capabilities.includes(\"text_batch\")) {\n      this.readTextBatch(order);",
      "    if (false) {\n      this.readTextBatch(order);"),
     ("batch-reply-page", "text: text_batch reads a page in one request, each reply by its seq", "conversations.ts",
-     "    const own = mine.length || st?.loading || st?.error || !store.capabilities.includes(\"text_batch\") ? st : undefined;",
-     "    const own = st;"),
+     'const st = exact ? store.exactReplies.get(exactReplyKey(node, messageId, seq))',
+     'const st = false ? store.exactReplies.get(exactReplyKey(node, messageId, seq))'),
+    ("whole-key-reply-error", "text: mixed reply results leave a later sequence readable", "conversations.ts",
+     'const st = exact ? store.exactReplies.get(exactReplyKey(node, messageId, seq))',
+     'const st = exact ? (store.exactReplies.get(exactReplyKey(node, messageId, seq)) ?? store.exactReplies.get(exactReplyKey(node, messageId, 1)))'),
     ("read-guessed-node", "text: a send's text comes from the recording node", "conversations.ts",
      "(!st && !unreachable && !guessed)", "(!st && !unreachable)"),
 ]

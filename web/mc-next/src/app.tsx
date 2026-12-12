@@ -332,13 +332,13 @@ export class MessageList extends Component<ListProps> {
     }
   }
 
-  render({ items, names, serverNow, folds }: ListProps) {
+  render({ items, names, serverNow, folds, onWant }: ListProps) {
     return (
       <div class="mc-stream" ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
         aria-label="Messages" data-stream>
         <ol class="mc-items">
           {items.map((it) => it.kind === "msg"
-            ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} />
+            ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
             : it.kind === "section"
               ? <li key={it.key} class={`mc-section mc-section-${it.scope}`} data-item={it.key} data-section={it.scope}>{it.label}</li>
               : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
@@ -348,8 +348,9 @@ export class MessageList extends Component<ListProps> {
   }
 }
 
-function MessageRow({ scope, row, text, names, serverNow }: {
+function MessageRow({ scope, row, text, names, serverNow, onWant }: {
   scope: Scope; row: ChannelMessageRow; text: RowText; names: (a: string | undefined) => string; serverNow: number;
+  onWant: (job: FetchJob) => void;
 }) {
   const at = row.first_at * 1000;
   return (
@@ -365,7 +366,7 @@ function MessageRow({ scope, row, text, names, serverNow }: {
       </div>
       {text.kind === "text"
         ? <p class="mc-text" data-text={row.key}>{text.text}{text.truncated ? <em class="mc-muted"> (truncated at its node)</em> : null}</p>
-        : null}
+        : text.kind === "deferred" ? <button type="button" onClick={() => onWant(text.job)}>Load text</button> : null}
     </li>
   );
 }

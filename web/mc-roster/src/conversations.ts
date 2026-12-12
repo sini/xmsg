@@ -3,7 +3,7 @@
  * and a detail pane that always belongs to that selection. It reads the same projection as the
  * other views; it adds no data and no permission.
  */
-import { formatAgeMs, transcriptKey } from "./projection.ts";
+import { exactReplyKey, formatAgeMs, transcriptKey } from "./projection.ts";
 import type { ChannelMessageRow, RosterStore } from "./projection.ts";
 import type { EndpointEntry } from "./protocol.ts";
 import type { RouteSelection } from "./route.ts";
@@ -147,6 +147,8 @@ export function textFailure(code?: string): { why: string; transient: boolean } 
   if (code === "forbidden" || code === "not_found_or_denied" || code === "capability_unavailable") {
     return { why: "not permitted", transient: false };
   }
+  if (code === "deferred") return { why: "More text is available on request", transient: true };
+  if (code === "unsupported") return { why: "This node does not support batched text", transient: false };
   if (code === "unavailable") return { why: "node unreachable", transient: true };
   return { why: `text unavailable (${code})`, transient: true };
 }
@@ -171,6 +173,7 @@ export interface ConversationCallbacks {
   rerender: () => void;
   onLoadMessageBody?: (node: string, messageId: string) => void;
   onLoadTranscript?: (node: string, messageId: string) => void;
+  onContinueText?: (node: string, messageId: string, seq?: number) => void;
   /** Detail for the selected agent; the renderer owns sessions, commands and approvals. */
   renderAgentDetail: (agent: Agent) => HTMLElement;
   /** The server offered `send` (UX only). */
@@ -555,7 +558,7 @@ export class ConversationsView {
       const st = store.messageBodies.get(transcriptKey(node, messageId));
       // Only the sender's node holds the text: a guessed node is read on Retry, never on its own.
       this.renderFetched(store, li, "body", node, messageId, st, st?.body ? [st.body] : [],
-        () => cb.onLoadMessageBody?.(node, messageId), known === undefined);
+        () => store.capabilities.includes("text_batch") ? cb.onContinueText?.(node, messageId) : cb.onLoadMessageBody?.(node, messageId), known === undefined);
     } else if (row.available === "not_recorded") {
       const m = el("p", "mc-body mc-body-meta", "Metadata only: text not recorded");
       m.dataset.metadataOnly = "";
@@ -575,21 +578,19 @@ export class ConversationsView {
     }
     const messageId = row.message_id;
     const seq = row.reply_id;
-    const st = store.transcripts.get(transcriptKey(node, messageId));
-    // The state holds replies to the message; this row shows only its own seq, never another's.
+    const exact = seq !== undefined && store.capabilities.includes("text_batch");
+    const st = exact ? store.exactReplies.get(exactReplyKey(node, messageId, seq))
+      : store.transcripts.get(transcriptKey(node, messageId));
     const mine = st?.replies?.filter((r) => r.seq === seq) ?? [];
-    const asked = seq !== undefined && !!st?.asked?.includes(seq);
-    if (!mine.length && st && !st.loading && !st.error && (asked || (st.replies?.length && !store.capabilities.includes("text_batch")))) {
-      const line = el("p", "mc-body mc-body-meta", asked ? "Reply text purged or not retained at its node" : "This reply is not on the loaded page");
+    if (!mine.length && st && !st.loading && !st.error && (exact || st.replies?.length)) {
+      const line = el("p", "mc-body mc-body-meta", exact ? "Reply text purged or not retained at its node" : "This reply is not on the loaded page");
       line.dataset.textFailure = line.textContent ?? "";
       li.dataset.textState = "failed";
       li.appendChild(line);
       return;
     }
-    // A seq not yet read is read on its own (a text_batch row names it), even when its message has others.
-    const own = mine.length || st?.loading || st?.error || !store.capabilities.includes("text_batch") ? st : undefined;
-    this.renderFetched(store, li, "reply", node, messageId, own, mine,
-      () => cb.onLoadTranscript?.(node, messageId), false, seq);
+    this.renderFetched(store, li, "reply", node, messageId, st, mine,
+      () => exact ? cb.onContinueText?.(node, messageId, seq) : cb.onLoadTranscript?.(node, messageId), false, seq);
   }
 
   /**
@@ -618,7 +619,7 @@ export class ConversationsView {
     const line = el("p", "mc-body mc-body-meta", failure.why);
     line.dataset.textFailure = failure.why;
     if (failure.transient) {
-      const btn = el("button", "mc-btn mc-btn-small", "Retry");
+      const btn = el("button", "mc-btn mc-btn-small", st?.error === "deferred" ? "Load text" : "Retry");
       btn.type = "button";
       btn.dataset.textRetry = "";
       btn.title = `Read the text from ${node} again. The request is audited; Mission Control does not store it.`;

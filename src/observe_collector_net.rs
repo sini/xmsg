@@ -292,6 +292,7 @@ pub struct Source {
     slot: Arc<Semaphore>,
     effect_slot: Arc<Semaphore>,
     last_start: Mutex<Option<Instant>>,
+    text_unsupported_at: Mutex<Option<Instant>>,
 }
 
 pub struct Client {
@@ -486,6 +487,7 @@ impl Client {
                 slot: Arc::new(Semaphore::new(1)),
                 effect_slot: Arc::new(Semaphore::new(1)),
                 last_start: Mutex::new(None),
+                text_unsupported_at: Mutex::new(None),
             });
         }
         Ok(Self {
@@ -659,8 +661,7 @@ impl Client {
         self.get_with_gate(index, path, false, None).await
     }
 
-    /// One origin's bodies and exact replies in one request (`/fed/v2/observe/texts`). A relayed
-    /// source answers `Unsupported` without a request: the relay forwards single-id reads only.
+    /// One origin's bodies and exact replies in one request (direct or relayed).
     /// Local contention for the node's fetch slot (the poller holds it) waits up to a second; no
     /// wire request is repeated.
     pub(crate) async fn texts(
@@ -673,7 +674,12 @@ impl Client {
             .iter()
             .position(|source| source.node == node)
             .ok_or(Error::Configuration)?;
-        if self.sources[index].relay.is_some() {
+        let unsupported = &self.sources[index].text_unsupported_at;
+        if unsupported
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
             return Err(Error::Unsupported);
         }
         let body = serde_json::to_vec(&crate::observe_texts::TextsRequest {
@@ -696,6 +702,10 @@ impl Client {
             {
                 Err(Error::Pending) if waited.elapsed() < Duration::from_secs(1) => {
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error @ (Error::EndpointNotFound | Error::Unsupported)) => {
+                    *unsupported.lock().map_err(|_| Error::Unavailable)? = Some(Instant::now());
+                    return Err(error);
                 }
                 other => break other?,
             }
