@@ -311,13 +311,15 @@ In this first version you can:
   not found or denied for
   this sign-in; and this sign-in's grant does not allow the read. A conversation
   whose messages all lack text says so once, with the reason.
-- **Filter and interleave the stream.** Each session view has a compact filter bar with toggles for
-  transcript entry kinds (**User**, **Assistant**, **Tool calls**, **Tool results**, **Thinking** when
-  present, and **Turns**) and xmsg events (**Sends**, **Replies**, and **Metadata-only**). All toggles
-  start on except **Metadata-only**, which starts off. When both sources have toggles on, transcript
-  entries and xmsg messages interleave chronologically in the conversation stream; hiding a kind keeps
-  your scroll anchor when it stays visible or moves to the nearest visible row. Filter choices persist
-  per browser.
+- **Filter and interleave the stream.** Each session view shows a compact filter bar with browser-wide
+  toggles for transcript entry kinds (**User**, **Assistant**, **Tool calls**, **Tool results**,
+  **Thinking** when present, and **Turns**) and xmsg events (**Sends**, **Replies**, and
+  **Metadata-only**). All toggles start on except **Metadata-only**, which starts off. Retained address
+  history stays in its own **History at this address** section; in the live session stream, dated
+  transcript entries and xmsg messages interleave chronologically when both sources have toggles on,
+  while untimed transcript rows stay in offset order under **Harness transcript · untimed (in offset
+  order)**. Hiding a kind keeps your scroll anchor when it stays visible or moves to the nearest
+  visible row. Filter choices persist browser-wide across sessions and reloads.
 - **Read the harness transcript.** Each session has two sources, shown as tabs: the **xmsg
   conversation** (messages sent with xmsg to and from the session) and the **Harness transcript** (what
   the session's harness recorded: prompts, answers and tool calls). Many sessions never exchange xmsg

@@ -2607,30 +2607,32 @@ def cell_stream_filter_defaults(run):
 
 
 def cell_stream_filter_kinds(run):
-    """Each toggle hides and restores its kind; xmsg and transcript interleave chronologically."""
-    # LEAD has PAIRS=12 xmsg pairs at NOW - 12*120 .. NOW - 120 + 60.
-    # Place transcript events between pair 10 (NOW - 240) and pair 11 (NOW - 120).
-    base_ts = NOW - 210
+    """Each toggle hides and restores its kind; dated xmsg and transcript interleave chronologically."""
+    base_ts = NOW + 15
     run.fx.transcript_events = [
         {"kind": "turn_started", "timestamp": iso_at(base_ts)},
         {"kind": "message", "role": "user", "content": {"text": TX_USER, "truncated": False}, "timestamp": iso_at(base_ts + 5)},
-        {"kind": "tool_call", "name": "Bash", "arguments": {"text": "git status --short", "truncated": False}, "timestamp": iso_at(base_ts + 15)},
-        {"kind": "tool_result", "output": {"text": " M notes.md", "truncated": False}, "timestamp": iso_at(base_ts + 20)},
-        {"kind": "message", "role": "assistant", "content": {"text": TX_ASSISTANT, "truncated": False}, "timestamp": iso_at(base_ts + 25)},
-        {"kind": "turn_completed", "timestamp": iso_at(base_ts + 30)},
+        {"kind": "tool_call", "name": "Bash", "arguments": {"text": "git status --short", "truncated": False}, "timestamp": iso_at(base_ts + 10)},
+        {"kind": "tool_result", "output": {"text": " M notes.md", "truncated": False}, "timestamp": iso_at(base_ts + 15)},
+        {"kind": "message", "role": "assistant", "content": {"text": TX_ASSISTANT, "truncated": False}, "timestamp": iso_at(base_ts + 20)},
+        {"kind": "turn_completed", "timestamp": iso_at(base_ts + 25)},
     ]
     run.fx.extra_history = [{"kind": "exchange", "node": BOX, "event": event(
         901, NOW - 150, "message_recorded", LEAD, BUILD, "m-meta-filter", "not_recorded")}]
     context, page = open_lead(run)
     try:
+        live(run, "m-g1", LEAD, BUILD, 10)
+        live(run, "m-g2", LEAD, BUILD, 45)
+        expect(page.locator("[data-item='msg:m-g2:']")).to_be_attached(timeout=8000)
         expect(page.locator("[data-tx-kind]").first).to_be_attached(timeout=8000)
         expect(page.locator("[data-filter='txThinking']")).to_have_count(0)
-        # Check chronological interleaving: send 10 -> TX_USER -> send 11
+        # Check chronological interleaving in the bound section: m-g1 -> TX_USER -> m-g2
         keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(e => e.dataset.item)")
-        idx_send10 = keys.index("msg:m-10:")
+        idx_bound = keys.index("section:bound")
+        idx_live1 = keys.index("msg:m-g1:")
         idx_tx_user = keys.index("tx:page:1")
-        idx_send11 = keys.index("msg:m-11:")
-        assert idx_send10 < idx_tx_user < idx_send11, (idx_send10, idx_tx_user, idx_send11, keys)
+        idx_live2 = keys.index("msg:m-g2:")
+        assert idx_bound < idx_live1 < idx_tx_user < idx_live2, (idx_bound, idx_live1, idx_tx_user, idx_live2, keys)
 
         checks = [
             ("txUser", "[data-stream] [data-tx-kind='txUser']", 1),
@@ -2638,7 +2640,7 @@ def cell_stream_filter_kinds(run):
             ("txToolCall", "[data-stream] [data-tx-kind='txToolCall']", 1),
             ("txToolResult", "[data-stream] [data-tx-kind='txToolResult']", 1),
             ("txTurn", "[data-stream] [data-tx-kind='txTurn']", 2),
-            ("xmsgSend", "[data-stream] .mc-msg:not(.mc-reply)", PAIRS + 1),
+            ("xmsgSend", "[data-stream] .mc-msg:not(.mc-reply)", PAIRS + 3),
             ("xmsgReply", "[data-stream] .mc-msg.mc-reply", PAIRS),
         ]
         for filt, sel, count in checks:
@@ -2716,6 +2718,55 @@ def cell_stream_filter_persist(run):
         expect(page.locator("[data-filter='txToolCall']")).to_have_attribute("aria-pressed", "false")
         expect(page.locator("[data-filter='xmsgMeta']")).to_have_attribute("aria-pressed", "true")
         expect(page.locator("[data-stream] [data-tx-kind='txToolCall']")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_stream_filter_live_and_divider(run):
+    """Untimed live rows stay in offset order in their own lane after dated xmsg rows; late history stays above the divider."""
+    run.fx.harness_live = True
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        first = wait_live_open(run.fx, 1)
+        epoch = "01J00000000000000000000001"
+        live_frame(run.fx, first, epoch, [(1, "Live snapshot row")], 1, snapshot=True)
+        expect(page.locator("[data-item='section:tx-untimed']")).to_be_visible(timeout=8000)
+        expect(page.locator("[data-stream] [data-item='tx:live:1']")).to_contain_text("Live snapshot row")
+        live_frame(run.fx, first, epoch, [(2, "Live appended row")], 2)
+        expect(page.locator("[data-stream] [data-item='tx:live:2']")).to_contain_text("Live appended row")
+
+        # Reconnect and replay/append
+        ws_send_close(run.fx.conns[-1], 1011, "source disconnected")
+        second = wait_live_open(run.fx, 2)
+        assert second["query"]["checkpoint"] == {"incarnation": epoch, "offset": 2}, second
+        live_frame(run.fx, second, epoch, [(2, "Live appended row"), (3, "Live reconnected row")], 3)
+        expect(page.locator("[data-stream] [data-item='tx:live:3']")).to_contain_text("Live reconnected row")
+        keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(e => e.dataset.item)")
+        idx_msg = keys.index("msg:m-0:")
+        idx_lane = keys.index("section:tx-untimed")
+        idx_l1, idx_l2, idx_l3 = keys.index("tx:live:1"), keys.index("tx:live:2"), keys.index("tx:live:3")
+        assert idx_msg < idx_lane < idx_l1 < idx_l2 < idx_l3, (idx_msg, idx_lane, idx_l1, idx_l2, idx_l3, keys)
+    finally:
+        context.close()
+
+    # Late retained history row with overlapping/newer timestamp stays above section:bound
+    run.fx.reset()
+    context, page = open_lead(run)
+    try:
+        live(run, "m-g1", LEAD, BUILD, 10)
+        expect(page.locator("[data-item='msg:m-g1:']")).to_be_attached(timeout=8000)
+        page.locator("[data-filter='xmsgMeta']").click()
+        run.fx.seq += 1
+        run.fx.send({"v": 1, "type": "event", "sub": "fleet", "seq": run.fx.seq, "replayed": True,
+                     "cursor": f"c{run.fx.seq}", "at": NOW_MS + 20_000,
+                     "delta": {"kind": "exchange", "node": WS1, "event": event(
+                         980, NOW + 20, "message_recorded", LEGACY, LEAD, "m-late-history", "not_recorded")}})
+        expect(page.locator("[data-fold='fold:history:msg:m-late-history:']")).to_be_attached(timeout=8000)
+        keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(e => e.dataset.item)")
+        idx_late = keys.index("fold:history:msg:m-late-history:")
+        idx_bound = keys.index("section:bound")
+        idx_b1 = keys.index("msg:m-g1:")
+        assert idx_late < idx_bound < idx_b1, (idx_late, idx_bound, idx_b1, keys)
     finally:
         context.close()
 
@@ -2800,6 +2851,7 @@ CELLS = {
     "stream-filter-kinds": cell_stream_filter_kinds,
     "stream-filter-anchor": cell_stream_filter_anchor,
     "stream-filter-persist": cell_stream_filter_persist,
+    "stream-filter-live-and-divider": cell_stream_filter_live_and_divider,
 }
 WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
@@ -3036,12 +3088,18 @@ MUTANTS = [
     ("filter-meta-on-by-default", "stream-filter-defaults", "model.ts",
      "  xmsgMeta: false,", "  xmsgMeta: true,"),
     ("filter-tx-ignored", "stream-filter-kinds", "app.tsx",
-     "    .filter(({ ev }) => filters[transcriptFilterKey(ev)])", "    .filter(() => true)"),
+     "    if (!filters[transcriptFilterKey(ev)]) continue;", "    if (false) continue;"),
     ("filter-xmsg-ignored", "stream-filter-kinds", "app.tsx",
      "    const want = row.reply_id !== undefined ? filters.xmsgReply : filters.xmsgSend;", "    const want = true;"),
     ("filter-no-interleave", "stream-filter-kinds", "app.tsx",
-     "  const combined = [...historyItems, ...boundItems, ...txItems].sort((a, b) => itemSortAt(a) - itemSortAt(b));",
-     "  const combined = [...historyItems, ...boundItems, ...txItems];"),
+     "  const combinedBound = [...boundItems, ...txItemsTimed].sort((a, b) => itemSortAt(a) - itemSortAt(b));",
+     "  const combinedBound = [...boundItems, ...txItemsTimed];"),
+    ("filter-untimed-jumps-ahead", "stream-filter-live-and-divider", "app.tsx",
+     "    } else {\n      txItemsUntimed.push({ kind: \"tx\", scope: \"bound\", key, ev, sortAt: 0 });\n    }",
+     "    } else {\n      txItemsTimed.push({ kind: \"tx\", scope: \"bound\", key, ev, sortAt: 0 });\n    }"),
+    ("filter-history-crosses-divider", "stream-filter-live-and-divider", "app.tsx",
+     "    items.push(...historyItems);\n  }\n  if (history.length && !unknown) {\n    items.push({ kind: \"section\", scope: \"bound\", key: \"section:bound\", label: \"Live since you opened this session\" });\n  }\n  items.push(...combinedBound);",
+     "  }\n  if (history.length && !unknown) {\n    items.push({ kind: \"section\", scope: \"bound\", key: \"section:bound\", label: \"Live since you opened this session\" });\n  }\n  items.push(...[...historyItems, ...combinedBound].sort((a, b) => itemSortAt(a) - itemSortAt(b)));"),
     ("filter-no-persist", "stream-filter-persist", "model.ts",
      "    localStorage.setItem(FILTER_KEY, JSON.stringify(filters));", ""),
     ("filter-anchor-no-fallback", "stream-filter-anchor", "app.tsx",
