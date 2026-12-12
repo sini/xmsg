@@ -1476,6 +1476,23 @@ def cell_inline_attested(run):
         context.close()
 
 
+def cell_request_attested_handoff(run):
+    """Default build: a request whose row is attested exactly to this conversation still hands off to
+    Requests (no inline Decide), carries no address-only note, and marks the conversation as needing you."""
+    run.fx.attest = True
+    context, page = open_live_approval(run, kind="handoff")
+    try:
+        c = card(page, "handoff")
+        expect(c.locator("[data-unattested]")).to_have_count(0)
+        expect(c.locator("[data-open-in-requests]")).to_have_attribute(
+            "href", f"/#/requests/session/{WS1}/lead-session/1")
+        expect(page.locator("[data-decide]")).to_have_count(0)
+        expect(marker(page, WS1, LEAD)).to_be_visible()
+        expect(at_address(page, WS1, LEAD)).to_have_count(0)
+    finally:
+        context.close()
+
+
 def cell_flag_binding_echo(run):
     """A prepared presentation whose binding is not the conversation's, or that names none, commits nothing."""
     for mode in ("tamper-binding", "omit-binding"):
@@ -2055,6 +2072,7 @@ CELLS = {
     "request-open-target": cell_request_open_target,
     "inline-unattested": cell_inline_unattested,
     "inline-attested": cell_inline_attested,
+    "request-attested-handoff": cell_request_attested_handoff,
     "request-viewer": cell_request_viewer,
     "request-coverage": cell_request_coverage,
     "request-heartbeat-focus": cell_request_heartbeat_focus,
@@ -2180,7 +2198,7 @@ MUTANTS = [
     ("attest-by-address-c6", "inline-attested", "model.ts",
      "  const b = row.binding;\n", "  if (row.address === entry.descriptor.id) return generationOf(entry);\n  const b = row.binding;\n"),
     ("any-executor-generation", "inline-attested", "model.ts",
-     "  if (b.incarnation !== a.incarnation) return undefined;\n", ""),
+     "  if (b.incarnation !== a.incarnation) return undefined;\n  return b.incarnation;\n", "  return a.incarnation;\n"),
     ("ignore-state-epoch", "inline-attested", "model.ts",
      "  if (b.state_epoch !== a.state_epoch) return undefined;\n", ""),
     ("first-seen-binding", "inline-attested", "model.ts",
