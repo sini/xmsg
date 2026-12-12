@@ -300,8 +300,9 @@ In this first version you can:
   replaced session at the same address. Messages that arrive while the page is open follow under
   **Live since you opened this session**. A session that reports no generation shows only history,
   and keeps no draft or place.
-- **See why text is missing.** Messages without text are kept out of the reading stream. Each run of
-  them becomes one line that says why, such as "2 messages without text: recorded before text capture
+- **See why text is missing.** Messages without text are kept out of the reading stream and hidden by
+  default under the **Metadata-only** filter. Turn **Metadata-only** on in the filter bar to show each
+  run of them as one line that says why, such as "2 messages without text: recorded before text capture
   was enabled at its node, or since purged · 00:37 UTC". When a run has more than one reason, the line
   lists each with its count. Delivery and metadata events without a message ID stay out of the count.
   Open the line to see who sent each message and when. The reasons are:
@@ -310,6 +311,13 @@ In this first version you can:
   not found or denied for
   this sign-in; and this sign-in's grant does not allow the read. A conversation
   whose messages all lack text says so once, with the reason.
+- **Filter and interleave the stream.** Each session view has a compact filter bar with toggles for
+  transcript entry kinds (**User**, **Assistant**, **Tool calls**, **Tool results**, **Thinking** when
+  present, and **Turns**) and xmsg events (**Sends**, **Replies**, and **Metadata-only**). All toggles
+  start on except **Metadata-only**, which starts off. When both sources have toggles on, transcript
+  entries and xmsg messages interleave chronologically in the conversation stream; hiding a kind keeps
+  your scroll anchor when it stays visible or moves to the nearest visible row. Filter choices persist
+  per browser.
 - **Read the harness transcript.** Each session has two sources, shown as tabs: the **xmsg
   conversation** (messages sent with xmsg to and from the session) and the **Harness transcript** (what
   the session's harness recorded: prompts, answers and tool calls). Many sessions never exchange xmsg
