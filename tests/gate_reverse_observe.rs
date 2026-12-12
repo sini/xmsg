@@ -7953,7 +7953,7 @@ async fn history_relay_keeps_origin_thread_and_frozen_cursor() {
     seed(1, "history-thread");
     seed(2, "history-thread");
     seed(3, "other-thread");
-    let _worker =
+    let worker =
         xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
     let request_uri = |cursor: Option<&str>| {
         let mut url = reqwest::Url::parse(&format!(
@@ -7988,8 +7988,14 @@ async fn history_relay_keeps_origin_thread_and_frozen_cursor() {
         before: None,
     };
     assert!(tail.validate(&f.hub.node, &query).is_err());
+    let older_uri = request_uri(tail.before.as_deref());
+    let dropped = get(older_uri.clone()).await;
     seed(4, "history-thread");
-    let back = get(request_uri(tail.before.as_deref())).await;
+    let back = get(older_uri.clone()).await;
+    assert_eq!(
+        serde_json::to_value(dropped).unwrap(),
+        serde_json::to_value(&back).unwrap()
+    );
     assert_eq!(back.watermark, tail.watermark);
     assert_eq!(back.events[0].message_id.as_deref(), Some("record-1"));
     assert!(back.before.is_none());
@@ -7998,6 +8004,20 @@ async fn history_relay_keeps_origin_thread_and_frozen_cursor() {
     let reset = get(request_uri(Some(&token.to_string()))).await;
     assert!(reset.gap);
     assert!(reset.events.is_empty());
+
+    drop(worker);
+    reload(&f.leaf_state, |config| {
+        config["peers"][&f.collector.node]["targets"] = json!([format!("sender@{}", f.leaf.node)]);
+    });
+    let _worker =
+        xmsg::observe_relay::test_hooks::start_worker(f.leaf_state.clone(), f.hub.node.clone());
+    let (status, _) = f
+        .request(&f.collector, "GET", &older_uri, vec![], &[])
+        .await;
+    assert!(
+        matches!(status, 400 | 403),
+        "scope change must refuse the old cursor, got {status}"
+    );
 }
 
 #[tokio::test]
