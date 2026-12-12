@@ -115,6 +115,7 @@ pub struct TlsAdmission {
 struct ExportState {
     fed: Arc<FedState>,
     slots: Arc<Semaphore>,
+    harness_live_slots: Arc<Semaphore>,
     public_slots: Arc<PublicReadSlots>,
     #[cfg(any(test, feature = "test-hooks"))]
     controls: Arc<test_hooks::Controls>,
@@ -237,6 +238,7 @@ pub fn router(fed: Arc<FedState>) -> Router {
         #[cfg(any(test, feature = "test-hooks"))]
         controls: test_hooks::controls(&fed),
         slots: read_slots(&fed),
+        harness_live_slots: Arc::new(Semaphore::new(4)),
         public_slots: public_read_slots(&fed),
         fed,
     });
@@ -247,6 +249,7 @@ pub fn router(fed: Arc<FedState>) -> Router {
         .route("/fed/v2/observe/reply", get(reply))
         .route("/fed/v2/observe/message", get(message))
         .route("/fed/v2/observe/texts", post(texts))
+        .route("/fed/v2/observe/harness-live", post(harness_live))
         .route(
             "/fed/v2/observe/harness-transcript",
             post(harness_transcript),
@@ -592,6 +595,169 @@ async fn executor_prepare(
         .try_acquire_owned()
         .map_err(|_| "busy")?;
     Ok((admission, requester, call, permit))
+}
+
+struct HarnessStream {
+    state: Arc<ExportState>,
+    admission: Admission,
+    requester: Arc<AuthenticatedPeer>,
+    query: crate::observe::harness_live::Query,
+    deadline: std::time::Instant,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl HarnessStream {
+    fn current(&self) -> bool {
+        std::time::Instant::now() < self.deadline
+            && current(&self.state, &self.admission).is_ok()
+            && self
+                .state
+                .fed
+                .authorize_peer_op(
+                    &self.admission.peers,
+                    &self.requester,
+                    crate::pairing::auth::Operation::Observe,
+                    &crate::pairing::auth::Resource::default(),
+                )
+                .is_ok()
+    }
+
+    async fn capture(
+        self: Arc<Self>,
+        query: crate::observe::harness_live::Query,
+    ) -> Result<crate::observe::harness_live::Page, AppError> {
+        tokio::task::spawn_blocking(move || {
+            crate::observe::harness_live::capture(&self.state.fed, &query, || self.current())
+        })
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|error| match error {
+            crate::transcript::ReadError::Busy => {
+                AppError::RateLimited("harness stream busy".into())
+            }
+            _ => unavailable(),
+        })
+    }
+}
+
+async fn harness_live(
+    State(state): State<Arc<ExportState>>,
+    request: Request,
+) -> Result<Response, AppError> {
+    use crate::observe::harness_live::{Checkpoint, Query};
+
+    let requester = request
+        .extensions()
+        .get::<Arc<AuthenticatedPeer>>()
+        .cloned()
+        .ok_or_else(denied)?;
+    let admission = admit_peer(&state, &request)?;
+    if !admission.config.observe_transcript {
+        return Err(denied());
+    }
+    if request.uri().query().is_some() {
+        return Err(bad_query());
+    }
+    let bytes = tokio::time::timeout(
+        REQUEST_BUDGET,
+        axum::body::to_bytes(
+            request.into_body(),
+            crate::harness_transcript::REQUEST_BYTES,
+        ),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .map_err(|_| bad_query())?;
+    let query: Query = serde_json::from_slice(&bytes).map_err(|_| bad_query())?;
+    query.validate().map_err(|_| bad_query())?;
+    let scope = Scope::new(
+        &state.fed.node_name,
+        &admission.peer,
+        admission.config.targets.as_deref(),
+        false,
+    )
+    .map_err(|_| denied())?;
+    if !scope.allows(&query.session) {
+        return Err(denied());
+    }
+    consume_rate(&state.fed, &admission.peer, ReadBudget::OwnerText)?;
+    let permit = state
+        .harness_live_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::RateLimited("harness stream busy".into()))?;
+    let stream = Arc::new(HarnessStream {
+        state,
+        admission,
+        requester,
+        query,
+        deadline: std::time::Instant::now() + Duration::from_secs(300),
+        _permit: permit,
+    });
+    let first = stream.clone().capture(stream.query.clone()).await?;
+    crate::harness_transcript::audit_live(
+        &stream.state.fed,
+        &stream.admission.peer,
+        &stream.query.session,
+    )
+    .map_err(|_| unavailable())?;
+    let frames = futures_util::stream::unfold(
+        (stream.clone(), stream.query.clone(), Some(first), false),
+        |(stream, mut query, first, ended)| async move {
+            if ended || !stream.current() {
+                return None;
+            }
+            let snapshot = first.is_some() && query.checkpoint.is_none();
+            let page = if let Some(first) = first {
+                first
+            } else {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                stream.clone().capture(query.clone()).await.ok()?
+            };
+            if !stream.current() {
+                return None;
+            }
+            let ended = page.gap;
+            let offset = if snapshot {
+                page.watermark
+            } else {
+                page.rows.last().map_or_else(
+                    || {
+                        query
+                            .checkpoint
+                            .as_ref()
+                            .map_or(page.watermark, |cursor| cursor.offset)
+                    },
+                    |row| row.offset,
+                )
+            };
+            query.checkpoint = Some(Checkpoint {
+                incarnation: page.incarnation.clone(),
+                offset,
+            });
+            let frame = crate::observe::harness_live::Frame {
+                v: 1,
+                node: stream.state.fed.node_name.clone(),
+                session: query.session.clone(),
+                snapshot,
+                page,
+            };
+            let mut bytes = serde_json::to_vec(&frame).ok()?;
+            bytes.push(b'\n');
+            Some((
+                Ok::<_, std::convert::Infallible>(bytes),
+                (stream, query, None, ended),
+            ))
+        },
+    );
+    Ok((
+        [
+            ("content-type", "application/x-ndjson"),
+            ("cache-control", "no-store"),
+        ],
+        axum::body::Body::from_stream(frames),
+    )
+        .into_response())
 }
 
 async fn harness_transcript(State(state): State<Arc<ExportState>>, request: Request) -> Response {

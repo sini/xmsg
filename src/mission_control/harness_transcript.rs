@@ -496,6 +496,114 @@ impl Capture {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct LiveBinding {
+    pub node: String,
+    session: String,
+    route: String,
+    registration: super::upstream::HarnessRegistration,
+    client: Arc<crate::observe_collector_net::Client>,
+}
+
+impl LiveBinding {
+    pub(super) fn current(
+        &self,
+        hub: &super::upstream::ReadHub,
+        state: &super::authority::State,
+        record: &Record,
+    ) -> bool {
+        state
+            .command_record(&record.record_id)
+            .is_ok_and(|current| {
+                entitled(&current, &self.node)
+                    && !state.node_masked(&self.node)
+                    && current.policy_generation == record.policy_generation
+                    && hub
+                        .harness_source(&self.node, &self.session, true)
+                        .is_some_and(|(client, route, registration)| {
+                            Arc::ptr_eq(&self.client, &client)
+                                && route == self.route
+                                && registration == self.registration
+                        })
+            })
+    }
+
+    pub(super) fn complete(
+        &self,
+        hub: &super::upstream::ReadHub,
+        state: &super::authority::State,
+        record: &Record,
+        bytes: usize,
+    ) -> bool {
+        self.current(hub, state, record)
+            && audit(
+                state,
+                record,
+                &self.node,
+                &self.session,
+                "harness_live_frame",
+                &bytes.to_string(),
+            )
+            .is_ok()
+    }
+}
+
+pub(super) async fn open_live(
+    issuer: &super::Issuer,
+    hub: &super::upstream::ReadHub,
+    record: &Record,
+    node: String,
+    query: crate::observe::harness_live::Query,
+) -> Result<
+    (
+        LiveBinding,
+        crate::observe_collector_net::HarnessLiveConnection,
+    ),
+    Code,
+> {
+    if !entitled(record, &node) {
+        return Err(Code::Forbidden);
+    }
+    let (client, route, registration) = hub
+        .harness_source(&node, &query.session, true)
+        .ok_or(Code::NotFoundOrDenied)?;
+    let binding = LiveBinding {
+        node,
+        session: query.session.clone(),
+        route,
+        registration,
+        client,
+    };
+    {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        if !binding.current(hub, &state, record) {
+            return Err(Code::NotFoundOrDenied);
+        }
+        hub.budgets
+            .take(
+                record,
+                super::budgets::Mode::Transcript,
+                &issuer.config.session_limits,
+            )
+            .map_err(|_| Code::RateLimited)?;
+        audit(
+            &state,
+            record,
+            &binding.node,
+            &binding.session,
+            "harness_live_open",
+            "read",
+        )
+        .map_err(|_| Code::Unavailable)?;
+    }
+    let connection = binding
+        .client
+        .harness_live(&binding.node, query)
+        .await
+        .map_err(super::upstream::fetch_code)?;
+    Ok((binding, connection))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

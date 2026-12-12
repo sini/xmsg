@@ -380,6 +380,7 @@ loopback routes:
 | `/fed/v2/replies` | `POST` | Delivers a reply back to the originating node. |
 | `/fed/v2/messages/{id}/replies` | `GET` | Pulls stored replies for a message sent by an outbound-linked or leaf node. |
 | `/fed/v2/observe/events`, `/fed/v2/observe/snapshot` | `GET` | Bounded stored metadata for a peer with an explicit `observe` grant. |
+| `/fed/v2/observe/harness-live` | `POST` | Planned Codex snapshot and live stream for an explicitly authorized transcript peer. |
 | `/fed/v2/observe/history` | `GET` | Planned source-owned conversation metadata pages for a peer with an explicit `observe` grant. |
 | `/fed/v2/sessions` | `GET` | Returns this node's filtered recipient list for mesh `list`. |
 | `/fed/v2/routed/sessions` | `GET` | Planned: [routed `list`](/concepts/federation/#routed-list). A route member names the member it lists in `x-xmsg-routed-node`; the hub asks that member, naming the attested asker in `x-xmsg-routed-origin`. Returns the same body as `/fed/v2/sessions?v=3`, or the hub's view of the member as an error. |
@@ -763,6 +764,21 @@ Mission Control owners send `{"type":"message_body","node","message_id"}` over
 their WebSocket when the `message_body` capability is offered. The answer has
 type `message_body` and carries `body`, or an error with the code `forbidden`,
 `rate_limited`, `not_found_or_denied`, `unavailable` or `internal`.
+
+### Planned: Codex live transcript stream
+
+A direct observation peer with `observe_transcript` can open a registered Codex
+root when Codex transcript reads are enabled on that node. The node attests the
+writer and rollout before returning a bounded newest snapshot with text inline.
+The same HTTP response streams subsequent typed records as newline-delimited
+JSON. It omits tool arguments and output. Replay takes an incarnation and the
+last offset the consumer applied. A checkpoint outside retention returns a gap.
+
+Mission Control negotiates `harness_live` for entitled owner browser sessions.
+It binds the stream to the selected node and root, rechecks authority before
+releasing each frame, and keeps queued frames bounded. The first server slice
+supports direct sources. The existing transcript page remains available on
+relays and older origins.
 
 ### Planned: batched text reads
 

@@ -3220,7 +3220,7 @@ async fn exercise_u6_collector(canary: &str) {
                         id: format!("{SESSION}@{node}"),
                         node: node.clone(),
                         kind: EndpointKind::Instance,
-                        harness: Harness::Claude,
+                        harness: Harness::Codex,
                         state: RegistrationState::Registered,
                         source_at: Some(now),
                         label: None,
@@ -3438,11 +3438,151 @@ async fn exercise_u6_collector(canary: &str) {
     ));
     drop(second);
     issuer.authority.set_node_masked(&node, false).unwrap();
+    let incarnation = ulid::Ulid::new().to_string();
+    let stream = serde_json::json!({
+        "v":1, "node":node, "session":SESSION, "snapshot":true,
+        "page":{"incarnation":incarnation, "watermark":1, "gap":false,
+            "rows":[{"offset":1,"display":{"kind":"message","role":"assistant",
+                "content":{"text":canary,"truncated":false}}}]}
+    });
+    let mut upgrade = url.as_str().into_client_request().unwrap();
+    upgrade
+        .headers_mut()
+        .insert("origin", issuer.config.public_origin.parse().unwrap());
+    upgrade.headers_mut().insert(
+        "sec-websocket-protocol",
+        "xmsg.mission-control.v1".parse().unwrap(),
+    );
+    upgrade.headers_mut().insert(
+        "cookie",
+        format!("__Host-mc_session={}", owner.handle)
+            .parse()
+            .unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+    socket
+        .send(Message::Text(
+            serde_json::json!({
+                "v":1,"type":"hello","id":1,"protocol":1,"capabilities":["observe","harness_live"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let hello = receive(socket.next().await.unwrap().unwrap());
+    assert_eq!(
+        hello["capabilities"],
+        serde_json::json!(["observe", "harness_live"])
+    );
+
+    let open = |id| {
+        Message::Text(
+            serde_json::json!({
+                "v":1,"type":"harness_live","id":id,"sub":"live","node":node,
+                "query":{"session":SESSION,"checkpoint":null}
+            })
+            .to_string()
+            .into(),
+        )
+    };
+    source.set_response(
+        "200 OK",
+        "Content-Type: application/x-ndjson\r\n",
+        format!("{stream}\n").as_bytes(),
+    );
+    let requests = source.requests.load(std::sync::atomic::Ordering::SeqCst);
+    source.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    socket.send(open(2)).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        source.wait_for_requests(requests + 1),
+    )
+    .await
+    .unwrap();
+    issuer.authority.locked().unwrap().conn.execute_batch(
+        "CREATE TRIGGER reject_live_release BEFORE INSERT ON audit WHEN NEW.action='harness_live_frame'
+         BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
+    ).unwrap();
+    source
+        .hold
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let response = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let response = receive(response);
+    assert_eq!(response["code"], "not_found_or_denied", "{response}");
+    assert!(!response.to_string().contains(canary));
+    issuer
+        .authority
+        .locked()
+        .unwrap()
+        .conn
+        .execute_batch("DROP TRIGGER reject_live_release")
+        .unwrap();
+
+    socket.send(open(3)).await.unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let response = receive(response);
+    assert_eq!(response["type"], "harness_live", "{response}");
+    assert_eq!(response["frame"], stream);
+    assert_eq!(
+        receive(socket.next().await.unwrap().unwrap())["type"],
+        "harness_live_end"
+    );
+
+    let sequenced = |offset| {
+        let mut frame = stream.clone();
+        frame["snapshot"] = serde_json::json!(false);
+        frame["page"]["watermark"] = serde_json::json!(offset);
+        frame["page"]["rows"][0]["offset"] = serde_json::json!(offset);
+        frame
+    };
+    let burst = format!("{stream}\n{}\n{}\n", sequenced(2), sequenced(3));
+    source.set_response(
+        "200 OK",
+        "Content-Type: application/x-ndjson\r\n",
+        burst.as_bytes(),
+    );
+    socket.send(open(4)).await.unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(receive(first)["frame"], stream);
+    let limited = tokio::time::timeout(Duration::from_secs(5), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(receive(limited)["code"], "rate_limited");
+    socket
+        .send(Message::Text(
+            serde_json::json!({
+                "v":1,"type":"unsubscribe","id":5,"sub":"live"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(socket.next().await.unwrap().unwrap())["type"],
+        "unsubscribed"
+    );
+    drop(socket);
     let limit = issuer
         .config
         .session_limits
         .transcript_requests_per_token_per_min;
-    for _ in 3..limit {
+    for _ in 6..limit {
         hub.budgets
             .take(
                 &owner.record,

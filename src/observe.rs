@@ -1,3 +1,4 @@
+pub(crate) mod harness_live;
 pub mod history;
 pub mod history_membership;
 
@@ -600,6 +601,7 @@ fn open_journal(
     conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
     let tx = conn.transaction()?;
     tx.execute_batch(SCHEMA)?;
+    tx.execute_batch(harness_live::SCHEMA)?;
     let existing: Option<(String, i64)> = tx
         .query_row(
             "SELECT node,queue FROM observer_meta WHERE singleton=1",
@@ -609,6 +611,8 @@ fn open_journal(
         .optional()?;
     if existing.as_ref().is_some_and(|(old, _)| old != node) {
         tx.execute("DELETE FROM observer_events", [])?;
+        tx.execute("DELETE FROM observe_harness_rows", [])?;
+        tx.execute("DELETE FROM observe_harness_streams", [])?;
         tx.execute(
             "DELETE FROM sqlite_sequence WHERE name='observer_events'",
             [],
@@ -683,6 +687,7 @@ fn insert_event(
 
 fn retain(conn: &Connection, config: &Config, now: i64) -> JournalResult<()> {
     let cutoff = now.saturating_sub(config.ttl.as_secs().min(i64::MAX as u64) as i64);
+    harness_live::retain(conn, cutoff, now)?;
     let expired = conn.execute(
         "DELETE FROM observer_events WHERE observed_at < ?1",
         [cutoff],

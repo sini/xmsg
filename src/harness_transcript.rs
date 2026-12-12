@@ -158,6 +158,10 @@ fn service(db: &Arc<Db>) -> Result<Arc<Node>, ReadError> {
     Ok(node.clone())
 }
 
+pub(crate) fn codex_enabled(db: &Arc<Db>) -> bool {
+    service(db).is_ok_and(|node| node.config.codex)
+}
+
 pub(crate) fn config_for_db(db: &Arc<Db>) -> Option<Config> {
     service(db).ok().map(|node| node.config.clone())
 }
@@ -472,6 +476,22 @@ fn audit(
         rusqlite::params![crate::storage::now_epoch_secs(), peer, query.session, query.page, disposition, bytes as i64],
     ).map_err(|_| ReadError::Unavailable)?;
     Ok(())
+}
+
+pub(crate) fn audit_live(fs: &FedState, peer: &str, session: &str) -> Result<(), ReadError> {
+    audit(
+        fs,
+        peer,
+        &Query {
+            session: session.to_owned(),
+            scope: String::new(),
+            cursor: None,
+            page: 0,
+            audience: crate::observe_export::Audience::Owner,
+        },
+        "live_open",
+        0,
+    )
 }
 
 pub(crate) fn read_page(

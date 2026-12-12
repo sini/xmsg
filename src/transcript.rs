@@ -128,6 +128,31 @@ pub(crate) enum Source {
 }
 
 impl Source {
+    pub(crate) fn append_anchor(&self, position: u64) -> Result<String, ReadError> {
+        let bytes = self.read(position.saturating_sub(4096), position)?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+
+    pub(crate) fn append_window(&self, after: Option<u64>) -> Result<(u64, Vec<u8>), ReadError> {
+        if let Some(after) = after {
+            let end = self.end()?;
+            if end < after || (after != 0 && self.read(after - 1, after)? != b"\n") {
+                return Err(ReadError::Changed);
+            }
+            let bytes = self.read(after, end.min(after.saturating_add(WINDOW_BYTES)))?;
+            if bytes.len() as u64 == WINDOW_BYTES && !bytes.contains(&b'\n') {
+                return Err(ReadError::Changed);
+            }
+            return Ok((after, bytes));
+        }
+        let (window, mut bytes) = Window::open_range(self, 0, None)?;
+        if window.start > 0 && window.first_record == bytes.len() && !bytes.ends_with(b"\n") {
+            return Err(ReadError::Changed);
+        }
+        bytes.drain(..window.first_record);
+        Ok((window.start + window.first_record as u64, bytes))
+    }
+
     fn end(&self) -> Result<u64, ReadError> {
         match self {
             Self::File(file) => Ok(file.metadata().map_err(|_| ReadError::Unavailable)?.len()),

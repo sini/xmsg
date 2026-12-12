@@ -1,0 +1,501 @@
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::transcript::{ReadError, Role, TextField};
+
+const RETAINED_EVENTS: i64 = 128;
+const RETAINED_STREAMS: i64 = 8;
+const MAX_PAGE_EVENTS: i64 = 32;
+const MAX_PAGE_BYTES: usize = 32 * 1024;
+const MAX_AGE: i64 = 7 * 86400;
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS observe_harness_streams (
+    root TEXT PRIMARY KEY, generation INTEGER NOT NULL, incarnation TEXT NOT NULL UNIQUE,
+    position INTEGER NOT NULL, head INTEGER NOT NULL, touched INTEGER NOT NULL,
+    anchor TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS observe_harness_rows (
+    incarnation TEXT NOT NULL, offset INTEGER NOT NULL, display TEXT NOT NULL,
+    PRIMARY KEY (incarnation, offset)
+);";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum DisplayEvent {
+    Message { role: Role, content: TextField },
+    TurnStarted,
+    TurnCompleted { error: bool },
+    TurnAborted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Progress {
+    root: String,
+    generation: i64,
+    pub incarnation: String,
+    pub position: i64,
+    pub head: i64,
+    anchor: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Checkpoint {
+    pub incarnation: String,
+    pub offset: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Row {
+    pub offset: i64,
+    pub display: DisplayEvent,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Page {
+    pub incarnation: String,
+    pub watermark: i64,
+    pub rows: Vec<Row>,
+    pub gap: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Query {
+    pub session: String,
+    pub checkpoint: Option<Checkpoint>,
+}
+
+impl Query {
+    pub fn validate(&self) -> Result<(), ReadError> {
+        if !crate::claim::is_uuid_shaped(&self.session)
+            || self
+                .checkpoint
+                .as_ref()
+                .is_some_and(|c| c.offset < 0 || ulid::Ulid::from_string(&c.incarnation).is_err())
+        {
+            return Err(ReadError::InvalidCursor);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Frame {
+    pub v: u8,
+    pub node: String,
+    pub session: String,
+    pub snapshot: bool,
+    pub page: Page,
+}
+
+impl Frame {
+    pub(crate) fn read_through(&self) -> Option<i64> {
+        if self.snapshot {
+            Some(self.page.watermark)
+        } else {
+            self.page.rows.last().map(|row| row.offset)
+        }
+    }
+
+    pub(crate) fn valid_after(&self, checkpoint: Option<&Checkpoint>) -> bool {
+        let page = &self.page;
+        if page.watermark < 0
+            || ulid::Ulid::from_string(&page.incarnation).is_err()
+            || page.rows.len() > MAX_PAGE_EVENTS as usize
+            || self.snapshot != checkpoint.is_none()
+        {
+            return false;
+        }
+        if page.gap {
+            return checkpoint.is_some() && page.rows.is_empty();
+        }
+        if let Some(after) = checkpoint {
+            if page.incarnation != after.incarnation
+                || page.watermark < after.offset
+                || page
+                    .rows
+                    .first()
+                    .is_some_and(|row| Some(row.offset) != after.offset.checked_add(1))
+                || (page.watermark != after.offset && page.rows.is_empty())
+            {
+                return false;
+            }
+        } else if page.rows.last().map_or(0, |row| row.offset) != page.watermark {
+            return false;
+        }
+        page.rows
+            .iter()
+            .all(|row| row.offset > 0 && row.offset <= page.watermark)
+            && page
+                .rows
+                .windows(2)
+                .all(|pair| pair[0].offset.checked_add(1) == Some(pair[1].offset))
+    }
+}
+
+pub(crate) struct InputSpan {
+    pub position: i64,
+    pub anchor: String,
+    pub rows: Vec<DisplayEvent>,
+}
+
+pub(crate) fn capture(
+    fs: &std::sync::Arc<crate::fed::FedState>,
+    query: &Query,
+    current: impl Fn() -> bool,
+) -> Result<Page, ReadError> {
+    if !current()
+        || !crate::harness_transcript::codex_enabled(&fs.db)
+        || !crate::codex::runtime_initialized(&fs.db)
+    {
+        return Err(ReadError::Unavailable);
+    }
+    let observer = super::for_db(&fs.db).ok_or(ReadError::Unavailable)?;
+    let mut db =
+        Connection::open_with_flags(&observer.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(storage)?;
+    db.busy_timeout(std::time::Duration::from_millis(250))
+        .map_err(storage)?;
+    let runtime = crate::codex::for_db(&fs.db);
+    let runtime = runtime.try_lock().map_err(|_| ReadError::Busy)?;
+    let generation = runtime
+        .store
+        .transcript_generation(&query.session)
+        .and_then(|g| i64::try_from(g).ok())
+        .ok_or(ReadError::Unavailable)?;
+    let epoch: String = db
+        .query_row(
+            "SELECT epoch FROM observer_meta WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
+    let index_key = format!("{epoch}/{}", query.session);
+    let previous = progress(&db, &index_key, generation)?;
+    let after = previous
+        .as_ref()
+        .map(|s| {
+            u64::try_from(s.position)
+                .map(|offset| (offset, s.anchor.as_str()))
+                .map_err(|_| ReadError::Changed)
+        })
+        .transpose()?;
+    let read = |after| {
+        crate::codex::transcript::read_live_span(
+            &runtime.store,
+            &runtime.config,
+            &query.session,
+            after,
+        )
+    };
+    let (span, reset) = match read(after) {
+        Ok(span) => (span, false),
+        Err(ReadError::Changed) if after.is_some() => match read(None) {
+            Ok(span) => (span, true),
+            Err(ReadError::Changed) if query.checkpoint.is_some() && current() => {
+                let old = previous.as_ref().ok_or(ReadError::Changed)?;
+                return Ok(Page {
+                    incarnation: old.incarnation.clone(),
+                    watermark: old.head,
+                    rows: Vec::new(),
+                    gap: true,
+                });
+            }
+            Err(error) => return Err(error),
+        },
+        Err(error) => return Err(error),
+    };
+    let state = match previous {
+        Some(previous) if !reset && span.position == previous.position && span.rows.is_empty() => {
+            previous
+        }
+        previous => {
+            if !current() {
+                return Err(ReadError::Unavailable);
+            }
+            append(
+                &mut db,
+                &index_key,
+                generation,
+                previous.as_ref(),
+                span,
+                reset,
+            )?
+        }
+    };
+    let page = page(&db, &state, query.checkpoint.as_ref())?;
+    if !current() {
+        return Err(ReadError::Unavailable);
+    }
+    Ok(page)
+}
+
+pub(super) fn retain(db: &Connection, cutoff: i64, now: i64) -> rusqlite::Result<()> {
+    let cutoff = cutoff.max(now.saturating_sub(MAX_AGE));
+    db.execute(
+        "DELETE FROM observe_harness_streams WHERE touched < ?1",
+        [cutoff],
+    )?;
+    db.execute(
+        "DELETE FROM observe_harness_rows WHERE incarnation NOT IN (SELECT incarnation FROM observe_harness_streams)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn storage(err: rusqlite::Error) -> ReadError {
+    match err.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            ReadError::Busy
+        }
+        _ => ReadError::Unavailable,
+    }
+}
+
+pub(crate) fn progress(
+    db: &Connection,
+    root: &str,
+    generation: i64,
+) -> Result<Option<Progress>, ReadError> {
+    db.query_row(
+        "SELECT incarnation, position, head, anchor FROM observe_harness_streams
+         WHERE root=?1 AND generation=?2",
+        params![root, generation],
+        |row| {
+            Ok(Progress {
+                root: root.to_owned(),
+                generation,
+                incarnation: row.get(0)?,
+                position: row.get(1)?,
+                head: row.get(2)?,
+                anchor: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(storage)
+}
+
+pub(crate) fn append(
+    db: &mut Connection,
+    root: &str,
+    generation: i64,
+    previous: Option<&Progress>,
+    span: InputSpan,
+    reset: bool,
+) -> Result<Progress, ReadError> {
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(storage)?;
+    if progress(&tx, root, generation)?.as_ref() != previous {
+        return Err(ReadError::Busy);
+    }
+    let mut next = previous
+        .filter(|_| !reset)
+        .cloned()
+        .unwrap_or_else(|| Progress {
+            root: root.to_owned(),
+            generation,
+            incarnation: ulid::Ulid::new().to_string(),
+            position: 0,
+            head: 0,
+            anchor: String::new(),
+        });
+    if span.position < next.position || (span.position == next.position && !span.rows.is_empty()) {
+        return Err(ReadError::Changed);
+    }
+    for display in span.rows {
+        next.head = next.head.checked_add(1).ok_or(ReadError::Unavailable)?;
+        let display = serde_json::to_string(&display).map_err(|_| ReadError::Unavailable)?;
+        tx.execute(
+            "INSERT INTO observe_harness_rows (incarnation, offset, display) VALUES (?1,?2,?3)",
+            params![next.incarnation, next.head, display],
+        )
+        .map_err(storage)?;
+    }
+    next.position = span.position;
+    next.anchor = span.anchor;
+    let now = crate::storage::now_epoch_secs();
+    tx.execute(
+        "INSERT INTO observe_harness_streams VALUES (?1,?2,?3,?4,?5,?6,?7)
+         ON CONFLICT(root) DO UPDATE SET generation=excluded.generation,
+         incarnation=excluded.incarnation, position=excluded.position,
+         head=excluded.head, touched=excluded.touched, anchor=excluded.anchor",
+        params![
+            root,
+            generation,
+            next.incarnation,
+            next.position,
+            next.head,
+            now,
+            next.anchor
+        ],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM observe_harness_streams WHERE root <> ?1 AND
+         (touched < ?2 OR root IN (
+             SELECT root FROM observe_harness_streams WHERE root <> ?1
+             ORDER BY touched DESC, root LIMIT -1 OFFSET ?3))",
+        params![root, now - MAX_AGE, RETAINED_STREAMS - 1],
+    )
+    .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM observe_harness_rows WHERE incarnation NOT IN
+         (SELECT incarnation FROM observe_harness_streams)
+         OR (incarnation=?1 AND offset<=?2)",
+        params![
+            next.incarnation,
+            next.head.saturating_sub(RETAINED_EVENTS).max(0)
+        ],
+    )
+    .map_err(storage)?;
+    tx.commit().map_err(storage)?;
+    Ok(next)
+}
+
+pub(crate) fn page(
+    db: &Connection,
+    state: &Progress,
+    checkpoint: Option<&Checkpoint>,
+) -> Result<Page, ReadError> {
+    let snapshot = db.unchecked_transaction().map_err(storage)?;
+    let mut page = Page {
+        incarnation: state.incarnation.clone(),
+        watermark: state.head,
+        rows: Vec::new(),
+        gap: false,
+    };
+    let Some(current) = progress(&snapshot, &state.root, state.generation)? else {
+        return Err(ReadError::Changed);
+    };
+    if current.incarnation != state.incarnation {
+        return Err(ReadError::Changed);
+    }
+    let floor = current.head.saturating_sub(RETAINED_EVENTS).max(0);
+    if checkpoint.is_some_and(|after| {
+        after.incarnation != state.incarnation || after.offset > state.head || after.offset < floor
+    }) {
+        page.gap = true;
+        return Ok(page);
+    }
+    if state.head < floor {
+        return Err(ReadError::Changed);
+    }
+    let fence = state.head;
+    let after = checkpoint.map_or(0, |cursor| cursor.offset);
+    let order = if checkpoint.is_some() { "ASC" } else { "DESC" };
+    let mut query = snapshot
+        .prepare(&format!(
+            "SELECT offset, display FROM observe_harness_rows
+         WHERE incarnation=?1 AND offset>?2 AND offset<=?3
+         ORDER BY offset {order} LIMIT ?4",
+        ))
+        .map_err(storage)?;
+    let mut rows = query
+        .query(params![state.incarnation, after, fence, MAX_PAGE_EVENTS])
+        .map_err(storage)?;
+    let mut bytes = 256;
+    while let Some(row) = rows.next().map_err(storage)? {
+        let display: String = row.get(1).map_err(storage)?;
+        bytes += display.len() + 48;
+        if bytes > MAX_PAGE_BYTES {
+            break;
+        }
+        page.rows.push(Row {
+            offset: row.get(0).map_err(storage)?,
+            display: serde_json::from_str(&display).map_err(|_| ReadError::Unavailable)?,
+        });
+    }
+    if checkpoint.is_none() {
+        page.rows.reverse();
+    }
+    Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(position: i64, text: &str) -> InputSpan {
+        InputSpan {
+            position,
+            anchor: format!("anchor-{position}"),
+            rows: vec![DisplayEvent::Message {
+                role: crate::transcript::Role::Assistant,
+                content: crate::transcript::TextField::new(text),
+            }],
+        }
+    }
+
+    #[test]
+    fn snapshot_fences_following_commits_and_replay_keeps_offsets() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("stream.sqlite");
+        let mut db = rusqlite::Connection::open(&database).unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let at_snapshot = append(&mut db, "root", 1, None, span(20, "before"), false).unwrap();
+        let snapshot = page(&db, &at_snapshot, None).unwrap();
+        assert_eq!(snapshot.watermark, 1);
+        assert_eq!(snapshot.rows[0].offset, 1);
+
+        let newer = append(
+            &mut db,
+            "root",
+            1,
+            Some(&at_snapshot),
+            span(40, "during handoff"),
+            false,
+        )
+        .unwrap();
+        drop(db);
+        let db = rusqlite::Connection::open(&database).unwrap();
+        let restored = progress(&db, "root", 1).unwrap().unwrap();
+        assert_eq!(restored.position, 40);
+        let checkpoint = Checkpoint {
+            incarnation: snapshot.incarnation,
+            offset: snapshot.watermark,
+        };
+        for _ in 0..2 {
+            let replay = page(&db, &restored, Some(&checkpoint)).unwrap();
+            assert_eq!(replay.rows.len(), 1);
+            assert_eq!(replay.rows[0].offset, 2);
+            assert_eq!(replay.watermark, newer.head);
+            assert!(!replay.gap);
+        }
+    }
+
+    #[test]
+    fn stale_checkpoint_declares_gap_after_prune_or_replacement() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let initial = append(&mut db, "root", 1, None, span(20, "first"), false).unwrap();
+        let checkpoint = Checkpoint {
+            incarnation: initial.incarnation.clone(),
+            offset: initial.head,
+        };
+        let mut current = initial;
+        for offset in 0..=RETAINED_EVENTS {
+            current = append(
+                &mut db,
+                "root",
+                1,
+                Some(&current),
+                span(21 + offset, "new"),
+                false,
+            )
+            .unwrap();
+        }
+        let old = page(&db, &current, Some(&checkpoint)).unwrap();
+        assert!(old.gap && old.rows.is_empty());
+        let replacement = append(&mut db, "root", 2, None, span(2, "replacement"), false).unwrap();
+        assert_ne!(replacement.incarnation, checkpoint.incarnation);
+        let replaced = page(&db, &replacement, Some(&checkpoint)).unwrap();
+        assert!(replaced.gap && replaced.rows.is_empty());
+    }
+}

@@ -155,6 +155,7 @@
       {"tests": 3, "desc": "observation text budget, configuration, and rate-limit propagation tests"},
       {"tests": 1, "desc": "batched text reads with a pre-batch relay hub"},
       {"tests": 2, "desc": "collector projection budget and shared upstream backoff tests"},
+      {"tests": 2, "desc": "Codex harness stream replay and retention fence tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
