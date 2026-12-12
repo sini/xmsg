@@ -76,6 +76,13 @@ pub(super) enum Request {
         session: String,
         cursor: Option<String>,
     },
+    HarnessLive {
+        v: u8,
+        id: u32,
+        sub: String,
+        node: String,
+        query: crate::observe::harness_live::Query,
+    },
     Transcript {
         v: u8,
         id: u32,
@@ -161,7 +168,7 @@ pub(super) fn decode_for_role_with_public(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "history" | "pane_view" if viewer => {
+        "prepare" | "commit" | "lookup" | "history" | "pane_view" | "harness_live" if viewer => {
             return Err(RequestError {
                 code: Code::Forbidden,
                 reply,
@@ -186,7 +193,7 @@ pub(super) fn decode_for_role_with_public(
             })
         }
         "hello" | "subscribe" | "unsubscribe" | "history" | "pane_view" | "transcript"
-        | "harness_transcript" | "message_body" | "text_batch" => {}
+        | "harness_transcript" | "harness_live" | "message_body" | "text_batch" => {}
         "prepare" | "commit" | "lookup" => {
             return Err(RequestError {
                 code: Code::Unsupported,
@@ -261,6 +268,14 @@ pub(super) fn decode_for_role_with_public(
                 .as_ref()
                 .is_some_and(|b| b.is_empty() || b.len() > 512 || !b.is_ascii())
             || limit.is_some_and(|l| l == 0 || l > 500) =>
+        {
+            return Err(bad(reply));
+        }
+        Request::HarnessLive {
+            sub, node, query, ..
+        } if !valid_sub(sub)
+            || !super::authority::valid_node(node)
+            || query.validate().is_err() =>
         {
             return Err(bad(reply));
         }

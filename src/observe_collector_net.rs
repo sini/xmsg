@@ -291,6 +291,7 @@ pub struct Source {
     connector: Option<tokio_rustls::TlsConnector>,
     slot: Arc<Semaphore>,
     effect_slot: Arc<Semaphore>,
+    harness_live_slot: Arc<Semaphore>,
     last_start: Mutex<Option<Instant>>,
     text_unsupported_at: Mutex<Option<Instant>>,
     projection_cooldown: Mutex<Option<Instant>>,
@@ -300,6 +301,7 @@ pub struct Client {
     pub sources: Vec<Source>,
     pub observe_poll_interval: Duration,
     slots: Arc<Semaphore>,
+    harness_live_slots: Arc<Semaphore>,
 }
 
 struct Leases {
@@ -408,6 +410,97 @@ async fn resolve_with_leases(
     Ok((resolved.map_err(|_| Error::Unavailable)?, leases))
 }
 
+async fn connect_peer(
+    source: &Source,
+    leases: Leases,
+) -> Result<(tokio_rustls::client::TlsStream<PeerStream>, Leases), Error> {
+    let peer = source.peer.as_ref().ok_or(Error::Configuration)?;
+    let address = peer.address.clone();
+    // The leases stay with an uncancellable system resolver until it finishes.
+    let (addresses, leases) = resolve_with_leases(leases, move || {
+        address
+            .to_socket_addrs()
+            .map(|addresses| addresses.take(16).collect::<Vec<_>>())
+    })
+    .await?;
+    let mut connected = None;
+    for address in addresses {
+        if let Ok(tcp) = tokio::net::TcpStream::connect(address).await {
+            connected = Some(tcp);
+            break;
+        }
+    }
+    let tcp = connected.ok_or(Error::Unavailable)?;
+    let name =
+        ServerName::try_from(source.server_name.clone()).map_err(|_| Error::Configuration)?;
+    let tls = source
+        .connector
+        .as_ref()
+        .ok_or(Error::Configuration)?
+        .connect(name, PeerStream { tcp, effect: None })
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    Ok((tls, leases))
+}
+
+pub(crate) struct HarnessLiveConnection {
+    body: hyper::body::Incoming,
+    pending: Vec<u8>,
+    node: String,
+    session: String,
+    checkpoint: Option<crate::observe::harness_live::Checkpoint>,
+    _driver: Driver,
+    _leases: Leases,
+}
+
+impl HarnessLiveConnection {
+    pub(crate) async fn next(
+        &mut self,
+    ) -> Result<Option<crate::observe::harness_live::Frame>, Error> {
+        use crate::observe::harness_live::{Checkpoint, Frame};
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let frame = loop {
+                if let Some(newline) = self.pending.iter().position(|&v| v == b'\n') {
+                    let raw: Vec<_> = self.pending.drain(..=newline).collect();
+                    break serde_json::from_slice::<Frame>(&raw).map_err(|_| Error::Malformed)?;
+                }
+                let Some(next) = self.body.frame().await else {
+                    return if self.pending.is_empty() {
+                        Ok(None)
+                    } else {
+                        Err(Error::Malformed)
+                    };
+                };
+                let next = next.map_err(|_| Error::Unavailable)?;
+                if let Some(data) = next.data_ref() {
+                    if self.pending.len() + data.len() > 64 * 1024 {
+                        return Err(Error::Malformed);
+                    }
+                    self.pending.extend_from_slice(data);
+                }
+            };
+            if frame.v != 1
+                || frame.node != self.node
+                || frame.session != self.session
+                || !frame.valid_after(self.checkpoint.as_ref())
+            {
+                return Err(Error::Malformed);
+            }
+            if !frame.page.gap {
+                if let Some(offset) = frame.read_through() {
+                    self.checkpoint = Some(Checkpoint {
+                        incarnation: frame.page.incarnation.clone(),
+                        offset,
+                    });
+                }
+            }
+            Ok(Some(frame))
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+}
+
 impl Client {
     pub fn new(config: &Config) -> Result<Self, Error> {
         let (chain, key) = credentials(&config.client_cert, &config.client_key)?;
@@ -487,6 +580,7 @@ impl Client {
                 connector,
                 slot: Arc::new(Semaphore::new(1)),
                 effect_slot: Arc::new(Semaphore::new(1)),
+                harness_live_slot: Arc::new(Semaphore::new(1)),
                 last_start: Mutex::new(None),
                 text_unsupported_at: Mutex::new(None),
                 projection_cooldown: Mutex::new(None),
@@ -495,6 +589,7 @@ impl Client {
         Ok(Self {
             sources,
             slots: Arc::new(Semaphore::new(8)),
+            harness_live_slots: Arc::new(Semaphore::new(4)),
             observe_poll_interval: Duration::from_millis(config.observe_poll_ms),
         })
     }
@@ -795,6 +890,86 @@ impl Client {
             return Err(Error::Malformed);
         }
         Ok(response)
+    }
+
+    pub(crate) async fn harness_live(
+        &self,
+        node: &str,
+        query: crate::observe::harness_live::Query,
+    ) -> Result<HarnessLiveConnection, Error> {
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s.node == node)
+            .ok_or(Error::Configuration)?;
+        if !source.supported || source.relay.is_some() {
+            return Err(Error::Unsupported);
+        }
+        let leases = Leases {
+            _global: self
+                .harness_live_slots
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Pending)?,
+            _node: source
+                .harness_live_slot
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Error::Pending)?,
+        };
+        let request = hyper::Request::post("/fed/v2/observe/harness-live")
+            .header("host", &source.server_name)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&query).map_err(|_| Error::Configuration)?,
+            )))
+            .map_err(|_| Error::Configuration)?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (tls, leases) = connect_peer(source, leases).await?;
+            let mut builder = hyper::client::conn::http1::Builder::new();
+            builder.max_buf_size(16 * 1024);
+            let (mut sender, connection) = builder
+                .handshake(hyper_util::rt::TokioIo::new(tls))
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            let driver = Driver(tokio::spawn(async {
+                let _ = connection.await;
+            }));
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|_| Error::Unavailable)?;
+            match response.status() {
+                hyper::StatusCode::NOT_FOUND => return Err(Error::Unsupported),
+                hyper::StatusCode::FORBIDDEN => return Err(Error::Denied),
+                hyper::StatusCode::TOO_MANY_REQUESTS => return Err(Error::RateLimited(2)),
+                hyper::StatusCode::OK => {}
+                _ => return Err(Error::Unavailable),
+            }
+            if response
+                .headers()
+                .get("content-type")
+                .and_then(|h| h.to_str().ok())
+                != Some("application/x-ndjson")
+                || response
+                    .headers()
+                    .get("content-encoding")
+                    .is_some_and(|v| v != "identity")
+            {
+                return Err(Error::Malformed);
+            }
+            Ok(HarnessLiveConnection {
+                body: response.into_body(),
+                pending: Vec::new(),
+                node: node.into(),
+                session: query.session,
+                checkpoint: query.checkpoint,
+                _driver: driver,
+                _leases: leases,
+            })
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 
     pub(crate) async fn harness_transcript(
@@ -1100,32 +1275,7 @@ impl Client {
             *last = Some(now);
         }
         tokio::time::timeout(Duration::from_secs(5), async move {
-            let peer = source.peer.as_ref().ok_or(Error::Configuration)?;
-            let address = peer.address.clone();
-            // The leases stay with an uncancellable system resolver until it finishes.
-            let (addresses, _leases) = resolve_with_leases(leases, move || {
-                address
-                    .to_socket_addrs()
-                    .map(|addresses| addresses.take(16).collect::<Vec<_>>())
-            })
-            .await?;
-            let mut connected = None;
-            for address in addresses {
-                if let Ok(tcp) = tokio::net::TcpStream::connect(address).await {
-                    connected = Some(tcp);
-                    break;
-                }
-            }
-            let tcp = connected.ok_or(Error::Unavailable)?;
-            let name = ServerName::try_from(source.server_name.clone())
-                .map_err(|_| Error::Configuration)?;
-            let mut tls = source
-                .connector
-                .as_ref()
-                .ok_or(Error::Configuration)?
-                .connect(name, PeerStream { tcp, effect: None })
-                .await
-                .map_err(|_| Error::Unavailable)?;
+            let (mut tls, _leases) = connect_peer(source, leases).await?;
             // TLS handshakes write to the socket before any request can be sent.
             tls.get_mut().0.effect = effect.clone();
             let mut builder = hyper::client::conn::http1::Builder::new();

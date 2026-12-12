@@ -259,6 +259,7 @@ async fn session(
         "pane_view",
         "transcript",
         "harness_transcript",
+        "harness_live",
         "message_body",
         "text_batch",
     ]
@@ -291,6 +292,9 @@ async fn session(
             || (community && public_transcripts)
             || (!community && super::harness_transcript::entitled(&record, ""))
     })
+    .filter(|name| {
+        *name != "harness_live" || (!community && super::harness_transcript::entitled(&record, ""))
+    })
     .filter(|name| offered.iter().any(|item| item == name))
     .collect();
     if !required
@@ -302,6 +306,7 @@ async fn session(
         return;
     }
     let harness_transcript = capabilities.contains(&"harness_transcript");
+    let harness_live = capabilities.contains(&"harness_live");
     let observe_activity = capabilities.contains(&"activity");
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
@@ -375,6 +380,16 @@ async fn session(
         Result<super::harness_transcript::Capture, Code>,
     );
     let mut harness_reads = tokio::task::JoinSet::<HarnessRead>::new();
+    type HarnessLiveFrame = (
+        u64,
+        super::harness_transcript::LiveBinding,
+        crate::observe::harness_live::Frame,
+    );
+    let (harness_live_out, mut harness_live_in) = mpsc::channel::<HarnessLiveFrame>(1);
+    let mut harness_live_tasks = tokio::task::JoinSet::<(u64, Result<(), Code>)>::new();
+    let mut harness_subscription: Option<(u64, u32, String)> = None;
+    let mut harness_sequence = 0;
+
     let text_batch = capabilities.contains(&"text_batch");
     let mut text_batches = tokio::task::JoinSet::<()>::new();
     let (text_out, mut text_in) = mpsc::channel::<super::text_batch::Frame>(256);
@@ -418,6 +433,32 @@ async fn session(
                     Err(code) => code,
                 };
                 if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
+            }
+            Some((sequence, binding, frame)) = harness_live_in.recv() => {
+                let Some((active, id, sub)) = harness_subscription.as_ref() else { continue; };
+                if *active != sequence { continue; }
+                let payload = json!({"v":1,"type":"harness_live","re":id,"sub":sub,"frame":frame}).to_string();
+                match send_audited_frame(&mut socket, &writer, &[&binding.node], payload, None,
+                    |state, bytes| binding.complete(&hub, state, &record, bytes)).await
+                {
+                    Ok(()) => {}
+                    Err(WriteFailure::ScopeBeforeHandoff) => {
+                        harness_live_tasks.abort_all();
+                        let (_, id, _) = harness_subscription.take().unwrap();
+                        if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
+                    }
+                    Err(WriteFailure::Ended) => break,
+                }
+            }
+            Some(Ok((sequence, result))) = harness_live_tasks.join_next(), if !harness_live_tasks.is_empty() => {
+                if harness_subscription.as_ref().is_some_and(|(active, _, _)| *active == sequence) {
+                    let (_, id, sub) = harness_subscription.take().unwrap();
+                    if let Err(code) = result {
+                        if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                    } else if send_value(&mut socket, &writer, json!({"v":1,"type":"harness_live_end","sub":sub})).await.is_err() {
+                        break;
+                    }
+                }
             }
             Some(Ok((id, node, session, result))) = harness_reads.join_next(), if !harness_reads.is_empty() => {
                 let refused = match result {
@@ -494,6 +535,10 @@ async fn session(
                                 subscriptions.remove(&sub);
                                 public.remove(&sub);
                                 live.remove(&sub);
+                                if harness_subscription.as_ref().is_some_and(|(_, _, active)| active == &sub) {
+                                    harness_live_tasks.abort_all();
+                                    harness_subscription = None;
+                                }
                                 if send_value(&mut socket,&writer,json!({"v":1,"type":"unsubscribed","re":id,"sub":sub})).await.is_err() { break; }
                             }
                             Ok(ClientMessage::PaneView { id, node, session_id, generation, .. }) => {
@@ -551,6 +596,44 @@ async fn session(
                                         }
                                     }
                                 }
+                            }
+                            Ok(ClientMessage::HarnessLive { id, sub, node, query, .. }) => {
+                                let refused = if !harness_live {
+                                    Some(Code::Forbidden)
+                                } else if subscriptions.contains_key(&sub) || public.contains_key(&sub) || live.contains_key(&sub)
+                                    || harness_subscription.as_ref().is_some_and(|(_, _, active)| active == &sub) {
+                                    Some(Code::DuplicateSub)
+                                } else if harness_subscription.is_some() {
+                                    Some(Code::RateLimited)
+                                } else if subscriptions.len() + live.len() + public.len() >= limits.subscriptions_per_connection {
+                                    Some(Code::TooManySubscriptions)
+                                } else {
+                                    None
+                                };
+                                if let Some(code) = refused {
+                                    if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
+                                    continue;
+                                }
+                                harness_sequence += 1;
+                                let sequence = harness_sequence;
+                                harness_subscription = Some((sequence, id, sub));
+                                let (issuer, hub, record, out) =
+                                    (issuer.clone(), hub.clone(), record.clone(), harness_live_out.clone());
+                                harness_live_tasks.spawn(async move {
+                                    let result = async {
+                                        let (binding, mut connection) =
+                                            super::harness_transcript::open_live(&issuer, &hub, &record, node, query).await?;
+                                        while let Some(frame) = connection.next().await.map_err(super::upstream::fetch_code)? {
+                                            let ended = frame.page.gap;
+                                            if frame.snapshot || ended || !frame.page.rows.is_empty() {
+                                                out.try_send((sequence, binding.clone(), frame)).map_err(|_| Code::RateLimited)?;
+                                            }
+                                            if ended { break; }
+                                        }
+                                        Ok(())
+                                    }.await;
+                                    (sequence, result)
+                                });
                             }
                             Ok(ClientMessage::HarnessTranscript { id, node, session, cursor, .. }) => {
                                 let refused = if !harness_transcript {
@@ -825,9 +908,10 @@ async fn session(
                                 }
                             }
                             Ok(ClientMessage::Subscribe { id, sub, scope, cursor, .. }) => {
-                                let code = if subscriptions.contains_key(&sub) || live.contains_key(&sub) || public.contains_key(&sub) {
+                                let code = if subscriptions.contains_key(&sub) || live.contains_key(&sub) || public.contains_key(&sub)
+                                    || harness_subscription.as_ref().is_some_and(|(_, _, active)| active == &sub) {
                                     Some(Code::DuplicateSub)
-                                } else if subscriptions.len() + live.len() + public.len() >= limits.subscriptions_per_connection {
+                                } else if subscriptions.len() + live.len() + public.len() + usize::from(harness_subscription.is_some()) >= limits.subscriptions_per_connection {
                                     Some(Code::TooManySubscriptions)
                                 } else { None };
                                 if let Some(code) = code {

@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::transcript::{decode_record, event, Pager, Record, Source, RECORD_BYTES};
 pub use crate::transcript::{Event, EventKind, Page, ReadError, Role, TextField};
 
-use super::{open_readonly_rollout, CodexConfig, CodexStore};
+use super::{open_readonly_rollout, CodexConfig, CodexRootEntry, CodexStore};
 
 /// Holds only bounded, short-lived cursor metadata. Callers enforce the access policy.
 #[derive(Default)]
@@ -72,28 +72,9 @@ impl Reader {
         min_byte: u64,
         project: impl Fn(&[u8]) -> Result<Record, ReadError>,
     ) -> Result<Page, ReadError> {
-        if !crate::claim::is_uuid_shaped(root_id) {
-            return Err(ReadError::Unavailable);
-        }
         let deadline = Instant::now() + Duration::from_secs(2);
-        let root = || {
-            store
-                .roots
-                .get(root_id)
-                .filter(|root| root.generation != 0 && !store.revoked_by_operator.contains(root_id))
-                .ok_or(ReadError::Unavailable)
-        };
-        let verify = || {
-            let root = root()?;
-            root.watch
-                .readonly_continuity(
-                    &config.proc_root,
-                    root.owner_pid,
-                    &root.owner_starttime,
-                    deadline,
-                )
-                .map_err(|_| ReadError::Unavailable)
-        };
+        let root = || verified_root(store, root_id);
+        let verify = || verify_writer(root()?, config, deadline);
         self.pager.read_records(
             scope,
             root_id.to_owned(),
@@ -106,13 +87,7 @@ impl Reader {
                     return Err(ReadError::Changed);
                 }
                 verify()?;
-                let (meta, file) =
-                    open_readonly_rollout(&root.codex_home, root_id, root_id, None, deadline)
-                        .map_err(|_| ReadError::Unavailable)?;
-                if (meta.rollout_dev, meta.rollout_ino) != (root.rollout_dev, root.rollout_ino) {
-                    return Err(ReadError::Changed);
-                }
-                Ok((Source::File(file), root.generation))
+                Ok((verified_rollout(root, root_id, deadline)?, root.generation))
             },
             |_| verify(),
             project,
@@ -159,6 +134,99 @@ impl Reader {
             |row| Ok(Record::Events(project_event(row).into_iter().collect())),
         )
     }
+}
+
+fn verified_root<'a>(
+    store: &'a CodexStore,
+    root_id: &str,
+) -> Result<&'a CodexRootEntry, ReadError> {
+    if !crate::claim::is_uuid_shaped(root_id) {
+        return Err(ReadError::Unavailable);
+    }
+    store
+        .roots
+        .get(root_id)
+        .filter(|root| root.generation != 0 && !store.revoked_by_operator.contains(root_id))
+        .ok_or(ReadError::Unavailable)
+}
+
+fn verify_writer(
+    root: &CodexRootEntry,
+    config: &CodexConfig,
+    deadline: Instant,
+) -> Result<(), ReadError> {
+    root.watch
+        .readonly_continuity(
+            &config.proc_root,
+            root.owner_pid,
+            &root.owner_starttime,
+            deadline,
+        )
+        .map_err(|_| ReadError::Unavailable)
+}
+
+fn verified_rollout(
+    root: &CodexRootEntry,
+    root_id: &str,
+    deadline: Instant,
+) -> Result<Source, ReadError> {
+    let (meta, file) = open_readonly_rollout(&root.codex_home, root_id, root_id, None, deadline)
+        .map_err(|_| ReadError::Unavailable)?;
+    if (meta.rollout_dev, meta.rollout_ino) != (root.rollout_dev, root.rollout_ino) {
+        return Err(ReadError::Changed);
+    }
+    Ok(Source::File(file))
+}
+
+pub(crate) fn read_live_span(
+    store: &CodexStore,
+    config: &CodexConfig,
+    root_id: &str,
+    after: Option<(u64, &str)>,
+) -> Result<crate::observe::harness_live::InputSpan, ReadError> {
+    use crate::observe::harness_live::DisplayEvent;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let root = verified_root(store, root_id)?;
+    verify_writer(root, config, deadline)?;
+    let source = verified_rollout(root, root_id, deadline)?;
+    if let Some((position, expected)) = after {
+        if source.append_anchor(position)? != expected {
+            return Err(ReadError::Changed);
+        }
+    }
+    let (start, bytes) = source.append_window(after.map(|(position, _)| position))?;
+    let mut position = start;
+    let mut display = Vec::new();
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        position += line.len() as u64;
+        let Record::Events(events) = decode_record(line, |row| {
+            Ok(Record::Events(project_event(row).into_iter().collect()))
+        })?
+        else {
+            continue;
+        };
+        display.extend(events.into_iter().filter_map(|event| match event.kind {
+            EventKind::Message { role, mut content } => {
+                content
+                    .text
+                    .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+                Some(DisplayEvent::Message { role, content })
+            }
+            EventKind::TurnStarted => Some(DisplayEvent::TurnStarted),
+            EventKind::TurnCompleted { error, .. } => Some(DisplayEvent::TurnCompleted { error }),
+            EventKind::TurnAborted => Some(DisplayEvent::TurnAborted),
+            EventKind::ToolCall { .. } | EventKind::ToolResult { .. } => None,
+        }));
+    }
+    verify_writer(root, config, deadline)?;
+    Ok(crate::observe::harness_live::InputSpan {
+        position: i64::try_from(position).map_err(|_| ReadError::Unavailable)?,
+        anchor: source.append_anchor(position)?,
+        rows: display,
+    })
 }
 
 fn project_turn_record(line: &[u8]) -> Result<Record, ReadError> {

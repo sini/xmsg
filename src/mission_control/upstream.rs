@@ -155,6 +155,13 @@ fn single_text_code(error: crate::observe_collector_net::Error) -> super::reques
     }
 }
 
+#[derive(PartialEq, Eq, Clone)]
+pub(super) struct HarnessRegistration {
+    source_at: Option<i64>,
+    context: Option<u64>,
+    activity: Option<u64>,
+}
+
 pub(crate) struct ReadHub {
     state: Mutex<ReadState>,
     changed: tokio::sync::watch::Sender<u64>,
@@ -533,28 +540,61 @@ impl ReadHub {
         node: &str,
         session: &str,
     ) -> Option<(std::sync::Arc<crate::observe_collector_net::Client>, String)> {
+        self.harness_source(node, session, false)
+            .map(|(client, route, _)| (client, route))
+    }
+
+    pub(super) fn harness_source(
+        &self,
+        node: &str,
+        session: &str,
+        live_codex: bool,
+    ) -> Option<(
+        std::sync::Arc<crate::observe_collector_net::Client>,
+        String,
+        HarnessRegistration,
+    )> {
         use crate::observe_export::{EndpointKind, Harness, RegistrationState};
         let state = self.state.lock().ok()?;
         let view = state.hub.nodes_ref().get(node)?;
         let address = format!("{session}@{node}");
-        if view.status != Status::Healthy
-            || view.history_hidden
-            || !view.endpoints.iter().any(|entry| {
-                let entry = &entry.descriptor;
-                entry.id == address
-                    && entry.kind == EndpointKind::Instance
-                    && entry.state == RegistrationState::Registered
-                    && matches!(
-                        entry.harness,
-                        Harness::Codex | Harness::Claude | Harness::Agy
-                    )
-            })
-        {
+        if view.status != Status::Healthy || view.history_hidden {
             return None;
         }
+        let endpoint = view
+            .endpoints
+            .iter()
+            .map(|entry| &entry.descriptor)
+            .find(|entry| {
+                entry.id == address
+                    && entry.kind == EndpointKind::Instance
+                    && if live_codex {
+                        // The projection can know a Codex UUID before the source proves a live root.
+                        entry.harness == Harness::Codex
+                            && matches!(
+                                entry.state,
+                                RegistrationState::Registered | RegistrationState::Seen
+                            )
+                    } else {
+                        entry.state == RegistrationState::Registered
+                            && matches!(
+                                entry.harness,
+                                Harness::Codex | Harness::Claude | Harness::Agy
+                            )
+                    }
+            })?;
+        let registration = HarnessRegistration {
+            source_at: endpoint.source_at,
+            context: endpoint
+                .context
+                .as_ref()
+                .filter(|ctx| !ctx.stale)
+                .map(|ctx| ctx.generation),
+            activity: endpoint.activity.as_ref().map(|state| state.incarnation),
+        };
         let client = self.harness_client.lock().ok()?.clone()?;
         let route = client.harness_route(node)?;
-        Some((client, route))
+        Some((client, route, registration))
     }
 
     pub(super) fn public_harness_transcript_client(

@@ -1615,6 +1615,89 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
     assert_eq!(page["events"][0]["content"]["text"], TEXT);
     assert_eq!(page["ignored_records"], 9);
 
+    async fn open_live(
+        fixture: &Fixture,
+        checkpoint: Value,
+    ) -> (hyper::body::Incoming, tokio::task::JoinHandle<()>) {
+        let (mut sender, task) = fixture.connect().await;
+        let request = hyper::Request::post("/fed/v2/observe/harness-live")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                json!({"session": SESSION, "checkpoint": checkpoint}).to_string(),
+            )))
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        (response.into_body(), task)
+    }
+
+    async fn live_frame(stream: &mut hyper::body::Incoming) -> Option<Value> {
+        let frame = tokio::time::timeout(Duration::from_secs(5), stream.frame())
+            .await
+            .unwrap()?;
+        Some(serde_json::from_slice(frame.unwrap().data_ref().unwrap()).unwrap())
+    }
+
+    let (mut live, task) = open_live(&fixture, Value::Null).await;
+    let latest = live_frame(&mut live).await.unwrap();
+    assert_eq!(latest["snapshot"], true);
+    assert_eq!(latest["page"]["watermark"], 1);
+    assert_eq!(
+        latest["page"]["rows"][0]["display"]["content"]["text"],
+        TEXT
+    );
+    for canary in canaries {
+        assert!(!latest.to_string().contains(canary));
+    }
+    let first_checkpoint = json!({"incarnation":latest["page"]["incarnation"],"offset":1});
+
+    use std::io::Write;
+    let mut rollout = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    let later = user("next complete record".into()).to_string();
+    rollout.write_all(later.as_bytes()).unwrap();
+    let incomplete = live_frame(&mut live).await.unwrap();
+    assert_eq!(incomplete["page"]["watermark"], 1);
+    assert_eq!(incomplete["page"]["rows"], json!([]));
+    rollout.write_all(b"\n").unwrap();
+    let next = live_frame(&mut live).await.unwrap();
+    assert_eq!(next["snapshot"], false);
+    assert_eq!(next["page"]["rows"][0]["offset"], 2);
+    assert_eq!(
+        next["page"]["rows"][0]["display"]["content"]["text"],
+        "next complete record"
+    );
+    drop(live);
+    task.abort();
+
+    let (mut again, task) = open_live(&fixture, first_checkpoint.clone()).await;
+    assert_eq!(live_frame(&mut again).await.unwrap(), next);
+    assert_eq!(
+        live_frame(&mut again).await.unwrap()["page"]["rows"],
+        json!([])
+    );
+
+    fixture.configure(|peer| peer["observe_transcript"] = json!(false));
+    writeln!(rollout, "{}", user("revoked before release".into())).unwrap();
+    assert!(live_frame(&mut again).await.is_none());
+    task.abort();
+    fixture.configure(|peer| peer["observe_transcript"] = json!(true));
+
+    let replacement = format!("{header}\n{}\n", user("rewritten in place".into()));
+    std::fs::write(&path, &replacement).unwrap();
+    let (mut reset, task) = open_live(&fixture, first_checkpoint).await;
+    let gap = live_frame(&mut reset).await.unwrap();
+    assert_eq!(gap["page"]["gap"], true);
+    assert_eq!(gap["page"]["rows"], json!([]));
+    assert_ne!(gap["page"]["incarnation"], next["page"]["incarnation"]);
+    task.abort();
+
     std::fs::rename(&path, sessions.join("detached")).unwrap();
     std::fs::write(path, format!("{header}\n{event}\n")).unwrap();
     let (status, refused) = fetch_harness_page(&fixture, query).await;
