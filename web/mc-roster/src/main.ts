@@ -1,4 +1,4 @@
-import { harnessRowTop, prependHarnessPage } from "./harness-pages.ts";
+import { harnessRowTop, prependHarnessPage, retryableHarnessPageError } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
@@ -539,6 +539,7 @@ class MissionControlClient {
     if (view && view.pending !== undefined && view.pending === msg.re) {
       view.pending = undefined;
       view.error = msg.code;
+      if (!retryableHarnessPageError(msg.code)) view.page = undefined;
       this.renderNow();
       return true;
     }

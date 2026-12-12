@@ -1368,7 +1368,16 @@ def check_harness_transcript(browser, state, origin, harness, *, enabled=True, t
                 }""")
                 second = sent(2)
                 assert second["cursor"] == cursor
-                send(second, "older synthetic row")
+                ws_send_text(state.ws_conns[-1], json.dumps({
+                    "v": 1, "type": "error", "re": second["id"], "code": "unavailable", "fatal": False,
+                }))
+                expect(section.get_by_role("button", name="Try again")).to_be_attached()
+                expect(body.locator("[data-harness-row]")).to_have_count(40)
+                assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top") - old) <= 1
+                body.evaluate("(el) => el.querySelector('[data-harness-retry]').click()")
+                retried = sent(3)
+                assert retried["cursor"] == cursor
+                send(retried, "older synthetic row")
                 expect(body.locator("[data-harness-row]").first).to_contain_text("older synthetic row")
                 expect(body.locator("[data-harness-row]")).to_have_count(42)
                 now = anchor.evaluate("(el) => el.getBoundingClientRect().top")

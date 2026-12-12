@@ -535,15 +535,6 @@ impl ReadHub {
         self.harness_client.lock().ok()?.clone()
     }
 
-    pub(super) fn harness_transcript_client(
-        &self,
-        node: &str,
-        session: &str,
-    ) -> Option<(std::sync::Arc<crate::observe_collector_net::Client>, String)> {
-        self.harness_source(node, session, false)
-            .map(|(client, route, _)| (client, route))
-    }
-
     pub(super) fn harness_source(
         &self,
         node: &str,

@@ -1714,6 +1714,20 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
         next["page"]["rows"][0]["display"]["content"]["text"],
         "next complete record"
     );
+    let archived = json!({
+        "session": SESSION, "scope": "3".repeat(32), "page": 1, "tail_v1": true,
+        "live_before": {
+            "before": {"incarnation": next["page"]["incarnation"], "offset": 2},
+            "activity": witness,
+        },
+    });
+    let (archived_status, archive_page) = fetch_harness_page(&fixture, archived.clone()).await;
+    assert_eq!(archived_status, 200, "{archive_page}");
+    assert_eq!(archive_page["events"][0]["content"]["text"], TEXT);
+    assert!(!archive_page.to_string().contains("next complete record"));
+    let mut wrong = archived;
+    wrong["live_before"]["before"]["incarnation"] = json!(ulid::Ulid::new().to_string());
+    assert_eq!(fetch_harness_page(&fixture, wrong).await.0, 409);
     drop(live);
     task.abort();
 

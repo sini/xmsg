@@ -261,6 +261,7 @@ async fn session(
         "transcript",
         "harness_transcript",
         "harness_transcript_tail",
+        "harness_live_history",
         "harness_live",
         "harness_live_lane",
         "message_body",
@@ -299,7 +300,7 @@ async fn session(
         "harness_live" => {
             transcript_lane && !community && super::harness_transcript::entitled(&record, "")
         }
-        "harness_live_lane" => {
+        "harness_live_lane" | "harness_live_history" => {
             !transcript_lane && !community && super::harness_transcript::entitled(&record, "")
         }
         _ => !transcript_lane,
@@ -316,6 +317,7 @@ async fn session(
     }
     let harness_transcript = capabilities.contains(&"harness_transcript");
     let harness_transcript_tail = capabilities.contains(&"harness_transcript_tail");
+    let harness_live_history = capabilities.contains(&"harness_live_history");
     let harness_live = capabilities.contains(&"harness_live");
     let observe_activity = capabilities.contains(&"activity");
     let observe_executor = capabilities.contains(&"executor");
@@ -659,8 +661,9 @@ async fn session(
                                     (sequence, result)
                                 });
                             }
-                            Ok(ClientMessage::HarnessTranscript { id, node, session, cursor, newest_first, .. }) => {
-                                let refused = if !harness_transcript || (newest_first && !harness_transcript_tail) {
+                            Ok(ClientMessage::HarnessTranscript { id, node, session, cursor, newest_first, live_before, .. }) => {
+                                let refused = if !harness_transcript || (newest_first && !harness_transcript_tail)
+                                    || (live_before.is_some() && !harness_live_history) {
                                     Some(if community {
                                         Code::NotFoundOrDenied
                                     } else {
@@ -701,7 +704,7 @@ async fn session(
                                         ).await
                                     } else {
                                         super::harness_transcript::capture(
-                                            &issuer, &hub, &record, lease_at, node.clone(), session.clone(), cursor, newest_first,
+                                            &issuer, &hub, &record, lease_at, node.clone(), session.clone(), cursor, newest_first, live_before,
                                         ).await
                                     };
                                     (id, node, session, result)

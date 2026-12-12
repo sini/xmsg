@@ -107,6 +107,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-12',
 		evidence: [{ path: 'src/transcript.rs', anchor: 'fn project_tail' }],
 	},
+	'mc.harness-live-history': {
+		id: 'mc.harness-live-history',
+		title: 'Earlier pages in the live Codex transcript',
+		owner: 'sini',
+		plannedSince: '2026-12-12',
+		evidence: [{ path: 'src/observe/harness_live.rs', anchor: 'pub(crate) struct HistoryFence' }],
+	},
 	'service.hello-capabilities': {
 		id: 'service.hello-capabilities',
 		title: 'Registered service capability advertisement',

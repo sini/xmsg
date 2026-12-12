@@ -42,11 +42,20 @@ impl Reader {
         cursor: Option<&str>,
         min_byte: u64,
     ) -> Result<Page, ReadError> {
-        self.read_projected(store, config, scope, root_id, cursor, min_byte, |line| {
-            decode_record(line, |row| {
-                Ok(Record::Events(project_event(row).into_iter().collect()))
-            })
-        })
+        self.read_projected(
+            store,
+            config,
+            scope,
+            root_id,
+            cursor,
+            min_byte,
+            None,
+            |line| {
+                decode_record(line, |row| {
+                    Ok(Record::Events(project_event(row).into_iter().collect()))
+                })
+            },
+        )
     }
 
     pub(crate) fn read_turn_events(
@@ -63,8 +72,25 @@ impl Reader {
             root_id,
             cursor,
             0,
+            None,
             project_turn_record,
         )
+    }
+
+    pub(crate) fn read_before(
+        &mut self,
+        store: &CodexStore,
+        config: &CodexConfig,
+        scope: &str,
+        root_id: &str,
+        cursor: Option<&str>,
+        before: Option<u64>,
+    ) -> Result<Page, ReadError> {
+        self.read_projected(store, config, scope, root_id, cursor, 0, before, |line| {
+            decode_record(line, |row| {
+                Ok(Record::Events(project_event(row).into_iter().collect()))
+            })
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -76,6 +102,7 @@ impl Reader {
         root_id: &str,
         cursor: Option<&str>,
         min_byte: u64,
+        max_byte: Option<u64>,
         project: impl Fn(&[u8]) -> Result<Record, ReadError>,
     ) -> Result<Page, ReadError> {
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -86,14 +113,20 @@ impl Reader {
             root_id.to_owned(),
             cursor,
             min_byte,
-            None,
+            max_byte,
             |previous| {
                 let root = root()?;
                 if previous.is_some_and(|previous| *previous != root.generation) {
                     return Err(ReadError::Changed);
                 }
                 verify()?;
-                Ok((verified_rollout(root, root_id, deadline)?, root.generation))
+                let source = verified_rollout(root, root_id, deadline)?;
+                if let Some(end) = max_byte {
+                    if end > source.end()? || (end > 0 && source.read(end - 1, end)? != b"\n") {
+                        return Err(ReadError::Changed);
+                    }
+                }
+                Ok((source, root.generation))
             },
             |_| verify(),
             project,
@@ -207,6 +240,7 @@ pub(crate) fn read_live_span(
         if !line.ends_with(b"\n") {
             break;
         }
+        let record_start = i64::try_from(position).map_err(|_| ReadError::Unavailable)?;
         position += line.len() as u64;
         let Record::Events(events) = decode_record(line, |row| {
             Ok(Record::Events(project_event(row).into_iter().collect()))
@@ -214,18 +248,25 @@ pub(crate) fn read_live_span(
         else {
             continue;
         };
-        display.extend(events.into_iter().filter_map(|event| match event.kind {
-            EventKind::Message { role, mut content } => {
-                content
-                    .text
-                    .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
-                Some(DisplayEvent::Message { role, content })
-            }
-            EventKind::TurnStarted => Some(DisplayEvent::TurnStarted),
-            EventKind::TurnCompleted { error, .. } => Some(DisplayEvent::TurnCompleted { error }),
-            EventKind::TurnAborted => Some(DisplayEvent::TurnAborted),
-            EventKind::ToolCall { .. } | EventKind::ToolResult { .. } => None,
-        }));
+        display.extend(
+            events
+                .into_iter()
+                .filter_map(|event| match event.kind {
+                    EventKind::Message { role, mut content } => {
+                        content
+                            .text
+                            .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+                        Some(DisplayEvent::Message { role, content })
+                    }
+                    EventKind::TurnStarted => Some(DisplayEvent::TurnStarted),
+                    EventKind::TurnCompleted { error, .. } => {
+                        Some(DisplayEvent::TurnCompleted { error })
+                    }
+                    EventKind::TurnAborted => Some(DisplayEvent::TurnAborted),
+                    EventKind::ToolCall { .. } | EventKind::ToolResult { .. } => None,
+                })
+                .map(|event| (record_start, event)),
+        );
     }
     verify_writer(root, config, deadline)?;
     Ok(crate::observe::harness_live::InputSpan {

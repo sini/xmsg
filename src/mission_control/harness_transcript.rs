@@ -209,6 +209,7 @@ pub(super) struct Capture {
     node: String,
     session: String,
     route: String,
+    live_registration: Option<super::upstream::HarnessRegistration>,
     index: u32,
     _in_flight: InFlight,
 }
@@ -259,14 +260,23 @@ pub(super) async fn capture(
     session: String,
     cursor: Option<String>,
     newest_first: bool,
+    live_before: Option<crate::observe::harness_live::Checkpoint>,
 ) -> Result<Capture, Code> {
     use crate::observe_collector_net::Error;
     if !entitled(record, &node) {
         return Err(Code::Forbidden);
     }
-    let (client, route) = hub
-        .harness_transcript_client(&node, &session)
+    let (client, route, registration) = hub
+        .harness_source(&node, &session, live_before.is_some())
         .ok_or(Code::NotFoundOrDenied)?;
+    let fence = live_before
+        .map(|before| {
+            Ok(crate::observe::harness_live::HistoryFence {
+                before,
+                activity: registration.activity.clone().ok_or(Code::StaleCursor)?,
+            })
+        })
+        .transpose()?;
     let (mut continuation, in_flight) = {
         let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
         let current = state
@@ -312,6 +322,7 @@ pub(super) async fn capture(
         cursor: continuation.cursor.clone(),
         page: continuation.page,
         newest_first: continuation.newest_first,
+        live_before: fence,
         audience: crate::observe_export::Audience::Owner,
     };
     let result = client.harness_transcript(&node, &query).await;
@@ -330,6 +341,7 @@ pub(super) async fn capture(
             return Err(match error {
                 Error::Denied | Error::Configuration => Code::NotFoundOrDenied,
                 Error::StaleCursor => Code::StaleCursor,
+                Error::LegacyHarnessTranscript if query.live_before.is_some() => Code::Unsupported,
                 Error::Pending | Error::RateLimited(_) => Code::RateLimited,
                 _ => Code::Unavailable,
             });
@@ -346,6 +358,7 @@ pub(super) async fn capture(
         node,
         session,
         route,
+        live_registration: query.live_before.as_ref().map(|_| registration),
         index: query.page,
         _in_flight: in_flight,
     })
@@ -409,6 +422,7 @@ pub(super) async fn capture_public(
         cursor: continuation.cursor.clone(),
         page: continuation.page,
         newest_first: continuation.newest_first,
+        live_before: None,
         audience: crate::observe_export::Audience::Public,
     };
     let result = client.harness_transcript(&node, &query).await;
@@ -436,6 +450,7 @@ pub(super) async fn capture_public(
         node,
         session,
         route,
+        live_registration: None,
         index: query.page,
         _in_flight: in_flight,
     })
@@ -502,8 +517,14 @@ impl Capture {
                     && !state.node_masked(&self.node)
                     && current.policy_generation == record.policy_generation
                     && hub
-                        .harness_transcript_client(&self.node, &self.session)
-                        .is_some_and(|(_, route)| route == self.route)
+                        .harness_source(&self.node, &self.session, self.live_registration.is_some())
+                        .is_some_and(|(_, route, registration)| {
+                            route == self.route
+                                && self
+                                    .live_registration
+                                    .as_ref()
+                                    .is_none_or(|expected| registration == *expected)
+                        })
                     && audit(
                         state,
                         &current,

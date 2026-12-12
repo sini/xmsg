@@ -990,7 +990,9 @@ impl Client {
             .get_with_gate(index, PATH.into(), false, Some(body))
             .await
         {
-            Err(Error::LegacyHarnessTranscript) if query.newest_first && query.cursor.is_none() => {
+            Err(Error::LegacyHarnessTranscript)
+                if query.newest_first && query.cursor.is_none() && query.live_before.is_none() =>
+            {
                 let mut legacy = query.clone();
                 legacy.newest_first = false;
                 let body = serde_json::to_vec(&legacy).map_err(|_| Error::Configuration)?;
@@ -1001,7 +1003,7 @@ impl Client {
         };
         let page = crate::transcript::decode_wire_page(&bytes).map_err(|_| Error::Malformed)?;
         if page.newest_first != query.newest_first
-            && (!query.newest_first || query.cursor.is_some())
+            && (!query.newest_first || query.cursor.is_some() || query.live_before.is_some())
         {
             return Err(Error::Malformed);
         }

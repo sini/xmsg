@@ -18,6 +18,10 @@ CREATE TABLE IF NOT EXISTS observe_harness_streams (
 CREATE TABLE IF NOT EXISTS observe_harness_rows (
     incarnation TEXT NOT NULL, offset INTEGER NOT NULL, display TEXT NOT NULL,
     PRIMARY KEY (incarnation, offset)
+);
+CREATE TABLE IF NOT EXISTS observe_harness_positions (
+    incarnation TEXT NOT NULL, offset INTEGER NOT NULL, position INTEGER NOT NULL,
+    PRIMARY KEY (incarnation, offset)
 );";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -44,6 +48,12 @@ pub(crate) struct Progress {
 pub(crate) struct Checkpoint {
     pub incarnation: String,
     pub offset: i64,
+}
+
+impl Checkpoint {
+    pub(crate) fn is_row(&self) -> bool {
+        self.offset > 0 && ulid::Ulid::from_string(&self.incarnation).is_ok()
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -203,7 +213,7 @@ impl Frame {
 pub(crate) struct InputSpan {
     pub position: i64,
     pub anchor: String,
-    pub rows: Vec<DisplayEvent>,
+    pub rows: Vec<(i64, DisplayEvent)>,
 }
 
 pub(crate) fn capture(
@@ -240,8 +250,17 @@ pub(crate) fn capture(
         .map_err(storage)?;
     let index_key = format!("{epoch}/{}", query.selection.session);
     let previous = progress(&db, &index_key, generation)?;
+    let upgrade = if let Some(old) = previous.as_ref().filter(|old| old.head > 0) {
+        !db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM observe_harness_positions WHERE incarnation=?1 AND offset=?2)",
+            params![old.incarnation, old.head], |row| row.get::<_, bool>(0),
+        ).map_err(storage)?
+    } else {
+        false
+    };
     let after = previous
         .as_ref()
+        .filter(|_| !upgrade)
         .map(|s| {
             u64::try_from(s.position)
                 .map(|offset| (offset, s.anchor.as_str()))
@@ -257,7 +276,7 @@ pub(crate) fn capture(
         )
     };
     let (span, reset) = match read(after) {
-        Ok(span) => (span, false),
+        Ok(span) => (span, upgrade),
         Err(ReadError::Changed) if after.is_some() => match read(None) {
             Ok(span) => (span, true),
             Err(ReadError::Changed) if query.selection.checkpoint.is_some() && current() => {
@@ -372,12 +391,17 @@ pub(crate) fn append(
     if span.position < next.position || (span.position == next.position && !span.rows.is_empty()) {
         return Err(ReadError::Changed);
     }
-    for display in span.rows {
+    for (position, display) in span.rows {
         next.head = next.head.checked_add(1).ok_or(ReadError::Unavailable)?;
         let display = serde_json::to_string(&display).map_err(|_| ReadError::Unavailable)?;
         tx.execute(
             "INSERT INTO observe_harness_rows (incarnation, offset, display) VALUES (?1,?2,?3)",
             params![next.incarnation, next.head, display],
+        )
+        .map_err(storage)?;
+        tx.execute(
+            "INSERT INTO observe_harness_positions VALUES (?1,?2,?3)",
+            params![next.incarnation, next.head, position],
         )
         .map_err(storage)?;
     }
@@ -418,8 +442,72 @@ pub(crate) fn append(
         ],
     )
     .map_err(storage)?;
+    tx.execute(
+        "DELETE FROM observe_harness_positions WHERE incarnation NOT IN
+         (SELECT incarnation FROM observe_harness_streams)
+         OR (incarnation=?1 AND offset<=?2)",
+        params![
+            next.incarnation,
+            next.head.saturating_sub(RETAINED_EVENTS).max(0)
+        ],
+    )
+    .map_err(storage)?;
     tx.commit().map_err(storage)?;
     Ok(next)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HistoryFence {
+    pub before: Checkpoint,
+    pub activity: ActivityWitness,
+}
+
+impl HistoryFence {
+    pub(crate) fn validate(&self) -> bool {
+        self.before.is_row() && self.activity.valid()
+    }
+
+    pub(crate) fn current(&self, fs: &crate::fed::FedState, session: &str) -> bool {
+        crate::activity::runtime_snapshot_state(&fs.db, session)
+            .as_ref()
+            .and_then(ActivityWitness::from_activity)
+            .as_ref()
+            == Some(&self.activity)
+    }
+
+    pub(crate) fn byte_before(
+        &self,
+        fs: &crate::fed::FedState,
+        session: &str,
+    ) -> Result<u64, ReadError> {
+        let observer = super::for_db(&fs.db).ok_or(ReadError::Unavailable)?;
+        let db =
+            Connection::open_with_flags(&observer.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(storage)?;
+        db.busy_timeout(std::time::Duration::from_millis(250))
+            .map_err(storage)?;
+        let generation =
+            i64::try_from(self.activity.incarnation).map_err(|_| ReadError::Changed)?;
+        let position: i64 = db
+            .query_row(
+                "SELECT p.position FROM observe_harness_positions p
+             JOIN observe_harness_streams s ON s.incarnation=p.incarnation
+             JOIN observer_meta m ON m.singleton=1 AND s.root=(m.epoch || '/' || ?1)
+             WHERE p.incarnation=?2 AND p.offset=?3 AND s.generation=?4",
+                params![
+                    session,
+                    self.before.incarnation,
+                    self.before.offset,
+                    generation
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(ReadError::Changed)?;
+        u64::try_from(position).map_err(|_| ReadError::Changed)
+    }
 }
 
 pub(crate) fn page(
@@ -489,10 +577,13 @@ mod tests {
         InputSpan {
             position,
             anchor: format!("anchor-{position}"),
-            rows: vec![DisplayEvent::Message {
-                role: crate::transcript::Role::Assistant,
-                content: crate::transcript::TextField::new(text),
-            }],
+            rows: vec![(
+                position.saturating_sub(1),
+                DisplayEvent::Message {
+                    role: crate::transcript::Role::Assistant,
+                    content: crate::transcript::TextField::new(text),
+                },
+            )],
         }
     }
 

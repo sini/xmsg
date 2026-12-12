@@ -3268,7 +3268,8 @@ async fn exercise_u6_collector(canary: &str) {
             node.clone(),
             SESSION.into(),
             None,
-            false
+            false,
+            None,
         )
         .await,
         Err(request::Code::Forbidden)
@@ -3284,7 +3285,8 @@ async fn exercise_u6_collector(canary: &str) {
             node.clone(),
             SESSION.into(),
             None,
-            false
+            false,
+            None,
         )
         .await,
         Err(request::Code::NotFoundOrDenied)
@@ -3299,7 +3301,8 @@ async fn exercise_u6_collector(canary: &str) {
             node.clone(),
             SESSION.into(),
             None,
-            false
+            false,
+            None,
         )
         .await,
         Err(request::Code::NotFoundOrDenied)
@@ -3322,7 +3325,8 @@ async fn exercise_u6_collector(canary: &str) {
             node.clone(),
             SESSION.into(),
             None,
-            false
+            false,
+            None,
         )
         .await,
         Err(request::Code::Unavailable)
@@ -3417,6 +3421,7 @@ async fn exercise_u6_collector(canary: &str) {
         SESSION.into(),
         Some(cursor),
         false,
+        None,
     )
     .await
     .unwrap();
@@ -3732,7 +3737,8 @@ async fn exercise_u6_collector(canary: &str) {
             node.clone(),
             SESSION.into(),
             None,
-            false
+            false,
+            None,
         )
         .await,
         Err(request::Code::RateLimited)

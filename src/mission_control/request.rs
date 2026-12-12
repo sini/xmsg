@@ -77,6 +77,7 @@ pub(super) enum Request {
         cursor: Option<String>,
         #[serde(default, rename = "tail_v1")]
         newest_first: bool,
+        live_before: Option<crate::observe::harness_live::Checkpoint>,
     },
     HarnessLive {
         v: u8,
@@ -285,9 +286,14 @@ pub(super) fn decode_for_role_with_public(
             node,
             session,
             cursor,
+            newest_first,
+            live_before,
             ..
         } if !super::authority::valid_node(node)
             || !crate::claim::is_uuid_shaped(session)
+            || live_before
+                .as_ref()
+                .is_some_and(|before| !newest_first || !before.is_row())
             || cursor
                 .as_deref()
                 .is_some_and(|cursor| !crate::transcript::valid_cursor(cursor)) =>

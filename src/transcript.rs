@@ -155,14 +155,14 @@ impl Source {
         Ok((window.start + window.first_record as u64, bytes))
     }
 
-    fn end(&self) -> Result<u64, ReadError> {
+    pub(crate) fn end(&self) -> Result<u64, ReadError> {
         match self {
             Self::File(file) => Ok(file.metadata().map_err(|_| ReadError::Unavailable)?.len()),
             Self::Snapshot { bytes, .. } => Ok(bytes.len() as u64),
         }
     }
 
-    fn read(&self, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
+    pub(crate) fn read(&self, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
         match self {
             Self::File(file) => read_window(file, start, end),
             Self::Snapshot { bytes, .. } => bytes

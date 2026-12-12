@@ -946,6 +946,14 @@ that negotiate `harness_transcript_tail` can request `tail_v1: true`.
 When an older node or relay rejects that field on the first page, the
 collector makes a legacy read and the UI identifies the oldest-first order.
 
+<Status id="mc.harness-live-history" />. When the preview negotiates
+`harness_live_history`, it can include `live_before` in a `tail_v1` request.
+The selection names the incarnation and append offset of the earliest live
+row in view. The origin resolves that row to a rollout record boundary under
+the current activity and transcript grants. It returns only earlier records
+with its normal backward cursor. If the boundary no longer resolves, the
+earlier page is unavailable and the live lane can continue.
+
 ## Planned public-selection override transport
 
 An authenticated collector can post a bounded JSON request to
