@@ -25,6 +25,10 @@ spec:
     metadata:
       labels:
         {{- include "xmsg.selectorLabels" . | nindent 8 }}
+      annotations:
+        # The chart references its Secrets by name and cannot read them, so this hashes the
+        # names plus collector.configChecksum, which an operator sets to roll on a content change.
+        checksum/config: {{ list .Values.collector.configSecret .Values.collector.secrets .Values.tls.existingSecret .Values.collector.configChecksum | toJson | sha256sum }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
