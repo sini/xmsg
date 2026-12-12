@@ -157,6 +157,7 @@
       {"tests": 2, "desc": "collector projection budget and shared upstream backoff tests"},
       {"tests": 1, "desc": "agy watcher-first hook locator environment test"},
       {"tests": 4, "desc": "approval binding launch lookup attestation, binding projection, hub binding and prepare echo tests"},
+      {"tests": 2, "desc": "Mission Control stale-node binding revalidation and owner-only binding projection tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
