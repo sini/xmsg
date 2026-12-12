@@ -12,6 +12,7 @@ pub(crate) struct Fixture {
     task: tokio::task::JoinHandle<()>,
     pub(crate) requests: Arc<AtomicUsize>,
     reply: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    old_relay_routes: Arc<AtomicBool>,
     request_started: Arc<Notify>,
     pub(crate) hold: Arc<AtomicBool>,
     pub(crate) ledger: Arc<Mutex<Vec<String>>>,
@@ -84,6 +85,8 @@ impl Fixture {
         let reply = Arc::new(Mutex::new(VecDeque::from([response_bytes(
             "200 OK", "", &body,
         )])));
+        let old_relay_routes = Arc::new(AtomicBool::new(false));
+        let relay_routes = old_relay_routes.clone();
         let request_started = Arc::new(Notify::new());
         let request_notify = request_started.clone();
         let hold = Arc::new(AtomicBool::new(false));
@@ -101,6 +104,7 @@ impl Fixture {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let acceptor = acceptor.clone();
+                let relay_routes = relay_routes.clone();
                 let observed = observed.clone();
                 let starts = request_starts.clone();
                 let delay_ms = delay_ms.clone();
@@ -129,10 +133,24 @@ impl Fixture {
                             }
                         }
                     }
-                    ledger
-                        .lock()
-                        .unwrap()
-                        .push(String::from_utf8(request).unwrap());
+                    let request = String::from_utf8(request).unwrap();
+                    let request_line = request.lines().next().unwrap_or_default();
+                    let old_hub_status = if relay_routes.load(Ordering::SeqCst)
+                        && request_line.starts_with("POST /fed/v2/observe/")
+                    {
+                        if request_line.starts_with("POST /fed/v2/observe/texts/relay/") {
+                            Some("404 Not Found")
+                        } else if request_line.starts_with("POST /fed/v2/observe/relay/")
+                            && request_line.contains("/texts ")
+                        {
+                            Some("400 Bad Request")
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    ledger.lock().unwrap().push(request);
                     let delay = delay_ms.swap(0, Ordering::SeqCst);
                     if delay > 0 {
                         tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -143,7 +161,9 @@ impl Fixture {
                     while hold.load(Ordering::SeqCst) {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    let response = {
+                    let response = if let Some(status) = old_hub_status {
+                        response_bytes(status, "", &[])
+                    } else {
                         let mut reply = reply.lock().unwrap();
                         if reply.len() > 1 {
                             reply.pop_front().unwrap()
@@ -171,6 +191,7 @@ impl Fixture {
             task,
             requests,
             reply,
+            old_relay_routes,
             request_started,
             hold,
             ledger,
@@ -180,6 +201,11 @@ impl Fixture {
             pre_start_delay_ms,
         }
     }
+    pub(crate) fn use_old_relay_routes(&mut self) {
+        use_relay(self);
+        self.old_relay_routes.store(true, Ordering::SeqCst);
+    }
+
     pub(crate) fn set_response(&self, status: &str, headers: &str, body: &[u8]) {
         self.set_responses(&[(status, headers, body)]);
     }

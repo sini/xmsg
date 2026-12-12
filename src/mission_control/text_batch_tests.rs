@@ -422,6 +422,47 @@ async fn cold_page_one_request_per_origin_and_offline_origin_delays_only_its_row
 }
 
 #[tokio::test]
+async fn old_hub_reports_unsupported_and_preserves_single_reads() {
+    use crate::observe_collector_net::{tests::Fixture, Client};
+
+    let mut old = Fixture::new().await;
+    old.use_old_relay_routes();
+    let node = old.config["sources"][0]["node"].as_str().unwrap();
+    old.set_response(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        &serde_json::to_vec(&json!({
+            "v": 2, "node": node, "message_id": "m-old", "body": {
+                "created_at": 1, "text": "old node text", "truncated": false
+            }
+        }))
+        .unwrap(),
+    );
+    let client = Arc::new(Client::new(&old.load().unwrap()).unwrap());
+    let h = harness(&[node], client).await;
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+
+    let batch_rows = read_batch(&mut socket, 2, &[(node, "m-old", None)]).await;
+    assert_eq!(batch_rows[0]["code"], "unsupported", "{batch_rows:?}");
+    assert_eq!(old.requests.load(Ordering::SeqCst), 1);
+    let again = read_batch(&mut socket, 3, &[(node, "m-old", None)]).await;
+    assert_eq!(again[0]["code"], "unsupported", "{again:?}");
+    assert_eq!(old.requests.load(Ordering::SeqCst), 1);
+
+    send(
+        &mut socket,
+        json!({"v":1,"type":"message_body","id":4,"node":node,"message_id":"m-old"}),
+    )
+    .await;
+    let single = next(&mut socket).await;
+    assert_eq!(single["body"]["text"], "old node text", "{single}");
+    let ledger = old.ledger.lock().unwrap();
+    assert_eq!(ledger.len(), 2);
+    assert!(ledger[0].starts_with(&format!("POST /fed/v2/observe/texts/relay/{node} ")));
+    assert!(ledger[1].starts_with(&format!("GET /fed/v2/observe/relay/{node}/message?")));
+}
+
+#[tokio::test]
 async fn node_rate_limit_stays_rate_limited_for_batch_and_legacy_reads() {
     let live = crate::observe_collector_net::tests::Fixture::new().await;
     let node = live.config["sources"][0]["node"].as_str().unwrap();
