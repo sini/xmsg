@@ -512,6 +512,11 @@ individual replies over 16 KiB and capping responses at 192 KiB, auditing every
 request on both ends without logging text, and never storing reply text in the
 collector database.
 
+When batched text reads arrive, a reachable older node may report that it
+cannot batch. In **Conversations** and the preview, **Load text** then reads
+just the selected message or reply. Text that has expired or was denied is
+unavailable.
+
 ### On-demand message text
 
 Message exchanges in **Channel** offer **Show message**, and **Conversations** shows the text

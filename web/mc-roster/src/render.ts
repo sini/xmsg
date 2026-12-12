@@ -167,6 +167,7 @@ export interface RenderCallbacks {
   };
   onLoadHistory?: () => void;
   onLoadTranscript?: (node: string, messageId: string, after?: number) => void;
+  onContinueText?: (node: string, messageId: string, seq?: number) => void;
   onLoadMessageBody?: (node: string, messageId: string) => void;
   sendState?: (agent: Agent) => SendView | undefined;
   onSend?: (agent: Agent, text: string) => void;
@@ -619,6 +620,7 @@ export class RosterRenderer {
       rerender: () => this.render(store, Date.now(), this.latest ?? cb),
       onLoadMessageBody: cb.onLoadMessageBody,
       onLoadTranscript: cb.onLoadTranscript,
+      onContinueText: cb.onContinueText,
       renderAgentDetail: (agent) => this.renderAgentDetail(store, agent, serverNow, cb),
       canSend: store.capabilities.includes("send"),
       sendState: cb.sendState,

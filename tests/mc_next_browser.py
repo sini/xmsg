@@ -180,6 +180,11 @@ BODIES["m-legacy"] = LEGACY_TEXT
 REPLIES = {f"m-{i}": reply_text(i) for i in range(PAIRS)}
 
 
+def version_replies(mid):
+    return [{"seq": seq, "message_id": mid, "created_at": NOW, "replier_session_id": "s-build",
+             "text": name, "truncated": False} for seq, name in [(3, "Wrong reply"), (2, "Selected reply")]]
+
+
 class Fixture:
     def __init__(self, assets: Path, roster: Path = REPO / "assets/mc-roster"):
         self.assets = assets
@@ -202,6 +207,7 @@ class Fixture:
         self.replaced = False       # the lead session was replaced by LEAD2 (same label)
         self.refuse_upgrade = False
         self.box_stale = False
+        self.reachable_laptop = False
         self.delay = {}             # message_id -> seconds before its body answer
         self.deny = False           # every node now denies body and reply reads
         self.rate_limit_once = set()  # message_ids whose first body read is refused rate_limited
@@ -281,6 +287,7 @@ class Fixture:
             self.send(prepared)
 
     def nodes(self):
+        reachable_laptop = self.reachable_laptop
         lead = LEAD2 if self.replaced else LEAD
         return [
             {"node": WS1, "status": "healthy", "delivery": "live", "last_source_at": NOW_MS - 2000,
@@ -299,7 +306,9 @@ class Fixture:
                  endpoint(BUILD, BOX, "codex", "nix-builder", self.activity.get(BUILD, act("working", NOW - 20, self.rev))),
                  endpoint(AUDIT, BOX, "claude", "ops-audit", act("idle", NOW - 120)),
              ]},
-            {"node": LAP, "status": "stale", "delivery": "delayed", "last_source_at": NOW_MS - 2_400_000,
+            {"node": LAP, "status": "healthy" if reachable_laptop else "stale",
+             "delivery": "live" if reachable_laptop else "delayed",
+             "last_source_at": NOW_MS - (2000 if reachable_laptop else 2_400_000),
              "history_hidden": False, "activity_authority": "complete", "endpoints_truncated": False,
              "exchanges": [], "source_gaps": [], "endpoints": [
                  endpoint(TRAVEL, LAP, "claude", "travel-notes", self.activity.get(TRAVEL, act("idle", NOW - 2400))),
@@ -440,7 +449,13 @@ class Fixture:
                 out = {"v": 1, "type": "text_item", "re": msg["id"], "node": item["node"], "message_id": mid}
                 if seq is not None:
                     out["seq"] = seq
-                if mid == "m-mixed" and seq is not None:
+                if mid == "m-version-relay":
+                    out["reply"] = version_replies(mid)[-1]
+                elif mid == "m-version-expired":
+                    out["reply"] = None
+                elif mid.startswith("m-version-"):
+                    out["code"] = "unsupported"
+                elif mid == "m-mixed" and seq is not None:
                     if seq == 1:
                         out["code"] = "unavailable"
                     else:
@@ -461,6 +476,15 @@ class Fixture:
             ws_send_text(conn, json.dumps({"v": 1, "type": "text_batch_done", "re": msg["id"]}))
         elif t == "transcript":
             mid = msg["message_id"]
+            if mid.startswith("m-version-"):
+                out = {"v": 1, "re": msg["id"]}
+                if mid == "m-version-denied":
+                    out.update(type="error", code="not_found_or_denied", fatal=False)
+                else:
+                    out.update(type="transcript", node=msg["node"], message_id=mid, has_more=False,
+                               replies=version_replies(mid))
+                ws_send_text(conn, json.dumps(out))
+                return
             if self.deny:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
                                                "code": "not_found_or_denied", "fatal": False}))
@@ -696,6 +720,50 @@ def cell_text_batch(run):
         assert len(batches) == 2, f"{len(batches)} text_batch requests: {[len(f['items']) for f in batches]}"
         assert batches[1]["items"] == [{"node": BOX, "message_id": f"m-{PAIRS - 2}", "seq": 1}], batches[1]["items"]
         assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def assert_mixed_version_rows(page, fx, before, row, direct_mid):
+    expect(row("relay")).to_contain_text("Selected reply")
+    expect(row("old")).to_contain_text("does not support batched text")
+    expect(row("expired")).to_be_visible()
+    expect(row("expired").get_by_role("button", name="Load text")).to_have_count(0)
+    batches = [item for f in fx.frames[before:] if f.get("type") == "text_batch" for item in f["items"]]
+    assert any(i["node"] == WS1 and i["message_id"] == direct_mid and "seq" not in i for i in batches), batches
+    assert {"node": BOX, "message_id": "m-version-relay", "seq": 2} in batches
+    def legacy():
+        return [{k: v for k, v in f.items() if k not in ("v", "id")} for f in fx.frames[before:]
+                if f.get("type") in ("message_body", "transcript")]
+    assert not legacy(), legacy()
+    row("old").get_by_role("button", name="Load text").click()
+    expect(row("old")).to_contain_text("Selected reply")
+    expect(row("old")).not_to_contain_text("Wrong reply")
+    row("denied").get_by_role("button", name="Load text").click()
+    expect(row("denied").get_by_role("button", name="Load text")).to_have_count(0)
+    page.wait_for_timeout(200)
+    expect(row("denied").get_by_role("button", name="Load text")).to_have_count(0)
+    assert legacy() == [{"type": "transcript", "node": LAP, "message_id": f"m-version-{name}", "after": 1}
+                        for name in ("old", "denied")], legacy()
+
+
+def cell_text_mixed_versions(run):
+    run.fx.batch = True
+    run.fx.reachable_laptop = True
+    run.fx.extra_history = [{"kind": "exchange", "node": BOX if name == "relay" else LAP, "event": event(
+        910 + i, NOW - 8 + i, "reply_recorded", BUILD if name == "relay" else TRAVEL, LEAD, "m-version-" + name,
+        "retained_at_capture", reply_id=2, outcome="pushed")}
+        for i, name in enumerate(("relay", "old", "denied", "expired"))]
+    before = len(run.fx.frames)
+    context, page = open_lead(run)
+    try:
+        def row(name):
+            if name == "expired":
+                return page.locator("[data-fold='fold:history:msg:m-version-expired:2']")
+            if name == "denied" and not page.locator("[data-item='msg:m-version-denied:2']").count():
+                return page.locator("[data-fold='fold:history:msg:m-version-denied:2']")
+            return page.locator(f"[data-item='msg:m-version-{name}:2']")
+        assert_mixed_version_rows(page, run.fx, before, row, f"m-{PAIRS - 1}")
     finally:
         context.close()
 
@@ -2017,6 +2085,7 @@ CELLS = {
     "rate-limited": cell_rate_limited,
     "text-batch": cell_text_batch,
     "text-mixed-seqs": cell_text_mixed_sequences,
+    "text-mixed-versions": cell_text_mixed_versions,
     "drag-select": cell_drag_select,
     "draft-focus": cell_draft_focus,
     "scroll-stable": cell_scroll_stable,
@@ -2089,6 +2158,9 @@ def build_edits(cell):
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ('legacy-auto-fallback', 'text-mixed-versions', 'model.ts', '    if (t.error === "unsupported") return { kind: "unsupported", job: { ...job, legacy: true } };', '    if (t.error === "unsupported") return { kind: "pending", job: { ...job, legacy: true } };'),
+    ('legacy-retry-denied', 'text-mixed-versions', '../../mc-roster/src/projection.ts', '    if (msg.type === "error") item.code = msg.code;', '    if (msg.type === "error") item.code = "unsupported";'),
+    ('legacy-wrong-reply', 'text-mixed-versions', '../../mc-roster/src/projection.ts', 'item.reply = msg.replies.find((reply) => reply.message_id === messageId && reply.seq === seq);', 'item.reply = msg.replies.length ? { ...msg.replies[0], seq } : undefined;'),
     ("trust-not-recorded", "bodies", "model.ts",
      '  if (!access.body) return { kind: "none", why: "this sign-in has no message_body grant" };',
      '  if (!access.body || row.available === "not_recorded") return { kind: "none", why: "not recorded" };'),

@@ -53,7 +53,7 @@ def endpoint(eid, node, harness, label, activity, context=None):
     return {"descriptor": d, "activity": activity}
 
 
-def nodes():
+def nodes(reachable_laptop=False):
     return [
         {"node": WS1, "status": "healthy", "delivery": "live", "last_source_at": NOW_MS - 2000,
          "history_hidden": False, "activity_authority": "complete", "endpoints_truncated": False,
@@ -69,7 +69,9 @@ def nodes():
              endpoint(BUILD, BOX, "codex", "nix-config-b5", act("working", NOW - 20, reason="background")),
              endpoint(OPS, BOX, "claude", "fleet-ops-e2", act("blocked", NOW - 120, block="permission")),
          ]},
-        {"node": LAP, "status": "stale", "delivery": "delayed", "last_source_at": NOW_MS - 2_400_000,
+        {"node": LAP, "status": "healthy" if reachable_laptop else "stale",
+             "delivery": "live" if reachable_laptop else "delayed",
+             "last_source_at": NOW_MS - (2000 if reachable_laptop else 2_400_000),
          "history_hidden": False, "activity_authority": "complete", "endpoints_truncated": False,
          "exchanges": [], "source_gaps": [], "endpoints": [
              endpoint(TRAVEL, LAP, "claude", "travel-notes-f9", act("idle", NOW - 2400)),
@@ -123,6 +125,11 @@ def body_text(mid):
             "m-anon": "Check the release checklist."}.get(mid) or (f"Synthetic text {mid}." if mid.startswith(("m-x", "m-down")) else None)
 
 
+def version_replies(mid):
+    return [{"seq": seq, "message_id": mid, "created_at": NOW, "replier_session_id": "build-session",
+             "text": name, "truncated": False} for seq, name in [(3, "Wrong reply"), (2, "Selected reply")]]
+
+
 class Fixture:
     def __init__(self, assets: Path):
         self.assets = assets
@@ -139,6 +146,7 @@ class Fixture:
         self.body_caps = True
         # True: the hello offers `text_batch`, and a page of rows is read in one request.
         self.batch_caps = False
+        self.reachable_laptop = False
         self.prepared = {}
         # Text reads: extra history rows, held answers, a code to answer instead, and one rate limit per id.
         self.extra_history = []
@@ -162,6 +170,15 @@ class Fixture:
 
     def answer_text(self, conn, msg):
         mid = msg["message_id"]
+        if mid.startswith("m-version-"):
+            out = {"v": 1, "re": msg["id"]}
+            if mid == "m-version-denied":
+                out.update(type="error", code="not_found_or_denied", fatal=False)
+            else:
+                out.update(type="transcript", node=msg["node"], message_id=mid, has_more=False,
+                           replies=version_replies(mid))
+            ws_send_text(conn, json.dumps(out))
+            return
         if mid in self.rate_limit_once or mid in self.text_errors:
             code = "rate_limited" if mid in self.rate_limit_once else self.text_errors[mid]
             self.rate_limit_once.discard(mid)
@@ -185,7 +202,13 @@ class Fixture:
             out = {"v": 1, "type": "text_item", "re": msg["id"], "node": item["node"], "message_id": mid}
             if seq is not None:
                 out["seq"] = seq
-            if mid == "m-mixed" and seq is not None:
+            if mid == "m-version-relay":
+                out["reply"] = version_replies(mid)[-1]
+            elif mid == "m-version-expired":
+                out["reply"] = None
+            elif mid.startswith("m-version-"):
+                out["code"] = "unsupported"
+            elif mid == "m-mixed" and seq is not None:
                 if seq == 1:
                     out["code"] = "unavailable"
                 else:
@@ -306,7 +329,7 @@ class Fixture:
             snap = {"v": 1, "type": "snapshot", "sub": msg["sub"], "part": 0, "final": True, "stream_epoch": "e1",
                     "cursor": f"{msg['sub']}_c1", "server_at": NOW_MS + 100, "truncated": False, "nodes": []}
             if kind == "fleet":
-                snap["nodes"] = nodes()
+                snap["nodes"] = nodes(self.reachable_laptop)
             elif kind == "node":
                 snap["nodes"] = [n for n in nodes() if n["node"] == msg["scope"]["node"]]
             elif kind == "attention":
@@ -1234,6 +1257,50 @@ def cell_text_batch(browser, origin, fx):
         context.close()
 
 
+def assert_mixed_version_rows(page, fx, before, row, direct_mid):
+    expect(row("relay")).to_contain_text("Selected reply")
+    expect(row("old")).to_contain_text("does not support batched text")
+    expect(row("expired")).to_be_visible()
+    expect(row("expired").get_by_role("button", name="Load text")).to_have_count(0)
+    batches = [item for f in fx.frames[before:] if f.get("type") == "text_batch" for item in f["items"]]
+    assert any(i["node"] == WS1 and i["message_id"] == direct_mid and "seq" not in i for i in batches), batches
+    assert {"node": BOX, "message_id": "m-version-relay", "seq": 2} in batches
+    def legacy():
+        return [{k: v for k, v in f.items() if k not in ("v", "id")} for f in fx.frames[before:]
+                if f.get("type") in ("message_body", "transcript")]
+    assert not legacy(), legacy()
+    row("old").get_by_role("button", name="Load text").click()
+    expect(row("old")).to_contain_text("Selected reply")
+    expect(row("old")).not_to_contain_text("Wrong reply")
+    row("denied").get_by_role("button", name="Load text").click()
+    expect(row("denied").get_by_role("button", name="Load text")).to_have_count(0)
+    page.wait_for_timeout(200)
+    expect(row("denied").get_by_role("button", name="Load text")).to_have_count(0)
+    assert legacy() == [{"type": "transcript", "node": LAP, "message_id": f"m-version-{name}", "after": 1}
+                        for name in ("old", "denied")], legacy()
+
+
+def cell_text_mixed_versions(browser, origin, fx):
+    fx.batch_caps = True
+    fx.reachable_laptop = True
+    fx.extra_history = [(BOX if name == "relay" else LAP, event(910 + i, NOW - 8 + i, "reply_recorded",
+                         BUILD if name == "relay" else TRAVEL, ORCH,
+                         "m-version-" + name, "retained_at_capture", thread_id="t-fed", reply_id=2,
+                         outcome="pushed")) for i, name in enumerate(("relay", "old", "denied", "expired"))]
+    before = len(fx.frames)
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed",
+                              viewport={"width": 1440, "height": 2400})
+    try:
+        def row(name):
+            return page.locator(f"[data-message='msg:m-version-{name}:2']")
+        assert_mixed_version_rows(page, fx, before, row, "m-fed")
+    finally:
+        context.close()
+        fx.batch_caps = False
+        fx.reachable_laptop = False
+        fx.reset_text()
+
+
 def cell_text_mixed_sequences(browser, origin, fx):
     fx.batch_caps = True
     def reply(seq):
@@ -1495,6 +1562,7 @@ CELLS = [
     ("text: loaded text keeps its place and the selection across re-renders", cell_text_selection),
     ("text: text_batch reads a page in one request, each reply by its seq", cell_text_batch),
     ("text: mixed reply results leave a later sequence readable", cell_text_mixed_sequences),
+    ("text: legacy reads require a click on the exact row", cell_text_mixed_versions),
     ("text: without the capabilities, none is offered", cell_text_withheld),
     ("text: a viewer is offered none", cell_text_viewer),
     ("stable: agent rows keep their nodes across five ticks", cell_stable_rows),
@@ -1512,6 +1580,9 @@ REPO = Path(__file__).resolve().parent.parent
 
 # (mutant, cell it must fail, file relative to web/mc-roster/src, exact text, replacement)
 MUTANTS = [
+    ('legacy-auto-fallback', 'text: legacy reads require a click on the exact row', 'conversations.ts', '      line.append(" ", btn);', '      line.append(" ", btn);\n      if (st?.error === "unsupported") queueMicrotask(retry);'),
+    ('legacy-retry-denied', 'text: legacy reads require a click on the exact row', 'projection.ts', '    if (msg.type === "error") item.code = msg.code;', '    if (msg.type === "error") item.code = "unsupported";'),
+    ('legacy-wrong-reply', 'text: legacy reads require a click on the exact row', 'projection.ts', 'item.reply = msg.replies.find((reply) => reply.message_id === messageId && reply.seq === seq);', 'item.reply = msg.replies.length ? { ...msg.replies[0], seq } : undefined;'),
     ("click-to-load", "text: an owner sees a send's text and a reply's text without a click", "conversations.ts",
      "      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId, ...(seq !== undefined ? { textSeq: String(seq) } : {}) });\n", ""),
     ("no-concurrency-cap", "text: at most three reads in flight, newest on screen first", "main.ts",

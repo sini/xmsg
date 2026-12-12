@@ -13,7 +13,7 @@
  */
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
 import type { HarnessPage, ServerMessage, TextItem } from "../../mc-roster/src/protocol.ts";
-import { exactReplyKey, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
+import { exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
 import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey } from "./model.ts";
@@ -73,6 +73,7 @@ export interface FetchJob {
   node: string;
   messageId: string;
   after?: number;
+  legacy?: boolean;
   /** A reply's exact seq: read alone through `text_batch`. */
   seq?: number;
 }
@@ -169,7 +170,7 @@ export class Client {
 
   /** Ask for a row's text. Newest asks go first: they are what the reader is looking at. */
   want(job: FetchJob): void {
-    if (this.viewer) return;
+    if (this.viewer || (job.legacy && this.store.legacyTextState(job)?.error !== "unsupported")) return;
     const key = jobKey(job);
     if ((this.inFlight && jobKey(this.inFlight.job) === key) || this.batch?.jobs.has(key)) return;
     this.queue = [job, ...this.queue.filter((j) => jobKey(j) !== key)];
@@ -194,7 +195,15 @@ export class Client {
     const id = this.nextId++;
     this.inFlight = { id, job, epoch: this.epoch };
     const key = transcriptKey(job.node, job.messageId);
-    if (job.kind === "body") {
+    if (job.legacy) {
+      if (this.store.legacyTextState(job)?.error === "unsupported") {
+        this.store.startLegacyText(job);
+        this.send(legacyTextRequest(id, job));
+      } else {
+        this.inFlight = null;
+        this.pump();
+      }
+    } else if (job.kind === "body") {
       this.store.messageBodies.set(key, { loading: true });
       this.send({ v: 1, type: "message_body", id, node: job.node, message_id: job.messageId });
     } else {
@@ -212,7 +221,7 @@ export class Client {
     let bytes = 64;
     const rest: FetchJob[] = [];
     for (const job of this.queue) {
-      const batchable = job.kind === "body" || job.seq !== undefined;
+      const batchable = !job.legacy && (job.kind === "body" || job.seq !== undefined);
       const item = job.seq === undefined ? { node: job.node, message_id: job.messageId }
         : { node: job.node, message_id: job.messageId, seq: job.seq };
       const size = JSON.stringify(item).length + 1;
@@ -295,7 +304,9 @@ export class Client {
     this.inFlight = null;
     if (f.epoch !== this.epoch) return true;
     const key = transcriptKey(f.job.node, f.job.messageId);
-    if (msg.type === "error") {
+    if (f.job.legacy) {
+      this.store.settleLegacyText(f.job, msg);
+    } else if (msg.type === "error") {
       if (msg.code === "rate_limited") {
         this.backoffUntil = Date.now() + RATE_BACKOFF_MS;
         if (f.job.kind === "body") this.store.messageBodies.delete(key);

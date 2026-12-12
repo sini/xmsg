@@ -14,6 +14,20 @@ import type {
   TranscriptReply,
 } from "./protocol.ts";
 
+export interface LegacyTextTarget {
+  node: string;
+  messageId: string;
+  seq?: number;
+}
+
+export function legacyTextRequest(id: number, { node, messageId, seq }: LegacyTextTarget) {
+  const target = { v: 1, id, node, message_id: messageId };
+  return seq === undefined ? { ...target, type: "message_body" }
+    : { ...target, type: "transcript", after: seq - 1 };
+}
+
+export type LegacyTextAnswer = Extract<ServerMessage, { type: "message_body" | "transcript" | "error" }>;
+
 export type ScopeKind = "fleet" | "attention" | "node" | "executor";
 
 /** Rows kept per live view; older rows fall off the top. */
@@ -287,6 +301,26 @@ export class RosterStore {
     this.transcripts.clear();
     this.exactReplies.clear();
     this.live = null;
+  }
+
+  legacyTextState({ node, messageId, seq }: LegacyTextTarget) {
+    return seq === undefined ? this.messageBodies.get(transcriptKey(node, messageId))
+      : this.exactReplies.get(exactReplyKey(node, messageId, seq));
+  }
+
+  startLegacyText({ node, messageId, seq }: LegacyTextTarget): void {
+    if (seq === undefined) this.messageBodies.set(transcriptKey(node, messageId), { loading: true });
+    else this.exactReplies.set(exactReplyKey(node, messageId, seq), { loading: true });
+  }
+
+  settleLegacyText({ node, messageId, seq }: LegacyTextTarget, msg: LegacyTextAnswer): void {
+    const item: TextItem = { v: 1, type: "text_item", re: msg.re ?? 0, node, message_id: messageId, seq };
+    if (msg.type === "error") item.code = msg.code;
+    else if (msg.node !== node || msg.message_id !== messageId) item.code = "not_found_or_denied";
+    else if (seq === undefined && msg.type === "message_body") item.body = msg.body;
+    else if (seq !== undefined && msg.type === "transcript") item.reply = msg.replies.find((reply) => reply.message_id === messageId && reply.seq === seq);
+    else item.code = "not_found_or_denied";
+    this.applyTextItem(item);
   }
 
   applyTextItem(msg: TextItem): void {

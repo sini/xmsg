@@ -2,7 +2,8 @@ import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
-import { CLIENT_DEFAULTS, exactReplyKey, RosterStore, transcriptKey } from "./projection.ts";
+import type { LegacyTextTarget } from "./projection.ts";
+import { CLIENT_DEFAULTS, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
 import type { ExecutorSessionRow, HarnessPage, ServerMessage, TextItem } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
@@ -62,6 +63,7 @@ class MissionControlClient {
   private routeHash = "";
   private readonly executorSubs = new Map<string, string>();
   private readonly pendingSubscriptions = new Map<number, string>();
+  private readonly pendingLegacyText = new Map<number, LegacyTextTarget>();
   private readonly pendingTranscripts = new Map<number, string>();
   private readonly pendingMessageBodies = new Map<number, string>();
   private textBackoffUntil = 0;
@@ -339,6 +341,16 @@ class MissionControlClient {
       onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
       onLoadMessageBody: (node, messageId) => this.requestMessageBody(node, messageId),
       onContinueText: (node, messageId, seq) => {
+        const target = { node, messageId, seq };
+        if (this.store.legacyTextState(target)?.error === "unsupported") {
+          if (this.viewer || this.textHalted || !this.store.wsOpen) return;
+          const id = this.nextId++;
+          this.pendingLegacyText.set(id, target);
+          this.store.startLegacyText(target);
+          this.sendJson(legacyTextRequest(id, target));
+          this.renderNow();
+          return;
+        }
         if (seq === undefined) this.store.messageBodies.delete(transcriptKey(node, messageId));
         else this.store.exactReplies.delete(exactReplyKey(node, messageId, seq));
         this.renderNow();
@@ -372,7 +384,7 @@ class MissionControlClient {
       return;
     }
     for (const e of order) {
-      if (this.pendingMessageBodies.size + this.pendingTranscripts.size >= TEXT_IN_FLIGHT) return;
+      if (this.pendingMessageBodies.size + this.pendingTranscripts.size + this.pendingLegacyText.size >= TEXT_IN_FLIGHT) return;
       const { textWant, textNode, textMessage } = e.dataset;
       if (!textNode || !textMessage) continue;
       if (textWant === "body") this.requestMessageBody(textNode, textMessage, false);
@@ -597,6 +609,7 @@ class MissionControlClient {
     this.store.clearGrantScoped();
     this.textHalted = true;
     this.pendingMessageBodies.clear();
+    this.pendingLegacyText.clear();
     this.pendingTranscripts.clear();
     this.textBatch = null;
     this.harnessView = null;
@@ -1323,6 +1336,13 @@ class MissionControlClient {
             this.renderNow();
             return;
           }
+        } else if ((msg.type === "transcript" || msg.type === "message_body" || msg.type === "error")
+            && msg.re !== undefined && this.pendingLegacyText.has(msg.re)) {
+          const target = this.pendingLegacyText.get(msg.re)!;
+          this.pendingLegacyText.delete(msg.re);
+          this.store.settleLegacyText(target, msg);
+          this.renderNow();
+          return;
         } else if (msg.type === "transcript") {
           // A read abandoned by an authority drop (or never made) is not rendered.
           if (!this.pendingTranscripts.delete(msg.re)) return;
@@ -1389,6 +1409,7 @@ class MissionControlClient {
         if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") {
           // The store dropped the text read under the old scope; reads in flight are abandoned with it.
           this.pendingMessageBodies.clear();
+          this.pendingLegacyText.clear();
           this.pendingTranscripts.clear();
           this.textBatch = null;
         }
@@ -1432,6 +1453,7 @@ class MissionControlClient {
       for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
       this.executorSubs.clear();
       this.pendingSubscriptions.clear();
+      this.pendingLegacyText.clear();
       this.pendingTranscripts.clear();
       this.pendingMessageBodies.clear();
       this.store.executors.clear();
