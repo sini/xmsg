@@ -5337,6 +5337,11 @@ async fn test_routed_list_refused_under_a_principals_filter() {
         ..TRIO
     })
     .await;
+    let first_poll = leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=0&routed_list=1", None).await;
+    assert!(
+        first_poll.is_null(),
+        "expected an empty first poll: {first_poll}"
+    );
     let denied = list_on(&trio.origin, Some(&trio.leaf_node)).await;
     let status = node_status(&denied, &trio.leaf_node);
     assert!(
