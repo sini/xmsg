@@ -1643,7 +1643,7 @@ test("recipient copies merge with the verified sender and stop at a new incarnat
   const activity = { state: "idle", state_epoch: epoch, incarnation: 1, revision: 1, changed_at: 1, fresh_at: 1 };
   store.nodes.set("receiver", {
     status: "healthy",
-    endpoints: [{ descriptor: { id: receipt.recipient }, activity, activity_stale: false }],
+    endpoints: [{ descriptor: { id: receipt.recipient, state: "registered" }, activity, activity_stale: false }],
   });
   const item = (node, sequence, fields) => ({
     kind: "exchange", node,
@@ -1710,6 +1710,14 @@ test("recipient copies merge with the verified sender and stop at a new incarnat
       assert.equal(preview().text, "independent sender text");
       assert.equal(roster().text, "independent sender text");
     }
+    activity.incarnation = 1;
+    receive.endpoints[0].descriptor.state = "released";
+    assert.equal(preview().text, "independent sender text");
+    assert.equal(roster().text, "independent sender text");
+    wire("receiver", "released recipient text", { receipt });
+    assert.equal(store.messageBodies.has(bodyTextKey("receiver", "one", receipt)), false);
+    receive.endpoints[0].descriptor.state = "registered";
+    activity.incarnation = 2;
     wire("gateway", undefined, { code: "not_found_or_denied" });
     assert.equal(preview().kind, "none");
     assert.doesNotMatch(roster().text, /sender text|recipient text/);
