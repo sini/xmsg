@@ -56,6 +56,70 @@ export function listConversations(store: RosterStore): Conversation[] {
   });
 }
 
+/** A session with a reading this recent (seconds, server time) counts as recently active. */
+export const RECENT_SECS = 3600;
+
+/** The latest server time (seconds) anything reported this session: activity, registration or a message. */
+export function lastActivity(store: RosterStore, c: Conversation): number {
+  let at = Math.max(c.entry.activity?.changed_at ?? 0, c.entry.descriptor.activity?.changed_at ?? 0,
+    c.entry.descriptor.source_at ?? 0);
+  for (const row of store.channelRows) {
+    if (row.rowKind === "message" && (row.from === c.id || row.to === c.id)) at = Math.max(at, row.latest_at);
+  }
+  return at;
+}
+
+/**
+ * Active: running, a live registration, or recently active. Ended, lost, stale and unreachable
+ * sessions (all read "offline") are not, however recent.
+ */
+export function isActive(c: Conversation, lastAt: number, nowSecs: number): boolean {
+  const s = c.status.status;
+  if (s === "offline") return false;
+  return s === "running" || s === "background" || s === "needs_human" ||
+    c.entry.descriptor.state === "registered" || nowSecs - lastAt <= RECENT_SECS;
+}
+
+/** True when an attention item names this session (any kind): it stays in view. */
+export function hasAttention(store: RosterStore, c: { node: string; id: string }): boolean {
+  for (const a of store.attention.values()) if (a.node === c.node && a.endpoint === c.id) return true;
+  return false;
+}
+
+/**
+ * The picker's two groups: active (and any `pinned` session) first, then everything else. Each is
+ * ordered by most recent activity.
+ */
+export function pickerGroups(store: RosterStore, conversations: Conversation[], pinned: Set<string>, nowSecs: number):
+  { active: Conversation[]; inactive: Conversation[] } {
+  const last = new Map(conversations.map((c) => [c.key, lastActivity(store, c)]));
+  const byRecent = (a: Conversation, b: Conversation) => last.get(b.key)! - last.get(a.key)! || a.name.localeCompare(b.name);
+  const active: Conversation[] = [];
+  const inactive: Conversation[] = [];
+  for (const c of conversations) (pinned.has(c.key) || isActive(c, last.get(c.key)!, nowSecs) ? active : inactive).push(c);
+  return { active: active.sort(byRecent), inactive: inactive.sort(byRecent) };
+}
+
+const UUID = /^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$/;
+
+/**
+ * The `harness_transcript` target for a session, or why it has none. Mirrors what the server
+ * serves (and the current view asks for): a registered Codex, Claude or agy instance on a healthy node.
+ */
+export function harnessTarget(client: Client, c: Conversation): { node: string; session: string } | string {
+  if (client.viewer) return "Observers do not receive harness transcripts.";
+  if (!client.has("harness_transcript")) return "This sign-in has no harness transcript grant.";
+  const d = c.entry.descriptor;
+  const session = d.id.endsWith(`@${c.node}`) ? d.id.slice(0, -(c.node.length + 1)) : "";
+  if (d.kind !== "instance" || !["codex", "claude", "agy"].includes(d.harness) || !UUID.test(session)) {
+    return "Harness transcripts are read from Codex, Claude and agy sessions only.";
+  }
+  if (d.state !== "registered" || client.store.nodes.get(c.node)?.status !== "healthy") {
+    return "Harness transcripts are read only while the session is registered and its host is reachable.";
+  }
+  return { node: c.node, session };
+}
+
 export function rowsFor(store: RosterStore, id: string): ChannelMessageRow[] {
   const rows: ChannelMessageRow[] = [];
   for (const row of store.channelRows) {
@@ -101,8 +165,9 @@ export interface Access {
 }
 
 /**
- * The text of one row, or why there is none. A send's `available` label is not trusted: nodes label
- * captured sends `not_recorded`, so the body is always asked for, and only the answer decides.
+ * The text of one row, or why there is none. A send's `available` label does not decide whether to
+ * ask: nodes built before the label was set labelled captured sends `not_recorded`, so the body is
+ * always asked for. Server answers come back as `body:` / `reply:` codes that plainWhy turns into words.
  */
 export function rowText(store: RosterStore, row: ChannelMessageRow, access: Access): RowText {
   if (access.viewer) return { kind: "none", why: "observers do not receive message text" };
@@ -117,7 +182,7 @@ export function rowText(store: RosterStore, row: ChannelMessageRow, access: Acce
     const reply = t.replies?.find((r) => r.seq === row.reply_id);
     if (reply) return { kind: "text", text: reply.text, truncated: reply.truncated };
     if (t.loading) return { kind: "pending", job };
-    if (t.error) return { kind: "none", why: `reply text unavailable (${t.error})` };
+    if (t.error) return { kind: "none", why: `reply:${t.error}` };
     if (t.hasMore && t.replies?.length) return { kind: "pending", job: { ...job, after: t.replies[t.replies.length - 1].seq } };
     return { kind: "none", why: "reply text purged or not retained at its node" };
   }
@@ -128,8 +193,9 @@ export function rowText(store: RosterStore, row: ChannelMessageRow, access: Acce
   const b = store.messageBodies.get(transcriptKey(node, row.message_id));
   const job: FetchJob = { kind: "body", node, messageId: row.message_id };
   if (!b || b.loading) return { kind: "pending", job };
-  if (b.error) return { kind: "none", why: `text unavailable (${b.error})` };
-  if (!b.body) return { kind: "none", why: "text not recorded, or purged at its node" };
+  if (b.error) return { kind: "none", why: `body:${b.error}` };
+  // The node captures text (a node that does not refuses the read) but holds none for this message.
+  if (!b.body) return { kind: "none", why: row.available === "retained_at_capture" ? "body:purged" : "body:not_recorded" };
   return { kind: "text", text: b.body.text, truncated: b.body.truncated };
 }
 
