@@ -2070,7 +2070,7 @@ MUTANTS = [
      "  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); }, []);",
      "  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); client.epoch++; }, []);"),
     ("no-fold", "grant-denied", "app.tsx",
-     '    if (run.some((r) => r.text.kind === "pending")) {', '    if (true) {'),
+     '    if (!run.some((r) => r.text.kind === "none")) {', '    if (true) {'),
     ("fold-split-on-pending", "availability-words-delayed-read", "app.tsx",
      '    if (text.kind === "text") {', '    if (text.kind !== "none") {'),
     ("lost-contact-hidden", "lost-contact", "app.tsx",

@@ -180,27 +180,24 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
 /** "history": read-only rows at the address that no generation binding ties to this conversation. */
 type Scope = "history" | "bound";
 
+type FoldRowEntry = { row: ChannelMessageRow; text: Extract<RowText, { kind: "none" | "pending" }> };
+
 type Item =
   | { kind: "msg"; scope: Scope; row: ChannelMessageRow; text: RowText }
-  | { kind: "fold"; scope: Scope; key: string; rows: { row: ChannelMessageRow; why: string }[] }
+  | { kind: "fold"; scope: Scope; key: string; rows: FoldRowEntry[] }
   | { kind: "section"; scope: Scope; key: string; label: string };
 
-/** Rows with text stay in the reading stream; each settled run of rows without text folds into one line.
- * Pending rows hold their slot until every row in the run settles, so a late read never splits a fold. */
+/** Rows with text stay in the reading stream; each non-text run with at least one settled reason
+ * folds into one line so transient pending reads never split a fold. */
 export function readingItems(rows: ChannelMessageRow[], texts: RowText[], scope: Scope): Item[] {
   const items: Item[] = [];
-  let run: { row: ChannelMessageRow; text: RowText }[] = [];
+  let run: FoldRowEntry[] = [];
   const flush = () => {
     if (run.length === 0) return;
-    if (run.some((r) => r.text.kind === "pending")) {
+    if (!run.some((r) => r.text.kind === "none")) {
       for (const r of run) items.push({ kind: "msg", scope, row: r.row, text: r.text });
     } else {
-      items.push({
-        kind: "fold",
-        scope,
-        key: `fold:${scope}:${run[0].row.key}`,
-        rows: run.map((r) => ({ row: r.row, why: (r.text as Extract<RowText, { kind: "none" }>).why })),
-      });
+      items.push({ kind: "fold", scope, key: `fold:${scope}:${run[0].row.key}`, rows: run });
     }
     run = [];
   };
@@ -219,7 +216,7 @@ export function readingItems(rows: ChannelMessageRow[], texts: RowText[], scope:
 
 function signature(items: Item[], names: string): string {
   return names + "\n" + items.map((it) => it.kind === "fold"
-    ? `${it.key}:${it.rows.map((r) => r.why).join(",")}`
+    ? `${it.key}:${it.rows.map((r) => (r.text.kind === "none" ? r.text.why : "pending")).join(",")}`
     : it.kind === "section" ? `${it.key}:${it.label}`
     : `${it.row.key}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
 }
@@ -262,7 +259,7 @@ function pointAt(container: Element, offset: number): [Node, number] {
 export class MessageList extends Component<ListProps> {
   private box: HTMLElement | null = null;
   private observer: IntersectionObserver | null = null;
-  private jobs = new Map<Element, FetchJob>();
+  private jobs = new Map<Element, FetchJob[]>();
   private restoring = true;
   private onSelection = () => this.recordSelection();
   private onScroll = () => this.recordAnchor();
@@ -275,8 +272,8 @@ export class MessageList extends Component<ListProps> {
   componentDidMount(): void {
     this.observer = new IntersectionObserver((entries) => {
       for (const e of entries) {
-        const job = e.isIntersecting ? this.jobs.get(e.target) : undefined;
-        if (job) this.props.onWant(job);
+        const jobs = e.isIntersecting ? this.jobs.get(e.target) : undefined;
+        if (jobs) for (const job of jobs) this.props.onWant(job);
       }
     }, { root: this.box, rootMargin: "400px 0px" });
     document.addEventListener("selectionchange", this.onSelection);
@@ -384,8 +381,18 @@ export class MessageList extends Component<ListProps> {
     for (const el of this.box.querySelectorAll<HTMLElement>("[data-pending]")) {
       const it = this.props.items.find((i) => i.kind === "msg" && i.row.key === el.dataset.item);
       if (it?.kind === "msg" && it.text.kind === "pending") {
-        this.jobs.set(el, it.text.job);
+        this.jobs.set(el, [it.text.job]);
         this.observer.observe(el);
+      }
+    }
+    for (const el of this.box.querySelectorAll<HTMLElement>("[data-fold]")) {
+      const it = this.props.items.find((i) => i.kind === "fold" && i.key === el.dataset.item);
+      if (it?.kind === "fold") {
+        const jobs = it.rows.flatMap((r) => (r.text.kind === "pending" ? [r.text.job] : []));
+        if (jobs.length > 0) {
+          this.jobs.set(el, jobs);
+          this.observer.observe(el);
+        }
       }
     }
   }
@@ -432,25 +439,27 @@ function FoldRow({ item, names, serverNow, folds }: {
   item: Extract<Item, { kind: "fold" }>; names: (a: string | undefined) => string; serverNow: number;
   folds: Map<string, boolean>;
 }) {
-  const n = item.rows.length;
+  const noneRows = item.rows.flatMap((r) => (r.text.kind === "none" ? [{ row: r.row, why: r.text.why }] : []));
+  const n = noneRows.length;
+  const pending = item.rows.length - n;
   const first = formatWhen(item.rows[0].row.first_at * 1000, serverNow);
-  const last = formatWhen(item.rows[n - 1].row.first_at * 1000, serverNow);
+  const last = formatWhen(item.rows[item.rows.length - 1].row.first_at * 1000, serverNow);
   const whys = new Map<string, number>();
-  for (const r of item.rows) whys.set(r.why, (whys.get(r.why) ?? 0) + 1);
+  for (const r of noneRows) whys.set(r.why, (whys.get(r.why) ?? 0) + 1);
   // The reason is on the line itself; mixed reasons are listed with their counts.
-  const reason = whys.size === 1 ? plainWhy(item.rows[0].why)
+  const reason = whys.size === 1 ? plainWhy(noneRows[0].why)
     : [...whys].map(([why, count]) => `${plainWhy(why)} (${count})`).join("; ");
   return (
     <li class="mc-fold" data-item={item.key} data-fold={item.key} data-scope={item.scope}>
       <details open={folds.get(item.key) ?? false}
         onToggle={(e) => folds.set(item.key, (e.currentTarget as HTMLDetailsElement).open)}>
         <summary data-fold-reason>
-          {n} message{n === 1 ? "" : "s"} without text: {reason} · {first === last ? first : `${first}–${last}`}
+          {n} message{n === 1 ? "" : "s"} without text: {reason}{pending > 0 ? ` (loading ${pending})` : ""} · {first === last ? first : `${first}–${last}`}
         </summary>
         <ul class="mc-fold-rows">
-          {item.rows.map(({ row, why }) => (
+          {item.rows.map(({ row, text }) => (
             <li key={row.key}>{names(row.from)} → {names(row.to)} · {formatWhen(row.first_at * 1000, serverNow)}
-              {row.reply_id !== undefined ? " · reply" : ""}{whys.size > 1 ? ` · ${plainWhy(why)}` : ""}</li>
+              {row.reply_id !== undefined ? " · reply" : ""}{text.kind === "none" ? (whys.size > 1 ? ` · ${plainWhy(text.why)}` : "") : " · loading"}</li>
           ))}
         </ul>
       </details>
