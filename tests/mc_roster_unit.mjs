@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 import { formatPendingAction } from "../web/mc-roster/src/status.ts";
+import { textFailure } from "../web/mc-roster/src/conversations.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -1621,4 +1622,13 @@ test("text_batch: text_item decodes strictly and applies per row; a reply key st
   assert.equal(store.messageBodies.get(key).body.text, "body text");
   store.applyTextItem(decodeServerMessage(item({ code: "forbidden" }), max));
   assert.equal(store.messageBodies.get(key).error, "forbidden");
+});
+
+
+test("disabled capture is distinct from a denied message read", () => {
+  assert.deepEqual(textFailure("capture_disabled"), {
+    why: "the sender’s node does not keep message text",
+    transient: false,
+  });
+  assert.equal(textFailure("not_found_or_denied").why, "not permitted");
 });

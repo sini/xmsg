@@ -918,7 +918,7 @@ export class RosterRenderer {
         btn.setAttribute("data-message-body-message", row.message_id);
         btn.addEventListener("click", () => cb.onLoadMessageBody?.(bodyNode, row.message_id!));
         li.appendChild(btn);
-        if (bState?.error) li.appendChild(el("span", "mc-muted", `(${bState.error})`));
+        if (bState?.error) li.appendChild(el("span", "mc-muted", bState.error === "capture_disabled" ? "the sender’s node does not keep message text" : `(${bState.error})`));
       } else if (bState.loading) {
         const btn = el("button", "mc-btn mc-btn-small", "Loading message...");
         btn.type = "button";

@@ -79,6 +79,8 @@ fn cutoff(retention: i64) -> i64 {
     crate::storage::now_epoch_secs().saturating_sub(retention)
 }
 
+pub(crate) const CAPTURE_DISABLED_HEADER: &str = "xmsg-message-capture";
+
 /// Stores an accepted send's body when capture is on; a no-op when it is off.
 pub fn capture(
     conn: &Connection,

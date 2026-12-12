@@ -22,6 +22,7 @@ import {
 /** Every code the server sends for a body, reply or harness transcript read, in words. */
 export const CODE_WORDS: Record<string, string> = {
   not_found_or_denied: "not found or denied for this sign-in",
+  capture_disabled: "the sender’s node does not keep message text",
   forbidden: "this sign-in's grant does not allow this read",
   unavailable: "its node did not answer, or refused the read",
   capability_unavailable: "this server does not offer this read",
@@ -33,8 +34,7 @@ export const CODE_WORDS: Record<string, string> = {
 
 /** Where a read's answer means more than the code's general words. */
 const SPECIFIC_WORDS: Record<string, string> = {
-  // A node with capture off refuses the read, and Mission Control reports that as `unavailable`.
-  "body:unavailable": "its node did not answer, or does not capture or share message text",
+  "body:unavailable": "its node did not answer, or refused the read",
   // The node captures text now but holds none for this send.
   "body:not_recorded": "recorded before text capture was enabled at its node, or since purged",
   "body:purged": "captured at its node, since purged there",

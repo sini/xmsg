@@ -467,7 +467,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "message_body", "text_batch", "executor", "commands", "send"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "executor", "commands", "send"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });

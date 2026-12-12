@@ -1368,9 +1368,7 @@ async fn message_inner(
         let _slot = slot;
         let db = reader.db.lock().map_err(|_| unavailable())?;
         crate::message_body::export(&db, &scope, &peer, "direct", &msg_id).map_err(|e| match e {
-            crate::message_body::ReadError::Disabled => {
-                AppError::Denied("message body capture is not enabled on this node".into())
-            }
+            crate::message_body::ReadError::Disabled => AppError::MessageCaptureDisabled,
             crate::message_body::ReadError::Unavailable => unavailable(),
         })
     })
@@ -1529,7 +1527,7 @@ pub(crate) fn read_texts(
                     ..TextResult::status(item, TextStatus::Ok)
                 },
                 Err(crate::message_body::ReadError::Disabled) => {
-                    TextResult::status(item, TextStatus::Denied)
+                    TextResult::status(item, TextStatus::CaptureDisabled)
                 }
                 Err(crate::message_body::ReadError::Unavailable) => {
                     TextResult::status(item, TextStatus::Unavailable)

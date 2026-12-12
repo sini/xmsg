@@ -123,7 +123,7 @@ export function harnessTarget(client: Client, c: Conversation, preferLive = true
 export function rowsFor(store: RosterStore, id: string): ChannelMessageRow[] {
   const rows: ChannelMessageRow[] = [];
   for (const row of store.channelRows) {
-    if (row.rowKind === "message" && (row.from === id || row.to === id)) rows.push(row);
+    if (row.rowKind === "message" && row.message_id && (row.from === id || row.to === id)) rows.push(row);
   }
   return rows.sort((a, b) => a.first_at - b.first_at || a.key.localeCompare(b.key));
 }

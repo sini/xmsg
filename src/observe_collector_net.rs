@@ -103,6 +103,8 @@ pub enum Error {
     Timeout,
     #[error("observation grant denied")]
     Denied,
+    #[error("sender node does not keep message text")]
+    CaptureDisabled,
     #[error("observation request pending")]
     Pending,
     #[error("outbound-only observation is unsupported")]
@@ -1241,6 +1243,7 @@ impl Client {
         if !source.supported {
             return Err(Error::Unsupported);
         }
+        let body_read = path.starts_with("/fed/v2/observe/message?");
         let text_batch = path == "/fed/v2/observe/texts";
         let versioned_harness = path == "/fed/v2/observe/harness-transcript"
             && body.as_ref().is_some_and(|body| {
@@ -1322,6 +1325,14 @@ impl Client {
                     return Err(Error::StaleCursor);
                 }
                 if response.status() == hyper::StatusCode::FORBIDDEN {
+                    if body_read
+                        && response
+                            .headers()
+                            .get(crate::message_body::CAPTURE_DISABLED_HEADER)
+                            .is_some_and(|value| value == "disabled")
+                    {
+                        return Err(Error::CaptureDisabled);
+                    }
                     return Err(Error::Denied);
                 }
                 if response.status() == hyper::StatusCode::TOO_MANY_REQUESTS

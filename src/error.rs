@@ -71,6 +71,9 @@ pub enum AppError {
     #[error("denied: {0}")]
     Denied(String),
 
+    #[error("message body capture is not enabled on this node")]
+    MessageCaptureDisabled,
+
     #[error("not recipient: {0}")]
     NotRecipient(String),
 
@@ -133,6 +136,7 @@ impl AppError {
             }
             AppError::InboxUnavailable(_) => (StatusCode::BAD_GATEWAY, "inbox_unavailable"),
             AppError::InboxTimeout => (StatusCode::GATEWAY_TIMEOUT, "inbox_timeout"),
+            AppError::MessageCaptureDisabled => (StatusCode::FORBIDDEN, "capture_disabled"),
             AppError::Denied(_)
             | AppError::NotRecipient(_)
             | AppError::OpDenied(_)
@@ -155,6 +159,7 @@ impl AppError {
     /// The human-readable detail that goes with the code.
     pub fn detail(&self) -> String {
         match self {
+            AppError::MessageCaptureDisabled => self.to_string(),
             AppError::NotFound(r) => format!("no live recipient matches '{r}'"),
             AppError::UnknownPeer(n) => {
                 format!("unknown node '{n}' (omit 'node' to list all nodes)")
@@ -209,13 +214,20 @@ impl AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, error_code) = self.code();
-        (
+        let mut response = (
             status,
             Json(ErrorResponse {
                 error: error_code,
                 detail: self.detail(),
             }),
         )
-            .into_response()
+            .into_response();
+        if matches!(self, AppError::MessageCaptureDisabled) {
+            response.headers_mut().insert(
+                crate::message_body::CAPTURE_DISABLED_HEADER,
+                axum::http::HeaderValue::from_static("disabled"),
+            );
+        }
+        response
     }
 }

@@ -265,6 +265,7 @@ enum Failure {
     Unsupported,
     Unreachable,
     Denied,
+    CaptureDisabled,
     Invalid,
     StaleCursor,
 }
@@ -275,6 +276,7 @@ impl Failure {
             Self::Unsupported => "unsupported",
             Self::Unreachable => "unreachable",
             Self::Denied => "denied",
+            Self::CaptureDisabled => "capture_disabled",
             Self::Invalid => "invalid",
             Self::StaleCursor => "stale_cursor",
         }
@@ -285,6 +287,7 @@ impl Failure {
             "unsupported" => Ok(Self::Unsupported),
             "unreachable" => Ok(Self::Unreachable),
             "denied" => Ok(Self::Denied),
+            "capture_disabled" => Ok(Self::CaptureDisabled),
             "invalid" => Ok(Self::Invalid),
             "stale_cursor" => Ok(Self::StaleCursor),
             _ => Err(Self::Invalid),
@@ -297,12 +300,18 @@ impl IntoResponse for Failure {
             Self::Busy => StatusCode::TOO_MANY_REQUESTS,
             Self::Unsupported => StatusCode::NOT_IMPLEMENTED,
             Self::Unreachable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::Denied => StatusCode::FORBIDDEN,
+            Self::Denied | Self::CaptureDisabled => StatusCode::FORBIDDEN,
             Self::Invalid => StatusCode::BAD_REQUEST,
             Self::StaleCursor => StatusCode::CONFLICT,
         };
         let mut response =
             (status, axum::Json(serde_json::json!({"error":self.text()}))).into_response();
+        if self == Self::CaptureDisabled {
+            response.headers_mut().insert(
+                crate::message_body::CAPTURE_DISABLED_HEADER,
+                axum::http::HeaderValue::from_static("disabled"),
+            );
+        }
         if self == Self::Busy {
             response
                 .headers_mut()
@@ -824,6 +833,11 @@ async fn push_dispatch(
         {
             return Err(Failure::Invalid);
         }
+        let capture_disabled = binding.control.read == Kind::Message
+            && response
+                .headers()
+                .get(crate::message_body::CAPTURE_DISABLED_HEADER)
+                .is_some_and(|value| value == "disabled");
         let mut body_stream = response.into_body();
         let mut resp_body = Vec::new();
         while let Some(frame) = body_stream.frame().await {
@@ -837,6 +851,7 @@ async fn push_dispatch(
         }
         match status {
             StatusCode::OK => Ok(resp_body),
+            StatusCode::FORBIDDEN if capture_disabled => Err(Failure::CaptureDisabled),
             StatusCode::FORBIDDEN => Err(Failure::Denied),
             StatusCode::TOO_MANY_REQUESTS => Err(Failure::Busy),
             StatusCode::CONFLICT => Err(Failure::StaleCursor),
@@ -2820,7 +2835,7 @@ async fn leaf_read(
                     &query.message_id,
                 )
                 .map_err(|e| match e {
-                    crate::message_body::ReadError::Disabled => Failure::Denied,
+                    crate::message_body::ReadError::Disabled => Failure::CaptureDisabled,
                     crate::message_body::ReadError::Unavailable => Failure::Unreachable,
                 })?;
                 tracing::info!(

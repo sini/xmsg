@@ -1225,6 +1225,7 @@ class MissionControlClient {
               "harness_transcript_tail",
               "message_body",
               "text_batch",
+              "body_capture_reasons",
               ...(this.offeredLive ? ["live_view"] : []),
               "pane_view",
             ],
