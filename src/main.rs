@@ -459,6 +459,10 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_MESSAGE_BODY_RETENTION_SECS", default_value_t = xmsg::message_body::DEFAULT_RETENTION_SECS, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
     pub message_body_retention_secs: u64,
 
+    /// Authenticated owner text and transcript reads per peer per minute
+    #[arg(long, env = "XMSG_OBSERVE_TEXT_PER_MINUTE", default_value_t = xmsg::fed::DEFAULT_OBSERVE_TEXT_PER_MINUTE, value_parser = clap::value_parser!(u32).range(1..))]
+    pub observe_text_per_minute: u32,
+
     /// Idempotency key retention window in seconds (default 24h: 86400)
     #[arg(long, env = "XMSG_IDEMPOTENCY_TTL", default_value_t = 86400)]
     pub idempotency_ttl: u64,
@@ -2476,7 +2480,10 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             cert_der: cert_der.clone(),
             cert_chain_der: cert_chain_der.clone(),
             key_der: key_der.clone(),
-            rate_limiter: Arc::new(xmsg::fed::RateLimiter::new(60, 20)),
+            rate_limiter: Arc::new(
+                xmsg::fed::RateLimiter::new(60, 20)
+                    .with_observe_text_limit(args.observe_text_per_minute),
+            ),
             db: db.clone(),
             sessions_dirs: sessions_dirs.clone(),
             agy_config: agy_config.clone(),
@@ -4155,6 +4162,22 @@ mod claude_install_cli_tests {
             eprintln!("cli-process-case={index} accepted identical-input second=no_op pins-and-metadata=unchanged");
         }
     }
+    #[test]
+    fn serve_observe_text_limit_defaults_and_can_be_set() {
+        fn configured(args: &[&str]) -> u32 {
+            let Commands::Serve(args) = Cli::try_parse_from(args).unwrap().command else {
+                panic!("expected serve");
+            };
+            args.observe_text_per_minute
+        }
+        assert_eq!(configured(&["xmsg", "serve"]), 600);
+        assert_eq!(
+            configured(&["xmsg", "serve", "--observe-text-per-minute", "3"]),
+            3
+        );
+        assert!(Cli::try_parse_from(["xmsg", "serve", "--observe-text-per-minute", "0"]).is_err());
+    }
+
     #[test]
     fn mcp_and_claude_hook_accept_literal_database_pin() {
         for arguments in [

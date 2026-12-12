@@ -421,6 +421,38 @@ async fn cold_page_one_request_per_origin_and_offline_origin_delays_only_its_row
     silent_task.abort();
 }
 
+#[tokio::test]
+async fn node_rate_limit_stays_rate_limited_for_batch_and_legacy_reads() {
+    let live = crate::observe_collector_net::tests::Fixture::new().await;
+    let node = live.config["sources"][0]["node"].as_str().unwrap();
+    live.set_response("429 Too Many Requests", "Retry-After: 2\r\n", &[]);
+    let client =
+        Arc::new(crate::observe_collector_net::Client::new(&live.load().unwrap()).unwrap());
+    let h = harness(&[node], client).await;
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    let rows = read_batch(
+        &mut socket,
+        2,
+        &[(node, "m-body", None), (node, "m-reply", Some(2))],
+    )
+    .await;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter().all(|row| row["code"] == "rate_limited"),
+        "{rows:?}"
+    );
+    for (id, kind) in [(3, "message_body"), (4, "transcript")] {
+        send(
+            &mut socket,
+            json!({"v":1,"type":kind,"id":id,"node":node,"message_id":"m-legacy"}),
+        )
+        .await;
+        let frame = next(&mut socket).await;
+        assert_eq!(frame["re"], id, "{frame}");
+        assert_eq!(frame["code"], "rate_limited", "{frame}");
+    }
+}
+
 /// A reload inside the TTL is answered from memory: no request reaches the node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_reload_is_served_from_memory() {

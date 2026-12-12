@@ -1001,14 +1001,7 @@ async fn relay_inner(
         reservations: None,
     };
     let (_, _transport) = state.authorize(&waiter)?;
-    let rate_key = if control_is_public_read(&control) {
-        format!("observe-public:{}", waiter.collector.name)
-    } else {
-        format!("observe:{}", waiter.collector.name)
-    };
-    if !state.fed.rate_limiter.check_and_consume(&rate_key, None) {
-        return Err(Failure::Busy);
-    }
+    consume_read_budget(&state.fed, &control, &waiter.collector.name)?;
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.before_admission.pause().await;
     let slot = state
@@ -2281,14 +2274,7 @@ fn leaf_admit(
         return Err(Failure::Denied);
     }
     check_leaf_collector_and_transport(fs, &peers, control, &config, &witness)?;
-    let rate_key = if control_is_public_read(control) {
-        format!("observe-public:{}", config.name)
-    } else {
-        format!("observe:{}", config.name)
-    };
-    if !fs.rate_limiter.check_and_consume(&rate_key, None) {
-        return Err(Failure::Busy);
-    }
+    consume_read_budget(fs, control, &config.name)?;
     Ok(LeafAdmission {
         peers,
         config,
@@ -2355,6 +2341,16 @@ fn reserve_leaf_read(
     #[cfg(any(test, feature = "test-hooks"))]
     crate::observe_fed::test_hooks::controls(fs).read_decision(reservation.is_some());
     reservation.ok_or(Failure::Busy)
+}
+
+fn consume_read_budget(fs: &FedState, control: &Control, peer: &str) -> Result<(), Failure> {
+    use crate::observe_fed::{consume_rate, ReadBudget};
+    let budget = if control.read.requires_transcript() {
+        ReadBudget::text(control_is_public_read(control))
+    } else {
+        ReadBudget::Projection
+    };
+    consume_rate(fs, peer, budget).map_err(|_| Failure::Busy)
 }
 
 fn control_is_public_read(control: &Control) -> bool {

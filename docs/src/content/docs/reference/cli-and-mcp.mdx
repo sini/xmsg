@@ -386,6 +386,11 @@ so open sessions survive store-path upgrades (`xmsg doctor` notes path drift as 
 or `--agy-exe-strict` (`XMSG_AGY_EXE_STRICT`) to require exact canonical path matching
 (`xmsg doctor` then warns when a live candidate was refused on path drift).
 
+Planned: `--observe-text-per-minute <requests>` (`XMSG_OBSERVE_TEXT_PER_MINUTE`)
+sets the node's per-peer owner text and transcript read limit. It defaults to 600.
+[Observation text reads](/reference/http-and-sockets/#planned-batched-text-reads)
+use this budget separately from projection polling.
+
 Planned: `--harness-transcript-config <path>` (`XMSG_HARNESS_TRANSCRIPT_CONFIG`)
 enables configured harness stores for on-demand Mission Control transcript
 pages. It also requires the exporting node's collector peer to opt in.

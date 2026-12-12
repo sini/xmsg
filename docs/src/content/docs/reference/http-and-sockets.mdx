@@ -801,6 +801,13 @@ answers its own rows `unavailable` when its request times out, without
 delaying other rows, and is not retried. A third batch while two are in flight
 is refused with `rate_limited` for the whole frame.
 
+**Node read budget.** A page spends one read token per relevant origin with a
+cache miss, regardless of the number of rows in that origin's batch. Authenticated
+owner bodies, replies, and harness transcripts share a node-side budget of
+600 requests per peer per minute by default. Set `xmsg serve --observe-text-per-minute`
+or `XMSG_OBSERVE_TEXT_PER_MINUTE` on the node to change it. Polling has its own
+budget. A busy or rate-limited node tells Mission Control to back off.
+
 **Budget and memory.** A batch spends one token of the per-session transcript
 budget, and none when every item is answered from memory. Mission Control keeps
 each successful read in memory for 30 seconds, at most 4,096 entries. An entry

@@ -175,23 +175,40 @@ fn admit_peer(state: &ExportState, request: &Request) -> Result<Admission, AppEr
     })
 }
 
-fn consume_rate(fed: &FedState, peer: &str, public_read: bool) -> Result<(), AppError> {
-    let key = if public_read {
-        format!("observe-public:{peer}")
-    } else {
-        format!("observe:{peer}")
+pub(crate) enum ReadBudget {
+    Projection,
+    OwnerText,
+    PublicText,
+}
+
+pub(crate) fn consume_rate(fed: &FedState, peer: &str, budget: ReadBudget) -> Result<(), AppError> {
+    let allowed = match budget {
+        ReadBudget::Projection => fed
+            .rate_limiter
+            .check_and_consume(&format!("observe:{peer}"), None),
+        ReadBudget::OwnerText => fed.rate_limiter.check_observe_text(peer),
+        ReadBudget::PublicText => fed
+            .rate_limiter
+            .check_and_consume(&format!("observe-public:{peer}"), None),
     };
-    if !fed.rate_limiter.check_and_consume(&key, None) {
-        return Err(AppError::RateLimited(
-            "observation export rate limited".into(),
-        ));
+    allowed
+        .then_some(())
+        .ok_or_else(|| AppError::RateLimited("observation export rate limited".into()))
+}
+
+impl ReadBudget {
+    pub(crate) fn text(public: bool) -> Self {
+        if public {
+            Self::PublicText
+        } else {
+            Self::OwnerText
+        }
     }
-    Ok(())
 }
 
 fn admit(state: &ExportState, request: &Request) -> Result<Admission, AppError> {
     let admission = admit_peer(state, request)?;
-    consume_rate(&state.fed, &admission.peer, false)?;
+    consume_rate(&state.fed, &admission.peer, ReadBudget::Projection)?;
     Ok(admission)
 }
 
@@ -603,7 +620,7 @@ async fn harness_transcript_inner(
     if public_read && !admission.config.observe_public {
         return Err(AppError::NotFound("not_found_or_denied".into()));
     }
-    consume_rate(&state.fed, &admission.peer, public_read)?;
+    consume_rate(&state.fed, &admission.peer, ReadBudget::text(public_read))?;
     let scope = Scope::new(
         &state.fed.node_name,
         &admission.peer,
@@ -799,7 +816,7 @@ async fn reply_inner(
     if public_read && !admission.config.observe_public {
         return Err(AppError::NotFound("not_found_or_denied".into()));
     }
-    consume_rate(&state.fed, &admission.peer, public_read)?;
+    consume_rate(&state.fed, &admission.peer, ReadBudget::text(public_read))?;
     *log_message_id = Some(query.message_id.clone());
     let scope = Scope::new(
         &state.fed.node_name,
@@ -1038,7 +1055,7 @@ async fn message_inner(
             "transcript export is not enabled for this peer".into(),
         ));
     }
-    consume_rate(&state.fed, &admission.peer, public)?;
+    consume_rate(&state.fed, &admission.peer, ReadBudget::text(public))?;
     *log_message_id = Some(query.message_id.clone());
     let scope = Scope::new(
         &state.fed.node_name,
@@ -1182,7 +1199,7 @@ async fn texts_inner(
     if !query.valid() {
         return Err(bad_query());
     }
-    consume_rate(&state.fed, &admission.peer, false)?;
+    consume_rate(&state.fed, &admission.peer, ReadBudget::OwnerText)?;
     let scope = Scope::new(
         &state.fed.node_name,
         &admission.peer,
