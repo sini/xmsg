@@ -531,6 +531,20 @@ async fn mesh(b_allows_list: bool, l_allows_list: bool) -> Mesh {
         "Bob",
     );
     let guard = register_svc(&l.register_sock, "guard").await;
+    // The service socket can be ready before the hub sees the leaf's first inbox poll.
+    let (status, _) = hop_client::request(
+        &Origin {
+            cert_der: &ca_l.cert_der,
+            key_der: &ca_l.key_der,
+        },
+        &ca_a.pin,
+        a.fed_port,
+        "GET",
+        "/fed/v2/inbox?wait=0",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
     Mesh {
         a,
         _b: b,
