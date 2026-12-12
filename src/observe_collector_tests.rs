@@ -4451,6 +4451,25 @@ async fn projection_stream_liveness_does_not_refresh_lagging_or_half_open_source
         0,
         "denial purges the committed cursor"
     );
+    assert!(store.view(Some(node), 200).unwrap()[0].events.is_empty());
+    exporter.set_raw_responses(vec![
+        projection_chunks(&[streamed_event_page(node, 1, false)], false),
+        projection_snapshot(node, &"a".repeat(64)),
+    ]);
+    tokio::time::timeout(Duration::from_secs(10), exporter.wait_for_requests(6))
+        .await
+        .unwrap();
+    eventually(|| {
+        !state.denied.lock().unwrap().contains(node) && store.cursor(node).unwrap().next == 1
+    })
+    .await;
+    {
+        let ledger = exporter.ledger.lock().unwrap();
+        assert!(ledger[4].starts_with("GET /fed/v2/observe/events/stream?"));
+        assert!(ledger[4].contains("after=0"));
+        assert!(!ledger[4].contains("epoch=") && !ledger[4].contains("scope="));
+        assert!(ledger[5].starts_with("GET /fed/v2/observe/snapshot?"));
+    }
     assert!(!projection_ledger_has_events_poll(&exporter));
     task.abort();
     let _ = task.await;

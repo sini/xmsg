@@ -930,18 +930,16 @@ impl EventStream {
         self: Arc<Self>,
         query: ExportQuery,
         ceiling: Option<i64>,
-    ) -> Result<(crate::observe_export::ExportPage, Option<i64>, bool), AppError> {
+    ) -> Result<(crate::observe_export::ExportPage, Option<i64>, bool, u64), AppError> {
         tokio::task::spawn_blocking(move || {
             use crate::observe_export::{ExportGap, Reason};
-            let mut journal = query.journal_query(&self.scope).map_err(|_| bad_query())?;
-            if query.epoch.is_none() && query.scope.is_none() {
-                journal.after = None;
-            }
+            let journal = query.journal_query(&self.scope).map_err(|_| bad_query())?;
             let (source, live_head) = self
                 .observer
                 .page_until(journal, ceiling)
                 .map_err(|_| unavailable())?;
             let head = source.head;
+            let queue_loss = source.losses.queue;
             let mut page = crate::observe_export::project_page(
                 source,
                 &query,
@@ -962,7 +960,7 @@ impl EventStream {
                 page.events.clear();
                 page.next = live_head;
                 page.has_more = false;
-                return Ok((page, None, true));
+                return Ok((page, None, true, queue_loss));
             }
             let next_ceiling = page.has_more.then_some(head);
             if next_ceiling.is_none() && page.next < head {
@@ -979,7 +977,7 @@ impl EventStream {
                 page.next = head;
             }
             page.has_more = page.has_more || page.next < live_head;
-            Ok((page, next_ceiling, false))
+            Ok((page, next_ceiling, false, queue_loss))
         })
         .await
         .map_err(|_| unavailable())?
@@ -1025,8 +1023,8 @@ async fn event_stream(
         _slot: slot,
     });
     let frames = futures_util::stream::unfold(
-        (stream, query, commits, None, true, false, false),
-        |(stream, mut query, mut commits, ceiling, first, draining, ended)| async move {
+        (stream, query, commits, None, true, false, false, 0),
+        |(stream, mut query, mut commits, ceiling, first, draining, ended, last_queue_loss)| async move {
             if ended || std::time::Instant::now() >= stream.deadline {
                 return None;
             }
@@ -1035,11 +1033,23 @@ async fn event_stream(
             }
             if !stream.current() {
                 let denied = Ok::<_, std::convert::Infallible>(b"{\"type\":\"denied\"}\n".to_vec());
-                return Some((denied, (stream, query, commits, None, false, false, true)));
+                return Some((
+                    denied,
+                    (
+                        stream,
+                        query,
+                        commits,
+                        None,
+                        false,
+                        false,
+                        true,
+                        last_queue_loss,
+                    ),
+                ));
             }
             // Hints are coalesced. Keep the ceiling until the page cursor has drained it.
             commits.borrow_and_update();
-            let (page, next_ceiling, boundary) =
+            let (page, next_ceiling, boundary, queue_loss) =
                 stream.clone().page(query.clone(), ceiling).await.ok()?;
             let caught_up = !page.has_more;
             let quiet = !first
@@ -1047,7 +1057,10 @@ async fn event_stream(
                 && caught_up
                 && page.next == query.after
                 && page.events.is_empty()
-                && page.gaps.is_empty();
+                && page.gaps.iter().all(|gap| {
+                    gap.reason == crate::observe_export::Reason::QueueLoss
+                        && queue_loss == last_queue_loss
+                });
             query.epoch = Some(page.epoch.clone());
             query.scope = Some(page.scope.clone());
             query.after = page.next;
@@ -1082,6 +1095,7 @@ async fn event_stream(
                     false,
                     !caught_up,
                     ended,
+                    queue_loss,
                 ),
             ))
         },
