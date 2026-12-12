@@ -263,6 +263,7 @@ export class MessageList extends Component<ListProps> {
   private jobs = new Map<Element, FetchJob[]>();
   private restoring = true;
   private pinAnchor = true;
+  private restoringAnchor: { row: string; offset: number } | null = null;
   private adjusting = false;
   private unmounted = false;
   private onSelection = () => this.recordSelection();
@@ -291,6 +292,7 @@ export class MessageList extends Component<ListProps> {
     for (const ev of ["wheel", "touchstart", "keydown", "mousedown"]) {
       this.box?.addEventListener(ev, this.onReaderInput, { passive: true });
     }
+    this.restoringAnchor = this.props.place.anchor ? { ...this.props.place.anchor } : null;
     this.restore();
     this.observePending();
   }
@@ -367,7 +369,7 @@ export class MessageList extends Component<ListProps> {
   private repinAnchor(): void {
     if (!this.pinAnchor || !this.props.place.anchor) return;
     this.adjusting = true;
-    this.scrollToAnchor(this.props.place.anchor);
+    this.scrollToAnchor(this.restoringAnchor ?? this.props.place.anchor);
     requestAnimationFrame(() => { this.adjusting = false; });
   }
 
