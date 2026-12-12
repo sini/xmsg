@@ -1,3 +1,6 @@
+pub mod history;
+pub mod history_membership;
+
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -1253,6 +1256,61 @@ mod tests {
             body_availability: "not_recorded".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn history_back_keeps_watermark_and_breaks_ties_by_offset() {
+        let (_directory, _db, observer) = fixture(Config::default());
+        observer.set_time_for_test(1000);
+        observer.publish((0..5).map(value).collect());
+        assert!(observer.wait_flushed_for_test());
+        let tail = observer.history_page(None, 2).unwrap();
+        let cursor = tail.next.unwrap();
+        assert_eq!(
+            tail.events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![6, 5]
+        );
+        observer.publish(vec![value(5)]);
+        assert!(observer.wait_flushed_for_test());
+        let older = observer.history_page(Some(&cursor), 2).unwrap();
+        assert_eq!(older.watermark, tail.watermark);
+        assert_eq!(
+            older
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 3]
+        );
+        let earliest = observer.history_page(older.next.as_ref(), 2).unwrap();
+        assert_eq!(earliest.events[0].sequence, 2);
+        assert_eq!(earliest.events[1].sequence, 1);
+        assert!(earliest.next.is_none());
+    }
+
+    #[test]
+    fn history_back_reports_retention_or_incarnation_gap() {
+        let (_directory, _db, observer) = fixture(Config {
+            max_rows: 3,
+            ..Config::default()
+        });
+        observer.publish((0..3).map(value).collect());
+        assert!(observer.wait_flushed_for_test());
+        let cursor = observer.history_page(None, 1).unwrap().next.unwrap();
+        let replaced = history::HistoryCursor {
+            epoch: "replacement".into(),
+            ..cursor.clone()
+        };
+        assert!(observer.history_page(Some(&replaced), 1).unwrap().gap);
+        observer.publish(vec![value(3)]);
+        assert!(observer.wait_flushed_for_test());
+        let gap = observer.history_page(Some(&cursor), 1).unwrap();
+        assert!(gap.gap);
+        assert!(gap.events.is_empty());
+        assert!(gap.next.is_none());
     }
 
     fn all(observer: &Observer) -> Page {

@@ -147,6 +147,7 @@
       {"tests": 1, "desc": "Mission Control browser send presentation matches the shared browser-fixture golden"},
       {"tests": 1, "desc": "Mission Control admin CLI accepts leading-hyphen record_id and community subject"},
       {"tests": 1, "desc": "Mission Control request decoder rejects unknown key field on harness_transcript"},
+      {"tests": 5, "desc": "source history cursor and membership tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
