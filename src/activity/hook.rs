@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use super::model::{
     ActivityFrame, ActivityHarness, BackgroundPresence, BlockKind, OwnerProof, WakePresence,
-    ACTIVITY_HOOK_ACK_CAP_MS, ACTIVITY_HOOK_DEADLINE_MS, ACTIVITY_HOOK_MAX_FRAME_BYTES,
-    ACTIVITY_HOOK_MAX_JSON_DEPTH, ACTIVITY_HOOK_MAX_STDIN_BYTES,
+    ACTIVITY_HOOK_DEADLINE_MS, ACTIVITY_HOOK_MAX_FRAME_BYTES, ACTIVITY_HOOK_MAX_JSON_DEPTH,
+    ACTIVITY_HOOK_MAX_STDIN_BYTES,
 };
 
 pub fn check_json_depth(bytes: &[u8], max_depth: usize) -> bool {
@@ -388,7 +388,7 @@ pub fn send_frame_with_deadline(
     if now3 >= deadline {
         return false;
     }
-    let ack_timeout = (deadline - now3).min(Duration::from_millis(ACTIVITY_HOOK_ACK_CAP_MS));
+    let ack_timeout = (deadline - now3).min(Duration::from_millis(500));
     let _ = stream.set_read_timeout(Some(ack_timeout));
     let mut ack_buf = [0u8; 64];
     matches!(stream.read(&mut ack_buf), Ok(n) if n > 0)
