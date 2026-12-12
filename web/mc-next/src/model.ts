@@ -471,3 +471,64 @@ export function requestCoverage(client: Client): { complete: boolean; unread: st
   if (!store.subs.get("att")?.synced) unread.push("attention not read yet");
   return { complete: unread.length === 0, unread };
 }
+
+export interface StreamFilters {
+  txUser: boolean;
+  txAssistant: boolean;
+  txToolCall: boolean;
+  txToolResult: boolean;
+  txThinking: boolean;
+  txTurn: boolean;
+  xmsgSend: boolean;
+  xmsgReply: boolean;
+  xmsgMeta: boolean;
+}
+
+export const DEFAULT_FILTERS: StreamFilters = {
+  txUser: true,
+  txAssistant: true,
+  txToolCall: true,
+  txToolResult: true,
+  txThinking: true,
+  txTurn: true,
+  xmsgSend: true,
+  xmsgReply: true,
+  xmsgMeta: false,
+};
+
+const FILTER_KEY = "mc.next.streamFilters.v1";
+
+export function loadFilters(): StreamFilters {
+  try {
+    const raw = localStorage.getItem(FILTER_KEY);
+    if (!raw) return { ...DEFAULT_FILTERS };
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out = { ...DEFAULT_FILTERS };
+    for (const k of Object.keys(DEFAULT_FILTERS) as (keyof StreamFilters)[]) {
+      if (typeof parsed[k] === "boolean") out[k] = parsed[k];
+    }
+    return out;
+  } catch {
+    return { ...DEFAULT_FILTERS };
+  }
+}
+
+export function saveFilters(filters: StreamFilters): void {
+  try {
+    localStorage.setItem(FILTER_KEY, JSON.stringify(filters));
+  } catch {
+    // Viewer convenience only; ignore storage failures.
+  }
+}
+
+export function transcriptFilterKey(ev: { kind: string; role?: string }): keyof StreamFilters {
+  if (ev.kind === "message") return ev.role === "user" ? "txUser" : "txAssistant";
+  if (ev.kind === "tool_call") return "txToolCall";
+  if (ev.kind === "tool_result") return "txToolResult";
+  if (ev.kind === "thinking" || ev.kind === "reasoning") return "txThinking";
+  return "txTurn";
+}
+
+export function hasAnyTranscriptFilter(f: StreamFilters, hasThinking = true): boolean {
+  return f.txUser || f.txAssistant || f.txToolCall || f.txToolResult || f.txTurn || (hasThinking && f.txThinking);
+}

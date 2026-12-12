@@ -44,6 +44,11 @@ a { color: var(--accent); }
 .mc-sources { display: flex; gap: 0.5rem; flex-wrap: wrap; font-size: 0.85rem; }
 .mc-source { font: inherit; padding: 0.15rem 0.5rem; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
 .mc-source[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.mc-filters { display: flex; flex-wrap: wrap; gap: 0.35rem 0.75rem; align-items: center; margin-top: 0.4rem; font-size: 0.78rem; }
+.mc-filter-group { display: flex; flex-wrap: wrap; gap: 0.25rem; align-items: center; }
+.mc-filter-label { color: var(--muted); margin-right: 0.1rem; }
+.mc-filter { font: inherit; padding: 0.1rem 0.45rem; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--muted); cursor: pointer; }
+.mc-filter[aria-pressed="true"] { background: var(--soft); color: var(--ink); border-color: var(--accent); }
 .mc-xmsg { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .mc-xmsg[hidden] { display: none; }
 .mc-transcript { flex: 1; overflow-y: auto; min-height: 0; padding: 0.5rem 1rem 1rem; }

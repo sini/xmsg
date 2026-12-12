@@ -13,9 +13,11 @@ import { describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../m
 import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, type HarnessLiveView, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
-  type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
-  hasAttention, harnessTarget, listConversations, loadPlace, pickerGroups, requestAtAddress, parseHash, partition, purgeObsolete,
-  recallLast, rememberLast, requestCoverage, actionText, requestsFor, requestsHref, rowText, rowsFor, sanitize, savePlace, waitsOnPerson,
+  type Access, type Conversation, DEFAULT_FILTERS, type PendingRequest, type Place, type RowText, type StreamFilters,
+  decisionKey, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, listConversations,
+  loadFilters, loadPlace, pickerGroups, requestAtAddress, parseHash, partition, purgeObsolete, recallLast, rememberLast,
+  requestCoverage, actionText, requestsFor, requestsHref, rowText, rowsFor, sanitize, saveFilters, savePlace,
+  transcriptFilterKey, waitsOnPerson,
 } from "./model.ts";
 
 /** Every code the server sends for a body, reply or harness transcript read, in words. */
@@ -186,25 +188,44 @@ type FoldRowEntry = { row: ChannelMessageRow; text: Extract<RowText, { kind: "no
 type Item =
   | { kind: "msg"; scope: Scope; row: ChannelMessageRow; text: RowText }
   | { kind: "fold"; scope: Scope; key: string; rows: FoldRowEntry[] }
-  | { kind: "section"; scope: Scope; key: string; label: string };
+  | { kind: "section"; scope: Scope; key: string; label: string }
+  | { kind: "tx"; scope: "bound"; key: string; ev: HarnessEvent | HarnessLiveDisplay; sortAt: number };
+
+function itemSortAt(it: Item): number {
+  if (it.kind === "msg") return it.row.first_at * 1000;
+  if (it.kind === "fold") return it.rows[0].row.first_at * 1000;
+  if (it.kind === "tx") return it.sortAt;
+  return 0;
+}
 
 /** Rows with text stay in the reading stream; each non-text run with at least one settled reason
  * folds into one line so transient pending reads never split a fold. */
-export function readingItems(rows: ChannelMessageRow[], texts: RowText[], scope: Scope): Item[] {
+export function readingItems(
+  rows: ChannelMessageRow[],
+  texts: RowText[],
+  scope: Scope,
+  filters: StreamFilters = DEFAULT_FILTERS,
+): Item[] {
   const items: Item[] = [];
   let run: FoldRowEntry[] = [];
   const flush = () => {
     if (run.length === 0) return;
     if (!run.some((r) => r.text.kind === "none")) {
       for (const r of run) items.push({ kind: "msg", scope, row: r.row, text: r.text });
-    } else {
+    } else if (filters.xmsgMeta) {
       items.push({ kind: "fold", scope, key: `fold:${scope}:${run[0].row.key}`, rows: run });
     }
     run = [];
   };
   rows.forEach((row, i) => {
     const text = texts[i];
-    if (text.kind !== "none" && text.kind !== "pending") {
+    if (text.kind === "none") {
+      if (filters.xmsgMeta) run.push({ row, text });
+      return;
+    }
+    const want = row.reply_id !== undefined ? filters.xmsgReply : filters.xmsgSend;
+    if (!want) return;
+    if (text.kind !== "pending") {
       flush();
       items.push({ kind: "msg", scope, row, text });
     } else {
@@ -219,6 +240,7 @@ function signature(items: Item[], names: string): string {
   return names + "\n" + items.map((it) => it.kind === "fold"
     ? `${it.key}:${it.rows.map((r) => (r.text.kind === "none" ? r.text.why : "pending")).join(",")}`
     : it.kind === "section" ? `${it.key}:${it.label}`
+    : it.kind === "tx" ? `${it.key}:${it.ev.kind}`
     : `${it.row.key}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
 }
 
@@ -307,13 +329,30 @@ export class MessageList extends Component<ListProps> {
     for (const ev of ["wheel", "touchstart", "keydown", "mousedown"]) this.box?.removeEventListener(ev, this.onReaderInput);
   }
 
-  getSnapshotBeforeUpdate(): { row: string; offset: number } | null {
-    return this.restoring ? this.props.place.anchor : this.anchorNow();
+  getSnapshotBeforeUpdate(): { row: string; offset: number; fallbacks: string[] } | null {
+    if (this.restoring) return this.props.place.anchor ? { ...this.props.place.anchor, fallbacks: [] } : null;
+    const anchor = this.anchorNow();
+    if (!anchor || !this.box) return null;
+    const all = [...this.box.querySelectorAll<HTMLElement>("[data-item]")].map((e) => e.dataset.item!).filter(Boolean);
+    const idx = all.indexOf(anchor.row);
+    const fallbacks = idx >= 0
+      ? [...all.slice(idx + 1), ...all.slice(0, idx).reverse()]
+      : all;
+    return { ...anchor, fallbacks };
   }
 
-  componentDidUpdate(_p: ListProps, _s: unknown, anchor: { row: string; offset: number } | null): void {
+  componentDidUpdate(_p: ListProps, _s: unknown, anchor: { row: string; offset: number; fallbacks: string[] } | null): void {
     if (this.restoring) this.restore();
-    else this.scrollToAnchor(anchor);
+    else if (anchor) {
+      if (this.box && !this.box.querySelector(`[data-item="${CSS.escape(anchor.row)}"]`)) {
+        const fb = anchor.fallbacks.find((row) => this.box!.querySelector(`[data-item="${CSS.escape(row)}"]`));
+        if (fb) this.scrollToAnchor({ row: fb, offset: 0 });
+      } else {
+        this.scrollToAnchor(anchor);
+      }
+    } else {
+      this.scrollToAnchor(null);
+    }
     this.observePending();
   }
 
@@ -426,11 +465,13 @@ export class MessageList extends Component<ListProps> {
       <div class="mc-stream" ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
         aria-label="Messages" data-stream>
         <ol class="mc-items">
-          {items.map((it) => it.kind === "msg"
+          {items.map((it, idx) => it.kind === "msg"
             ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
             : it.kind === "section"
               ? <li key={it.key} class={`mc-section mc-section-${it.scope}`} data-item={it.key} data-section={it.scope}>{it.label}</li>
-              : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
+              : it.kind === "tx"
+                ? transcriptEvent(it.ev, idx, it.key)
+                : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
         </ol>
       </div>
     );
@@ -740,10 +781,11 @@ function requestSig(client: Client, requests: PendingRequest[]): string {
   }).join("|");
 }
 
-function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number) {
+function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number | string, dataItem?: string) {
+  const txKind = transcriptFilterKey(ev);
   if (ev.kind === "message") {
     return (
-      <li key={key} class={`mc-tx mc-tx-${ev.role}`}>
+      <li key={key} data-item={dataItem} data-tx-kind={txKind} class={`mc-tx mc-tx-${ev.role}`}>
         <strong>{ev.role === "user" ? "User" : "Assistant"}</strong>
         <p class="mc-tx-text">{ev.content.text}{ev.content.truncated ? <em class="mc-muted"> (truncated)</em> : null}</p>
       </li>
@@ -752,7 +794,7 @@ function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number) {
   if (ev.kind === "tool_call" || ev.kind === "tool_result") {
     const field = ev.kind === "tool_call" ? ev.arguments : ev.output;
     return (
-      <li key={key} class="mc-tx mc-tx-tool">
+      <li key={key} data-item={dataItem} data-tx-kind={txKind} class="mc-tx mc-tx-tool">
         <details>
           <summary>{ev.kind === "tool_call" ? `Tool call: ${sanitize(ev.name)}` : "Tool result"}</summary>
           <pre class="mc-tx-pre">{field.text}{field.truncated ? "\n(truncated)" : ""}</pre>
@@ -760,10 +802,63 @@ function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number) {
       </li>
     );
   }
-  return <li key={key} class="mc-tx mc-muted">{"error" in ev && ev.error ? "turn ended with an error" : ev.kind.replace(/_/g, " ")}</li>;
+  const anyEv = ev as { kind: string; content?: { text: string; truncated?: boolean }; text?: string };
+  if (anyEv.kind === "thinking" || anyEv.kind === "reasoning") {
+    const text = anyEv.content?.text ?? anyEv.text ?? "";
+    return (
+      <li key={key} data-item={dataItem} data-tx-kind={txKind} class="mc-tx mc-tx-thinking">
+        <details>
+          <summary>Thinking</summary>
+          <pre class="mc-tx-pre">{text}{anyEv.content?.truncated ? "\n(truncated)" : ""}</pre>
+        </details>
+      </li>
+    );
+  }
+  return <li key={key} data-item={dataItem} data-tx-kind={txKind} class="mc-tx mc-muted">{"error" in ev && ev.error ? "turn ended with an error" : ev.kind.replace(/_/g, " ")}</li>;
 }
 
-function LiveTranscript({ view, restart }: { view: HarnessLiveView | null; restart: () => void }) {
+const TX_FILTER_DEFS: ReadonlyArray<{ key: keyof StreamFilters; label: string }> = [
+  { key: "txUser", label: "User" },
+  { key: "txAssistant", label: "Assistant" },
+  { key: "txToolCall", label: "Tool calls" },
+  { key: "txToolResult", label: "Tool results" },
+  { key: "txThinking", label: "Thinking" },
+  { key: "txTurn", label: "Turns" },
+];
+
+const XMSG_FILTER_DEFS: ReadonlyArray<{ key: keyof StreamFilters; label: string }> = [
+  { key: "xmsgSend", label: "Sends" },
+  { key: "xmsgReply", label: "Replies" },
+  { key: "xmsgMeta", label: "Metadata-only" },
+];
+
+function FilterBar({ filters, hasThinking, onToggle }: {
+  filters: StreamFilters;
+  hasThinking: boolean;
+  onToggle: (key: keyof StreamFilters) => void;
+}) {
+  const txDefs = hasThinking ? TX_FILTER_DEFS : TX_FILTER_DEFS.filter((d) => d.key !== "txThinking");
+  return (
+    <div class="mc-filters" data-filter-bar role="toolbar" aria-label="Stream filters">
+      <div class="mc-filter-group" role="group" aria-label="Transcript filters">
+        <span class="mc-filter-label">Transcript</span>
+        {txDefs.map((d) => (
+          <button key={d.key} type="button" class="mc-filter" data-filter={d.key}
+            aria-pressed={filters[d.key]} onClick={() => onToggle(d.key)}>{d.label}</button>
+        ))}
+      </div>
+      <div class="mc-filter-group" role="group" aria-label="xmsg filters">
+        <span class="mc-filter-label">xmsg</span>
+        {XMSG_FILTER_DEFS.map((d) => (
+          <button key={d.key} type="button" class="mc-filter" data-filter={d.key}
+            aria-pressed={filters[d.key]} onClick={() => onToggle(d.key)}>{d.label}</button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function LiveTranscript({ view, filters, restart }: { view: HarnessLiveView | null; filters: StreamFilters; restart: () => void }) {
   const latest = view?.checkpoint?.offset ?? 0;
   const box = useRef<HTMLDivElement>(null);
   const previousBox = useRef<HTMLDivElement | null>(null);
@@ -815,7 +910,7 @@ function LiveTranscript({ view, restart }: { view: HarnessLiveView | null; resta
       }}>
         {view.rows.length === 0 ? <p class="mc-state">No transcript entries yet.</p> : null}
         <ol class="mc-tx-events" data-transcript-events>
-          {view.rows.map((row) => transcriptEvent(row.display, row.offset))}
+          {view.rows.filter((row) => filters[transcriptFilterKey(row.display)]).map((row) => transcriptEvent(row.display, row.offset))}
         </ol>
       </div>
     </>
@@ -826,7 +921,7 @@ function LiveTranscript({ view, restart }: { view: HarnessLiveView | null; resta
  * The session's harness transcript: a separate source from xmsg, read with the existing
  * `harness_transcript` read under the same grant as the current view. Read-only: nothing here writes.
  */
-function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }) {
+function TranscriptPane({ client, conv, filters }: { client: Client; conv: Conversation; filters: StreamFilters }) {
   const preferred = harnessTarget(client, conv);
   const live = client.harnessLive?.key === conv.key ? client.harnessLive : null;
   const target = live?.state === "unsupported" ? harnessTarget(client, conv, false) : preferred;
@@ -845,7 +940,7 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
   });
   let body: ComponentChildren;
   if (typeof target !== "string" && target.live) {
-    body = <LiveTranscript view={live} restart={() => client.restartHarnessLive(conv.key, target.node, target.session)} />;
+    body = <LiveTranscript view={live} filters={filters} restart={() => client.restartHarnessLive(conv.key, target.node, target.session)} />;
   } else if (typeof target === "string") body = <p class="mc-state" data-transcript-state="none">{target}</p>;
   else if (!mine || mine.pending !== undefined && !mine.page) body = <p class="mc-state" data-transcript-state="loading">Loading the harness transcript…</p>;
   else if (mine.error === "stale_cursor") {
@@ -867,7 +962,7 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
         {omitted ? <p class="mc-muted">{omitted} record{omitted === 1 ? "" : "s"} omitted.</p> : null}
         {page.events.length === 0 ? <p class="mc-state" data-transcript-state="empty">No transcript events in this page.</p> : null}
         <ol class="mc-tx-events" data-transcript-events>
-          {page.events.map(transcriptEvent)}
+          {page.events.filter((ev) => filters[transcriptFilterKey(ev)]).map((ev, idx) => transcriptEvent(ev, idx))}
         </ol>
         {page.incomplete_tail ? <p class="mc-muted">Incomplete final record omitted.</p> : null}
         {page.next_cursor ? (
@@ -892,9 +987,10 @@ const FOLDS = new Map<string, Map<string, boolean>>();
 
 type SourceTab = "xmsg" | "transcript";
 
-function ConversationView({ client, conv, all, chosen, onChoose }: {
+function ConversationView({ client, conv, all, chosen, onChoose, filters, onToggleFilter }: {
   client: Client; conv: Conversation; all: Conversation[];
   chosen?: SourceTab; onChoose: (tab: SourceTab) => void;
+  filters: StreamFilters; onToggleFilter: (key: keyof StreamFilters) => void;
 }) {
   const store = client.store;
   const epoch = useRef(client.epoch);
@@ -919,17 +1015,64 @@ function ConversationView({ client, conv, all, chosen, onChoose }: {
   const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
   const earlier = [...new Set(history.map((r) => client.bindings.get(r.key)?.get(conv.id))
     .filter((g): g is number => g !== undefined && g !== conv.generation))].sort((a, b) => a - b);
+
+  const preferred = harnessTarget(client, conv);
+  const live = client.harnessLive?.key === conv.key ? client.harnessLive : null;
+  const target = live?.state === "unsupported" ? harnessTarget(client, conv, false) : preferred;
+  const read = client.harness;
+  const mine = typeof target !== "string" && read?.node === target.node && read.session === target.session ? read : null;
+  const wsOpen = client.store.wsOpen;
+  const txSource: Array<{ ev: HarnessEvent | HarnessLiveDisplay; key: string }> = [];
+  if (typeof target !== "string" && target.live && live && (live.state === "live" || live.state === "reconnecting")) {
+    for (const row of live.rows) txSource.push({ ev: row.display, key: `tx:live:${row.offset}` });
+  } else if (mine?.page) {
+    mine.page.events.forEach((ev, idx) => txSource.push({ ev, key: `tx:page:${idx}` }));
+  }
+  const hasThinking = txSource.some(({ ev }) => transcriptFilterKey(ev) === "txThinking");
+  const wantsTranscript = hasAnyTranscriptFilter(filters, hasThinking);
+  const xmsgEmpty = !client.viewer && rows.length === 0 && store.historyLoaded;
+  const tab = chosen ?? (xmsgEmpty ? "transcript" : "xmsg");
+  useEffect(() => {
+    if (!wsOpen) return;
+    if (tab === "xmsg" && !wantsTranscript) {
+      if (client.has("harness_live_lane")) client.closeHarnessLive(conv.key);
+      return;
+    }
+    if (typeof target === "string") {
+      if (typeof preferred === "string" && client.has("harness_live_lane")) client.closeHarnessLive(conv.key);
+    } else if (target.live) {
+      client.watchHarnessLive(conv.key, target.node, target.session);
+    } else if (!mine) {
+      client.readHarness(target.node, target.session);
+    }
+  });
+  const txItems: Item[] = txSource
+    .filter(({ ev }) => filters[transcriptFilterKey(ev)])
+    .map(({ ev, key }) => {
+      const ts = "timestamp" in ev ? ev.timestamp : "at" in ev ? ev.at : undefined;
+      return { kind: "tx" as const, scope: "bound" as const, key, ev, sortAt: ts ? (Date.parse(ts) || 0) : 0 };
+    });
+
+  const historyItems = readingItems(history, history.map((r) => textOf.get(r.key)!), "history", filters);
+  const boundItems = readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters);
+  const combined = [...historyItems, ...boundItems, ...txItems].sort((a, b) => itemSortAt(a) - itemSortAt(b));
   const items: Item[] = [];
-  if (history.length) {
+  if (historyItems.length) {
     items.push({ kind: "section", scope: "history", key: "section:history", label:
       `History at this address · read-only. ${earlier.length ? `Includes earlier generation ${earlier.join(", ")}. ` : ""}` +
       "Retained messages to and from this address; the server does not say which session generation they belong to." });
-    items.push(...readingItems(history, history.map((r) => textOf.get(r.key)!), "history"));
   }
-  if (history.length && !unknown) {
+  let boundSectionInserted = false;
+  for (const it of combined) {
+    if (history.length && !unknown && !boundSectionInserted && it.kind !== "tx" && it.scope === "bound") {
+      items.push({ kind: "section", scope: "bound", key: "section:bound", label: "Live since you opened this session" });
+      boundSectionInserted = true;
+    }
+    items.push(it);
+  }
+  if (history.length && !unknown && !boundSectionInserted) {
     items.push({ kind: "section", scope: "bound", key: "section:bound", label: "Live since you opened this session" });
   }
-  items.push(...readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound"));
   const byId = new Map(all.map((c) => [c.id, c.name]));
   const names = (a: string | undefined) => (a ? byId.get(a) ?? "outside your grant" : "unknown");
   const nameSig = [...new Set(rows.flatMap((r) => [r.from, r.to]))].map(names).join(",");
@@ -939,8 +1082,6 @@ function ConversationView({ client, conv, all, chosen, onChoose }: {
   const serverNow = store.nowServerMs(Date.now());
   const requests = requestsFor(client, conv, serverNow);
   // An empty xmsg conversation opens on the harness transcript, where the session's own work is.
-  const xmsgEmpty = !client.viewer && rows.length === 0 && store.historyLoaded;
-  const tab = chosen ?? (xmsgEmpty ? "transcript" : "xmsg");
 
   let state: ComponentChildren = null;
   if (client.viewer) state = <p class="mc-state" data-state="hidden">Observers do not receive message traffic.</p>;
@@ -966,10 +1107,11 @@ function ConversationView({ client, conv, all, chosen, onChoose }: {
         </p>
         <div class="mc-sources" role="tablist" aria-label="Sources">
           <button type="button" role="tab" class="mc-source" data-source-tab="xmsg" aria-selected={tab === "xmsg"}
-            onClick={() => { client.closeHarnessLive(conv.key); onChoose("xmsg"); }}>xmsg conversation</button>
+            onClick={() => { if (!wantsTranscript) client.closeHarnessLive(conv.key); onChoose("xmsg"); }}>xmsg conversation</button>
           <button type="button" role="tab" class="mc-source" data-source-tab="transcript" aria-selected={tab === "transcript"}
             onClick={() => onChoose("transcript")}>Harness transcript (separate source, read-only)</button>
         </div>
+        <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
         <details class="mc-coverage" data-coverage>
           <summary>Coverage</summary>
           <p>{rows.length} message{rows.length === 1 ? "" : "s"} · {withText} with text · {without} without · {pending} loading</p>
@@ -986,7 +1128,7 @@ function ConversationView({ client, conv, all, chosen, onChoose }: {
       </header>
       <RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />
       {tab === "xmsg" || xmsgEmpty ? state : null}
-      {tab === "transcript" ? <TranscriptPane client={client} conv={conv} /> : null}
+      {tab === "transcript" ? <TranscriptPane client={client} conv={conv} filters={filters} /> : null}
       <div class="mc-xmsg" data-xmsg-pane hidden={tab !== "xmsg"}>
         <MessageList items={items} sig={signature(items, nameSig)} place={place} names={names} serverNow={serverNow}
           folds={folds} onWant={(job) => client.want(job)} onPlace={save} />
@@ -1002,7 +1144,15 @@ export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
   const [sourceChoice, setSourceChoice] = useState<{ key: string; tab: SourceTab } | null>(null);
+  const [filters, setFilters] = useState<StreamFilters>(() => loadFilters());
   const [host, setHost] = useState("");
+  const onToggleFilter = (key: keyof StreamFilters) => {
+    setFilters((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      saveFilters(next);
+      return next;
+    });
+  };
   // Read only after the hello has checked whose places these are (adoptPrincipal).
   const remembered = useRef<boolean>(!route);
   const seenEpoch = useRef(client.epoch);
@@ -1066,7 +1216,8 @@ export function App({ client }: { client: Client }) {
   } else if (selected) {
     main = <ConversationView key={selected.key} client={client} conv={selected} all={all}
       chosen={sourceChoice?.key === selected.key ? sourceChoice.tab : undefined}
-      onChoose={(tab) => setSourceChoice({ key: selected.key, tab })} />;
+      onChoose={(tab) => setSourceChoice({ key: selected.key, tab })}
+      filters={filters} onToggleFilter={onToggleFilter} />;
   } else if (route) {
     const [node, id] = JSON.parse(route) as [string, string, number];
     const newer = all.find((c) => c.node === node && c.id === id);

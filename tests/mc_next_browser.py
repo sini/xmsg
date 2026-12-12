@@ -254,6 +254,7 @@ class Fixture:
         self.send_cap = True
         self.send_mode = "admit"
         self.send_requests = set()
+        self.transcript_events = None
 
     def caps(self):
         base = ["observe", "activity"]
@@ -550,6 +551,8 @@ class Fixture:
             if msg.get("cursor"):
                 page = {"events": [{"kind": "message", "role": "assistant", "content": {"text": TX_PAGE2, "truncated": False}}],
                         **empty}
+            elif self.transcript_events is not None:
+                page = {"events": self.transcript_events, **empty}
             else:
                 page = {"events": [
                     {"kind": "turn_started"},
@@ -810,6 +813,7 @@ def cell_text_mixed_versions(run):
     before = len(run.fx.frames)
     context, page = open_lead(run)
     try:
+        page.locator("[data-filter='xmsgMeta']").click()
         def row(name):
             if name == "expired":
                 return page.locator("[data-fold='fold:history:msg:m-version-expired:2']")
@@ -830,6 +834,7 @@ def cell_text_mixed_sequences(run):
     run.fx.extra_history = [reply(1), reply(2)]
     context, page = open_lead(run)
     try:
+        page.locator("[data-filter='xmsgMeta']").click()
         expect(page.locator("[data-text='msg:m-mixed:2']")).to_have_text("Mixed reply 2")
         bad = page.locator("[data-fold='fold:history:msg:m-mixed:1']")
         expect(bad).to_have_count(1)
@@ -867,9 +872,13 @@ def cell_drag_select(run):
     """A heartbeat during a drag-select keeps the selection and the text nodes under it."""
     context, page = open_lead(run)
     try:
+        expect(page.locator("[data-tx-kind]").first).to_be_attached(timeout=5000)
+        expect(page.locator(".mc-text").filter(has_text=send_text(PAIRS - 3))).to_be_visible(timeout=5000)
+        wait_quiet(page, 250)
         a = page.locator(".mc-text").filter(has_text=send_text(PAIRS - 2))
         b = page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 2))
-        a.evaluate("el => { el.__probe = 'kept'; }")
+        a.evaluate("el => { el.__probe = 'kept'; el.scrollIntoView({ block: 'center' }); }")
+        wait_quiet(page, 150)
         ab, bb = a.bounding_box(), b.bounding_box()
         page.mouse.move(ab["x"] + 3, ab["y"] + ab["height"] / 2)
         page.mouse.down()
@@ -1196,6 +1205,7 @@ def cell_scope_reset(run):
     """A node masked and unmasked: no cached text returns without a fresh read."""
     context, page = open_lead(run)
     try:
+        page.locator("[data-filter='xmsgMeta']").click()
         run.fx.deny = True
         run.fx.send({"v": 1, "type": "gap", "sub": "fleet", "reason": "scope_changed", "unknown_loss": False, "reset": True})
         run.fx.send({"v": 1, "type": "snapshot", "sub": "fleet", "part": 0, "final": True, "stream_epoch": "e2",
@@ -1260,6 +1270,7 @@ def cell_grant_denied(run):
     """Denied bodies fold into one line out of the reading stream; a denied conversation reveals nothing."""
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
+        page.locator("[data-filter='xmsgMeta']").click()
         fold = page.locator("[data-fold]")
         expect(fold).to_have_count(1, timeout=8000)
         expect(fold.locator("summary")).to_contain_text("3 messages without text")
@@ -1301,6 +1312,7 @@ def cell_empty_vs_unavailable(run):
     run.fx.bodies = False
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
+        page.locator("[data-filter='xmsgMeta']").click()
         expect(page.locator("[data-state='bodies-unavailable']")).to_contain_text(f"all {2 * PAIRS + 1} messages")
         expect(page.locator("[data-state='no-messages']")).to_have_count(0)
         expect(page.locator("[data-fold]")).to_have_count(1)
@@ -1388,7 +1400,7 @@ def cell_empty_opens_transcript(run):
         expect(page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 1))).to_be_visible(timeout=8000)
         expect(page.locator("[data-source-tab='xmsg']")).to_have_attribute("aria-selected", "true")
         expect(page.locator("[data-transcript-pane]")).to_have_count(0)
-        assert len(frames_of(run.fx, "harness_transcript")) == 1, frames_of(run.fx, "harness_transcript")
+        assert len(frames_of(run.fx, "harness_transcript")) == 2, frames_of(run.fx, "harness_transcript")
     finally:
         context.close()
 
@@ -1453,6 +1465,8 @@ def cell_transcript_live(run):
         expect(pane.get_by_text("Replayed text")).to_have_count(0)
         page.locator("[data-source-tab='xmsg']").click()
         expect(pane).to_have_count(0)
+        for k in ("txUser", "txAssistant", "txToolCall", "txToolResult", "txTurn"):
+            page.locator(f"[data-filter='{k}']").click()
         with run.fx.cond:
             assert run.fx.cond.wait_for(lambda: any(f["sub"] == fourth["sub"]
                 for f in frames_of(run.fx, "unsubscribe")), timeout=5)
@@ -1497,7 +1511,7 @@ def exercise_transcript_lane_revocation(run, lane):
         page.locator("[data-source-tab='transcript']").click()
         request = wait_live_open(run.fx, 1)
         live_frame(run.fx, request, "01J00000000000000000000001", [(4, "Protected live text")], 4, snapshot=True)
-        expect(page.get_by_text("Protected live text")).to_have_count(1)
+        expect(page.locator("[data-transcript-pane]").get_by_text("Protected live text")).to_have_count(1)
         assert len(run.fx.conns) == 2
         lanes = tuple(run.fx.conns)
         run.fx.refuse_upgrade = True
@@ -1564,6 +1578,7 @@ def cell_fold_reason_inline(run):
     """The fold line carries its reason; the per-row list stays behind the click."""
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
+        page.locator("[data-filter='xmsgMeta']").click()
         summary = page.locator("[data-fold] summary")
         expect(summary).to_contain_text("3 messages without text: not found or denied for this sign-in ·", timeout=8000)
         assert "why?" not in summary.inner_text()
@@ -1591,6 +1606,7 @@ def cell_availability_words(run):
         "retained_at_capture" if mid == "m-null-rac" else "not_recorded")} for j, mid in enumerate(CODE_SENTENCES)]
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
+        page.locator("[data-filter='xmsgMeta']").click()
         summary = page.locator("[data-fold] summary")
         expect(summary).to_contain_text(f"{3 + len(CODE_SENTENCES)} messages without text:", timeout=8000)
         expect(summary).to_contain_text("not found or denied for this sign-in (3)")
@@ -1611,6 +1627,7 @@ def cell_availability_words_delayed_read(run):
     run.fx.body_gates["m-code-internal"] = (arrived, allow)
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
+        page.locator("[data-filter='xmsgMeta']").click()
         assert arrived.wait(8), "the middle body read never reached the fixture"
         summary = page.locator("[data-fold] summary")
         expect(summary).to_have_count(1)
@@ -2416,6 +2433,140 @@ def cell_send_no_echo(run):
         context.close()
 
 
+def iso_at(sec):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(sec))
+
+
+def cell_stream_filter_defaults(run):
+    """All stream filters start on except xmsgMeta, which starts off and hides metadata-only rows."""
+    context, page = run.page(conv_hash(BOX, AUDIT))
+    try:
+        for k in ("txUser", "txAssistant", "txToolCall", "txToolResult", "txTurn", "xmsgSend", "xmsgReply"):
+            expect(page.locator(f"[data-filter='{k}']")).to_have_attribute("aria-pressed", "true")
+        expect(page.locator("[data-filter='txThinking']")).to_have_count(0)
+        expect(page.locator("[data-filter='xmsgMeta']")).to_have_attribute("aria-pressed", "false")
+        expect(page.locator("[data-fold]")).to_have_count(0)
+        page.locator("[data-filter='xmsgMeta']").click()
+        expect(page.locator("[data-filter='xmsgMeta']")).to_have_attribute("aria-pressed", "true")
+        expect(page.locator("[data-fold]")).to_have_count(1, timeout=8000)
+    finally:
+        context.close()
+
+
+def cell_stream_filter_kinds(run):
+    """Each toggle hides and restores its kind; xmsg and transcript interleave chronologically."""
+    # LEAD has PAIRS=12 xmsg pairs at NOW - 12*120 .. NOW - 120 + 60.
+    # Place transcript events between pair 10 (NOW - 240) and pair 11 (NOW - 120).
+    base_ts = NOW - 210
+    run.fx.transcript_events = [
+        {"kind": "turn_started", "timestamp": iso_at(base_ts)},
+        {"kind": "message", "role": "user", "content": {"text": TX_USER, "truncated": False}, "timestamp": iso_at(base_ts + 5)},
+        {"kind": "tool_call", "name": "Bash", "arguments": {"text": "git status --short", "truncated": False}, "timestamp": iso_at(base_ts + 15)},
+        {"kind": "tool_result", "output": {"text": " M notes.md", "truncated": False}, "timestamp": iso_at(base_ts + 20)},
+        {"kind": "message", "role": "assistant", "content": {"text": TX_ASSISTANT, "truncated": False}, "timestamp": iso_at(base_ts + 25)},
+        {"kind": "turn_completed", "timestamp": iso_at(base_ts + 30)},
+    ]
+    run.fx.extra_history = [{"kind": "exchange", "node": BOX, "event": event(
+        901, NOW - 150, "message_recorded", LEAD, BUILD, "m-meta-filter", "not_recorded")}]
+    context, page = open_lead(run)
+    try:
+        expect(page.locator("[data-tx-kind]").first).to_be_attached(timeout=8000)
+        expect(page.locator("[data-filter='txThinking']")).to_have_count(0)
+        # Check chronological interleaving: send 10 -> TX_USER -> send 11
+        keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(e => e.dataset.item)")
+        idx_send10 = keys.index("msg:m-10:")
+        idx_tx_user = keys.index("tx:page:1")
+        idx_send11 = keys.index("msg:m-11:")
+        assert idx_send10 < idx_tx_user < idx_send11, (idx_send10, idx_tx_user, idx_send11, keys)
+
+        checks = [
+            ("txUser", "[data-stream] [data-tx-kind='txUser']", 1),
+            ("txAssistant", "[data-stream] [data-tx-kind='txAssistant']", 1),
+            ("txToolCall", "[data-stream] [data-tx-kind='txToolCall']", 1),
+            ("txToolResult", "[data-stream] [data-tx-kind='txToolResult']", 1),
+            ("txTurn", "[data-stream] [data-tx-kind='txTurn']", 2),
+            ("xmsgSend", "[data-stream] .mc-msg:not(.mc-reply)", PAIRS + 1),
+            ("xmsgReply", "[data-stream] .mc-msg.mc-reply", PAIRS),
+        ]
+        for filt, sel, count in checks:
+            expect(page.locator(sel)).to_have_count(count)
+            page.locator(f"[data-filter='{filt}']").click()
+            expect(page.locator(sel)).to_have_count(0)
+            page.locator(f"[data-filter='{filt}']").click()
+            expect(page.locator(sel)).to_have_count(count)
+
+        # xmsgMeta starts off (hiding m-meta-filter) and toggles on
+        expect(page.locator("[data-fold]")).to_have_count(0)
+        page.locator("[data-filter='xmsgMeta']").click()
+        expect(page.locator("[data-fold]")).to_have_count(1)
+        page.locator("[data-filter='xmsgMeta']").click()
+        expect(page.locator("[data-fold]")).to_have_count(0)
+
+        # Transcript tab also respects transcript filters
+        page.locator("[data-filter='txToolCall']").click()
+        page.locator("[data-source-tab='transcript']").click()
+        pane = page.locator("[data-transcript-pane]")
+        expect(pane.locator("[data-tx-kind='txToolCall']")).to_have_count(0)
+        expect(pane.locator("[data-tx-kind='txUser']")).to_have_count(1)
+    finally:
+        context.close()
+
+
+def cell_stream_filter_anchor(run):
+    """Hiding a kind keeps the scroll anchor if still visible, or moves to the nearest visible row."""
+    context, page = open_lead(run)
+    try:
+        expect(page.locator("[data-tx-kind]").first).to_be_attached(timeout=8000)
+        anchor_key = "msg:m-6:1"
+        page.evaluate("""key => {
+            const box = document.querySelector('[data-stream]');
+            const el = box.querySelector(`[data-item="${key}"]`);
+            box.scrollTop = el.offsetTop - box.offsetTop;
+            box.dispatchEvent(new Event('scroll'));
+        }""", anchor_key)
+        page.wait_for_timeout(200)
+        # Hide an unrelated kind (txToolCall): anchor_key stays at top of viewport
+        page.locator("[data-filter='txToolCall']").click()
+        page.wait_for_timeout(150)
+        top_after_unrelated = page.evaluate("""key => {
+            const box = document.querySelector('[data-stream]');
+            const el = box.querySelector(`[data-item="${key}"]`);
+            return Math.abs(el.getBoundingClientRect().top - box.getBoundingClientRect().top);
+        }""", anchor_key)
+        assert top_after_unrelated < 12, f"anchor moved when hiding unrelated kind: {top_after_unrelated}"
+
+        # Now hide anchor's own kind (xmsgReply): nearest visible row (msg:m-6: or msg:m-7:) stays near top
+        page.locator("[data-filter='xmsgReply']").click()
+        page.wait_for_timeout(150)
+        nearest_top = page.evaluate("""() => {
+            const box = document.querySelector('[data-stream]');
+            const bTop = box.getBoundingClientRect().top;
+            const els = ['msg:m-6:', 'msg:m-7:'].map(k => box.querySelector(`[data-item="${k}"]`)).filter(Boolean);
+            return Math.min(...els.map(e => Math.abs(e.getBoundingClientRect().top - bTop)));
+        }""")
+        assert nearest_top < 120, f"did not stay near nearest visible row when hiding anchor kind: {nearest_top}"
+    finally:
+        context.close()
+
+
+def cell_stream_filter_persist(run):
+    """Filter toggle state persists in localStorage across a page reload."""
+    context, page = open_lead(run)
+    try:
+        expect(page.locator("[data-tx-kind]").first).to_be_attached(timeout=8000)
+        page.locator("[data-filter='txToolCall']").click()
+        page.locator("[data-filter='xmsgMeta']").click()
+        expect(page.locator("[data-filter='txToolCall']")).to_have_attribute("aria-pressed", "false")
+        expect(page.locator("[data-filter='xmsgMeta']")).to_have_attribute("aria-pressed", "true")
+        page.reload()
+        expect(page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 1))).to_be_visible(timeout=8000)
+        expect(page.locator("[data-filter='txToolCall']")).to_have_attribute("aria-pressed", "false")
+        expect(page.locator("[data-filter='xmsgMeta']")).to_have_attribute("aria-pressed", "true")
+        expect(page.locator("[data-stream] [data-tx-kind='txToolCall']")).to_have_count(0)
+    finally:
+        context.close()
+
+
 CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
@@ -2486,6 +2637,10 @@ CELLS = {
     "send-revoke": cell_send_revoke,
     "send-no-echo": cell_send_no_echo,
     "flag-binding-echo": cell_flag_binding_echo,
+    "stream-filter-defaults": cell_stream_filter_defaults,
+    "stream-filter-kinds": cell_stream_filter_kinds,
+    "stream-filter-anchor": cell_stream_filter_anchor,
+    "stream-filter-persist": cell_stream_filter_persist,
 }
 WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
@@ -2689,10 +2844,23 @@ MUTANTS = [
     ("send-revoke-drops-draft", "send-revoke", "app.tsx",
      "        forgetPlaces(true);", "        forgetPlaces();"),
     ("send-optimistic-echo", "send-no-echo", "app.tsx",
-     '  items.push(...readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound"));',
-     '  items.push(...readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound"));\n'
+     '  const boundItems = readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters);',
+     '  const boundItems = readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters);\n'
      '  const echo = client.sends.get(conv.key);\n'
-     '  if (echo?.stage === "sent") items.push({ kind: "section", scope: "bound", key: "echo", label: echo.text });'),
+     '  if (echo?.stage === "sent") boundItems.push({ kind: "section", scope: "bound", key: "echo", label: echo.text });'),
+    ("filter-meta-on-by-default", "stream-filter-defaults", "model.ts",
+     "  xmsgMeta: false,", "  xmsgMeta: true,"),
+    ("filter-tx-ignored", "stream-filter-kinds", "app.tsx",
+     "    .filter(({ ev }) => filters[transcriptFilterKey(ev)])", "    .filter(() => true)"),
+    ("filter-xmsg-ignored", "stream-filter-kinds", "model.ts",
+     "  const showSend = filters?.xmsgSend ?? true;", "  const showSend = true;"),
+    ("filter-no-interleave", "stream-filter-kinds", "app.tsx",
+     "  const combined = [...historyItems, ...boundItems, ...txItems].sort((a, b) => itemSortAt(a) - itemSortAt(b));",
+     "  const combined = [...historyItems, ...boundItems, ...txItems];"),
+    ("filter-no-persist", "stream-filter-persist", "model.ts",
+     "    storage()?.setItem(FILTER_KEY, JSON.stringify(filters));", ""),
+    ("filter-anchor-no-fallback", "stream-filter-anchor", "app.tsx",
+     "      ? [...all.slice(idx + 1), ...all.slice(0, idx).reverse()]", "      ? []"),
 ]
 
 
@@ -2747,6 +2915,7 @@ def screenshots(p, args, assets, out: Path):
             context, page = open_lead(run, context=context)
             live(run, "m-g2", LEAD, BUILD, 950)
             page.locator(".mc-text").filter(has_text=GEN2_TEXT).wait_for(timeout=5000)
+            page.locator("[data-filter='xmsgMeta']").click()
             page.locator("[data-fold] summary").first.click()
             page.locator("[data-draft]").fill("Synthetic draft: rerun module 11 with the new closure check.")
             page.wait_for_timeout(600)
