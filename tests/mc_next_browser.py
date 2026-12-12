@@ -1130,6 +1130,73 @@ def cell_periodic_running_stays_green(run):
         context.close()
 
 
+def cell_dot_tooltip(run):
+    """Each session dot carries a title and aria-label with the status and verification time or reason."""
+    run.fx.legacy = True
+    run.fx.activity[LEAD] = act("working", NOW - 30)
+    run.fx.activity[BUILD] = act("idle", NOW - 120)
+    run.fx.activity[AUDIT] = act("blocked", NOW - 15)
+    run.fx.activity[LEGACY] = None
+    context, page = open_lead(run)
+    try:
+        for sid, prefix in (
+            (LEAD, "Running · verified "),
+            (BUILD, "Idle · verified "),
+            (AUDIT, "Needs permission · verified "),
+        ):
+            dot = page.locator(f".mc-session[data-session='{conv_key(WS1 if sid == LEAD else BOX, sid)}'] .mc-dot")
+            expect(dot).to_have_attribute("title", re.compile(rf"^{re.escape(prefix)}.+ago$"))
+            expect(dot).to_have_attribute("aria-label", re.compile(rf"^{re.escape(prefix)}.+ago$"))
+        # Stale working decays to unknown with aged-out detail; legacy without activity reports unavailable.
+        run.fx.push({"kind": "endpoint_upserted", "node": BOX, **endpoint(BUILD, BOX, "codex", "nix-builder", act("working", NOW - 1900, rev=2))})
+        stale_dot = page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}'] .mc-dot")
+        expect(stale_dot).to_have_attribute("title", "Unknown · activity report aged out", timeout=5000)
+        expect(stale_dot).to_have_attribute("aria-label", "Unknown · activity report aged out")
+        legacy_dot = page.locator(f".mc-session[data-session='{conv_key(WS1, LEGACY)}'] .mc-dot")
+        expect(legacy_dot).to_have_attribute("title", re.compile(r"^Activity unavailable · "))
+        expect(legacy_dot).to_have_attribute("aria-label", re.compile(r"^Activity unavailable · "))
+    finally:
+        context.close()
+
+
+def cell_status_legend_toggles(run):
+    """The ? button in the picker header toggles a four-line status dot legend."""
+    context, page = open_lead(run)
+    try:
+        toggle = page.locator("[data-legend-toggle]")
+        legend = page.locator("[data-status-legend]")
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(legend).to_have_count(0)
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "true")
+        expect(legend).to_be_visible()
+        expect(legend.locator("li")).to_have_count(4)
+        toggle.click()
+        expect(toggle).to_have_attribute("aria-expanded", "false")
+        expect(legend).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_idle_vs_unknown_dot(run):
+    """Reported idle (muted solid) and unknown / no activity (dashed ring) render distinctly."""
+    run.fx.legacy = True
+    run.fx.activity[BUILD] = act("idle", NOW - 60)
+    context, page = open_lead(run)
+    try:
+        idle_dot = page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}'] .mc-dot-idle")
+        unknown_dot = page.locator(f".mc-session[data-session='{conv_key(WS1, LEGACY)}'] .mc-dot-unknown")
+        expect(idle_dot).to_have_count(1)
+        expect(unknown_dot).to_have_count(1)
+        idle_style = idle_dot.evaluate("el => ({ bg: getComputedStyle(el).backgroundColor, border: getComputedStyle(el).borderTopStyle })")
+        unknown_style = unknown_dot.evaluate("el => ({ bg: getComputedStyle(el).backgroundColor, border: getComputedStyle(el).borderTopStyle })")
+        assert idle_style["bg"] != unknown_style["bg"], f"idle and unknown dot backgrounds must differ: {idle_style} vs {unknown_style}"
+        assert unknown_style["border"] == "dashed", f"unknown dot must use dashed border, got {unknown_style}"
+        assert idle_style["border"] == "none", f"idle dot must not use dashed border, got {idle_style}"
+    finally:
+        context.close()
+
+
 def cell_draft_tab_only(run):
     """Draft text lives in the tab: it survives a switch, never reaches localStorage, and a new tab has none."""
     seed = run.page()
@@ -2853,6 +2920,9 @@ CELLS = {
     "stream-filter-anchor": cell_stream_filter_anchor,
     "stream-filter-persist": cell_stream_filter_persist,
     "stream-filter-live-and-divider": cell_stream_filter_live_and_divider,
+    "dot-tooltip": cell_dot_tooltip,
+    "status-legend-toggles": cell_status_legend_toggles,
+    "idle-vs-unknown-dot": cell_idle_vs_unknown_dot,
 }
 WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
@@ -2956,6 +3026,15 @@ MUTANTS = [
     ("working-always-decays", "periodic-running-stays-green", "../../mc-roster/src/status.ts",
      "    if (nowSecs !== undefined && nowSecs - act.fresh_at >= STALE_WORKING_SECS) {",
      "    if (true) {"),
+    ("no-dot-tooltip", "dot-tooltip", "app.tsx",
+     '        <span class={`mc-dot mc-dot-${c.status.status}`} role="img" aria-label={tip} title={tip} />',
+     '        <span class={`mc-dot mc-dot-${c.status.status}`} aria-hidden="true" />'),
+    ("legend-toggle-noop", "status-legend-toggles", "app.tsx",
+     "          onClick={() => setShowLegend(!showLegend)}",
+     "          onClick={() => {}}"),
+    ("idle-same-as-unknown", "idle-vs-unknown-dot", "mc-next.css",
+     ".mc-dot-unknown { background: transparent; border: 1.5px dashed var(--muted); }",
+     ".mc-dot-unknown { background: var(--muted); }"),
     ("unavailable-as-empty", "empty-vs-unavailable", "app.tsx",
      "  else if (rows.length === 0) state =", "  else if (withText === 0) state ="),
     # the picker, the empty and fold states, the transcript

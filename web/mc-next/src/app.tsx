@@ -9,8 +9,8 @@ import { Component, Fragment, h } from "preact";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
-import type { ChannelMessageRow } from "../../mc-roster/src/projection.ts";
-import { describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
+import { type ChannelMessageRow, formatAgeMs } from "../../mc-roster/src/projection.ts";
+import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, type HarnessLiveView, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
@@ -121,14 +121,24 @@ function RequestSummary({ client, waiting, atAddress }: { client: Client; waitin
   );
 }
 
-function SessionRow({ client, c, waiting, atAddress, selected, inactive }: {
-  client: Client; c: Conversation; waiting: Set<string>; atAddress: Set<string>; selected: string | null; inactive: boolean;
+function dotTooltip(reading: StatusReading, serverNowMs: number): string {
+  const head = reading.label ? reading.label[0].toUpperCase() + reading.label.slice(1) : reading.status;
+  if (reading.detail) return `${head} · ${reading.detail}`;
+  if (reading.verifiedAt !== undefined) {
+    return `${head} · verified ${formatAgeMs(serverNowMs - reading.verifiedAt)} ago`;
+  }
+  return head;
+}
+
+function SessionRow({ client, c, waiting, atAddress, selected, inactive, serverNowMs }: {
+  client: Client; c: Conversation; waiting: Set<string>; atAddress: Set<string>; selected: string | null; inactive: boolean; serverNowMs: number;
 }) {
+  const tip = dotTooltip(c.status, serverNowMs);
   return (
     <li>
       <a href={formatHash(c)} class="mc-session" data-session={c.key} data-inactive-session={inactive ? "" : undefined}
         aria-current={c.key === selected ? "true" : undefined}>
-        <span class={`mc-dot mc-dot-${c.status.status}`} aria-hidden="true" />
+        <span class={`mc-dot mc-dot-${c.status.status}`} role="img" aria-label={tip} title={tip} />
         <span class="mc-session-name">{c.name}</span>
         {waiting.has(c.key)
           ? <span class="mc-needs" data-needs-you>{client.viewer ? "waiting" : "needs you"}</span>
@@ -145,18 +155,39 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
 }) {
   // Tab memory only: the inactive line starts folded in every new tab.
   const [showInactive, setShowInactive] = useState(false);
+  const [showLegend, setShowLegend] = useState(false);
   const hosts = [...new Map(conversations.map((c) => [hostGroup(c.node).key, hostGroup(c.node).label])).entries()]
     .sort((a, b) => a[1].localeCompare(b[1]));
   const shown = conversations.filter((c) => host === "" || hostGroup(c.node).key === host);
-  const { active, inactive } = pickerGroups(client.store, shown, pinned, client.store.nowServerMs(Date.now()) / 1000);
+  const serverNowMs = client.store.nowServerMs(Date.now());
+  const { active, inactive } = pickerGroups(client.store, shown, pinned, serverNowMs / 1000);
   // The open session stays in view under a folded line.
   const loose = showInactive ? undefined : inactive.find((c) => c.key === selected);
   const row = (c: Conversation, off: boolean) => (
-    <SessionRow key={c.key} client={client} c={c} waiting={waiting} atAddress={atAddress} selected={selected} inactive={off} />
+    <SessionRow key={c.key} client={client} c={c} waiting={waiting} atAddress={atAddress} selected={selected} inactive={off} serverNowMs={serverNowMs} />
   );
   return (
     <nav class="mc-picker" aria-label="Sessions">
-      <RequestSummary client={client} waiting={waiting.size} atAddress={atAddress.size} />
+      <div class="mc-picker-head">
+        <RequestSummary client={client} waiting={waiting.size} atAddress={atAddress.size} />
+        <button
+          type="button"
+          class="mc-legend-toggle"
+          data-legend-toggle
+          title="Status dot key"
+          aria-label="Status dot key"
+          aria-expanded={showLegend}
+          onClick={() => setShowLegend(!showLegend)}
+        >?</button>
+      </div>
+      {showLegend ? (
+        <ul class="mc-legend" data-status-legend aria-label="Status dot key">
+          <li><span class="mc-dot mc-dot-running" aria-hidden="true" /><span>Running or background</span></li>
+          <li><span class="mc-dot mc-dot-needs_human" aria-hidden="true" /><span>Needs you</span></li>
+          <li><span class="mc-dot mc-dot-idle" aria-hidden="true" /><span>Idle (reported idle)</span></li>
+          <li><span class="mc-dot mc-dot-unknown" aria-hidden="true" /><span>Unknown / no activity (hollow: offline)</span></li>
+        </ul>
+      ) : null}
       <label class="mc-host">
         <span>Host</span>
         <select data-host-select value={host} onChange={(e) => onHost((e.currentTarget as HTMLSelectElement).value)}>
