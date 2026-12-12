@@ -1652,8 +1652,10 @@ test("recipient copies merge with the verified sender and stop at a new incarnat
     const raw = JSON.stringify({ v: 1, type: "history_page", re: 5, truncated: false, items });
     store.applyMessage(decodeServerMessage(raw), Buffer.byteLength(raw), 1000);
   };
-  page([item("gateway", 1, {}), item("receiver", 2, { recipient_receipt: receipt })]);
+  page([item("receiver", 1, { from: "writer@transport-alias" }),
+    item("receiver", 2, { recipient_receipt: receipt }), item("gateway", 3, {})]);
   assert.equal(store.channelRows.length, 1);
+  assert.equal(store.channelRows[0].from, receipt.sender);
   assert.deepEqual(recipientCopy(store, store.channelRows[0], receipt.recipient), receipt);
   assert.equal(recipientCopy(store, store.channelRows[0], "other@receiver"), undefined);
   activity.incarnation += 1;

@@ -484,6 +484,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(crate::session_context::SCHEMA)?;
         conn.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
         conn.execute_batch(crate::message_body::SCHEMA)?;
+        conn.execute_batch(crate::recipient_body::SCHEMA)?;
         conn.execute_batch(crate::executor_forward::SCHEMA)?;
         conn.execute_batch(crate::public_selection::SCHEMA)?;
         conn.execute_batch(crate::activity::SCHEMA)?;

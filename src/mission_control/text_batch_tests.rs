@@ -812,6 +812,25 @@ async fn recipient_copy_reads_only_the_authorized_receiver_with_an_exact_witness
     assert_eq!(next(&mut socket).await["type"], "text_batch_done");
     assert_eq!(*stub.batches.lock().unwrap(), vec![(receiver.clone(), 1)]);
 
+    let restricted = h
+        .issuer
+        .authority
+        .mint_machine_with_permissions(
+            &h.native.record.principal,
+            "receipt-reader",
+            vec![Scope::Fleet],
+            None,
+            60,
+            Some(vec![Permission::ObserveFull, Permission::Transcript]),
+        )
+        .unwrap();
+    let (mut restricted_socket, _) = h.connect(&restricted.handle).await;
+    send(&mut restricted_socket, request(2, "m-receipt")).await;
+    let refused = next(&mut restricted_socket).await;
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    assert!(!has_text(&refused));
+    assert_eq!(stub.batches(), 1);
+
     send(&mut socket, request(3, "m-no-witness")).await;
     assert_eq!(next(&mut socket).await["code"], "not_found_or_denied");
     assert_eq!(next(&mut socket).await["type"], "text_batch_done");

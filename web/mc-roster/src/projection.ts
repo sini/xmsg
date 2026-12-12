@@ -797,10 +797,14 @@ export class RosterStore {
       reason: ev.reason,
       available: ev.available,
     };
-    const receipt = ev.recipient_receipt?.sender === ev.from && ev.recipient_receipt?.recipient === ev.to
+    const receipt = ev.recipient_receipt?.recipient.endsWith(`@${nodeName}`)
+      && ev.recipient_receipt.sender === ev.from && ev.recipient_receipt.recipient === ev.to
       ? ev.recipient_receipt : undefined;
     const prior = this.channelByKey.get(key);
-    if (ev.message_id && prior && (receipt || prior.recipientReceipt) &&
+    const witness = receipt ?? prior?.recipientReceipt;
+    const sameReceiptNode = witness && ev.to === witness.recipient && prior?.to === witness.recipient
+      && witness.recipient.endsWith(`@${nodeName}`) && prior.stages.some((s) => s.node === nodeName);
+    if (ev.message_id && prior && witness && !sameReceiptNode &&
         ((ev.from && prior.from && ev.from !== prior.from) || (ev.to && prior.to && ev.to !== prior.to))) {
       key = `${key}:${JSON.stringify([ev.from, ev.to])}`;
     }
@@ -814,7 +818,10 @@ export class RosterStore {
         return;
       }
       existing.stages.push(stage);
-      if (receipt) existing.recipientReceipt = receipt;
+      if (receipt) {
+        existing.recipientReceipt = receipt;
+        existing.from = receipt.sender;
+      }
       if (!existing.from && ev.from) existing.from = ev.from;
       if (!existing.to && ev.to) existing.to = ev.to;
       if (!existing.thread_id && ev.thread_id) existing.thread_id = ev.thread_id;

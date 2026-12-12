@@ -1612,7 +1612,7 @@ MUTANTS = [
     ('legacy-retry-denied', 'text: legacy reads require a click on the exact row', 'projection.ts', '    if (msg.type === "error") item.code = msg.code;', '    if (msg.type === "error") item.code = "unsupported";'),
     ('legacy-wrong-reply', 'text: legacy reads require a click on the exact row', 'projection.ts', 'item.reply = msg.replies.find((reply) => reply.message_id === messageId && reply.seq === seq);', 'item.reply = msg.replies.length ? { ...msg.replies[0], seq } : undefined;'),
     ("click-to-load", "text: an owner sees a send's text and a reply's text without a click", "conversations.ts",
-     "      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId, ...(seq !== undefined ? { textSeq: String(seq) } : {}) });\n", ""),
+     "      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId, ...(receipt ? { textReceipt: JSON.stringify(receipt) } : {}), ...(seq !== undefined ? { textSeq: String(seq) } : {}) });\n", ""),
     ("no-concurrency-cap", "text: at most three reads in flight, newest on screen first", "main.ts",
      "const TEXT_IN_FLIGHT = 3;", "const TEXT_IN_FLIGHT = 99;"),
     ("oldest-first", "text: at most three reads in flight, newest on screen first", "main.ts",

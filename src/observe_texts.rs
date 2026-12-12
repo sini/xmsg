@@ -228,6 +228,88 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recipient_route_requires_current_transcript_peer_and_audit() {
+        let fed = source(true);
+        let proc_root = std::path::Path::new(crate::process::LIVE_PROC_ROOT);
+        let pid = std::process::id();
+        let start: i64 = crate::process::starttime(proc_root, pid)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let boot = crate::process_identity::boot_id_for_proc_root(proc_root).unwrap();
+        let receipt = {
+            let db = fed.db.lock().unwrap();
+            crate::message_body::install(&db, Some(3600)).unwrap();
+            crate::recipient_body::install(&db, true).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO session_activity_meta VALUES (1, ?1, 1)",
+                ["0123456789abcdef0123456789abcdef"],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO session_activity
+                 (address,harness,incarnation,owner_pid,owner_started_at,owner_boot_id,
+                  state,open_correlations,changed_at,fresh_at)
+                 VALUES ('worker','codex',1,?1,?2,?3,'idle','[]',1,1)",
+                rusqlite::params![pid, start, boot],
+            )
+            .unwrap();
+            let receipt = crate::recipient_body::bind(
+                &db,
+                proc_root,
+                "from@gateway".into(),
+                "worker@forward.node".into(),
+                pid,
+            )
+            .unwrap()
+            .unwrap();
+            crate::recipient_body::capture(
+                &db,
+                proc_root,
+                "inbound",
+                &receipt,
+                "synthetic receipt text",
+            )
+            .unwrap();
+            receipt
+        };
+        let uri = "/fed/v2/observe/texts";
+        let query = json!({"v":2,"items":[{"message_id":"inbound","receipt":receipt}]});
+        let (status, body) = request(&fed, "POST", uri, &query).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["items"][0]["body"]["text"], "synthetic receipt text");
+        let replace_peer = |transcript| {
+            let entry = json!({"collector":{"address":"127.0.0.1:1",
+                "pin":format!("sha256:{}", "a".repeat(64)),"allow":["observe"],
+                "observe_transcript":transcript}});
+            fed.fixture_replace_initial_peers(Arc::new(
+                crate::fed::PeersMap::load_from_json(&entry.to_string()).unwrap(),
+            ));
+        };
+        replace_peer(false);
+        let (status, body) = request(&fed, "POST", uri, &query).await;
+        assert_eq!(status, 403, "{body}");
+        assert!(!body.to_string().contains("synthetic receipt text"));
+        replace_peer(true);
+
+        {
+            let db = fed.db.lock().unwrap();
+            let route: String = db.query_row(
+                "SELECT route FROM message_body_audit WHERE message_id='inbound' AND disposition='released'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(route, "recipient");
+            db.execute_batch("ALTER TABLE message_body_audit RENAME TO disabled_audit")
+                .unwrap();
+        }
+        let (status, body) = request(&fed, "POST", uri, &query).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["items"][0]["status"], "unavailable");
+        assert!(body["items"][0]["body"].is_null());
+    }
+
     #[tokio::test]
     async fn one_batch_spends_one_text_token_and_keeps_projection_independent() {
         let mut fed = source(true);
