@@ -448,6 +448,14 @@ def cell_portrait(browser, origin, fx):
             pane_is(page, WS1, name)
             expect(page.locator(".mc-ws-rail")).to_be_hidden()
         expect(page.locator("[data-ws-back]")).to_be_hidden()
+        page.wait_for_function(
+            """() => {
+                const bs = [...document.querySelectorAll("[data-ws-picker], [role='tab'], .mc-ws-host, [data-needs-jump]")];
+                const p = document.querySelector(".mc-ws-pane");
+                return bs.length > 0 && bs.every(b => b.getBoundingClientRect().height > 0) && p && p.getBoundingClientRect().width > 0;
+            }""",
+            timeout=8000,
+        )
         heights = page.locator("[data-ws-picker], [role='tab'], .mc-ws-host, [data-needs-jump]").evaluate_all(
             "bs => bs.map(b => b.getBoundingClientRect().height)")
         assert min(heights) >= 44, heights
