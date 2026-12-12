@@ -10,7 +10,7 @@
  * retries. It is never shown as "unavailable".
  */
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
-import type { ServerMessage } from "../../mc-roster/src/protocol.ts";
+import type { HarnessPage, ServerMessage } from "../../mc-roster/src/protocol.ts";
 import { RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey } from "./model.ts";
@@ -46,6 +46,15 @@ export interface FetchJob {
   node: string;
   messageId: string;
   after?: number;
+}
+
+/** One session's harness transcript page, read with the existing `harness_transcript` request. */
+export interface HarnessView {
+  node: string;
+  session: string;
+  pending?: number;
+  page?: HarnessPage;
+  error?: string;
 }
 
 const RATE_BACKOFF_MS = 15_000;
@@ -96,6 +105,8 @@ export class Client {
   /** Lookups of an unsettled decision's original receipt, by correlation id; and requests already looked up. */
   private lookupById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny" }>();
   private readonly reconciled = new Set<string>();
+  /** The harness transcript page on screen (one at a time, read-only). */
+  harness: HarnessView | null = null;
 
   constructor(readonly viewer: boolean) {}
 
@@ -192,6 +203,7 @@ export class Client {
     // Also clears message bodies and replies (RosterStore.clearGrantScoped).
     this.store.clearAllForReauth();
     this.bindings.clear();
+    this.harness = null;
     this.forgetExecutors();
     this.emit("data");
   }
@@ -221,6 +233,7 @@ export class Client {
     this.queue = [];
     this.inFlight = null;
     this.bindings.clear();
+    this.harness = null;
     this.decideById.clear();
     this.decideByRequest.clear();
   }
@@ -264,7 +277,7 @@ export class Client {
       this.send({
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
-          : ["observe", "activity", "transcript", "message_body", "executor", ...(INLINE_DECIDE ? ["commands"] : [])],
+          : ["observe", "activity", "transcript", "harness_transcript", "message_body", "executor", ...(INLINE_DECIDE ? ["commands"] : [])],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -304,8 +317,9 @@ export class Client {
           return;
         }
         if (this.settleFetch(msg)) return;
+        if (this.settleHarness(msg)) return;
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
-        if (msg.type === "message_body" || msg.type === "transcript") return;
+        if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript") return;
         if (this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
           adoptPrincipal(msg.actor.principal);
@@ -336,6 +350,7 @@ export class Client {
       this.ws = null;
       this.store.wsOpen = false;
       this.inFlight = null;
+      this.harness = null;
       this.closeExecutors();
       if (ev.code === 4409) {
         this.stopped = "incompatible";
@@ -575,6 +590,32 @@ export class Client {
     this.readmitting = true;
     this.store.reconnecting = true;
     this.connect();
+    return true;
+  }
+
+  /**
+   * Reads one page of a session's harness transcript (`cursor` for the next page). The server
+   * applies the same grant as the current view's transcript; nothing here writes to the session.
+   */
+  readHarness(node: string, session: string, cursor?: string): void {
+    if (this.viewer || this.halted || !this.store.wsOpen || !this.has("harness_transcript")) return;
+    const id = this.nextId++;
+    this.harness = { node, session, pending: id, page: this.harness?.node === node && this.harness.session === session ? this.harness.page : undefined };
+    this.send({ v: 1, type: "harness_transcript", id, node, session, ...(cursor ? { cursor } : {}) });
+    this.emit("data");
+  }
+
+  /** Settles the harness read in flight. True when the message was its answer. */
+  private settleHarness(msg: ServerMessage): boolean {
+    const h = this.harness;
+    if (!h || h.pending === undefined || !("re" in msg) || msg.re !== h.pending) return false;
+    if (msg.type === "harness_transcript") {
+      if (msg.node !== h.node || msg.session !== h.session) return true;
+      this.harness = { node: h.node, session: h.session, page: msg.page };
+    } else if (msg.type === "error") {
+      this.harness = { node: h.node, session: h.session, error: msg.code };
+    } else return false;
+    this.emit("data");
     return true;
   }
 

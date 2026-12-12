@@ -45,6 +45,10 @@ BUILD = f"9e41b7d2-5c3a-4f08-b6e1-3d7a0c9f2e58@{BOX}"
 AUDIT = f"2c3d4e50-3333-4f08-b6e1-3d7a0c9f2e59@{BOX}"
 TRAVEL = f"8a9b0c10-4444-4f08-b6e1-3d7a0c9f2e60@{LAP}"
 LEGACY = f"4d5e6f70-7777-4c2d-9a41-0b5d2e7f9c77@{WS1}"
+OLD = f"6c7d8e90-5555-4c2d-9a41-0b5d2e7f9c55@{WS1}"
+TX_USER = "Synthetic prompt: tidy the release notes for module 4."
+TX_ASSISTANT = "Synthetic answer: the release notes now list module 4 first."
+TX_PAGE2 = "Synthetic second page: the notes were committed."
 PAIRS = 12
 
 
@@ -192,6 +196,8 @@ class Fixture:
         self.viewer = False
         self.activity = {}          # endpoint id -> activity override
         self.lead_incarnation = 1
+        self.ended = False          # add an ended (released) session on the workstation, active a moment ago
+        self.harness_error = None   # answer harness_transcript reads with this error code
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
         self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
                      BOX: exec_view(BOX, [exec_row("build-session", 3, BUILD)]),
@@ -209,7 +215,7 @@ class Fixture:
         base = ["observe", "activity"]
         if self.viewer:
             return base
-        return base + (["transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
+        return base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
 
     def roster_shell(self) -> bytes:
         return (
@@ -260,7 +266,9 @@ class Fixture:
                      lead, act("working", NOW - 30, self.rev, incarnation=self.lead_incarnation))),
                  endpoint(QUIET, WS1, "claude", "release-notes", act("idle", NOW - 900)),
              ] + ([{"descriptor": {"id": LEGACY, "node": WS1, "kind": "instance", "harness": "claude",
-                                   "state": "registered", "label": "legacy-agent"}}] if self.legacy else [])},
+                                   "state": "registered", "label": "legacy-agent"}}] if self.legacy else [])
+               + ([{"descriptor": {"id": OLD, "node": WS1, "kind": "instance", "harness": "codex", "state": "released",
+                                   "label": "old-run"}, "activity": act("idle", NOW - 100)}] if self.ended else [])},
             {"node": BOX, "status": "stale" if self.box_stale else "healthy", "delivery": "live",
              "last_source_at": NOW_MS - 4000, "history_hidden": False, "activity_authority": "complete",
              "endpoints_truncated": False, "exchanges": [], "source_gaps": [], "endpoints": [
@@ -348,7 +356,11 @@ class Fixture:
                 return
 
             def answer():
-                if mid in self.rate_limit_once:
+                if mid.startswith("m-code-"):
+                    out = {"v": 1, "type": "error", "re": msg["id"], "code": mid[len("m-code-"):], "fatal": False}
+                elif mid.startswith("m-null-"):
+                    out = {"v": 1, "type": "message_body", "re": msg["id"], "node": msg["node"], "message_id": mid, "body": None}
+                elif mid in self.rate_limit_once:
                     self.rate_limit_once.discard(mid)
                     out = {"v": 1, "type": "error", "re": msg["id"], "code": "rate_limited", "fatal": False}
                 elif "audit" in mid or self.deny:
@@ -375,6 +387,26 @@ class Fixture:
                         "text": REPLIES[mid], "truncated": False}] if mid in REPLIES else []
             ws_send_text(conn, json.dumps({"v": 1, "type": "transcript", "re": msg["id"], "node": msg["node"],
                                            "message_id": mid, "replies": replies, "has_more": False}))
+        elif t == "harness_transcript":
+            if self.harness_error:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": self.harness_error,
+                                               "fatal": False}))
+                return
+            empty = {"ignored_records": 0, "oversized_records": 0, "malformed_records": 0,
+                     "earlier_window_omitted": False, "incomplete_tail": False}
+            if msg.get("cursor"):
+                page = {"events": [{"kind": "message", "role": "assistant", "content": {"text": TX_PAGE2, "truncated": False}}],
+                        **empty}
+            else:
+                page = {"events": [
+                    {"kind": "turn_started"},
+                    {"kind": "message", "role": "user", "content": {"text": TX_USER, "truncated": False}},
+                    {"kind": "tool_call", "name": "Bash", "arguments": {"text": "git status --short", "truncated": False}},
+                    {"kind": "tool_result", "output": {"text": " M notes.md", "truncated": False}},
+                    {"kind": "message", "role": "assistant", "content": {"text": TX_ASSISTANT, "truncated": False}},
+                    {"kind": "turn_completed"}], **empty, "next_cursor": "a" * 32}
+            ws_send_text(conn, json.dumps({"v": 1, "type": "harness_transcript", "re": msg["id"], "node": msg["node"],
+                                           "session": msg["session"], "page": page}))
         elif t == "prepare":
             mode = self.decide_mode
             if mode.startswith("prepare-error:"):
@@ -981,6 +1013,157 @@ def cell_empty_vs_unavailable(run):
         context.close()
 
 
+# ----- the picker, the empty and fold states, the transcript ------------------------------------
+
+def sessions(page, group):
+    return page.locator(f"[data-{group}-sessions] .mc-session").evaluate_all("els => els.map(e => e.dataset.session)")
+
+
+def cell_picker_active_first(run):
+    """Active sessions first, by most recent activity; ended and lost ones behind one counted line, kept per tab."""
+    run.fx.ended = True
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        want = [conv_key(BOX, BUILD), conv_key(WS1, LEAD), conv_key(BOX, AUDIT), conv_key(WS1, QUIET)]
+        assert sessions(page, "active") == want, sessions(page, "active")
+        toggle = page.locator("[data-inactive-toggle]")
+        expect(toggle).to_have_text("2 inactive (show)")
+        expect(page.locator("[data-inactive-sessions]")).to_have_count(0)
+        toggle.click()
+        expect(toggle).to_have_text("2 inactive (hide)")
+        # The ended session was active a moment ago: recency does not make an ended session active.
+        assert sessions(page, "inactive") == [conv_key(WS1, OLD), conv_key(LAP, TRAVEL)], sessions(page, "inactive")
+        expect(page.locator(f".mc-session[data-session='{conv_key(WS1, OLD)}']")).to_contain_text("ended")
+        page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}']").click()
+        expect(page.locator(f"[data-conversation='{conv_key(BOX, BUILD)}']")).to_be_visible()
+        expect(toggle).to_have_text("2 inactive (hide)")
+        kept = page.evaluate("Object.keys(localStorage).filter(k => !k.startsWith('mc.next.pos:') && "
+                             "!['mc.next.last', 'mc.next.principal'].includes(k))")
+        assert kept == [], f"the inactive line's state left the tab: {kept}"
+        _, again = run.page(conv_hash(WS1, LEAD), context=context)
+        expect(again.locator("[data-inactive-toggle]")).to_have_text("2 inactive (show)")
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_picker_attention(run):
+    """A session named by an attention item stays in view, however inactive."""
+    run.fx.ended = True
+    run.fx.attention = [{"id": "att-travel", "kind": "blocked_input", "node": LAP, "endpoint": TRAVEL, "since": NOW - 60,
+                         "detail": {"delivery": "delayed"}}]
+    context, page = run.page()
+    try:
+        expect(page.locator(f"[data-active-sessions] .mc-session[data-session='{conv_key(LAP, TRAVEL)}']")).to_be_visible()
+        expect(page.locator("[data-inactive-toggle]")).to_have_text("1 inactive (show)")
+    finally:
+        context.close()
+
+
+def cell_picker_host_filter(run):
+    """The host filter applies to both groups, and each count is the filtered count."""
+    run.fx.ended = True
+    context, page = run.page()
+    try:
+        page.select_option("[data-host-select]", label="laptop")
+        expect(page.locator("[data-no-active]")).to_be_visible()
+        expect(page.locator("[data-inactive-toggle]")).to_have_text("1 inactive (show)")
+        page.locator("[data-inactive-toggle]").click()
+        assert sessions(page, "inactive") == [conv_key(LAP, TRAVEL)], sessions(page, "inactive")
+        page.select_option("[data-host-select]", label="workstation")
+        expect(page.locator("[data-inactive-toggle]")).to_have_text("1 inactive (hide)")
+        assert sessions(page, "inactive") == [conv_key(WS1, OLD)], sessions(page, "inactive")
+        assert sessions(page, "active") == [conv_key(WS1, LEAD), conv_key(WS1, QUIET)], sessions(page, "active")
+    finally:
+        context.close()
+
+
+def cell_empty_opens_transcript(run):
+    """An empty xmsg conversation says so plainly and opens the harness transcript; a busy one opens on xmsg."""
+    context, page = run.page(conv_hash(WS1, QUIET))
+    try:
+        expect(page.locator("[data-state='no-messages']")).to_have_text("No xmsg messages with this session yet.")
+        expect(page.locator("[data-source-tab='transcript']")).to_have_attribute("aria-selected", "true")
+        expect(page.locator("[data-transcript-pane]")).to_contain_text(TX_USER, timeout=8000)
+        reads = frames_of(run.fx, "harness_transcript")
+        assert len(reads) == 1 and reads[0]["node"] == WS1 and f"{reads[0]['session']}@{WS1}" == QUIET, reads
+        assert set(reads[0]) == {"v", "type", "id", "node", "session"}, reads[0]
+        page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD)}']").click()
+        expect(page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 1))).to_be_visible(timeout=8000)
+        expect(page.locator("[data-source-tab='xmsg']")).to_have_attribute("aria-selected", "true")
+        expect(page.locator("[data-transcript-pane]")).to_have_count(0)
+        assert len(frames_of(run.fx, "harness_transcript")) == 1, frames_of(run.fx, "harness_transcript")
+    finally:
+        context.close()
+
+
+def cell_transcript_readonly(run):
+    """The transcript is labelled as its own source, offers nothing to type or send, and pages forward."""
+    context, page = open_lead(run)
+    try:
+        page.locator("[data-source-tab='transcript']").click()
+        pane = page.locator("[data-transcript-pane]")
+        expect(pane.locator("[data-transcript-label]")).to_contain_text(
+            "Harness transcript · a separate source from the xmsg conversation, read-only")
+        expect(pane).to_contain_text(TX_ASSISTANT, timeout=8000)
+        expect(pane.locator("textarea, input, select, [contenteditable]")).to_have_count(0)
+        expect(pane.locator("details summary").first).to_have_text("Tool call: Bash")
+        expect(page.locator("[data-xmsg-pane]")).to_be_hidden()
+        before = len(run.fx.frames)
+        pane.get_by_role("button", name="Next transcript page").click()
+        expect(pane).to_contain_text(TX_PAGE2, timeout=5000)
+        sent = [f for f in run.fx.frames[before:] if f["type"] not in ("message_body", "transcript")]
+        assert [f["type"] for f in sent] == ["harness_transcript"] and sent[0].get("cursor") == "a" * 32, sent
+        run.fx.harness_error = "unavailable"
+        page.locator(f".mc-session[data-session='{conv_key(WS1, QUIET)}']").click()
+        expect(page.locator("[data-transcript-state='error']")).to_contain_text(
+            "Harness transcript unavailable: its node did not answer, or refused the read.", timeout=5000)
+    finally:
+        context.close()
+
+
+def cell_fold_reason_inline(run):
+    """The fold line carries its reason; the per-row list stays behind the click."""
+    context, page = run.page(conv_hash(BOX, AUDIT))
+    try:
+        summary = page.locator("[data-fold] summary")
+        expect(summary).to_contain_text("3 messages without text: not found or denied for this sign-in ·", timeout=8000)
+        assert "why?" not in summary.inner_text()
+        expect(page.locator("[data-fold] .mc-fold-rows")).to_be_hidden()
+    finally:
+        context.close()
+
+
+# Each body answer the server can give and the words it must read as.
+CODE_SENTENCES = {
+    "m-code-forbidden": "this sign-in's grant does not allow this read",
+    "m-code-unavailable": "its node did not answer, or does not capture or share message text",
+    "m-code-capability_unavailable": "this server does not offer this read",
+    "m-code-internal": "Mission Control failed to read it",
+    "m-code-bad_message": "Mission Control refused the read as malformed",
+    "m-null-nr": "recorded before text capture was enabled at its node, or since purged",
+    "m-null-rac": "captured at its node, since purged there",
+}
+
+
+def cell_availability_words(run):
+    """Every body answer reads as its own true sentence; mixed reasons are listed inline with counts."""
+    run.fx.extra_history = [{"kind": "exchange", "node": BOX, "event": event(
+        600 + j, NOW - 600 + j, "message_recorded", AUDIT, BUILD, mid,
+        "retained_at_capture" if mid == "m-null-rac" else "not_recorded")} for j, mid in enumerate(CODE_SENTENCES)]
+    context, page = run.page(conv_hash(BOX, AUDIT))
+    try:
+        summary = page.locator("[data-fold] summary")
+        expect(summary).to_contain_text(f"{3 + len(CODE_SENTENCES)} messages without text:", timeout=8000)
+        expect(summary).to_contain_text("not found or denied for this sign-in (3)")
+        for mid, words in CODE_SENTENCES.items():
+            expect(summary).to_contain_text(f"{words} (1)")
+        text = summary.inner_text()
+        assert "_" not in text and "server answered" not in text, text
+    finally:
+        context.close()
+
+
 # ----- slice 2: requests in context ------------------------------------------------------------
 # Inline decide is off by default (INLINE_DECIDE in model.ts): the default build hands every request
 # off; every executor request hands off until the executor attests its binding (Unit B).
@@ -1482,6 +1665,13 @@ CELLS = {
     "grant-denied": cell_grant_denied,
     "lost-contact": cell_lost_contact,
     "empty-vs-unavailable": cell_empty_vs_unavailable,
+    "picker-active-first": cell_picker_active_first,
+    "picker-attention": cell_picker_attention,
+    "picker-host-filter": cell_picker_host_filter,
+    "empty-opens-transcript": cell_empty_opens_transcript,
+    "transcript-readonly": cell_transcript_readonly,
+    "fold-reason-inline": cell_fold_reason_inline,
+    "availability-words": cell_availability_words,
     "request-handoff": cell_request_handoff,
     "request-sanitized": cell_request_sanitized,
     "request-not-decidable": cell_request_not_decidable,
@@ -1565,6 +1755,27 @@ MUTANTS = [
      "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),
     ("unavailable-as-empty", "empty-vs-unavailable", "app.tsx",
      "  else if (rows.length === 0) state =", "  else if (withText === 0) state ="),
+    # the picker, the empty and fold states, the transcript
+    ("everything-active", "picker-active-first", "model.ts",
+     '  if (s === "offline") return false;\n', '  return true;\n'),
+    ("picker-by-name", "picker-active-first", "model.ts",
+     "last.get(b.key)! - last.get(a.key)! || a.name.localeCompare(b.name)", "a.name.localeCompare(b.name)"),
+    ("attention-not-pinned", "picker-attention", "app.tsx",
+     ", ...all.filter((c) => hasAttention(store, c)).map((c) => c.key)]", "]"),
+    ("inactive-ignores-host", "picker-host-filter", "app.tsx",
+     "  const { active, inactive } = pickerGroups(client.store, shown, pinned, client.store.nowServerMs(Date.now()) / 1000);",
+     "  const { active } = pickerGroups(client.store, shown, pinned, client.store.nowServerMs(Date.now()) / 1000);\n"
+     "  const { inactive } = pickerGroups(client.store, conversations, pinned, client.store.nowServerMs(Date.now()) / 1000);"),
+    ("empty-stays-on-xmsg", "empty-opens-transcript", "app.tsx",
+     '  const tab = chosen ?? (xmsgEmpty ? "transcript" : "xmsg");', '  const tab = chosen ?? "xmsg";'),
+    ("transcript-unlabelled", "transcript-readonly", "app.tsx",
+     "        Harness transcript · a separate source from the xmsg conversation, read-only.", "        Transcript."),
+    ("reason-behind-click", "fold-reason-inline", "app.tsx",
+     " without text: {reason} · {first", " without text · {first"),
+    ("code-word-missing", "availability-words", "app.tsx",
+     '  internal: "Mission Control failed to read it",\n', ""),
+    ("null-body-generic", "availability-words", "model.ts",
+     '? "body:purged" : "body:not_recorded"', '? "body:not_recorded" : "body:not_recorded"'),
     # slice 2: requests in context (flag-* cells build with INLINE_DECIDE on, then the mutant)
     ("address-match-counts", "request-handoff", "model.ts",
      "  return requests.some((r) => r.kind !== \"expired\" && !r.unattested);", "  return requests.some((r) => r.kind !== \"expired\");"),
@@ -1575,7 +1786,7 @@ MUTANTS = [
     ("inline-on-by-default", "request-handoff", "model.ts",
      "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;"),
     ("no-needs-you-marker", "request-viewer", "app.tsx",
-     "              {waiting.has(c.key)", "              {false && waiting.has(c.key)"),
+     "        {waiting.has(c.key)", "        {false && waiting.has(c.key)"),
     ("raw-action", "request-sanitized", "model.ts",
      "  return `${sanitize(action.subject, 160)}", "  return `${action.subject}"),
     ("choice-ignored", "request-choice", "model.ts",

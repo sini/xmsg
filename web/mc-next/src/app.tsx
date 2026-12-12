@@ -13,19 +13,38 @@ import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, decisionBusy } from "./client.ts";
 import {
   type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
-  listConversations, loadPlace, requestAtAddress, parseHash, partition, purgeObsolete, recallLast, rememberLast, requestCoverage,
-  actionText, requestsFor, requestsHref, rowText, rowsFor, savePlace, waitsOnPerson,
+  hasAttention, harnessTarget, listConversations, loadPlace, pickerGroups, requestAtAddress, parseHash, partition, purgeObsolete,
+  recallLast, rememberLast, requestCoverage, actionText, requestsFor, requestsHref, rowText, rowsFor, sanitize, savePlace, waitsOnPerson,
 } from "./model.ts";
 
-const CODE_WORDS: Record<string, string> = {
-  not_found_or_denied: "not found or denied",
-  forbidden: "not allowed by this grant",
-  unavailable: "the node did not answer",
-  capability_unavailable: "not offered by this server",
+/** Every code the server sends for a body, reply or harness transcript read, in words. */
+export const CODE_WORDS: Record<string, string> = {
+  not_found_or_denied: "not found or denied for this sign-in",
+  forbidden: "this sign-in's grant does not allow this read",
+  unavailable: "its node did not answer, or refused the read",
+  capability_unavailable: "this server does not offer this read",
+  internal: "Mission Control failed to read it",
+  bad_message: "Mission Control refused the read as malformed",
+  rate_limited: "the read limit was reached; try again shortly",
+  stale_cursor: "the transcript changed since its last page",
 };
 
-function plainWhy(why: string): string {
-  return why.replace(/\(([a-z_]+)\)/, (_, code: string) => `(${CODE_WORDS[code] ?? code.replace(/_/g, " ")})`);
+/** Where a read's answer means more than the code's general words. */
+const SPECIFIC_WORDS: Record<string, string> = {
+  // A node with capture off refuses the read, and Mission Control reports that as `unavailable`.
+  "body:unavailable": "its node did not answer, or does not capture or share message text",
+  // The node captures text now but holds none for this send.
+  "body:not_recorded": "recorded before text capture was enabled at its node, or since purged",
+  "body:purged": "captured at its node, since purged there",
+};
+
+/** A reason in words: `body:`/`reply:`/`transcript:` codes from the server, or a sentence as it is. */
+export function plainWhy(why: string): string {
+  const specific = SPECIFIC_WORDS[why];
+  if (specific) return specific;
+  const m = /^(?:body|reply|transcript):([a-z_]+)$/.exec(why);
+  if (!m) return why;
+  return CODE_WORDS[m[1]] ?? `the server answered "${m[1].replace(/_/g, " ")}"`;
 }
 
 /** Ticks once a second inside the component that shows a clock; nothing else re-renders. */
@@ -98,13 +117,39 @@ function RequestSummary({ client, waiting, atAddress }: { client: Client; waitin
   );
 }
 
-function Picker({ client, conversations, waiting, atAddress, selected, host, onHost }: {
-  client: Client; conversations: Conversation[]; waiting: Set<string>; atAddress: Set<string>; selected: string | null; host: string;
-  onHost: (h: string) => void;
+function SessionRow({ client, c, waiting, atAddress, selected, inactive }: {
+  client: Client; c: Conversation; waiting: Set<string>; atAddress: Set<string>; selected: string | null; inactive: boolean;
 }) {
+  return (
+    <li>
+      <a href={formatHash(c)} class="mc-session" data-session={c.key} data-inactive-session={inactive ? "" : undefined}
+        aria-current={c.key === selected ? "true" : undefined}>
+        <span class={`mc-dot mc-dot-${c.status.status}`} aria-hidden="true" />
+        <span class="mc-session-name">{c.name}</span>
+        {waiting.has(c.key)
+          ? <span class="mc-needs" data-needs-you>{client.viewer ? "waiting" : "needs you"}</span>
+          : atAddress.has(c.key) ? <span class="mc-at-address" data-at-address>request at this address</span> : null}
+        <span class="mc-session-sub">{c.harness} · {c.host}{inactive ? ` · ${c.status.label}` : ""}</span>
+      </a>
+    </li>
+  );
+}
+
+function Picker({ client, conversations, waiting, atAddress, pinned, selected, host, onHost }: {
+  client: Client; conversations: Conversation[]; waiting: Set<string>; atAddress: Set<string>; pinned: Set<string>;
+  selected: string | null; host: string; onHost: (h: string) => void;
+}) {
+  // Tab memory only: the inactive line starts folded in every new tab.
+  const [showInactive, setShowInactive] = useState(false);
   const hosts = [...new Map(conversations.map((c) => [hostGroup(c.node).key, hostGroup(c.node).label])).entries()]
     .sort((a, b) => a[1].localeCompare(b[1]));
   const shown = conversations.filter((c) => host === "" || hostGroup(c.node).key === host);
+  const { active, inactive } = pickerGroups(client.store, shown, pinned, client.store.nowServerMs(Date.now()) / 1000);
+  // The open session stays in view under a folded line.
+  const loose = showInactive ? undefined : inactive.find((c) => c.key === selected);
+  const row = (c: Conversation, off: boolean) => (
+    <SessionRow key={c.key} client={client} c={c} waiting={waiting} atAddress={atAddress} selected={selected} inactive={off} />
+  );
   return (
     <nav class="mc-picker" aria-label="Sessions">
       <RequestSummary client={client} waiting={waiting.size} atAddress={atAddress.size} />
@@ -115,22 +160,19 @@ function Picker({ client, conversations, waiting, atAddress, selected, host, onH
           {hosts.map(([k, label]) => <option key={k} value={k}>{label}</option>)}
         </select>
       </label>
-      <ul class="mc-sessions">
-        {shown.map((c) => (
-          <li key={c.key}>
-            <a href={formatHash(c)} class="mc-session" data-session={c.key}
-              aria-current={c.key === selected ? "true" : undefined}>
-              <span class={`mc-dot mc-dot-${c.status.status}`} aria-hidden="true" />
-              <span class="mc-session-name">{c.name}</span>
-              {waiting.has(c.key)
-                ? <span class="mc-needs" data-needs-you>{client.viewer ? "waiting" : "needs you"}</span>
-                : atAddress.has(c.key) ? <span class="mc-at-address" data-at-address>request at this address</span> : null}
-              <span class="mc-session-sub">{c.harness} · {c.host}</span>
-            </a>
-          </li>
-        ))}
-        {shown.length === 0 ? <li class="mc-muted">No sessions on this host that your grant shows.</li> : null}
+      <ul class="mc-sessions" data-active-sessions>
+        {active.map((c) => row(c, false))}
+        {shown.length === 0 ? <li class="mc-muted">No sessions on this host that your grant shows.</li>
+          : active.length === 0 ? <li class="mc-muted" data-no-active>No active sessions{host ? " on this host" : ""}.</li> : null}
       </ul>
+      {inactive.length > 0 ? (
+        <button type="button" class="mc-inactive-toggle" data-inactive-toggle aria-expanded={showInactive}
+          onClick={() => setShowInactive(!showInactive)}>
+          {inactive.length} inactive ({showInactive ? "hide" : "show"})
+        </button>
+      ) : null}
+      {showInactive ? <ul class="mc-sessions" data-inactive-sessions>{inactive.map((c) => row(c, true))}</ul> : null}
+      {loose ? <ul class="mc-sessions" data-inactive-sessions>{row(loose, true)}</ul> : null}
     </nav>
   );
 }
@@ -161,7 +203,7 @@ export function readingItems(rows: ChannelMessageRow[], texts: RowText[], scope:
 
 function signature(items: Item[], names: string): string {
   return names + "\n" + items.map((it) => it.kind === "fold"
-    ? `${it.key}:${it.rows.length}`
+    ? `${it.key}:${it.rows.map((r) => r.why).join(",")}`
     : it.kind === "section" ? `${it.key}:${it.label}`
     : `${it.row.key}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
 }
@@ -379,20 +421,20 @@ function FoldRow({ item, names, serverNow, folds }: {
   const last = formatWhen(item.rows[n - 1].row.first_at * 1000, serverNow);
   const whys = new Map<string, number>();
   for (const r of item.rows) whys.set(r.why, (whys.get(r.why) ?? 0) + 1);
+  // The reason is on the line itself; mixed reasons are listed with their counts.
+  const reason = whys.size === 1 ? plainWhy(item.rows[0].why)
+    : [...whys].map(([why, count]) => `${plainWhy(why)} (${count})`).join("; ");
   return (
     <li class="mc-fold" data-item={item.key} data-fold={item.key} data-scope={item.scope}>
       <details open={folds.get(item.key) ?? false}
         onToggle={(e) => folds.set(item.key, (e.currentTarget as HTMLDetailsElement).open)}>
-        <summary>
-          {n} message{n === 1 ? "" : "s"} without text · {first === last ? first : `${first}–${last}`} · why?
+        <summary data-fold-reason>
+          {n} message{n === 1 ? "" : "s"} without text: {reason} · {first === last ? first : `${first}–${last}`}
         </summary>
-        <ul class="mc-why">
-          {[...whys].map(([why, count]) => <li key={why}>{count} × {plainWhy(why)}</li>)}
-        </ul>
         <ul class="mc-fold-rows">
-          {item.rows.map(({ row }) => (
+          {item.rows.map(({ row, why }) => (
             <li key={row.key}>{names(row.from)} → {names(row.to)} · {formatWhen(row.first_at * 1000, serverNow)}
-              {row.reply_id !== undefined ? " · reply" : ""}</li>
+              {row.reply_id !== undefined ? " · reply" : ""}{whys.size > 1 ? ` · ${plainWhy(why)}` : ""}</li>
           ))}
         </ul>
       </details>
@@ -551,6 +593,82 @@ function requestSig(client: Client, requests: PendingRequest[]): string {
   }).join("|");
 }
 
+/**
+ * The session's harness transcript: a separate source from xmsg, read with the existing
+ * `harness_transcript` read under the same grant as the current view. Read-only: nothing here writes.
+ */
+function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }) {
+  const target = harnessTarget(client, conv);
+  const read = client.harness;
+  const mine = typeof target !== "string" && read?.node === target.node && read.session === target.session ? read : null;
+  const wsOpen = client.store.wsOpen;
+  useEffect(() => {
+    if (typeof target !== "string" && !mine && wsOpen) client.readHarness(target.node, target.session);
+  });
+  let body: ComponentChildren;
+  if (typeof target === "string") body = <p class="mc-state" data-transcript-state="none">{target}</p>;
+  else if (!mine || mine.pending !== undefined && !mine.page) body = <p class="mc-state" data-transcript-state="loading">Loading the harness transcript…</p>;
+  else if (mine.error === "stale_cursor") {
+    body = (
+      <p class="mc-state" data-transcript-state="error">The transcript changed since its last page.{" "}
+        <button type="button" class="mc-btn" onClick={() => client.readHarness(target.node, target.session)}>Start over</button></p>
+    );
+  } else if (mine.error) {
+    body = (
+      <p class="mc-state" data-transcript-state="error">Harness transcript unavailable: {plainWhy(`transcript:${mine.error}`)}.{" "}
+        <button type="button" class="mc-btn" onClick={() => client.readHarness(target.node, target.session)}>Try again</button></p>
+    );
+  } else {
+    const page = mine.page!;
+    const omitted = page.ignored_records + page.oversized_records + page.malformed_records;
+    body = (
+      <>
+        {page.earlier_window_omitted ? <p class="mc-muted">Earlier transcript omitted.</p> : null}
+        {omitted ? <p class="mc-muted">{omitted} record{omitted === 1 ? "" : "s"} omitted.</p> : null}
+        {page.events.length === 0 ? <p class="mc-state" data-transcript-state="empty">No transcript events in this page.</p> : null}
+        <ol class="mc-tx-events" data-transcript-events>
+          {page.events.map((ev, i) => {
+            if (ev.kind === "message") {
+              return (
+                <li key={i} class={`mc-tx mc-tx-${ev.role}`}>
+                  <strong>{ev.role === "user" ? "User" : "Assistant"}</strong>
+                  <p class="mc-tx-text">{ev.content.text}{ev.content.truncated ? <em class="mc-muted"> (truncated)</em> : null}</p>
+                </li>
+              );
+            }
+            if (ev.kind === "tool_call" || ev.kind === "tool_result") {
+              const field = ev.kind === "tool_call" ? ev.arguments : ev.output;
+              return (
+                <li key={i} class="mc-tx mc-tx-tool">
+                  <details>
+                    <summary>{ev.kind === "tool_call" ? `Tool call: ${sanitize(ev.name)}` : "Tool result"}</summary>
+                    <pre class="mc-tx-pre">{field.text}{field.truncated ? "\n(truncated)" : ""}</pre>
+                  </details>
+                </li>
+              );
+            }
+            return <li key={i} class="mc-tx mc-muted">{ev.kind.replace(/_/g, " ")}</li>;
+          })}
+        </ol>
+        {page.incomplete_tail ? <p class="mc-muted">Incomplete final record omitted.</p> : null}
+        {page.next_cursor ? (
+          <button type="button" class="mc-btn" disabled={mine.pending !== undefined}
+            onClick={() => client.readHarness(target.node, target.session, page.next_cursor)}>Next transcript page</button>
+        ) : null}
+      </>
+    );
+  }
+  return (
+    <section class="mc-transcript" data-transcript-pane aria-label="Harness transcript, read-only">
+      <p class="mc-source-note" data-transcript-label>
+        Harness transcript · a separate source from the xmsg conversation, read-only. It shows what this session's
+        harness recorded; nothing here sends to the session.
+      </p>
+      {body}
+    </section>
+  );
+}
+
 const FOLDS = new Map<string, Map<string, boolean>>();
 
 function ConversationView({ client, conv, all }: { client: Client; conv: Conversation; all: Conversation[] }) {
@@ -596,12 +714,19 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
   const pending = texts.length - withText - without;
   const serverNow = store.nowServerMs(Date.now());
   const requests = requestsFor(client, conv, serverNow);
-  const transcriptHref = `/#/fleet/agent/${encodeURIComponent(conv.node)}/${encodeURIComponent(conv.id)}`;
+  // An empty xmsg conversation opens on the harness transcript, where the session's own work is.
+  const [chosen, setChosen] = useState<"xmsg" | "transcript" | null>(null);
+  const xmsgEmpty = !client.viewer && rows.length === 0 && store.historyLoaded;
+  const tab = chosen ?? (xmsgEmpty ? "transcript" : "xmsg");
 
   let state: ComponentChildren = null;
   if (client.viewer) state = <p class="mc-state" data-state="hidden">Observers do not receive message traffic.</p>;
   else if (rows.length === 0 && !store.historyLoaded) state = <p class="mc-state" data-state="loading">Loading message history…</p>;
-  else if (rows.length === 0) state = <p class="mc-state" data-state="no-messages">No messages: {conv.name} has not sent or received a message that your grant shows. New ones appear as they happen.</p>;
+  else if (rows.length === 0) state = (
+    <p class="mc-state" data-state="no-messages">
+      No xmsg messages with this session yet.{store.historyCursor ? " Older history is not loaded; load it under Coverage." : ""}
+    </p>
+  );
   else if (withText === 0 && pending === 0) {
     const whys = [...new Set(texts.map((t) => (t.kind === "none" ? plainWhy(t.why) : "")))].join("; ");
     state = <p class="mc-state" data-state="bodies-unavailable">Message text unavailable for all {rows.length} messages: {whys}.</p>;
@@ -616,12 +741,12 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
           <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
           <SessionStatus client={client} node={conv.node} id={conv.id} />
         </p>
-        <nav class="mc-sources" aria-label="Sources">
-          <span class="mc-source mc-source-current" aria-current="page">xmsg conversation</span>
-          <a class="mc-source" data-transcript-link href={transcriptHref} target="_blank" rel="noopener">
-            Harness transcript (separate source, current view)
-          </a>
-        </nav>
+        <div class="mc-sources" role="tablist" aria-label="Sources">
+          <button type="button" role="tab" class="mc-source" data-source-tab="xmsg" aria-selected={tab === "xmsg"}
+            onClick={() => setChosen("xmsg")}>xmsg conversation</button>
+          <button type="button" role="tab" class="mc-source" data-source-tab="transcript" aria-selected={tab === "transcript"}
+            onClick={() => setChosen("transcript")}>Harness transcript (separate source, read-only)</button>
+        </div>
         <details class="mc-coverage" data-coverage>
           <summary>Coverage</summary>
           <p>{rows.length} message{rows.length === 1 ? "" : "s"} · {withText} with text · {without} without · {pending} loading</p>
@@ -637,9 +762,12 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
         </details>
       </header>
       <RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />
-      {state}
-      <MessageList items={items} sig={signature(items, nameSig)} place={place} names={names} serverNow={serverNow}
-        folds={folds} onWant={(job) => client.want(job)} onPlace={save} />
+      {tab === "xmsg" || xmsgEmpty ? state : null}
+      {tab === "transcript" ? <TranscriptPane client={client} conv={conv} /> : null}
+      <div class="mc-xmsg" data-xmsg-pane hidden={tab !== "xmsg"}>
+        <MessageList items={items} sig={signature(items, nameSig)} place={place} names={names} serverNow={serverNow}
+          folds={folds} onWant={(job) => client.want(job)} onPlace={save} />
+      </div>
       {unknown
         ? <p class="mc-muted mc-note mc-composer" data-no-draft>This session reports no generation, so Mission Control keeps no draft or place for it.</p>
         : <Composer place={place} onPlace={save} name={conv.name} />}
@@ -692,6 +820,8 @@ export function App({ client }: { client: Client }) {
   const requests = new Map(all.map((c) => [c.key, requestsFor(client, c, serverNow)]));
   const waiting = new Set(all.filter((c) => waitsOnPerson(requests.get(c.key)!)).map((c) => c.key));
   const atAddress = new Set(all.filter((c) => !waiting.has(c.key) && requestAtAddress(requests.get(c.key)!)).map((c) => c.key));
+  // Always in the picker's top group: anything waiting, or named by an attention item.
+  const pinned = new Set([...waiting, ...atAddress, ...all.filter((c) => hasAttention(store, c)).map((c) => c.key)]);
   if (selected && selected.generation !== 0) rememberLast(selected.key);
 
   let main: ComponentChildren;
@@ -720,7 +850,8 @@ export function App({ client }: { client: Client }) {
         {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
       </header>
       <div class="mc-body">
-        <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} selected={selected?.key ?? null} host={host} onHost={setHost} />
+        <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} pinned={pinned}
+          selected={selected?.key ?? null} host={host} onHost={setHost} />
         <main class="mc-main">{main}</main>
       </div>
     </div>

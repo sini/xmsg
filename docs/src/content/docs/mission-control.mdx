@@ -248,6 +248,13 @@ is off, `/next/` answers 404 like any unknown path. It uses the same sign-in, an
 
 In this first version you can:
 
+- **Find the sessions that matter.** The list on the left shows active sessions first: running ones,
+  ones with a live registration, and ones active in the last hour. The most recently active come first.
+  Each shows its label (or a short id when it has none), its harness and its host. Ended sessions, and
+  sessions on a host Mission Control lost contact with, wait behind one line such as "12 inactive
+  (show)", ordered the same way. That line stays open or closed for the rest of the tab, and starts
+  closed in a new tab. A session with a request or an attention item always stays in view. The host
+  filter applies to both groups, and each count is what the filter shows.
 - **Read a conversation.** Choose a host and a session from the list on the left. The conversation
   shows each message's text and each reply's text. Text loads as messages scroll into view. Message
   text uses the owner's message text read, and reply text uses the reply text read
@@ -267,12 +274,20 @@ In this first version you can:
   **Live since you opened this session**. A session that reports no generation shows only history,
   and keeps no draft or place.
 - **See why text is missing.** Messages without text are kept out of the reading stream. Each run of
-  them becomes one line, such as "3 messages without text · 14:02–14:05 UTC · why?". Open that line to
-  see who sent them, when, and why there is no text: not recorded, removed at its node, or not
-  allowed for this sign-in. A conversation with no messages says **No messages**. A conversation
+  them becomes one line that says why, such as "2 messages without text: recorded before text capture
+  was enabled at its node, or since purged · 00:37 UTC". When a run has more than one reason, the line
+  lists each with its count. Open the line to see who sent each message and when. The reasons are:
+  recorded before text capture was enabled at its node (or since purged); captured, then purged at its
+  node; its node did not answer, or does not capture or share message text; not found or denied for
+  this sign-in; and this sign-in's grant does not allow the read. A conversation
   whose messages all lack text says so once, with the reason.
-- **Tell the sources apart.** The page shows the xmsg conversation. **Harness transcript** is a
-  separate source and opens in the current view.
+- **Read the harness transcript.** Each session has two sources, shown as tabs: the **xmsg
+  conversation** (messages sent with xmsg to and from the session) and the **Harness transcript** (what
+  the session's harness recorded: prompts, answers and tool calls). Many sessions never exchange xmsg
+  messages, so their conversation says **No xmsg messages with this session yet**, and the page opens
+  on the transcript instead. The transcript is read-only, a page at a time, with the same read and grant
+  as the current view's transcript. It is available for registered Codex, Claude and agy sessions on a
+  host Mission Control can reach.
 - **See status.** The session's status line says when Mission Control lost contact with its node.
   **Coverage** shows how many messages have text and how far back history goes.
 
