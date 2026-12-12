@@ -1048,7 +1048,10 @@ impl Client {
         if !source.supported {
             return Err(Error::Unsupported);
         }
-        let path = if source.relay.is_some() {
+        let text_batch = path == "/fed/v2/observe/texts";
+        let path = if source.relay.is_some() && text_batch {
+            format!("/fed/v2/observe/texts/relay/{}", source.node)
+        } else if source.relay.is_some() {
             path.replacen(
                 "/fed/v2/observe/",
                 &format!("/fed/v2/observe/relay/{}/", source.node),
@@ -1145,6 +1148,11 @@ impl Client {
                         .clamp(2, 60);
                     return Err(Error::RateLimited(seconds));
                 }
+                if response.status() == hyper::StatusCode::NOT_FOUND
+                    && (text_batch || source.relay.is_none())
+                {
+                    return Err(Error::EndpointNotFound);
+                }
                 if source.relay.is_some() {
                     if response.status() == hyper::StatusCode::NOT_IMPLEMENTED {
                         return Err(Error::Unsupported);
@@ -1152,8 +1160,6 @@ impl Client {
                     if response.status() == hyper::StatusCode::BAD_REQUEST {
                         return Err(Error::Malformed);
                     }
-                } else if response.status() == hyper::StatusCode::NOT_FOUND {
-                    return Err(Error::EndpointNotFound);
                 }
                 if response.status() != hyper::StatusCode::OK {
                     return Err(Error::Unavailable);

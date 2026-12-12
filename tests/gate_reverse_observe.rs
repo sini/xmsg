@@ -281,6 +281,9 @@ impl RelayFixture {
     ) -> (u16, Vec<u8>) {
         request_to(self.address, &self.hub, caller, method, uri, body, headers).await
     }
+    fn texts_uri(&self) -> String {
+        format!("/fed/v2/observe/texts/relay/{}", self.leaf.node)
+    }
     fn uri(&self, kind: &str) -> String {
         format!("/fed/v2/observe/relay/{}/{kind}", self.leaf.node)
     }
@@ -8112,7 +8115,7 @@ async fn text_batch_uses_one_control_for_a_capable_leaf() {
         serde_json::to_vec(&json!({"v":2,"items":[{"message_id":"m-one"},{"message_id":"m-two"}]}))
             .unwrap();
     let (status, bytes) = f
-        .request(&f.collector, "POST", &f.uri("texts"), body, &[])
+        .request(&f.collector, "POST", &f.texts_uri(), body, &[])
         .await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
     let result: Value = serde_json::from_slice(&bytes).unwrap();
@@ -8131,7 +8134,7 @@ async fn legacy_leaf_can_refuse_the_batch_as_one_control() {
     reload(&f.state, |config| {
         config["peers"][&f.collector.node]["observe_transcript"] = json!(true);
     });
-    let uri = f.uri("texts");
+    let uri = f.texts_uri();
     let body =
         serde_json::to_vec(&json!({"v":2,"items":[{"message_id":"m-one"},{"message_id":"m-two"}]}))
             .unwrap();
@@ -8186,7 +8189,7 @@ async fn text_batch_above_legacy_push_cap_uses_its_own_ingress() {
         .request(
             &f.collector,
             "POST",
-            &f.uri("texts"),
+            &f.texts_uri(),
             query.into_bytes(),
             &[],
         )

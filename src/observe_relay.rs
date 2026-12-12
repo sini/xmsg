@@ -550,6 +550,7 @@ pub(crate) fn router(fs: Arc<FedState>) -> Router {
             "/fed/v2/observe/relay/{leaf}/{kind}",
             get(relay).post(relay),
         )
+        .route("/fed/v2/observe/texts/relay/{leaf}", post(relay_texts))
         .route("/fed/v2/observe/relay/answer/{id}", post(answer))
         .route("/fed/v2/observe/relay/push", post(push))
         .route("/fed/v2/observe/relay/push-texts", post(push_texts))
@@ -874,19 +875,33 @@ async fn relay(
     Path((leaf, kind)): Path<(String, String)>,
     request: Request,
 ) -> Response {
+    let kind = match Kind::parse(&kind) {
+        Ok(Kind::Texts) | Err(_) => return Failure::Invalid.into_response(),
+        Ok(kind) => kind,
+    };
     match relay_inner(state, leaf, kind, request).await {
         Ok(response) => response,
         Err(error) => error.into_response(),
     }
 }
+async fn relay_texts(
+    State(state): State<Arc<RelayState>>,
+    Path(leaf): Path<String>,
+    request: Request,
+) -> Response {
+    match relay_inner(state, leaf, Kind::Texts, request).await {
+        Ok(response) => response,
+        Err(error) => error.into_response(),
+    }
+}
+
 async fn relay_inner(
     state: Arc<RelayState>,
     leaf: String,
-    kind: String,
+    kind: Kind,
     request: Request,
 ) -> Result<Response, Failure> {
     let deadline = state.now() + BUDGET;
-    let kind = Kind::parse(&kind)?;
     let posted = request.method() == axum::http::Method::POST;
     let expects_post = matches!(
         kind,

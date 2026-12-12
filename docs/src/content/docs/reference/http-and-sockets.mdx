@@ -819,6 +819,10 @@ answers its own rows `unavailable` when its request times out, without
 delaying other rows, and is not retried. A third batch while two are in flight
 is refused with `rate_limited` for the whole frame.
 
+For relayed batches the collector posts to `/fed/v2/observe/texts/relay/{leaf}`.
+A pre-batch hub returns HTTP 404 on that endpoint. Mission Control then offers
+the explicit legacy read through the regular relay route.
+
 **Node read budget.** A page spends one read token per relevant origin with a
 cache miss, regardless of the number of rows in that origin's batch. Authenticated
 owner bodies, replies, and harness transcripts share a node-side budget of

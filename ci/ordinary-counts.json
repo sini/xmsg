@@ -153,6 +153,7 @@
       {"tests": 7, "desc": "Mission Control text_batch wire, offline origin, cache, fallback and concurrency cells"},
       {"tests": 5, "desc": "text continuation, wire bound, and authenticated relay batching tests"},
       {"tests": 3, "desc": "observation text budget, configuration, and rate-limit propagation tests"},
+      {"tests": 1, "desc": "batched text reads with a pre-batch relay hub"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
