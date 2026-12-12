@@ -103,6 +103,8 @@ pub(crate) struct Query {
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub newest_first: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_before: Option<crate::observe::harness_live::HistoryFence>,
     #[serde(
         default,
         skip_serializing_if = "crate::observe_export::Audience::is_owner"
@@ -120,6 +122,11 @@ impl Query {
                 .is_some_and(|cursor| !transcript::valid_cursor(cursor))
             || self.page == 0
             || (self.page == 1) != self.cursor.is_none()
+            || self.live_before.as_ref().is_some_and(|fence| {
+                !self.newest_first
+                    || self.audience != crate::observe_export::Audience::Owner
+                    || !fence.validate()
+            })
         {
             return Err(ReadError::InvalidCursor);
         }
@@ -390,12 +397,32 @@ impl Node {
         end_cut: Option<u64>,
     ) -> Result<Page, ReadError> {
         let cursor = query.cursor.as_deref();
+        if query.live_before.is_some() && !matches!(binding, Binding::Codex(_)) {
+            return Err(ReadError::Changed);
+        }
         match binding {
             Binding::Codex(generation) => {
                 let runtime = crate::codex::for_db(&fs.db);
                 let runtime = runtime.try_lock().map_err(|_| ReadError::Busy)?;
                 if runtime.store.transcript_generation(&query.session) != Some(*generation) {
                     return Err(ReadError::Changed);
+                }
+                if let Some(fence) = &query.live_before {
+                    if *generation != fence.activity.incarnation {
+                        return Err(ReadError::Changed);
+                    }
+                    let end = cursor
+                        .is_none()
+                        .then(|| fence.byte_before(fs, &query.session))
+                        .transpose()?;
+                    return readers.codex.read_before(
+                        &runtime.store,
+                        &runtime.config,
+                        scope,
+                        &query.session,
+                        cursor,
+                        end,
+                    );
                 }
                 readers.codex.read_from(
                     &runtime.store,
@@ -566,6 +593,12 @@ pub(crate) fn read_page(
         };
     }
     audit(fs, peer, query, "started", 0)?;
+    let fence_current = || {
+        query
+            .live_before
+            .as_ref()
+            .is_none_or(|fence| fence.current(fs, &query.session))
+    };
     let result = (|| {
         let is_public = query.audience == crate::observe_export::Audience::Public;
         let (binding, cut, end_cut, public_key) = if is_public {
@@ -574,6 +607,9 @@ pub(crate) fn read_page(
         } else {
             (node.resolve(fs, &query.session)?, 0, None, None)
         };
+        if !fence_current() {
+            return Err(ReadError::Changed);
+        }
         let identity = match &binding {
             Binding::Codex(generation) | Binding::EndedCodex { generation, .. } => {
                 format!("codex:{generation}")
@@ -587,8 +623,17 @@ pub(crate) fn read_page(
             }
         };
         let scope = hex::encode(Sha256::digest(
-            serde_json::to_vec(&(peer, route, &query.scope, identity, is_public, cut, end_cut))
-                .map_err(|_| ReadError::Unavailable)?,
+            serde_json::to_vec(&(
+                peer,
+                route,
+                &query.scope,
+                identity,
+                is_public,
+                cut,
+                end_cut,
+                &query.live_before,
+            ))
+            .map_err(|_| ReadError::Unavailable)?,
         ));
         let page = node.read(fs, &mut readers, &binding, &scope, query, cut, end_cut)?;
         let body = serde_json::to_vec(&page).map_err(|_| ReadError::Unavailable)?;
@@ -607,7 +652,8 @@ pub(crate) fn read_page(
                 .ok()
                 .is_some_and(|b| b == binding)
         };
-        if body.len() > transcript::WIRE_PAGE_BYTES || !recheck_ok || !current() {
+        if body.len() > transcript::WIRE_PAGE_BYTES || !recheck_ok || !fence_current() || !current()
+        {
             return Err(ReadError::Changed);
         }
         if let Some(key) = public_key {
@@ -628,7 +674,7 @@ pub(crate) fn read_page(
     match result {
         Ok(body) => {
             audit(fs, peer, query, "released", body.len())?;
-            if !current() {
+            if !fence_current() || !current() {
                 return Err(ReadError::Unavailable);
             }
             Ok(body)
@@ -665,6 +711,7 @@ mod tests {
             cursor: None,
             page: 1,
             newest_first: false,
+            live_before: None,
             audience: crate::observe_export::Audience::Owner,
         };
         let wire = serde_json::to_string(&owner_q).unwrap();
@@ -673,6 +720,7 @@ mod tests {
 
         let pub_q = Query {
             newest_first: false,
+            live_before: None,
             audience: crate::observe_export::Audience::Public,
             ..owner_q
         };
@@ -785,6 +833,7 @@ mod tests {
             cursor: None,
             page: 1,
             newest_first: false,
+            live_before: None,
             audience: crate::observe_export::Audience::Public,
         };
         let res = read_page(&fed, "collector", "direct", &query, || true);

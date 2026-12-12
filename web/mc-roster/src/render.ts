@@ -59,7 +59,7 @@ function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
   if (!view) return section;
   if (view.pending !== undefined && !view.page) {
     section.appendChild(el("p", "mc-muted", "Loading transcript…"));
-  } else if (view.error) {
+  } else if (view.error && !view.page) {
     const stale = view.error === "stale_cursor";
     section.appendChild(el("p", "mc-muted", stale ? "Transcript changed. Open it again to start over." : "Transcript unavailable."));
     if (stale) {
@@ -72,10 +72,14 @@ function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
     const page = view.page;
     const body = el("div", "mc-transcript-box");
     body.dataset.harnessScroll = "";
-    const more = page.next_cursor ? el("button", "mc-btn", page.newest_first ? "Load earlier" : "Load more") : null;
+    const more = page.next_cursor ? el("button", "mc-btn", view.error ? "Try again" : page.newest_first ? "Load earlier" : "Load more") : null;
     if (more) {
       more.type = "button";
       more.disabled = view.pending !== undefined;
+      if (view.error) {
+        more.dataset.harnessRetry = "";
+        more.title = view.error === "rate_limited" ? "The node is rate limiting transcript reads." : "The page is temporarily unavailable.";
+      }
       more.onclick = () => controls.next(page.next_cursor);
     }
     if (!page.newest_first) body.appendChild(el("p", "mc-muted", legacyTranscriptNotice));
@@ -126,7 +130,7 @@ function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
         const top = body.scrollTop;
         const up = top < Number(body.dataset.harnessScrollTop ?? top);
         body.dataset.harnessScrollTop = String(top);
-        if (up && top <= 32 && !more.disabled) controls.next(page.next_cursor);
+        if (up && top <= 32 && !more.disabled && !view.error) controls.next(page.next_cursor);
       }, { passive: true });
     }
   }

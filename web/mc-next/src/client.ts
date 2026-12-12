@@ -1,4 +1,4 @@
-import { prependHarnessPage } from "../../mc-roster/src/harness-pages.ts";
+import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/src/harness-pages.ts";
 /**
  * The preview client's connection: the existing Mission Control WebSocket protocol, decoded by the
  * shared strict decoders and projected by the shared RosterStore. It adds no request type.
@@ -89,7 +89,10 @@ export interface FetchJob {
 }
 
 /** One session's harness transcript page, read with the existing `harness_transcript` request. */
+interface HarnessCheckpoint { incarnation: string; offset: number }
+
 export interface HarnessView {
+  liveBefore?: HarnessCheckpoint;
   node: string;
   session: string;
   pending?: number;
@@ -102,7 +105,7 @@ export interface HarnessLiveView {
   node: string;
   session: string;
   request?: { id: number; sub: string };
-  checkpoint?: { incarnation: string; offset: number };
+  checkpoint?: HarnessCheckpoint;
   rows: HarnessLiveRow[];
   place?: { top: number; following: boolean; seen: number };
   state: "opening" | "live" | "reconnecting" | "gap" | "unsupported" | "error";
@@ -464,7 +467,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_lane", "message_body", "text_batch", "executor", "commands", "send"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "message_body", "text_batch", "executor", "commands", "send"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -901,12 +904,15 @@ export class Client {
    * Reads one page of a session's harness transcript (`cursor` for the next page). The server
    * applies the same grant as the current view's transcript; nothing here writes to the session.
    */
-  readHarness(node: string, session: string, cursor?: string): void {
+  readHarness(node: string, session: string, cursor?: string, liveBefore?: HarnessCheckpoint): void {
     if (this.viewer || this.halted || !this.store.wsOpen || !this.has("harness_transcript")) return;
+    if (this.harness?.node === node && this.harness.session === session && this.harness.pending !== undefined) return;
     const id = this.nextId++;
-    this.harness = { node, session, pending: id, page: cursor && this.harness?.node === node && this.harness.session === session ? this.harness.page : undefined };
+    this.harness = { node, session, liveBefore, pending: id,
+      page: cursor && this.harness?.node === node && this.harness.session === session ? this.harness.page : undefined };
     this.send({ v: 1, type: "harness_transcript", id, node, session, ...(cursor ? { cursor } : {}),
-      ...(this.has("harness_transcript_tail") ? { tail_v1: true } : {}) });
+      ...(this.has("harness_transcript_tail") ? { tail_v1: true } : {}),
+      ...(liveBefore ? { live_before: liveBefore } : {}) });
     this.emit("data");
   }
 
@@ -916,9 +922,12 @@ export class Client {
     if (!h || h.pending === undefined || !("re" in msg) || msg.re !== h.pending) return false;
     if (msg.type === "harness_transcript") {
       if (msg.node !== h.node || msg.session !== h.session) return true;
-      this.harness = { node: h.node, session: h.session, page: prependHarnessPage(h.page, msg.page) };
+      this.harness = { node: h.node, session: h.session, liveBefore: h.liveBefore, page: prependHarnessPage(h.page, msg.page) };
     } else if (msg.type === "error") {
-      this.harness = { node: h.node, session: h.session, error: msg.code };
+      this.harness = {
+        node: h.node, session: h.session, liveBefore: h.liveBefore, error: msg.code,
+        page: retryableHarnessPageError(msg.code) ? h.page : undefined,
+      };
     } else return false;
     this.emit("data");
     return true;
@@ -1002,6 +1011,7 @@ export class Client {
     const ws = this.harnessLiveSocket;
     this.harnessLiveSocket = null;
     this.harnessLive = null;
+    if (this.harness?.liveBefore) this.harness = null;
     if (ws?.readyState === WebSocket.OPEN && view.request) {
       ws.send(JSON.stringify({ v: 1, type: "unsubscribe", id: this.nextId++, sub: view.request.sub }));
     }

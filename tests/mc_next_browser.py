@@ -237,6 +237,7 @@ class Fixture:
         self.harness_error = None   # answer harness_transcript reads with this error code
         self.attest = False         # set_approval rows carry an exact binding to their address's current generation
         self.harness_live = False
+        self.harness_live_history = False
         self.harness_live_unsupported = False
         self.history_before = None
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
@@ -265,6 +266,7 @@ class Fixture:
             base.append("harness_transcript_tail")
         return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
                 + (["harness_live_lane"] if self.harness_live else [])
+                + (["harness_live_history"] if self.harness_live_history else [])
                 + (["text_batch"] if self.batch and self.bodies else []) + (
             ["send"] if self.send_cap else []))
 
@@ -569,6 +571,10 @@ class Fixture:
                     page["events"][-1]["error"] = True
                     page["events"] = [dict(kind="message", role="assistant", content=dict(text=f"Tail row {i}", truncated=False))
                                       for i in range(36)] + page["events"]
+            if self.harness_live_history and msg.get("live_before"):
+                page = {"events": [{"kind": "message", "role": "assistant",
+                                    "content": {"text": "Before the live snapshot", "truncated": False}}],
+                        **empty, "newest_first": True}
             ws_send_text(conn, json.dumps({"v": 1, "type": "harness_transcript", "re": msg["id"], "node": msg["node"],
                                            "session": msg["session"], "page": page}))
         elif t == "prepare":
@@ -1471,6 +1477,39 @@ def cell_transcript_live(run):
         context.close()
 
 
+def cell_transcript_live_history(run):
+    run.fx.harness_live = True
+    run.fx.harness_tail = True
+    run.fx.harness_live_history = True
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        page.locator("[data-source-tab='transcript']").click()
+        request = wait_live_open(run.fx, 1)
+        epoch = "01J00000000000000000000001"
+        entries = [(i, f"Live history row {i}. " + "Long displayable text. " * 18) for i in range(20, 36)]
+        live_frame(run.fx, request, epoch, entries, 35, snapshot=True)
+        region = page.locator(".mc-live-transcript")
+        expect(region.locator("[data-harness-row]")).to_have_count(16)
+        anchor = region.locator('[data-harness-row="20"]')
+        base_top = region.evaluate("""el => {
+            el.scrollTop = 12;
+            el.dispatchEvent(new Event("scroll"));
+            return el.querySelector('[data-harness-row="20"]').getBoundingClientRect().top;
+        }""")
+        expect(region.get_by_text("Before the live snapshot")).to_have_count(1)
+        read = frames_of(run.fx, "harness_transcript")[0]
+        assert read["live_before"] == {"incarnation": epoch, "offset": 20}, read
+        assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top") - base_top) <= 1
+        live_frame(run.fx, request, epoch, [(36, "Next live entry")], 36)
+        expect(region.locator("[data-harness-row]")).to_have_count(18)
+        expect(region.get_by_text("Next live entry")).to_have_count(1)
+        assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top") - base_top) <= 1
+        assert len(frames_of(run.fx, "harness_live")) == 1
+        assert len(frames_of(run.fx, "harness_transcript")) == 1
+    finally:
+        context.close()
+
+
 def cell_transcript_live_follow(run):
     run.fx.harness_live = True
     context, page = run.page(conv_hash(BOX, BUILD))
@@ -1592,6 +1631,35 @@ def cell_transcript_tail_anchor(run):
         assert abs(new_top - old_top) <= 1, (old_top, new_top)
         reads = frames_of(run.fx, "harness_transcript")
         assert len(reads) == 2 and reads[1]["cursor"] == "a" * 32
+    finally:
+        context.close()
+
+
+def cell_transcript_tail_retry(run):
+    run.fx.harness_tail = True
+    context, page = open_lead(run)
+    try:
+        page.locator("[data-source-tab='transcript']").click()
+        pane = page.locator("[data-transcript-pane]")
+        rows = pane.locator("[data-transcript-events] li")
+        expect(rows).to_have_count(42)
+        anchor = pane.locator('[data-harness-row="-42"]')
+        run.fx.harness_error = "rate_limited"
+        old_top = pane.evaluate("""el => {
+            el.scrollTop = 12;
+            return el.querySelector('[data-harness-row="-42"]').getBoundingClientRect().top;
+        }""")
+        retry = pane.get_by_role("button", name="Try again")
+        expect(retry).to_be_attached()
+        expect(rows).to_have_count(42)
+        assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top") - old_top) <= 1
+        run.fx.harness_error = None
+        pane.evaluate("(el) => el.querySelector('[data-harness-retry]').click()")
+        expect(rows.first).to_contain_text(TX_PAGE2)
+        expect(rows).to_have_count(43)
+        assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top") - old_top) <= 1
+        reads = frames_of(run.fx, "harness_transcript")
+        assert len(reads) == 3 and reads[1]["cursor"] == reads[2]["cursor"] == "a" * 32
     finally:
         context.close()
 
@@ -2496,9 +2564,11 @@ CELLS = {
     "empty-opens-transcript": cell_empty_opens_transcript,
     "transcript-readonly": cell_transcript_readonly,
     "transcript-tail-anchor": cell_transcript_tail_anchor,
+    "transcript-tail-retry": cell_transcript_tail_retry,
     "transcript-tail-legacy": cell_transcript_tail_legacy,
     "transcript-live": cell_transcript_live,
     "transcript-live-follow": cell_transcript_live_follow,
+    "transcript-live-history": cell_transcript_live_history,
     "transcript-live-revoked": cell_transcript_live_revoked,
     "transcript-control-revoked": cell_transcript_control_revoked,
     "transcript-live-legacy": cell_transcript_live_legacy,
@@ -2552,6 +2622,13 @@ def build_edits(cell):
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("older-retry-discards-rows", "transcript-tail-retry", "client.ts",
+     "page: retryableHarnessPageError(msg.code) ? h.page : undefined", "page: undefined"),
+    ("live-history-uses-tail-offset", "transcript-live-history", "app.tsx",
+     "incarnation: view.checkpoint.incarnation, offset: first", "incarnation: view.checkpoint.incarnation, offset: latest"),
+    ("live-history-unanchored-prepend", "transcript-live-history", "app.tsx",
+     "element.scrollTop += top - saved.top;", "element.scrollTop = element.scrollHeight;"),
+
     ("tail-drop-scroll-anchor", "transcript-tail-anchor", "app.tsx",
      "viewport.scrollTop + top - saved.top", "viewport.scrollHeight"),
     ("tail-hide-legacy-label", "transcript-tail-legacy", "app.tsx",

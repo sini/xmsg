@@ -764,17 +764,43 @@ function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number) {
   return <li key={key} data-harness-row={key} class="mc-tx mc-muted">{"error" in ev && ev.error ? "turn ended with an error" : ev.kind.replace(/_/g, " ")}</li>;
 }
 
-function LiveTranscript({ view, restart }: { view: HarnessLiveView | null; restart: () => void }) {
+function LiveTranscript({ client, view, restart }: {
+  client: Client; view: HarnessLiveView | null; restart: () => void;
+}) {
   const latest = view?.checkpoint?.offset ?? 0;
   const box = useRef<HTMLDivElement>(null);
   const previousBox = useRef<HTMLDivElement | null>(null);
   const following = useRef(view?.place?.following ?? true);
   const incarnation = useRef(view?.checkpoint?.incarnation);
   const [seen, setSeen] = useState(view?.place?.seen ?? 0);
+  const read = client.harness;
+  const archive = view && read?.node === view.node && read.session === view.session
+    && read.liveBefore?.incarnation === view.checkpoint?.incarnation && read.liveBefore ? read : null;
+  const first = view?.rows[0]?.offset;
+  const before = archive?.liveBefore ?? (view?.checkpoint && first !== undefined
+    ? { incarnation: view.checkpoint.incarnation, offset: first } : undefined);
+  const canPage = !!(before && client.has("harness_transcript_tail") && client.has("harness_live_history")
+    && (!archive?.page || archive.page.next_cursor)
+    && (!archive?.error || archive.error === "unavailable" || archive.error === "rate_limited"));
+  const archived = archive?.page?.events;
+  const anchor = useRef<{ row: number; top: number }>();
+  const previousTop = useRef(0);
+  const rememberArchiveAnchor = () => {
+    if (!box.current || first === undefined) return;
+    const row = archived?.length ? -archived.length : first;
+    const top = harnessRowTop(box.current, row);
+    if (top !== undefined) anchor.current = { row, top };
+  };
+  const loadEarlier = () => {
+    if (!view || !before || !canPage || archive?.pending !== undefined) return;
+    rememberArchiveAnchor();
+    client.readHarness(view.node, view.session, archive?.page?.next_cursor, before);
+  };
   const jump = () => {
     following.current = true;
     if (box.current) {
       box.current.scrollTop = box.current.scrollHeight;
+      previousTop.current = box.current.scrollTop;
       if (view) view.place = { top: box.current.scrollTop, following: true, seen: latest };
     }
     setSeen(latest);
@@ -787,6 +813,17 @@ function LiveTranscript({ view, restart }: { view: HarnessLiveView | null; resta
     else if (box.current && box.current !== previousBox.current && view?.place) box.current.scrollTop = view.place.top;
     previousBox.current = box.current;
   }, [latest, view?.checkpoint?.incarnation]);
+
+  useLayoutEffect(() => {
+    const element = box.current;
+    const saved = anchor.current;
+    const top = element && saved && harnessRowTop(element, saved.row);
+    if (element && saved && typeof top === "number") {
+      element.scrollTop += top - saved.top;
+      previousTop.current = element.scrollTop;
+    }
+    anchor.current = undefined;
+  }, [archived]);
 
   if (!view || view.state === "opening") {
     return <p class="mc-state" data-live-transcript-state="opening">Loading the live transcript…</p>;
@@ -813,9 +850,19 @@ function LiveTranscript({ view, restart }: { view: HarnessLiveView | null; resta
         const appliedSeen = following.current ? latest : seen;
         view.place = { top: el.scrollTop, following: following.current, seen: appliedSeen };
         if (following.current) setSeen(appliedSeen);
+        const up = el.scrollTop < previousTop.current;
+        previousTop.current = el.scrollTop;
+        if (archive?.pending !== undefined) rememberArchiveAnchor();
+        else if (up && el.scrollTop <= 32 && !archive?.error) loadEarlier();
       }}>
+        {canPage ? <button type="button" class="mc-btn" onClick={loadEarlier} disabled={archive?.pending !== undefined}>
+          {archive?.error ? "Try again" : "Load earlier"}
+        </button> : archive?.error ? <p class="mc-muted">Earlier transcript unavailable.</p> : null}
+        {archive?.liveBefore && first !== undefined && first > archive.liveBefore.offset
+          ? <p class="mc-muted">Some live entries are no longer in this view.</p> : null}
         {view.rows.length === 0 ? <p class="mc-state">No transcript entries yet.</p> : null}
         <ol class="mc-tx-events" data-transcript-events>
+          {archived?.map((event, index) => transcriptEvent(event, index - archived.length))}
           {view.rows.map((row) => transcriptEvent(row.display, row.offset))}
         </ol>
       </div>
@@ -832,7 +879,7 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
   const live = client.harnessLive?.key === conv.key ? client.harnessLive : null;
   const target = live?.state === "unsupported" ? harnessTarget(client, conv, false) : preferred;
   const read = client.harness;
-  const mine = typeof target !== "string" && read?.node === target.node && read.session === target.session ? read : null;
+  const mine = typeof target !== "string" && !read?.liveBefore && read?.node === target.node && read.session === target.session ? read : null;
   const wsOpen = client.store.wsOpen;
   const box = useRef<HTMLElement>(null);
   const anchor = useRef<{ row: number; top: number }>();
@@ -872,7 +919,7 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
   });
   let body: ComponentChildren;
   if (typeof target !== "string" && target.live) {
-    body = <LiveTranscript view={live} restart={() => client.restartHarnessLive(conv.key, target.node, target.session)} />;
+    body = <LiveTranscript client={client} view={live} restart={() => client.restartHarnessLive(conv.key, target.node, target.session)} />;
   } else if (typeof target === "string") body = <p class="mc-state" data-transcript-state="none">{target}</p>;
   else if (!mine || mine.pending !== undefined && !mine.page) body = <p class="mc-state" data-transcript-state="loading">Loading the harness transcript…</p>;
   else if (mine.error === "stale_cursor") {
@@ -880,7 +927,7 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
       <p class="mc-state" data-transcript-state="error">The transcript changed since its last page.{" "}
         <button type="button" class="mc-btn" onClick={() => client.readHarness(target.node, target.session)}>Start over</button></p>
     );
-  } else if (mine.error) {
+  } else if (mine.error && !mine.page) {
     body = (
       <p class="mc-state" data-transcript-state="error">Harness transcript unavailable: {plainWhy(`transcript:${mine.error}`)}.{" "}
         <button type="button" class="mc-btn" onClick={() => client.readHarness(target.node, target.session)}>Try again</button></p>
@@ -892,7 +939,10 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
       <>
         {!page.newest_first ? <p class="mc-muted">{legacyTranscriptNotice}</p> : null}
         {page.newest_first && page.next_cursor ? (
-          <button type="button" class="mc-btn" disabled={mine.pending !== undefined} onClick={loadEarlier}>Load earlier</button>
+          <button type="button" class="mc-btn" disabled={mine.pending !== undefined} onClick={loadEarlier}
+            data-harness-retry={mine.error ? "" : undefined} title={mine.error ? plainWhy(`transcript:${mine.error}`) : undefined}>
+            {mine.error ? "Try again" : "Load earlier"}
+          </button>
         ) : null}
         {page.earlier_window_omitted ? <p class="mc-muted">Earlier transcript omitted.</p> : null}
         {omitted ? <p class="mc-muted">{omitted} record{omitted === 1 ? "" : "s"} omitted.</p> : null}
@@ -916,7 +966,7 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
         scrollTop.current = top;
         if (!newestFirst) return;
         if (mine?.pending !== undefined) rememberAnchor();
-        else if (up && top <= 32) loadEarlier();
+        else if (up && top <= 32 && !mine?.error) loadEarlier();
       }}>
       <p class="mc-source-note" data-transcript-label>
         Harness transcript · a separate source from the xmsg conversation, read-only. It shows what this session's

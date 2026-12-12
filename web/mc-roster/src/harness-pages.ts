@@ -18,3 +18,7 @@ export function harnessRowTop(box: HTMLElement, row: number): number | undefined
   const element = box.querySelector<HTMLElement>(`[data-harness-row="${row}"]`);
   return element ? element.getBoundingClientRect().top - box.getBoundingClientRect().top : undefined;
 }
+
+export function retryableHarnessPageError(code: string): boolean {
+  return code === "unavailable" || code === "rate_limited";
+}
