@@ -1,0 +1,645 @@
+//! `text_batch` acceptance cells: wire requests per origin, an offline origin that delays only its
+//! own rows and no control, the in-memory cache (warm reload, expiry, revocation, grant change,
+//! another principal) and the per-batch origin cap.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{header, HeaderValue};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+
+use super::authority::{Issued, Permission, Scope};
+use super::upstream::{MessageBodyFuture, ReadHub, TextsFuture, TranscriptFetcher};
+use super::{protocol, Issuer};
+use crate::enroll_oidc::signed_fixture::Fixture as Oidc;
+use crate::observe_collector::tests::Fixture as Collector;
+use crate::observe_texts::{TextQuery, TextResult, TextStatus};
+use crate::storage::now_epoch_secs;
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Harness {
+    _oidc: Oidc,
+    _directory: tempfile::TempDir,
+    issuer: Arc<Issuer>,
+    collector: Collector,
+    hub: Arc<ReadHub>,
+    native: Issued,
+}
+
+fn node(name: &str) -> protocol::Node {
+    protocol::Node {
+        node: name.to_owned(),
+        status: protocol::Status::Healthy,
+        delivery: protocol::Delivery::Delayed,
+        last_success_at: Some(1000),
+        last_source_at: Some(1000),
+        via_hub: None,
+        history_hidden: false,
+        last_activity_at: None,
+        activity_authority: Some(protocol::ActivityAuthority::Disabled),
+        endpoints: Vec::new(),
+        endpoints_truncated: false,
+        exchanges: Vec::new(),
+        source_gaps: Vec::new(),
+    }
+}
+
+/// A Mission Control with `nodes` in its hub, `fetcher` as the text source, and the `dispatch`
+/// command on `fixture.node`, so an active control can run beside a batch.
+async fn harness(nodes: &[&str], fetcher: Arc<dyn TranscriptFetcher>) -> Harness {
+    use super::command::{tests::attested_view, Commands};
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut all = vec!["fixture.node"];
+    all.extend(nodes.iter().copied().filter(|n| *n != "fixture.node"));
+    let (mut issuer, _) =
+        super::tests::transport_with_settings(&oidc, &directory, 900, None, None, &all).await;
+    Arc::get_mut(&mut issuer).unwrap().commands =
+        Commands::configured(Some(super::executor_wire::ExecutorConfig {
+            lifecycle_socket: directory.path().join("executor.sock"),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5000,
+            approval_socket: None,
+            approval_credential_file: None,
+        }));
+    issuer.observe_executor(&mut attested_view());
+    let owner = issuer
+        .authority
+        .login("alice@example.org", &oidc.issuer(), "transport-owner", None)
+        .unwrap();
+    let native = issuer
+        .authority
+        .issue_native(&owner.record.record_id)
+        .unwrap();
+    let collector = Collector::command_fixture(issuer.clone()).await;
+    let hub = collector.command_read_hub().clone();
+    hub.seed_nodes_for_test(all.iter().map(|n| node(n)).collect());
+    hub.set_transcript_fetcher(fetcher);
+    Harness {
+        _oidc: oidc,
+        _directory: directory,
+        issuer,
+        collector,
+        hub,
+        native,
+    }
+}
+
+impl Harness {
+    async fn connect(&self, handle: &str) -> (Socket, Value) {
+        let mut url = reqwest::Url::parse(&self.collector.url).unwrap();
+        url.set_scheme("ws").unwrap();
+        url.set_path("/v1/mission-control/session");
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static("xmsg.mission-control.v1"),
+        );
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {handle}")).unwrap(),
+        );
+        let (mut socket, _) = timeout(WAIT, connect_async(request))
+            .await
+            .unwrap()
+            .unwrap();
+        send(
+            &mut socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,
+                "capabilities":["observe","transcript","message_body","text_batch","commands"]}),
+        )
+        .await;
+        let hello = next(&mut socket).await;
+        assert_eq!(hello["type"], "hello", "{hello}");
+        (socket, hello)
+    }
+}
+
+async fn send(socket: &mut Socket, value: Value) {
+    socket
+        .send(Message::Text(value.to_string().into()))
+        .await
+        .unwrap();
+}
+
+async fn next(socket: &mut Socket) -> Value {
+    timeout(WAIT, async {
+        loop {
+            match socket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if value["type"] != "tick" {
+                        return value;
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(Message::Close(frame))) => {
+                    return json!({"type":"closed","frame":format!("{frame:?}")})
+                }
+                other => return json!({"type":"closed","frame":format!("{other:?}")}),
+            }
+        }
+    })
+    .await
+    .expect("a frame within the wait")
+}
+
+fn batch(id: u32, items: &[(&str, &str, Option<i64>)]) -> Value {
+    let items: Vec<Value> = items
+        .iter()
+        .map(|(node, message_id, seq)| match seq {
+            Some(seq) => json!({"node":node,"message_id":message_id,"seq":seq}),
+            None => json!({"node":node,"message_id":message_id}),
+        })
+        .collect();
+    json!({"v":1,"type":"text_batch","id":id,"items":items})
+}
+
+/// Sends a batch and collects its `text_item` frames up to `text_batch_done`.
+async fn read_batch(
+    socket: &mut Socket,
+    id: u32,
+    items: &[(&str, &str, Option<i64>)],
+) -> Vec<Value> {
+    send(socket, batch(id, items)).await;
+    let mut out = Vec::new();
+    loop {
+        let frame = next(socket).await;
+        match frame["type"].as_str() {
+            Some("text_item") if frame["re"] == id => out.push(frame),
+            Some("text_batch_done") if frame["re"] == id => return out,
+            _ => panic!("unexpected frame {frame}"),
+        }
+    }
+}
+
+fn has_text(frame: &Value) -> bool {
+    frame["body"]["text"].is_string() || frame["reply"]["text"].is_string()
+}
+
+/// A text source that answers every item with text, after `delay`, counting batch requests,
+/// single-id reads and the most batch requests in flight at once.
+#[derive(Default)]
+struct Stub {
+    batches: Mutex<Vec<(String, usize)>>,
+    singles: AtomicUsize,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    delay: Duration,
+}
+
+impl Stub {
+    fn batches(&self) -> usize {
+        self.batches.lock().unwrap().len()
+    }
+}
+
+impl TranscriptFetcher for Stub {
+    fn fetch_texts<'a>(&'a self, node: &'a str, items: &'a [TextQuery]) -> TextsFuture<'a> {
+        self.batches
+            .lock()
+            .unwrap()
+            .push((node.to_owned(), items.len()));
+        Box::pin(async move {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(items.iter().map(|q| answer(node, q)).collect())
+        })
+    }
+
+    fn fetch_message_body<'a>(&'a self, _: &'a str, _: &'a str) -> MessageBodyFuture<'a> {
+        self.singles.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(crate::observe_collector_net::Error::Unavailable) })
+    }
+
+    fn fetch_replies<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Option<i64>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::observe_export::ExportRepliesResponse,
+                        crate::observe_collector_net::Error,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        self.singles.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err(crate::observe_collector_net::Error::Unavailable) })
+    }
+}
+
+fn answer(node: &str, query: &TextQuery) -> TextResult {
+    let text = format!("text {node} {} {:?}", query.message_id, query.seq);
+    TextResult {
+        body: query
+            .seq
+            .is_none()
+            .then(|| crate::message_body::ExportMessageBody {
+                created_at: 1,
+                text: text.clone(),
+                truncated: false,
+            }),
+        reply: query.seq.map(|seq| crate::observe_export::ExportReplyItem {
+            seq,
+            message_id: query.message_id.clone(),
+            created_at: 1,
+            replier_session_id: "replier".into(),
+            text,
+            truncated: false,
+        }),
+        ..TextResult::status(query, TextStatus::Ok)
+    }
+}
+
+/// A 100-row page: 50 rows on a live origin (25 bodies, 25 replies), 50 on an origin that
+/// accepts TCP and never answers. Counted on the wire: one batch request to each origin. The live
+/// rows' text and an active control both complete while the offline origin is still timing out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_page_one_request_per_origin_and_offline_origin_delays_only_its_rows() {
+    let mut live = crate::observe_collector_net::tests::Fixture::new().await;
+    let live_node = live.config["sources"][0]["node"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The offline origin: TCP connects, the TLS handshake never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_address = silent.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let silent_task = tokio::spawn({
+        let (accepted, held) = (accepted.clone(), held.clone());
+        async move {
+            loop {
+                let (tcp, _) = silent.accept().await.unwrap();
+                accepted.fetch_add(1, Ordering::SeqCst);
+                held.lock().unwrap().push(tcp);
+            }
+        }
+    });
+    let other = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let other_pin = crate::fed::spki_sha256_from_der(other.cert.der()).unwrap();
+    let offline = crate::node::node_name_from_pin(&other_pin).unwrap();
+    live.config["sources"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"node":offline,"address":silent_address.to_string(),"pin":other_pin}));
+    let mut items: Vec<(String, String, Option<i64>)> = Vec::new();
+    for i in 0..50 {
+        let (node, seq) = (live_node.clone(), (i % 2 == 1).then_some(i64::from(i) + 1));
+        items.push((node, format!("m-live-{i}"), seq));
+        items.push((offline.clone(), format!("m-off-{i}"), seq));
+    }
+    let live_queries: Vec<TextQuery> = items
+        .iter()
+        .filter(|(n, _, _)| *n == live_node)
+        .map(|(_, m, seq)| TextQuery {
+            message_id: m.clone(),
+            seq: *seq,
+        })
+        .collect();
+    let response = crate::observe_texts::TextsResponse {
+        v: 2,
+        node: live_node.clone(),
+        items: live_queries.iter().map(|q| answer(&live_node, q)).collect(),
+    };
+    live.set_response(
+        "200 OK",
+        "Content-Type: application/json\r\n",
+        &serde_json::to_vec(&response).unwrap(),
+    );
+    let client =
+        Arc::new(crate::observe_collector_net::Client::new(&live.load().unwrap()).unwrap());
+    let h = harness(&[&live_node, &offline], client).await;
+    let (mut socket, hello) = h.connect(&h.native.handle).await;
+    assert!(hello["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("text_batch")));
+    let page: Vec<(&str, &str, Option<i64>)> = items
+        .iter()
+        .map(|(n, m, s)| (n.as_str(), m.as_str(), *s))
+        .collect();
+
+    let started = Instant::now();
+    send(&mut socket, batch(2, &page)).await;
+    // The active control: a dispatch prepare on fixture.node, sent right behind the batch.
+    send(
+        &mut socket,
+        json!({"v":1,"type":"prepare","id":3,"verb":"dispatch",
+            "request_id":"6f1e2d3c4b5a69788796a5b4c3d2e1f0",
+            "requested_at":now_epoch_secs() * 1_000,
+            "target":{"node":"fixture.node","selector":{"kind":"team","team_id":"team-a"}},
+            "params":{"harness":"codex","brief":"review"}}),
+    )
+    .await;
+    let (mut first_text, mut control, mut first_offline, mut done) = (None, None, None, None);
+    let mut frames = Vec::new();
+    while done.is_none() {
+        let frame = next(&mut socket).await;
+        let at = started.elapsed();
+        match frame["type"].as_str() {
+            Some("text_item") => {
+                if has_text(&frame) && first_text.is_none() {
+                    first_text = Some(at);
+                }
+                if frame["node"] == offline.as_str() && first_offline.is_none() {
+                    first_offline = Some(at);
+                }
+                frames.push(frame);
+            }
+            Some("text_batch_done") => done = Some(at),
+            _ if frame["re"] == 3 => control = Some((at, frame)),
+            _ => panic!("unexpected frame {frame}"),
+        }
+    }
+    let ledger = live.ledger.lock().unwrap().clone();
+    eprintln!(
+        "CELL cold: items=100 live_wire_requests={} offline_wire_connections={} \
+         first_text={first_text:?} control={:?} offline_rows={first_offline:?} done={done:?}",
+        ledger.len(),
+        accepted.load(Ordering::SeqCst),
+        control
+            .as_ref()
+            .map(|(at, frame)| (at, frame["type"].clone())),
+    );
+    let (first_text, (control_at, control_frame), first_offline) = (
+        first_text.unwrap(),
+        control.unwrap(),
+        first_offline.unwrap(),
+    );
+    assert_eq!(ledger.len(), 1, "one batch request to the live origin");
+    assert!(ledger[0].starts_with("POST /fed/v2/observe/texts "));
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "one request to the offline origin"
+    );
+    assert_eq!(control_frame["type"], "prepared", "{control_frame}");
+    assert_eq!(frames.len(), 100);
+    let live_text = frames
+        .iter()
+        .filter(|f| f["node"] == live_node.as_str() && has_text(f))
+        .count();
+    let offline_unavailable = frames
+        .iter()
+        .filter(|f| f["node"] == offline.as_str() && f["code"] == "unavailable")
+        .count();
+    assert_eq!((live_text, offline_unavailable), (50, 50));
+    // The offline origin was still inside its 5 s timeout when text and the control completed.
+    assert!(first_offline >= Duration::from_secs(4), "{first_offline:?}");
+    assert!(first_text < Duration::from_secs(1), "{first_text:?}");
+    assert!(control_at < Duration::from_secs(1), "{control_at:?}");
+    silent_task.abort();
+}
+
+/// A reload inside the TTL is answered from memory: no request reaches the node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_reload_is_served_from_memory() {
+    let stub = Arc::new(Stub::default());
+    let h = harness(&["a.node", "b.node"], stub.clone()).await;
+    let ids: Vec<String> = (0..10).map(|i| format!("m-{i}")).collect();
+    let mut page: Vec<(&str, &str, Option<i64>)> = Vec::new();
+    for id in &ids {
+        page.push(("a.node", id, None));
+        page.push(("a.node", id, Some(1)));
+        page.push(("b.node", id, None));
+    }
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    let cold = read_batch(&mut socket, 2, &page).await;
+    assert_eq!(cold.len(), 30);
+    assert!(cold.iter().all(has_text));
+    let cold_requests = stub.batches();
+    drop(socket);
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    let warm = read_batch(&mut socket, 2, &page).await;
+    eprintln!(
+        "CELL warm: cold_requests={cold_requests} warm_requests={} singles={}",
+        stub.batches() - cold_requests,
+        stub.singles.load(Ordering::SeqCst)
+    );
+    assert_eq!(cold_requests, 2, "one request per origin for 30 rows");
+    assert!(warm.iter().all(has_text));
+    assert_eq!(
+        stub.batches(),
+        cold_requests,
+        "warm reload made a node request"
+    );
+    assert_eq!(stub.singles.load(Ordering::SeqCst), 0);
+}
+
+/// Past the TTL the text is read from the node again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_text_is_read_again() {
+    let stub = Arc::new(Stub::default());
+    let h = harness(&["a.node"], stub.clone()).await;
+    h.hub
+        .text_cache
+        .set_ttl_for_test(Duration::from_millis(300));
+    let page = [("a.node", "m-1", None)];
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    read_batch(&mut socket, 2, &page).await;
+    read_batch(&mut socket, 3, &page).await;
+    let within = stub.batches();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let after = read_batch(&mut socket, 4, &page).await;
+    eprintln!(
+        "CELL expiry: requests_within_ttl={within} requests_after_ttl={}",
+        stub.batches()
+    );
+    assert_eq!(within, 1, "a read inside the TTL is served from memory");
+    assert_eq!(stub.batches(), 2, "an expired read must go to the node");
+    assert!(after.iter().all(has_text));
+}
+
+/// Revocation and grant change: a revoked session's reads are dropped, and a record whose grant
+/// epoch moved (or that the authority now holds revoked) is never answered from memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revocation_and_grant_change_are_never_served_from_memory() {
+    let stub = Arc::new(Stub::default());
+    let h = harness(&["a.node"], stub.clone()).await;
+    let page = [("a.node", "m-1", Some(1))];
+    let record = h.native.record.record_id.clone();
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    read_batch(&mut socket, 2, &page).await;
+    read_batch(&mut socket, 3, &page).await;
+    assert_eq!(stub.batches(), 1, "positive control: served from memory");
+
+    // A grant change: the policy generation moves; the same sign-in reconnects.
+    drop(socket);
+    h.issuer
+        .authority
+        .change_without_register_invalidation(&record, false);
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    let changed = read_batch(&mut socket, 2, &page).await;
+    let after_grant_change = stub.batches();
+    eprintln!(
+        "CELL grant-change: requests_before=1 requests_after_grant_change={after_grant_change}"
+    );
+    assert!(changed.iter().all(has_text));
+    assert_eq!(after_grant_change, 2, "served across a grant change");
+    drop(socket);
+
+    // An announced revocation drops the record's reads from memory.
+    let fresh = h
+        .issuer
+        .authority
+        .issue_native(
+            &h.issuer
+                .authority
+                .login(
+                    "alice@example.org",
+                    &h._oidc.issuer(),
+                    "transport-owner",
+                    None,
+                )
+                .unwrap()
+                .record
+                .record_id,
+        )
+        .unwrap();
+    let (mut socket, _) = h.connect(&fresh.handle).await;
+    read_batch(&mut socket, 2, &page).await;
+    let cached = h.hub.text_cache.len_for_test(&fresh.record.record_id);
+    h.issuer.authority.revoke(&fresh.record.record_id).unwrap();
+    let closed = next(&mut socket).await;
+    let left = h.hub.text_cache.len_for_test(&fresh.record.record_id);
+    eprintln!(
+        "CELL revoke: cached_before_revoke={cached} cached_after_revoke={left} close={closed}"
+    );
+    assert_eq!(cached, 1, "positive control: the read was cached");
+    assert_eq!(left, 0, "a revoked record's reads survived in memory");
+}
+
+/// Another principal never receives a cached read: it goes to the node itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_principal_is_never_served_from_memory() {
+    let stub = Arc::new(Stub::default());
+    let h = harness(&["a.node"], stub.clone()).await;
+    let reader = h
+        .issuer
+        .authority
+        .mint_machine_with_permissions(
+            &h.native.record.principal,
+            "second-reader",
+            vec![Scope::Fleet],
+            None,
+            60,
+            Some(vec![Permission::ObserveFull, Permission::Transcript]),
+        )
+        .unwrap();
+    assert_ne!(reader.record.principal, h.native.record.principal);
+    let page = [("a.node", "m-1", Some(1))];
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    read_batch(&mut socket, 2, &page).await;
+    read_batch(&mut socket, 3, &page).await;
+    let first = stub.batches();
+    let (mut other, _) = h.connect(&reader.handle).await;
+    let frames = read_batch(&mut other, 2, &page).await;
+    eprintln!(
+        "CELL cross-principal: owner_requests={first} other_principal_requests={}",
+        stub.batches() - first
+    );
+    assert_eq!(
+        first, 1,
+        "positive control: the owner's repeat was served from memory"
+    );
+    assert!(frames.iter().all(has_text));
+    assert_eq!(
+        stub.batches(),
+        2,
+        "another principal was served the owner's read"
+    );
+}
+
+/// Twenty origins in one batch: at most `ORIGINS_AT_ONCE` requests are in flight at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn origin_concurrency_is_capped() {
+    let stub = Arc::new(Stub {
+        delay: Duration::from_millis(200),
+        ..Stub::default()
+    });
+    let names: Vec<String> = (0..20).map(|i| format!("n{i}.node")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let h = harness(&refs, stub.clone()).await;
+    let page: Vec<(&str, &str, Option<i64>)> = refs.iter().map(|n| (*n, "m-1", None)).collect();
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    let frames = read_batch(&mut socket, 2, &page).await;
+    let peak = stub.peak.load(Ordering::SeqCst);
+    eprintln!(
+        "CELL concurrency: origins=20 requests={} peak_in_flight={peak} cap={}",
+        stub.batches(),
+        super::text_batch::ORIGINS_AT_ONCE
+    );
+    assert_eq!(frames.len(), 20);
+    assert_eq!(stub.batches(), 20, "one request per origin");
+    assert!(peak > 1, "positive control: origins are read concurrently");
+    assert!(peak <= super::text_batch::ORIGINS_AT_ONCE, "peak {peak}");
+}
+
+/// A node without the batch read (an older peer answers 404) is read one id at a time, and an
+/// unreachable one is not walked item by item.
+#[tokio::test]
+async fn an_older_node_is_read_one_id_at_a_time() {
+    let source = crate::observe_collector_net::tests::Fixture::new().await;
+    let client = crate::observe_collector_net::Client::new(&source.load().unwrap()).unwrap();
+    let node = client.sources[0].node.clone();
+    let body = json!({"v":2,"node":node,"message_id":"m-1",
+        "body":{"created_at":1,"text":"one","truncated":false}});
+    let replies = json!({"v":2,"node":node,"message_id":"m-2","has_more":false,"replies":[
+        {"seq":3,"message_id":"m-2","created_at":1,"replier_session_id":"r","text":"three","truncated":false}]});
+    source.set_responses(&[
+        ("404 Not Found", "", b""),
+        ("200 OK", "", body.to_string().as_bytes()),
+        ("200 OK", "", replies.to_string().as_bytes()),
+    ]);
+    let items = [
+        TextQuery {
+            message_id: "m-1".into(),
+            seq: None,
+        },
+        TextQuery {
+            message_id: "m-2".into(),
+            seq: Some(3),
+        },
+    ];
+    let results = TranscriptFetcher::fetch_texts(&client, &node, &items)
+        .await
+        .unwrap();
+    let ledger = source.ledger.lock().unwrap().clone();
+    assert_eq!(ledger.len(), 3, "{ledger:?}");
+    assert!(ledger[0].starts_with("POST /fed/v2/observe/texts "));
+    assert!(ledger[1].starts_with("GET /fed/v2/observe/message?v=2&message_id=m-1 "));
+    assert!(ledger[2].starts_with("GET /fed/v2/observe/reply?v=2&message_id=m-2&after=2 "));
+    assert_eq!(results[0].body.as_ref().unwrap().text, "one");
+    assert_eq!(results[1].reply.as_ref().unwrap().text, "three");
+
+    // Unreachable: the first single read fails and the rest answer unavailable without a request.
+    source.set_responses(&[
+        ("404 Not Found", "", b""),
+        ("503 Service Unavailable", "", b""),
+    ]);
+    let before = source.ledger.lock().unwrap().len();
+    let results = TranscriptFetcher::fetch_texts(&client, &node, &items)
+        .await
+        .unwrap();
+    assert_eq!(source.ledger.lock().unwrap().len() - before, 2);
+    assert!(results.iter().all(|r| r.status == TextStatus::Unavailable));
+}

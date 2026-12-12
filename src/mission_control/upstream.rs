@@ -55,7 +55,29 @@ pub(crate) type MessageBodyFuture<'a> = std::pin::Pin<
     >,
 >;
 
+pub(crate) type TextsFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    Vec<crate::observe_texts::TextResult>,
+                    crate::observe_collector_net::Error,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
 pub(crate) trait TranscriptFetcher: Send + Sync {
+    /// One origin's bodies and exact replies, answered per item in request order. The default
+    /// reads them one at a time through the single-id reads, for a node without the batch read.
+    fn fetch_texts<'a>(
+        &'a self,
+        node: &'a str,
+        items: &'a [crate::observe_texts::TextQuery],
+    ) -> TextsFuture<'a> {
+        Box::pin(fetch_texts_singly(self, node, items))
+    }
+
     fn fetch_message_body<'a>(
         &'a self,
         node: &'a str,
@@ -108,7 +130,53 @@ pub(crate) trait TranscriptFetcher: Send + Sync {
     }
 }
 
-fn fetch_code(err: crate::observe_collector_net::Error) -> super::request::Code {
+/// The single-id fallback: one read at a time (a node answers one read per peer at once). The
+/// first failure that is not about the item itself (a timeout, an unreachable node) ends the
+/// walk, and every item left answers `unavailable`: no retry, no read queued behind a dead node.
+pub(crate) async fn fetch_texts_singly<F: TranscriptFetcher + ?Sized>(
+    fetcher: &F,
+    node: &str,
+    items: &[crate::observe_texts::TextQuery],
+) -> Result<Vec<crate::observe_texts::TextResult>, crate::observe_collector_net::Error> {
+    use crate::observe_collector_net::Error;
+    use crate::observe_texts::{TextResult, TextStatus};
+    let mut out = Vec::with_capacity(items.len());
+    let mut dead = false;
+    for item in items {
+        if dead {
+            out.push(TextResult::status(item, TextStatus::Unavailable));
+            continue;
+        }
+        let read = match item.seq {
+            None => fetcher
+                .fetch_message_body(node, &item.message_id)
+                .await
+                .map(|found| TextResult {
+                    body: found.body,
+                    ..TextResult::status(item, TextStatus::Ok)
+                }),
+            Some(seq) => fetcher
+                .fetch_replies(node, &item.message_id, Some(seq - 1))
+                .await
+                .map(|page| TextResult {
+                    reply: page.replies.into_iter().find(|r| r.seq == seq),
+                    ..TextResult::status(item, TextStatus::Ok)
+                }),
+        };
+        out.push(match read {
+            Ok(result) => result,
+            Err(Error::Denied) => TextResult::status(item, TextStatus::Denied),
+            Err(Error::Configuration) => return Err(Error::Configuration),
+            Err(_) => {
+                dead = true;
+                TextResult::status(item, TextStatus::Unavailable)
+            }
+        });
+    }
+    Ok(out)
+}
+
+pub(super) fn fetch_code(err: crate::observe_collector_net::Error) -> super::request::Code {
     match err {
         crate::observe_collector_net::Error::Configuration => {
             super::request::Code::NotFoundOrDenied
@@ -127,6 +195,7 @@ pub(crate) struct ReadHub {
     transcript_fetcher: Mutex<Option<std::sync::Arc<dyn TranscriptFetcher>>>,
     harness_client: Mutex<Option<std::sync::Arc<crate::observe_collector_net::Client>>>,
     pub(super) harness_pages: super::harness_transcript::Pages,
+    pub(crate) text_cache: super::text_batch::TextCache,
     #[cfg(test)]
     snapshot_hold: Mutex<Option<Duration>>,
 }
@@ -148,6 +217,7 @@ impl ReadHub {
             transcript_fetcher: Mutex::new(None),
             harness_client: Mutex::new(None),
             harness_pages: Default::default(),
+            text_cache: super::text_batch::TextCache::new(),
             #[cfg(test)]
             snapshot_hold: Mutex::new(None),
             state: Mutex::new(ReadState {
@@ -575,7 +645,7 @@ impl ReadHub {
             .map_err(fetch_code)
     }
 
-    fn transcript_fetcher_for(
+    pub(super) fn transcript_fetcher_for(
         &self,
         grants: &[super::authority::Scope],
         node: &str,

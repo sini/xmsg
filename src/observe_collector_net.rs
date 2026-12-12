@@ -659,6 +659,61 @@ impl Client {
         self.get_with_gate(index, path, false, None).await
     }
 
+    /// One origin's bodies and exact replies in one request (`/fed/v2/observe/texts`). A relayed
+    /// source answers `Unsupported` without a request: the relay forwards single-id reads only.
+    /// Local contention for the node's fetch slot (the poller holds it) waits up to a second; no
+    /// wire request is repeated.
+    pub(crate) async fn texts(
+        &self,
+        node: &str,
+        items: &[crate::observe_texts::TextQuery],
+    ) -> Result<crate::observe_texts::TextsResponse, Error> {
+        let index = self
+            .sources
+            .iter()
+            .position(|source| source.node == node)
+            .ok_or(Error::Configuration)?;
+        if self.sources[index].relay.is_some() {
+            return Err(Error::Unsupported);
+        }
+        let body = serde_json::to_vec(&crate::observe_texts::TextsRequest {
+            v: 2,
+            items: items.to_vec(),
+        })
+        .map_err(|_| Error::Configuration)?;
+        let waited = Instant::now();
+        let bytes = loop {
+            match self
+                .request_bounded(
+                    index,
+                    "/fed/v2/observe/texts".into(),
+                    false,
+                    Some(body.clone()),
+                    crate::observe_texts::RESPONSE_BYTES + 4096,
+                    None,
+                )
+                .await
+            {
+                Err(Error::Pending) if waited.elapsed() < Duration::from_secs(1) => {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                other => break other?,
+            }
+        };
+        let response: crate::observe_texts::TextsResponse =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)?;
+        let matched = response.items.len() == items.len()
+            && response
+                .items
+                .iter()
+                .zip(items)
+                .all(|(result, query)| result.answers(query));
+        if response.v != 2 || response.node != node || !matched {
+            return Err(Error::Malformed);
+        }
+        Ok(response)
+    }
+
     pub(crate) async fn harness_transcript(
         &self,
         node: &str,

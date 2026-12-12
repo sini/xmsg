@@ -94,6 +94,8 @@ pub mod observe_fed;
 pub mod observe_relay;
 #[cfg(feature = "daemon")]
 mod observe_snapshot;
+#[cfg(feature = "daemon")]
+pub mod observe_texts;
 #[cfg(all(feature = "daemon", feature = "test-hooks"))]
 pub mod pairing;
 #[cfg(all(feature = "daemon", not(feature = "test-hooks")))]

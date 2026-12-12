@@ -144,6 +144,8 @@
       {"tests": 8, "desc": "Mission Control embedded leaf send cells (L1-L7)"},
       {"tests": 2, "desc": "Mission Control embedded leaf listener and signal cells (L9, L10)", "platforms": ["linux"]},
       {"tests": 1, "desc": "Mission Control decide presentation matches the shared browser-fixture golden"},
+      {"tests": 2, "desc": "batched text read node route and request bounds tests"},
+      {"tests": 7, "desc": "Mission Control text_batch wire, offline origin, cache, fallback and concurrency cells"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

@@ -303,7 +303,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "message_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "message_body", "text_batch"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -333,6 +333,27 @@ function asInt(v: unknown, ctx: string, min = Number.MIN_SAFE_INTEGER, max = Num
     throw new DecodeError(`${ctx}: invalid integer`);
   }
   return v;
+}
+
+function decodeReply(raw: unknown, ctx: string): TranscriptReply {
+  const item = asObject(raw, ctx, new Set(["seq", "message_id", "created_at", "replier_session_id", "text", "truncated"]));
+  return {
+    seq: asInt(item.seq, `${ctx}.seq`, 0),
+    message_id: asString(item.message_id, `${ctx}.message_id`),
+    created_at: asInt(item.created_at, `${ctx}.created_at`, 0),
+    replier_session_id: asString(item.replier_session_id, `${ctx}.replier_session_id`),
+    text: asString(item.text, `${ctx}.text`),
+    truncated: asBool(item.truncated, `${ctx}.truncated`),
+  };
+}
+
+function decodeBody(raw: unknown, ctx: string): MessageBodyText {
+  const b = asObject(raw, ctx, new Set(["created_at", "text", "truncated"]));
+  return {
+    created_at: asInt(b.created_at, `${ctx}.created_at`, 0),
+    text: asString(b.text, `${ctx}.text`),
+    truncated: asBool(b.truncated, `${ctx}.truncated`),
+  };
 }
 
 function asEnum<T extends string>(v: unknown, set: Set<string>, ctx: string): T {
@@ -626,6 +647,22 @@ export interface TranscriptReply {
   truncated: boolean;
 }
 
+/**
+ * One answer to a `text_batch` row: a body (no `seq`) or exactly reply `seq`, as text, `null` when
+ * the node retains none, or the row's refusal `code`.
+ */
+export interface TextItem {
+  v: 1;
+  type: "text_item";
+  re: number;
+  node: string;
+  message_id: string;
+  seq?: number;
+  body?: MessageBodyText | null;
+  reply?: TranscriptReply | null;
+  code?: string;
+}
+
 export interface MessageBodyText {
   created_at: number;
   text: string;
@@ -792,6 +829,8 @@ export type ServerMessage =
       has_more: boolean;
     }
   | { v: 1; type: "message_body"; re: number; node: string; message_id: string; body: MessageBodyText | null }
+  | TextItem
+  | { v: 1; type: "text_batch_done"; re: number }
   | { v: 1; type: "error"; re?: number; code: string; fatal: boolean };
 
 const SESSION_CTX_KEYS = new Set(["repo", "branch", "worktree", "task", "pr", "updated_at", "generation", "stale"]);
@@ -1621,21 +1660,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
     }
     case "transcript": {
       asObject(o, "transcript", new Set(["v", "type", "re", "node", "message_id", "replies", "has_more"]));
-      const replies = asArray(o.replies, "transcript.replies").map((raw) => {
-        const item = asObject(
-          raw,
-          "transcript.replies[]",
-          new Set(["seq", "message_id", "created_at", "replier_session_id", "text", "truncated"]),
-        );
-        return {
-          seq: asInt(item.seq, "transcript.replies[].seq", 0),
-          message_id: asString(item.message_id, "transcript.replies[].message_id"),
-          created_at: asInt(item.created_at, "transcript.replies[].created_at", 0),
-          replier_session_id: asString(item.replier_session_id, "transcript.replies[].replier_session_id"),
-          text: asString(item.text, "transcript.replies[].text"),
-          truncated: asBool(item.truncated, "transcript.replies[].truncated"),
-        };
-      });
+      const replies = asArray(o.replies, "transcript.replies").map((raw) => decodeReply(raw, "transcript.replies[]"));
       return {
         v: 1,
         type: "transcript",
@@ -1648,15 +1673,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
     }
     case "message_body": {
       asObject(o, "message_body", new Set(["v", "type", "re", "node", "message_id", "body"]));
-      let body: MessageBodyText | null = null;
-      if (o.body !== null) {
-        const b = asObject(o.body, "message_body.body", new Set(["created_at", "text", "truncated"]));
-        body = {
-          created_at: asInt(b.created_at, "message_body.body.created_at", 0),
-          text: asString(b.text, "message_body.body.text"),
-          truncated: asBool(b.truncated, "message_body.body.truncated"),
-        };
-      }
+      const body = o.body === null ? null : decodeBody(o.body, "message_body.body");
       return {
         v: 1,
         type: "message_body",
@@ -1665,6 +1682,33 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         message_id: asString(o.message_id, "message_body.message_id"),
         body,
       };
+    }
+    case "text_item": {
+      asObject(o, "text_item", new Set(["v", "type", "re", "node", "message_id", "seq", "body", "reply", "code"]));
+      const out: TextItem = {
+        v: 1,
+        type: "text_item",
+        re: asInt(o.re, "text_item.re", 1),
+        node: asString(o.node, "text_item.node"),
+        message_id: asString(o.message_id, "text_item.message_id"),
+      };
+      if (o.seq !== undefined) out.seq = asInt(o.seq, "text_item.seq", 1);
+      const answers = [o.body, o.reply, o.code].filter((a) => a !== undefined).length;
+      if (answers !== 1) throw new DecodeError("text_item must carry exactly one of body, reply or code");
+      if (o.code !== undefined) out.code = asEnum(o.code, ERROR_CODE, "text_item.code");
+      else if (out.seq === undefined) {
+        if (o.body === undefined) throw new DecodeError("text_item: a body row answers body");
+        out.body = o.body === null ? null : decodeBody(o.body, "text_item.body");
+      } else {
+        if (o.reply === undefined) throw new DecodeError("text_item: a reply row answers reply");
+        out.reply = o.reply === null ? null : decodeReply(o.reply, "text_item.reply");
+        if (out.reply && out.reply.seq !== out.seq) throw new DecodeError("text_item.reply.seq differs from seq");
+      }
+      return out;
+    }
+    case "text_batch_done": {
+      asObject(o, "text_batch_done", new Set(["v", "type", "re"]));
+      return { v: 1, type: "text_batch_done", re: asInt(o.re, "text_batch_done.re", 1) };
     }
     case "tick": {
       asObject(o, "tick", new Set(["v", "type", "server_at"]));

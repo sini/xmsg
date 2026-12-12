@@ -10,6 +10,7 @@ import type {
   NodeView,
   ServerMessage,
   MessageBodyText,
+  TextItem,
   TranscriptReply,
 } from "./protocol.ts";
 
@@ -187,6 +188,8 @@ export interface TranscriptState {
   replies?: TranscriptReply[];
   hasMore?: boolean;
   error?: string;
+  /** Reply seqs a `text_batch` answered for this message: an absent one among them is not retained. */
+  asked?: number[];
 }
 
 export interface MessageBodyState {
@@ -280,6 +283,29 @@ export class RosterStore {
     this.messageBodies.clear();
     this.transcripts.clear();
     this.live = null;
+  }
+
+  /**
+   * Applies one `text_batch` answer. `pending` keeps a reply key loading while other seqs of the
+   * same message are still in flight. A `rate_limited` answer is the caller's: it is not a result.
+   */
+  applyTextItem(msg: TextItem, pending: boolean): void {
+    const key = transcriptKey(msg.node, msg.message_id);
+    if (msg.seq === undefined) {
+      this.messageBodies.set(key, msg.code !== undefined ? { loading: false, error: msg.code } : { loading: false, body: msg.body ?? null });
+      return;
+    }
+    const prev = this.transcripts.get(key);
+    const replies = (prev?.replies ?? []).filter((r) => r.seq !== msg.seq);
+    if (msg.reply) replies.push(msg.reply);
+    replies.sort((a, b) => a.seq - b.seq);
+    this.transcripts.set(key, {
+      loading: pending,
+      replies,
+      hasMore: prev?.hasMore,
+      asked: msg.code !== undefined ? prev?.asked : [...(prev?.asked ?? []), msg.seq],
+      error: msg.code ?? prev?.error,
+    });
   }
 
   clearAllForReauth(): void {
@@ -451,6 +477,7 @@ export class RosterStore {
           loading: false,
           replies: merged,
           hasMore: msg.has_more,
+          asked: this.transcripts.get(key)?.asked,
         });
         return true;
       }
