@@ -27,6 +27,7 @@ pub(super) enum Code {
     Unauthenticated,
     Forbidden,
     Unavailable,
+    Deferred,
     Internal,
 }
 

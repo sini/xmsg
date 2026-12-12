@@ -188,8 +188,6 @@ export interface TranscriptState {
   replies?: TranscriptReply[];
   hasMore?: boolean;
   error?: string;
-  /** Reply seqs a `text_batch` answered for this message: an absent one among them is not retained. */
-  asked?: number[];
 }
 
 export interface MessageBodyState {
@@ -200,6 +198,10 @@ export interface MessageBodyState {
 
 export function transcriptKey(node: string, messageId: string): string {
   return `${node}\0${messageId}`;
+}
+
+export function exactReplyKey(node: string, messageId: string, seq: number): string {
+  return `${transcriptKey(node, messageId)}\0${seq}`;
 }
 
 export class RosterStore {
@@ -218,6 +220,7 @@ export class RosterStore {
   historyLoading = false;
   historyLoaded = false;
   transcripts = new Map<string, TranscriptState>();
+  exactReplies = new Map<string, TranscriptState>();
   messageBodies = new Map<string, MessageBodyState>();
   private channelByKey = new Map<string, ChannelMessageRow>();
   private nextGapSeq = 0;
@@ -282,30 +285,19 @@ export class RosterStore {
   clearGrantScoped(): void {
     this.messageBodies.clear();
     this.transcripts.clear();
+    this.exactReplies.clear();
     this.live = null;
   }
 
-  /**
-   * Applies one `text_batch` answer. `pending` keeps a reply key loading while other seqs of the
-   * same message are still in flight. A `rate_limited` answer is the caller's: it is not a result.
-   */
-  applyTextItem(msg: TextItem, pending: boolean): void {
+  applyTextItem(msg: TextItem): void {
     const key = transcriptKey(msg.node, msg.message_id);
     if (msg.seq === undefined) {
       this.messageBodies.set(key, msg.code !== undefined ? { loading: false, error: msg.code } : { loading: false, body: msg.body ?? null });
-      return;
+    } else {
+      this.exactReplies.set(exactReplyKey(msg.node, msg.message_id, msg.seq), {
+        loading: false, replies: msg.reply ? [msg.reply] : [], error: msg.code,
+      });
     }
-    const prev = this.transcripts.get(key);
-    const replies = (prev?.replies ?? []).filter((r) => r.seq !== msg.seq);
-    if (msg.reply) replies.push(msg.reply);
-    replies.sort((a, b) => a.seq - b.seq);
-    this.transcripts.set(key, {
-      loading: pending,
-      replies,
-      hasMore: prev?.hasMore,
-      asked: msg.code !== undefined ? prev?.asked : [...(prev?.asked ?? []), msg.seq],
-      error: msg.code ?? prev?.error,
-    });
   }
 
   clearAllForReauth(): void {
@@ -477,7 +469,6 @@ export class RosterStore {
           loading: false,
           replies: merged,
           hasMore: msg.has_more,
-          asked: this.transcripts.get(key)?.asked,
         });
         return true;
       }

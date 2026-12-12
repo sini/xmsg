@@ -379,6 +379,7 @@ async fn node_and_global_reservations_survive_forced_races() {
             slot: Arc::new(Semaphore::new(1)),
             effect_slot: Arc::new(Semaphore::new(1)),
             last_start: Mutex::new(None),
+            text_unsupported_at: Mutex::new(None),
         });
     }
     let client = Arc::new(client);
@@ -1129,6 +1130,7 @@ async fn mixed_direct_and_relay_share_global_admission() {
             slot: Arc::new(Semaphore::new(1)),
             effect_slot: Arc::new(Semaphore::new(1)),
             last_start: Mutex::new(None),
+            text_unsupported_at: Mutex::new(None),
         });
     }
     direct.hold.store(true, Ordering::SeqCst);
@@ -1513,6 +1515,7 @@ async fn gate431_reply_text_exempt_from_poll_gate() {
             slot: Arc::new(Semaphore::new(1)),
             effect_slot: Arc::new(Semaphore::new(1)),
             last_start: Mutex::new(None),
+            text_unsupported_at: Mutex::new(None),
         }],
         slots: Arc::new(Semaphore::new(8)),
     };

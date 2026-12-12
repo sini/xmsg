@@ -775,13 +775,15 @@ item without `seq` is a message body; an item with `seq` is exactly that reply o
 rate token and one read slot, and answers every item in request order:
 `{"v":2,"node","items":[{"message_id","seq"?,"status","body"? | "reply"?}]}`.
 `status` is `ok`, `denied` (capture is off on this node), `unavailable`, or
-`deferred` (the 1 MiB response or the time budget ran out first; the collector
-asks for it again). Each body item writes the same audit row, and applies the
+`deferred` (the response or time bound was reached). The direct byte budget
+is 1 MiB and the relay uses its smaller observe response bound. Each body item writes the same audit row, and applies the
 same `targets` rule, as `GET /fed/v2/observe/message`. Each reply item applies
 the same `targets` rule as `GET /fed/v2/observe/reply`. The route is
-owner audience only, and relays do not forward it. Mission Control uses the
-single-id reads for a relayed leaf and for a node that answers `404` (an older
-release).
+owner audience only. Reverse-observe relays carry the full batch under the
+transcript grant and intersect the hub and leaf target policies. The automatic
+path makes one batch attempt for an unknown origin. An explicit unsupported
+response marks that origin unsupported briefly, with no single-id fallback.
+Existing single-id reads remain available to older clients.
 
 **WebSocket frame.** When the `text_batch` capability is offered, a client sends
 
@@ -794,8 +796,10 @@ release).
 with 1 to 100 items. Mission Control checks each item exactly as the single
 `message_body` and `transcript` reads do. It then groups the items by origin node
 and sends one `/fed/v2/observe/texts` request per origin, at most eight origins
-at a time. This runs outside the connection's control loop, so commands, other
-reads and heartbeats never wait on a node. Each item is answered as soon as its
+at a time. A deferred item is available through a later explicit text
+request. The collector returns the bounded partial page without draining it.
+Exact replies track loading and errors by sequence. The batches run outside
+the connection's control loop, so commands and heartbeats never wait on a node. Each item is answered as soon as its
 origin answers:
 
 ```json
@@ -806,8 +810,9 @@ origin answers:
 
 A `text_item` carries exactly one of `body` (a message), `reply` (a reply, with
 `seq`) or `code`. `body` or `reply` is `null` when the node retains no text. The
-codes are those of the single reads: `forbidden`, `rate_limited`,
-`not_found_or_denied`, `unavailable` and `internal`. An unreachable origin
+codes include the single-read refusals plus `unsupported` for an older origin
+and `deferred` when the reader can explicitly ask for the remaining text.
+An unreachable origin
 answers its own rows `unavailable` when its request times out, without
 delaying other rows, and is not retried. A third batch while two are in flight
 is refused with `rate_limited` for the whole frame.

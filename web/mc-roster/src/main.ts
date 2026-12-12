@@ -2,7 +2,7 @@ import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
-import { CLIENT_DEFAULTS, RosterStore, transcriptKey } from "./projection.ts";
+import { CLIENT_DEFAULTS, exactReplyKey, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
 import type { ExecutorSessionRow, HarnessPage, ServerMessage, TextItem } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
@@ -66,7 +66,7 @@ class MissionControlClient {
   private readonly pendingMessageBodies = new Map<number, string>();
   private textBackoffUntil = 0;
   /** The text_batch in flight: its id, its rows' keys, and the reply seqs still unanswered per message. */
-  private textBatch: { id: number; bodies: Set<string>; replies: Map<string, number> } | null = null;
+  private textBatch: { id: number; bodies: Set<string>; replies: Set<string> } | null = null;
   private textRender: number | null = null;
   private textTimer: number | null = null;
   /** Set from a connection's open or a grant-scoped clear until a hello admits the grant: no text is read meanwhile. */
@@ -338,6 +338,11 @@ class MissionControlClient {
       },
       onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
       onLoadMessageBody: (node, messageId) => this.requestMessageBody(node, messageId),
+      onContinueText: (node, messageId, seq) => {
+        if (seq === undefined) this.store.messageBodies.delete(transcriptKey(node, messageId));
+        else this.store.exactReplies.delete(exactReplyKey(node, messageId, seq));
+        this.renderNow();
+      },
       sendState: (agent) => this.sends.get(sendKey(agent.node, agent.id)),
       onSend: (agent, text) => this.sendMessage(agent, text),
     });
@@ -382,7 +387,7 @@ class MissionControlClient {
     const items: { node: string; message_id: string; seq?: number }[] = [];
     const seen = new Set<string>();
     const bodies = new Set<string>();
-    const replies = new Map<string, number>();
+    const replies = new Set<string>();
     let bytes = 64;
     for (const e of order) {
       if (items.length >= TEXT_BATCH_ROWS) break;
@@ -390,11 +395,7 @@ class MissionControlClient {
       if (!textNode || !textMessage) continue;
       const key = transcriptKey(textNode, textMessage);
       if (textWant === "body" ? !caps.includes("message_body") : !caps.includes("transcript")) continue;
-      if (textWant !== "body" && textSeq === undefined) {
-        // A reply row that names no seq is read as a page, as before.
-        if (this.pendingTranscripts.size < TEXT_IN_FLIGHT) this.requestTranscript(textNode, textMessage, undefined, false);
-        continue;
-      }
+      if (textWant !== "body" && textSeq === undefined) continue;
       const seq = textWant === "body" ? undefined : Number(textSeq);
       const item = seq === undefined ? { node: textNode, message_id: textMessage } : { node: textNode, message_id: textMessage, seq };
       const itemKey = `${key}\0${seq ?? ""}`;
@@ -404,12 +405,12 @@ class MissionControlClient {
       seen.add(itemKey);
       items.push(item);
       if (seq === undefined) bodies.add(key);
-      else replies.set(key, (replies.get(key) ?? 0) + 1);
+      else replies.add(exactReplyKey(textNode, textMessage, seq));
     }
     if (!items.length) return;
     const id = this.nextId++;
     for (const key of bodies) this.store.messageBodies.set(key, { loading: true });
-    for (const key of replies.keys()) this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: true });
+    for (const key of replies) this.store.exactReplies.set(key, { loading: true });
     this.textBatch = { id, bodies, replies };
     this.sendJson({ v: 1, type: "text_batch", id, items });
   }
@@ -426,12 +427,10 @@ class MissionControlClient {
       if (failed) this.store.messageBodies.set(key, failed);
       else this.store.messageBodies.delete(key);
     }
-    for (const key of batch.replies.keys()) {
-      const st = this.store.transcripts.get(key);
-      if (!st?.loading) continue;
-      if (failed) this.store.transcripts.set(key, { ...st, ...failed });
-      else if (st.replies?.length || st.asked?.length) this.store.transcripts.set(key, { ...st, loading: false });
-      else this.store.transcripts.delete(key);
+    for (const key of batch.replies) {
+      if (!this.store.exactReplies.get(key)?.loading) continue;
+      if (failed) this.store.exactReplies.set(key, failed);
+      else this.store.exactReplies.delete(key);
     }
   }
 
@@ -439,25 +438,14 @@ class MissionControlClient {
     const batch = this.textBatch;
     if (!batch || msg.re !== batch.id) return;
     const key = transcriptKey(msg.node, msg.message_id);
-    let pending = false;
-    if (msg.seq !== undefined) {
-      const left = (batch.replies.get(key) ?? 1) - 1;
-      batch.replies.set(key, left);
-      pending = left > 0;
-    } else {
-      batch.bodies.delete(key);
-    }
+    const replyKey = msg.seq === undefined ? null : exactReplyKey(msg.node, msg.message_id, msg.seq);
+    if (replyKey === null ? !batch.bodies.delete(key) : !batch.replies.delete(replyKey)) return;
     if (msg.code === "rate_limited") {
-      // A rate-limited row is not a failure: it waits, and every read waits for the backoff.
       this.textBackoffUntil = Date.now() + TEXT_BACKOFF_MS;
-      if (msg.seq === undefined) this.store.messageBodies.delete(key);
-      else {
-        const st = this.store.transcripts.get(key);
-        if (st && (st.replies?.length || st.asked?.length)) this.store.transcripts.set(key, { ...st, loading: pending });
-        else if (!pending) this.store.transcripts.delete(key);
-      }
+      if (replyKey === null) this.store.messageBodies.delete(key);
+      else this.store.exactReplies.delete(replyKey);
     } else {
-      this.store.applyTextItem(msg, pending);
+      this.store.applyTextItem(msg);
     }
     this.textRender ??= requestAnimationFrame(() => {
       this.textRender = null;

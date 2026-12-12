@@ -197,6 +197,7 @@ struct Stub {
     active: AtomicUsize,
     peak: AtomicUsize,
     delay: Duration,
+    defer_tail: bool,
 }
 
 impl Stub {
@@ -216,7 +217,17 @@ impl TranscriptFetcher for Stub {
             self.peak.fetch_max(now, Ordering::SeqCst);
             tokio::time::sleep(self.delay).await;
             self.active.fetch_sub(1, Ordering::SeqCst);
-            Ok(items.iter().map(|q| answer(node, q)).collect())
+            Ok(items
+                .iter()
+                .enumerate()
+                .map(|(index, q)| {
+                    if self.defer_tail && index > 0 {
+                        TextResult::status(q, TextStatus::Deferred)
+                    } else {
+                        answer(node, q)
+                    }
+                })
+                .collect())
         })
     }
 
@@ -594,22 +605,13 @@ async fn origin_concurrency_is_capped() {
     assert!(peak <= super::text_batch::ORIGINS_AT_ONCE, "peak {peak}");
 }
 
-/// A node without the batch read (an older peer answers 404) is read one id at a time, and an
-/// unreachable one is not walked item by item.
+/// A legacy endpoint gets one automatic batch probe and no implicit single reads.
 #[tokio::test]
-async fn an_older_node_is_read_one_id_at_a_time() {
+async fn legacy_batch_endpoint_does_not_fall_back_to_single_reads() {
     let source = crate::observe_collector_net::tests::Fixture::new().await;
     let client = crate::observe_collector_net::Client::new(&source.load().unwrap()).unwrap();
     let node = client.sources[0].node.clone();
-    let body = json!({"v":2,"node":node,"message_id":"m-1",
-        "body":{"created_at":1,"text":"one","truncated":false}});
-    let replies = json!({"v":2,"node":node,"message_id":"m-2","has_more":false,"replies":[
-        {"seq":3,"message_id":"m-2","created_at":1,"replier_session_id":"r","text":"three","truncated":false}]});
-    source.set_responses(&[
-        ("404 Not Found", "", b""),
-        ("200 OK", "", body.to_string().as_bytes()),
-        ("200 OK", "", replies.to_string().as_bytes()),
-    ]);
+    source.set_responses(&[("404 Not Found", "", b"")]);
     let items = [
         TextQuery {
             message_id: "m-1".into(),
@@ -620,26 +622,48 @@ async fn an_older_node_is_read_one_id_at_a_time() {
             seq: Some(3),
         },
     ];
-    let results = TranscriptFetcher::fetch_texts(&client, &node, &items)
+    let error = TranscriptFetcher::fetch_texts(&client, &node, &items)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::observe_collector_net::Error::EndpointNotFound
+    ));
     let ledger = source.ledger.lock().unwrap().clone();
-    assert_eq!(ledger.len(), 3, "{ledger:?}");
+    assert_eq!(ledger.len(), 1, "{ledger:?}");
     assert!(ledger[0].starts_with("POST /fed/v2/observe/texts "));
-    assert!(ledger[1].starts_with("GET /fed/v2/observe/message?v=2&message_id=m-1 "));
-    assert!(ledger[2].starts_with("GET /fed/v2/observe/reply?v=2&message_id=m-2&after=2 "));
-    assert_eq!(results[0].body.as_ref().unwrap().text, "one");
-    assert_eq!(results[1].reply.as_ref().unwrap().text, "three");
+    assert!(matches!(
+        TranscriptFetcher::fetch_texts(&client, &node, &items).await,
+        Err(crate::observe_collector_net::Error::Unsupported)
+    ));
+    assert_eq!(source.ledger.lock().unwrap().len(), 1);
+    let reply = json!({"v":2,"node":node,"message_id":"m-1",
+        "body":{"created_at":1,"text":"legacy","truncated":false}});
+    source.set_responses(&[("200 OK", "", reply.to_string().as_bytes())]);
+    let body = client.message_body(&node, "m-1").await.unwrap();
+    assert_eq!(body.body.unwrap().text, "legacy");
+    assert_eq!(source.ledger.lock().unwrap().len(), 2);
+}
 
-    // Unreachable: the first single read fails and the rest answer unavailable without a request.
-    source.set_responses(&[
-        ("404 Not Found", "", b""),
-        ("503 Service Unavailable", "", b""),
-    ]);
-    let before = source.ledger.lock().unwrap().len();
-    let results = TranscriptFetcher::fetch_texts(&client, &node, &items)
-        .await
-        .unwrap();
-    assert_eq!(source.ledger.lock().unwrap().len() - before, 2);
-    assert!(results.iter().all(|r| r.status == TextStatus::Unavailable));
+#[tokio::test]
+async fn oversized_origin_page_releases_partial_results_without_draining_the_tail() {
+    let stub = Arc::new(Stub {
+        defer_tail: true,
+        ..Stub::default()
+    });
+    let h = harness(&["large.node"], stub.clone()).await;
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    let frames = read_batch(
+        &mut socket,
+        2,
+        &[("large.node", "m-1", None), ("large.node", "m-2", None)],
+    )
+    .await;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["body"]["text"], "text large.node m-1 None");
+    assert_eq!(frames[1]["code"], "deferred");
+    assert_eq!(stub.batches(), 1);
+    let next = read_batch(&mut socket, 3, &[("large.node", "m-2", None)]).await;
+    assert_eq!(next[0]["body"]["text"], "text large.node m-2 None");
+    assert_eq!(stub.batches(), 2);
 }

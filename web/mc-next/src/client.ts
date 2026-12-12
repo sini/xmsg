@@ -13,7 +13,7 @@
  */
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
 import type { HarnessPage, ServerMessage, TextItem } from "../../mc-roster/src/protocol.ts";
-import { RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
+import { exactReplyKey, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
 import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey } from "./model.ts";
@@ -116,9 +116,9 @@ export class Client {
   private timer: number | null = null;
   private queue: FetchJob[] = [];
   private inFlight: { id: number; job: FetchJob; epoch: number } | null = null;
-  /** The text_batch in flight: its jobs by key, and reply seqs still unanswered per message. */
+  /** The text_batch in flight: its unanswered jobs by exact key. */
   private pumpQueued = false;
-  private batch: { id: number; jobs: Map<string, FetchJob>; left: Map<string, number>; epoch: number } | null = null;
+  private batch: { id: number; jobs: Map<string, FetchJob>; epoch: number } | null = null;
   private backoffUntil = 0;
   /** Set when authority is lost; no read is sent again until a new connection is admitted. */
   private halted = false;
@@ -208,7 +208,6 @@ export class Client {
   /** Sends the queued bodies and exact replies as one text_batch. False when none can go that way. */
   private pumpBatch(): boolean {
     const jobs = new Map<string, FetchJob>();
-    const left = new Map<string, number>();
     const items: { node: string; message_id: string; seq?: number }[] = [];
     let bytes = 64;
     const rest: FetchJob[] = [];
@@ -224,19 +223,15 @@ export class Client {
       bytes += size;
       items.push(item);
       jobs.set(jobKey(job), job);
-      if (job.kind === "reply") {
-        const key = transcriptKey(job.node, job.messageId);
-        left.set(key, (left.get(key) ?? 0) + 1);
-      }
     }
     if (!items.length) return false;
     this.queue = rest;
     const id = this.nextId++;
-    this.batch = { id, jobs, left, epoch: this.epoch };
+    this.batch = { id, jobs, epoch: this.epoch };
     for (const job of jobs.values()) {
       const key = transcriptKey(job.node, job.messageId);
       if (job.kind === "body") this.store.messageBodies.set(key, { loading: true });
-      else this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: true });
+      else if (job.seq !== undefined) this.store.exactReplies.set(exactReplyKey(job.node, job.messageId, job.seq), { loading: true });
     }
     this.send({ v: 1, type: "text_batch", id, items });
     return true;
@@ -257,15 +252,16 @@ export class Client {
       // A row the batch did not answer is not left loading; a refused batch is asked again later.
       for (const job of b.jobs.values()) {
         const key = transcriptKey(job.node, job.messageId);
-        const st = job.kind === "body" ? this.store.messageBodies.get(key) : this.store.transcripts.get(key);
+        const replyKey = job.kind === "reply" && job.seq !== undefined ? exactReplyKey(job.node, job.messageId, job.seq) : null;
+        const st = replyKey === null ? this.store.messageBodies.get(key) : this.store.exactReplies.get(replyKey);
         if (!st?.loading) continue;
         if (msg.type === "error" && msg.code !== "rate_limited") {
-          if (job.kind === "body") this.store.messageBodies.set(key, { loading: false, error: msg.code });
-          else this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: false, error: msg.code });
+          if (replyKey === null) this.store.messageBodies.set(key, { loading: false, error: msg.code });
+          else this.store.exactReplies.set(replyKey, { loading: false, error: msg.code });
           continue;
         }
-        if (job.kind === "body") this.store.messageBodies.delete(key);
-        else this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: false });
+        if (replyKey === null) this.store.messageBodies.delete(key);
+        else this.store.exactReplies.delete(replyKey);
         if (msg.type === "error") this.queue.push(job);
       }
       this.emit("data");
@@ -278,20 +274,14 @@ export class Client {
     const key = transcriptKey(msg.node, msg.message_id);
     const job: FetchJob = msg.seq === undefined ? { kind: "body", node: msg.node, messageId: msg.message_id }
       : { kind: "reply", node: msg.node, messageId: msg.message_id, seq: msg.seq };
-    b.jobs.delete(jobKey(job));
-    let pending = false;
-    if (msg.seq !== undefined) {
-      const left = (b.left.get(key) ?? 1) - 1;
-      b.left.set(key, left);
-      pending = left > 0;
-    }
+    if (!b.jobs.delete(jobKey(job))) return;
     if (msg.code === "rate_limited") {
       this.backoffUntil = Date.now() + RATE_BACKOFF_MS;
       if (msg.seq === undefined) this.store.messageBodies.delete(key);
-      else this.store.transcripts.set(key, { ...this.store.transcripts.get(key), loading: pending });
+      else this.store.exactReplies.delete(exactReplyKey(msg.node, msg.message_id, msg.seq));
       this.queue.push(job);
     } else {
-      this.store.applyTextItem(msg, pending);
+      this.store.applyTextItem(msg);
     }
     this.emit("data");
   }

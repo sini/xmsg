@@ -297,6 +297,7 @@ const ERROR_CODE = new Set([
   "unauthenticated",
   "forbidden",
   "unavailable",
+  "deferred",
   "internal",
 ]);
 const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "choose", "decide"]);

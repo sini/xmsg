@@ -20,7 +20,7 @@ use super::limits::ReadLimits;
 use super::request::{Code, TextItem};
 use super::upstream::ReadHub;
 use super::Issuer;
-use crate::observe_texts::{TextQuery, TextStatus, MAX_ITEMS};
+use crate::observe_texts::{TextQuery, TextStatus};
 
 /// Origins one batch reads at once.
 pub(super) const ORIGINS_AT_ONCE: usize = 8;
@@ -145,6 +145,8 @@ fn outcome_name(code: Code) -> &'static str {
         Code::RateLimited => "rate_limited",
         Code::NotFoundOrDenied => "not_found_or_denied",
         Code::Internal => "internal",
+        Code::Deferred => "deferred",
+        Code::Unsupported => "unsupported",
         _ => "unavailable",
     }
 }
@@ -202,69 +204,48 @@ async fn emit(
     Ok(())
 }
 
-/// One origin's items, read with one batch request per `MAX_ITEMS` (items a node defers for its
-/// size budget are asked again while each request makes progress). A failed request answers
-/// every item left on that origin; nothing is retried.
+/// Answer each item from one bounded request to its origin.
 async fn read_origin(
     fetcher: Arc<dyn super::upstream::TranscriptFetcher>,
     node: String,
     items: Vec<TextItem>,
 ) -> (String, Vec<(TextItem, Outcome)>) {
-    let mut answers = Vec::with_capacity(items.len());
-    let mut left: VecDeque<TextItem> = items.into();
-    while !left.is_empty() {
-        let chunk: Vec<TextItem> = left.drain(..left.len().min(MAX_ITEMS)).collect();
-        let queries: Vec<TextQuery> = chunk
-            .iter()
-            .map(|item| TextQuery {
-                message_id: item.message_id.clone(),
-                seq: item.seq,
+    let queries: Vec<TextQuery> = items
+        .iter()
+        .map(|item| TextQuery {
+            message_id: item.message_id.clone(),
+            seq: item.seq,
+        })
+        .collect();
+    let read = fetcher
+        .fetch_texts(&node, &queries)
+        .await
+        .and_then(|results| {
+            if results.len() == items.len() {
+                Ok(results)
+            } else {
+                Err(crate::observe_collector_net::Error::Malformed)
+            }
+        });
+    let answers = match read {
+        Ok(results) => items
+            .into_iter()
+            .zip(results)
+            .map(|(item, result)| {
+                let outcome = match result.status {
+                    TextStatus::Ok if item.seq.is_some() => Ok(json!(result.reply)),
+                    TextStatus::Ok => Ok(json!(result.body)),
+                    TextStatus::Deferred => Err(Code::Deferred),
+                    TextStatus::Denied | TextStatus::Unavailable => Err(Code::Unavailable),
+                };
+                (item, outcome)
             })
-            .collect();
-        let read = fetcher
-            .fetch_texts(&node, &queries)
-            .await
-            .and_then(|results| {
-                if results.len() == chunk.len() {
-                    Ok(results)
-                } else {
-                    Err(crate::observe_collector_net::Error::Malformed)
-                }
-            });
-        let results = match read {
-            Ok(results) => results,
-            Err(error) => {
-                let code = super::upstream::fetch_code(error);
-                answers.extend(
-                    chunk
-                        .into_iter()
-                        .chain(left.drain(..))
-                        .map(|i| (i, Err(code))),
-                );
-                break;
-            }
-        };
-        let mut deferred = Vec::new();
-        for (item, result) in chunk.into_iter().zip(results) {
-            let outcome = match result.status {
-                TextStatus::Ok if item.seq.is_some() => Ok(json!(result.reply)),
-                TextStatus::Ok => Ok(json!(result.body)),
-                TextStatus::Deferred => {
-                    deferred.push(item);
-                    continue;
-                }
-                TextStatus::Denied | TextStatus::Unavailable => Err(Code::Unavailable),
-            };
-            answers.push((item, outcome));
+            .collect(),
+        Err(error) => {
+            let code = super::upstream::fetch_code(error);
+            items.into_iter().map(|item| (item, Err(code))).collect()
         }
-        if deferred.len() == queries.len() {
-            answers.extend(deferred.into_iter().map(|i| (i, Err(Code::Unavailable))));
-        } else {
-            for item in deferred.into_iter().rev() {
-                left.push_front(item);
-            }
-        }
-    }
+    };
     (node, answers)
 }
 

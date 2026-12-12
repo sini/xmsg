@@ -1422,23 +1422,12 @@ fn start_leaf(
 }
 
 impl crate::mission_control::upstream::TranscriptFetcher for Client {
-    /// One batch request per origin; a node without the batch read (an older peer answers 404)
-    /// or a relayed source falls back to single-id reads.
     fn fetch_texts<'a>(
         &'a self,
         node: &'a str,
         items: &'a [crate::observe_texts::TextQuery],
     ) -> crate::mission_control::upstream::TextsFuture<'a> {
-        Box::pin(async move {
-            match self.texts(node, items).await {
-                Ok(response) => Ok(response.items),
-                Err(
-                    crate::observe_collector_net::Error::EndpointNotFound
-                    | crate::observe_collector_net::Error::Unsupported,
-                ) => crate::mission_control::upstream::fetch_texts_singly(self, node, items).await,
-                Err(error) => Err(error),
-            }
-        })
+        Box::pin(async move { self.texts(node, items).await.map(|response| response.items) })
     }
 
     fn fetch_replies<'a>(

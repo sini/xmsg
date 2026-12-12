@@ -72,6 +72,8 @@ pub struct TextResult {
     pub body: Option<ExportMessageBody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<ExportReplyItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<(String, String)>,
 }
 
 impl TextResult {
@@ -82,6 +84,7 @@ impl TextResult {
             status,
             body: None,
             reply: None,
+            endpoints: None,
         }
     }
 
@@ -89,7 +92,8 @@ impl TextResult {
     pub fn answers(&self, query: &TextQuery) -> bool {
         self.message_id == query.message_id
             && self.seq == query.seq
-            && (self.status == TextStatus::Ok || (self.body.is_none() && self.reply.is_none()))
+            && (self.status == TextStatus::Ok
+                || (self.body.is_none() && self.reply.is_none() && self.endpoints.is_none()))
             && match query.seq {
                 None => self.reply.is_none(),
                 Some(seq) => {
@@ -127,6 +131,16 @@ mod tests {
             crate::message_body::install(&db, Some(86_400)).unwrap();
             let now = crate::storage::now_epoch_secs();
             crate::message_body::capture(&db, "m-body", "the body", now).unwrap();
+            if let Some(items) = body["items"].as_array() {
+                let text = "x".repeat(crate::message_body::MAX_MESSAGE_BODY_BYTES);
+                for id in items
+                    .iter()
+                    .filter_map(|item| item["message_id"].as_str())
+                    .filter(|id| id.starts_with("m-large-"))
+                {
+                    crate::message_body::capture(&db, id, &text, now).unwrap();
+                }
+            }
             crate::storage::insert_message(
                 &db,
                 &crate::storage::MessageRecord {
@@ -185,6 +199,23 @@ mod tests {
 
     /// One request answers bodies and exact replies in request order, under the single reads'
     /// audit; a peer without the transcript opt-in and an oversized request are refused whole.
+    #[tokio::test]
+    async fn real_large_bodies_fit_the_wire_bound_and_defer_the_rest() {
+        let items: Vec<_> = (0..MAX_ITEMS)
+            .map(|i| json!({"message_id":format!("m-large-{i}")}))
+            .collect();
+        let (status, body, _) = post(true, &json!({"v":2,"items":items})).await;
+        assert_eq!(status, 200);
+        assert!(serde_json::to_vec(&body).unwrap().len() <= RESPONSE_BYTES);
+        let result: TextsResponse = serde_json::from_value(body).unwrap();
+        assert_eq!(result.items.len(), MAX_ITEMS);
+        assert!(result.items[0].body.is_some());
+        assert!(result
+            .items
+            .iter()
+            .any(|item| item.status == TextStatus::Deferred));
+    }
+
     #[tokio::test]
     async fn one_request_answers_bodies_and_exact_replies_in_order() {
         let items = json!({"v":2,"items":[
