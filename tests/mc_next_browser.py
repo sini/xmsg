@@ -2093,7 +2093,7 @@ MUTANTS = [
     ("transcript-unlabelled", "transcript-readonly", "app.tsx",
      "        Harness transcript · a separate source from the xmsg conversation, read-only.", "        Transcript."),
     ("reason-behind-click", "fold-reason-inline", "app.tsx",
-     " without text: {reason} · {first", " without text · {first"),
+     ' without text: {reason}{pending > 0 ? ` (loading ${pending})` : ""} · {first', " without text · {first"),
     ("code-word-missing", "availability-words", "app.tsx",
      '  internal: "Mission Control failed to read it",\n', ""),
     ("null-body-generic", "availability-words", "model.ts",
