@@ -476,6 +476,7 @@ export class ConversationsView {
     const all = el("button", "mc-rail-item", "All conversations");
     all.type = "button";
     all.setAttribute("aria-current", String(!sel));
+    all.dataset.keep = "all";
     all.dataset.railKey = "all";
     all.addEventListener("click", cb.onClear);
     rail.appendChild(all);
