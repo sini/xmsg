@@ -1141,11 +1141,12 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
     let mut snapshot_due = true;
     let mut snapshot_at = tokio::time::Instant::now();
     let mut backfill = false;
-    let mut tried_stream = false;
+    let mut probe_not_before = tokio::time::Instant::now();
     loop {
         let started = tokio::time::Instant::now();
         let mut next_start = started + client.observe_poll_interval;
         let mut failure = None;
+        let mut probe_stream = false;
         if snapshot_due || (!backfill && started >= snapshot_at) {
             snapshot_due = false;
             snapshot_at = started + client.snapshot_interval;
@@ -1168,6 +1169,11 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
                         mark_storage_error(&state, source.node.clone(), error).await;
                     } else {
                         accepted_scope(&state, &source.node, scope);
+                        probe_stream = source.relay.is_none()
+                            && started >= probe_not_before
+                            && source
+                                .event_stream_supported
+                                .load(std::sync::atomic::Ordering::Acquire);
                     }
                 }
                 Err(error) => {
@@ -1234,15 +1240,9 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
             }
         }
         publish_poll_view(&state, &source.node).await;
-        if !snapshot_due
-            && !tried_stream
-            && source.relay.is_none()
-            && source
-                .event_stream_supported
-                .load(std::sync::atomic::Ordering::Acquire)
-        {
-            tried_stream = true;
+        if probe_stream {
             stream_source(client.clone(), state.clone(), index).await;
+            probe_not_before = tokio::time::Instant::now() + client.snapshot_interval;
             snapshot_due = true;
             backfill = false;
         }

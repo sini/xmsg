@@ -423,8 +423,10 @@ cursor. On a retained-history gap it revalidates inventory and takes a fresh
 source boundary. Heartbeats refresh liveness without advancing the cursor.
 
 The collector continues to refresh its endpoint inventory. Older nodes and
-relays keep paced event polling. If a node advertises streaming and then
-explicitly refuses it as unsupported, restart its collector to retry streaming.
+relays keep paced event polling. After an explicit unsupported response, a
+direct node stays on paced polling for at least one inventory interval. The
+collector probes streaming again only after accepting a fresh authenticated
+snapshot that advertises support.
 A denied stream masks the source until it can be revalidated.
 
 The planned conversation history response sets `end_of_available_history` at

@@ -4474,3 +4474,66 @@ async fn projection_stream_liveness_does_not_refresh_lagging_or_half_open_source
     task.abort();
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn projection_stream_reprobes_after_a_paced_authenticated_snapshot() {
+    let fixture = Fixture::new().await;
+    let mut exporter = net::tests::Fixture::new().await;
+    exporter.config["observe_poll_ms"] = json!(1000);
+    let config = exporter.load().unwrap();
+    let node = &config.sources[0].node;
+    let mut client = Client::new(&config).unwrap();
+    let cadence = Duration::from_millis(2800);
+    client.snapshot_interval = cadence;
+    let snapshot = projection_snapshot(node, &"a".repeat(64));
+    let event_page = |offset| {
+        projection_http(
+            "200 OK",
+            "",
+            &serde_json::to_vec(&streamed_event_page(node, offset, false)["page"]).unwrap(),
+        )
+    };
+    exporter.set_raw_responses(vec![
+        snapshot.clone(),
+        projection_chunks(&[streamed_event_page(node, 1, false)], true),
+        projection_http("501 Not Implemented", "", b""),
+        snapshot.clone(),
+        event_page(2),
+        event_page(3),
+        snapshot,
+        projection_chunks(&[streamed_event_page(node, 4, false)], false),
+    ]);
+    let store = projection_stream_store(&fixture.files.path().join("projection-reprobe"), node);
+    let state = scheduler_state(&fixture, node, store.clone());
+    let task = tokio::spawn(poll_source(Arc::new(client), state, 0));
+    tokio::time::timeout(Duration::from_secs(12), exporter.wait_for_requests(8))
+        .await
+        .unwrap();
+    {
+        let ledger_witness = exporter.ledger.lock().unwrap();
+        assert!(
+            ledger_witness[1].contains("/events/stream?"),
+            "{ledger_witness:?}"
+        );
+        assert!(
+            ledger_witness[2].contains("/events/stream?") && ledger_witness[2].contains("after=1")
+        );
+        assert!(ledger_witness[3].contains("/snapshot?"));
+        assert!(ledger_witness[4].contains("/events?") && ledger_witness[4].contains("after=1"));
+        assert!(ledger_witness[5].contains("/events?") && ledger_witness[5].contains("after=2"));
+        assert!(ledger_witness[6].contains("/snapshot?"));
+        assert!(
+            ledger_witness[7].contains("/events/stream?") && ledger_witness[7].contains("after=3"),
+            "{ledger_witness:?}"
+        );
+    }
+    {
+        let starts = exporter.starts.lock().unwrap();
+        assert!(starts[4].duration_since(starts[3]) >= Duration::from_secs(1));
+        assert!(starts[5].duration_since(starts[4]) >= Duration::from_secs(1));
+        assert!(starts[7].duration_since(starts[2]) >= cadence);
+    }
+    eventually(|| store.cursor(node).unwrap().next == 4).await;
+    task.abort();
+    let _ = task.await;
+}

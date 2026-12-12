@@ -1528,14 +1528,14 @@ impl Client {
                     .send_request(request)
                     .await
                     .map_err(|_| Error::Unavailable)?;
-                if direct_snapshot
-                    && response.status() == hyper::StatusCode::OK
-                    && response
+                if direct_snapshot && response.status() == hyper::StatusCode::OK {
+                    let supported = response
                         .headers()
                         .get(crate::observe_event_stream::CAPABILITY_HEADER)
-                        .is_some_and(|version| version == "1")
-                {
-                    source.event_stream_supported.store(true, Ordering::Release);
+                        .is_some_and(|version| version == "1");
+                    source
+                        .event_stream_supported
+                        .store(supported, Ordering::Release);
                 }
                 if response.status() == hyper::StatusCode::CONFLICT {
                     return Err(Error::StaleCursor);
