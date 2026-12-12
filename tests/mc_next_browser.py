@@ -1106,7 +1106,7 @@ def cell_periodic_running_stays_green(run):
         row = page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}']")
         expect(row).to_be_visible()
         expect(row.locator(".mc-dot-unknown")).to_have_count(1)
-        run.fx.push_event(BOX, "activity_changed", from_ep=BUILD, activity=act("working", NOW - 10, rev=2))
+        run.fx.push({"kind": "endpoint_upserted", "node": BOX, **endpoint(BUILD, BOX, "codex", "nix-builder", act("working", NOW - 10, rev=2))})
         expect(row.locator(".mc-dot-running")).to_have_count(1, timeout=5000)
         row.click()
         expect(page.locator("[data-session-status]")).to_have_attribute("data-session-status", "running")
