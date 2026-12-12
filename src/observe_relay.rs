@@ -738,10 +738,12 @@ async fn push_dispatch(
     let mut control = binding.control.clone();
     let remaining_ms = deadline
         .checked_duration_since(state.now())
-        .ok_or(Failure::Unreachable)?
+        .unwrap_or_default()
         .as_millis()
         .min(5000) as u64;
     if remaining_ms == 0 {
+        #[cfg(any(test, feature = "test-hooks"))]
+        state.controls.record_deadline_expiry();
         return Err(Failure::Unreachable);
     }
     control.remaining_ms = remaining_ms;
@@ -864,7 +866,11 @@ async fn push_dispatch(
         }
     })
     .await
-    .map_err(|_| Failure::Unreachable)?
+    .map_err(|_| {
+        #[cfg(any(test, feature = "test-hooks"))]
+        state.controls.record_deadline_expiry();
+        Failure::Unreachable
+    })?
 }
 
 struct Forget {
@@ -1089,6 +1095,8 @@ async fn relay_inner(
     state.controls.before_forward.pause().await;
     {
         if state.now() >= deadline {
+            #[cfg(any(test, feature = "test-hooks"))]
+            state.controls.record_deadline_expiry();
             return Err(Failure::Unreachable);
         }
         let (config, transport) = state.authorize(&binding)?;
@@ -1649,6 +1657,7 @@ pub mod test_hooks {
         pub before_send: crate::observe_fed::test_hooks::Gate,
         pub after_answer_chunk: crate::observe_fed::test_hooks::Gate,
         pub waiter_cleanup_attempts: std::sync::atomic::AtomicUsize,
+        pub deadline_expiries: std::sync::atomic::AtomicUsize,
         pub clock_offset_ms: std::sync::atomic::AtomicU64,
         pub before_deadline_release_ms: std::sync::atomic::AtomicU64,
         pub max_buffered_answer: std::sync::atomic::AtomicUsize,
@@ -1669,6 +1678,12 @@ pub mod test_hooks {
         pub custody_polls: std::sync::atomic::AtomicUsize,
         pub acks: std::sync::atomic::AtomicUsize,
         pub delivery_posts: std::sync::atomic::AtomicUsize,
+    }
+    impl Controls {
+        pub(super) fn record_deadline_expiry(&self) {
+            self.deadline_expiries
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     type Registry = HashMap<usize, (Weak<FedState>, Weak<Controls>)>;
     static CONTROLS: OnceLock<Mutex<Registry>> = OnceLock::new();

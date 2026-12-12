@@ -6426,6 +6426,14 @@ async fn g538_hub_mapping_forging_stall_and_identity() {
     )
     .await;
     set_node(&f, a5);
+    let metrics = xmsg::observe_relay::test_hooks::controls(&f.state);
+    let expired = || {
+        metrics
+            .deadline_expiries
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let before_stall = expired();
+    assert_eq!(before_stall, 0);
     let started = std::time::Instant::now();
     let (stalled, _) = f.request(&f.collector, "GET", &snap_uri, vec![], &[]).await;
     let elapsed = started.elapsed();
@@ -6439,6 +6447,7 @@ async fn g538_hub_mapping_forging_stall_and_identity() {
     assert!(elapsed < Duration::from_millis(6500), "{elapsed:?}");
     assert_eq!(res, (0, 0));
     assert_eq!(again, 503);
+    assert_eq!(expired(), before_stall + 2);
     assert_eq!(xmsg::observe_relay::test_hooks::pending(&f.state), 0);
     eprintln!("G538-MAPPING\n{}", table.join("\n"));
 }
@@ -8233,6 +8242,8 @@ async fn text_batch_above_legacy_push_cap_uses_its_own_ingress() {
     assert!(raw.len() > 8192 + 16 * 1024);
     assert_eq!(send_push_raw(address, &f.hub, &f.leaf, &raw).await.0, 400);
 
+    let metrics = xmsg::observe_relay::test_hooks::controls(&f.state);
+    let started = std::time::Instant::now();
     let (status, bytes) = f
         .request(
             &f.collector,
@@ -8242,7 +8253,17 @@ async fn text_batch_above_legacy_push_cap_uses_its_own_ingress() {
             &[],
         )
         .await;
-    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(
+        status,
+        200,
+        "elapsed={:?}; hub deadline expired={}; response={}",
+        started.elapsed(),
+        metrics
+            .deadline_expiries
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0,
+        String::from_utf8_lossy(&bytes)
+    );
     let page: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(page["node"], f.leaf.node);
     assert_eq!(page["items"].as_array().unwrap().len(), 100);
