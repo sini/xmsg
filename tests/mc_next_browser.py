@@ -834,11 +834,12 @@ def cell_return_exact(run):
 
 
 def cell_return_exact_delayed(run):
-    """Deterministic control: a message above the viewport settles after restore; anchor must stay pinned."""
+    """Deterministic control: a message above the viewport settles after restore; anchor stays pinned,
+    and after a deliberate user scroll a second late message does not snap back to the old anchor."""
     context, page = open_lead(run)
     try:
         stream = page.locator("[data-stream]")
-        target = page.locator(".mc-text").filter(has_text=send_text(6))
+        target = page.locator(".mc-text").filter(has_text=send_text(3))
         target.scroll_into_view_if_needed()
         wait_quiet(page, 600)
         probe = """el => { const top = el.getBoundingClientRect().top;
@@ -846,13 +847,29 @@ def cell_return_exact_delayed(run):
             return [r.dataset.item, Math.round(r.getBoundingClientRect().top - top)]; }"""
         place = stream.evaluate(probe)
         page.close()
-        run.fx.delay = {"m-0": 0.4}
+        run.fx.delay = {"m-2": 0.6, "m-1": 2.0}
         _, again = run.page(context=context)
         expect(again.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
-        expect(again.locator(".mc-text").filter(has_text=send_text(6))).to_be_visible(timeout=8000)
-        again.wait_for_timeout(800)
-        got = again.locator("[data-stream]").evaluate(probe)
-        assert got[0] == place[0] and abs(got[1] - place[1]) <= 2, f"after late text above: place moved: {place} -> {got}"
+        expect(again.locator(".mc-text").filter(has_text=send_text(3))).to_be_visible(timeout=8000)
+        # Pre-arrival: m-2 is still pending and the restored anchor already matches `place`.
+        expect(again.locator("[data-item='msg:m-2:']")).to_have_attribute("data-pending", "")
+        expect(again.locator("[data-item='msg:m-2:'] [data-text]")).to_have_count(0)
+        pre = again.locator("[data-stream]").evaluate(probe)
+        assert pre[0] == place[0] and abs(pre[1] - place[1]) <= 2, f"pre-arrival anchor mismatch: {place} -> {pre}"
+        # Wait for m-2 to actually populate; anchor must remain pinned within 2 px.
+        expect(again.locator("[data-item='msg:m-2:'] [data-text]")).to_have_text(send_text(2), timeout=5000)
+        post = again.locator("[data-stream]").evaluate(probe)
+        assert post[0] == place[0] and abs(post[1] - place[1]) <= 2, f"after late text above: place moved: {place} -> {post}"
+        # Deliberately scroll to a new position, then wait for a second delayed row (m-1) to arrive;
+        # the view must hold the new position and not snap back to `place`.
+        again.locator("[data-stream]").hover()
+        again.mouse.wheel(0, 140)
+        wait_quiet(again, 300)
+        moved = again.locator("[data-stream]").evaluate(probe)
+        assert moved != place, f"scroll did not move anchor: {place}"
+        expect(again.locator("[data-item='msg:m-1:'] [data-text]")).to_have_text(send_text(1), timeout=6000)
+        held = again.locator("[data-stream]").evaluate(probe)
+        assert held[0] == moved[0] and abs(held[1] - moved[1]) <= 2, f"snapped back after drag: {moved} -> {held}"
     finally:
         context.close()
 
@@ -2019,7 +2036,7 @@ CELLS = {
     "send-revoke": cell_send_revoke,
     "send-no-echo": cell_send_no_echo,
 }
-WEBKIT_CELLS = ("bodies", "return-exact", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives")
 # inline-* cells build with INLINE_DECIDE on; flag-* cells also stub the attestation seam (Unit B) to
@@ -2080,6 +2097,9 @@ MUTANTS = [
      '    if (last?.kind === "fold") last.rows.push', '    if (false) last.rows.push'),
     ("no-resize-repin", "return-exact-delayed", "app.tsx",
      "    if (!this.pinAnchor || !this.props.place.anchor) return;", "    return;"),
+    ("snap-back-after-drag", "return-exact-delayed", "app.tsx",
+     "  private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; };",
+     "  private onReaderInput = () => { this.restoring = false; };"),
     ("lost-contact-hidden", "lost-contact", "app.tsx",
      "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),
     ("unavailable-as-empty", "empty-vs-unavailable", "app.tsx",
