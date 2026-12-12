@@ -246,11 +246,15 @@ function pointAt(container: Element, offset: number): [Node, number] {
 export class MessageList extends Component<ListProps> {
   private box: HTMLElement | null = null;
   private observer: IntersectionObserver | null = null;
+  private resizeObserver: ResizeObserver | null = null;
   private jobs = new Map<Element, FetchJob>();
   private restoring = true;
+  private pinAnchor = true;
+  private adjusting = false;
+  private unmounted = false;
   private onSelection = () => this.recordSelection();
   private onScroll = () => this.recordAnchor();
-  private onReaderInput = () => { this.restoring = false; };
+  private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; };
 
   shouldComponentUpdate(next: ListProps): boolean {
     return next.sig !== this.props.sig;
@@ -263,6 +267,11 @@ export class MessageList extends Component<ListProps> {
         if (job) this.props.onWant(job);
       }
     }, { root: this.box, rootMargin: "400px 0px" });
+    if (typeof ResizeObserver !== "undefined" && this.box?.firstElementChild) {
+      this.resizeObserver = new ResizeObserver(() => this.repinAnchor());
+      this.resizeObserver.observe(this.box.firstElementChild);
+    }
+    document.fonts?.ready.then(() => { if (!this.unmounted) this.repinAnchor(); });
     document.addEventListener("selectionchange", this.onSelection);
     this.box?.addEventListener("scroll", this.onScroll, { passive: true });
     // The reader's own scroll ends a restore still waiting for text: never fight their hand.
@@ -274,7 +283,9 @@ export class MessageList extends Component<ListProps> {
   }
 
   componentWillUnmount(): void {
+    this.unmounted = true;
     this.observer?.disconnect();
+    this.resizeObserver?.disconnect();
     document.removeEventListener("selectionchange", this.onSelection);
     this.box?.removeEventListener("scroll", this.onScroll);
     for (const ev of ["wheel", "touchstart", "keydown", "mousedown"]) this.box?.removeEventListener(ev, this.onReaderInput);
@@ -340,8 +351,16 @@ export class MessageList extends Component<ListProps> {
     if (placed && selected) this.restoring = false;
   }
 
+  private repinAnchor(): void {
+    if (!this.pinAnchor || !this.props.place.anchor) return;
+    this.adjusting = true;
+    this.scrollToAnchor(this.props.place.anchor);
+    requestAnimationFrame(() => { this.adjusting = false; });
+  }
+
   private recordAnchor(): void {
-    if (this.restoring) return;
+    if (this.restoring || this.adjusting) return;
+    this.pinAnchor = false;
     this.props.place.anchor = this.anchorNow();
     this.props.onPlace();
   }

@@ -833,6 +833,30 @@ def cell_return_exact(run):
         context.close()
 
 
+def cell_return_exact_delayed(run):
+    """Deterministic control: a message above the viewport settles after restore; anchor must stay pinned."""
+    context, page = open_lead(run)
+    try:
+        stream = page.locator("[data-stream]")
+        target = page.locator(".mc-text").filter(has_text=send_text(6))
+        target.scroll_into_view_if_needed()
+        wait_quiet(page, 600)
+        probe = """el => { const top = el.getBoundingClientRect().top;
+            const r = [...el.querySelectorAll('[data-item]')].find(x => x.getBoundingClientRect().bottom > top);
+            return [r.dataset.item, Math.round(r.getBoundingClientRect().top - top)]; }"""
+        place = stream.evaluate(probe)
+        page.close()
+        run.fx.delay = {"m-0": 0.4}
+        _, again = run.page(context=context)
+        expect(again.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
+        expect(again.locator(".mc-text").filter(has_text=send_text(6))).to_be_visible(timeout=8000)
+        again.wait_for_timeout(800)
+        got = again.locator("[data-stream]").evaluate(probe)
+        assert got[0] == place[0] and abs(got[1] - place[1]) <= 2, f"after late text above: place moved: {place} -> {got}"
+    finally:
+        context.close()
+
+
 def cell_draft_tab_only(run):
     """Draft text lives in the tab: it survives a switch, never reaches localStorage, and a new tab has none."""
     seed = run.page()
@@ -1945,6 +1969,7 @@ CELLS = {
     "revoke": cell_revoke,
     "replacement": cell_replacement,
     "return-exact": cell_return_exact,
+    "return-exact-delayed": cell_return_exact_delayed,
     "draft-tab-only": cell_draft_tab_only,
     "authority-first": cell_authority_first,
     "same-address-replacement": cell_same_address_replacement,
@@ -2053,6 +2078,8 @@ MUTANTS = [
      "  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); client.epoch++; }, []);"),
     ("no-fold", "grant-denied", "app.tsx",
      '    if (last?.kind === "fold") last.rows.push', '    if (false) last.rows.push'),
+    ("no-resize-repin", "return-exact-delayed", "app.tsx",
+     "    if (!this.pinAnchor || !this.props.place.anchor) return;", "    return;"),
     ("lost-contact-hidden", "lost-contact", "app.tsx",
      "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),
     ("unavailable-as-empty", "empty-vs-unavailable", "app.tsx",
