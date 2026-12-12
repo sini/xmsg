@@ -54,6 +54,9 @@ pub mod public_projection;
 #[allow(dead_code, reason = "Mission Control transport integration")]
 mod request;
 mod send;
+mod text_batch;
+#[cfg(test)]
+mod text_batch_tests;
 pub use send::{LeafRouter, LeafSendConfig, LEAF_PRINCIPAL};
 pub(crate) mod stream;
 pub(crate) mod transport;

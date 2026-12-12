@@ -116,6 +116,13 @@ CHOICE_FORM = {
 }
 
 
+def body_text(mid):
+    return {"m-fed": "Run the federation tests on this branch. Reply with any failures.",
+            "m-live": "Rebuild the buildbox closure and report the store path.",
+            "m-docs": "Review the docs draft before the release notes.",
+            "m-anon": "Check the release checklist."}.get(mid) or (f"Synthetic text {mid}." if mid.startswith(("m-x", "m-down")) else None)
+
+
 class Fixture:
     def __init__(self, assets: Path):
         self.assets = assets
@@ -130,6 +137,8 @@ class Fixture:
         self.viewer = False
         # False: the hello withholds `transcript` and `message_body`, as for a grant without them.
         self.body_caps = True
+        # True: the hello offers `text_batch`, and a page of rows is read in one request.
+        self.batch_caps = False
         self.prepared = {}
         # Text reads: extra history rows, held answers, a code to answer instead, and one rate limit per id.
         self.extra_history = []
@@ -156,10 +165,7 @@ class Fixture:
             self.rate_limit_once.discard(mid)
             ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": code, "fatal": False}))
         elif msg["type"] == "message_body":
-            text = {"m-fed": "Run the federation tests on this branch. Reply with any failures.",
-                    "m-live": "Rebuild the buildbox closure and report the store path.",
-                    "m-docs": "Review the docs draft before the release notes.",
-                    "m-anon": "Check the release checklist."}.get(mid) or (f"Synthetic text {mid}." if mid.startswith(("m-x", "m-down")) else None)
+            text = body_text(mid)
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "message_body", "re": msg["id"], "node": msg["node"], "message_id": mid,
                 "body": {"created_at": NOW - 600, "text": text, "truncated": False} if text else None}))
@@ -169,6 +175,26 @@ class Fixture:
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "transcript", "re": msg["id"], "node": msg["node"], "message_id": mid,
                 "replies": replies if mid == "m-fed" else [], "has_more": False}))
+
+    def answer_batch(self, conn, msg):
+        """One text_item per row, then text_batch_done: bodies by id, replies by exact seq."""
+        for item in msg["items"]:
+            mid, seq = item["message_id"], item.get("seq")
+            out = {"v": 1, "type": "text_item", "re": msg["id"], "node": item["node"], "message_id": mid}
+            if seq is not None:
+                out["seq"] = seq
+            if mid in self.rate_limit_once or mid in self.text_errors:
+                out["code"] = "rate_limited" if mid in self.rate_limit_once else self.text_errors[mid]
+                self.rate_limit_once.discard(mid)
+            elif seq is None:
+                text = body_text(mid)
+                out["body"] = {"created_at": NOW - 600, "text": text, "truncated": False} if text else None
+            else:
+                out["reply"] = ({"seq": 1, "message_id": "m-fed", "created_at": NOW - 420, "replier_session_id": "build-session",
+                                 "text": "Federation tests pass on this branch.", "truncated": False}
+                                if (mid, seq) == ("m-fed", 1) else None)
+            ws_send_text(conn, json.dumps(out))
+        ws_send_text(conn, json.dumps({"v": 1, "type": "text_batch_done", "re": msg["id"]}))
 
     def shell(self) -> bytes:
         return (
@@ -195,6 +221,7 @@ class Fixture:
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1,
                 "capabilities": ["observe", "activity", "executor", "commands"]
                 + (["transcript", "message_body"] if self.body_caps else [])
+                + (["text_batch"] if self.batch_caps else [])
                 + (["send"] if self.send_mode else []),
                 "connection": "c_1", "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
@@ -204,6 +231,8 @@ class Fixture:
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000, "truncated": False,
                 "items": [{"kind": "exchange", "node": n, "event": e} for n, e in HISTORY + self.extra_history]}))
+        elif t == "text_batch":
+            self.answer_batch(conn, msg)
         elif t in ("message_body", "transcript"):
             with self.cond:
                 if self.hold_text:
@@ -1156,6 +1185,40 @@ def cell_text_reply_exact(browser, origin, fx):
         context.close()
 
 
+def cell_text_batch(browser, origin, fx):
+    """With `text_batch`, the rows of a page are read in one request: no per-row read, each row's own text,
+    a reply by its exact seq, and a seq the node does not retain as its own reason."""
+    fx.batch_caps = True
+    fx.extra_history = [(WS1, event(40 + i, NOW - 60 + i, "message_recorded", ORCH, REVIEW, f"m-x{i}", "not_recorded",
+                                    thread_id="t-x", outcome="delivered")) for i in range(1, 7)]
+    before = len(fx.frames)
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed", viewport={"width": 1440, "height": 2400})
+    try:
+        expect(page.locator(".mc-bubble[data-message='msg:m-fed:1'] .mc-body")).to_have_text("Federation tests pass on this branch.")
+        expect(page.locator(".mc-bubble[data-message='msg:m-fed:'] .mc-body")).to_have_text(
+            "Run the federation tests on this branch. Reply with any failures.")
+        page.wait_for_timeout(1500)
+        batches = [f for f in fx.frames[before:] if f.get("type") == "text_batch"]
+        assert reads(fx, before) == [], f"per-row reads beside text_batch: {reads(fx, before)}"
+        assert len(batches) == 1, f"one page, one request: {len(batches)} text_batch frames"
+        items = batches[0]["items"]
+        assert {"node": BOX, "message_id": "m-fed", "seq": 1} in items, items
+        assert {"node": WS1, "message_id": "m-fed"} in items, items
+        fx.push(BOX, event(13, NOW - 1, "reply_recorded", BUILD, ORCH, "m-fed", "retained_at_capture",
+                           thread_id="t-fed", reply_id=2, outcome="pushed"))
+        other = page.locator(".mc-bubble[data-message='msg:m-fed:2']")
+        expect(other.locator("[data-text-failure]")).to_have_attribute(
+            "data-text-failure", "Reply text purged or not retained at its node")
+        expect(other).not_to_contain_text("Federation tests pass on this branch.")
+        late = [f for f in fx.frames[before:] if f.get("type") == "text_batch"][1:]
+        assert [i for f in late for i in f["items"]] == [{"node": BOX, "message_id": "m-fed", "seq": 2}], late
+        assert not page.errors, page.errors
+    finally:
+        fx.batch_caps = False
+        fx.reset_text()
+        context.close()
+
+
 def cell_text_withheld(browser, origin, fx):
     """Without `message_body` and `transcript` in the hello, no text is offered and no text request is sent."""
     fx.body_caps = False
@@ -1217,6 +1280,7 @@ CELLS = [
     ("text: unreadable text gives its reason; Retry only when transient", cell_text_reasons),
     ("text: a reply row shows only its own reply", cell_text_reply_exact),
     ("text: loaded text keeps its place and the selection across re-renders", cell_text_selection),
+    ("text: text_batch reads a page in one request, each reply by its seq", cell_text_batch),
     ("text: without the capabilities, none is offered", cell_text_withheld),
     ("text: a viewer is offered none", cell_text_viewer),
 ]
@@ -1227,7 +1291,7 @@ REPO = Path(__file__).resolve().parent.parent
 # (mutant, cell it must fail, file relative to web/mc-roster/src, exact text, replacement)
 MUTANTS = [
     ("click-to-load", "text: an owner sees a send's text and a reply's text without a click", "conversations.ts",
-     "      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId });\n", ""),
+     "      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId, ...(seq !== undefined ? { textSeq: String(seq) } : {}) });\n", ""),
     ("no-concurrency-cap", "text: at most three reads in flight, newest on screen first", "main.ts",
      "const TEXT_IN_FLIGHT = 3;", "const TEXT_IN_FLIGHT = 99;"),
     ("oldest-first", "text: at most three reads in flight, newest on screen first", "main.ts",
@@ -1256,9 +1320,15 @@ MUTANTS = [
     ("tick-during-drag", "text: loaded text keeps its place and the selection across re-renders", "main.ts",
      "      if (!this.pointerDown) this.renderNow();", "      this.renderNow();"),
     ("reply-list-fallback", "text: a reply row shows only its own reply", "conversations.ts",
-     "    if (!mine.length && st && !st.loading && !st.error && st.replies?.length) {",
+     "    if (!mine.length && st && !st.loading && !st.error && (asked || (st.replies?.length && !store.capabilities.includes(\"text_batch\")))) {",
      "    if (!mine.length && st?.replies?.length) {\n"
      "      for (const r of st.replies) li.appendChild(el(\"p\", \"mc-body\", r.text));\n      return;\n    }\n    if (false) {"),
+    ("per-row-fanout", "text: text_batch reads a page in one request, each reply by its seq", "main.ts",
+     "    if (this.store.capabilities.includes(\"text_batch\")) {\n      this.readTextBatch(order);",
+     "    if (false) {\n      this.readTextBatch(order);"),
+    ("batch-reply-page", "text: text_batch reads a page in one request, each reply by its seq", "conversations.ts",
+     "    const own = mine.length || st?.loading || st?.error || !store.capabilities.includes(\"text_batch\") ? st : undefined;",
+     "    const own = st;"),
     ("read-guessed-node", "text: a send's text comes from the recording node", "conversations.ts",
      "(!st && !unreachable && !guessed)", "(!st && !unreachable)"),
 ]

@@ -334,7 +334,7 @@ pub(crate) fn set_mask_checked(issuer: &Issuer, node: &str) {
     issuer.authority.set_node_masked(node, true).unwrap();
 }
 
-async fn transport_with_settings(
+pub(crate) async fn transport_with_settings(
     oidc: &Fixture,
     directory: &TempDir,
     lease_secs: u64,

@@ -574,18 +574,22 @@ export class ConversationsView {
       return;
     }
     const messageId = row.message_id;
+    const seq = row.reply_id;
     const st = store.transcripts.get(transcriptKey(node, messageId));
-    // The transcript page holds replies to the message; this row shows only its own seq, never another's.
-    const mine = st?.replies?.filter((r) => r.seq === row.reply_id) ?? [];
-    if (!mine.length && st && !st.loading && !st.error && st.replies?.length) {
-      const line = el("p", "mc-body mc-body-meta", "This reply is not on the loaded page");
+    // The state holds replies to the message; this row shows only its own seq, never another's.
+    const mine = st?.replies?.filter((r) => r.seq === seq) ?? [];
+    const asked = seq !== undefined && !!st?.asked?.includes(seq);
+    if (!mine.length && st && !st.loading && !st.error && (asked || (st.replies?.length && !store.capabilities.includes("text_batch")))) {
+      const line = el("p", "mc-body mc-body-meta", asked ? "Reply text purged or not retained at its node" : "This reply is not on the loaded page");
       line.dataset.textFailure = line.textContent ?? "";
       li.dataset.textState = "failed";
       li.appendChild(line);
       return;
     }
-    this.renderFetched(store, li, "reply", node, messageId, st, mine,
-      () => cb.onLoadTranscript?.(node, messageId), false);
+    // A seq not yet read is read on its own (a text_batch row names it), even when its message has others.
+    const own = mine.length || st?.loading || st?.error || !store.capabilities.includes("text_batch") ? st : undefined;
+    this.renderFetched(store, li, "reply", node, messageId, own, mine,
+      () => cb.onLoadTranscript?.(node, messageId), false, seq);
   }
 
   /**
@@ -595,7 +599,7 @@ export class ConversationsView {
   private renderFetched(
     store: RosterStore, li: HTMLElement, kind: "body" | "reply", node: string, messageId: string,
     st: { loading: boolean; error?: string } | undefined, texts: { text: string; truncated: boolean }[], retry: () => void,
-    guessed: boolean,
+    guessed: boolean, seq?: number,
   ): void {
     li.dataset.textState = texts.length ? "text" : st?.loading ? "loading" : st ? "failed" : "waiting";
     if (texts.length) {
@@ -605,7 +609,7 @@ export class ConversationsView {
     const nv = store.nodes.get(node);
     const unreachable = !st && nv !== undefined && nodeIsStale(store, nv);
     if (st?.loading || (!st && !unreachable && !guessed)) {
-      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId });
+      if (!st) Object.assign(li.dataset, { textWant: kind, textNode: node, textMessage: messageId, ...(seq !== undefined ? { textSeq: String(seq) } : {}) });
       li.appendChild(el("p", "mc-body mc-body-meta", "Loading text…"));
       return;
     }

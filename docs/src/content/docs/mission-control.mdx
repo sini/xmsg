@@ -107,7 +107,12 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   **All conversations**, newest first and a few at a time. Each message is read once and kept for the
   tab, so the once-a-second refresh neither reloads nor moves text, and a text selection survives it.
   The server allows 30 reads a minute per sign-in; past that, messages wait and load after a short
-  pause, without an error. Text that cannot be read says why on one muted line: **text not
+  pause, without an error. Planned: the page asks for a whole page of rows in one request
+  ([batched text reads](/reference/http-and-sockets/#planned-batched-text-reads)). Mission Control
+  asks each node once for that page's text and shows each row as its node answers, so a node that
+  is down delays only its own rows, and the page's other controls keep working. A page counts as one
+  read against the 30 a minute, and a reload within 30 seconds is answered from Mission Control's
+  memory. Text that cannot be read says why on one muted line: **text not
   retained** (the node kept none), **not permitted** (your grant does not reach it) or **node
   unreachable** (the node is stale or did not answer). **node unreachable** offers **Retry**, and a
   stale node is read only when you press it. A message whose sender's node has not reported it yet
@@ -459,8 +464,10 @@ each send it accepts in its own database, at most 16 KiB per message. Longer
 text is cut and shown as `(truncated)`. A send that is not delivered keeps no
 text. Bodies are kept for `--message-body-retention-secs` (default 7 days),
 are never exported after that, and are purged with replies. Mission Control
-stores nothing: the text goes from the node to the requesting browser tab and
-is gone when the page closes.
+stores nothing on disk: the text goes from the node to the requesting browser tab and
+is gone when the page closes. Planned: with batched text reads, Mission Control
+keeps a successful read in memory for 30 seconds, for the same credential and
+grant only, and drops it when that session is revoked or its grant changes.
 
 **Each request** is authorized and audited on both ends before any text is
 released. The node writes a row to its own `message_body_audit` table and

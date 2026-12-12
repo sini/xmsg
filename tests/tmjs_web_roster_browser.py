@@ -1476,7 +1476,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "message_body", "live_view", "pane_view"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "message_body", "text_batch", "live_view", "pane_view"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -2455,7 +2455,7 @@ def main():
                     live_rows = page.locator("[data-live-session='session-7'] .mc-live-row")
                     expect(live_rows).to_have_count(len(state.live_rows), timeout=5000)
                     hello = state.client_hellos[-1]
-                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "message_body", "live_view", "pane_view"], hello
+                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "message_body", "text_batch", "live_view", "pane_view"], hello
                     cursors = [int(live_rows.nth(i).get_attribute("data-cursor")) for i in range(live_rows.count())]
                     assert cursors == sorted(cursors) == list(range(1, len(state.live_rows) + 1)), cursors
                     panel = page.locator("[data-live-session='session-7']")

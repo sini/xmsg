@@ -609,6 +609,15 @@ CREATE TABLE IF NOT EXISTS audit (
 CREATE INDEX IF NOT EXISTS audit_record_action_at ON audit(record_id, action, at);
 ";
 
+/// One audit row of a batched text read.
+pub(crate) struct TextAudit<'a> {
+    pub body: bool,
+    pub node: &'a str,
+    pub message_id: &'a str,
+    pub after: Option<i64>,
+    pub outcome: &'a str,
+}
+
 struct Stored {
     digest: [u8; 32],
     record: Record,
@@ -1727,6 +1736,47 @@ impl Authority {
         )
     }
 
+    /// Many text reads' audit rows in one transaction: a body row (`after` absent) is a
+    /// `message_body_fetch`, a reply row a `transcript_fetch`, exactly as the single reads write.
+    pub(crate) fn audit_text_fetches(&self, record: &Record, rows: &[TextAudit<'_>]) -> Result<()> {
+        let mut state = self.locked()?;
+        let tx = state.conn.transaction()?;
+        for row in rows {
+            let (action, verb) = if row.body {
+                ("message_body_fetch", "message_body")
+            } else {
+                ("transcript_fetch", "transcript")
+            };
+            tx.execute(
+                "INSERT INTO audit(at, action, principal, record_id, on_behalf_of, node, verb, request_id, after_cursor, outcome)
+                 VALUES (?1, ?8, ?2, ?3, ?4, ?5, ?9, ?6, ?10, ?7)",
+                params![
+                    now(),
+                    record.principal,
+                    record.record_id,
+                    record.on_behalf_of,
+                    row.node,
+                    row.message_id,
+                    row.outcome,
+                    action,
+                    verb,
+                    row.after.map(|cursor| cursor.to_string()),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The grant epoch a cached text read is keyed by: the record's live policy generation, or
+    /// `None` once the record is revoked or gone, or its stored grants differ from `record`'s.
+    pub(crate) fn grant_epoch(&self, record: &Record) -> Option<i64> {
+        let state = self.locked().ok()?;
+        let stored = &state.records.get(&record.record_id)?.record;
+        (!stored.revoked && stored.principal == record.principal && stored.grants == record.grants)
+            .then(|| state.record_generation(stored))
+    }
+
     fn audit_text_fetch(
         &self,
         (action, verb): (&str, &str),
@@ -1890,7 +1940,7 @@ impl Authority {
     }
 
     #[cfg(test)]
-    fn change_without_register_invalidation(&self, record_id: &str, revoke: bool) {
+    pub(super) fn change_without_register_invalidation(&self, record_id: &str, revoke: bool) {
         let mut state = self.locked().unwrap();
         if revoke {
             state.records.get_mut(record_id).unwrap().record.revoked = true;

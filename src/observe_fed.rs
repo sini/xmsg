@@ -228,6 +228,7 @@ pub fn router(fed: Arc<FedState>) -> Router {
         .route("/fed/v2/observe/snapshot", get(snapshot))
         .route("/fed/v2/observe/reply", get(reply))
         .route("/fed/v2/observe/message", get(message))
+        .route("/fed/v2/observe/texts", post(texts))
         .route(
             "/fed/v2/observe/harness-transcript",
             post(harness_transcript),
@@ -1123,6 +1124,180 @@ async fn message_inner(
     let response = Json(payload).into_response();
     current(&state, &admission)?;
     Ok(response)
+}
+
+async fn texts(State(state): State<Arc<ExportState>>, request: Request) -> Response {
+    let mut log_peer: Option<String> = None;
+    match tokio::time::timeout(REQUEST_BUDGET, texts_inner(state, request, &mut log_peer)).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            let outcome = match &err {
+                AppError::Denied(_) | AppError::BadRequest(_) | AppError::NotFound(_) => "refused",
+                AppError::RateLimited(_) => "limited",
+                _ => "unavailable",
+            };
+            tracing::info!(
+                peer = %log_peer.as_deref().unwrap_or("-"),
+                outcome,
+                "observe text batch read failed"
+            );
+            err.into_response()
+        }
+        Err(_) => {
+            tracing::info!(
+                peer = %log_peer.as_deref().unwrap_or("-"),
+                outcome = "unavailable",
+                "observe text batch read timed out"
+            );
+            unavailable().into_response()
+        }
+    }
+}
+
+/// Many `message` and exact `reply` reads in one request: the same admission, `observe_transcript`
+/// opt-in, `targets` rule, capture opt-in and audit per item, one rate token and one read slot.
+/// Owner audience only; a public reader keeps the single-id reads.
+async fn texts_inner(
+    state: Arc<ExportState>,
+    request: Request,
+    log_peer: &mut Option<String>,
+) -> Result<Response, AppError> {
+    use crate::observe_texts::{TextResult, TextStatus, TextsRequest, TextsResponse};
+
+    let deadline = std::time::Instant::now() + REQUEST_BUDGET - Duration::from_millis(500);
+    let admission = admit_peer(&state, &request)?;
+    *log_peer = Some(admission.peer.clone());
+    if !admission.config.observe_transcript {
+        return Err(AppError::Denied(
+            "transcript export is not enabled for this peer".into(),
+        ));
+    }
+    if request.uri().query().is_some() {
+        return Err(bad_query());
+    }
+    let body = axum::body::to_bytes(request.into_body(), crate::observe_texts::REQUEST_BYTES)
+        .await
+        .map_err(|_| bad_query())?;
+    let query: TextsRequest = serde_json::from_slice(&body).map_err(|_| bad_query())?;
+    if !query.valid() {
+        return Err(bad_query());
+    }
+    consume_rate(&state.fed, &admission.peer, false)?;
+    let scope = Scope::new(
+        &state.fed.node_name,
+        &admission.peer,
+        admission.config.targets.as_deref(),
+        false,
+    )
+    .map_err(|_| unavailable())?;
+    let slot = state
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| AppError::RateLimited("observation export busy".into()))?;
+    let reader = state.fed.clone();
+    let peer = admission.peer.clone();
+    let items = query.items;
+    let payload = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let db = reader.db.lock().map_err(|_| unavailable())?;
+        let mut bytes = 256usize;
+        let mut out = Vec::with_capacity(items.len());
+        for item in &items {
+            if bytes >= crate::observe_texts::RESPONSE_BYTES
+                || std::time::Instant::now() >= deadline
+            {
+                out.push(TextResult::status(item, TextStatus::Deferred));
+                continue;
+            }
+            let mut result = match item.seq {
+                None => match crate::message_body::export(
+                    &db,
+                    &scope,
+                    &peer,
+                    "direct",
+                    &item.message_id,
+                ) {
+                    Ok(found) => TextResult {
+                        body: found.body,
+                        ..TextResult::status(item, TextStatus::Ok)
+                    },
+                    Err(crate::message_body::ReadError::Disabled) => {
+                        TextResult::status(item, TextStatus::Denied)
+                    }
+                    Err(crate::message_body::ReadError::Unavailable) => {
+                        TextResult::status(item, TextStatus::Unavailable)
+                    }
+                },
+                Some(seq) => match exact_reply(&db, &scope, &item.message_id, seq) {
+                    Ok(reply) => TextResult {
+                        reply,
+                        ..TextResult::status(item, TextStatus::Ok)
+                    },
+                    Err(()) => TextResult::status(item, TextStatus::Unavailable),
+                },
+            };
+            let size = serde_json::to_vec(&result).map_or(usize::MAX, |b| b.len() + 1);
+            if bytes.saturating_add(size) > crate::observe_texts::RESPONSE_BYTES {
+                result = TextResult::status(item, TextStatus::Deferred);
+                bytes = crate::observe_texts::RESPONSE_BYTES;
+            } else {
+                bytes += size;
+            }
+            out.push(result);
+        }
+        Ok::<_, AppError>(out)
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    tracing::info!(
+        peer = %admission.peer,
+        outcome = "ok",
+        count = payload.len(),
+        read = payload.iter().filter(|r| r.status == TextStatus::Ok).count(),
+        "observe text batch read"
+    );
+    let response = Json(TextsResponse {
+        v: 2,
+        node: state.fed.node_name.clone(),
+        items: payload,
+    })
+    .into_response();
+    current(&state, &admission)?;
+    Ok(response)
+}
+
+/// Exactly reply `seq` of `message_id`, through the single-id reply read's lookup and projection.
+fn exact_reply(
+    db: &rusqlite::Connection,
+    scope: &Scope,
+    message_id: &str,
+    seq: i64,
+) -> Result<Option<crate::observe_export::ExportReplyItem>, ()> {
+    let mut records = crate::storage::get_replies_after(db, message_id, seq - 1)
+        .map_err(|_| ())?
+        .into_iter()
+        .filter(|r| r.seq == seq)
+        .collect::<Vec<_>>();
+    if records.is_empty() {
+        records.extend(
+            crate::storage::get_reply_by_pushed_id(db, message_id)
+                .map_err(|_| ())?
+                .filter(|r| r.seq == seq),
+        );
+    }
+    let lookup_id = if records.len() == 1 && records[0].message_id != message_id {
+        records[0].message_id.clone()
+    } else {
+        message_id.to_owned()
+    };
+    let endpoints = crate::storage::get_message_endpoints(db, &lookup_id).map_err(|_| ())?;
+    Ok(
+        crate::observe_export::project_replies(scope, message_id, endpoints.as_ref(), records)
+            .replies
+            .into_iter()
+            .find(|r| r.seq == seq),
+    )
 }
 
 fn public_body_denied() -> AppError {
