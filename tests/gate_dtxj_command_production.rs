@@ -625,6 +625,12 @@ impl Export {
     /// The export speaks for the daemon's node: it presents the daemon's federation certificate,
     /// written to `node.pem` and `node.key`.
     async fn start(directory: &Path) -> Self {
+        Self::start_for(directory, None).await
+    }
+
+    /// As `start`; with `client`, the export admits that existing collector identity
+    /// (`client.pem`) instead of minting one, so one collector can observe several exports.
+    async fn start_for(directory: &Path, client: Option<&Path>) -> Self {
         let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         fs::write(directory.join("node.pem"), server.cert.pem()).unwrap();
         fs::write(
@@ -632,17 +638,28 @@ impl Export {
             server.signing_key.serialize_pem(),
         )
         .unwrap();
-        let client = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        fs::write(directory.join("client.pem"), client.cert.pem()).unwrap();
-        fs::write(
-            directory.join("client.key"),
-            client.signing_key.serialize_pem(),
-        )
-        .unwrap();
+        let client_der = match client {
+            Some(pem) => {
+                use rustls::pki_types::pem::PemObject;
+                rustls::pki_types::CertificateDer::from_pem_file(pem)
+                    .unwrap()
+                    .to_vec()
+            }
+            None => {
+                let client = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+                fs::write(directory.join("client.pem"), client.cert.pem()).unwrap();
+                fs::write(
+                    directory.join("client.key"),
+                    client.signing_key.serialize_pem(),
+                )
+                .unwrap();
+                client.cert.der().to_vec()
+            }
+        };
         let pin = xmsg::fed::spki_sha256_from_der(server.cert.der()).unwrap();
         let node = xmsg::node::node_name_from_pin(&pin).unwrap();
         let node = node.as_str();
-        let client_pin = xmsg::fed::spki_sha256_from_der(client.cert.der()).unwrap();
+        let client_pin = xmsg::fed::spki_sha256_from_der(&client_der).unwrap();
         let client_node = xmsg::node::node_name_from_pin(&client_pin).unwrap();
         let peers = Arc::new(
             xmsg::fed::PeersMap::load_from_json(
@@ -823,6 +840,7 @@ struct Send {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     leaf_runtime: PathBuf,
     leaf_node: String,
+    extras: Vec<Export>,
 }
 
 /// How the fixture's collector is wired for browser send.
@@ -833,6 +851,9 @@ enum Wire {
     Leaf,
     /// `send.leaf` with a certificate path that does not exist: the leaf never starts.
     LeafCertMissing,
+    /// `send.leaf` whose state directory is inside the collector's own state directory, as the
+    /// pod lays it out on its one persistent volume.
+    LeafNested,
     /// `send.leaf` whose hub (by the daemon's identity) is at `address` instead of the daemon;
     /// the fixture publishes its directory (where the hub identity is written) in the slot.
     LeafHub(SocketAddr, Arc<std::sync::OnceLock<PathBuf>>),
@@ -901,9 +922,26 @@ impl Send {
     }
 
     async fn start_with(wire: Wire) -> Self {
+        Self::start_many(wire, 0).await
+    }
+
+    /// As `start_with`, observing `extra` more exports besides the daemon's node.
+    async fn start_many(wire: Wire, extra: usize) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let provider = Provider::start(directory.path()).await;
         let export = Export::start(directory.path()).await;
+        let mut extras = Vec::new();
+        for n in 0..extra {
+            let dir = directory.path().join(format!("export-{n}"));
+            fs::create_dir(&dir).unwrap();
+            extras.push(Export::start_for(&dir, Some(&directory.path().join("client.pem"))).await);
+        }
+        let mut sources = vec![
+            json!({"node":export.node,"address":export.address.to_string(),"pin":export.pin,"labels":true}),
+        ];
+        sources.extend(extras.iter().map(
+            |e| json!({"node":e.node,"address":e.address.to_string(),"pin":e.pin,"labels":true}),
+        ));
         if let Wire::LeafHub(_, slot) = &wire {
             let _ = slot.set(directory.path().to_owned());
         }
@@ -939,7 +977,11 @@ impl Send {
         )
         .unwrap();
         let (leaf_state, leaf_runtime) = (
-            directory.path().join("leaf-state"),
+            if matches!(wire, Wire::LeafNested) {
+                directory.path().join("state").join("leaf")
+            } else {
+                directory.path().join("leaf-state")
+            },
             directory.path().join("leaf-run"),
         );
         let send = match &wire {
@@ -971,7 +1013,7 @@ impl Send {
             &config,
             json!({
                 "client_cert":"client.pem","client_key":"client.key","observe_poll_ms":1000,
-                "sources":[{"node":node,"address":export.address.to_string(),"pin":export.pin,"labels":true}],
+                "sources":sources,
                 "mission_control":mission_control
             })
             .to_string(),
@@ -983,7 +1025,7 @@ impl Send {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let handle = seed_native_session(&config, &state, &provider.issuer);
         let viewer = seed_viewer(&state);
-        let up = matches!(wire, Wire::Leaf | Wire::LeafHub(..));
+        let up = matches!(wire, Wire::Leaf | Wire::LeafHub(..) | Wire::LeafNested);
         let (collector, address) = match wire {
             Wire::InProcess(starter) => {
                 start_collector_in_process(directory.path(), &config, &state, starter).await
@@ -999,8 +1041,9 @@ impl Send {
             // send is offered.
             let log = directory.path().join("collector.stdout");
             timeout(Duration::from_secs(20), async {
-                while !fs::read_to_string(&log)
-                    .unwrap_or_default()
+                while !(fs::read_to_string(&log).unwrap_or_default()
+                    + &fs::read_to_string(directory.path().join("collector.stderr"))
+                        .unwrap_or_default())
                     .contains("embedded leaf ready")
                 {
                     sleep(Duration::from_millis(100)).await;
@@ -1021,6 +1064,7 @@ impl Send {
             });
         }
         Self {
+            extras,
             leaf_state,
             leaf_runtime,
             leaf_node,
@@ -2529,4 +2573,85 @@ async fn l10_sigterm_stops_the_collector_and_its_leaf() {
         "L10: the leaf did not drain: {}",
         send.collector_log()
     );
+}
+
+/// L11: a collector observing nine nodes persists every poll, with or without its embedded leaf,
+/// and with the leaf's state directory nested in the collector's own (the pod's one persistent
+/// volume). The fleet's pollers wake together; a store call refused while another held the
+/// store's one slot was a lost poll, logged as `failed to persist`.
+async fn persists_every_poll(wire: Wire, arm: &str) {
+    let send = Send::start_many(wire, 8).await;
+    send.export.polled(5).await;
+    for extra in &send.extras {
+        extra.polled(1).await;
+    }
+    let log = send.collector_log();
+    assert!(
+        !log.contains("failed to persist") && !log.contains("collector SQLite error"),
+        "L11 {arm}: {log}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l11_nested_leaf_state_keeps_the_collector_persisting() {
+    persists_every_poll(Wire::LeafNested, "nested leaf").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l11b_collector_without_a_leaf_persists_every_poll() {
+    persists_every_poll(Wire::Socket, "no leaf").await;
+}
+
+/// L12: a hub's bare `list` does not wait on dial-out clients (leaves) that are not polling it,
+/// as Mission Control's leaf while its collector is down: each is reported `unreachable`,
+/// `not connected`, at once, instead of after the 5 s bound. Whether a connected leaf answers is
+/// its own grant, so one granted `list` by the hub and one not are both reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l12_hub_list_does_not_wait_on_absent_leaves() {
+    let directory = tempfile::tempdir().unwrap();
+    let hub = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (cert, key) = (
+        directory.path().join("hub.pem"),
+        directory.path().join("hub.key"),
+    );
+    fs::write(&cert, hub.cert.pem()).unwrap();
+    fs::write(&key, hub.signing_key.serialize_pem()).unwrap();
+    let pin = |n: u8| format!("{n:02x}").repeat(32);
+    let (listing, silent) = (
+        xmsg::node::node_name_from_pin(&pin(0xa1)).unwrap(),
+        xmsg::node::node_name_from_pin(&pin(0xb2)).unwrap(),
+    );
+    let peers = directory.path().join("peers.json");
+    fs::write(
+        &peers,
+        json!({
+            listing.clone(): {"address":"127.0.0.1:9","pin":pin(0xa1),"leaf":true,"allow":["send","reply","list"]},
+            silent.clone(): {"address":"127.0.0.1:9","pin":pin(0xb2),"leaf":true,"allow":["send","reply","forward"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = Daemon::start_with(
+        &directory.path().join("daemon"),
+        &cert,
+        &key,
+        Some((free_port(), peers.as_path())),
+    );
+    let started = std::time::Instant::now();
+    let (status, body) = daemon.http("GET", "/v1/recipients", None).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "L12: list took {elapsed:?}: {body}"
+    );
+    let nodes = body["nodes"].as_array().expect("node statuses");
+    for leaf in [&listing, &silent] {
+        let absent = nodes
+            .iter()
+            .find(|n| n["node"] == leaf.as_str())
+            .unwrap_or_else(|| panic!("L12: {leaf} not reported: {body}"));
+        assert_eq!(absent["status"], "unreachable", "L12: {absent}");
+        assert_eq!(absent["detail"], "not connected", "L12: {absent}");
+    }
 }

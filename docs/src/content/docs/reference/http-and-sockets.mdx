@@ -586,6 +586,10 @@ precede the single global cap. Live recipients sort by descending `registered_at
 inactive recipients sort by descending `last_seen`, with address as the tie breaker.
 For example, `/v1/recipients?kind=service&limit=100` returns at most 100 matching services.
 
+A hub asks a dial-out client (leaf) only while it is polling the hub. A leaf with no inbox poll
+in flight and none in the last 10 seconds is reported at once as
+`{"status":"unreachable","detail":"not connected"}`, rather than after the 5-second `list` bound.
+
 Deploy the daemon and CLI/MCP/SDK clients together: strict older clients and servers
 are not compatible with this response/query change. The schema version remains 2.
 Federation `/fed/v2/sessions` and dial-out list answers retain their existing unbounded

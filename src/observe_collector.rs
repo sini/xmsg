@@ -121,10 +121,31 @@ async fn store_call_counted<T: Send + 'static>(
         if let Some(counter) = refusals {
             counter.fetch_add(1, Ordering::Relaxed);
         }
-        StoreError::Storage
+        StoreError::Busy
     })?;
     tokio::task::spawn_blocking(move || {
         // Keep admission while SQLite finishes even if its caller's deadline expires.
+        let _lease = lease;
+        call(&store)
+    })
+    .await
+    .map_err(|_| StoreError::Storage)?
+}
+
+/// A poller's ingest and view: it waits for the slot rather than being refused. Each poller holds
+/// at most one such call, so the queue is bounded by the configured sources. A refusal here was a
+/// lost poll (a fleet's pollers wake together), marked as a storage failure of the node. Failure
+/// marks, maintenance and web reads keep `store_call_counted`'s refusal and in-memory overlay.
+async fn store_call_queued<T: Send + 'static>(
+    store: Arc<Store>,
+    slots: Arc<Semaphore>,
+    call: impl FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    let lease = slots
+        .acquire_owned()
+        .await
+        .map_err(|_| StoreError::Storage)?;
+    tokio::task::spawn_blocking(move || {
         let _lease = lease;
         call(&store)
     })
@@ -781,7 +802,10 @@ async fn mark_error(state: &State, node: String, error: net::Error) {
     )
     .await
     {
-        tracing::warn!(error = ?err, "failed to persist collector node error");
+        // A busy slot keeps the failure in memory (`remember_failure`); only a real error warns.
+        if err != StoreError::Busy {
+            tracing::warn!(error = ?err, "failed to persist collector node error");
+        }
     }
 }
 
@@ -800,7 +824,9 @@ async fn mark_storage_error(state: &State, node: String, error: StoreError) {
     )
     .await
     {
-        tracing::warn!(error = ?err, "failed to persist collector storage error");
+        if err != StoreError::Busy {
+            tracing::warn!(error = ?err, "failed to persist collector storage error");
+        }
     }
 }
 
@@ -864,10 +890,9 @@ async fn publish_poll_view(state: &State, node: &str) {
         return;
     };
     let name = node.to_owned();
-    let Ok(views) = store_call_counted(
+    let Ok(views) = store_call_queued(
         state.store.clone(),
         state.store_slots.clone(),
-        Some(state.store_slot_refusals.clone()),
         move |store| store.view(Some(&name), 200),
     )
     .await
@@ -933,10 +958,9 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
                     let scope = snapshot.scope.clone();
                     observe_scope(&state, &source.node, &scope);
                     let node = source.node.clone();
-                    if let Err(error) = store_call_counted(
+                    if let Err(error) = store_call_queued(
                         state.store.clone(),
                         state.store_slots.clone(),
-                        Some(state.store_slot_refusals.clone()),
                         move |store| store.ingest_snapshot(&node, snapshot),
                     )
                     .await
@@ -956,10 +980,9 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
             }
         } else {
             let node = source.node.clone();
-            match store_call_counted(
+            match store_call_queued(
                 state.store.clone(),
                 state.store_slots.clone(),
-                Some(state.store_slot_refusals.clone()),
                 move |store| store.cursor(&node),
             )
             .await
@@ -979,10 +1002,9 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
                         observe_scope(&state, &source.node, &scope);
                         let has_more = page.page.has_more;
                         let node = source.node.clone();
-                        match store_call_counted(
+                        match store_call_queued(
                             state.store.clone(),
                             state.store_slots.clone(),
-                            Some(state.store_slot_refusals.clone()),
                             move |store| store.ingest_decoded_page(&node, &cursor, page),
                         )
                         .await

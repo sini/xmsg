@@ -815,6 +815,9 @@ fn main_from_args(
 
     match cli.command {
         Commands::ObserveCollector(args) => {
+            // The collector logs its own warnings, with or without an embedded leaf; on stderr,
+            // so `observe-collector admin` output stays parseable.
+            init_tracing(true);
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
@@ -1751,6 +1754,25 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+/// The process's log subscriber (`RUST_LOG`, default `info`), on stdout or stderr. A second call,
+/// as by an embedded leaf in the collector, keeps the first.
+fn init_tracing(stderr: bool) {
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(
+            std::env::var("RUST_LOG")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .and_then(|v| EnvFilter::try_new(v).ok())
+                .unwrap_or_else(|| EnvFilter::new("info")),
+        )
+        .with_target(false);
+    if stderr {
+        builder.with_writer(std::io::stderr).try_init().ok();
+    } else {
+        builder.try_init().ok();
+    }
+}
+
 /// Mission Control's embedded leaf: `serve --leaf` as the fixed principal `svc:mission-control`,
 /// run on the collector's runtime, its router handed back in process.
 fn embedded_leaf(
@@ -1874,17 +1896,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         }
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            std::env::var("RUST_LOG")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .and_then(|v| EnvFilter::try_new(v).ok())
-                .unwrap_or_else(|| EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .try_init()
-        .ok();
+    init_tracing(false);
 
     // A9: nothing assigns a node name by hand. The flag is gone (clap refuses it); the
     // environment variable that fed it is refused here rather than silently ignored.
