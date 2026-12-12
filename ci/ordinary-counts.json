@@ -163,6 +163,7 @@
       {"tests": 1, "desc": "boot_id_for_proc_root synthetic and live-root test"},
       {"tests": 6, "desc": "bounded newest-first harness transcript and legacy negotiation tests"},
       {"tests": 2, "desc": "collector persists every poll of a nine-node fleet, with and without a nested embedded leaf (L11)"},
+      {"tests": 1, "desc": "hub list reports leaves that are not polling at once (L12)"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
