@@ -3044,9 +3044,9 @@ MUTANTS = [
     ("attention-not-pinned", "picker-attention", "app.tsx",
      ", ...all.filter((c) => hasAttention(store, c)).map((c) => c.key)]", "]"),
     ("inactive-ignores-host", "picker-host-filter", "app.tsx",
-     "  const { active, inactive } = pickerGroups(client.store, shown, pinned, client.store.nowServerMs(Date.now()) / 1000);",
-     "  const { active } = pickerGroups(client.store, shown, pinned, client.store.nowServerMs(Date.now()) / 1000);\n"
-     "  const { inactive } = pickerGroups(client.store, conversations, pinned, client.store.nowServerMs(Date.now()) / 1000);"),
+     "  const { active, inactive } = pickerGroups(client.store, shown, pinned, serverNowMs / 1000);",
+     "  const { active } = pickerGroups(client.store, shown, pinned, serverNowMs / 1000);\n"
+     "  const { inactive } = pickerGroups(client.store, conversations, pinned, serverNowMs / 1000);"),
     ("empty-stays-on-xmsg", "empty-opens-transcript", "app.tsx",
      '  const tab = chosen ?? (xmsgEmpty ? "transcript" : "xmsg");', '  const tab = chosen ?? "xmsg";'),
     ("transcript-unlabelled", "transcript-readonly", "app.tsx",
