@@ -244,6 +244,16 @@ def check_grant_scoped_caches(browser, origin, page, state):
     def reads_since(start):
         return [m for m in state.client_frames[start:] if m.get("type") in ("message_body", "transcript")]
 
+    def wait_channel_settled():
+        # Wait for either the older history row or the load-older control before branching,
+        # so an in-flight DOM replacement cannot trick a non-waiting row.count() == 0 into
+        # clicking a non-existent [data-history-load='true'].
+        history_load = page.locator("[data-history-load='true']")
+        row.or_(history_load).first.wait_for(timeout=5000)
+        if row.count() == 0:
+            history_load.click()
+        row.wait_for(timeout=5000)
+
     def readmit(code, withhold):
         conns = len(state.ws_conns)
         state.withhold_caps = set(withhold)
@@ -252,9 +262,7 @@ def check_grant_scoped_caches(browser, origin, page, state):
         state.wait_for_ws_conns(conns + 1)
         # A 4403 drops the channel; the re-admit reloads the newest page, and msg-hist-0 sits one page older.
         page.locator("[data-channel-message='msg-hist-1']").wait_for(timeout=5000)
-        if row.count() == 0:
-            page.locator("[data-history-load='true']").click()
-        row.wait_for(timeout=5000)
+        wait_channel_settled()
         return start
 
     page.locator("button[data-mc-view='channel']").click()
@@ -271,6 +279,15 @@ def check_grant_scoped_caches(browser, origin, page, state):
     read_body()
     start = readmit(4401, {"activity"})
     verdicts["a-4401"] = absent(body) and not reads_since(start)
+
+    # Deterministic cell for the non-waiting row.count() race: if msg-hist-0 is momentarily
+    # absent from the DOM until the next tick re-renders it, wait_channel_settled waits for
+    # the re-render instead of branching into clicking a missing [data-history-load='true'].
+    page.evaluate("() => document.querySelector(\"[data-channel-message='msg-hist-0']\")?.remove()")
+    ws_send_text(state.ws_conns[-1], json.dumps({
+        "v": 1, "type": "tick", "server_at": 1795000001000,
+    }))
+    wait_channel_settled()
 
     # (a'') 4403 re-admitting the same capability names: the policy change may narrow what they reach.
     read_body()
@@ -304,9 +321,7 @@ def check_grant_scoped_caches(browser, origin, page, state):
     }))
     verdicts["b-channel"] = absent(meta)
     page.locator("[data-channel-message='msg-hist-1']").wait_for(timeout=5000)
-    if row.count() == 0:
-        page.locator("[data-history-load='true']").click()
-    row.wait_for(timeout=5000)
+    wait_channel_settled()
     verdicts["b-hello"] = absent(body)
 
     # (c) a body read in flight when an authority error arrives: its late result never renders.
