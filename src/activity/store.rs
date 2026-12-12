@@ -39,6 +39,7 @@ pub struct StoredActivityRow {
     pub harness: ActivityHarness,
     pub incarnation: u64,
     pub owner: Option<OwnerProof>,
+    pub owner_boot_id: Option<String>,
     pub state: ActivityState,
     pub block: Option<BlockKind>,
     pub reason: Option<ActivityReason>,
@@ -115,9 +116,9 @@ pub fn reset_meta(conn: &mut Connection) -> rusqlite::Result<String> {
 pub fn load_all(conn: &Connection) -> rusqlite::Result<(String, u64, Vec<StoredActivityRow>)> {
     let (epoch, rev) = ensure_meta(conn)?;
     let mut stmt = conn.prepare(
-        "SELECT address, harness, incarnation, revision, owner_pid, owner_started_at, state, block, reason,
-                open_correlations, last_native_seq, last_event_id, last_payload_digest,
-                changed_at, fresh_at, ended_at
+        "SELECT address, harness, incarnation, revision, owner_pid, owner_started_at, owner_boot_id,
+                state, block, reason, open_correlations, last_native_seq, last_event_id,
+                last_payload_digest, changed_at, fresh_at, ended_at
          FROM session_activity
          ORDER BY address ASC",
     )?;
@@ -129,16 +130,17 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<(String, u64, Vec<StoredA
         let row_rev: i64 = r.get(3)?;
         let owner_pid: Option<i64> = r.get(4)?;
         let owner_started: Option<i64> = r.get(5)?;
-        let state_s: String = r.get(6)?;
-        let block_s: Option<String> = r.get(7)?;
-        let reason_s: Option<String> = r.get(8)?;
-        let corr_s: String = r.get(9)?;
-        let last_seq: Option<i64> = r.get(10)?;
-        let last_event_id: Option<String> = r.get(11)?;
-        let last_payload_digest: Option<String> = r.get(12)?;
-        let changed_at: i64 = r.get(13)?;
-        let fresh_at: i64 = r.get(14)?;
-        let ended_at: Option<i64> = r.get(15)?;
+        let owner_boot_id: Option<String> = r.get(6)?;
+        let state_s: String = r.get(7)?;
+        let block_s: Option<String> = r.get(8)?;
+        let reason_s: Option<String> = r.get(9)?;
+        let corr_s: String = r.get(10)?;
+        let last_seq: Option<i64> = r.get(11)?;
+        let last_event_id: Option<String> = r.get(12)?;
+        let last_payload_digest: Option<String> = r.get(13)?;
+        let changed_at: i64 = r.get(14)?;
+        let fresh_at: i64 = r.get(15)?;
+        let ended_at: Option<i64> = r.get(16)?;
         Ok((
             address,
             harness_s,
@@ -146,6 +148,7 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<(String, u64, Vec<StoredA
             row_rev,
             owner_pid,
             owner_started,
+            owner_boot_id,
             state_s,
             block_s,
             reason_s,
@@ -166,6 +169,7 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<(String, u64, Vec<StoredA
             row_rev,
             owner_pid,
             owner_started,
+            owner_boot_id,
             state_s,
             block_s,
             reason_s,
@@ -198,6 +202,7 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<(String, u64, Vec<StoredA
             harness,
             incarnation: incarnation.max(0) as u64,
             owner,
+            owner_boot_id,
             state,
             block,
             reason,
@@ -247,9 +252,7 @@ pub fn commit_row(
     row.revision = next_rev;
 
     let corr_json = serde_json::to_string(&row.open_correlations).unwrap_or_else(|_| "[]".into());
-    let owner_boot_id = row
-        .owner
-        .and_then(|_| crate::process_identity::launch_boot_id());
+    let owner_boot_id = row.owner.and(row.owner_boot_id.as_deref());
     tx.execute(
         "INSERT INTO session_activity (
             address, harness, incarnation, revision, owner_pid, owner_started_at, owner_boot_id,
@@ -321,6 +324,7 @@ where
     F: FnMut(OwnerProof) -> bool,
 {
     let (epoch, _, mut rows) = load_all(conn)?;
+    let current_boot = crate::process_identity::launch_boot_id();
     let mut changed = Vec::new();
     for row in &mut rows {
         let next = match row.state {
@@ -330,7 +334,9 @@ where
                 Some(ActivityReason::Restarted),
             )),
             ActivityState::Idle => {
-                let live = row.owner.is_some_and(&mut is_owner_live);
+                let same_boot = current_boot.is_some()
+                    && row.owner_boot_id.as_deref() == current_boot.as_deref();
+                let live = same_boot && row.owner.is_some_and(&mut is_owner_live);
                 if live {
                     None
                 } else {
