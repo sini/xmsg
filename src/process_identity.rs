@@ -20,7 +20,7 @@ pub fn launch_boot_id() -> Option<String> {
 /// Boot identifier scoped to `proc_root` (for `launch_activity` and tests with synthetic `/proc`).
 pub fn boot_id_for_proc_root(proc_root: &std::path::Path) -> Option<String> {
     #[cfg(target_os = "macos")]
-    if crate::process::is_live(proc_root) {
+    if proc_root == std::path::Path::new("/proc") {
         return launch_boot_id();
     }
     let value = std::fs::read_to_string(proc_root.join("sys/kernel/random/boot_id")).ok()?;
@@ -45,7 +45,7 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         assert_eq!(
-            boot_id_for_proc_root(std::path::Path::new(crate::process::LIVE_PROC_ROOT)),
+            boot_id_for_proc_root(std::path::Path::new("/proc")),
             launch_boot_id()
         );
     }
