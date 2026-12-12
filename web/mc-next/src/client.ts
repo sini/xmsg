@@ -13,7 +13,9 @@ import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roste
 import type { ServerMessage } from "../../mc-roster/src/protocol.ts";
 import { RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
+import { sendable } from "../../mc-roster/src/conversations.ts";
 import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey } from "./model.ts";
+import type { Conversation } from "./model.ts";
 import type { ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
 
 /** An executor-held approval, exactly as the executor reported it: what `decide` must name. */
@@ -37,6 +39,29 @@ export function decisionBusy(state: string | undefined): boolean {
 
 /** What this connection knows about one node's executor: only "ok" is a complete read. */
 export type ExecutorRead = "ok" | "loading" | "unreachable" | "refused" | "not_read";
+
+/**
+ * One browser send from a conversation, as the current client sends it (prepare, then commit).
+ *   preparing:  asked the server to bind it; nothing is committed yet;
+ *   committing: committed; only a receipt settles it;
+ *   sent:       the receipt admitted it (the message id is the daemon's);
+ *   refused:    a server code, or a local_* check that stopped it before commit;
+ *   unknown:    committed, and no receipt settled it (the connection dropped, or lookups ran out).
+ */
+export interface SendState {
+  stage: "preparing" | "committing" | "sent" | "refused" | "unknown";
+  text: string;
+  requestId: string;
+  code?: string;
+  messageId?: string;
+  lookups: number;
+  /** Set once the composer has handled a confirmed send's draft. */
+  cleared?: boolean;
+}
+
+export function sendBusy(stage: string | undefined): boolean {
+  return stage === "preparing" || stage === "committing";
+}
 
 export type Change = "data" | "status";
 type Listener = (change: Change) => void;
@@ -96,6 +121,11 @@ export class Client {
   /** Lookups of an unsettled decision's original receipt, by correlation id; and requests already looked up. */
   private lookupById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny" }>();
   private readonly reconciled = new Set<string>();
+  /** Browser sends by conversation key; their frames by correlation id and by request id. */
+  readonly sends = new Map<string, SendState>();
+  private sendById = new Map<number, string>();
+  private sendByRequest = new Map<string, string>();
+  private maxClientMessageBytes = 16_384;
 
   constructor(readonly viewer: boolean) {}
 
@@ -193,6 +223,10 @@ export class Client {
     this.store.clearAllForReauth();
     this.bindings.clear();
     this.forgetExecutors();
+    // In-flight and settled sends go too; the typed draft is the tab's (model.ts forgetPlaces).
+    this.sends.clear();
+    this.sendById.clear();
+    this.sendByRequest.clear();
     this.emit("data");
   }
 
@@ -264,7 +298,8 @@ export class Client {
       this.send({
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
-          : ["observe", "activity", "transcript", "message_body", "executor", ...(INLINE_DECIDE ? ["commands"] : [])],
+          // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
+          : ["observe", "activity", "transcript", "message_body", "executor", "commands", "send"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -306,10 +341,12 @@ export class Client {
         if (this.settleFetch(msg)) return;
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
         if (msg.type === "message_body" || msg.type === "transcript") return;
+        if (this.receiveSend(msg)) return;
         if (this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
           adoptPrincipal(msg.actor.principal);
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
+          this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
         }
         if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") this.resetScope();
         this.bind(msg);
@@ -337,6 +374,7 @@ export class Client {
       this.store.wsOpen = false;
       this.inFlight = null;
       this.closeExecutors();
+      this.closeSends();
       if (ev.code === 4409) {
         this.stopped = "incompatible";
       } else if (ev.code === 4401 || ev.code === 4403) {
@@ -562,6 +600,120 @@ export class Client {
       params: { decision: choice, tool_label: target.toolLabel, expires_at: target.expiresAt, approval_ref: target.approvalRef },
     });
     this.emit("data");
+  }
+
+  /**
+   * Why this conversation cannot send now, or null when it can. The server binds and authorizes
+   * every send itself; this only keeps the composer honest about what it would do.
+   */
+  sendBlocked(conv: Conversation): string | null {
+    if (this.viewer) return "viewer";
+    if (!this.admitted || !this.store.wsOpen) return "offline";
+    if (!this.has("send") || !this.has("commands")) return "unavailable";
+    const entry = this.store.nodes.get(conv.node)?.endpoints.find((e) => e.descriptor.id === conv.id);
+    if (!entry || !sendable({ ...conv, entry })) return "target";
+    if (entry.activity?.incarnation !== conv.generation) return "generation";
+    return null;
+  }
+
+  /** One send through the current client's path: prepare, then commit as soon as the server binds it. */
+  sendMessage(conv: Conversation, text: string): void {
+    if (this.sendBlocked(conv) !== null || sendBusy(this.sends.get(conv.key)?.stage)) return;
+    const activity = this.store.nodes.get(conv.node)?.endpoints.find((e) => e.descriptor.id === conv.id)?.activity;
+    if (!activity) return;
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const id = this.nextId++;
+    const frame = {
+      v: 1, type: "prepare", id, request_id: requestId,
+      requested_at: Math.floor(this.store.nowServerMs(Date.now())), verb: "send",
+      target: { node: conv.node, endpoint: conv.id, state_epoch: activity.state_epoch, incarnation: activity.incarnation },
+      params: { text },
+    };
+    if (utf8ByteLength(JSON.stringify(frame)) > this.maxClientMessageBytes) {
+      this.sends.set(conv.key, { stage: "refused", code: "local_too_large", text, requestId, lookups: 0 });
+    } else {
+      this.sendById.set(id, conv.key);
+      this.sendByRequest.set(requestId, conv.key);
+      this.sends.set(conv.key, { stage: "preparing", text, requestId, lookups: 0 });
+      this.send(frame);
+    }
+    this.emit("data");
+  }
+
+  /** Prepared, receipt and error frames for this connection's sends. True when the message was one. */
+  private receiveSend(msg: ServerMessage): boolean {
+    if (msg.type === "prepared" && msg.re !== undefined && this.sendById.has(msg.re)) {
+      const key = this.sendById.get(msg.re)!;
+      this.sendById.delete(msg.re);
+      const state = this.sends.get(key);
+      if (!state || state.requestId !== msg.request_id) return true;
+      const [node, endpoint, generation] = JSON.parse(key) as [string, string, number];
+      const p = msg.presentation;
+      if (p.verb !== "send" || p.node !== node || p.endpoint !== endpoint || p.incarnation !== generation ||
+          p.params[0]?.value !== state.text) {
+        this.sendByRequest.delete(state.requestId);
+        this.sends.set(key, { ...state, stage: "refused", code: "local_mismatch" });
+      } else {
+        const commit = this.nextId++;
+        this.sendById.set(commit, key);
+        this.sends.set(key, { ...state, stage: "committing" });
+        this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
+      }
+      this.emit("data");
+      return true;
+    }
+    if (msg.type === "receipt") {
+      const key = this.sendByRequest.get(msg.request_id);
+      const state = key ? this.sends.get(key) : undefined;
+      if (!key || !state || state.requestId !== msg.request_id) return false;
+      if (msg.re !== undefined) this.sendById.delete(msg.re);
+      if (msg.outcome === "admitted") {
+        this.sendByRequest.delete(msg.request_id);
+        this.sends.set(key, { ...state, stage: "sent", messageId: msg.message?.id });
+      } else if (msg.outcome === "refused") {
+        this.sendByRequest.delete(msg.request_id);
+        this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
+      } else if (state.lookups >= 10) {
+        this.sends.set(key, { ...state, stage: "unknown" });
+      } else {
+        // In flight (or held): the settled receipt is pushed; a lookup covers a push this connection missed.
+        this.sends.set(key, { ...state, lookups: state.lookups + 1 });
+        const ws = this.ws;
+        window.setTimeout(() => {
+          if (this.ws !== ws || this.sends.get(key)?.requestId !== msg.request_id || this.sends.get(key)?.stage !== "committing") return;
+          const lookup = this.nextId++;
+          this.sendById.set(lookup, key);
+          this.send({ v: 1, type: "lookup", id: lookup, request_id: msg.request_id });
+        }, 2000);
+      }
+      this.emit("data");
+      return true;
+    }
+    if (msg.type === "error" && msg.re !== undefined && this.sendById.has(msg.re)) {
+      const key = this.sendById.get(msg.re)!;
+      this.sendById.delete(msg.re);
+      const state = this.sends.get(key);
+      if (state && sendBusy(state.stage)) {
+        this.sendByRequest.delete(state.requestId);
+        this.sends.set(key, { ...state, stage: "refused", code: msg.code });
+      }
+      this.emit("data");
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * The connection ended. A committed send with no receipt is unknown and is never resent; one still
+   * preparing was never committed, so it was not sent.
+   */
+  private closeSends(): void {
+    for (const [key, s] of this.sends) {
+      if (s.stage === "committing") this.sends.set(key, { ...s, stage: "unknown" });
+      else if (s.stage === "preparing") this.sends.set(key, { ...s, stage: "refused", code: "local_connection_lost" });
+    }
+    this.sendById.clear();
+    this.sendByRequest.clear();
   }
 
   /** One fresh admission attempt after a lost grant; a second loss stops for a new sign-in. */

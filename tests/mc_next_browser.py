@@ -66,6 +66,12 @@ APPROVAL_REF = "ar-synthetic-1"
 # The real server's prepared `decide` presentation, shared with the Rust test
 # decide_presentation_matches_the_shared_golden (src/mission_control/command.rs).
 DECIDE_GOLDEN = json.loads((REPO / "tests/fixtures/mc-decide-presentation.json").read_text())
+# The real server's prepared browser `send` presentation, shared with the Rust test
+# send_presentation_matches_the_shared_golden (src/mission_control/command.rs).
+SEND_GOLDEN = json.loads((REPO / "tests/fixtures/mc-send-presentation.json").read_text())
+SENT_MID = "m-sent-1"
+# The address a browser send is observed from (Mission Control's own sender on the lead's node).
+SENDER = f"mission-control@{WS1}"
 
 
 def decide_presentation(msg, action=None, omit_ref=False, tool=None, other_action=None):
@@ -80,6 +86,16 @@ def decide_presentation(msg, action=None, omit_ref=False, tool=None, other_actio
     return {"verb": msg["verb"], "node": msg["target"]["node"], "selector": msg["target"]["selector"],
             "params": [{"name": n, "value": p[n]} for n in names
                        if not (n == "approval_ref" and omit_ref) and p.get(n) is not None]}
+
+
+def send_presentation(msg, text=None):
+    """The server's prepared browser `send` presentation: the golden's fields, in its order. A golden
+    that gains a field the request does not carry fails here, loudly. `text` models a server that
+    prepared other text than the request's."""
+    t = msg["target"]
+    values = {"verb": "send", "node": t["node"], "endpoint": t["endpoint"], "incarnation": t["incarnation"],
+              "state_epoch": t["state_epoch"], "params": [{"name": "text", "value": text or msg["params"]["text"]}]}
+    return {k: values[k] for k in SEND_GOLDEN}
 
 
 def exec_row(session_id, generation, address, approval=None):
@@ -204,12 +220,18 @@ class Fixture:
         self.held = []
         self.held_prepared = []
         self.lookup_outcome = "effect_unknown"  # how a `lookup` of a decide's receipt is answered, or "error"
+        # Browser send: whether the hello grants `send`, and how a send is answered: admit, hold (the
+        # settled receipt waits for release()), refuse:<code>, prepare-error:<code>, tamper.
+        self.send_cap = True
+        self.send_mode = "admit"
+        self.send_requests = set()
 
     def caps(self):
         base = ["observe", "activity"]
         if self.viewer:
             return base
-        return base + (["transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
+        return base + (["transcript", "message_body"] if self.bodies else []) + ["executor", "commands"] + (
+            ["send"] if self.send_cap else [])
 
     def roster_shell(self) -> bytes:
         return (
@@ -304,6 +326,39 @@ class Fixture:
         self.push({"kind": "node_status", "node": WS1, "status": "healthy", "delivery": "live",
                    "history_hidden": False, "last_source_at": NOW_MS + self.rev * 1000})
 
+    def observe_send(self, mid, text, seq=960):
+        """The sent message as Mission Control observes it: an exchange on the lead's node."""
+        BODIES[mid] = text
+        self.push({"kind": "exchange", "node": WS1,
+                   "event": event(seq, NOW + seq, "message_recorded", SENDER, LEAD, mid, "not_recorded")})
+
+    def reply_send(self, conn, msg):
+        """A browser send, answered as the server answers it: prepared, then the commit's in-flight
+        receipt, then the settled receipt pushed with the daemon's message id."""
+        mode = self.send_mode
+        if msg["type"] == "prepare":
+            if mode.startswith("prepare-error:"):
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": mode.split(":", 1)[1],
+                                               "fatal": False}))
+                return
+            self.send_requests.add(msg["request_id"])
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
+                "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "c" * 64, "expires_at": NOW_MS + 60000,
+                "presentation": send_presentation(msg, "Synthetic other text" if mode == "tamper" else None)}))
+            return
+        rid = msg["request_id"]
+        receipt = {"v": 1, "type": "receipt", "request_id": rid, "receipt_id": "receipt_" + rid, "at": NOW_MS + 400}
+        ws_send_text(conn, json.dumps({**receipt, "re": msg["id"], "outcome": "effect_unknown", "transport_phase": "sent"}))
+        if mode.startswith("refuse:"):
+            settled = {**receipt, "outcome": "refused", "code": mode.split(":", 1)[1]}
+        else:
+            settled = {**receipt, "outcome": "admitted", "message": {"id": SENT_MID, "address": LEAD}}
+        if mode == "hold":
+            self.held.append(settled)
+        else:
+            ws_send_text(conn, json.dumps(settled))
+
     def append_message(self, mid, text):
         BODIES[mid] = text
         self.push({"kind": "exchange", "node": WS1,
@@ -375,6 +430,8 @@ class Fixture:
                         "text": REPLIES[mid], "truncated": False}] if mid in REPLIES else []
             ws_send_text(conn, json.dumps({"v": 1, "type": "transcript", "re": msg["id"], "node": msg["node"],
                                            "message_id": mid, "replies": replies, "has_more": False}))
+        elif (t == "prepare" and msg.get("verb") == "send") or (t == "commit" and msg["request_id"] in self.send_requests):
+            self.reply_send(conn, msg)
         elif t == "prepare":
             mode = self.decide_mode
             if mode.startswith("prepare-error:"):
@@ -1044,7 +1101,7 @@ def open_live_approval(run, appr=None, kind="decide"):
 
 def cell_request_handoff(run):
     """Default build: a verified approval, even one that arrives live, is a card and a marker that hand
-    off to the current Requests row; no inline action, and the hello asks for no commands."""
+    off to the current Requests row; no inline action, and the hello asks for commands only to send."""
     context, page = open_live_approval(run, kind="handoff")
     try:
         c = card(page, "handoff")
@@ -1060,7 +1117,7 @@ def cell_request_handoff(run):
         expect(page.locator("[data-requests='waiting']")).to_have_count(0)
         expect(page.locator("[data-requests='at-address']")).to_contain_text("1 session with a request at this address")
         hello = frames_of(run.fx, "hello")[0]
-        assert "commands" not in hello["capabilities"] and "executor" in hello["capabilities"], hello
+        assert "send" in hello["capabilities"] and "executor" in hello["capabilities"], hello
         run.fx.set_approval(WS1, "lead-session", 1, LEAD, None)
         expect(card(page)).to_have_count(0, timeout=5000)
         expect(at_address(page, WS1, LEAD)).to_have_count(0)
@@ -1462,6 +1519,240 @@ def cell_flag_revoke(run):
     finally:
         context.close()
 
+# ----- slice 3: send from the conversation --------------------------------------------------------
+
+def send_state(page):
+    return page.locator("[data-send-state]")
+
+
+def type_draft(page, text):
+    page.locator("[data-draft]").click()
+    page.keyboard.type(text, delay=5)
+    page.wait_for_timeout(200)
+
+
+def cell_send_golden(run):
+    """The fixture's send presentation is the real server's, field for field: the Rust test
+    send_presentation_matches_the_shared_golden checks the same golden against the server's prepare."""
+    g = SEND_GOLDEN
+    msg = {"verb": "send", "target": {"node": g["node"], "endpoint": g["endpoint"], "incarnation": g["incarnation"],
+                                      "state_epoch": g["state_epoch"]}, "params": {"text": g["params"][0]["value"]}}
+    assert send_presentation(msg) == g, (send_presentation(msg), g)
+
+
+def cell_send_receipt(run):
+    """Send through the existing path: prepare, commit, and only the receipt settles it, naming the message.
+    The draft clears on that receipt and not before. Enter adds a newline, as in the current client."""
+    run.fx.send_mode = "hold"
+    context, page = open_lead(run)
+    try:
+        draft = page.locator("[data-draft]")
+        type_draft(page, "Synthetic send: rerun module 11")
+        page.keyboard.press("Enter")
+        page.keyboard.type("and report the closure size.", delay=5)
+        text = "Synthetic send: rerun module 11\nand report the closure size."
+        page.wait_for_timeout(300)
+        assert not frames_of(run.fx, "prepare"), "Enter sent the draft"
+        expect(draft).to_have_value(text)
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "committing", timeout=5000)
+        expect(send_state(page)).to_contain_text("Not settled")
+        expect(page.locator("[data-send]")).to_be_disabled()
+        expect(draft).to_have_value(text)
+        pr = frames_of(run.fx, "prepare")
+        assert len(pr) == 1 and pr[0]["verb"] == "send" and pr[0]["target"] == {
+            "node": WS1, "endpoint": LEAD, "state_epoch": "e1", "incarnation": 1} and pr[0]["params"] == {"text": text}, pr
+        cm = frames_of(run.fx, "commit")
+        assert len(cm) == 1 and cm[0]["request_id"] == pr[0]["request_id"] and \
+            cm[0]["intent"] == "intent_" + pr[0]["request_id"], cm
+        run.fx.release()
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
+        expect(send_state(page)).to_have_attribute("data-message-id", SENT_MID)
+        expect(send_state(page)).to_contain_text(f"Sent: receipt for message {SENT_MID}")
+        expect(draft).to_have_value("")
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_send_refused(run):
+    """A refused send shows its code exactly: a settled refusal and a refused prepare."""
+    context, page = open_lead(run)
+    try:
+        type_draft(page, "Synthetic send that the server refuses.")
+        for mode, code, words in (("refuse:target_changed", "target_changed", "Refused (target_changed): the session changed"),
+                                  ("prepare-error:forbidden", "forbidden", "Refused (forbidden): this sign-in may not send here")):
+            run.fx.send_mode = mode
+            page.locator("[data-send]").click()
+            expect(send_state(page)).to_have_attribute("data-send-code", code, timeout=5000)
+            expect(send_state(page)).to_have_attribute("data-send-state", "refused")
+            expect(send_state(page)).to_contain_text(words)
+        assert len(frames_of(run.fx, "prepare")) == 2 and len(frames_of(run.fx, "commit")) == 1
+    finally:
+        context.close()
+
+
+def cell_send_refused_keeps_draft(run):
+    """A refusal never clears the draft: it stays, exactly, to edit or send again."""
+    run.fx.send_mode = "refuse:not_found_or_denied"
+    context, page = open_lead(run)
+    try:
+        type_draft(page, "Synthetic draft kept through a refusal.")
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "refused", timeout=5000)
+        page.wait_for_timeout(300)
+        expect(page.locator("[data-draft]")).to_have_value("Synthetic draft kept through a refusal.")
+        page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}']").click()
+        page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD)}']").click()
+        expect(page.locator("[data-draft]")).to_have_value("Synthetic draft kept through a refusal.")
+        expect(page.locator("[data-send]")).to_be_enabled()
+    finally:
+        context.close()
+
+
+def cell_send_drop_unknown(run):
+    """Committed, then the connection drops: "Outcome unknown", never resent, and the draft stays."""
+    run.fx.send_mode = "hold"
+    context, page = open_lead(run)
+    try:
+        type_draft(page, "Synthetic send lost with its connection.")
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "committing", timeout=5000)
+        run.fx.held = []
+        ws_send_close(run.fx.conns[-1], 1011, "server restart")
+        expect(send_state(page)).to_have_attribute("data-send-state", "unknown", timeout=5000)
+        expect(send_state(page)).to_contain_text("Outcome unknown")
+        page.wait_for_function("() => document.querySelectorAll('.mc-session').length > 0", timeout=8000)
+        page.wait_for_timeout(2500)
+        assert len(frames_of(run.fx, "hello")) == 2, "the client did not reconnect"
+        assert len(frames_of(run.fx, "prepare")) == 1 and len(frames_of(run.fx, "commit")) == 1, "the send was resent"
+        expect(send_state(page)).to_have_attribute("data-send-state", "unknown")
+        expect(page.locator("[data-draft]")).to_have_value("Synthetic send lost with its connection.")
+    finally:
+        context.close()
+
+
+def cell_send_draft_survives(run):
+    """After a confirmed send, a new draft survives heartbeats, a host and session switch, and the back button."""
+    context, page = open_lead(run)
+    try:
+        type_draft(page, "Synthetic first message.")
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
+        expect(page.locator("[data-draft]")).to_have_value("")
+        type_draft(page, "Synthetic next draft, ")
+        heartbeats(run.fx, 2, 200, page)
+        page.keyboard.type("typed through heartbeats.", delay=5)
+        heartbeats(run.fx, 2, 200, page)
+        want = "Synthetic next draft, typed through heartbeats."
+        expect(page.locator("[data-draft]")).to_have_value(want)
+        page.select_option("[data-host-select]", label="buildbox")
+        page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}']").click()
+        expect(page.locator(f"[data-conversation='{conv_key(BOX, BUILD)}']")).to_be_visible()
+        heartbeats(run.fx, 2, 200, page)
+        page.select_option("[data-host-select]", label="workstation")
+        page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD)}']").click()
+        expect(page.locator("[data-draft]")).to_have_value(want)
+        page.go_back()
+        expect(page.locator(f"[data-conversation='{conv_key(BOX, BUILD)}']")).to_be_visible()
+        page.go_back()
+        expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
+        heartbeats(run.fx, 2, 200, page)
+        expect(page.locator("[data-draft]")).to_have_value(want)
+    finally:
+        context.close()
+
+
+def cell_send_no_capability(run):
+    """Without `send` in the hello nothing is sent, even on a forced submit; the composer says why and keeps
+    the draft. A session the current client cannot send to says so too."""
+    run.fx.send_cap = False
+    context, page = open_lead(run)
+    try:
+        assert "send" in frames_of(run.fx, "hello")[0]["capabilities"]
+        type_draft(page, "Synthetic draft with no send grant.")
+        page.locator("[data-composer]").evaluate("f => f.requestSubmit()")
+        page.wait_for_timeout(500)
+        assert not frames_of(run.fx, "prepare"), "a send was prepared without the send capability"
+        expect(page.locator("[data-send-blocked='unavailable']")).to_be_visible()
+        expect(page.locator("[data-send]")).to_be_disabled()
+        expect(page.locator("[data-draft]")).to_have_value("Synthetic draft with no send grant.")
+        expect(send_state(page)).to_have_count(0)
+        run.fx.send_cap = True
+        _, other = run.page(conv_hash(BOX, BUILD), context=context)
+        expect(other.locator("[data-send-blocked='target']")).to_contain_text("no browser send for this session", timeout=8000)
+        expect(other.locator("[data-send]")).to_be_disabled()
+    finally:
+        context.close()
+
+
+def cell_send_unavailable(run):
+    """Send not configured on this Mission Control: the hello omits `send` and a prepare is refused
+    `unavailable`. Both read as "Sending isn't available on this Mission Control"."""
+    run.fx.send_cap = False
+    context, page = open_lead(run)
+    try:
+        expect(page.locator("[data-send-blocked]")).to_contain_text("Sending isn't available on this Mission Control")
+    finally:
+        context.close()
+    run.fx.send_cap = True
+    run.fx.send_mode = "prepare-error:unavailable"
+    context, page = open_lead(run)
+    try:
+        type_draft(page, "Synthetic send to a dark Mission Control.")
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-code", "unavailable", timeout=5000)
+        expect(send_state(page)).to_contain_text("Sending isn't available on this Mission Control right now")
+        expect(page.locator("[data-draft]")).to_have_value("Synthetic send to a dark Mission Control.")
+    finally:
+        context.close()
+
+
+def cell_send_revoke(run):
+    """Revoked mid-send: the in-flight send is cleared, its late receipt applies nothing, and the typed
+    draft stays in this tab for the readmitted conversation."""
+    run.fx.send_mode = "hold"
+    context, page = open_lead(run)
+    try:
+        type_draft(page, "Synthetic draft sent as the grant is revoked.")
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "committing", timeout=5000)
+        ws_send_close(run.fx.conns[-1], 4403, "revoked")
+        expect(page.locator("[data-state='none-selected']")).to_be_visible(timeout=8000)
+        page.evaluate("h => { window.location.hash = h; }", conv_hash(WS1, LEAD))
+        expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible(timeout=8000)
+        expect(send_state(page)).to_have_count(0)
+        expect(page.locator("[data-draft]")).to_have_value("Synthetic draft sent as the grant is revoked.")
+        run.fx.release()
+        page.wait_for_timeout(600)
+        expect(send_state(page)).to_have_count(0)
+        assert len(frames_of(run.fx, "prepare")) == 1, "the send was resent after readmission"
+        stored = page.evaluate("JSON.stringify(Object.entries(localStorage))")
+        assert "grant is revoked" not in stored, stored[:300]
+    finally:
+        context.close()
+
+
+def cell_send_no_echo(run):
+    """A sent message is not shown in the conversation until Mission Control observes it; then it appears once."""
+    context, page = open_lead(run)
+    try:
+        text = "Synthetic sent message, shown only once observed."
+        type_draft(page, text)
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
+        page.wait_for_timeout(800)
+        assert text not in stream_text(page), "the sent message was echoed before it was observed"
+        expect(page.locator(f"[data-item='msg:{SENT_MID}:']")).to_have_count(0)
+        assert "elivered" not in send_state(page).inner_text()
+        run.fx.observe_send(SENT_MID, text)
+        expect(page.locator(".mc-text").filter(has_text=text)).to_have_count(1, timeout=8000)
+        expect(page.locator(f"[data-item='msg:{SENT_MID}:']")).to_have_count(1)
+        assert stream_text(page).count(text) == 1
+    finally:
+        context.close()
+
+
 CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
@@ -1502,9 +1793,20 @@ CELLS = {
     "flag-drop-unknown": cell_flag_drop_unknown,
     "flag-outcomes": cell_flag_outcomes,
     "flag-revoke": cell_flag_revoke,
+    "send-golden": cell_send_golden,
+    "send-receipt": cell_send_receipt,
+    "send-refused": cell_send_refused,
+    "send-refused-keeps-draft": cell_send_refused_keeps_draft,
+    "send-drop-unknown": cell_send_drop_unknown,
+    "send-draft-survives": cell_send_draft_survives,
+    "send-no-capability": cell_send_no_capability,
+    "send-unavailable": cell_send_unavailable,
+    "send-revoke": cell_send_revoke,
+    "send-no-echo": cell_send_no_echo,
 }
 WEBKIT_CELLS = ("bodies", "return-exact", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
-                "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus")
+                "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
+                "send-receipt", "send-draft-survives")
 # inline-* cells build with INLINE_DECIDE on; flag-* cells also stub the attestation seam (Unit B) to
 # attest by address, to exercise the decision path. The default build hands every request off.
 INLINE_EDIT = ("model.ts", "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;")
@@ -1551,7 +1853,7 @@ MUTANTS = [
     ("unknown-generation-resumes", "unknown-generation", "app.tsx",
      "  const unknown = conv.generation === 0;", "  const unknown = false;"),
     ("skip-principal-check", "other-principal", "model.ts",
-     "  if (kept !== principal) forgetPlaces();\n", ""),
+     "  if (kept !== principal) forgetPlaces(tabPrincipal === principal);\n", ""),
     ("scope-change-keeps-text", "scope-reset", "../../mc-roster/src/projection.ts",
      "    this.clearGrantScoped();\n    this.nodes.clear();\n", "    this.nodes.clear();\n"),
     ("host-switch-drops-selection", "host-switch", "app.tsx",
@@ -1572,8 +1874,9 @@ MUTANTS = [
      " &&\n              routed.generation === sess.generation) row.classList.add", ") row.classList.add"),
     ("no-gone-notice", "request-open-target", "../../mc-roster/src/render.ts",
      "        panel.appendChild(gone);\n", ""),
-    ("inline-on-by-default", "request-handoff", "model.ts",
-     "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;"),
+    # No inline-on-by-default mutant: the hello asks for `commands` to send, so until the executor attests a
+    # request's generation, INLINE_DECIDE alone changes nothing a cell can observe (attest-by-address and
+    # the flag-* cells cover the decision path).
     ("no-needs-you-marker", "request-viewer", "app.tsx",
      "              {waiting.has(c.key)", "              {false && waiting.has(c.key)"),
     ("raw-action", "request-sanitized", "model.ts",
@@ -1621,7 +1924,42 @@ MUTANTS = [
     ("no-reconcile", "flag-drop-unknown", "client.ts",
      "          this.reconcile();\n        }", "        }"),
     ("refused-as-unknown", "flag-outcomes", "client.ts",
-     '      } else if (msg.outcome === "refused") {', '      } else if (msg.outcome === "refused_never") {'),
+     '      } else if (msg.outcome === "refused") {\n        this.decideByRequest.delete(msg.request_id);',
+     '      } else if (msg.outcome === "refused_never") {\n        this.decideByRequest.delete(msg.request_id);'),
+    # slice 3: send from the conversation
+    ("send-prepared-as-sent", "send-receipt", "client.ts",
+     '        this.sends.set(key, { ...state, stage: "committing" });\n'
+     '        this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
+     '        this.sends.set(key, { ...state, stage: "sent" });\n'),
+    ("send-refused-as-unknown", "send-refused", "client.ts",
+     '      } else if (msg.outcome === "refused") {\n        this.sendByRequest.delete(msg.request_id);',
+     '      } else if (msg.outcome === "refused_never") {\n        this.sendByRequest.delete(msg.request_id);'),
+    ("send-clear-on-submit", "send-refused-keeps-draft", "app.tsx",
+     "    if (text) this.props.client.sendMessage(this.props.conv, text);",
+     '    if (text) { this.props.client.sendMessage(this.props.conv, text); this.box!.value = ""; this.props.place.draft = ""; }'),
+    ("send-drop-as-not-sent", "send-drop-unknown", "client.ts",
+     '      if (s.stage === "committing") this.sends.set(key, { ...s, stage: "unknown" });',
+     '      if (s.stage === "committing") this.sends.set(key, { ...s, stage: "refused", code: "local_connection_lost" });'),
+    ("send-clear-any-draft", "send-draft-survives", "app.tsx",
+     '    if (state?.stage !== "sent" || state.cleared) return;\n    state.cleared = true;\n'
+     '    // Cleared only when the draft is still exactly what was sent; anything typed since stays.\n'
+     '    const el = box();\n    if (el && el.value.trim() === state.text) el.value = "";\n'
+     '    if (place.draft.trim() === state.text) place.draft = "";',
+     '    if (state?.stage !== "sent") return;\n    const el = box();\n    if (el) el.value = "";\n    place.draft = "";'),
+    ("send-ignore-capability", "send-no-capability", "client.ts",
+     '    if (!this.has("send") || !this.has("commands")) return "unavailable";\n', ""),
+    ("send-unavailable-generic", "send-unavailable", "app.tsx",
+     "  unavailable: `${UNAVAILABLE} right now`,\n", ""),
+    ("send-revoke-keeps-send", "send-revoke", "client.ts",
+     '    this.sends.clear();\n    this.sendById.clear();\n    this.sendByRequest.clear();\n    this.emit("data");',
+     '    this.emit("data");'),
+    ("send-revoke-drops-draft", "send-revoke", "app.tsx",
+     "        forgetPlaces(true);", "        forgetPlaces();"),
+    ("send-optimistic-echo", "send-no-echo", "app.tsx",
+     '  items.push(...readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound"));',
+     '  items.push(...readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound"));\n'
+     '  const echo = client.sends.get(conv.key);\n'
+     '  if (echo?.stage === "sent") items.push({ kind: "section", scope: "bound", key: "echo", label: echo.text });'),
 ]
 
 

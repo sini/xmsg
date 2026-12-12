@@ -7140,6 +7140,37 @@ pub(super) mod tests {
         assert_eq!(prepared.body["presentation"], golden);
     }
 
+    /// The prepared presentation of a browser send: the target the current client and the preview
+    /// (web/mc-roster, web/mc-next) send, with no selector. The preview's browser fixture
+    /// (tests/mc_next_browser.py) answers from the same golden file, so the two cannot drift.
+    #[tokio::test]
+    async fn send_presentation_matches_the_shared_golden() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, fixture, _double) =
+            super::super::tests::command_double_transport_fixture(&oidc, &dir).await;
+        let (owner_browser, _, _) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/mc-send-presentation.json"
+        ))
+        .unwrap();
+        let target = json!({
+            "node": golden["node"], "endpoint": golden["endpoint"],
+            "state_epoch": golden["state_epoch"], "incarnation": golden["incarnation"]
+        });
+        fixture.bind(target.clone());
+        let at = now_ms();
+        fixture.freeze_clock(at);
+        let request: PreparedRequest = serde_json::from_value(json!({
+            "request_id": format!("{:032x}", 2001_u128), "requested_at": at,
+            "verb": "send", "target": target, "params": {"text": golden["params"][0]["value"]}
+        }))
+        .unwrap();
+        let prepared = prepare(&issuer, &owner_browser.record, "ws", request).unwrap();
+        assert_eq!(prepared.body["presentation"], golden);
+    }
+
     #[tokio::test]
     async fn u5_owner_browser_decides_through_executor_approval_channel() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;

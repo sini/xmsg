@@ -27,7 +27,7 @@ label means.
 - **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
 - **Planned Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
 - **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
-- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. Requests waiting on you appear in their conversation, with a link to decide them in Requests. [Preview client](#planned-preview-client-at-next).
+- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. Requests waiting on you appear in their conversation, with a link to decide them in Requests. You can send a message from the conversation. [Preview client](#planned-preview-client-at-next).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
 ## The honest boundary
@@ -276,11 +276,35 @@ In this first version you can:
 - **See status.** The session's status line says when Mission Control lost contact with its node.
   **Coverage** shows how many messages have text and how far back history goes.
 
-When your access is revoked or changes, the page clears every conversation, message text, selection,
-draft and kept position at once, and removes the conversation from the address bar. When a node is
-hidden from your view, the page drops every message text it has read, so nothing comes back
-without a fresh read. It then shows only what your new access allows. Drafts are not sent from
-the preview yet: send from the current view.
+When your access is revoked or changes, the page clears every conversation, message text, selection
+and kept position at once, and removes the conversation from the address bar. Draft text you typed
+stays in the tab's memory only: it comes back only when the same sign-in is admitted again and opens
+that same conversation. When someone else signs in, drafts are deleted too. When a node is hidden from
+your view, the page drops every message text it has read, so nothing comes back without a fresh read.
+It then shows only what your new access allows.
+
+### Sending from the preview
+
+<Status id="mission-control.next-send" />
+
+The preview sends a message from the conversation through the same browser send as the current view
+([browser send](#planned-browser-send)). It needs the same setting and grant: when this
+Mission Control has no `mission_control.send`, or your sign-in has no send grant, the composer says
+**Sending isn't available on this Mission Control** and keeps your draft. Like the current view, the
+preview sends only to Claude sessions.
+
+- **Enter adds a new line; Send sends**, as in the current view.
+- **What the status line says.** **Sending** until the server's receipt arrives. **Sent** with the
+  message id once the receipt admits it. **Refused** with the server's code, such as `target_changed`.
+  **Outcome unknown** when the connection dropped after the send was committed: check the conversation
+  before sending again. The preview never sends a message again by itself.
+- **The message appears when it is seen.** A sent message is not added to the conversation by the page.
+  It appears, once, when Mission Control observes it like any other message.
+- **The draft is cleared only by a receipt that admits it.** A refusal, an unknown outcome, a switch to
+  another session or host, the back button and status updates all keep the draft. Text you type while a
+  send is in flight is kept too.
+- When your access is revoked during a send, the send's status is cleared and a later receipt for it is
+  ignored. Your draft stays, as described above.
 
 ### Requests in the preview
 
