@@ -799,7 +799,7 @@ function LiveTranscript({ view, restart }: { view: HarnessLiveView | null; resta
     <>
       <div class="mc-tx-status">
         <span class="mc-muted" data-live-transcript-state={view.state}>
-          {view.state === "reconnecting" ? "Reconnecting to the live transcript…" : "Live"}
+          {view.state === "reconnecting" ? "Live unavailable, resuming…" : "Live"}
         </span>
         {latest > seen ? <button type="button" class="mc-btn" onClick={jump}>New transcript entries</button> : null}
       </div>
@@ -833,7 +833,7 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
   useEffect(() => {
     if (!wsOpen) return;
     if (typeof target === "string") {
-      if (typeof preferred === "string" && client.has("harness_live")) client.closeHarnessLive(conv.key);
+      if (typeof preferred === "string" && client.has("harness_live_lane")) client.closeHarnessLive(conv.key);
     } else if (target.live) {
       client.watchHarnessLive(conv.key, target.node, target.session);
     } else if (!mine) {
