@@ -4695,8 +4695,6 @@ mod tests {
 
     /// C1: a launch lookup attests the session's activity only for one live bare-id Claude tag
     /// whose activity row is owned by the pane's own live process and not ended.
-    // Linux-only: attestation needs the boot id, which other platforms do not provide (they fall back to address-only).
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn c1_launch_lookup_attests_activity_only_for_the_live_owning_pane() {
         const NONCE: &str = "0123456789abcdef0123456789abcdef";
