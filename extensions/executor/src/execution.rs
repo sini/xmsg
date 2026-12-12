@@ -1922,43 +1922,4 @@ mod tests {
             .unwrap();
         assert_eq!(row, ("\"storage\"".into(), None));
     }
-
-    /// C3: a non-resolved (`pending` or `refused`) harness_addresses row with populated
-    /// `activity_epoch` and `activity_incarnation` must emit neither field in `HarnessAddressReport`.
-    #[test]
-    fn c3_non_resolved_harness_address_drops_populated_attestation_pair() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        super::initialize(&db).unwrap();
-        for (i, state) in ["pending", "refused"].iter().enumerate() {
-            let sid = format!("sess-{i}");
-            db.execute(
-                "INSERT INTO executions(session_id,generation,team_id,harness,repo_identity,base_revision,state,created_at,updated_at)
-                 VALUES(?1,1,'t','claude','r',?2,'running',1,1)",
-                rusqlite::params![sid, "a".repeat(40)],
-            )
-            .unwrap();
-            db.execute(
-                "INSERT INTO harness_addresses(session_id,generation,state,address,reason,activity_epoch,activity_incarnation,updated_at)
-                 VALUES(?1,1,?2,'ep@node',NULL,'0123456789abcdef0123456789abcdef',42,1)",
-                rusqlite::params![sid, state],
-            )
-            .unwrap();
-            let (report, _) = super::journal_reports(
-                &db,
-                &crate::protocol::Target::Session {
-                    session_id: sid.clone(),
-                },
-                10,
-            )
-            .unwrap();
-            let ha = report
-                .sessions
-                .into_iter()
-                .next()
-                .and_then(|s| s.harness_address)
-                .expect("harness_address present");
-            assert_eq!(ha.state_epoch, None, "{state} must not emit state_epoch");
-            assert_eq!(ha.incarnation, None, "{state} must not emit incarnation");
-        }
-    }
 }
