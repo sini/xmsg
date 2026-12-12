@@ -742,9 +742,18 @@ def cell_chronology(browser, origin, fx):
         context.close()
 
 
+def wait_rail_laid_out(page):
+    page.wait_for_function(
+        "() => { const bs = document.querySelectorAll('.mc-convo-rail [data-rail-key]'); "
+        "return bs.length > 0 && Array.from(bs).every(b => b.getBoundingClientRect().height > 0); }",
+        timeout=8000,
+    )
+
+
 def cell_drawer_touch(browser, origin, fx):
     context, page = open_page(browser, origin, fx, viewport={"width": 820, "height": 1180}, has_touch=True)
     try:
+        wait_rail_laid_out(page)
         heights = page.locator(".mc-convo-rail [data-rail-key]").evaluate_all(
             "bs => bs.map(b => b.getBoundingClientRect().height)")
         assert min(heights) >= 44, heights
@@ -762,6 +771,22 @@ def cell_drawer_touch(browser, origin, fx):
             "data-timeline-for", json.dumps(["agent", BOX, BUILD], separators=(",", ":")))
         page.locator("[data-drawer-open]").tap()
         expect(drawer).to_have_count(1)
+    finally:
+        context.close()
+
+
+def cell_drawer_touch_delayed_layout(browser, origin, fx):
+    """Deterministic control: rail is not laid out yet when open_page returns; wait before measuring."""
+    context, page = open_page(browser, origin, fx, viewport={"width": 820, "height": 1180}, has_touch=True)
+    try:
+        page.evaluate(
+            "document.body.hidden = true;"
+            "setTimeout(() => { document.body.hidden = false; }, 150);"
+        )
+        wait_rail_laid_out(page)
+        heights = page.locator(".mc-convo-rail [data-rail-key]").evaluate_all(
+            "bs => bs.map(b => b.getBoundingClientRect().height)")
+        assert min(heights) >= 44, heights
     finally:
         context.close()
 
@@ -1546,6 +1571,7 @@ CELLS = [
     ("reduced motion disables animation", cell_motion),
     ("messages are in order and the history cutoff agrees with them", cell_chronology),
     ("tablet touch: the detail is a drawer that opens and closes", cell_drawer_touch),
+    ("tablet touch delayed layout: waits for rail rows before measuring", cell_drawer_touch_delayed_layout),
     ("tablet: chat first, drawer on request, lanes by pane width", cell_tablet_chat_first),
     ("keyboard: arrow keys move, Enter selects, focus stays on the selection", cell_keyboard),
     ("light theme uses the light tokens", cell_light),
