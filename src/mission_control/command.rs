@@ -7140,6 +7140,63 @@ pub(super) mod tests {
         assert_eq!(prepared.body["presentation"], golden);
     }
 
+    /// The prepared stop, interrupt, restart (`replace`) and `choose` presentations, exactly: the
+    /// browser preview's test fixture (tests/mc_next_browser.py) answers from the same golden files.
+    #[tokio::test]
+    async fn lifecycle_presentations_match_the_shared_goldens() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let choice_expires = now_ms() / 1000 + 600;
+        for verb in ["stop", "interrupt", "replace", "choose"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (issuer, _listener) = interrupt_issuer(&oidc, &dir, &[verb]).await;
+            let (_, native, _) =
+                super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+            let (request, golden) = match verb {
+                "stop" => {
+                    observe_turn(&issuer, 2, "turn-2", None);
+                    (
+                        executor_stop(1, now_ms()),
+                        include_str!("../../tests/fixtures/mc-stop-presentation.json"),
+                    )
+                }
+                "interrupt" => {
+                    observe_turn(&issuer, 1, "turn-2", None);
+                    (
+                        executor_interrupt(2, 1, "turn-2"),
+                        include_str!("../../tests/fixtures/mc-interrupt-presentation.json"),
+                    )
+                }
+                "replace" => {
+                    observe_interrupt(
+                        &issuer,
+                        1,
+                        Some(super::super::executor_wire::InterruptState::ProtocolCancelled),
+                        None,
+                    );
+                    (
+                        executor_replace(3, 1),
+                        include_str!("../../tests/fixtures/mc-replace-presentation.json"),
+                    )
+                }
+                _ => {
+                    observe_choice(&issuer, |row| {
+                        row.pending_choice.as_mut().unwrap().expires_at = choice_expires;
+                    });
+                    (
+                        executor_choose(4, 1, "turn-2", CHOICE, alpha()),
+                        include_str!("../../tests/fixtures/mc-choose-presentation.json"),
+                    )
+                }
+            };
+            let prepared = prepare(&issuer, &native.record, "ws", request).unwrap();
+            let golden: Value = serde_json::from_str(
+                &golden.replace("\"EXPIRES_AT\"", &choice_expires.to_string()),
+            )
+            .unwrap();
+            assert_eq!(prepared.body["presentation"], golden, "{verb}");
+        }
+    }
+
     #[tokio::test]
     async fn u5_owner_browser_decides_through_executor_approval_channel() {
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;

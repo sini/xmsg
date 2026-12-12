@@ -15,6 +15,7 @@ import { RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey } from "./model.ts";
 import type { ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
+import { Actions } from "./actions.ts";
 
 /** An executor-held approval, exactly as the executor reported it: what `decide` must name. */
 export interface DecideTarget {
@@ -96,6 +97,11 @@ export class Client {
   /** Lookups of an unsettled decision's original receipt, by correlation id; and requests already looked up. */
   private lookupById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny" }>();
   private readonly reconciled = new Set<string>();
+
+  /** Interrupt, restart, stop and typed-choice answers, per exact target. */
+  readonly actions = new Actions(this.store,
+    (node) => !this.viewer && this.admitted && this.store.wsOpen && this.has("commands") && this.executorRead(node) === "ok",
+    (msg) => this.send(msg), () => this.nextId++, () => this.emit("data"));
 
   constructor(readonly viewer: boolean) {}
 
@@ -208,6 +214,7 @@ export class Client {
     this.decideByRequest.clear();
     this.lookupById.clear();
     this.reconciled.clear();
+    this.actions.clear();
   }
 
   /**
@@ -223,6 +230,7 @@ export class Client {
     this.bindings.clear();
     this.decideById.clear();
     this.decideByRequest.clear();
+    this.actions.clear();
   }
 
   private bind(msg: ServerMessage): void {
@@ -264,7 +272,7 @@ export class Client {
       this.send({
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
-          : ["observe", "activity", "transcript", "message_body", "executor", ...(INLINE_DECIDE ? ["commands"] : [])],
+          : ["observe", "activity", "transcript", "message_body", "executor", "commands"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -307,6 +315,7 @@ export class Client {
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
         if (msg.type === "message_body" || msg.type === "transcript") return;
         if (this.receiveExecutor(msg)) return;
+        if (this.actions.receive(msg)) return;
         if (msg.type === "hello") {
           adoptPrincipal(msg.actor.principal);
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
@@ -371,6 +380,7 @@ export class Client {
     this.decideById.clear();
     this.decideByRequest.clear();
     this.lookupById.clear();
+    this.actions.onClose();
   }
 
   /** How completely this connection read a node's executor. */

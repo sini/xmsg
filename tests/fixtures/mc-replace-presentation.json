@@ -1,0 +1,9 @@
+{
+  "verb": "replace",
+  "node": "fixture.node",
+  "selector": { "kind": "execution", "session_id": "session-1", "generation": 1 },
+  "params": [
+    { "name": "reason", "value": "interrupted" }
+  ],
+  "attention": { "state": "working", "stop_reason": null, "not_supported": [], "refused_permissions": 0 }
+}

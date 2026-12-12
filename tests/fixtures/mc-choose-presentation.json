@@ -1,0 +1,9 @@
+{
+  "verb": "choose",
+  "node": "fixture.node",
+  "selector": { "kind": "turn", "session_id": "session-1", "generation": 1, "turn_id": "turn-2" },
+  "params": [
+    { "name": "question_0", "value": ["Alpha 1"] }
+  ],
+  "expires_at": "EXPIRES_AT"
+}
