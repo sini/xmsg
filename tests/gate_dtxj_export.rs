@@ -1604,6 +1604,7 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
                 pid: 42,
                 started_at: 123,
             }),
+            owner_boot_id: None,
             state: xmsg::activity::ActivityState::Idle,
             block: None,
             reason: None,
