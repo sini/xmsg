@@ -4384,6 +4384,22 @@ async fn u6_relay_requires_both_opt_ins_and_resets_the_cursor_after_hub_reload()
     assert_eq!(page["events"][0]["content"]["text"], TEXT);
     let next =
         json!({"session": SESSION, "scope": scope, "page": 2, "cursor": page["next_cursor"]});
+    let tail = json!({"session": SESSION, "scope": scope, "page": 1, "tail_v1": true});
+    let (status, bytes) = request(tail).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(page["newest_first"], true);
+    assert_eq!(page["events"].as_array().unwrap().len(), 64);
+    let earlier = json!({
+        "session": SESSION, "scope": scope, "page": 2, "tail_v1": true,
+        "cursor": page["next_cursor"],
+    });
+    let (status, bytes) = request(earlier).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(page["events"].as_array().unwrap().len(), 6);
+    assert_eq!(page["newest_first"], true);
+    assert!(page.get("next_cursor").is_none());
     worker.stop().await;
     reload(&fixture.state, |config| {
         config["peers"][&fixture.collector.node]["observe_transcript"] = json!(false);

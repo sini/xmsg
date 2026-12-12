@@ -75,6 +75,8 @@ pub(super) enum Request {
         node: String,
         session: String,
         cursor: Option<String>,
+        #[serde(default, rename = "tail_v1")]
+        newest_first: bool,
     },
     HarnessLive {
         v: u8,

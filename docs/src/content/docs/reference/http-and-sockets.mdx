@@ -929,13 +929,22 @@ consent holds. Responses carry a closed event projection and
 `Cache-Control: no-store`. Stale or changed cursors return HTTP 409 for owner
 reads and opaque HTTP 404 for public reads.
 
+<Status id="mc.harness-transcript-tail" />. The newest-first mode adds `"tail_v1": true` to the POST.
+A matching response includes `"newest_first": true`. Each page is ordered chronologically. On this
+mode, `next_cursor` points to earlier entries in the original range, even
+if the file grows. File readers seek within bounded windows and agy reads
+bounded ranges of its indexed steps. Expired cursors require a fresh open.
+
 Mission Control operators request `harness_transcript` over their existing
 WebSocket with `node`, `session` and an optional collector-issued `cursor`.
 Owner reads require the exact owner browser grant; community sessions with the
 `public_transcripts` capability can negotiate `harness_transcript` to read
 public generations through `audience: "public"` with writer-handoff rechecks.
 The collector returns the projected page directly to the requesting socket
-after auditing. It never sends the source cursor to the browser.
+after auditing. It never sends the source cursor to the browser. Browsers
+that negotiate `harness_transcript_tail` can request `tail_v1: true`.
+When an older node or relay rejects that field on the first page, the
+collector makes a legacy read and the UI identifies the oldest-first order.
 
 ## Planned public-selection override transport
 

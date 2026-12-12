@@ -1,3 +1,4 @@
+import { harnessRowTop, prependHarnessPage } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
@@ -116,7 +117,7 @@ class MissionControlClient {
   private readonly choiceFrames = new Map<number, string>();
   private readonly choiceRequests = new Map<string, string>();
 
-  constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
+  constructor(private readonly liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
     this.view = this.viewer ? "roster" : "conversations";
     this.renderer = new RosterRenderer(liveRoot, ssrRoot);
@@ -227,6 +228,10 @@ class MissionControlClient {
     const target = this.harnessTarget();
     if (this.harnessView && (!target || this.harnessView.key !== target.key ||
         this.harnessView.node !== target.node || this.harnessView.session !== target.session)) this.harnessView = null;
+    const oldHarness = this.liveRoot.querySelector<HTMLElement>("[data-harness-scroll]");
+    const oldRow = oldHarness?.querySelector<HTMLElement>("[data-harness-row]");
+    const row = Number(oldRow?.dataset.harnessRow);
+    const top = oldHarness && oldRow && harnessRowTop(oldHarness, row);
     this.renderer.render(this.store, Date.now(), {
       onSelectNode: (nodeName) => {
         this.pendingLaunch = null;
@@ -358,6 +363,13 @@ class MissionControlClient {
       sendState: (agent) => this.sends.get(sendKey(agent.node, agent.id)),
       onSend: (agent, text) => this.sendMessage(agent, text),
     });
+    const harness = this.liveRoot.querySelector<HTMLElement>("[data-harness-scroll]");
+    if (harness && this.harnessView?.page?.newest_first) {
+      const moved = harnessRowTop(harness, row);
+      harness.scrollTop = typeof top === "number" && moved !== undefined
+        ? harness.scrollTop + moved - top : harness.scrollHeight;
+      harness.dataset.harnessScrollTop = String(harness.scrollTop);
+    }
     this.readText();
   }
 
@@ -487,9 +499,11 @@ class MissionControlClient {
     if (!view || !target || view.pending !== undefined || view.key !== target.key || view.node !== target.node ||
         view.session !== target.session || (cursor !== undefined && cursor !== view.page?.next_cursor)) return;
     view.pending = this.nextId++;
-    view.page = undefined;
+    if (!cursor || !view.page?.newest_first) {
+      view.page = undefined;
+      view.expanded.clear();
+    }
     view.error = undefined;
-    view.expanded.clear();
     this.sendJson({
       v: 1,
       type: "harness_transcript",
@@ -497,6 +511,7 @@ class MissionControlClient {
       node: target.node,
       session: target.session,
       cursor,
+      ...(this.store.capabilities.includes("harness_transcript_tail") ? { tail_v1: true } : {}),
     });
     this.renderNow();
   }
@@ -508,7 +523,7 @@ class MissionControlClient {
       if (view && target && view.key === target.key && view.pending === msg.re && view.node === msg.node &&
           view.session === msg.session && target.node === msg.node && target.session === msg.session) {
         view.pending = undefined;
-        view.page = msg.page;
+        view.page = prependHarnessPage(view.page, msg.page);
         this.renderNow();
       }
       return true;
@@ -1206,6 +1221,7 @@ class MissionControlClient {
               "send",
               "transcript",
               "harness_transcript",
+              "harness_transcript_tail",
               "message_body",
               "text_batch",
               ...(this.offeredLive ? ["live_view"] : []),

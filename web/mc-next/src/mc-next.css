@@ -108,3 +108,5 @@ a { color: var(--accent); }
   .mc-picker { border-right: 0; border-bottom: 1px solid var(--line); max-height: 30vh; }
   .mc-reply { margin-left: 1rem; }
 }
+
+[data-transcript-pane] { overflow-anchor: none; }

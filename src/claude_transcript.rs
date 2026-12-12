@@ -25,6 +25,12 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub(crate) fn newest_first() -> Self {
+        Self {
+            pager: Pager::newest_first(),
+        }
+    }
+
     /// The caller must authorize the scope, select an allowed project directory and supply
     /// the attested native root UUID. A filename or transcript is never a source of authority.
     pub fn read(

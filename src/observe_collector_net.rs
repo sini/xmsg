@@ -97,6 +97,8 @@ pub enum Error {
     EndpointNotFound,
     #[error("harness transcript cursor must be reset")]
     StaleCursor,
+    #[error("observation exporter does not accept newest-first transcript requests")]
+    LegacyHarnessTranscript,
     #[error("observation exporter timed out")]
     Timeout,
     #[error("observation grant denied")]
@@ -982,16 +984,28 @@ impl Client {
             .iter()
             .position(|source| source.node == node)
             .ok_or(Error::Configuration)?;
+        const PATH: &str = "/fed/v2/observe/harness-transcript";
         let body = serde_json::to_vec(query).map_err(|_| Error::Configuration)?;
-        let bytes = self
-            .get_with_gate(
-                index,
-                "/fed/v2/observe/harness-transcript".into(),
-                false,
-                Some(body),
-            )
-            .await?;
-        crate::transcript::decode_wire_page(&bytes).map_err(|_| Error::Malformed)
+        let bytes = match self
+            .get_with_gate(index, PATH.into(), false, Some(body))
+            .await
+        {
+            Err(Error::LegacyHarnessTranscript) if query.newest_first && query.cursor.is_none() => {
+                let mut legacy = query.clone();
+                legacy.newest_first = false;
+                let body = serde_json::to_vec(&legacy).map_err(|_| Error::Configuration)?;
+                self.get_with_gate(index, PATH.into(), false, Some(body))
+                    .await?
+            }
+            result => result?,
+        };
+        let page = crate::transcript::decode_wire_page(&bytes).map_err(|_| Error::Malformed)?;
+        if page.newest_first != query.newest_first
+            && (!query.newest_first || query.cursor.is_some())
+        {
+            return Err(Error::Malformed);
+        }
+        Ok(page)
     }
 
     /// One remote executor call, `POST /fed/v2/executor/call` on a direct source. The answer
@@ -1226,6 +1240,11 @@ impl Client {
             return Err(Error::Unsupported);
         }
         let text_batch = path == "/fed/v2/observe/texts";
+        let versioned_harness = path == "/fed/v2/observe/harness-transcript"
+            && body.as_ref().is_some_and(|body| {
+                serde_json::from_slice::<crate::harness_transcript::Query>(body)
+                    .is_ok_and(|query| query.newest_first)
+            });
         let projection_poll = enforce_poll_gate
             || path == "/fed/v2/observe/executor-list"
             || (path == "/fed/v2/executor/call"
@@ -1329,6 +1348,9 @@ impl Client {
                     && (text_batch || source.relay.is_none())
                 {
                     return Err(Error::EndpointNotFound);
+                }
+                if versioned_harness && response.status() == hyper::StatusCode::BAD_REQUEST {
+                    return Err(Error::LegacyHarnessTranscript);
                 }
                 if source.relay.is_some() {
                     if response.status() == hyper::StatusCode::NOT_IMPLEMENTED {

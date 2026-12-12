@@ -100,6 +100,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'src/agy_transcript.rs', anchor: 'pub struct Reader' }],
 		plannedSince: '2026-12-05',
 	},
+	'mc.harness-transcript-tail': {
+		id: 'mc.harness-transcript-tail',
+		title: 'Newest-first harness transcript pages',
+		owner: 'sini',
+		plannedSince: '2026-12-12',
+		evidence: [{ path: 'src/transcript.rs', anchor: 'fn project_tail' }],
+	},
 	'service.hello-capabilities': {
 		id: 'service.hello-capabilities',
 		title: 'Registered service capability advertisement',
