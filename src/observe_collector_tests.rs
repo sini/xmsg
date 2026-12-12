@@ -1004,7 +1004,11 @@ async fn failed_snapshot_case(refuse_ingest: bool) {
         0,
     ));
     if refuse_ingest {
-        eventually(|| state.store_slot_refusals.load(Ordering::SeqCst) >= 1).await;
+        // A poller waits for the slot rather than losing the poll (a fleet's pollers wake
+        // together): nothing is refused, and once the slot frees the snapshot is stored.
+        eventually(|| exporter.requests.load(Ordering::SeqCst) == 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(state.store_slot_refusals.load(Ordering::SeqCst), 0);
         drop(held);
     } else {
         eventually(|| exporter.requests.load(Ordering::SeqCst) == 1).await;
@@ -1018,9 +1022,17 @@ async fn failed_snapshot_case(refuse_ingest: bool) {
     let _ = task.await;
     let ledger = exporter.ledger.lock().unwrap();
     assert!(ledger.len() >= 2, "poller stopped after a failed snapshot");
+    if refuse_ingest {
+        assert!(
+            ledger[1].starts_with("GET /fed/v2/observe/events?"),
+            "a snapshot that waited for the store slot was not stored: {:?}",
+            ledger[1]
+        );
+        return;
+    }
     assert!(
         ledger[1].starts_with("GET /fed/v2/observe/snapshot?"),
-        "failed snapshot was not retried at the next poll (refuse_ingest={refuse_ingest}): {:?}",
+        "failed snapshot was not retried at the next poll: {:?}",
         ledger[1]
     );
 }
@@ -1029,7 +1041,7 @@ async fn failed_snapshot_fetch_is_retried_at_next_poll() {
     failed_snapshot_case(false).await;
 }
 #[tokio::test]
-async fn refused_snapshot_ingest_is_retried_at_next_poll() {
+async fn snapshot_waiting_for_the_store_slot_is_stored_not_lost() {
     failed_snapshot_case(true).await;
 }
 
