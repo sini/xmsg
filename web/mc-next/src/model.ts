@@ -87,7 +87,8 @@ export type RowText =
   | { kind: "text"; text: string; truncated: boolean }
   | { kind: "pending"; job: FetchJob }
   | { kind: "none"; why: string }
-  | { kind: "deferred"; job: FetchJob };
+  | { kind: "deferred"; job: FetchJob }
+  | { kind: "unsupported"; job: FetchJob };
 
 function nodeOfAddress(store: RosterStore, address: string | undefined): string | undefined {
   if (!address) return undefined;
@@ -122,6 +123,7 @@ export function rowText(store: RosterStore, row: ChannelMessageRow, access: Acce
     const reply = t.replies?.find((r) => r.seq === row.reply_id);
     if (reply) return { kind: "text", text: reply.text, truncated: reply.truncated };
     if (t.loading) return { kind: "pending", job };
+    if (t.error === "unsupported") return { kind: "unsupported", job: { ...job, legacy: true } };
     if (t.error === "deferred") return { kind: "deferred", job };
     if (t.error) return { kind: "none", why: `reply text unavailable (${t.error})` };
     if (t.hasMore && t.replies?.length) return { kind: "pending", job: { ...job, after: t.replies[t.replies.length - 1].seq } };
@@ -134,6 +136,7 @@ export function rowText(store: RosterStore, row: ChannelMessageRow, access: Acce
   const b = store.messageBodies.get(transcriptKey(node, row.message_id));
   const job: FetchJob = { kind: "body", node, messageId: row.message_id };
   if (!b || b.loading) return { kind: "pending", job };
+  if (b.error === "unsupported") return { kind: "unsupported", job: { ...job, legacy: true } };
   if (b.error === "deferred") return { kind: "deferred", job };
   if (b.error) return { kind: "none", why: `text unavailable (${b.error})` };
   if (!b.body) return { kind: "none", why: "text not recorded, or purged at its node" };

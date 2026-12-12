@@ -618,8 +618,8 @@ export class ConversationsView {
       : { why: unreachable ? "node unreachable" : "sender's node not reported", transient: true };
     const line = el("p", "mc-body mc-body-meta", failure.why);
     line.dataset.textFailure = failure.why;
-    if (failure.transient) {
-      const btn = el("button", "mc-btn mc-btn-small", st?.error === "deferred" ? "Load text" : "Retry");
+    if (failure.transient || st?.error === "unsupported") {
+      const btn = el("button", "mc-btn mc-btn-small", st?.error === "deferred" || st?.error === "unsupported" ? "Load text" : "Retry");
       btn.type = "button";
       btn.dataset.textRetry = "";
       btn.title = `Read the text from ${node} again. The request is audited; Mission Control does not store it.`;

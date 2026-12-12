@@ -366,7 +366,10 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
       </div>
       {text.kind === "text"
         ? <p class="mc-text" data-text={row.key}>{text.text}{text.truncated ? <em class="mc-muted"> (truncated at its node)</em> : null}</p>
-        : text.kind === "deferred" ? <button type="button" onClick={() => onWant(text.job)}>Load text</button> : null}
+        : text.kind === "deferred" || text.kind === "unsupported" ? <>
+          {text.kind === "unsupported" ? <span class="mc-muted">This node does not support batched text. </span> : null}
+          <button type="button" onClick={() => onWant(text.job)}>Load text</button>
+        </> : null}
     </li>
   );
 }

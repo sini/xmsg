@@ -809,7 +809,10 @@ dropped when that credential's session is revoked or its grant changes, and it
 is never written to disk or logged. Every item, including one answered from
 memory, writes the `message_body_fetch` or `transcript_fetch` audit row before
 any text is sent. The single `message_body` and `transcript` requests keep
-working for clients that do not offer `text_batch`.
+working for clients that do not offer `text_batch`. When an older origin
+returns `unsupported`, **Load text** makes one legacy read for that row.
+For replies the client displays only the selected message and reply sequence.
+Denied and expired rows do not offer this fallback.
 
 ## Remote executor call
 
