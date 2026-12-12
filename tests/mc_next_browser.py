@@ -2537,16 +2537,16 @@ def cell_stream_filter_anchor(run):
         }""", anchor_key)
         assert top_after_unrelated < 12, f"anchor moved when hiding unrelated kind: {top_after_unrelated}"
 
-        # Now hide anchor's own kind (xmsgReply): nearest visible row (msg:m-6: or msg:m-7:) stays near top
+        # Now hide anchor's own kind (xmsgReply): nearest visible row (msg:m-7:) snaps to top (offset 0)
         page.locator("[data-filter='xmsgReply']").click()
         page.wait_for_timeout(150)
         nearest_top = page.evaluate("""() => {
             const box = document.querySelector('[data-stream]');
             const bTop = box.getBoundingClientRect().top;
-            const els = ['msg:m-6:', 'msg:m-7:'].map(k => box.querySelector(`[data-item="${k}"]`)).filter(Boolean);
-            return Math.min(...els.map(e => Math.abs(e.getBoundingClientRect().top - bTop)));
+            const el = box.querySelector('[data-item="msg:m-7:"]');
+            return Math.abs(el.getBoundingClientRect().top - bTop);
         }""")
-        assert nearest_top < 120, f"did not stay near nearest visible row when hiding anchor kind: {nearest_top}"
+        assert nearest_top < 12, f"did not stay at nearest visible row when hiding anchor kind: {nearest_top}"
     finally:
         context.close()
 
