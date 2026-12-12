@@ -4321,7 +4321,11 @@ async fn projection_stream_rebases_a_gap_only_after_an_authenticated_inventory()
 
 #[tokio::test]
 async fn projection_stream_downgrades_only_on_explicit_unsupported() {
-    for (status, should_poll) in [("404 Not Found", true), ("403 Forbidden", false)] {
+    for (status, headers, should_poll) in [
+        ("404 Not Found", "", true),
+        ("403 Forbidden", "", false),
+        ("429 Too Many Requests", "Retry-After: 2\r\n", false),
+    ] {
         let fixture = Fixture::new().await;
         let mut exporter = net::tests::Fixture::new().await;
         exporter.config["observe_poll_ms"] = json!(1000);
@@ -4330,7 +4334,7 @@ async fn projection_stream_downgrades_only_on_explicit_unsupported() {
         let store =
             projection_stream_store(&fixture.files.path().join("projection-downgrade"), node);
         let snapshot = projection_snapshot(node, &"a".repeat(64));
-        let denial = projection_http(status, "", b"");
+        let denial = projection_http(status, headers, b"");
         let responses = if should_poll {
             vec![
                 snapshot.clone(),
@@ -4356,8 +4360,16 @@ async fn projection_stream_downgrades_only_on_explicit_unsupported() {
         tokio::time::timeout(Duration::from_secs(9), exporter.wait_for_requests(expected))
             .await
             .unwrap();
-        if !should_poll {
+        if status.starts_with("403") {
             assert!(state.denied.lock().unwrap().contains(node));
+        }
+        if status.starts_with("429") {
+            assert_eq!(
+                state.failures.lock().unwrap().get(node),
+                Some(&UnavailableKind::RateLimited)
+            );
+            let starts = exporter.starts.lock().unwrap();
+            assert!(starts[2].duration_since(starts[1]) >= Duration::from_secs(2));
         }
         task.abort();
         let _ = task.await;
