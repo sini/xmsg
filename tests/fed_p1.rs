@@ -5641,6 +5641,8 @@ async fn test_routed_list_leaf_answer_that_is_not_a_listing_reads_error() {
     })
     .await;
     trio.pull.abort();
+    // The hub asks only a leaf that is polling it: poll once, as the aborted loop would have.
+    leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=0&routed_list=1", None).await;
     let asked = spawn_list(&trio.origin, &trio.leaf_node);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let item = leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3&routed_list=1", None).await;
