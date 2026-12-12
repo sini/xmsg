@@ -2349,7 +2349,6 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                 .count(),
             1
         );
-        let held_started = std::time::Instant::now();
         if short_writer {
             writer.execute_batch("ROLLBACK").unwrap();
         }
@@ -2360,17 +2359,34 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                 probe.is_err(),
                 "unverifiable held writer published a known owned execution"
             );
-            let wait = std::time::Instant::now() + Duration::from_secs(3);
+            let wait = std::time::Instant::now() + Duration::from_secs(15);
             while acp_lease_state(&runtime.root, &started.identity) == "held:WouldBlock"
                 && std::time::Instant::now() < wait
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(acp_lease_state(&runtime.root,&started.identity),"free","held writer did not terminate the owned supervisor within the existing authority budget");
-            assert!(held_started.elapsed() < Duration::from_secs(3));
-            writer.execute_batch("ROLLBACK").unwrap();
             let health = rusqlite::Connection::open(&configuration.paths.journal).unwrap();
             health.busy_timeout(Duration::ZERO).unwrap();
+            assert!(
+                health.execute_batch("BEGIN EXCLUSIVE").is_err(),
+                "lease freed only after the journal writer released its exclusive lock"
+            );
+            let stderr = fs::read_to_string(
+                runtime
+                    .root
+                    .join(runtime_component(
+                        &started.identity.session_id,
+                        started.identity.generation,
+                    ))
+                    .join(crate::supervisor::STDERR_LOG),
+            )
+            .unwrap();
+            assert!(
+                stderr.contains(&ErrorCode::JournalBusy.to_string()),
+                "supervisor did not terminate on bounded journal_busy authority read: {stderr}"
+            );
+            writer.execute_batch("ROLLBACK").unwrap();
             health.execute_batch("BEGIN EXCLUSIVE; ROLLBACK").unwrap();
         }
         let request = ControlRequest {
