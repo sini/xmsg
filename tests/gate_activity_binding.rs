@@ -140,8 +140,13 @@ async fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
 
     let (_db_dir, conn) = setup_db();
     let db = Arc::new(Mutex::new(conn));
-    let mut agy_config = xmsg::agy::AgyConfig::default();
-    agy_config.proc_root = PathBuf::from("/proc");
+    let agy_config = xmsg::agy::AgyConfig {
+        presence_dir: tmp.path().join("agy-presence"),
+        brain_dir: tmp.path().join("agy-brain"),
+        proc_locks_path: tmp.path().join("agy-locks"),
+        proc_root: PathBuf::from("/proc"),
+        ..Default::default()
+    };
     let state = Arc::new(xmsg::http::AppState {
         sessions_dirs: vec![sessions.clone()],
         agy_config,
@@ -287,8 +292,13 @@ async fn reaped_hook_after_ack_completes_walk() {
     let conn = Connection::open_in_memory().unwrap();
     xmsg::storage::init_db(&conn).unwrap();
     let db = Arc::new(Mutex::new(conn));
-    let mut agy_config = xmsg::agy::AgyConfig::default();
-    agy_config.proc_root = PathBuf::from("/proc");
+    let agy_config = xmsg::agy::AgyConfig {
+        presence_dir: dir.path().join("agy-presence"),
+        brain_dir: dir.path().join("agy-brain"),
+        proc_locks_path: dir.path().join("agy-locks"),
+        proc_root: PathBuf::from("/proc"),
+        ..Default::default()
+    };
     let state = Arc::new(xmsg::http::AppState {
         sessions_dirs: vec![sessions],
         agy_config,
