@@ -522,6 +522,7 @@ fn run_session(
                 start: None,
                 boot: None,
                 reason: None,
+                activity: None,
             },
         )?;
         Some(resolver)
@@ -1034,7 +1035,12 @@ struct ResolvedHarnessBinding {
     pid: u32,
     start: u64,
     boot: String,
+    /// The daemon's attested activity `(state_epoch, incarnation)`; display only, never refuses.
+    activity: Option<(String, u64)>,
 }
+
+/// One sweep match: pid, start at sweep, address, and the activity the daemon attested.
+type HarnessMatch = (u32, Option<u64>, String, Option<(String, u64)>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HarnessResolution {
@@ -1088,6 +1094,7 @@ impl HarnessSessionResolver {
                 start: None,
                 boot: None,
                 reason: None,
+                activity: None,
             },
             HarnessResolution::Resolved(b) => crate::execution::HarnessAddressUpdate {
                 state: crate::protocol::HarnessAddressState::Resolved,
@@ -1096,6 +1103,10 @@ impl HarnessSessionResolver {
                 start: Some(b.start),
                 boot: Some(b.boot.as_str()),
                 reason: None,
+                activity: b
+                    .activity
+                    .as_ref()
+                    .map(|(epoch, incarnation)| (epoch.as_str(), *incarnation)),
             },
             HarnessResolution::Refused(reason) => crate::execution::HarnessAddressUpdate {
                 state: crate::protocol::HarnessAddressState::Refused,
@@ -1104,6 +1115,7 @@ impl HarnessSessionResolver {
                 start: None,
                 boot: None,
                 reason: Some(reason.as_str()),
+                activity: None,
             },
         }
     }
@@ -1111,7 +1123,7 @@ impl HarnessSessionResolver {
     fn evaluate_sweep(
         &mut self,
         descendants: &[(u32, Option<u64>)],
-        matches: Vec<(u32, Option<u64>, String)>,
+        matches: Vec<HarnessMatch>,
         boot: Option<&str>,
         timed_out: bool,
         live_start: impl Fn(u32) -> Option<u64>,
@@ -1121,12 +1133,12 @@ impl HarnessSessionResolver {
         }
         let next = if matches
             .iter()
-            .any(|(pid, _, _)| !descendants.iter().any(|(d, _)| d == pid))
+            .any(|(pid, _, _, _)| !descendants.iter().any(|(d, _)| d == pid))
         {
             HarnessResolution::Refused("unrelated".into())
         } else if matches.len() > 1 {
             HarnessResolution::Refused("multiple".into())
-        } else if let Some((pid, start_at_sweep, address)) = matches.into_iter().next() {
+        } else if let Some((pid, start_at_sweep, address, activity)) = matches.into_iter().next() {
             let live = live_start(pid);
             let Some(start) = start_at_sweep.filter(|s| live == Some(*s)) else {
                 self.resolution = HarnessResolution::Refused("stale".into());
@@ -1136,7 +1148,7 @@ impl HarnessSessionResolver {
                 self.resolution = HarnessResolution::Refused("stale".into());
                 return true;
             };
-            match &self.resolution {
+            match &mut self.resolution {
                 HarnessResolution::Resolved(prev)
                     if prev.pid != pid
                         || prev.start != start
@@ -1145,12 +1157,23 @@ impl HarnessSessionResolver {
                 {
                     HarnessResolution::Refused("changed".into())
                 }
-                HarnessResolution::Resolved(_) => return false,
+                // The attestation is filled once, and cleared (never refused) when it changes;
+                // a lookup without one keeps it.
+                HarnessResolution::Resolved(prev) => {
+                    let next = match (&prev.activity, activity) {
+                        (None, Some(fill)) => Some(fill),
+                        (Some(held), Some(seen)) if *held != seen => None,
+                        _ => return false,
+                    };
+                    prev.activity = next;
+                    return true;
+                }
                 HarnessResolution::Pending => HarnessResolution::Resolved(ResolvedHarnessBinding {
                     address,
                     pid,
                     start,
                     boot: boot.to_owned(),
+                    activity,
                 }),
                 HarnessResolution::Refused(_) => return false,
             }
@@ -1348,18 +1371,24 @@ impl Session {
         };
         let mut matches = Vec::new();
         for &(pid, start) in &descendants {
-            let Ok(found) = resolver
-                .runtime
-                .block_on(xmsg::client::lookup_executor_launch(
-                    &resolver.options,
-                    &resolver.nonce,
-                    pid,
-                ))
+            let Ok(found) =
+                resolver
+                    .runtime
+                    .block_on(xmsg::client::lookup_executor_launch_attested(
+                        &resolver.options,
+                        &resolver.nonce,
+                        pid,
+                    ))
             else {
                 return self.refuse_pending_if_past_ready_by(deadline, now);
             };
-            if let Some(address) = found {
-                matches.push((pid, start, address));
+            if let Some((address, activity)) = found {
+                matches.push((
+                    pid,
+                    start,
+                    address,
+                    activity.map(|a| (a.state_epoch, a.incarnation)),
+                ));
             }
         }
         let boot = crate::supervisor::boot_id();
@@ -3247,7 +3276,7 @@ mod tests {
         let mut r_unrel = HarnessSessionResolver::new(&bus, "a".repeat(32), deadline).unwrap();
         assert!(r_unrel.evaluate_sweep(
             &desc,
-            vec![(999, Some(10), "sess@node".into())],
+            vec![(999, Some(10), "sess@node".into(), None)],
             Some("boot-1"),
             false,
             |_| Some(10),
@@ -3262,8 +3291,8 @@ mod tests {
         assert!(r_mult.evaluate_sweep(
             &desc,
             vec![
-                (100, Some(50), "a@node".into()),
-                (101, Some(51), "b@node".into()),
+                (100, Some(50), "a@node".into(), None),
+                (101, Some(51), "b@node".into(), None),
             ],
             Some("boot-1"),
             false,
@@ -3278,7 +3307,7 @@ mod tests {
         let mut r_stale = HarnessSessionResolver::new(&bus, "a".repeat(32), deadline).unwrap();
         assert!(r_stale.evaluate_sweep(
             &desc,
-            vec![(100, Some(50), "a@node".into())],
+            vec![(100, Some(50), "a@node".into(), None)],
             Some("boot-1"),
             false,
             |_| Some(99),
@@ -3296,7 +3325,7 @@ mod tests {
         // Unique live match resolves, stays resolved on identical sweep, and refuses "changed".
         assert!(r.evaluate_sweep(
             &desc,
-            vec![(101, Some(51), "sess@node".into())],
+            vec![(101, Some(51), "sess@node".into(), None)],
             Some("boot-1"),
             false,
             |p| Some(p as u64 - 50),
@@ -3308,11 +3337,12 @@ mod tests {
                 pid: 101,
                 start: 51,
                 boot: "boot-1".into(),
+                activity: None,
             })
         );
         assert!(!r.evaluate_sweep(
             &desc,
-            vec![(101, Some(51), "sess@node".into())],
+            vec![(101, Some(51), "sess@node".into(), None)],
             Some("boot-1"),
             false,
             |p| Some(p as u64 - 50),
@@ -3327,16 +3357,86 @@ mod tests {
                 pid: 101,
                 start: 51,
                 boot: "boot-1".into(),
+                activity: None,
             })
         );
         assert!(r.evaluate_sweep(
             &desc,
-            vec![(101, Some(51), "other@node".into())],
+            vec![(101, Some(51), "other@node".into(), None)],
             Some("boot-1"),
             false,
             |p| Some(p as u64 - 50),
         ));
         assert_eq!(r.resolution, HarnessResolution::Refused("changed".into()));
+    }
+
+    fn c2_resolver(deadline: Instant) -> HarnessSessionResolver {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = crate::content::BusConfig {
+            node: "fixture".into(),
+            register_socket: dir.path().join("reg.sock"),
+            agent_socket: dir.path().join("agent.sock"),
+            auto_input: false,
+            xmsg_executable: None,
+            list_socket: None,
+        };
+        HarnessSessionResolver::new(&bus, "a".repeat(32), deadline).unwrap()
+    }
+
+    /// C2: the activity attestation is filled once (and the fill is written), cleared rather than
+    /// refused when it changes, and kept when a lookup carries none.
+    #[test]
+    fn c2_activity_attestation_fills_once_clears_on_change_and_keeps_on_absence() {
+        let mut r = c2_resolver(Instant::now() + Duration::from_secs(10));
+        let desc = vec![(101, Some(51))];
+        let live = |p: u32| Some(p as u64 - 50);
+        let a = Some(("epoch-a".to_owned(), 7_u64));
+        let b = Some(("epoch-b".to_owned(), 7_u64));
+        let sweep = |r: &mut HarnessSessionResolver, activity: Option<(String, u64)>| {
+            r.evaluate_sweep(
+                &desc,
+                vec![(101, Some(51), "sess@node".into(), activity)],
+                Some("boot-1"),
+                false,
+                live,
+            )
+        };
+        let resolved = |activity: Option<(String, u64)>| {
+            HarnessResolution::Resolved(ResolvedHarnessBinding {
+                address: "sess@node".into(),
+                pid: 101,
+                start: 51,
+                boot: "boot-1".into(),
+                activity,
+            })
+        };
+        // Resolved first without an attestation (the daemon had no matching activity row yet).
+        assert!(sweep(&mut r, None));
+        assert_eq!(r.resolution, resolved(None));
+        assert!(!sweep(&mut r, None), "nothing changed");
+        // None -> Some: recorded, and reported as a change so the journal is written.
+        assert!(sweep(&mut r, a.clone()), "the fill must be written");
+        assert_eq!(r.resolution, resolved(a.clone()));
+        assert_eq!(
+            r.record_fields().activity,
+            Some(("epoch-a", 7)),
+            "the journal update carries the attestation"
+        );
+        assert!(
+            !sweep(&mut r, a.clone()),
+            "the same attestation is no change"
+        );
+        // Some -> None: kept.
+        assert!(!sweep(&mut r, None));
+        assert_eq!(r.resolution, resolved(a.clone()));
+        // Some(a) -> Some(b): cleared, written, and the address stays resolved.
+        assert!(sweep(&mut r, b));
+        assert_eq!(r.resolution, resolved(None));
+        assert_eq!(r.record_fields().activity, None);
+        assert_eq!(
+            r.record_fields().state,
+            crate::protocol::HarnessAddressState::Resolved
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -3417,6 +3517,7 @@ mod tests {
                     start: None,
                     boot: None,
                     reason: None,
+                    activity: None,
                 },
             )
             .unwrap();
@@ -3488,6 +3589,8 @@ mod tests {
                     state: crate::protocol::HarnessAddressState::Resolved,
                     address: Some("4fd3fa5f-c905-4caa-8417-a47d5b514890@fixture.local".into()),
                     reason: None,
+                    state_epoch: None,
+                    incarnation: None,
                 })
             );
         }
@@ -3508,11 +3611,235 @@ mod tests {
                     state: crate::protocol::HarnessAddressState::Refused,
                     address: None,
                     reason: Some("stale".into()),
+                    state_epoch: None,
+                    incarnation: None,
                 })
             );
         }
         let _ = session.backend.kill();
         let _ = session.backend.wait();
+    }
+
+    /// What one harness-address sweep against a fake daemon left behind.
+    #[cfg(target_os = "linux")]
+    struct DrivenSweep {
+        resolution: HarnessResolution,
+        pending: Option<crate::protocol::HarnessAddressReport>,
+        resolved: Option<crate::protocol::HarnessAddressReport>,
+        successor: Option<String>,
+        historical: Option<crate::protocol::HarnessAddressReport>,
+    }
+
+    /// Drives `refresh_harness_address` once against a fake daemon whose lookup answers the
+    /// backend's pid with an address and, when given, this `activity` value.
+    #[cfg(target_os = "linux")]
+    fn drive_harness_sweep(activity: Option<serde_json::Value>) -> DrivenSweep {
+        let f = idle_fixture(65536);
+        let mut session = runtime_session(&f.service, &f.configuration.paths.journal, f.driver);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let agent_sock = dir.path().join("agent.sock");
+        let listener = crate::unix::bind_private_socket(&agent_sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let bus = crate::content::BusConfig {
+            node: "fixture.local".into(),
+            register_socket: dir.path().join("reg.sock"),
+            agent_socket: agent_sock,
+            auto_input: false,
+            xmsg_executable: None,
+            list_socket: None,
+        };
+        let mut resolver = HarnessSessionResolver::new(
+            &bus,
+            "c".repeat(32),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .unwrap();
+        resolver.next_check = Instant::now() - Duration::from_secs(1);
+        session.harness_resolver = Some(resolver);
+        session
+            .journal
+            .set_harness_address(
+                &session.binding.identity,
+                &crate::execution::HarnessAddressUpdate {
+                    state: crate::protocol::HarnessAddressState::Pending,
+                    address: None,
+                    pid: None,
+                    start: None,
+                    boot: None,
+                    reason: None,
+                    activity: None,
+                },
+            )
+            .unwrap();
+        let report = |generation: u64| {
+            crate::execution::journal_reports(
+                &f.service.journal.lock().unwrap().db,
+                &crate::protocol::Target::Execution {
+                    session_id: "session-1".into(),
+                    generation,
+                },
+                1_700_000_000,
+            )
+            .unwrap()
+            .0
+            .harness_address
+        };
+        let pending = report(1);
+        let backend_pid = session.backend.id();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        if BufReader::new(&stream).read_line(&mut line).is_ok() && !line.is_empty()
+                        {
+                            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                            let ours = req["pane_pid"].as_u64() == Some(u64::from(backend_pid));
+                            let mut resp = serde_json::json!({
+                                "status": "ok",
+                                "node": "fixture.local",
+                                "address": ours
+                                    .then_some("4fd3fa5f-c905-4caa-8417-a47d5b514890@fixture.local"),
+                            });
+                            if let Some(activity) = activity.as_ref().filter(|_| ours) {
+                                resp["activity"] = activity.clone();
+                            }
+                            let _ = (&stream).write_all(format!("{resp}\n").as_bytes());
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        session
+            .refresh_harness_address(Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = srv.join();
+        let resolution = session
+            .harness_resolver
+            .as_ref()
+            .unwrap()
+            .resolution
+            .clone();
+        let resolved = report(1);
+        let successor = {
+            let mut journal = f.service.journal.lock().unwrap();
+            let tx = journal.db.transaction().unwrap();
+            crate::handoff::verify_successor_harness_address(
+                &tx,
+                &crate::protocol::ExecRef {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                },
+            )
+            .unwrap()
+        };
+        // A later generation makes this one historical.
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .execute("UPDATE sessions SET generation=2 WHERE id='session-1'", [])
+            .unwrap();
+        let historical = report(1);
+        let _ = session.backend.kill();
+        let _ = session.backend.wait();
+        DrivenSweep {
+            resolution,
+            pending,
+            resolved,
+            successor,
+            historical,
+        }
+    }
+
+    /// C3: driven through the sweep, a resolved address reports the attestation; pending and
+    /// historical generations report none of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn c3_harness_address_report_carries_the_attestation_only_when_resolved_and_current() {
+        let driven = drive_harness_sweep(Some(serde_json::json!({
+            "state_epoch": "0123456789abcdef0123456789abcdef",
+            "incarnation": 279_189_795_u64,
+        })));
+        assert!(
+            matches!(&driven.resolution, HarnessResolution::Resolved(b)
+                if b.activity == Some(("0123456789abcdef0123456789abcdef".into(), 279_189_795))),
+            "{:?}",
+            driven.resolution
+        );
+        let address = "4fd3fa5f-c905-4caa-8417-a47d5b514890@fixture.local";
+        assert_eq!(
+            driven.resolved,
+            Some(crate::protocol::HarnessAddressReport {
+                state: crate::protocol::HarnessAddressState::Resolved,
+                address: Some(address.into()),
+                reason: None,
+                state_epoch: Some("0123456789abcdef0123456789abcdef".into()),
+                incarnation: Some(279_189_795),
+            })
+        );
+        assert_eq!(
+            driven.pending,
+            Some(crate::protocol::HarnessAddressReport {
+                state: crate::protocol::HarnessAddressState::Pending,
+                address: None,
+                reason: None,
+                state_epoch: None,
+                incarnation: None,
+            })
+        );
+        assert_eq!(
+            driven.historical, None,
+            "a historical generation reports nothing"
+        );
+        assert_eq!(driven.successor.as_deref(), Some(address));
+    }
+
+    /// C1m: a malformed `activity` from the daemon is absent, never an error: the address still
+    /// resolves, carries no attestation, and handoff's successor check passes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn c1m_malformed_daemon_activity_reads_as_absent_and_never_refuses() {
+        for malformed in [
+            serde_json::json!("activity"),
+            serde_json::json!({"state_epoch": 7, "incarnation": 3}),
+            serde_json::json!({"state_epoch": "e1"}),
+            serde_json::json!({"state_epoch": "e1", "incarnation": -1}),
+        ] {
+            let driven = drive_harness_sweep(Some(malformed.clone()));
+            assert!(
+                matches!(&driven.resolution, HarnessResolution::Resolved(b) if b.activity.is_none()),
+                "{malformed}: {:?}",
+                driven.resolution
+            );
+            let resolved = driven.resolved.unwrap();
+            assert_eq!(
+                resolved.state,
+                crate::protocol::HarnessAddressState::Resolved,
+                "{malformed}"
+            );
+            assert_eq!((resolved.state_epoch, resolved.incarnation), (None, None));
+            assert_eq!(
+                driven.successor.as_deref(),
+                Some("4fd3fa5f-c905-4caa-8417-a47d5b514890@fixture.local"),
+                "{malformed}: handoff's successor check"
+            );
+        }
     }
 
     // Needs a grandchild in the owned-descendant walk, which is Linux-only.
@@ -3571,6 +3898,7 @@ mod tests {
                     start: None,
                     boot: None,
                     reason: None,
+                    activity: None,
                 },
             )
             .unwrap();
@@ -3719,6 +4047,8 @@ mod tests {
                 state: crate::protocol::HarnessAddressState::Refused,
                 address: None,
                 reason: Some("none".into()),
+                state_epoch: None,
+                incarnation: None,
             })
         );
         let _ = session.backend.kill();

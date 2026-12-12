@@ -1173,6 +1173,12 @@ pub struct HarnessAddressReport {
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The daemon's activity `state_epoch` attested for the resolved address; only with `incarnation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_epoch: Option<String>,
+    /// The session's activity incarnation attested for the resolved address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

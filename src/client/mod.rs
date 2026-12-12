@@ -263,6 +263,43 @@ pub async fn lookup_executor_launch(
     nonce: &str,
     pane_pid: u32,
 ) -> Result<Option<String>, ClientError> {
+    Ok(lookup_executor_launch_attested(options, nonce, pane_pid)
+        .await?
+        .map(|(address, _)| address))
+}
+
+/// The activity a launch lookup attests for its session: the daemon's `state_epoch` and the
+/// session's activity incarnation. Display only; it never decides the address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivityBinding {
+    pub state_epoch: String,
+    pub incarnation: u64,
+}
+
+impl ActivityBinding {
+    /// A malformed `activity` reads as absent, never as an error, so it cannot refuse the address.
+    fn parse(value: Option<&Value>) -> Option<Self> {
+        let value = value?;
+        let state_epoch = value.get("state_epoch")?.as_str()?;
+        if state_epoch.is_empty()
+            || state_epoch.len() > 64
+            || !state_epoch.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        Some(Self {
+            state_epoch: state_epoch.to_owned(),
+            incarnation: value.get("incarnation")?.as_u64()?,
+        })
+    }
+}
+
+/// [`lookup_executor_launch`], with the activity binding the daemon attests for the address.
+pub async fn lookup_executor_launch_attested(
+    options: &ClientOptions,
+    nonce: &str,
+    pane_pid: u32,
+) -> Result<Option<(String, Option<ActivityBinding>)>, ClientError> {
     let expected_node = options
         .expected_node
         .as_deref()
@@ -292,7 +329,10 @@ pub async fn lookup_executor_launch(
                     .split_once('@')
                     .is_some_and(|(id, node)| is_instance_ref(id) && node == expected_node) =>
             {
-                Ok(Some(address.clone()))
+                Ok(Some((
+                    address.clone(),
+                    ActivityBinding::parse(response.get("activity")),
+                )))
             }
             _ => Err(ClientError::Protocol),
         }

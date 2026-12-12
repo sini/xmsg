@@ -146,6 +146,7 @@
       {"tests": 1, "desc": "Mission Control decide presentation matches the shared browser-fixture golden"},
       {"tests": 1, "desc": "Mission Control browser send presentation matches the shared browser-fixture golden"},
       {"tests": 1, "desc": "Mission Control admin CLI accepts leading-hyphen record_id and community subject"},
+      {"tests": 4, "desc": "approval binding launch lookup attestation, binding projection, hub binding and prepare echo tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

@@ -1339,6 +1339,49 @@ sees only the adapter process and has no boot identity, so a match is never
 bound: `harness_address` is recorded `refused` with reason `stale`, never as a
 resolved address.
 
+**Prerequisites.** Turning `claude_session_mcp` on needs two things in the
+executor's configuration, or `check-config` refuses it: a `bus` with a pinned
+`bus.xmsg_executable` (`claude_session_mcp requires bus.xmsg_executable`), and
+a headless Claude ACP template and profile to set it on. A tmux-backed Claude
+template cannot carry it.
+
+#### Attested activity on `harness_address`
+
+<Status id="mission-control.approval-binding" />
+
+A resolved `harness_address` can also carry `state_epoch` and `incarnation`:
+the daemon's activity `state_epoch` and the session's activity incarnation,
+which are the values Mission Control shows for that conversation. They let
+Mission Control place an approval in the conversation it belongs to.
+
+- **Where they come from.** The daemon answers the executor's launch lookup
+  with an `activity` binding only when exactly one launch tag is live, the tag
+  names a bare Claude session id (an `id~N` second instance never attests), and
+  that session's activity row is owned by the pane's own process: its owner pid
+  is the pane, the owner is live at its recorded start time, and the row is not
+  ended. The owner's liveness is checked, not only `ended_at`, because a
+  stopped session can keep a NULL `ended_at`.
+- **Display only.** A malformed `activity` from the daemon reads as absent. It
+  never refuses the address, so it cannot affect address resolution or
+  handoff's successor check.
+- **Filled once.** The executor records the first attestation it sees for a
+  resolved address. If a later lookup attests a different one, the attestation
+  is cleared, never the address. A lookup without one keeps it.
+- **Reported whole.** `state_epoch` and `incarnation` appear together, only
+  when `state` is `resolved`. A pending or refused address, and a historical
+  generation, report neither.
+- **Journal.** `harness_addresses` gains `activity_epoch` and
+  `activity_incarnation`. An existing journal gains the columns in place and
+  keeps every row.
+- **Trust.** The attestation holds against honest same-UID processes only, as
+  every input to it is same-UID. It places a card for an honest user and
+  grants nothing: the `approval_ref` and the executor's generation fence carry
+  the authority.
+
+**Rollout.** Mission Control must read these fields before any executor emits
+them, so Mission Control upgrades first. The daemon and the executor then
+upgrade together.
+
 ### Handoff verification (`verify_handoff`)
 
 Handoff verification (`verify_handoff`), `bus.list_socket`, and

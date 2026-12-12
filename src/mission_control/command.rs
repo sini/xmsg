@@ -518,6 +518,9 @@ impl Commands {
     }
 
     pub(crate) fn observe_executor(&self, view: &mut ExecutorView) {
+        if let Some(hub) = self.send_view.get() {
+            hub.bind_executor(view);
+        }
         if let Some((commands, _)) = self.verbs(&view.node) {
             view.commands = if view.available == ExecutorAvailability::Ok {
                 commands
@@ -1901,6 +1904,29 @@ impl Issuer {
                         ];
                         if let Some(action) = &pending.action {
                             params.push(json!({"name":"action","value":action}));
+                        }
+                        // The binding of the frozen approval's row, only while that row still
+                        // shows this exact approval; otherwise none, and the client commits none.
+                        let binding = self.commands.executor_view.lock().ok().and_then(|views| {
+                            views
+                                .get(&target_node)?
+                                .sessions
+                                .iter()
+                                .find(|row| {
+                                    row.session_id == pending.approval.session_id
+                                        && row.generation == pending.approval.generation
+                                        && row
+                                            .attention
+                                            .pending_approval
+                                            .as_ref()
+                                            .and_then(|p| p.approval_ref.as_deref())
+                                            == Some(pending.approval.approval_id.as_str())
+                                })?
+                                .binding
+                                .clone()
+                        });
+                        if let Some(binding) = binding {
+                            params.push(json!({"name":"binding","value":binding}));
                         }
                         let frozen = FrozenDecide {
                             approval: pending.approval,
@@ -7110,6 +7136,99 @@ pub(super) mod tests {
             &json!({"subject":"ls","more":0})
         ));
         assert!(client_commits(&prepared, "appr-u5-1", &curl));
+    }
+
+    /// The client's binding check (`receiveExecutor`, M5): the echoed `binding` equals the
+    /// conversation the card was shown in; an absent echo never commits.
+    fn client_commits_bound(prepared: &Reply, approval_ref: &str, shown: &Value) -> bool {
+        let echoed = prepared.body["presentation"]["params"]
+            .as_array()
+            .and_then(|params| params.iter().find(|param| param["name"] == "binding"))
+            .map(|param| param["value"].clone());
+        client_commits(prepared, approval_ref, &Value::Null) && echoed.as_ref() == Some(shown)
+    }
+
+    /// C7b: prepare echoes the binding of the frozen approval's own row, and nothing when that
+    /// row is gone or shows another approval.
+    #[tokio::test]
+    async fn c7b_prepare_echoes_the_frozen_rows_binding_or_nothing() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_approval_channel("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let owner = owner.record;
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let binding = |incarnation: u64| {
+            json!({"endpoint":"0199cecf-0123-7000-8000-000000000123@laptop-a",
+                "state_epoch":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","incarnation":incarnation})
+        };
+        let row = |session: &str, generation: u64, approval_ref: &str, incarnation: u64| {
+            let now = crate::storage::now_epoch_secs();
+            json!({
+                "session_id":session,"generation":generation,"team_id":"t","harness":"claude",
+                "repo_identity":"r","base_revision":"a".repeat(40),"state":"awaiting_approval",
+                "ready":true,"address":null,"observed_at":now*1000,
+                "attention":{"state":"awaiting_approval","stop_reason":null,"not_supported":[],
+                    "refused_permissions":0,
+                    "pending_approval":{"tool_label":"execute","expires_at":exp,"approval_ref":approval_ref}},
+                "binding":binding(incarnation),
+            })
+        };
+        let set_view = |rows: Vec<Value>| {
+            let now = crate::storage::now_epoch_secs();
+            let view: ExecutorView = serde_json::from_value(json!({
+                "node":"laptop-a","delivery":"live","observed_at":now*1000,
+                "available":{"state":"ok"},"truncated":false,"templates":[],"sessions":rows,
+            }))
+            .unwrap();
+            issuer
+                .commands
+                .executor_view
+                .lock()
+                .unwrap()
+                .insert("laptop-a".into(), view);
+        };
+        let mut id = 7400_u128;
+        let mut prepare_now = || {
+            id += 1;
+            prepare(
+                &issuer,
+                &owner,
+                "ws",
+                decide_req(id, now_ms(), "laptop-a", "approve", exp),
+            )
+            .unwrap()
+        };
+        // Another (session_id, generation) showing the same approval_ref is listed first; the echo
+        // is the frozen row's own binding.
+        set_view(vec![
+            row("session-9", 4, "appr-u5-1", 9),
+            row("session-1", 1, "appr-u5-1", 3),
+        ]);
+        let prepared = prepare_now();
+        assert!(
+            client_commits_bound(&prepared, "appr-u5-1", &binding(3)),
+            "{}",
+            prepared.body["presentation"]
+        );
+        assert!(!client_commits_bound(&prepared, "appr-u5-1", &binding(9)));
+        // The frozen row now shows another approval: nothing echoed, nothing committed.
+        set_view(vec![row("session-1", 1, "appr-old", 3)]);
+        let prepared = prepare_now();
+        assert!(client_commits(&prepared, "appr-u5-1", &Value::Null));
+        assert!(
+            !client_commits_bound(&prepared, "appr-u5-1", &binding(3)),
+            "{}",
+            prepared.body["presentation"]
+        );
+        // The row is gone: nothing echoed.
+        set_view(vec![row("session-9", 4, "appr-u5-1", 9)]);
+        let prepared = prepare_now();
+        assert!(!client_commits_bound(&prepared, "appr-u5-1", &binding(3)));
+        assert!(!client_commits_bound(&prepared, "appr-u5-1", &binding(9)));
     }
 
     /// The prepared `decide` presentation, exactly: the browser preview's test fixture

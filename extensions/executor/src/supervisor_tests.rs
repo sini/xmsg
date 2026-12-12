@@ -10230,6 +10230,8 @@ fn claude_session_mcp_injects_server_and_launch_nonce() {
                 state: crate::protocol::HarnessAddressState::Pending,
                 address: None,
                 reason: None,
+                state_epoch: None,
+                incarnation: None,
             })
         );
 
