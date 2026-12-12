@@ -164,6 +164,8 @@
       {"tests": 6, "desc": "bounded newest-first harness transcript and legacy negotiation tests"},
       {"tests": 2, "desc": "collector persists every poll of a nine-node fleet, with and without a nested embedded leaf (L11)"},
       {"tests": 1, "desc": "hub list reports leaves that are not polling at once (L12)"},
+      {"tests": 1, "desc": "hook deadline respects measured connect-to-ack budget"},
+      {"tests": 4, "desc": "Claude early-ack activity attestation, post-ack reap survival, and forged-owner rejection tests", "platforms": ["linux"]},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
