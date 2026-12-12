@@ -730,8 +730,8 @@ async fn lookup_executor_launch(
 }
 
 /// The activity binding a launch lookup attests: the session's `state_epoch` and incarnation,
-/// only while its activity row is owned by the pane's own live process and not ended. Only a bare
-/// Claude session id is looked up; an `id~N` instance never attests.
+/// only while its activity row is owned by the pane's own live process on the current boot and not
+/// ended. Only a bare Claude session id is looked up; an `id~N` instance never attests.
 fn launch_activity(
     db: &rusqlite::Connection,
     proc_root: &Path,
@@ -741,9 +741,9 @@ fn launch_activity(
     if session_id.contains('~') {
         return None;
     }
-    let (state_epoch, incarnation, owner_pid, owner_started_at, ended_at) = db
+    let (state_epoch, incarnation, owner_pid, owner_started_at, owner_boot_id, ended_at) = db
         .query_row(
-            "SELECT m.state_epoch,a.incarnation,a.owner_pid,a.owner_started_at,a.ended_at
+            "SELECT m.state_epoch,a.incarnation,a.owner_pid,a.owner_started_at,a.owner_boot_id,a.ended_at
              FROM session_activity a JOIN session_activity_meta m ON m.singleton=1
              WHERE a.address=?1",
             [session_id],
@@ -753,14 +753,19 @@ fn launch_activity(
                     r.get::<_, i64>(1)?,
                     r.get::<_, Option<i64>>(2)?,
                     r.get::<_, Option<i64>>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<i64>>(5)?,
                 ))
             },
         )
         .ok()?;
-    // `ended_at` can stay NULL after the session stops, so the owner's liveness is load-bearing.
+    let current_boot = crate::process_identity::boot_id_for_proc_root(proc_root);
+    // `ended_at` can stay NULL after the session stops, so the owner's boot + liveness are load-bearing.
     let owned = owner_pid == Some(i64::from(pane_pid))
         && ended_at.is_none()
+        && current_boot
+            .zip(owner_boot_id)
+            .is_some_and(|(cur, row)| cur == row)
         && owner_pid.zip(owner_started_at).is_some_and(|(pid, start)| {
             u32::try_from(pid)
                 .is_ok_and(|pid| registry::is_pid_live_in(proc_root, pid, &start.to_string()))
@@ -4699,6 +4704,8 @@ mod tests {
         let sessions = dir.path().join("sessions");
         let proc_root = dir.path().join("proc");
         fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(proc_root.join("sys/kernel/random")).unwrap();
+        fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-1\n").unwrap();
         let mut state = test_app_state();
         state.sessions_dirs = vec![sessions.clone()];
         state.agy_config.proc_root = proc_root.clone();
@@ -4737,12 +4744,22 @@ mod tests {
             let db = state.db.lock().unwrap();
             crate::activity::store::ensure_meta(&db).unwrap().0
         };
-        let set_row = |owner_pid: u32, owner_started_at: i64, ended_at: Option<i64>| {
+        let set_row = |owner_pid: u32,
+                       owner_started_at: i64,
+                       owner_boot_id: Option<&str>,
+                       ended_at: Option<i64>| {
             let db = state.db.lock().unwrap();
             db.execute(
-                "INSERT OR REPLACE INTO session_activity(address,harness,incarnation,owner_pid,owner_started_at,state,open_correlations,changed_at,fresh_at,ended_at)
-                 VALUES(?1,'claude',?2,?3,?4,'idle','[]',1,1,?5)",
-                rusqlite::params![SESSION, owner_started_at, owner_pid, owner_started_at, ended_at],
+                "INSERT OR REPLACE INTO session_activity(address,harness,incarnation,owner_pid,owner_started_at,owner_boot_id,state,open_correlations,changed_at,fresh_at,ended_at)
+                 VALUES(?1,'claude',?2,?3,?4,?5,'idle','[]',1,1,?6)",
+                rusqlite::params![
+                    SESSION,
+                    owner_started_at,
+                    owner_pid,
+                    owner_started_at,
+                    owner_boot_id,
+                    ended_at
+                ],
             )
             .unwrap();
         };
@@ -4752,8 +4769,8 @@ mod tests {
         };
         let address = format!("{SESSION}@{}", state.node_name);
 
-        // One live tag, the activity row owned by the pane: attested.
-        set_row(5000, 201, None);
+        // One live tag, the activity row owned by the pane on the current boot: attested.
+        set_row(5000, 201, Some("boot-1"), None);
         let found = lookup(NONCE, 5000).await;
         assert_eq!(found["address"], address.as_str());
         assert_eq!(
@@ -4761,24 +4778,41 @@ mod tests {
             serde_json::json!({"state_epoch": epoch, "incarnation": 201}),
             "{found}"
         );
+        // Boot mismatch with identical live PID + start_time: address-only fallback, no activity.
+        set_row(5000, 201, Some("boot-0"), None);
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert!(found.get("activity").is_none(), "{found}");
+        // Pre-boot row (NULL owner_boot_id): address-only fallback, no activity.
+        set_row(5000, 201, None, None);
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert!(found.get("activity").is_none(), "{found}");
+        // Boot cannot be verified (boot_id absent): address-only fallback, no activity.
+        set_row(5000, 201, Some("boot-1"), None);
+        fs::remove_file(proc_root.join("sys/kernel/random/boot_id")).unwrap();
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert!(found.get("activity").is_none(), "{found}");
+        fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-1\n").unwrap();
         // Owned by a live process other than the pane: none.
-        set_row(6000, 301, None);
+        set_row(6000, 301, Some("boot-1"), None);
         let found = lookup(NONCE, 5000).await;
         assert_eq!(found["address"], address.as_str());
         assert!(found.get("activity").is_none(), "{found}");
         // Ended, with a live matching owner: none.
-        set_row(5000, 201, Some(5));
+        set_row(5000, 201, Some("boot-1"), Some(5));
         let found = lookup(NONCE, 5000).await;
         assert_eq!(found["address"], address.as_str());
         assert!(found.get("activity").is_none(), "{found}");
         // A dead owner whose `ended_at` stayed NULL (an earlier process under the pane's pid):
         // none. The stop does not record `ended_at`, so liveness is what refuses it.
-        set_row(5000, 150, None);
+        set_row(5000, 150, Some("boot-1"), None);
         let found = lookup(NONCE, 5000).await;
         assert_eq!(found["address"], address.as_str());
         assert!(found.get("activity").is_none(), "{found}");
         // An `~N` tag never attests, even with an activity row its own live process owns.
-        set_row(7000, 401, None);
+        set_row(7000, 401, Some("boot-1"), None);
         let found = lookup(FORK_NONCE, 7000).await;
         assert_eq!(
             found["address"],
@@ -4786,7 +4820,7 @@ mod tests {
         );
         assert!(found.get("activity").is_none(), "{found}");
         // Two live tags for one pane: no address and no activity.
-        set_row(5000, 201, None);
+        set_row(5000, 201, Some("boot-1"), None);
         let agy = "0199cecf-5000-7000-8000-00000000a9a9";
         let info = crate::agy::AgySessionInfo::new(agy.into(), 5000, "201".into(), None);
         record_executor_launch(&state, Some(NONCE), agy, "agy", &info.reg);

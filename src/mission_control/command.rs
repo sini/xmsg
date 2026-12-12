@@ -517,6 +517,12 @@ impl Commands {
             })
     }
 
+    pub(super) fn bind_executor_view(&self, view: &mut ExecutorView) {
+        if let Some(hub) = self.send_view.get() {
+            hub.bind_executor(view);
+        }
+    }
+
     pub(crate) fn observe_executor(&self, view: &mut ExecutorView) {
         if let Some(hub) = self.send_view.get() {
             hub.bind_executor(view);
@@ -1906,24 +1912,27 @@ impl Issuer {
                             params.push(json!({"name":"action","value":action}));
                         }
                         // The binding of the frozen approval's row, only while that row still
-                        // shows this exact approval; otherwise none, and the client commits none.
+                        // shows this exact approval and the node record still matches; otherwise
+                        // none, and the client commits none.
                         let binding = self.commands.executor_view.lock().ok().and_then(|views| {
-                            views
-                                .get(&target_node)?
-                                .sessions
-                                .iter()
-                                .find(|row| {
-                                    row.session_id == pending.approval.session_id
-                                        && row.generation == pending.approval.generation
-                                        && row
-                                            .attention
-                                            .pending_approval
-                                            .as_ref()
-                                            .and_then(|p| p.approval_ref.as_deref())
-                                            == Some(pending.approval.approval_id.as_str())
-                                })?
-                                .binding
-                                .clone()
+                            let row = views.get(&target_node)?.sessions.iter().find(|row| {
+                                row.session_id == pending.approval.session_id
+                                    && row.generation == pending.approval.generation
+                                    && row
+                                        .attention
+                                        .pending_approval
+                                        .as_ref()
+                                        .and_then(|p| p.approval_ref.as_deref())
+                                        == Some(pending.approval.approval_id.as_str())
+                            })?;
+                            let cached = row.binding.as_ref()?;
+                            if let Some(hub) = self.commands.send_view.get() {
+                                let current = hub
+                                    .executor_binding(&target_node, row.harness_address.as_ref());
+                                (current.as_ref() == Some(cached)).then(|| cached.clone())
+                            } else {
+                                Some(cached.clone())
+                            }
                         });
                         if let Some(binding) = binding {
                             params.push(json!({"name":"binding","value":binding}));
@@ -7229,6 +7238,104 @@ pub(super) mod tests {
         let prepared = prepare_now();
         assert!(!client_commits_bound(&prepared, "appr-u5-1", &binding(3)));
         assert!(!client_commits_bound(&prepared, "appr-u5-1", &binding(9)));
+    }
+
+    /// C7b (stale-node arm): replacing only the node record in ReadHub while the executor row and
+    /// approval reference remain fixed drops the cached binding from both projection and prepare.
+    #[tokio::test]
+    async fn c7b_prepare_and_projection_drop_binding_on_node_replacement() {
+        const EP_ID: &str = "0199cecf-0123-7000-8000-000000000123";
+        const EPOCH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let address = format!("{EP_ID}@laptop-a");
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_approval_channel("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let hub = Arc::new(
+            super::super::upstream::ReadHub::new(&super::super::limits::ReadLimits::default())
+                .unwrap(),
+        );
+        issuer.commands.set_send_view(Arc::clone(&hub));
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let owner = owner.record;
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        let make_node = |incarnation: u64| -> super::super::protocol::Node {
+            serde_json::from_value(json!({
+                "node":"laptop-a","status":"healthy","delivery":"live","history_hidden":false,
+                "endpoints":[{
+                    "descriptor":{"id":address,"node":"laptop-a","kind":"instance","harness":"claude",
+                        "state":"registered"},
+                    "activity":{"state":"idle","state_epoch":EPOCH,"incarnation":incarnation,
+                        "revision":1,"changed_at":1,"fresh_at":1},
+                    "activity_stale":false
+                }],
+                "endpoints_truncated":false,"exchanges":[],"source_gaps":[]
+            }))
+            .unwrap()
+        };
+        hub.apply_node(make_node(3), 1);
+
+        let now = crate::storage::now_epoch_secs();
+        let mut view: ExecutorView = serde_json::from_value(json!({
+            "node":"laptop-a","delivery":"live","observed_at":now*1000,
+            "available":{"state":"ok"},"truncated":false,"templates":[],
+            "sessions":[{
+                "session_id":"session-1","generation":1,"team_id":"t","harness":"claude",
+                "repo_identity":"r","base_revision":"a".repeat(40),"state":"awaiting_approval",
+                "ready":true,"address":null,"observed_at":now*1000,
+                "attention":{"state":"awaiting_approval","stop_reason":null,"not_supported":[],
+                    "refused_permissions":0,
+                    "pending_approval":{"tool_label":"execute","expires_at":exp,"approval_ref":"appr-u5-1"}},
+            }]
+        }))
+        .unwrap();
+        view.sessions[0].harness_address = Some(
+            serde_json::from_value(json!({
+                "state":"resolved","address":address,"state_epoch":EPOCH,"incarnation":3
+            }))
+            .unwrap(),
+        );
+        issuer.commands.observe_executor(&mut view);
+        let expected_binding = json!({"endpoint":address,"state_epoch":EPOCH,"incarnation":3});
+        assert!(view.sessions[0].binding.is_some());
+
+        let prepared = prepare(
+            &issuer,
+            &owner,
+            "ws",
+            decide_req(7501, now_ms(), "laptop-a", "approve", exp),
+        )
+        .unwrap();
+        assert!(client_commits_bound(
+            &prepared,
+            "appr-u5-1",
+            &expected_binding
+        ));
+
+        // Replace ONLY the node record (incarnation 3 -> 4); executor row & approval_ref stay fixed.
+        hub.apply_node(make_node(4), 2);
+
+        let mut projected = view.clone();
+        super::super::transport::project_executor_view(&issuer, &owner, &mut projected);
+        assert!(
+            projected.sessions[0].binding.is_none(),
+            "projection must drop stale binding after node replacement"
+        );
+        let prepared = prepare(
+            &issuer,
+            &owner,
+            "ws",
+            decide_req(7502, now_ms(), "laptop-a", "approve", exp),
+        )
+        .unwrap();
+        assert!(
+            !client_commits_bound(&prepared, "appr-u5-1", &expected_binding),
+            "prepare must not echo stale binding after node replacement: {}",
+            prepared.body["presentation"]
+        );
     }
 
     /// The prepared `decide` presentation, exactly: the browser preview's test fixture

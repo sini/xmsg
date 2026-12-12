@@ -3430,13 +3430,17 @@ mod tests {
         assert!(!sweep(&mut r, None));
         assert_eq!(r.resolution, resolved(a.clone()));
         // Some(a) -> Some(b): cleared, written, and the address stays resolved.
-        assert!(sweep(&mut r, b));
+        assert!(sweep(&mut r, b.clone()));
         assert_eq!(r.resolution, resolved(None));
         assert_eq!(r.record_fields().activity, None);
         assert_eq!(
             r.record_fields().state,
             crate::protocol::HarnessAddressState::Resolved
         );
+        // Second sweep with the same owner after clear: refills with the new attestation.
+        assert!(sweep(&mut r, b.clone()));
+        assert_eq!(r.resolution, resolved(b));
+        assert_eq!(r.record_fields().activity, Some(("epoch-b", 7)));
     }
 
     #[cfg(target_os = "linux")]
@@ -3808,6 +3812,40 @@ mod tests {
             "a historical generation reports nothing"
         );
         assert_eq!(driven.successor.as_deref(), Some(address));
+    }
+
+    /// C3: a non-resolved (`pending` or `refused`) harness_addresses row with populated
+    /// `activity_epoch` and `activity_incarnation` must emit neither field in `HarnessAddressReport`.
+    #[test]
+    fn c3_non_resolved_harness_address_drops_populated_attestation_pair() {
+        let f = idle_fixture(65537);
+        let session = runtime_session(&f.service, &f.configuration.paths.journal, f.driver);
+        for state in ["pending", "refused"] {
+            session
+                .journal
+                .db
+                .execute(
+                    "INSERT OR REPLACE INTO harness_addresses(session_id,generation,state,address,reason,activity_epoch,activity_incarnation)
+                     VALUES(?1,?2,?3,'ep@node',NULL,'0123456789abcdef0123456789abcdef',42)",
+                    rusqlite::params![
+                        session.binding.identity.session_id,
+                        session.binding.identity.generation as i64,
+                        state
+                    ],
+                )
+                .unwrap();
+            let (report, _) = crate::execution::journal_reports(
+                &session.journal.db,
+                &crate::protocol::Target::Session {
+                    session_id: session.binding.identity.session_id.clone(),
+                },
+                10,
+            )
+            .unwrap();
+            let ha = report.harness_address.expect("harness_address present");
+            assert_eq!(ha.state_epoch, None, "{state} must not emit state_epoch");
+            assert_eq!(ha.incarnation, None, "{state} must not emit incarnation");
+        }
     }
 
     /// C1m: a malformed `activity` from the daemon is absent, never an error: the address still

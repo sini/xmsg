@@ -138,6 +138,7 @@ pub(super) fn executor_binding(
     let address = harness.address.as_ref()?;
     let state_epoch = harness.state_epoch.clone()?;
     let incarnation = harness.incarnation?;
+    // Equivalent control to `resolve`'s `@node` check: fail early before looking up the node.
     if address.rsplit_once('@').map(|(_, at)| at) != Some(view_node) {
         return None;
     }
@@ -411,6 +412,44 @@ mod tests {
         assert_eq!(bind(mirror("resolved", &x1, Some(EPOCH), Some(4))), None);
         assert_eq!(
             bind(mirror("resolved", &x1, Some(&"f".repeat(32)), Some(3))),
+            None
+        );
+        // Non-Claude harness, `~N` fork, or stale node on the same node: no binding.
+        let non_claude = std::collections::BTreeMap::from([(
+            "n1".to_owned(),
+            std::sync::Arc::new(node(vec![endpoint(&x1, Harness::Codex)])),
+        )]);
+        assert_eq!(
+            executor_binding(
+                &non_claude,
+                "n1",
+                Some(&mirror("resolved", &x1, Some(EPOCH), Some(3)))
+            ),
+            None
+        );
+        let fork_id = format!("{ID}~2@n1");
+        let with_fork = std::collections::BTreeMap::from([(
+            "n1".to_owned(),
+            std::sync::Arc::new(node(vec![endpoint(&fork_id, Harness::Claude)])),
+        )]);
+        assert_eq!(
+            executor_binding(
+                &with_fork,
+                "n1",
+                Some(&mirror("resolved", &fork_id, Some(EPOCH), Some(3)))
+            ),
+            None
+        );
+        let mut stale_node = node(vec![endpoint(&x1, Harness::Claude)]);
+        stale_node.status = Status::Stale;
+        let stale_nodes =
+            std::collections::BTreeMap::from([("n1".to_owned(), std::sync::Arc::new(stale_node))]);
+        assert_eq!(
+            executor_binding(
+                &stale_nodes,
+                "n1",
+                Some(&mirror("resolved", &x1, Some(EPOCH), Some(3)))
+            ),
             None
         );
         assert_eq!(

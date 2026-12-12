@@ -447,6 +447,7 @@ pub(crate) const SCHEMA_N: &str = r#"
             revision INTEGER NOT NULL DEFAULT 0,
             owner_pid INTEGER,
             owner_started_at INTEGER,
+            owner_boot_id TEXT,
             state TEXT NOT NULL,
             block TEXT,
             reason TEXT,
@@ -603,6 +604,14 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         )?;
         if !has_end_pos {
             conn.execute_batch("ALTER TABLE public_generations ADD COLUMN end_position INTEGER")?;
+        }
+        let has_activity_boot: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('session_activity') WHERE name = 'owner_boot_id'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_activity_boot {
+            conn.execute_batch("ALTER TABLE session_activity ADD COLUMN owner_boot_id TEXT")?;
         }
         for (col, ddl) in [
             ("last_active", "INTEGER NOT NULL DEFAULT 0"),
