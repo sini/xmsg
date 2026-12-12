@@ -185,19 +185,35 @@ type Item =
   | { kind: "fold"; scope: Scope; key: string; rows: { row: ChannelMessageRow; why: string }[] }
   | { kind: "section"; scope: Scope; key: string; label: string };
 
-/** Rows with text stay in the reading stream; each run of rows without text folds into one line. */
+/** Rows with text stay in the reading stream; each settled run of rows without text folds into one line.
+ * Pending rows hold their slot until every row in the run settles, so a late read never splits a fold. */
 export function readingItems(rows: ChannelMessageRow[], texts: RowText[], scope: Scope): Item[] {
   const items: Item[] = [];
+  let run: { row: ChannelMessageRow; text: RowText }[] = [];
+  const flush = () => {
+    if (run.length === 0) return;
+    if (run.some((r) => r.text.kind === "pending")) {
+      for (const r of run) items.push({ kind: "msg", scope, row: r.row, text: r.text });
+    } else {
+      items.push({
+        kind: "fold",
+        scope,
+        key: `fold:${scope}:${run[0].row.key}`,
+        rows: run.map((r) => ({ row: r.row, why: (r.text as Extract<RowText, { kind: "none" }>).why })),
+      });
+    }
+    run = [];
+  };
   rows.forEach((row, i) => {
     const text = texts[i];
-    if (text.kind !== "none") {
+    if (text.kind === "text") {
+      flush();
       items.push({ kind: "msg", scope, row, text });
-      return;
+    } else {
+      run.push({ row, text });
     }
-    const last = items[items.length - 1];
-    if (last?.kind === "fold") last.rows.push({ row, why: text.why });
-    else items.push({ kind: "fold", scope, key: `fold:${scope}:${row.key}`, rows: [{ row, why: text.why }] });
   });
+  flush();
   return items;
 }
 
