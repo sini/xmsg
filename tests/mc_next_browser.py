@@ -1063,7 +1063,7 @@ def cell_return_exact_delayed(run):
     try:
         stream = page.locator("[data-stream]")
         target = page.locator(".mc-text").filter(has_text=send_text(4))
-        target.scroll_into_view_if_needed()
+        target.evaluate("el => el.scrollIntoView({ block: 'center' })")
         wait_quiet(page, 600)
         probe = """el => { const top = el.getBoundingClientRect().top;
             const r = [...el.querySelectorAll('[data-item]')].find(x => x.getBoundingClientRect().bottom > top);
