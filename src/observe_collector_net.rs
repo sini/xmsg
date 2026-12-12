@@ -507,8 +507,6 @@ impl HarnessLiveConnection {
     }
 }
 
-}
-
 pub(crate) enum StreamUpdate {
     Page(crate::observe_collector_decode::DecodedPage, bool),
     Heartbeat(crate::observe_collector_store::Cursor),
