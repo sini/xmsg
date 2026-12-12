@@ -446,6 +446,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		],
 		note: 'Owner collector cache, 15 s freshness window, coverage summary, read-only browser view, and ConflictingAuth refusal when auth is set alongside mission_control.',
 	},
+	'fleet-observer.recipient-message-bodies': {
+		id: 'fleet-observer.recipient-message-bodies',
+		title: 'Opt-in recipient message copies',
+		owner: 'sini',
+		evidence: [],
+		plannedSince: '2026-12-12',
+		note: 'Upgrade the collector before explicitly enabling inbound capture on any receiver.',
+	},
 	'fleet-observer.reverse-relay': {
 		id: 'fleet-observer.reverse-relay',
 		title: 'Reverse observation through an owner-administered hub',
