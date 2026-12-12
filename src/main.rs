@@ -1219,6 +1219,7 @@ fn send_agy_registration(
     ls_addr: &str,
     csrf_token: &str,
     label: &str,
+    refresh_locator: bool,
 ) -> Result<AgyRegisterAttempt, Box<dyn std::error::Error>> {
     let my_uid = xmsg::agent::current_uid();
     if let Some(parent) = sock_path.parent() {
@@ -1238,6 +1239,7 @@ fn send_agy_registration(
         "csrf_token": csrf_token,
         "label": label,
         "env": xmsg::locator::own_environment(),
+        "refresh_locator": refresh_locator,
     });
 
     writeln!(stream, "{payload}")?;
@@ -1314,7 +1316,14 @@ fn run_register_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Err
             None => xmsg::agent::default_register_sock_path()?,
         };
 
-        send_agy_registration(&sock_path, &conv_id, &ls_addr, &csrf_token, &args.label)
+        send_agy_registration(
+            &sock_path,
+            &conv_id,
+            &ls_addr,
+            &csrf_token,
+            &args.label,
+            false,
+        )
     })();
 
     match result {
@@ -1337,6 +1346,7 @@ fn run_register_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Err
 #[derive(Debug, Clone, Default)]
 pub struct SessionCheckResult {
     pub has_credentials: bool,
+    pub needs_locator_env: bool,
     pub watching: bool,
     pub stand_down: bool,
     pub refusal_detail: Option<String>,
@@ -1374,6 +1384,7 @@ fn check_session_has_credentials(
                             .to_string();
                         return Ok(SessionCheckResult {
                             has_credentials: false,
+                            needs_locator_env: false,
                             watching: false,
                             stand_down: false,
                             refusal_detail: Some(detail),
@@ -1392,6 +1403,10 @@ fn check_session_has_credentials(
                         .unwrap_or(false);
                     return Ok(SessionCheckResult {
                         has_credentials: has_creds,
+                        needs_locator_env: v
+                            .get("needs_locator_env")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false),
                         watching,
                         stand_down,
                         refusal_detail: None,
@@ -1412,6 +1427,7 @@ fn check_session_has_credentials(
                         if let Some(reg) = val.get("registered").and_then(|r| r.as_bool()) {
                             return Ok(SessionCheckResult {
                                 has_credentials: reg,
+                                needs_locator_env: false,
                                 watching: false,
                                 stand_down: false,
                                 refusal_detail: None,
@@ -1433,6 +1449,7 @@ fn check_session_has_credentials(
         if let Some(reg) = val.get("registered").and_then(|r| r.as_bool()) {
             return Ok(SessionCheckResult {
                 has_credentials: reg,
+                needs_locator_env: false,
                 watching: false,
                 stand_down: false,
                 refusal_detail: None,
@@ -1686,11 +1703,15 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
     };
 
     let check = check_session_has_credentials(&sock_path, &conv_id, &args.url, &args.label);
-    if let Ok(ref res) = check {
-        if res.has_credentials {
-            println!("{{}}");
-            return Ok(());
-        }
+    let refresh_locator = check
+        .as_ref()
+        .is_ok_and(|res| res.has_credentials && res.needs_locator_env);
+    if check
+        .as_ref()
+        .is_ok_and(|res| res.has_credentials && !res.needs_locator_env)
+    {
+        println!("{{}}");
+        return Ok(());
     }
 
     let ls_addr = std::env::var("ANTIGRAVITY_LS_ADDRESS")
@@ -1700,7 +1721,14 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
         .ok()
         .filter(|v| !v.is_empty());
     if let (Some(ls_addr), Some(csrf_token)) = (ls_addr, csrf_token) {
-        match send_agy_registration(&sock_path, &conv_id, &ls_addr, &csrf_token, &args.label) {
+        match send_agy_registration(
+            &sock_path,
+            &conv_id,
+            &ls_addr,
+            &csrf_token,
+            &args.label,
+            refresh_locator,
+        ) {
             Ok(AgyRegisterAttempt::Ok) => {
                 println!("{{}}");
                 return Ok(());
