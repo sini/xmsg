@@ -1077,6 +1077,12 @@ async fn test_oracle_14_a_resolved_dial_out_send_takes_replies_from_the_id_only(
     };
     let (pin, port) = (ca_a.pin.as_str(), a.fed_port);
 
+    let (status, _) = hop_client::request(&w, pin, port, "GET", "/fed/v2/inbox?wait=0", None).await;
+    assert_eq!(
+        status, 200,
+        "the leaf must poll before the hub asks it to list"
+    );
+
     let sender = a.clone();
     let sent = tokio::spawn(async move { http_send(&sender, X, "for x").await });
     answer_list_listing_x(&w, pin, port).await;
