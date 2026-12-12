@@ -107,6 +107,7 @@ pub mod pi;
 pub mod plugin;
 #[cfg(feature = "daemon")]
 pub mod process;
+#[cfg(feature = "daemon")]
 pub mod recipient_body;
 #[cfg(feature = "daemon")]
 mod recipient_snapshot;

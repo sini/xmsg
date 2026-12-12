@@ -1584,6 +1584,9 @@ For an authorized session, Mission Control can fetch a labeled **recipient copy*
 from the receiving node, even if the sender's node grants no observation access.
 The existing session-text entitlement and the receiver's peer scope both apply.
 The receiving node audits the read. Relays and the collector do not store copies.
+If the recipient stops reporting or its session changes, Mission Control discards
+the old copy. An independently available sender can still answer its normal
+authorized read.
 
 Upgrade the collector before enabling inbound capture on a node so it can decode
 the new receipt metadata. The inbound option is separate from sender capture and

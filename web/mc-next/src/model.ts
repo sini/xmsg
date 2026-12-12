@@ -4,7 +4,7 @@
  * [node, endpoint id, generation], and everything kept for the reader (scroll, selection, draft)
  * is keyed on exactly that.
  */
-import { bodyTextKey, exactReplyKey, recipientCopy, transcriptKey } from "../../mc-roster/src/projection.ts";
+import { bodyTextKey, exactReplyKey, selectReceiptBody, transcriptKey } from "../../mc-roster/src/projection.ts";
 import type { ChannelMessageRow, RosterStore } from "../../mc-roster/src/projection.ts";
 import type { EndpointEntry, ExecutorPendingAction, ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
 import { listAgents } from "../../mc-roster/src/conversations.ts";
@@ -195,9 +195,12 @@ export function rowText(store: RosterStore, row: ChannelMessageRow, access: Acce
     return { kind: "none", why: "reply text purged or not retained at its node" };
   }
   if (!access.body) return { kind: "none", why: "this sign-in has no message_body grant" };
-  const receipt = recipientCopy(store, row, selectedRecipient);
-  if (receipt === null) return { kind: "none", why: "the recipient’s session changed" };
-  const node = receipt?.recipient.split("@").at(-1) ?? nodeOfAddress(store, row.from) ??
+  const source = selectReceiptBody(store, row, selectedRecipient);
+  if (source?.kind === "unavailable" || source?.kind === "replaced") {
+    return { kind: "none", why: source.kind === "replaced" ? "the recipient’s session changed" : "the recipient copy is unavailable" };
+  }
+  const receipt = source?.kind === "recipient" ? source.receipt : undefined;
+  const node = source?.node ?? nodeOfAddress(store, row.from) ??
     row.stages.find((s) => s.kind === "message_recorded")?.node ?? row.stages[0]?.node;
   if (!node) return { kind: "none", why: "no node reported this message" };
   const b = store.messageBodies.get(bodyTextKey(node, row.message_id, receipt));
