@@ -37,7 +37,9 @@ export function nodeIsStale(store: RosterStore, node: NodeView): boolean {
   return node.status === "stale" || store.isNodeUnreachable(node.node);
 }
 
-export function endpointStatus(entry: EndpointEntry, node: NodeView, nodeStale: boolean): StatusReading {
+export const STALE_WORKING_SECS = 30 * 60;
+
+export function endpointStatus(entry: EndpointEntry, node: NodeView, nodeStale: boolean, nowSecs?: number): StatusReading {
   const act = entry.activity;
   const verifiedAt = act ? act.fresh_at * 1000 : undefined;
   if (entry.descriptor.state === "released") return { status: "offline", label: "ended", verifiedAt, detail: "session ended" };
@@ -55,6 +57,9 @@ export function endpointStatus(entry: EndpointEntry, node: NodeView, nodeStale: 
     return { status: "needs_human", label: act.block === "input" ? "needs input" : "needs permission", verifiedAt };
   }
   if (act.state === "working") {
+    if (nowSecs !== undefined && nowSecs - act.fresh_at >= STALE_WORKING_SECS) {
+      return { status: "unknown", label: "unknown", verifiedAt, detail: "activity report aged out" };
+    }
     return act.reason === "background"
       ? { status: "background", label: STATUS_TEXT.background, verifiedAt }
       : { status: "running", label: "running", verifiedAt };
@@ -190,7 +195,7 @@ export function sessionSignal(store: RosterStore): Signal & { counts: Record<Ses
     const stale = nodeIsStale(store, node);
     for (const entry of node.endpoints) {
       if (entry.descriptor.kind === "service") continue;
-      const reading = endpointStatus(entry, node, stale);
+      const reading = endpointStatus(entry, node, stale, store.nowServerMs(Date.now()) / 1000);
       counts[reading.status]++;
       if (reading.status === "unknown" || (reading.status === "offline" && reading.label !== "ended")) notReporting++;
     }

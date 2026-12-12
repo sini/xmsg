@@ -1083,6 +1083,37 @@ def cell_return_exact_delayed(run):
         context.close()
 
 
+def cell_stuck_running_decays(run):
+    """A working session whose fresh_at aged past the bounded window decays to unknown (not green)."""
+    run.fx.activity[BUILD] = act("working", NOW - 1900)
+    context, page = open_lead(run)
+    try:
+        row = page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}']")
+        expect(row).to_be_visible()
+        expect(row.locator(".mc-dot-unknown")).to_have_count(1)
+        expect(row.locator(".mc-dot-running, .mc-dot-background")).to_have_count(0)
+        row.click()
+        expect(page.locator("[data-session-status]")).to_have_attribute("data-session-status", "unknown")
+    finally:
+        context.close()
+
+
+def cell_periodic_running_stays_green(run):
+    """A genuinely running session stays green under periodic activity updates within the window."""
+    run.fx.activity[BUILD] = act("working", NOW - 1850, rev=1)
+    context, page = open_lead(run)
+    try:
+        row = page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD)}']")
+        expect(row).to_be_visible()
+        expect(row.locator(".mc-dot-unknown")).to_have_count(1)
+        run.fx.push_event(BOX, "activity_changed", from_ep=BUILD, activity=act("working", NOW - 10, rev=2))
+        expect(row.locator(".mc-dot-running")).to_have_count(1, timeout=5000)
+        row.click()
+        expect(page.locator("[data-session-status]")).to_have_attribute("data-session-status", "running")
+    finally:
+        context.close()
+
+
 def cell_draft_tab_only(run):
     """Draft text lives in the tab: it survives a switch, never reaches localStorage, and a new tab has none."""
     seed = run.page()
@@ -2479,6 +2510,8 @@ CELLS = {
     "replacement": cell_replacement,
     "return-exact": cell_return_exact,
     "return-exact-delayed": cell_return_exact_delayed,
+    "stuck-running-decays": cell_stuck_running_decays,
+    "periodic-running-stays-green": cell_periodic_running_stays_green,
     "draft-tab-only": cell_draft_tab_only,
     "authority-first": cell_authority_first,
     "same-address-replacement": cell_same_address_replacement,
@@ -2620,6 +2653,12 @@ MUTANTS = [
      "  private onReaderInput = () => { this.restoring = false; };"),
     ("lost-contact-hidden", "lost-contact", "app.tsx",
  "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),
+    ("stale-running-stays-green", "stuck-running-decays", "../../mc-roster/src/status.ts",
+     "    if (nowSecs !== undefined && nowSecs - act.fresh_at >= STALE_WORKING_SECS) {",
+     "    if (false && nowSecs !== undefined && nowSecs - act.fresh_at >= STALE_WORKING_SECS) {"),
+    ("working-always-decays", "periodic-running-stays-green", "../../mc-roster/src/status.ts",
+     "    if (nowSecs !== undefined && nowSecs - act.fresh_at >= STALE_WORKING_SECS) {",
+     "    if (true) {"),
     ("unavailable-as-empty", "empty-vs-unavailable", "app.tsx",
      "  else if (rows.length === 0) state =", "  else if (withText === 0) state ="),
     # the picker, the empty and fold states, the transcript
