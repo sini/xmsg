@@ -133,9 +133,8 @@ pub(crate) trait TranscriptFetcher: Send + Sync {
 
 pub(super) fn fetch_code(err: crate::observe_collector_net::Error) -> super::request::Code {
     match err {
-        crate::observe_collector_net::Error::Configuration => {
-            super::request::Code::NotFoundOrDenied
-        }
+        crate::observe_collector_net::Error::Configuration
+        | crate::observe_collector_net::Error::Denied => super::request::Code::NotFoundOrDenied,
         crate::observe_collector_net::Error::Unsupported
         | crate::observe_collector_net::Error::EndpointNotFound => {
             super::request::Code::Unsupported
@@ -143,6 +142,16 @@ pub(super) fn fetch_code(err: crate::observe_collector_net::Error) -> super::req
         crate::observe_collector_net::Error::RateLimited(_)
         | crate::observe_collector_net::Error::Pending => super::request::Code::RateLimited,
         _ => super::request::Code::Unavailable,
+    }
+}
+
+fn single_text_code(error: crate::observe_collector_net::Error) -> super::request::Code {
+    match error {
+        crate::observe_collector_net::Error::EndpointNotFound
+        | crate::observe_collector_net::Error::Unsupported => {
+            super::request::Code::NotFoundOrDenied
+        }
+        other => fetch_code(other),
     }
 }
 
@@ -543,7 +552,7 @@ impl ReadHub {
         self.transcript_fetcher_for(grants, node, masked)?
             .fetch_replies(node, message_id, after)
             .await
-            .map_err(fetch_code)
+            .map_err(single_text_code)
     }
 
     pub(super) async fn fetch_public_transcript(
@@ -603,7 +612,7 @@ impl ReadHub {
         self.transcript_fetcher_for(grants, node, masked)?
             .fetch_message_body(node, message_id)
             .await
-            .map_err(fetch_code)
+            .map_err(single_text_code)
     }
 
     pub(super) fn transcript_fetcher_for(

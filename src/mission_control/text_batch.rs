@@ -236,7 +236,8 @@ async fn read_origin(
                     TextStatus::Ok if item.seq.is_some() => Ok(json!(result.reply)),
                     TextStatus::Ok => Ok(json!(result.body)),
                     TextStatus::Deferred => Err(Code::Deferred),
-                    TextStatus::Denied | TextStatus::Unavailable => Err(Code::Unavailable),
+                    TextStatus::Denied => Err(Code::NotFoundOrDenied),
+                    TextStatus::Unavailable => Err(Code::Unavailable),
                 };
                 (item, outcome)
             })

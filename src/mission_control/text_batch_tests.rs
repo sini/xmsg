@@ -441,15 +441,26 @@ async fn node_rate_limit_stays_rate_limited_for_batch_and_legacy_reads() {
         rows.iter().all(|row| row["code"] == "rate_limited"),
         "{rows:?}"
     );
-    for (id, kind) in [(3, "message_body"), (4, "transcript")] {
-        send(
-            &mut socket,
-            json!({"v":1,"type":kind,"id":id,"node":node,"message_id":"m-legacy"}),
-        )
-        .await;
-        let frame = next(&mut socket).await;
-        assert_eq!(frame["re"], id, "{frame}");
-        assert_eq!(frame["code"], "rate_limited", "{frame}");
+    for (round, (status, expected)) in [
+        ("429 Too Many Requests", "rate_limited"),
+        ("403 Forbidden", "not_found_or_denied"),
+        ("404 Not Found", "not_found_or_denied"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        live.set_response(status, "", &[]);
+        for (offset, kind) in ["message_body", "transcript"].into_iter().enumerate() {
+            let id = 3 + round * 2 + offset;
+            send(
+                &mut socket,
+                json!({"v":1,"type":kind,"id":id,"node":node,"message_id":"m-legacy"}),
+            )
+            .await;
+            let frame = next(&mut socket).await;
+            assert_eq!(frame["re"], id, "{frame}");
+            assert_eq!(frame["code"], expected, "{status}: {frame}");
+        }
     }
 }
 
