@@ -36,6 +36,7 @@ enum Action {
     },
     List,
     Revoke {
+        #[arg(allow_hyphen_values = true)]
         record_id: String,
     },
     Rebind {
@@ -60,14 +61,20 @@ enum Action {
 enum CommunityAction {
     /// Tombstone the exact `(provider, iss, sub)` and end its records with 4403.
     Revoke {
+        #[arg(allow_hyphen_values = true)]
         provider: String,
+        #[arg(allow_hyphen_values = true)]
         issuer: String,
+        #[arg(allow_hyphen_values = true)]
         subject: String,
     },
     /// Remove the exact tombstone; the identity may sign in again.
     Restore {
+        #[arg(allow_hyphen_values = true)]
         provider: String,
+        #[arg(allow_hyphen_values = true)]
         issuer: String,
+        #[arg(allow_hyphen_values = true)]
         subject: String,
     },
 }
@@ -900,5 +907,45 @@ mod tests {
         assert!(matches!(reply, Reply::Done {}));
         let restarted = Authority::open(directory.path(), config).unwrap();
         assert!(restarted.admit(&browser.handle, Carrier::Cookie).is_err());
+    }
+
+    #[test]
+    fn revoke_accepts_leading_hyphen_record_id() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            args: Args,
+        }
+        let dash_id = "-T4LRTdJV0Fgpfn_rX9zcH8sgK4jGeOjm8IucnLK8_0";
+        let parsed = Cli::try_parse_from(["admin", "--state-dir", "/tmp/s", "revoke", dash_id])
+            .expect("leading-hyphen record_id must parse");
+        assert!(matches!(
+            parsed.args.action,
+            Action::Revoke { ref record_id } if record_id == dash_id
+        ));
+
+        let dash_sub = "-community-subject-id";
+        for action in ["revoke", "restore"] {
+            let parsed = Cli::try_parse_from([
+                "admin",
+                "--state-dir",
+                "/tmp/s",
+                "community",
+                action,
+                "prov",
+                "https://iss.example",
+                dash_sub,
+            ])
+            .expect("leading-hyphen community subject must parse");
+            match parsed.args.action {
+                Action::Community {
+                    action:
+                        CommunityAction::Revoke { subject, .. }
+                        | CommunityAction::Restore { subject, .. },
+                } => assert_eq!(subject, dash_sub),
+                other => panic!("unexpected action: {other:?}"),
+            }
+        }
     }
 }
