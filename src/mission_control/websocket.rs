@@ -266,6 +266,7 @@ async fn session(
         "harness_live_lane",
         "message_body",
         "text_batch",
+        "body_capture_reasons",
     ]
     .into_iter()
     .filter(|name| {
@@ -403,6 +404,7 @@ async fn session(
     let mut harness_sequence = 0;
 
     let text_batch = capabilities.contains(&"text_batch");
+    let body_capture_reasons = capabilities.contains(&"body_capture_reasons");
     let mut text_batches = tokio::task::JoinSet::<()>::new();
     let (text_out, mut text_in) = mpsc::channel::<super::text_batch::Frame>(256);
     let (remote_results, mut remote_pages) =
@@ -922,12 +924,17 @@ async fn session(
                                         }
                                     }
                                     Err(code) => {
-                                        let outcome = if code == Code::NotFoundOrDenied {
-                                            "not_found_or_denied"
-                                        } else {
-                                            "unavailable"
+                                        let outcome = match code {
+                                            Code::NotFoundOrDenied => "not_found_or_denied",
+                                            Code::CaptureDisabled => "capture_disabled",
+                                            _ => "unavailable",
                                         };
                                         let _ = audit(0, outcome);
+                                        let code = if code == Code::CaptureDisabled && !body_capture_reasons {
+                                            Code::NotFoundOrDenied
+                                        } else {
+                                            code
+                                        };
                                         if send_error(&mut socket, Some(id), code, false).await.is_err() {
                                             break;
                                         }
@@ -1114,6 +1121,9 @@ async fn session(
                 if send_value(&mut socket,&writer,json!({"v":1,"type":"tick","server_at":stamp()})).await.is_err() { break; }
             }
             Some((node, mut payload)) = text_in.recv() => {
+                if !body_capture_reasons && payload["code"] == json!(Code::CaptureDisabled) {
+                    payload["code"] = json!(Code::NotFoundOrDenied);
+                }
                 // The mask is checked again at handoff; a node masked since the read sends no text.
                 let nodes: Vec<&str> = node.as_deref().into_iter().collect();
                 let text = payload.to_string();

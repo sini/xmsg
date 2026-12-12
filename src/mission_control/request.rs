@@ -17,6 +17,7 @@ pub(super) enum Code {
     VersionMismatch,
     CapabilityUnavailable,
     NotFoundOrDenied,
+    CaptureDisabled,
     StaleCursor,
     DuplicateSub,
     TooManySubscriptions,

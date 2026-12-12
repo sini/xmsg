@@ -142,6 +142,7 @@ type Outcome = Result<Value, Code>;
 fn outcome_name(code: Code) -> &'static str {
     match code {
         Code::Forbidden => "forbidden",
+        Code::CaptureDisabled => "capture_disabled",
         Code::RateLimited => "rate_limited",
         Code::NotFoundOrDenied => "not_found_or_denied",
         Code::Internal => "internal",
@@ -237,6 +238,7 @@ async fn read_origin(
                     TextStatus::Ok => Ok(json!(result.body)),
                     TextStatus::Deferred => Err(Code::Deferred),
                     TextStatus::Denied => Err(Code::NotFoundOrDenied),
+                    TextStatus::CaptureDisabled => Err(Code::CaptureDisabled),
                     TextStatus::Unavailable => Err(Code::Unavailable),
                 };
                 (item, outcome)

@@ -8153,6 +8153,27 @@ async fn text_batch_uses_one_control_for_a_capable_leaf() {
         controls.controls_received.load(Ordering::Acquire) - before,
         1
     );
+    xmsg::message_body::install(&f.leaf_state.db.lock().unwrap(), None).unwrap();
+    let (status, bytes) = f
+        .request(
+            &f.collector,
+            "POST",
+            &f.texts_uri(),
+            serde_json::to_vec(&json!({"v":2,"items":[{"message_id":"m-one"}]})).unwrap(),
+            &[],
+        )
+        .await;
+    assert_eq!(status, 200);
+    let result: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(result["items"][0]["status"], "capture_disabled");
+    assert!(result["items"][0].get("body").is_none());
+    let uri = format!("{}?v=2&message_id=m-one", f.uri("message"));
+    let (status, body) = f.request(&f.collector, "GET", &uri, vec![], &[]).await;
+    assert_eq!(status, 403);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        "capture_disabled"
+    );
 }
 
 #[tokio::test]

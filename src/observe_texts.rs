@@ -54,8 +54,10 @@ impl TextsRequest {
 pub enum TextStatus {
     /// Read: `body` or `reply` holds the text, or is absent when none is retained.
     Ok,
-    /// Refused for this item (capture is off on the node).
+    /// Refused for this item.
     Denied,
+    /// This node does not retain message bodies.
+    CaptureDisabled,
     Unavailable,
     /// Not read in this request: the response or time budget ran out first.
     Deferred,
@@ -92,6 +94,7 @@ impl TextResult {
     pub fn answers(&self, query: &TextQuery) -> bool {
         self.message_id == query.message_id
             && self.seq == query.seq
+            && (self.status != TextStatus::CaptureDisabled || query.seq.is_none())
             && (self.status == TextStatus::Ok
                 || (self.body.is_none() && self.reply.is_none() && self.endpoints.is_none()))
             && match query.seq {

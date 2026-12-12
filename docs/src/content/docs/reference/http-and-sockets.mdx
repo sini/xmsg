@@ -791,6 +791,13 @@ relays and older origins.
 
 ### Planned: batched text reads
 
+A capture-disabled node returns that disposition without body text. A
+single-body read uses HTTP 403 with the `capture_disabled` error code.
+Clients that offer `body_capture_reasons` receive that same code from
+Mission Control. Upgrade readers and relays before nodes emit the new
+batch-item status.
+
+
 A page of message and reply text is read in one request at each end.
 
 **Node route.** `POST /fed/v2/observe/texts` takes a strict JSON body
@@ -799,7 +806,7 @@ item without `seq` is a message body; an item with `seq` is exactly that reply o
 `message_id`. The route requires `observe` and `observe_transcript`, spends one
 rate token and one read slot, and answers every item in request order:
 `{"v":2,"node","items":[{"message_id","seq"?,"status","body"? | "reply"?}]}`.
-`status` is `ok`, `denied` (capture is off on this node), `unavailable`, or
+`status` is `ok`, `denied`, `capture_disabled` (the node is configured to keep no message bodies), `unavailable`, or
 `deferred` (the response or time bound was reached). The direct byte budget
 is 1 MiB and the relay uses its smaller observe response bound. Each body item writes the same audit row, and applies the
 same `targets` rule, as `GET /fed/v2/observe/message`. Each reply item applies

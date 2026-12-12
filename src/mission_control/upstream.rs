@@ -133,6 +133,9 @@ pub(crate) trait TranscriptFetcher: Send + Sync {
 
 pub(super) fn fetch_code(err: crate::observe_collector_net::Error) -> super::request::Code {
     match err {
+        crate::observe_collector_net::Error::CaptureDisabled => {
+            super::request::Code::CaptureDisabled
+        }
         crate::observe_collector_net::Error::Configuration
         | crate::observe_collector_net::Error::Denied => super::request::Code::NotFoundOrDenied,
         crate::observe_collector_net::Error::Unsupported

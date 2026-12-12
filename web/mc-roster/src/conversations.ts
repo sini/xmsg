@@ -199,6 +199,7 @@ export function textFailure(code?: string): { why: string; transient: boolean } 
   if (code === "forbidden" || code === "not_found_or_denied" || code === "capability_unavailable") {
     return { why: "not permitted", transient: false };
   }
+  if (code === "capture_disabled") return { why: "the sender’s node does not keep message text", transient: false };
   if (code === "deferred") return { why: "More text is available on request", transient: true };
   if (code === "unsupported") return { why: "This node does not support batched text", transient: false };
   if (code === "unavailable") return { why: "node unreachable", transient: true };

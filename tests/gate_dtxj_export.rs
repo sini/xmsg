@@ -1993,6 +1993,7 @@ async fn msgbody_node_message_body_needs_peer_and_capture_opt_ins_targets_audit_
     fixture.configure(|c| c["observe_transcript"] = json!(true));
     let (status, body) = fixture.request(uri).await;
     assert_eq!(status, 403, "capture off still exported");
+    assert_eq!(body["error"], "capture_disabled");
     assert!(!body.to_string().contains(&canary));
 
     // Capture on and the peer opt-in: the body is exported.

@@ -1724,7 +1724,8 @@ def cell_fold_reason_inline(run):
 # Each body answer the server can give and the words it must read as.
 CODE_SENTENCES = {
     "m-code-forbidden": "this sign-in's grant does not allow this read",
-    "m-code-unavailable": "its node did not answer, or does not capture or share message text",
+    "m-code-unavailable": "its node did not answer, or refused the read",
+    "m-code-capture_disabled": "the sender’s node does not keep message text",
     "m-code-capability_unavailable": "this server does not offer this read",
     "m-code-internal": "Mission Control failed to read it",
     "m-code-bad_message": "Mission Control refused the read as malformed",
@@ -1738,6 +1739,9 @@ def cell_availability_words(run):
     run.fx.extra_history = [{"kind": "exchange", "node": BOX, "event": event(
         600 + j, NOW - 600 + j, "message_recorded", AUDIT, BUILD, mid,
         "retained_at_capture" if mid == "m-null-rac" else "not_recorded")} for j, mid in enumerate(CODE_SENTENCES)]
+    metadata = event(690, NOW - 590, "arrival", AUDIT, BUILD, "fixture-metadata-only", "not_recorded")
+    metadata.pop("message_id", None)
+    run.fx.extra_history.append({"kind": "exchange", "node": BOX, "event": metadata})
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
         summary = page.locator("[data-fold] summary")
@@ -2683,6 +2687,12 @@ MUTANTS = [
     ("whole-key-reply-error", "text-mixed-seqs", "model.ts",
      'const t = batch ? store.exactReplies.get(exactReplyKey(stage.node, row.message_id, row.reply_id))',
      'const t = batch ? (store.exactReplies.get(exactReplyKey(stage.node, row.message_id, row.reply_id)) ?? store.exactReplies.get(exactReplyKey(stage.node, row.message_id, 1)))'),
+    ("capture-disabled-as-denied", "availability-words", "app.tsx",
+     'capture_disabled: "the sender’s node does not keep message text",',
+     'capture_disabled: "not found or denied for this sign-in",'),
+    ("count-no-message", "availability-words", "model.ts",
+     'row.rowKind === "message" && row.message_id && (row.from === id || row.to === id)',
+     'row.rowKind === "message" && (row.from === id || row.to === id)'),
     ("batch-one-row", "text-batch", "client.ts", "const BATCH_ROWS = 100;", "const BATCH_ROWS = 1;"),
     ("rate-limit-as-unavailable", "rate-limited", "client.ts",
      '      if (msg.code === "rate_limited") {', '      if (msg.code === "rate_limited_never") {'),
