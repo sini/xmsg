@@ -4306,17 +4306,43 @@ async fn projection_stream_rebases_a_gap_only_after_an_authenticated_inventory()
     task.abort();
     let _ = task.await;
     assert!(!projection_ledger_has_events_poll(&exporter));
-    let ledger = exporter.ledger.lock().unwrap();
-    assert!(ledger[1].contains("after=1"), "{ledger:?}");
-    assert!(
-        ledger[2].starts_with("GET /fed/v2/observe/snapshot?"),
-        "{ledger:?}"
-    );
+    {
+        let ledger = exporter.ledger.lock().unwrap();
+        assert!(ledger[1].contains("after=1"), "{ledger:?}");
+        assert!(
+            ledger[2].starts_with("GET /fed/v2/observe/snapshot?"),
+            "{ledger:?}"
+        );
+    }
     let view = store.view(Some(node), 200).unwrap();
     assert!(view[0]
         .gaps
         .iter()
         .any(|gap| gap.reason == crate::observe_export::Reason::CursorEvicted));
+
+    let scope = "a".repeat(64);
+    let mut changed = streamed_event_page(node, 80, false);
+    changed["boundary"] = json!(true);
+    changed["page"]["gaps"] = json!([{"reason":"cursor_evicted","unknown_loss":false}]);
+    changed["page"]["events"] = json!([]);
+    exporter.set_raw_responses(vec![
+        projection_snapshot(node, &scope),
+        projection_chunks(&[changed], false),
+        projection_snapshot(node, &"b".repeat(64)),
+    ]);
+    let state = scheduler_state(&fixture, node, store.clone());
+    let task = tokio::spawn(poll_source(
+        Arc::new(Client::new(&config).unwrap()),
+        state.clone(),
+        0,
+    ));
+    eventually(|| state.failures.lock().unwrap().get(node) == Some(&UnavailableKind::Unreachable))
+        .await;
+    assert_eq!(store.cursor(node).unwrap().next, 43);
+    assert!(state.scope_hidden.lock().unwrap().contains(node));
+    assert!(!projection_ledger_has_events_poll(&exporter));
+    task.abort();
+    let _ = task.await;
 }
 
 #[tokio::test]
