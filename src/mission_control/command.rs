@@ -1911,29 +1911,36 @@ impl Issuer {
                         if let Some(action) = &pending.action {
                             params.push(json!({"name":"action","value":action}));
                         }
-                        // The binding of the frozen approval's row, only while that row still
-                        // shows this exact approval and the node record still matches; otherwise
-                        // none, and the client commits none.
-                        let binding = self.commands.executor_view.lock().ok().and_then(|views| {
-                            let row = views.get(&target_node)?.sessions.iter().find(|row| {
-                                row.session_id == pending.approval.session_id
-                                    && row.generation == pending.approval.generation
-                                    && row
-                                        .attention
-                                        .pending_approval
-                                        .as_ref()
-                                        .and_then(|p| p.approval_ref.as_deref())
-                                        == Some(pending.approval.approval_id.as_str())
-                            })?;
-                            let cached = row.binding.as_ref()?;
-                            if let Some(hub) = self.commands.send_view.get() {
-                                let current = hub
-                                    .executor_binding(&target_node, row.harness_address.as_ref());
-                                (current.as_ref() == Some(cached)).then(|| cached.clone())
-                            } else {
-                                Some(cached.clone())
-                            }
-                        });
+                        // The binding of the frozen approval's row, only for the owner and only
+                        // while that row still shows this exact approval and the node record still
+                        // matches; otherwise none, and the client commits none.
+                        let binding = matches!(record.grants, super::authority::Grants::Owner)
+                            .then(|| {
+                                self.commands.executor_view.lock().ok().and_then(|views| {
+                                    let row =
+                                        views.get(&target_node)?.sessions.iter().find(|row| {
+                                            row.session_id == pending.approval.session_id
+                                                && row.generation == pending.approval.generation
+                                                && row
+                                                    .attention
+                                                    .pending_approval
+                                                    .as_ref()
+                                                    .and_then(|p| p.approval_ref.as_deref())
+                                                    == Some(pending.approval.approval_id.as_str())
+                                        })?;
+                                    let cached = row.binding.as_ref()?;
+                                    if let Some(hub) = self.commands.send_view.get() {
+                                        let current = hub.executor_binding(
+                                            &target_node,
+                                            row.harness_address.as_ref(),
+                                        );
+                                        (current.as_ref() == Some(cached)).then(|| cached.clone())
+                                    } else {
+                                        Some(cached.clone())
+                                    }
+                                })
+                            })
+                            .flatten();
                         if let Some(binding) = binding {
                             params.push(json!({"name":"binding","value":binding}));
                         }
@@ -7335,6 +7342,118 @@ pub(super) mod tests {
             !client_commits_bound(&prepared, "appr-u5-1", &expected_binding),
             "prepare must not echo stale binding after node replacement: {}",
             prepared.body["presentation"]
+        );
+    }
+
+    /// C7b (scoped approver arm): a non-owner browser with a scoped Approve grant can prepare
+    /// Decide, but must never receive the owner-only conversation `binding`.
+    #[tokio::test]
+    async fn c7b_scoped_approver_prepare_omits_owner_only_binding() {
+        const EP_ID: &str = "0199cecf-0123-7000-8000-000000000123";
+        const EPOCH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let address = format!("{EP_ID}@fixture.node");
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_approval_channel("fixture.node");
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = super::super::tests::config(&oidc.issuer());
+        config.executor = Some(executor_wire::ExecutorConfig {
+            lifecycle_socket: fake.door.approval_socket.with_file_name("lifecycle.sock"),
+            node: fake.door.node.clone(),
+            observe: true,
+            commands: vec!["decide".into()],
+            poll_ms: 5_000,
+            approval_socket: Some(fake.door.approval_socket.clone()),
+            approval_credential_file: Some(fake.door.approval_credential_file.clone()),
+        });
+        config.grants = serde_json::from_value(json!([{
+            "name":"invited-approver","match":{"reviewer":"fixture-approver"},
+            "preset":"approver","scope":[{"kind":"node","node":"fixture.node"}],
+            "expires_at":crate::storage::now_epoch_secs()+300
+        }]))
+        .unwrap();
+        let issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, config).await;
+        let hub = Arc::new(
+            super::super::upstream::ReadHub::new(&super::super::limits::ReadLimits::default())
+                .unwrap(),
+        );
+        issuer.commands.set_send_view(Arc::clone(&hub));
+        let owner = issuer
+            .authority
+            .login("alice@example.org", &oidc.issuer(), "fixture-owner", None)
+            .unwrap()
+            .record;
+        let token = issuer
+            .authority
+            .mint_invite(&owner.record_id, "invited-approver", 900, 16)
+            .unwrap();
+        let approver = issuer.authority.redeem_invite(&token).unwrap().record;
+
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let node: super::super::protocol::Node = serde_json::from_value(json!({
+            "node":"fixture.node","status":"healthy","delivery":"live","history_hidden":false,
+            "endpoints":[{
+                "descriptor":{"id":address,"node":"fixture.node","kind":"instance","harness":"claude",
+                    "state":"registered"},
+                "activity":{"state":"idle","state_epoch":EPOCH,"incarnation":3,
+                    "revision":1,"changed_at":1,"fresh_at":1},
+                "activity_stale":false
+            }],
+            "endpoints_truncated":false,"exchanges":[],"source_gaps":[]
+        }))
+        .unwrap();
+        hub.apply_node(node, 1);
+
+        let now = crate::storage::now_epoch_secs();
+        let mut view: ExecutorView = serde_json::from_value(json!({
+            "node":"fixture.node","delivery":"live","observed_at":now*1000,
+            "available":{"state":"ok"},"truncated":false,"templates":[],
+            "sessions":[{
+                "session_id":"session-1","generation":1,"team_id":"t","harness":"claude",
+                "repo_identity":"r","base_revision":"a".repeat(40),"state":"awaiting_approval",
+                "ready":true,"address":null,"observed_at":now*1000,
+                "attention":{"state":"awaiting_approval","stop_reason":null,"not_supported":[],
+                    "refused_permissions":0,
+                    "pending_approval":{"tool_label":"execute","expires_at":exp,"approval_ref":"appr-u5-1"}},
+            }]
+        }))
+        .unwrap();
+        view.sessions[0].harness_address = Some(
+            serde_json::from_value(json!({
+                "state":"resolved","address":address,"state_epoch":EPOCH,"incarnation":3
+            }))
+            .unwrap(),
+        );
+        issuer.commands.observe_executor(&mut view);
+        let expected_binding = json!({"endpoint":address,"state_epoch":EPOCH,"incarnation":3});
+
+        // Owner control: receives binding.
+        let owner_prepared = prepare(
+            &issuer,
+            &owner,
+            "ws",
+            decide_req(7601, now_ms(), "fixture.node", "approve", exp),
+        )
+        .unwrap();
+        assert!(client_commits_bound(
+            &owner_prepared,
+            "appr-u5-1",
+            &expected_binding
+        ));
+
+        // Scoped approver: prepare succeeds, but omits owner-only `binding`.
+        let approver_prepared = prepare(
+            &issuer,
+            &approver,
+            "ws",
+            decide_req(7602, now_ms(), "fixture.node", "approve", exp),
+        )
+        .unwrap();
+        assert!(
+            !client_commits_bound(&approver_prepared, "appr-u5-1", &expected_binding),
+            "scoped approver received owner-only conversation binding: {}",
+            approver_prepared.body["presentation"]
         );
     }
 

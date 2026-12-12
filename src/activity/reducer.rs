@@ -403,6 +403,7 @@ impl ActivityEngine {
             harness: frame.harness,
             incarnation,
             owner: Some(owner),
+            owner_boot_id: crate::process_identity::launch_boot_id(),
             state: ActivityState::Unknown,
             block: None,
             reason: Some(ActivityReason::Unreported),
@@ -427,6 +428,7 @@ impl ActivityEngine {
         }
         row.harness = frame.harness;
         row.owner = Some(owner);
+        row.owner_boot_id = crate::process_identity::launch_boot_id();
         if let Some(seq) = frame.native_seq {
             row.last_native_seq = Some(seq);
         }
@@ -489,6 +491,7 @@ impl ActivityEngine {
                 harness,
                 incarnation: 1,
                 owner,
+                owner_boot_id: owner.and_then(|_| crate::process_identity::launch_boot_id()),
                 state: ActivityState::Unknown,
                 block: None,
                 reason: Some(reason),

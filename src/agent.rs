@@ -4830,6 +4830,67 @@ mod tests {
         assert!(found.get("activity").is_none(), "{found}");
     }
 
+    /// C1 (restart-policy arm): restart reconciliation on a retained Working/Blocked row from an
+    /// earlier boot must preserve its old `owner_boot_id` and never re-stamp the current boot.
+    #[tokio::test]
+    async fn c1_restart_policy_preserves_old_boot_and_cannot_restamp_activity() {
+        const NONCE: &str = "0123456789abcdef0123456789abcdef";
+        const SESSION: &str = "0199cecf-5000-7000-8000-00000000c1c2";
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let proc_root = dir.path().join("proc");
+        let current_boot = crate::process_identity::launch_boot_id().unwrap();
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(proc_root.join("sys/kernel/random")).unwrap();
+        fs::write(
+            proc_root.join("sys/kernel/random/boot_id"),
+            format!("{current_boot}\n"),
+        )
+        .unwrap();
+        let mut state = test_app_state();
+        state.sessions_dirs = vec![sessions.clone()];
+        state.agy_config.proc_root = proc_root.clone();
+        c1_proc_stat(&proc_root, 5000, "201");
+        c1_session_file(&sessions, 5000, SESSION, "201");
+        let claims = crate::claim::sync_claims(
+            &state.db,
+            &state.agy_config.proc_root,
+            &state.sessions_dirs,
+            &state.node_name,
+        )
+        .await
+        .unwrap();
+        let pane = claims
+            .iter()
+            .find(|(c, _)| c.pid == 5000)
+            .unwrap()
+            .0
+            .clone();
+        record_executor_launch(&state, Some(NONCE), &pane.address(), "claude", &pane.reg());
+        {
+            let mut db = state.db.lock().unwrap();
+            crate::activity::store::ensure_meta(&db).unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO session_activity(address,harness,incarnation,owner_pid,owner_started_at,owner_boot_id,state,open_correlations,changed_at,fresh_at,ended_at)
+                 VALUES(?1,'claude',201,5000,201,'boot-0','working','[]',1,1,NULL)",
+                rusqlite::params![SESSION],
+            )
+            .unwrap();
+            crate::activity::store::apply_restart_policy(
+                &mut db,
+                |o| registry::is_pid_live_in(&proc_root, o.pid, &o.started_at.to_string()),
+                10,
+            )
+            .unwrap();
+        }
+        let found = lookup_executor_launch(&state, NONCE, 5000).await.unwrap();
+        assert_eq!(found["address"], format!("{SESSION}@{}", state.node_name));
+        assert!(
+            found.get("activity").is_none(),
+            "restart restamped stale activity: {found}"
+        );
+    }
+
     fn count_session_tags(state: &AppState) -> i64 {
         let db = state.db.lock().unwrap();
         db.query_row("SELECT COUNT(*) FROM session_tag", [], |r| r.get(0))
