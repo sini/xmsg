@@ -1421,7 +1421,7 @@ async fn s3_revoked_or_out_of_grant_never_reaches_the_daemon() {
         .as_str()
         .unwrap()
         .to_owned();
-    send.admin(&["revoke", &record]);
+    send.admin(&["revoke", "--", &record]);
     let (status, refused) = send.commit(&machine, &prepared).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "S3 revoked: {refused}");
 
@@ -2247,7 +2247,7 @@ async fn l6_revoked_masked_or_moved_never_reach_the_hub() {
         .as_str()
         .unwrap()
         .to_owned();
-    send.admin(&["revoke", &record]);
+    send.admin(&["revoke", "--", &record]);
     let (status, refused) = send.commit(&machine, &prepared).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "L6/S3 revoked: {refused}");
 
