@@ -1,3 +1,4 @@
+import { legacyTranscriptNotice } from "./harness-pages.ts";
 import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
 import {
   choiceClosedLabel, choiceKey, choiceReceiptLabel, choiceSubmitReady, executorCommandEnabled, interruptReason,
@@ -56,7 +57,7 @@ function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
   section.appendChild(toggle);
   const view = controls.view;
   if (!view) return section;
-  if (view.pending !== undefined) {
+  if (view.pending !== undefined && !view.page) {
     section.appendChild(el("p", "mc-muted", "Loading transcript…"));
   } else if (view.error) {
     const stale = view.error === "stale_cursor";
@@ -70,6 +71,16 @@ function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
   } else if (view.page) {
     const page = view.page;
     const body = el("div", "mc-transcript-box");
+    body.dataset.harnessScroll = "";
+    const more = page.next_cursor ? el("button", "mc-btn", page.newest_first ? "Load earlier" : "Load more") : null;
+    if (more) {
+      more.type = "button";
+      more.disabled = view.pending !== undefined;
+      more.onclick = () => controls.next(page.next_cursor);
+    }
+    if (!page.newest_first) body.appendChild(el("p", "mc-muted", legacyTranscriptNotice));
+    if (more && page.newest_first) body.appendChild(more);
+
     const appendText = (parent: HTMLElement, field: HarnessText) => {
       parent.appendChild(el("pre", "mc-pane", field.text));
       if (field.truncated) parent.appendChild(el("p", "mc-muted", "Text truncated."));
@@ -80,36 +91,43 @@ function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
     if (omitted) body.appendChild(el("p", "mc-muted", `${omitted} records omitted.`));
     if (!page.events.length) body.appendChild(el("p", "mc-muted", "No transcript events in this page."));
     page.events.forEach((event, index) => {
+      const row = index - page.events.length;
+      const item = el("div");
+      item.dataset.harnessRow = String(row);
+      body.appendChild(item);
       switch (event.kind) {
         case "message": {
           const message = el("div");
           message.appendChild(el("strong", undefined, event.role === "user" ? "User" : "Assistant"));
           appendText(message, event.content);
-          body.appendChild(message);
+          item.appendChild(message);
           break;
         }
         case "tool_call": case "tool_result": {
           const details = el("details");
-          details.open = view.expanded.has(index);
+          details.open = view.expanded.has(row);
           details.ontoggle = () => {
-            if (details.open) view.expanded.add(index);
-            else view.expanded.delete(index);
+            if (details.open) view.expanded.add(row);
+            else view.expanded.delete(row);
           };
           details.appendChild(el("summary", undefined, event.kind === "tool_call" ? event.name : "Tool result"));
           appendText(details, event.kind === "tool_call" ? event.arguments : event.output);
-          body.appendChild(details);
+          item.appendChild(details);
           break;
         }
         default:
-          body.appendChild(el("p", "mc-muted", event.kind.replaceAll("_", " ")));
+          item.appendChild(el("p", "mc-muted", "error" in event && event.error ? "turn ended with an error" : event.kind.replaceAll("_", " ")));
       }
     });
     section.appendChild(body);
-    if (page.next_cursor) {
-      const next = el("button", "mc-btn", "Next transcript page");
-      next.type = "button";
-      next.onclick = () => controls.next(page.next_cursor);
-      section.appendChild(next);
+    if (more && !page.newest_first) section.appendChild(more);
+    if (more && page.newest_first) {
+      body.addEventListener("scroll", () => {
+        const top = body.scrollTop;
+        const up = top < Number(body.dataset.harnessScrollTop ?? top);
+        body.dataset.harnessScrollTop = String(top);
+        if (up && top <= 32 && !more.disabled) controls.next(page.next_cursor);
+      }, { passive: true });
     }
   }
   return section;

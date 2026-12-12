@@ -1,3 +1,4 @@
+import { prependHarnessPage } from "../../mc-roster/src/harness-pages.ts";
 /**
  * The preview client's connection: the existing Mission Control WebSocket protocol, decoded by the
  * shared strict decoders and projected by the shared RosterStore. It adds no request type.
@@ -463,7 +464,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_live_lane", "message_body", "text_batch", "executor", "commands", "send"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_lane", "message_body", "text_batch", "executor", "commands", "send"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -903,8 +904,9 @@ export class Client {
   readHarness(node: string, session: string, cursor?: string): void {
     if (this.viewer || this.halted || !this.store.wsOpen || !this.has("harness_transcript")) return;
     const id = this.nextId++;
-    this.harness = { node, session, pending: id, page: this.harness?.node === node && this.harness.session === session ? this.harness.page : undefined };
-    this.send({ v: 1, type: "harness_transcript", id, node, session, ...(cursor ? { cursor } : {}) });
+    this.harness = { node, session, pending: id, page: cursor && this.harness?.node === node && this.harness.session === session ? this.harness.page : undefined };
+    this.send({ v: 1, type: "harness_transcript", id, node, session, ...(cursor ? { cursor } : {}),
+      ...(this.has("harness_transcript_tail") ? { tail_v1: true } : {}) });
     this.emit("data");
   }
 
@@ -914,7 +916,7 @@ export class Client {
     if (!h || h.pending === undefined || !("re" in msg) || msg.re !== h.pending) return false;
     if (msg.type === "harness_transcript") {
       if (msg.node !== h.node || msg.session !== h.session) return true;
-      this.harness = { node: h.node, session: h.session, page: msg.page };
+      this.harness = { node: h.node, session: h.session, page: prependHarnessPage(h.page, msg.page) };
     } else if (msg.type === "error") {
       this.harness = { node: h.node, session: h.session, error: msg.code };
     } else return false;

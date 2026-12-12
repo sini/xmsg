@@ -107,6 +107,7 @@ class FixtureState:
         self.pane_view_nodes = []
         self.graph_extended = False
         self.harness_transcript = False
+        self.harness_tail = False
         self.transcript_harness = "claude"
         self.grant_harness_transcript = True
         self.next_decide_refusal = None
@@ -528,6 +529,8 @@ def make_handler(state: FixtureState):
                             caps = ["observe", "activity"]
                             if state.harness_transcript and state.grant_harness_transcript and "harness_transcript" in msg["capabilities"]:
                                 caps.append("harness_transcript")
+                                if state.harness_tail and "harness_transcript_tail" in msg["capabilities"]:
+                                    caps.append("harness_transcript_tail")
                             if "transcript" in msg["capabilities"]:
                                 caps.append("transcript")
                             if "message_body" in msg["capabilities"]:
@@ -1279,8 +1282,9 @@ def check_pane_watch(browser, state, origin, *, allowed=True):
     print("Watch pane requires explicit open and keeps exact-generation snapshots inert and transient PASS")
 
 
-def check_harness_transcript(browser, state, origin, harness, *, enabled=True):
+def check_harness_transcript(browser, state, origin, harness, *, enabled=True, tail=False):
     state.harness_transcript = True
+    state.harness_tail = tail
     state.transcript_harness = harness
     state.grant_harness_transcript = enabled
     frame_start = len(state.client_frames)
@@ -1312,7 +1316,7 @@ def check_harness_transcript(browser, state, origin, harness, *, enabled=True):
                     assert time.monotonic() < deadline, "missing harness transcript request"
                     time.sleep(0.01)
                 msg = frames()[-1]
-                assert set(msg.keys()) <= {"v", "type", "id", "node", "session", "cursor"}, (
+                assert set(msg.keys()) <= {"v", "type", "id", "node", "session", "cursor", "tail_v1"}, (
                     f"unexpected keys in harness_transcript: {msg!r}"
                 )
                 assert msg["session"] == session and msg["node"] == "laptop-a"
@@ -1327,6 +1331,11 @@ def check_harness_transcript(browser, state, origin, harness, *, enabled=True):
                     "ignored_records": 1, "oversized_records": 0, "malformed_records": 0,
                     "incomplete_tail": False, "earlier_window_omitted": True,
                 }
+                if tail:
+                    assert request.get("tail_v1") is True
+                    data["newest_first"] = True
+                    if next_cursor:
+                        data["events"] *= 20
                 if next_cursor:
                     data["next_cursor"] = next_cursor
                 ws_send_text(state.ws_conns[-1], json.dumps({
@@ -1349,6 +1358,24 @@ def check_harness_transcript(browser, state, origin, harness, *, enabled=True):
             assert "cursor" not in first
             send(first, canary, cursor)
             body = section.locator(".mc-transcript-box")
+            if tail:
+                anchor = body.locator('[data-harness-row="-40"]')
+                expect(anchor).to_be_attached()
+                assert body.evaluate("(el) => el.scrollHeight - el.clientHeight - el.scrollTop") <= 1
+                old = body.evaluate("""el => {
+                    el.scrollTop = 12;
+                    return el.querySelector('[data-harness-row="-40"]').getBoundingClientRect().top;
+                }""")
+                second = sent(2)
+                assert second["cursor"] == cursor
+                send(second, "older synthetic row")
+                expect(body.locator("[data-harness-row]").first).to_contain_text("older synthetic row")
+                expect(body.locator("[data-harness-row]")).to_have_count(42)
+                now = anchor.evaluate("(el) => el.getBoundingClientRect().top")
+                assert abs(now - old) <= 1, (old, now)
+                print("Roster transcript pins the anchor while prepending PASS")
+                return
+            expect(body).to_contain_text("This node pages oldest-first.")
             expect(body.get_by_text("1 records omitted.")).to_be_visible()
             assert body.locator("pre").first.text_content() == canary
             assert body.locator("img").count() == 0
@@ -1358,7 +1385,7 @@ def check_harness_transcript(browser, state, origin, harness, *, enabled=True):
             assert "u6-network-canary" not in page.evaluate(
                 "() => JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)])"
             )
-            section.get_by_role("button", name="Next transcript page").click()
+            section.get_by_role("button", name="Load more").click()
             second = sent(2)
             assert second["cursor"] == cursor
             section.get_by_role("button", name="Close transcript").click()
@@ -1394,6 +1421,7 @@ def check_harness_transcript(browser, state, origin, harness, *, enabled=True):
             print(f"U6 {harness} transcript source status, paging, selection and revocation PASS")
     finally:
         state.harness_transcript = False
+        state.harness_tail = False
         state.transcript_harness = "claude"
         state.grant_harness_transcript = True
 
@@ -1494,7 +1522,7 @@ def main():
                             for u in ws_urls:
                                 assert u in ws_allowlist, f"off-allowlist ws: {u}"
                             hello = state.client_hellos[-1]
-                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "message_body", "text_batch", "live_view", "pane_view"]
+                            assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "message_body", "text_batch", "live_view", "pane_view"]
                             assert hello["require"] == ["observe"]
                             rows = page.locator("[data-node='laptop-a'] tbody tr")
                             assert rows.nth(0).get_attribute("data-endpoint") == "b-input@laptop-a"
@@ -1987,6 +2015,7 @@ def main():
                     for harness in ("codex", "claude", "agy"):
                         check_harness_transcript(browser, state, origin, harness)
                     check_harness_transcript(browser, state, origin, "codex", enabled=False)
+                    check_harness_transcript(browser, state, origin, "agy", tail=True)
                     state.pane_view_node = "home"
                     state.pane_view_nodes = ["laptop-a"]
                     check_pane_watch(browser, state, origin)
@@ -2473,7 +2502,7 @@ def main():
                     live_rows = page.locator("[data-live-session='session-7'] .mc-live-row")
                     expect(live_rows).to_have_count(len(state.live_rows), timeout=5000)
                     hello = state.client_hellos[-1]
-                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "message_body", "text_batch", "live_view", "pane_view"], hello
+                    assert hello["capabilities"] == ["observe", "activity", "executor", "commands", "send", "transcript", "harness_transcript", "harness_transcript_tail", "message_body", "text_batch", "live_view", "pane_view"], hello
                     cursors = [int(live_rows.nth(i).get_attribute("data-cursor")) for i in range(live_rows.count())]
                     assert cursors == sorted(cursors) == list(range(1, len(state.live_rows) + 1)), cursors
                     panel = page.locator("[data-live-session='session-7']")

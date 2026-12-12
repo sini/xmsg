@@ -232,6 +232,8 @@ class Fixture:
         self.activity = {}          # endpoint id -> activity override
         self.lead_incarnation = 1
         self.ended = False          # add an ended (released) session on the workstation, active a moment ago
+        self.harness_tail = False
+        self.harness_tail_legacy = False
         self.harness_error = None   # answer harness_transcript reads with this error code
         self.attest = False         # set_approval rows carry an exact binding to their address's current generation
         self.harness_live = False
@@ -259,6 +261,8 @@ class Fixture:
         base = ["observe", "activity"]
         if self.viewer:
             return base
+        if self.harness_tail:
+            base.append("harness_transcript_tail")
         return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
                 + (["harness_live_lane"] if self.harness_live else [])
                 + (["text_batch"] if self.batch and self.bodies else []) + (
@@ -558,6 +562,13 @@ class Fixture:
                     {"kind": "tool_result", "output": {"text": " M notes.md", "truncated": False}},
                     {"kind": "message", "role": "assistant", "content": {"text": TX_ASSISTANT, "truncated": False}},
                     {"kind": "turn_completed"}], **empty, "next_cursor": "a" * 32}
+            if self.harness_tail and not self.harness_tail_legacy:
+                assert msg.get("tail_v1") is True
+                page["newest_first"] = True
+                if not msg.get("cursor"):
+                    page["events"][-1]["error"] = True
+                    page["events"] = [dict(kind="message", role="assistant", content=dict(text=f"Tail row {i}", truncated=False))
+                                      for i in range(36)] + page["events"]
             ws_send_text(conn, json.dumps({"v": 1, "type": "harness_transcript", "re": msg["id"], "node": msg["node"],
                                            "session": msg["session"], "page": page}))
         elif t == "prepare":
@@ -1547,7 +1558,7 @@ def cell_transcript_readonly(run):
         expect(pane.locator("details summary").first).to_have_text("Tool call: Bash")
         expect(page.locator("[data-xmsg-pane]")).to_be_hidden()
         before = len(run.fx.frames)
-        pane.get_by_role("button", name="Next transcript page").click()
+        pane.get_by_role("button", name="Load more").click()
         expect(pane).to_contain_text(TX_PAGE2, timeout=5000)
         sent = [f for f in run.fx.frames[before:] if f["type"] not in ("message_body", "transcript")]
         assert [f["type"] for f in sent] == ["harness_transcript"] and sent[0].get("cursor") == "a" * 32, sent
@@ -1555,6 +1566,45 @@ def cell_transcript_readonly(run):
         page.locator(f".mc-session[data-session='{conv_key(WS1, QUIET)}']").click()
         expect(page.locator("[data-transcript-state='error']")).to_contain_text(
             "Harness transcript unavailable: its node did not answer, or refused the read.", timeout=5000)
+    finally:
+        context.close()
+
+
+def cell_transcript_tail_anchor(run):
+    run.fx.harness_tail = True
+    context, page = open_lead(run)
+    try:
+        page.locator("[data-source-tab='transcript']").click()
+        pane = page.locator("[data-transcript-pane]")
+        rows = pane.locator("[data-transcript-events] li")
+        expect(rows).to_have_count(42)
+        expect(rows.last).to_contain_text("turn ended with an error")
+        assert pane.evaluate("(el) => el.scrollHeight - el.clientHeight - el.scrollTop") <= 1
+        anchor = pane.locator('[data-harness-row="-42"]')
+        old_top = pane.evaluate("""el => {
+            el.scrollTop = 12;
+            return el.querySelector('[data-harness-row="-42"]').getBoundingClientRect().top;
+        }""")
+        expect(rows.first).to_contain_text(TX_PAGE2)
+        expect(rows).to_have_count(43)
+        new_top = anchor.evaluate("(el) => el.getBoundingClientRect().top")
+        assert abs(new_top - old_top) <= 1, (old_top, new_top)
+        reads = frames_of(run.fx, "harness_transcript")
+        assert len(reads) == 2 and reads[1]["cursor"] == "a" * 32
+    finally:
+        context.close()
+
+
+def cell_transcript_tail_legacy(run):
+    run.fx.harness_tail = True
+    run.fx.harness_tail_legacy = True
+    context, page = open_lead(run)
+    try:
+        page.locator("[data-source-tab='transcript']").click()
+        expect(page.locator("[data-transcript-pane]")).to_contain_text("This node pages oldest-first.")
+        expect(page.get_by_role("button", name="Load more")).to_be_visible()
+        expect(page.get_by_role("button", name="Load earlier")).to_have_count(0)
+        assert frames_of(run.fx, "harness_transcript")[0].get("tail_v1") is True
     finally:
         context.close()
 
@@ -2444,6 +2494,8 @@ CELLS = {
     "picker-host-filter": cell_picker_host_filter,
     "empty-opens-transcript": cell_empty_opens_transcript,
     "transcript-readonly": cell_transcript_readonly,
+    "transcript-tail-anchor": cell_transcript_tail_anchor,
+    "transcript-tail-legacy": cell_transcript_tail_legacy,
     "transcript-live": cell_transcript_live,
     "transcript-live-follow": cell_transcript_live_follow,
     "transcript-live-revoked": cell_transcript_live_revoked,
@@ -2499,6 +2551,11 @@ def build_edits(cell):
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("tail-drop-scroll-anchor", "transcript-tail-anchor", "app.tsx",
+     "viewport.scrollTop + top - saved.top", "viewport.scrollHeight"),
+    ("tail-hide-legacy-label", "transcript-tail-legacy", "app.tsx",
+     "<p class=\"mc-muted\">{legacyTranscriptNotice}</p>", "null"),
+
     ('live-only-revoke', 'transcript-live-revoked', 'client.ts', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          this.loseAuthority(msg.code);\n          return;', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          ws.close(1000, "transcript revoked");\n          return;'),
     ('live-omit-checkpoint', 'transcript-live', 'client.ts', 'query: { session, checkpoint: view.checkpoint ?? null }', 'query: { session, checkpoint: null }'),
     ('live-ignore-source', 'transcript-live', 'client.ts', '    if (f.node !== view.node || f.session !== view.session) return;', '    if (false) return;'),

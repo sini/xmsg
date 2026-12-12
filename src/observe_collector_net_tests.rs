@@ -1989,3 +1989,40 @@ async fn projection_polls_share_upstream_retry_after() {
     assert_eq!(client.executor_call(node, &list).await.unwrap(), b"{}");
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 3);
 }
+
+#[tokio::test]
+async fn harness_tail_negotiates_legacy_only_on_first_page() {
+    let fixture = Fixture::new().await;
+    let config = fixture.load().unwrap();
+    let node = config.sources[0].node.clone();
+    let client = Client::new(&config).unwrap();
+    let legacy = br#"{"events":[],"ignored_records":0,"oversized_records":0,"malformed_records":0,"earlier_window_omitted":false,"incomplete_tail":false}"#;
+    fixture.set_responses(&[("400 Bad Request", "", b""), ("200 OK", "", legacy)]);
+    let mut query = crate::harness_transcript::Query {
+        session: "33333333-3333-4333-8333-333333333333".into(),
+        scope: "b".repeat(32),
+        cursor: None,
+        page: 1,
+        newest_first: true,
+        audience: crate::observe_export::Audience::Owner,
+    };
+    let page = client.harness_transcript(&node, &query).await.unwrap();
+    assert!(!page.newest_first);
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 2);
+
+    fixture.set_response("403 Forbidden", "", b"");
+    assert!(matches!(
+        client.harness_transcript(&node, &query).await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 3);
+
+    fixture.set_response("400 Bad Request", "", b"");
+    query.page = 2;
+    query.cursor = Some("c".repeat(32));
+    assert!(matches!(
+        client.harness_transcript(&node, &query).await,
+        Err(Error::LegacyHarnessTranscript)
+    ));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 4);
+}

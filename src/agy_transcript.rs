@@ -62,11 +62,17 @@ struct Binding {
     registration: Registration,
     source: FileIdentity,
     trajectory: String,
-    upper_step: i64,
-    digest: [u8; 32],
+    window: StepWindow,
 }
 
-type EndedMeta = (FileIdentity, String, i64, [u8; 32]);
+type EndedMeta = (FileIdentity, String, StepWindow);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StepWindow {
+    upper: i64,
+    lower: i64,
+    digest: [u8; 32],
+}
 
 #[derive(Default)]
 pub struct Reader {
@@ -75,6 +81,13 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub(crate) fn newest_first() -> Self {
+        Self {
+            pager: Pager::newest_first(),
+            ended_pager: Pager::newest_first(),
+        }
+    }
+
     /// The caller supplies a current authorization scope and an allowlisted conversations
     /// directory. The public session key resolves to the native UUID through the live store.
     pub fn read(
@@ -154,11 +167,11 @@ impl Reader {
         {
             return Err(ReadError::Unavailable);
         }
-        self.pager.read(
+        self.pager.read_snapshots(
             scope,
             (conversations.to_owned(), session_key.to_owned()),
             cursor,
-            |prior| {
+            |prior, older| {
                 let registration = registration(store, config, session_key)?;
                 if prior.is_some_and(|prior| prior.registration != registration) {
                     return Err(ReadError::Changed);
@@ -172,9 +185,14 @@ impl Reader {
                     .unchecked_transaction()
                     .map_err(sqlite_error)?;
                 let trajectory = identity(&tx, &registration.cascade)?;
-                let (source, upper_step, digest) = snapshot(
+                if prior.is_some_and(|prior| prior.trajectory != trajectory) {
+                    return Err(ReadError::Changed);
+                }
+                let (source, window) = read_step_window(
                     &tx,
-                    prior.map(|prior| prior.upper_step),
+                    prior.map(|prior| prior.window),
+                    older,
+                    i64::MAX,
                     min_step,
                     project,
                     project_oversized,
@@ -187,8 +205,7 @@ impl Reader {
                         registration,
                         source: db.source,
                         trajectory,
-                        upper_step,
-                        digest,
+                        window,
                     },
                 ))
             },
@@ -240,11 +257,11 @@ impl Reader {
             return Err(ReadError::Unavailable);
         }
         let cap_inclusive = max_step_exclusive.saturating_sub(1);
-        self.ended_pager.read(
+        self.ended_pager.read_snapshots(
             scope,
             (conversations.to_owned(), session_key.to_owned()),
             cursor,
-            |prior| {
+            |prior, older| {
                 let db = open_db(conversations, cascade)?;
                 if prior.is_some_and(|prior| prior.0 != db.source) {
                     return Err(ReadError::Changed);
@@ -254,14 +271,21 @@ impl Reader {
                     .unchecked_transaction()
                     .map_err(sqlite_error)?;
                 let trajectory = identity(&tx, cascade)?;
-                let upper = prior.map_or(cap_inclusive, |prior| prior.2.min(cap_inclusive));
-                let (source, upper_step, digest) =
-                    snapshot(&tx, Some(upper), min_step, step::project, |_, _| {
-                        Record::Oversized
-                    })?;
+                if prior.is_some_and(|prior| prior.1 != trajectory) {
+                    return Err(ReadError::Changed);
+                }
+                let (source, window) = read_step_window(
+                    &tx,
+                    prior.map(|prior| prior.2),
+                    older,
+                    cap_inclusive,
+                    min_step,
+                    step::project,
+                    |_, _| Record::Oversized,
+                )?;
                 verify_open_db(&tx, conversations, cascade, db.source)?;
                 tx.commit().map_err(sqlite_error)?;
-                Ok((source, (db.source, trajectory, upper_step, digest)))
+                Ok((source, (db.source, trajectory, window)))
             },
             |binding| {
                 let db = open_db(conversations, cascade)?;
@@ -440,20 +464,41 @@ fn identity(tx: &Transaction<'_>, cascade: &str) -> Result<String, ReadError> {
         .ok_or(ReadError::Unavailable)
 }
 
-fn snapshot(
+fn read_step_window(
     tx: &Transaction<'_>,
-    prior_upper: Option<i64>,
+    prior: Option<StepWindow>,
+    older: bool,
+    cap: i64,
     min_step: i64,
     project: fn(i64, i64, &[u8]) -> Record,
     project_oversized: fn(i64, i64) -> Record,
-) -> Result<(Source, i64, [u8; 32]), ReadError> {
+) -> Result<(Source, StepWindow), ReadError> {
+    let upper = prior.map_or(cap, |prior| prior.upper.min(cap));
+    let current = snapshot(tx, upper, min_step, project, project_oversized)?;
+    if prior.is_some_and(|prior| current.1 != prior) {
+        return Err(ReadError::Changed);
+    }
+    if older {
+        let lower = current.1.lower.checked_sub(1).ok_or(ReadError::Changed)?;
+        return snapshot(tx, lower, min_step, project, project_oversized);
+    }
+    Ok(current)
+}
+
+fn snapshot(
+    tx: &Transaction<'_>,
+    upper_bound: i64,
+    min_step: i64,
+    project: fn(i64, i64, &[u8]) -> Record,
+    project_oversized: fn(i64, i64) -> Record,
+) -> Result<(Source, StepWindow), ReadError> {
     let mut stmt = tx.prepare(
         "SELECT idx, step_type, step_format, length(step_payload),          CASE WHEN length(step_payload)<=?1 THEN step_payload END          FROM main.steps WHERE idx>=?4 AND idx<=?2 ORDER BY idx DESC LIMIT ?3",
     ).map_err(sqlite_error)?;
     let mut rows = stmt
         .query((
             RECORD_BYTES as i64,
-            prior_upper.unwrap_or(i64::MAX),
+            upper_bound,
             PAGE_RECORDS as i64 + 1,
             min_step,
         ))
@@ -462,6 +507,7 @@ fn snapshot(
     let mut raw_len = 0;
     let mut earlier = false;
     let mut upper = i64::MIN;
+    let mut lower = i64::MIN;
     let mut records = Vec::new();
     let mut digest = Sha256::new();
     while let Some(row) = rows.next().map_err(sqlite_error)? {
@@ -505,6 +551,7 @@ fn snapshot(
         if let Some(bytes) = bytes {
             digest.update(bytes);
         }
+        lower = index;
         raw_len += read_len;
         encoded_len += encoded.len();
         records.push(encoded);
@@ -515,8 +562,11 @@ fn snapshot(
     }
     Ok((
         Source::Snapshot { bytes, earlier },
-        upper,
-        digest.finalize().into(),
+        StepWindow {
+            upper,
+            lower,
+            digest: digest.finalize().into(),
+        },
     ))
 }
 
@@ -639,6 +689,34 @@ mod tests {
             params![index, kind, payload],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn newest_first_uses_indexed_windows_without_skipping_steps() {
+        let fixture = Fixture::new();
+        let db = fixture.create_db(CASCADE);
+        for idx in 0..150 {
+            insert(&db, idx, 14, user(&idx.to_string()));
+        }
+        let mut reader = Reader::newest_first();
+        let mut page = fixture.read(&mut reader, None).unwrap();
+        assert!(page.newest_first);
+        insert(&db, 150, 14, user("new append"));
+        let mut expected = 150;
+        loop {
+            for event in page.events.into_iter().rev() {
+                let EventKind::Message { content, .. } = event.kind else {
+                    panic!("expected message")
+                };
+                expected -= 1;
+                assert_eq!(content.text, expected.to_string());
+            }
+            let Some(cursor) = page.next_cursor else {
+                break;
+            };
+            page = fixture.read(&mut reader, Some(&cursor)).unwrap();
+        }
+        assert_eq!(expected, 0);
     }
 
     #[test]

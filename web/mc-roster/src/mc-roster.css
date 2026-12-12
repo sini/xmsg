@@ -941,3 +941,9 @@ main:has(.mc-ws) .mc-views { margin-bottom: 0.5rem; }
 
 /* The collapsed line in front of unavailable agents: quieter than a row, the same touch target. */
 .mc-unavailable-toggle { color: var(--sl-color-gray-3); font-size: 0.85rem; align-content: center; }
+
+[data-harness-scroll] {
+  max-height: 32rem;
+  overflow-y: auto;
+  overflow-anchor: none;
+}

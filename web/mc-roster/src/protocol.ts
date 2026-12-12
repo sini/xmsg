@@ -304,7 +304,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "harness_live", "harness_live_lane", "message_body", "text_batch"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live", "harness_live_lane", "message_body", "text_batch"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -681,7 +681,8 @@ export interface MessageBodyText {
 
 export type HarnessText = { text: string; truncated: boolean };
 export type HarnessEvent = (
-  | { kind: "turn_started" | "turn_completed" | "turn_aborted" }
+  | { kind: "turn_started" | "turn_aborted" }
+  | { kind: "turn_completed"; error?: boolean }
   | { kind: "message"; role: "user" | "assistant"; content: HarnessText }
   | { kind: "tool_call"; name: string; arguments: HarnessText }
   | { kind: "tool_result"; output: HarnessText }
@@ -710,6 +711,7 @@ export interface HarnessPage {
   malformed_records: number;
   earlier_window_omitted: boolean;
   incomplete_tail: boolean;
+  newest_first?: boolean;
   next_cursor?: string;
 }
 
@@ -764,7 +766,7 @@ function decodeHarnessLive(raw: unknown): HarnessLiveFrame {
 function decodeHarnessPage(raw: unknown): HarnessPage {
   const value = asObject(raw, "harness page", new Set([
     "events", "ignored_records", "oversized_records", "malformed_records",
-    "earlier_window_omitted", "incomplete_tail", "next_cursor",
+    "earlier_window_omitted", "incomplete_tail", "next_cursor", "newest_first",
   ]));
   const events = asArray(value.events, "harness page.events");
   if (events.length > 64) throw new DecodeError("too many harness events");
@@ -781,9 +783,14 @@ function decodeHarnessPage(raw: unknown): HarnessPage {
         : asString(o.timestamp, "harness event.timestamp");
       const fields = ["kind", "timestamp"];
       switch (kind) {
-        case "turn_started": case "turn_completed": case "turn_aborted":
+        case "turn_started": case "turn_aborted":
           asObject(o, "harness turn", new Set(fields));
           return { kind, timestamp };
+        case "turn_completed": {
+          const item = asObject(o, "completed harness turn", new Set([...fields, "error"]));
+          const error = item.error === undefined ? undefined : asBool(item.error, "completed harness turn.error");
+          return { kind, timestamp, error };
+        }
         case "message": {
           const item = asObject(o, "harness message", new Set([...fields, "role", "content"]));
           const role = asString(item.role, "harness message.role");
@@ -808,6 +815,7 @@ function decodeHarnessPage(raw: unknown): HarnessPage {
     malformed_records: asInt(value.malformed_records, "harness page.malformed_records", 0, 128),
     earlier_window_omitted: asBool(value.earlier_window_omitted, "harness page.earlier_window_omitted"),
     incomplete_tail: asBool(value.incomplete_tail, "harness page.incomplete_tail"),
+    newest_first: value.newest_first === undefined ? undefined : asBool(value.newest_first, "harness page.newest_first"),
     next_cursor,
   };
 }

@@ -37,10 +37,12 @@ impl Binding {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct Continuation {
     pub scope: String,
     pub cursor: Option<String>,
     pub page: u32,
+    newest_first: bool,
     expires: Instant,
 }
 
@@ -130,16 +132,21 @@ impl Pages {
                 if saved.binding != binding {
                     return Err(Code::StaleCursor);
                 }
-                state
-                    .cursors
-                    .remove(cursor)
-                    .ok_or(Code::StaleCursor)?
-                    .continuation
+                if saved.continuation.newest_first {
+                    saved.continuation.clone()
+                } else {
+                    state
+                        .cursors
+                        .remove(cursor)
+                        .ok_or(Code::StaleCursor)?
+                        .continuation
+                }
             }
             None => Continuation {
                 scope: token()?,
                 cursor: None,
                 page: 1,
+                newest_first: false,
                 expires: now + CURSOR_TTL.min(lease),
             },
         };
@@ -242,6 +249,7 @@ fn remaining(lease_at: i64, record: &Record) -> Duration {
     Duration::from_millis(lease_at.min(current).saturating_sub(now).max(0) as u64)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn capture(
     issuer: &super::Issuer,
     hub: &super::upstream::ReadHub,
@@ -250,6 +258,7 @@ pub(super) async fn capture(
     node: String,
     session: String,
     cursor: Option<String>,
+    newest_first: bool,
 ) -> Result<Capture, Code> {
     use crate::observe_collector_net::Error;
     if !entitled(record, &node) {
@@ -258,7 +267,7 @@ pub(super) async fn capture(
     let (client, route) = hub
         .harness_transcript_client(&node, &session)
         .ok_or(Code::NotFoundOrDenied)?;
-    let (continuation, in_flight) = {
+    let (mut continuation, in_flight) = {
         let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
         let current = state
             .command_record(&record.record_id)
@@ -294,11 +303,15 @@ pub(super) async fn capture(
         )?;
         page
     };
+    if continuation.page == 1 {
+        continuation.newest_first = newest_first;
+    }
     let query = crate::harness_transcript::Query {
         session: session.clone(),
         scope: continuation.scope.clone(),
         cursor: continuation.cursor.clone(),
         page: continuation.page,
+        newest_first: continuation.newest_first,
         audience: crate::observe_export::Audience::Owner,
     };
     let result = client.harness_transcript(&node, &query).await;
@@ -322,6 +335,7 @@ pub(super) async fn capture(
             });
         }
     };
+    continuation.newest_first = page.newest_first;
     page.next_cursor = page
         .next_cursor
         .take()
@@ -337,6 +351,7 @@ pub(super) async fn capture(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn capture_public(
     issuer: &super::Issuer,
     hub: &super::upstream::ReadHub,
@@ -345,6 +360,7 @@ pub(super) async fn capture_public(
     node: String,
     session: String,
     cursor: Option<String>,
+    newest_first: bool,
 ) -> Result<Capture, Code> {
     use crate::observe_collector_net::Error;
     if !issuer.authority.community_record_entitled(record)
@@ -358,7 +374,7 @@ pub(super) async fn capture_public(
     let (client, route) = hub
         .public_harness_transcript_client(&node, &session)
         .ok_or(Code::NotFoundOrDenied)?;
-    let (continuation, in_flight) = {
+    let (mut continuation, in_flight) = {
         let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
         let current = state
             .community_record(&record.record_id)
@@ -384,11 +400,15 @@ pub(super) async fn capture_public(
             remaining(lease_at, &current),
         )?
     };
+    if continuation.page == 1 {
+        continuation.newest_first = newest_first;
+    }
     let query = crate::harness_transcript::Query {
         session: session.clone(),
         scope: continuation.scope.clone(),
         cursor: continuation.cursor.clone(),
         page: continuation.page,
+        newest_first: continuation.newest_first,
         audience: crate::observe_export::Audience::Public,
     };
     let result = client.harness_transcript(&node, &query).await;
@@ -405,6 +425,7 @@ pub(super) async fn capture_public(
             });
         }
     };
+    continuation.newest_first = page.newest_first;
     page.next_cursor = page
         .next_cursor
         .take()

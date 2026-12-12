@@ -99,6 +99,12 @@ pub(crate) struct Query {
     pub page: u32,
     #[serde(
         default,
+        rename = "tail_v1",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub newest_first: bool,
+    #[serde(
+        default,
         skip_serializing_if = "crate::observe_export::Audience::is_owner"
     )]
     pub audience: crate::observe_export::Audience,
@@ -138,6 +144,8 @@ pub fn install(db: &Arc<Db>, config: Config) {
                 config,
                 readers: Mutex::default(),
                 public_readers: Mutex::default(),
+                tail_readers: Mutex::default(),
+                public_tail_readers: Mutex::default(),
             }),
         ),
     );
@@ -178,6 +186,8 @@ struct Node {
     config: Config,
     readers: Mutex<Readers>,
     public_readers: Mutex<Readers>,
+    tail_readers: Mutex<Readers>,
+    public_tail_readers: Mutex<Readers>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -524,11 +534,13 @@ pub(crate) fn read_page(
     query.validate()?;
     let node = service(&fs.db)?;
     let is_public = query.audience == crate::observe_export::Audience::Public;
-    let mut readers = if is_public {
-        node.public_readers.try_lock()
-    } else {
-        node.readers.try_lock()
+    let mut readers = match (is_public, query.newest_first) {
+        (true, true) => &node.public_tail_readers,
+        (true, false) => &node.public_readers,
+        (false, true) => &node.tail_readers,
+        (false, false) => &node.readers,
     }
+    .try_lock()
     .map_err(|_| ReadError::Busy)?;
     if !current() {
         return Err(ReadError::Unavailable);
@@ -539,9 +551,18 @@ pub(crate) fn read_page(
         .as_ref()
         .is_some_and(|previous| Arc::ptr_eq(previous, &peers))
     {
-        *readers = Readers {
-            peers: Some(peers),
-            ..Readers::default()
+        *readers = if query.newest_first {
+            Readers {
+                peers: Some(peers),
+                codex: crate::codex::transcript::Reader::newest_first(),
+                claude: crate::claude_transcript::Reader::newest_first(),
+                agy: crate::agy_transcript::Reader::newest_first(),
+            }
+        } else {
+            Readers {
+                peers: Some(peers),
+                ..Readers::default()
+            }
         };
     }
     audit(fs, peer, query, "started", 0)?;
@@ -643,6 +664,7 @@ mod tests {
             scope: "0123456789abcdef0123456789abcdef".to_owned(),
             cursor: None,
             page: 1,
+            newest_first: false,
             audience: crate::observe_export::Audience::Owner,
         };
         let wire = serde_json::to_string(&owner_q).unwrap();
@@ -650,6 +672,7 @@ mod tests {
         assert!(serde_json::from_str::<LegacyQuery>(&wire).is_ok(), "{wire}");
 
         let pub_q = Query {
+            newest_first: false,
             audience: crate::observe_export::Audience::Public,
             ..owner_q
         };
@@ -761,6 +784,7 @@ mod tests {
             scope: "0123456789abcdef0123456789abcdef".into(),
             cursor: None,
             page: 1,
+            newest_first: false,
             audience: crate::observe_export::Audience::Public,
         };
         let res = read_page(&fed, "collector", "direct", &query, || true);

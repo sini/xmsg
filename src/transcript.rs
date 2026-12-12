@@ -111,6 +111,8 @@ pub struct Page {
     pub malformed_records: usize,
     pub earlier_window_omitted: bool,
     pub incomplete_tail: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_first: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<String>,
 }
@@ -276,27 +278,24 @@ struct Cursor<K, B> {
 
 pub(crate) struct Pager<K, B> {
     cursors: HashMap<String, Cursor<K, B>>,
+    newest_first: bool,
 }
 
 impl<K, B> Default for Pager<K, B> {
     fn default() -> Self {
         Self {
             cursors: HashMap::new(),
+            newest_first: false,
         }
     }
 }
 
 impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
-    pub(crate) fn read(
-        &mut self,
-        scope: &str,
-        key: K,
-        cursor: Option<&str>,
-        open: impl FnOnce(Option<&B>) -> Result<(Source, B), ReadError>,
-        verify: impl FnOnce(&B) -> Result<(), ReadError>,
-        project: impl Fn(&Value) -> Result<Record, ReadError>,
-    ) -> Result<Page, ReadError> {
-        self.read_from(scope, key, cursor, 0, open, verify, project)
+    pub(crate) fn newest_first() -> Self {
+        Self {
+            newest_first: true,
+            ..Self::default()
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -349,6 +348,47 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
         verify: impl FnOnce(&B) -> Result<(), ReadError>,
         project: impl Fn(&[u8]) -> Result<Record, ReadError>,
     ) -> Result<Page, ReadError> {
+        self.read_windows(
+            scope,
+            key,
+            cursor,
+            min_start,
+            max_end,
+            false,
+            |prior, _| open(prior),
+            verify,
+            project,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read_snapshots(
+        &mut self,
+        scope: &str,
+        key: K,
+        cursor: Option<&str>,
+        open: impl FnOnce(Option<&B>, bool) -> Result<(Source, B), ReadError>,
+        verify: impl FnOnce(&B) -> Result<(), ReadError>,
+        project: impl Fn(&Value) -> Result<Record, ReadError>,
+    ) -> Result<Page, ReadError> {
+        self.read_windows(scope, key, cursor, 0, None, true, open, verify, |line| {
+            decode_record(line, &project)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_windows(
+        &mut self,
+        scope: &str,
+        key: K,
+        cursor: Option<&str>,
+        min_start: u64,
+        max_end: Option<u64>,
+        snapshots: bool,
+        open: impl FnOnce(Option<&B>, bool) -> Result<(Source, B), ReadError>,
+        verify: impl FnOnce(&B) -> Result<(), ReadError>,
+        project: impl Fn(&[u8]) -> Result<Record, ReadError>,
+    ) -> Result<Page, ReadError> {
         let now = Instant::now();
         self.cursors.retain(|_, saved| saved.expires > now);
         if scope.is_empty() || scope.len() > 128 {
@@ -367,26 +407,63 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
             None
         };
 
-        let (source, binding) = open(saved.as_ref().map(|saved| &saved.binding))?;
-        let (window, bytes, position) = if let Some(saved) = saved {
-            if saved.binding != binding {
-                return Err(ReadError::Changed);
-            }
-            (saved.window, saved.window.read(&source)?, saved.position)
-        } else {
-            let (window, bytes) = Window::open_range(&source, min_start, max_end)?;
-            let position = Position {
-                byte: window.first_record,
-                event: 0,
+        let older_snapshot = snapshots
+            && self.newest_first
+            && saved.as_ref().is_some_and(|saved| {
+                saved.window.earlier && saved.position.byte <= saved.window.first_record
+            });
+        let (source, binding) = open(saved.as_ref().map(|saved| &saved.binding), older_snapshot)?;
+        let first_page = saved.is_none();
+        let (window, bytes, position, first_page) =
+            if let Some(saved) = saved.filter(|_| !older_snapshot) {
+                if saved.binding != binding {
+                    return Err(ReadError::Changed);
+                }
+                let bytes = saved.window.read(&source)?;
+                if self.newest_first && saved.position.byte <= saved.window.first_record {
+                    // The older window owns the record that straddled the newer window.
+                    let end = if saved.window.first_record < bytes.len() {
+                        saved.window.start + saved.window.first_record as u64
+                    } else {
+                        saved.window.start
+                    };
+                    let (window, bytes) = Window::open_range(&source, min_start, Some(end))?;
+                    let position = tail_position(&bytes);
+                    (window, bytes, position, false)
+                } else {
+                    (saved.window, bytes, saved.position, false)
+                }
+            } else {
+                let (window, bytes) = Window::open_range(&source, min_start, max_end)?;
+                let position = if self.newest_first {
+                    tail_position(&bytes)
+                } else {
+                    Position {
+                        byte: window.first_record,
+                        event: 0,
+                    }
+                };
+                (window, bytes, position, first_page)
             };
-            (window, bytes, position)
+        let (mut page, next) = if self.newest_first {
+            project_tail(
+                window,
+                &bytes,
+                position,
+                first_page,
+                min_start,
+                matches!(source, Source::File(_)),
+                snapshots,
+                project,
+            )?
+        } else {
+            project_page(window, &bytes, position, project)?
         };
-        let (mut page, next) = project_page(window, &bytes, position, project)?;
         if matches!(source, Source::File(_)) {
             window.read(&source)?;
         }
         verify(&binding)?;
-        if let Some(id) = cursor {
+        if let Some(id) = cursor.filter(|_| !self.newest_first) {
             self.cursors.remove(id);
         }
         if let Some(position) = next {
@@ -442,6 +519,7 @@ fn project_page(
         malformed_records: 0,
         earlier_window_omitted: window.earlier,
         incomplete_tail: !bytes.is_empty() && !bytes.ends_with(b"\n"),
+        newest_first: false,
         next_cursor: None,
     };
     let complete_end = bytes
@@ -490,6 +568,79 @@ fn project_page(
         position.event = 0;
     }
     Ok((page, (position.byte < complete_end).then_some(position)))
+}
+
+fn tail_position(bytes: &[u8]) -> Position {
+    Position {
+        byte: bytes
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |end| end + 1),
+        event: 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_tail(
+    window: Window,
+    bytes: &[u8],
+    mut position: Position,
+    first_page: bool,
+    min_start: u64,
+    is_file: bool,
+    snapshots: bool,
+    project: impl Fn(&[u8]) -> Result<Record, ReadError>,
+) -> Result<(Page, Option<Position>), ReadError> {
+    let mut page = Page {
+        events: Vec::new(),
+        ignored_records: 0,
+        oversized_records: 0,
+        malformed_records: 0,
+        earlier_window_omitted: false,
+        incomplete_tail: first_page && !bytes.is_empty() && !bytes.ends_with(b"\n"),
+        newest_first: true,
+        next_cursor: None,
+    };
+    let mut encoded = 0;
+    'records: for _ in 0..PAGE_RECORDS {
+        if position.byte <= window.first_record || page.events.len() >= PAGE_EVENTS {
+            break;
+        }
+        let end = position.byte - 1;
+        let start = bytes[window.first_record..end]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(window.first_record, |index| window.first_record + index + 1);
+        match project(&bytes[start..end])? {
+            Record::Oversized => page.oversized_records += 1,
+            Record::Malformed => page.malformed_records += 1,
+            Record::Events(events) => {
+                if events.is_empty() {
+                    page.ignored_records += 1;
+                }
+                for event in events.into_iter().rev().skip(position.event) {
+                    let cost = serde_json::to_vec(&event)
+                        .map_err(|_| ReadError::Unavailable)?
+                        .len()
+                        + 1;
+                    if page.events.len() == PAGE_EVENTS || encoded + cost > PAGE_EVENT_BYTES {
+                        break 'records;
+                    }
+                    encoded += cost;
+                    page.events.push(event);
+                    position.event += 1;
+                }
+            }
+        }
+        position = Position {
+            byte: start,
+            event: 0,
+        };
+    }
+    page.events.reverse();
+    let older_window = (is_file && window.start > min_start) || (snapshots && window.earlier);
+    let next = (position.byte > window.first_record || older_window).then_some(position);
+    Ok((page, next))
 }
 
 pub(crate) fn event(row: &Value, kind: EventKind) -> Event {
@@ -596,5 +747,201 @@ mod wire_tests {
         page.as_object_mut().unwrap().remove("next_cursor");
         page["events"] = json!(vec![page["events"][0].clone(); PAGE_EVENTS + 1]);
         assert!(decode(&page).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    #[test]
+    fn huge_transcript_bootstrap_reads_a_bounded_tail() {
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let file = fixture.as_file();
+        let end = 16 * 1024 * 1024 * 1024;
+        file.write_all_at(b"\n1\n2\n", end - 5).unwrap();
+        let source = Source::File(file.try_clone().unwrap());
+        let (window, bytes) = Window::open_range(&source, 0, None).unwrap();
+        assert_eq!(window.end, end);
+        assert_eq!(window.start, end - WINDOW_BYTES);
+        assert_eq!(bytes.len() as u64, WINDOW_BYTES);
+        let (page, _) = project_tail(
+            window,
+            &bytes,
+            tail_position(&bytes),
+            true,
+            0,
+            true,
+            false,
+            |line| {
+                decode_record(line, |row| {
+                    Ok(Record::Events(vec![event(row, EventKind::TurnStarted)]))
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(page.events.len(), 2);
+    }
+
+    #[test]
+    fn newest_first_recovers_the_record_crossing_a_byte_window() {
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let file = fixture.as_file();
+        for index in 0..30 {
+            let line = format!("{index:50000}\n");
+            file.write_all_at(line.as_bytes(), index * 50001).unwrap();
+        }
+        let mut pager = Pager::newest_first();
+        let mut read = |cursor: Option<&str>| {
+            pager
+                .read_records(
+                    "scope",
+                    (),
+                    cursor,
+                    0,
+                    None,
+                    |_| Ok((Source::File(file.try_clone().unwrap()), ())),
+                    |_| Ok(()),
+                    |line| {
+                        decode_record(line, |row| {
+                            Ok(Record::Events(vec![event(
+                                row,
+                                EventKind::TurnCompleted {
+                                    error: false,
+                                    turn_id: Some(row.to_string()),
+                                },
+                            )]))
+                        })
+                    },
+                )
+                .unwrap()
+        };
+        let tail = read(None);
+        let head = read(tail.next_cursor.as_deref());
+        assert!(head.next_cursor.is_none());
+        let turns = head
+            .events
+            .into_iter()
+            .chain(tail.events)
+            .map(|row| match row.kind {
+                EventKind::TurnCompleted {
+                    turn_id: Some(id), ..
+                } => id.parse::<u32>().unwrap(),
+                _ => panic!("expected turn offset"),
+            });
+        assert!(turns.eq(0..30));
+    }
+
+    #[test]
+    fn newest_first_can_split_one_record_across_pages() {
+        let mut pager = Pager::newest_first();
+        let mut read = |cursor: Option<&str>| {
+            pager
+                .read_records(
+                    "scope",
+                    (),
+                    cursor,
+                    0,
+                    None,
+                    |_| {
+                        Ok((
+                            Source::Snapshot {
+                                bytes: b"[]\n".to_vec(),
+                                earlier: false,
+                            },
+                            (),
+                        ))
+                    },
+                    |_| Ok(()),
+                    |line| {
+                        decode_record(line, |_| {
+                            Ok(Record::Events(
+                                (0..90)
+                                    .map(|index| {
+                                        event(
+                                            &Value::Null,
+                                            EventKind::TurnCompleted {
+                                                error: false,
+                                                turn_id: Some(index.to_string()),
+                                            },
+                                        )
+                                    })
+                                    .collect(),
+                            ))
+                        })
+                    },
+                )
+                .unwrap()
+        };
+        let tail = read(None);
+        let head = read(tail.next_cursor.as_deref());
+        assert!(head.next_cursor.is_none());
+        let turns = head
+            .events
+            .into_iter()
+            .chain(tail.events)
+            .map(|row| match row.kind {
+                EventKind::TurnCompleted {
+                    turn_id: Some(id), ..
+                } => id.parse::<u32>().unwrap(),
+                _ => panic!("expected turn offset"),
+            });
+        assert!(turns.eq(0..90));
+    }
+
+    #[test]
+    fn newest_first_paging_preserves_the_frozen_range() {
+        let fixture = tempfile::NamedTempFile::new().unwrap();
+        let file = fixture.as_file();
+        let mut text = Vec::new();
+        for index in 0..150 {
+            use std::io::Write;
+            writeln!(text, "{index}").unwrap();
+        }
+        file.write_all_at(&text, 0).unwrap();
+        let mut pager = Pager::newest_first();
+        let mut read = |cursor| {
+            pager
+                .read_records(
+                    "scope",
+                    (),
+                    cursor,
+                    0,
+                    None,
+                    |_| Ok((Source::File(file.try_clone().unwrap()), ())),
+                    |_| Ok(()),
+                    |line| {
+                        decode_record(line, |row| {
+                            Ok(Record::Events(vec![event(
+                                row,
+                                EventKind::Message {
+                                    role: Role::Assistant,
+                                    content: TextField::new(&row.to_string()),
+                                },
+                            )]))
+                        })
+                    },
+                )
+                .unwrap()
+        };
+        let values = |page: &Page| {
+            page.events
+                .iter()
+                .map(|event| match &event.kind {
+                    EventKind::Message { content, .. } => content.text.parse::<usize>().unwrap(),
+                    _ => panic!("expected message"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let newest = read(None);
+        assert_eq!(values(&newest), (86..150).collect::<Vec<_>>());
+        file.write_all_at(b"150\n", text.len() as u64).unwrap();
+        let cursor = newest.next_cursor.as_deref().unwrap();
+        let older = read(Some(cursor));
+        assert_eq!(values(&older), (22..86).collect::<Vec<_>>());
+        assert_eq!(values(&read(Some(cursor))), values(&older));
+        let oldest = read(older.next_cursor.as_deref());
+        assert_eq!(values(&oldest), (0..22).collect::<Vec<_>>());
+        assert!(oldest.next_cursor.is_none());
     }
 }

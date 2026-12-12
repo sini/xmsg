@@ -16,6 +16,12 @@ pub struct Reader {
 }
 
 impl Reader {
+    pub(crate) fn newest_first() -> Self {
+        Self {
+            pager: Pager::newest_first(),
+        }
+    }
+
     pub fn read(
         &mut self,
         store: &CodexStore,
