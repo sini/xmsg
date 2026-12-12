@@ -1,11 +1,10 @@
 //! Activity owner binding through the real resolver, against the session file Claude Code
 //! writes (`startedAt` in epoch milliseconds, `procStart` the process start token) and the
 //! owner a codex hook is admitted under.
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -121,17 +120,58 @@ fn claude_frame_binds_against_a_claude_format_session_file() {
     );
 }
 
-#[test]
-fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
     let tmp = TempDir::new().unwrap();
     let sessions = tmp.path().join("sessions");
     std::fs::create_dir(&sessions).unwrap();
     // This test process stands in for Claude Code; the hook runs under a shell that stays.
     let me = std::process::id();
     write_claude_session(&sessions, me, &live_start(me));
-    let sock = tmp.path().join("agent.sock");
-    let listener = UnixListener::bind(&sock).unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let sock_dir = tmp.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = sock_dir.join("agent.sock");
+
+    let (_db_dir, conn) = setup_db();
+    let db = Arc::new(Mutex::new(conn));
+    let mut agy_config = xmsg::agy::AgyConfig::default();
+    agy_config.proc_root = PathBuf::from("/proc");
+    let state = Arc::new(xmsg::http::AppState {
+        sessions_dirs: vec![sessions.clone()],
+        agy_config,
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "hook-non-exec-shell-test".into(),
+        max_body: 65536,
+        max_attachment_bytes: 65536,
+        request_counter: std::sync::atomic::AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        reply_ttl: Duration::from_secs(60),
+        idempotency_ttl: Duration::from_secs(60),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        fed_state: None,
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let engine = Arc::new(Mutex::new(ActivityEngine::disabled()));
+    xmsg::activity::register_runtime(&db, xmsg::activity::ActivityRuntime { engine, tx });
+    let my_uid = unsafe { libc::getuid() };
+    let listener = xmsg::agent::bind_agent_listener(&sock, my_uid)
+        .await
+        .unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = xmsg::agent::run_agent_server_with_listener(listener, state, my_uid).await;
+    });
+
     let mut hook = Kill(
         Command::new("sh")
             .arg("-c")
@@ -154,39 +194,11 @@ fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
                 .as_bytes(),
         )
         .unwrap();
-    let deadline = StdInstant::now() + Duration::from_secs(20);
-    let stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(StdInstant::now() < deadline, "the hook sent no frame");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => panic!("accept: {e}"),
-        }
-    };
-    // Darwin refuses setsockopt (EINVAL) once the hook has exited and closed its end, so the
-    // read is bounded by polling a non-blocking stream rather than by SO_RCVTIMEO.
-    stream.set_nonblocking(true).unwrap();
-    let deadline = StdInstant::now() + Duration::from_secs(10);
-    let mut reader = BufReader::new(stream);
-    let mut line = Vec::new();
-    while !line.ends_with(b"\n") {
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    StdInstant::now() < deadline,
-                    "the hook sent no complete frame"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => panic!("read: {e}"),
-        }
-    }
-    let frame: ActivityFrame = serde_json::from_slice(&line).unwrap();
-    let owner = frame.owner.expect("the hook sent no owner");
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for attested frame")
+        .expect("activity channel closed");
+    let owner = frame.owner.expect("the server attested no owner");
     assert_eq!(
         owner.pid, me,
         "the hook's owner must be the Claude session process, not the intermediate shell"
@@ -194,14 +206,15 @@ fn claude_hook_owner_is_the_session_ancestor_past_a_non_exec_shell() {
     let resolver = DbOwnerResolver {
         sessions_dirs: vec![sessions],
     };
-    let (_db, conn) = setup_db();
+    let (_db2, conn2) = setup_db();
     assert!(
         matches!(
-            resolver.resolve(&conn, &frame),
+            resolver.resolve(&conn2, &frame),
             BindingOutcome::Verified { .. }
         ),
         "the hook's own frame must bind"
     );
+    srv.abort();
 }
 
 #[test]
@@ -241,4 +254,119 @@ fn codex_hook_frame_binds_to_the_trusted_owner() {
         BackgroundPresence::None
     )
     .is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reaped_hook_after_ack_completes_walk() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+
+    let my_pid = std::process::id();
+    let my_start = xmsg::process::starttime(Path::new("/proc"), my_pid).unwrap();
+    let session_id = "0199cecf-5000-7000-8000-00000000cafe";
+    let entry = serde_json::json!({
+        "pid": my_pid,
+        "sessionId": session_id,
+        "name": "reap-test",
+        "cwd": "/workspace/reap-test",
+        "status": "idle",
+        "kind": "interactive",
+        "startedAt": 1000,
+        "updatedAt": 2000,
+        "procStart": my_start,
+        "messagingSocketPath": sessions.join(format!("{my_pid}.sock")).display().to_string(),
+    });
+    std::fs::write(sessions.join(format!("{my_pid}.json")), entry.to_string()).unwrap();
+
+    let conn = Connection::open_in_memory().unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let db = Arc::new(Mutex::new(conn));
+    let mut agy_config = xmsg::agy::AgyConfig::default();
+    agy_config.proc_root = PathBuf::from("/proc");
+    let state = Arc::new(xmsg::http::AppState {
+        sessions_dirs: vec![sessions],
+        agy_config,
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "hook-early-ack-test".into(),
+        max_body: 65536,
+        max_attachment_bytes: 65536,
+        request_counter: std::sync::atomic::AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        reply_ttl: Duration::from_secs(60),
+        idempotency_ttl: Duration::from_secs(60),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        fed_state: None,
+    });
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let engine = Arc::new(Mutex::new(ActivityEngine::disabled()));
+    xmsg::activity::register_runtime(&db, xmsg::activity::ActivityRuntime { engine, tx });
+
+    let sock_dir = dir.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let my_uid = unsafe { libc::getuid() };
+    let sock_path = sock_dir.join("agent.sock");
+    let listener = xmsg::agent::bind_agent_listener(&sock_path, my_uid)
+        .await
+        .unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = xmsg::agent::run_agent_server_with_listener(listener, state, my_uid).await;
+    });
+
+    let payload = serde_json::json!({
+        "session_id": session_id,
+        "hook_event_name": "UserPromptSubmit",
+    })
+    .to_string();
+
+    for i in 0..10 {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_xmsg"))
+            .args([
+                "activity",
+                "hook",
+                "claude",
+                "--sock",
+                sock_path.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        let status = child.wait().unwrap();
+        assert!(status.success(), "hook iteration {i} failed");
+
+        let received = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for attested frame at iteration {i}"))
+            .unwrap();
+        assert_eq!(
+            received.owner,
+            Some(OwnerProof {
+                pid: my_pid,
+                started_at: my_start.parse::<u64>().unwrap(),
+            })
+        );
+    }
+
+    srv.abort();
 }

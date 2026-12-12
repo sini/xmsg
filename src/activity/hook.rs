@@ -7,8 +7,8 @@ use serde_json::Value;
 
 use super::model::{
     ActivityFrame, ActivityHarness, BackgroundPresence, BlockKind, OwnerProof, WakePresence,
-    ACTIVITY_HOOK_DEADLINE_MS, ACTIVITY_HOOK_MAX_FRAME_BYTES, ACTIVITY_HOOK_MAX_JSON_DEPTH,
-    ACTIVITY_HOOK_MAX_STDIN_BYTES,
+    ACTIVITY_HOOK_ACK_CAP_MS, ACTIVITY_HOOK_DEADLINE_MS, ACTIVITY_HOOK_MAX_FRAME_BYTES,
+    ACTIVITY_HOOK_MAX_JSON_DEPTH, ACTIVITY_HOOK_MAX_STDIN_BYTES,
 };
 
 pub fn check_json_depth(bytes: &[u8], max_depth: usize) -> bool {
@@ -335,18 +335,11 @@ pub fn normalize_hook_payload(
 }
 
 fn detect_process_owner(harness: ActivityHarness) -> Option<OwnerProof> {
+    if harness == ActivityHarness::Claude {
+        return None;
+    }
     let proc_root = Path::new(crate::process::LIVE_PROC_ROOT);
-    // Claude Code may run the hook under a shell that does not exec it, so the owner is the
-    // ancestor holding the session file, found by the walk `register claude --hook` uses.
-    let claude = (harness == ActivityHarness::Claude)
-        .then(|| {
-            let dirs = crate::registry::resolve_sessions_dirs(Vec::new());
-            crate::registry::find_ancestor_session_entry(proc_root, &dirs, std::process::id())
-        })
-        .flatten()
-        .map(|(pid, start, _)| (pid, start));
-    let (pid, started_at) =
-        claude.or_else(|| crate::process::Ancestry::new(proc_root, std::process::id()).nth(1))?;
+    let (pid, started_at) = crate::process::Ancestry::new(proc_root, std::process::id()).nth(1)?;
     let started_at = started_at.parse::<u64>().ok()?;
     Some(OwnerProof { pid, started_at })
 }
@@ -389,14 +382,13 @@ pub fn send_frame_with_deadline(
         return false;
     }
     let _ = stream.flush();
-    // Wait for the server's attestation ack with a short bound (<= 500 ms) so
-    // the socket and process stay alive until peer_cred and ancestry
-    // attestation complete, without stalling if the server is wedged.
+    // Wait for the server's step-0 pin ack with a short bound (<= ACTIVITY_HOOK_ACK_CAP_MS)
+    // so the hook stays alive until SO_PEERPIDFD/stat step 0 completes without stalling.
     let now3 = Instant::now();
     if now3 >= deadline {
         return false;
     }
-    let ack_timeout = (deadline - now3).min(Duration::from_millis(500));
+    let ack_timeout = (deadline - now3).min(Duration::from_millis(ACTIVITY_HOOK_ACK_CAP_MS));
     let _ = stream.set_read_timeout(Some(ack_timeout));
     let mut ack_buf = [0u8; 64];
     matches!(stream.read(&mut ack_buf), Ok(n) if n > 0)
