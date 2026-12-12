@@ -1046,32 +1046,36 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       client.readHarness(target.node, target.session);
     }
   });
-  const txItems: Item[] = txSource
-    .filter(({ ev }) => filters[transcriptFilterKey(ev)])
-    .map(({ ev, key }) => {
-      const ts = "timestamp" in ev ? ev.timestamp : "at" in ev ? ev.at : undefined;
-      return { kind: "tx" as const, scope: "bound" as const, key, ev, sortAt: ts ? (Date.parse(ts) || 0) : 0 };
-    });
+  const txItemsTimed: Item[] = [];
+  const txItemsUntimed: Item[] = [];
+  for (const { ev, key } of txSource) {
+    if (!filters[transcriptFilterKey(ev)]) continue;
+    const ts = "timestamp" in ev ? ev.timestamp : "at" in ev ? ev.at : undefined;
+    const ms = ts ? Date.parse(ts) : NaN;
+    if (Number.isFinite(ms)) {
+      txItemsTimed.push({ kind: "tx", scope: "bound", key, ev, sortAt: ms });
+    } else {
+      txItemsUntimed.push({ kind: "tx", scope: "bound", key, ev, sortAt: 0 });
+    }
+  }
 
   const historyItems = readingItems(history, history.map((r) => textOf.get(r.key)!), "history", filters);
   const boundItems = readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters);
-  const combined = [...historyItems, ...boundItems, ...txItems].sort((a, b) => itemSortAt(a) - itemSortAt(b));
+  const combinedBound = [...boundItems, ...txItemsTimed].sort((a, b) => itemSortAt(a) - itemSortAt(b));
   const items: Item[] = [];
   if (historyItems.length) {
     items.push({ kind: "section", scope: "history", key: "section:history", label:
       `History at this address · read-only. ${earlier.length ? `Includes earlier generation ${earlier.join(", ")}. ` : ""}` +
       "Retained messages to and from this address; the server does not say which session generation they belong to." });
+    items.push(...historyItems);
   }
-  let boundSectionInserted = false;
-  for (const it of combined) {
-    if (history.length && !unknown && !boundSectionInserted && it.kind !== "tx" && it.scope === "bound") {
-      items.push({ kind: "section", scope: "bound", key: "section:bound", label: "Live since you opened this session" });
-      boundSectionInserted = true;
-    }
-    items.push(it);
-  }
-  if (history.length && !unknown && !boundSectionInserted) {
+  if (history.length && !unknown) {
     items.push({ kind: "section", scope: "bound", key: "section:bound", label: "Live since you opened this session" });
+  }
+  items.push(...combinedBound);
+  if (txItemsUntimed.length) {
+    items.push({ kind: "section", scope: "bound", key: "section:tx-untimed", label: "Harness transcript · untimed (in offset order)" });
+    items.push(...txItemsUntimed);
   }
   const byId = new Map(all.map((c) => [c.id, c.name]));
   const names = (a: string | undefined) => (a ? byId.get(a) ?? "outside your grant" : "unknown");
