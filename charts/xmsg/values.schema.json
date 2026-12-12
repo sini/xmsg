@@ -285,6 +285,9 @@
           },
           "uniqueItems": true
         },
+        "configChecksum": {
+          "type": "string"
+        },
         "prepareImage": {
           "type": "string",
           "minLength": 1

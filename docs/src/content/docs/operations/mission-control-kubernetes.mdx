@@ -53,6 +53,21 @@ copies, for example `"client_cert": "/etc/xmsg-collector/tls/tls.crt"` and
 `"web_tls": {"cert": "/etc/xmsg-collector/web-tls/tls.crt", "key":
 "/etc/xmsg-collector/web-tls/tls.key"}`. A listener on `0.0.0.0` requires `web_tls`.
 
+### Rolling the pod on a configuration change
+
+The pod template carries a `checksum/config` annotation, a hash of the three Secret values above
+and `collector.configChecksum`. Renaming a Secret therefore rolls the pod. The chart cannot read
+an existing Secret's contents, so a change to the data in a Secret with the same name does not
+roll the pod by itself. Set `collector.configChecksum` to any string that changes with that data,
+for example the sha256 of the `collector.json` you render:
+
+```sh
+helm upgrade mc ./charts/xmsg -f values.yaml \
+  --set-string collector.configChecksum="$(sha256sum collector.json | cut -d' ' -f1)"
+```
+
+Otherwise, run `kubectl rollout restart` on the StatefulSet after you change a Secret's data.
+
 ## State directory modes
 
 Set `persistence.storageClassName` to a class whose volumes support SQLite file locking.

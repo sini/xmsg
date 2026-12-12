@@ -85,6 +85,11 @@ collector:
   # More existing Secrets (web TLS, OIDC client secret, upstream-token key, allowlist), each
   # copied to /etc/xmsg-collector/<name>/<key>. Every copied file is 0600, owned by runAsUser.
   secrets: []
+  # Any string that changes when the referenced Secrets' contents change, for example a sha256
+  # of your rendered collector.json. The pod template's checksum/config annotation hashes it with
+  # the Secret names above, so a content-only change rolls the pod; the chart cannot read the
+  # Secrets itself.
+  configChecksum: ""
   # Image for the prepare init container; it needs a POSIX shell, cp, chmod and mkdir.
   prepareImage: busybox:1.37
   # A rollout restart on this schedule rereads rotated certificates; keep it shorter than the

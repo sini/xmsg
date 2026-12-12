@@ -264,6 +264,21 @@ def main():
     check("a restart image without a digest is refused by the schema",
           tagged.returncode != 0, f"rc={tagged.returncode}")
 
+    # A config-only change rolls the pod: the Secrets are external, so the annotation hashes
+    # their names and collector.configChecksum; an unrelated value leaves it alone.
+    def config_sum(sets=()):
+        sset = kinds(render(chart, sets), "StatefulSet")[0]
+        return sset["spec"]["template"]["metadata"].get("annotations", {}).get("checksum/config")
+    base_sum = config_sum()
+    check("pod template carries checksum/config", bool(base_sum), str(base_sum))
+    for label, sets in [("collector.configChecksum", ["collector.configChecksum=abc"]),
+                        ("collector.configSecret", ["collector.configSecret=other"]),
+                        ("collector.secrets", ["collector.secrets={web-tls}"]),
+                        ("tls.existingSecret", ["tls.existingSecret=other"])]:
+        check(f"changing {label} changes checksum/config", config_sum(sets) != base_sum)
+    check("changing collector.restartSchedule leaves checksum/config unchanged",
+          config_sum(["collector.restartSchedule=0 0 * * 0"]) == base_sum)
+
     check("Service exposes 9428", any(
         p.get("port") == 9428 for s in kinds(docs, "Service") for p in s["spec"]["ports"]))
     check("no peers ConfigMap in collector mode", not kinds(docs, "ConfigMap"))
