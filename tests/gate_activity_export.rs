@@ -226,6 +226,7 @@ fn ae1_ae2_ae3_ae4_ae5_claude_foreground_background_absent_and_wakes() {
             "scope",
             "ep",
             &ExportEvent {
+                recipient_receipt: None,
                 sequence: cycle * 2 + 1,
                 source_at: None,
                 observed_at: base_t,
@@ -757,6 +758,7 @@ fn ae17_ae22_ae24_restart_two_connection_replay_and_disable_fence() {
     };
     rec.apply_snapshot(&snap_disabled, 4000);
     let high_rev_ev = ExportEvent {
+        recipient_receipt: None,
         sequence: 99,
         source_at: None,
         observed_at: 4001,
@@ -995,6 +997,7 @@ fn ao2_ao4_ao5_ao7_bounded_hook_allowlist_scope_and_v2() {
         observed_at: 100,
         persisted_at: 100,
         observation: Observation {
+            recipient_receipt: None,
             source_at: None,
             kind: "activity_changed".into(),
             from: from.map(ToOwned::to_owned),

@@ -19,6 +19,7 @@ pub enum Error {
 
 #[derive(Clone, Debug)]
 pub struct Scope {
+    pub(crate) recipient_receipts: bool,
     node: String,
     targets: Option<BTreeSet<String>>,
     effective_labels: bool,
@@ -61,6 +62,7 @@ impl Scope {
             .map_err(|_| Error::InvalidSource)?;
         let fingerprint = hex::encode(Sha256::digest(encoded));
         Ok(Self {
+            recipient_receipts: false,
             node: node.into(),
             targets,
             effective_labels,
@@ -679,6 +681,8 @@ pub struct ExportEvent {
     pub available: Availability,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<crate::activity::ActivityDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_receipt: Option<crate::recipient_body::Receipt>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1015,6 +1019,12 @@ pub fn project_page(
             }
             (from, to, None)
         };
+        let receipt = observation.recipient_receipt.filter(|receipt| {
+            scope.recipient_receipts
+                && receipt.valid()
+                && from.as_ref() == Some(&receipt.sender)
+                && to.as_ref() == Some(&receipt.recipient)
+        });
         let projected = ExportEvent {
             sequence: event.sequence,
             source_at: observation.source_at.filter(|value| valid_time(*value)),
@@ -1033,6 +1043,7 @@ pub fn project_page(
             } else {
                 Availability::NotRecorded
             },
+            recipient_receipt: receipt,
             activity,
         };
         if encoded_size(&projected, MAX_EVENT_BYTES).is_err() {
@@ -1421,6 +1432,7 @@ mod tests {
             observed_at: NOW,
             persisted_at: NOW,
             observation: Observation {
+                recipient_receipt: None,
                 source_at: Some(NOW),
                 kind: "message_recorded".into(),
                 from: Some(ID.into()),

@@ -4,7 +4,7 @@
  * [node, endpoint id, generation], and everything kept for the reader (scroll, selection, draft)
  * is keyed on exactly that.
  */
-import { exactReplyKey, transcriptKey } from "../../mc-roster/src/projection.ts";
+import { bodyTextKey, exactReplyKey, recipientCopy, transcriptKey } from "../../mc-roster/src/projection.ts";
 import type { ChannelMessageRow, RosterStore } from "../../mc-roster/src/projection.ts";
 import type { EndpointEntry, ExecutorPendingAction, ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
 import { listAgents } from "../../mc-roster/src/conversations.ts";
@@ -148,7 +148,7 @@ export function partition(
 }
 
 export type RowText =
-  | { kind: "text"; text: string; truncated: boolean }
+  | { kind: "text"; text: string; truncated: boolean; recipientCopy?: boolean }
   | { kind: "pending"; job: FetchJob }
   | { kind: "none"; why: string }
   | { kind: "deferred"; job: FetchJob }
@@ -171,7 +171,7 @@ export interface Access {
  * ask: nodes built before the label was set labelled captured sends `not_recorded`, so the body is
  * always asked for. Server answers come back as `body:` / `reply:` codes that plainWhy turns into words.
  */
-export function rowText(store: RosterStore, row: ChannelMessageRow, access: Access): RowText {
+export function rowText(store: RosterStore, row: ChannelMessageRow, access: Access, selectedRecipient?: string): RowText {
   if (access.viewer) return { kind: "none", why: "observers do not receive message text" };
   if (!row.message_id) return { kind: "none", why: "the event names no message" };
   if (row.reply_id !== undefined) {
@@ -195,18 +195,20 @@ export function rowText(store: RosterStore, row: ChannelMessageRow, access: Acce
     return { kind: "none", why: "reply text purged or not retained at its node" };
   }
   if (!access.body) return { kind: "none", why: "this sign-in has no message_body grant" };
-  const node = nodeOfAddress(store, row.from) ??
+  const receipt = recipientCopy(store, row, selectedRecipient);
+  if (receipt === null) return { kind: "none", why: "the recipient’s session changed" };
+  const node = receipt?.recipient.split("@").at(-1) ?? nodeOfAddress(store, row.from) ??
     row.stages.find((s) => s.kind === "message_recorded")?.node ?? row.stages[0]?.node;
   if (!node) return { kind: "none", why: "no node reported this message" };
-  const b = store.messageBodies.get(transcriptKey(node, row.message_id));
-  const job: FetchJob = { kind: "body", node, messageId: row.message_id };
+  const b = store.messageBodies.get(bodyTextKey(node, row.message_id, receipt));
+  const job: FetchJob = { kind: "body", node, messageId: row.message_id, receipt };
   if (!b || b.loading) return { kind: "pending", job };
-  if (b.error === "unsupported") return { kind: "unsupported", job: { ...job, legacy: true } };
+  if (b.error === "unsupported" && !receipt) return { kind: "unsupported", job: { ...job, legacy: true } };
   if (b.error === "deferred") return { kind: "deferred", job };
   if (b.error) return { kind: "none", why: `body:${b.error}` };
   // The node captures text (a node that does not refuses the read) but holds none for this message.
   if (!b.body) return { kind: "none", why: row.available === "retained_at_capture" ? "body:purged" : "body:not_recorded" };
-  return { kind: "text", text: b.body.text, truncated: b.body.truncated };
+  return { kind: "text", text: b.body.text, truncated: b.body.truncated, recipientCopy: receipt !== undefined };
 }
 
 /**

@@ -31,7 +31,11 @@ const CACHE_ENTRIES: usize = 4096;
 
 /// A frame for the WebSocket loop to send: the node it discloses (checked against the mask at
 /// handoff), or `None` for the closing `text_batch_done`.
-pub(super) type Frame = (Option<String>, Value);
+pub(super) type Frame = (
+    Option<String>,
+    Value,
+    Option<crate::recipient_body::Receipt>,
+);
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct Key {
@@ -42,6 +46,7 @@ struct Key {
     node: String,
     message_id: String,
     seq: Option<i64>,
+    receipt: Option<crate::recipient_body::Receipt>,
 }
 
 /// Successful text reads, in memory only, for `CACHE_TTL`, at most `CACHE_ENTRIES`, oldest
@@ -157,6 +162,9 @@ fn frame(id: u32, item: &TextItem, outcome: &Outcome) -> Value {
         "v": 1, "type": "text_item", "re": id,
         "node": item.node, "message_id": item.message_id,
     });
+    if let Some(receipt) = &item.receipt {
+        frame["receipt"] = json!(receipt);
+    }
     if let Some(seq) = item.seq {
         frame["seq"] = json!(seq);
     }
@@ -183,6 +191,7 @@ async fn emit(
         .iter()
         .map(|(item, outcome)| TextAudit {
             body: item.seq.is_none(),
+            recipient_copy: item.receipt.is_some(),
             node: &item.node,
             message_id: &item.message_id,
             after: item.seq.map(|seq| seq - 1),
@@ -198,7 +207,7 @@ async fn emit(
             other => other.clone(),
         };
         let node = node.map(str::to_owned).or_else(|| Some(item.node.clone()));
-        out.send((node, frame(id, item, &outcome)))
+        out.send((node, frame(id, item, &outcome), item.receipt.clone()))
             .await
             .map_err(|_| ())?;
     }
@@ -216,6 +225,7 @@ async fn read_origin(
         .map(|item| TextQuery {
             message_id: item.message_id.clone(),
             seq: item.seq,
+            receipt: item.receipt.clone(),
         })
         .collect();
     let read = fetcher
@@ -252,6 +262,39 @@ async fn read_origin(
     (node, answers)
 }
 
+pub(super) fn recipient_current(
+    hub: &ReadHub,
+    node: &str,
+    message_id: &str,
+    receipt: &crate::recipient_body::Receipt,
+) -> bool {
+    let Some((recipient, origin)) = receipt.recipient.rsplit_once('@') else {
+        return false;
+    };
+    origin == node
+        && receipt.valid()
+        && hub
+            .harness_source(node, recipient, false)
+            .is_some_and(|(_, route, _)| route.starts_with("direct:"))
+        && hub
+            .with_node(node, |view| {
+                view.is_some_and(|view| {
+                    view.endpoints.iter().any(|endpoint| {
+                        endpoint.descriptor.id == receipt.recipient
+                            && endpoint.activity_stale == Some(false)
+                            && endpoint.activity.as_ref().is_some_and(|activity| {
+                                activity.state_epoch == receipt.state_epoch
+                                    && activity.incarnation == receipt.incarnation
+                            })
+                    }) && view.exchanges.iter().any(|row| {
+                        row.event.message_id.as_deref() == Some(message_id)
+                            && row.event.recipient_receipt.as_ref() == Some(receipt)
+                    })
+                })
+            })
+            .unwrap_or(false)
+}
+
 /// Runs one `text_batch` to completion, sending each answer as it is ready and then
 /// `text_batch_done`. Runs as its own task; the WebSocket loop only forwards the frames.
 pub(super) async fn run(
@@ -280,6 +323,7 @@ pub(super) async fn run(
         node: item.node.clone(),
         message_id: item.message_id.clone(),
         seq: item.seq,
+        receipt: item.receipt.clone(),
     };
 
     let mut now = Vec::new();
@@ -292,7 +336,11 @@ pub(super) async fn run(
         };
         if !allowed {
             now.push((item, Err(Code::Forbidden)));
-        } else if masked(&item.node) {
+        } else if masked(&item.node)
+            || item.receipt.as_ref().is_some_and(|receipt| {
+                mask.is_err() || !recipient_current(&hub, &item.node, &item.message_id, receipt)
+            })
+        {
             now.push((item, Err(Code::NotFoundOrDenied)));
         } else if let Some(text) = epoch.and_then(|epoch| hub.text_cache.get(&key(&item, epoch))) {
             now.push((item, Ok(text)));
@@ -327,7 +375,7 @@ pub(super) async fn run(
     while let Some((node, answers)) = reads.next().await {
         if let Some(epoch) = epoch {
             for (item, outcome) in &answers {
-                if let Ok(text) = outcome {
+                if let (None, Ok(text)) = (&item.receipt, outcome) {
                     hub.text_cache.put(key(item, epoch), text.clone());
                 }
             }
@@ -340,6 +388,10 @@ pub(super) async fn run(
         }
     }
     let _ = out
-        .send((None, json!({"v": 1, "type": "text_batch_done", "re": id})))
+        .send((
+            None,
+            json!({"v": 1, "type": "text_batch_done", "re": id}),
+            None,
+        ))
         .await;
 }

@@ -90,6 +90,7 @@ sent with Mission Control's **Show message**, start the sending node with:
 | Flag | Environment | Default |
 | --- | --- | --- |
 | `--capture-message-bodies` | `XMSG_CAPTURE_MESSAGE_BODIES` | off |
+| `--capture-recipient-message-bodies` (planned) | `XMSG_CAPTURE_RECIPIENT_MESSAGE_BODIES` | off |
 | `--message-body-retention-secs` | `XMSG_MESSAGE_BODY_RETENTION_SECS` | `604800` (7 days) |
 
 - **What is stored:** the text of each send the node accepts, up to 16 KiB per
@@ -1568,3 +1569,20 @@ agent asked to "share" a session is making a valid owner request.
 - Publication cannot be undone for anyone who already saved what was shown.
 - Secrets are kept out of agent context at the source. If one reaches a transcript, treat it as an
   incident: escalate and rotate it. There is no scanner.
+
+### Inbound message copies (planned)
+
+Enable both capture flags on a receiving node to retain text from verified direct
+federated sends delivered to a live local session. A copy follows the receiving
+node's retention window. The node binds it to the verified sender, message ID and
+exact local session incarnation. If it cannot verify the process incarnation, it
+skips capture. Disabling inbound capture removes its stored copies.
+
+For an authorized session, Mission Control can fetch a labeled **recipient copy**
+from the receiving node, even if the sender's node grants no observation access.
+The existing session-text entitlement and the receiver's peer scope both apply.
+The receiving node audits the read. Relays and the collector do not store copies.
+
+Upgrade the collector before enabling inbound capture on a node so it can decode
+the new receipt metadata. The inbound option is separate from sender capture and
+requires an explicit opt-in on each receiver.

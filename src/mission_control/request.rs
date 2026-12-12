@@ -115,6 +115,8 @@ pub(super) struct TextItem {
     pub message_id: String,
     #[serde(default)]
     pub seq: Option<i64>,
+    #[serde(default)]
+    pub receipt: Option<crate::recipient_body::Receipt>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -322,6 +324,7 @@ pub(super) fn decode_for_role_with_public(
                         && crate::observe_texts::TextQuery {
                             message_id: item.message_id.clone(),
                             seq: item.seq,
+                            receipt: item.receipt.clone(),
                         }
                         .valid()
                 }) =>

@@ -704,6 +704,7 @@ mod tests {
         let exchange = |seq| Delta::Exchange {
             node: "laptop".into(),
             event: ExportEvent {
+                recipient_receipt: None,
                 sequence: seq,
                 kind: EventKind::MessageRecorded,
                 source_at: None,

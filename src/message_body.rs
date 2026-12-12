@@ -151,16 +151,18 @@ pub fn forget(conn: &Connection, message_id: &str) -> rusqlite::Result<()> {
 
 /// Deletes bodies past the retention window (all of them when capture is off).
 pub fn purge(conn: &Connection) -> rusqlite::Result<usize> {
-    match retention(conn)? {
+    let recipient = crate::recipient_body::purge(conn)?;
+    let own = match retention(conn)? {
         Some(retention) => conn.execute(
             "DELETE FROM message_bodies WHERE created_at < ?1",
             [cutoff(retention)],
         ),
         None => conn.execute("DELETE FROM message_bodies", []),
-    }
+    }?;
+    Ok(own.saturating_add(recipient))
 }
 
-fn truncate(text: &str) -> (&str, bool) {
+pub(crate) fn truncate(text: &str) -> (&str, bool) {
     if text.len() <= MAX_MESSAGE_BODY_BYTES {
         return (text, false);
     }
@@ -419,7 +421,7 @@ impl PublicCapture {
     }
 }
 
-fn audit(
+pub(crate) fn audit(
     conn: &Connection,
     peer: &str,
     route: &str,

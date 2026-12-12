@@ -812,6 +812,7 @@ impl Export {
     fn activity_changed(&self, id: &str, descriptor: xmsg::activity::ActivityDescriptor) {
         let now = xmsg::storage::now_epoch_secs();
         self.push(ExportEvent {
+            recipient_receipt: None,
             sequence: 0,
             source_at: Some(now),
             observed_at: now,
@@ -1991,6 +1992,7 @@ async fn l3_reply_is_stored_at_the_leaf_and_joined_by_reply_id() {
         .unwrap();
     let now = xmsg::storage::now_epoch_secs();
     send.export.push(ExportEvent {
+        recipient_receipt: None,
         sequence: 0,
         source_at: Some(now),
         observed_at: now,

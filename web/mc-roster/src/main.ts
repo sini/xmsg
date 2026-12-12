@@ -4,9 +4,9 @@ import { endpointSelection as agentSelection, executorSelection, sessionPanel, t
 import { choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import type { LegacyTextTarget } from "./projection.ts";
-import { CLIENT_DEFAULTS, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "./projection.ts";
+import { bodyTextKey, CLIENT_DEFAULTS, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
-import type { ExecutorSessionRow, HarnessPage, ServerMessage, TextItem } from "./protocol.ts";
+import type { ExecutorSessionRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import type { Agent, SendView } from "./conversations.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
@@ -345,9 +345,9 @@ class MissionControlClient {
       },
       onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
       onLoadMessageBody: (node, messageId) => this.requestMessageBody(node, messageId),
-      onContinueText: (node, messageId, seq) => {
+      onContinueText: (node, messageId, seq, receipt) => {
         const target = { node, messageId, seq };
-        if (this.store.legacyTextState(target)?.error === "unsupported") {
+        if (!receipt && this.store.legacyTextState(target)?.error === "unsupported") {
           if (this.viewer || this.textHalted || !this.store.wsOpen) return;
           const id = this.nextId++;
           this.pendingLegacyText.set(id, target);
@@ -356,7 +356,7 @@ class MissionControlClient {
           this.renderNow();
           return;
         }
-        if (seq === undefined) this.store.messageBodies.delete(transcriptKey(node, messageId));
+        if (seq === undefined) this.store.messageBodies.delete(bodyTextKey(node, messageId, receipt));
         else this.store.exactReplies.delete(exactReplyKey(node, messageId, seq));
         this.renderNow();
       },
@@ -408,20 +408,21 @@ class MissionControlClient {
   private readTextBatch(order: HTMLElement[]): void {
     if (this.textBatch) return;
     const caps = this.store.capabilities;
-    const items: { node: string; message_id: string; seq?: number }[] = [];
+    const items: { node: string; message_id: string; seq?: number; receipt?: RecipientReceipt }[] = [];
     const seen = new Set<string>();
     const bodies = new Set<string>();
     const replies = new Set<string>();
     let bytes = 64;
     for (const e of order) {
       if (items.length >= TEXT_BATCH_ROWS) break;
-      const { textWant, textNode, textMessage, textSeq } = e.dataset;
+      const { textWant, textNode, textMessage, textSeq, textReceipt } = e.dataset;
       if (!textNode || !textMessage) continue;
-      const key = transcriptKey(textNode, textMessage);
+      const receipt: RecipientReceipt | undefined = textReceipt ? JSON.parse(textReceipt) : undefined;
+      const key = bodyTextKey(textNode, textMessage, receipt);
       if (textWant === "body" ? !caps.includes("message_body") : !caps.includes("transcript")) continue;
       if (textWant !== "body" && textSeq === undefined) continue;
       const seq = textWant === "body" ? undefined : Number(textSeq);
-      const item = seq === undefined ? { node: textNode, message_id: textMessage } : { node: textNode, message_id: textMessage, seq };
+      const item = seq === undefined ? { node: textNode, message_id: textMessage, receipt } : { node: textNode, message_id: textMessage, seq };
       const itemKey = `${key}\0${seq ?? ""}`;
       if (seen.has(itemKey)) continue;
       bytes += JSON.stringify(item).length + 1;
@@ -461,7 +462,7 @@ class MissionControlClient {
   private receiveTextItem(msg: TextItem): void {
     const batch = this.textBatch;
     if (!batch || msg.re !== batch.id) return;
-    const key = transcriptKey(msg.node, msg.message_id);
+    const key = bodyTextKey(msg.node, msg.message_id, msg.receipt);
     const replyKey = msg.seq === undefined ? null : exactReplyKey(msg.node, msg.message_id, msg.seq);
     if (replyKey === null ? !batch.bodies.delete(key) : !batch.replies.delete(replyKey)) return;
     if (msg.code === "rate_limited") {
@@ -1226,6 +1227,7 @@ class MissionControlClient {
               "message_body",
               "text_batch",
               "body_capture_reasons",
+              "recipient_body",
               ...(this.offeredLive ? ["live_view"] : []),
               "pane_view",
             ],

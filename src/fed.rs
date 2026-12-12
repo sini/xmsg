@@ -4608,6 +4608,33 @@ async fn fed_send_message_handler(
     let body_len = envelope.body.len();
     let target_session_id = target.session().session_id.clone();
     let recipient_harness = target.recipient_harness().to_string();
+    let receipt = if envelope.forwarded.is_none()
+        && !target.is_parked()
+        && matches!(
+            &target,
+            crate::http::ResolvedTarget::Claude(..)
+                | crate::http::ResolvedTarget::Codex(..)
+                | crate::http::ResolvedTarget::Agy(..)
+        ) {
+        origin.machine_ref().and_then(|sender| {
+            let db = fed_state.db.lock().ok()?;
+            match crate::recipient_body::bind(
+                &db,
+                &fed_state.agy_config.proc_root,
+                sender,
+                format!("{target_session_id}@{}", fed_state.node_name),
+                target.session().pid,
+            ) {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    tracing::warn!(%error, "could not verify the inbound receipt");
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
 
     // 6. Idempotent delivery (X1): an ID recorded as delivered, queued or being delivered
     // is answered from its record, never delivered again. An ID recorded as a failure was
@@ -4686,9 +4713,26 @@ async fn fed_send_message_handler(
                     .db
                     .lock()
                     .map_err(|e| AppError::Internal(e.to_string()))?;
-                let _ = crate::observe_effects::autocommit_registered(&db, |observed_connection| {
-                    storage::update_message_outcome(observed_connection, &envelope.id, outcome_str)
-                });
+                let recorded = (|| -> rusqlite::Result<()> {
+                    let tx = crate::observe_effects::transaction(&fed_state.db, &db)?;
+                    if let Some(receipt) = receipt.as_ref().filter(|_| outcome_str == "delivered") {
+                        crate::recipient_body::capture(
+                            &tx,
+                            &fed_state.agy_config.proc_root,
+                            &envelope.id,
+                            receipt,
+                            &envelope.body,
+                        )?;
+                    }
+                    storage::update_message_outcome(&tx, &envelope.id, outcome_str)?;
+                    tx.commit()
+                })();
+                if let Err(error) = recorded {
+                    tracing::warn!(%error, "failed to finalize inbound message outcome");
+                    let _ = crate::observe_effects::autocommit_registered(&db, |conn| {
+                        storage::update_message_outcome(conn, &envelope.id, outcome_str)
+                    });
+                }
             }
             Ok((
                 StatusCode::ACCEPTED,

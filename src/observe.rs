@@ -67,6 +67,8 @@ pub struct Observation {
     pub body_availability: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<crate::activity::ActivityDescriptor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_receipt: Option<crate::recipient_body::Receipt>,
 }
 
 impl Observation {

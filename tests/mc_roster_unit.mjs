@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey } from "../web/mc-roster/src/projection.ts";
+import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey, recipientCopy } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 import { formatPendingAction } from "../web/mc-roster/src/status.ts";
 import { textFailure } from "../web/mc-roster/src/conversations.ts";
@@ -1631,4 +1631,31 @@ test("disabled capture is distinct from a denied message read", () => {
     transient: false,
   });
   assert.equal(textFailure("not_found_or_denied").why, "not permitted");
+});
+
+test("recipient copies merge with the verified sender and stop at a new incarnation", () => {
+  const store = new RosterStore();
+  store.capabilities = ["recipient_body"];
+  const epoch = "a".repeat(32);
+  const receipt = { sender: "writer@gateway", recipient: "worker@receiver", state_epoch: epoch, incarnation: 1 };
+  const activity = { state: "idle", state_epoch: epoch, incarnation: 1, revision: 1, changed_at: 1, fresh_at: 1 };
+  store.nodes.set("receiver", {
+    status: "healthy",
+    endpoints: [{ descriptor: { id: receipt.recipient }, activity, activity_stale: false }],
+  });
+  const item = (node, sequence, fields) => ({
+    kind: "exchange", node,
+    event: { sequence, observed_at: 1, persisted_at: 1, kind: "arrival",
+      from: receipt.sender, to: receipt.recipient, message_id: "one", available: "not_recorded", ...fields },
+  });
+  const page = (items) => {
+    const raw = JSON.stringify({ v: 1, type: "history_page", re: 5, truncated: false, items });
+    store.applyMessage(decodeServerMessage(raw), Buffer.byteLength(raw), 1000);
+  };
+  page([item("gateway", 1, {}), item("receiver", 2, { recipient_receipt: receipt })]);
+  assert.equal(store.channelRows.length, 1);
+  assert.deepEqual(recipientCopy(store, store.channelRows[0], receipt.recipient), receipt);
+  assert.equal(recipientCopy(store, store.channelRows[0], "other@receiver"), undefined);
+  activity.incarnation += 1;
+  assert.equal(recipientCopy(store, store.channelRows[0], receipt.recipient), null);
 });

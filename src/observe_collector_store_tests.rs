@@ -32,6 +32,7 @@ fn page(sequence: i64) -> ExportPage {
         epoch: "epoch".into(),
         scope: "a".repeat(64),
         events: vec![ExportEvent {
+            recipient_receipt: None,
             sequence,
             source_at: Some(NOW),
             observed_at: NOW,
