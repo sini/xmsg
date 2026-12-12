@@ -1080,6 +1080,7 @@ pub struct HistoryExport {
     pub events: Vec<ExportEvent>,
     pub before: Option<String>,
     pub gap: bool,
+    pub end_of_available_history: bool,
 }
 
 impl HistoryQuery {
@@ -1115,6 +1116,7 @@ impl HistoryExport {
                 .windows(2)
                 .any(|pair| pair[0].sequence <= pair[1].sequence)
             || (self.gap && (!self.events.is_empty() || self.before.is_some()))
+            || self.end_of_available_history != (!self.gap && self.before.is_none())
             || self.before.as_ref().is_some_and(|token| token.len() > 512)
         {
             return Err(Error::InvalidSource);
@@ -1250,6 +1252,7 @@ pub fn history_export(
         thread: query.thread.clone(),
         watermark: page.watermark,
         events: projected,
+        end_of_available_history: !page.gap && before.is_none(),
         before,
         gap: page.gap,
     };
