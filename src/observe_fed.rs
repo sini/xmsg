@@ -610,6 +610,7 @@ impl HarnessStream {
     fn current(&self) -> bool {
         std::time::Instant::now() < self.deadline
             && current(&self.state, &self.admission).is_ok()
+            && self.query.activity_current(&self.state.fed)
             && self
                 .state
                 .fed
@@ -677,7 +678,7 @@ async fn harness_live(
         false,
     )
     .map_err(|_| denied())?;
-    if !scope.allows(&query.session) {
+    if !scope.allows(&query.selection.session) {
         return Err(denied());
     }
     consume_rate(&state.fed, &admission.peer, ReadBudget::OwnerText)?;
@@ -698,7 +699,8 @@ async fn harness_live(
     crate::harness_transcript::audit_live(
         &stream.state.fed,
         &stream.admission.peer,
-        &stream.query.session,
+        &stream.query.selection.session,
+        None,
     )
     .map_err(|_| unavailable())?;
     let frames = futures_util::stream::unfold(
@@ -707,7 +709,7 @@ async fn harness_live(
             if ended || !stream.current() {
                 return None;
             }
-            let snapshot = first.is_some() && query.checkpoint.is_none();
+            let snapshot = first.is_some() && query.selection.checkpoint.is_none();
             let page = if let Some(first) = first {
                 first
             } else {
@@ -724,6 +726,7 @@ async fn harness_live(
                 page.rows.last().map_or_else(
                     || {
                         query
+                            .selection
                             .checkpoint
                             .as_ref()
                             .map_or(page.watermark, |cursor| cursor.offset)
@@ -731,19 +734,38 @@ async fn harness_live(
                     |row| row.offset,
                 )
             };
-            query.checkpoint = Some(Checkpoint {
+            query.selection.checkpoint = Some(Checkpoint {
                 incarnation: page.incarnation.clone(),
                 offset,
             });
             let frame = crate::observe::harness_live::Frame {
                 v: 1,
                 node: stream.state.fed.node_name.clone(),
-                session: query.session.clone(),
+                session: query.selection.session.clone(),
                 snapshot,
                 page,
             };
             let mut bytes = serde_json::to_vec(&frame).ok()?;
             bytes.push(b'\n');
+            let release = stream.clone();
+            let length = bytes.len();
+            let audited = tokio::task::spawn_blocking(move || {
+                release.current()
+                    && release.query.generation_current(&release.state.fed)
+                    && crate::harness_transcript::audit_live(
+                        &release.state.fed,
+                        &release.admission.peer,
+                        &release.query.selection.session,
+                        Some(length),
+                    )
+                    .is_ok()
+            })
+            .await
+            .ok()?;
+            if !audited || !stream.current() || !stream.query.generation_current(&stream.state.fed)
+            {
+                return None;
+            }
             Some((
                 Ok::<_, std::convert::Infallible>(bytes),
                 (stream, query, None, ended),

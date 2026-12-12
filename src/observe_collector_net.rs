@@ -962,8 +962,8 @@ impl Client {
                 body: response.into_body(),
                 pending: Vec::new(),
                 node: node.into(),
-                session: query.session,
-                checkpoint: query.checkpoint,
+                session: query.selection.session,
+                checkpoint: query.selection.checkpoint,
                 _driver: driver,
                 _leases: leases,
             })

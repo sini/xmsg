@@ -248,6 +248,7 @@ async fn session(
             .has_permission(super::authority::Permission::Transcript);
     let pane_config = super::pane_view::configured(&issuer, &record);
     let remote_pane_nodes = super::pane_view::configured_remote_nodes(&issuer, &record);
+    let transcript_lane = offered.len() == 1 && offered[0] == "harness_live";
     let capabilities: Vec<_> = [
         "public_roster",
         "observe",
@@ -260,6 +261,7 @@ async fn session(
         "transcript",
         "harness_transcript",
         "harness_live",
+        "harness_live_lane",
         "message_body",
         "text_batch",
     ]
@@ -292,8 +294,14 @@ async fn session(
             || (community && public_transcripts)
             || (!community && super::harness_transcript::entitled(&record, ""))
     })
-    .filter(|name| {
-        *name != "harness_live" || (!community && super::harness_transcript::entitled(&record, ""))
+    .filter(|name| match *name {
+        "harness_live" => {
+            transcript_lane && !community && super::harness_transcript::entitled(&record, "")
+        }
+        "harness_live_lane" => {
+            !transcript_lane && !community && super::harness_transcript::entitled(&record, "")
+        }
+        _ => !transcript_lane,
     })
     .filter(|name| offered.iter().any(|item| item == name))
     .collect();
@@ -438,7 +446,7 @@ async fn session(
                 let Some((active, id, sub)) = harness_subscription.as_ref() else { continue; };
                 if *active != sequence { continue; }
                 let payload = json!({"v":1,"type":"harness_live","re":id,"sub":sub,"frame":frame}).to_string();
-                match send_audited_frame(&mut socket, &writer, &[&binding.node], payload, None,
+                match send_audited_frame(&mut socket, &writer, &[&binding.node], payload, None, true,
                     |state, bytes| binding.complete(&hub, state, &record, bytes)).await
                 {
                     Ok(()) => {}
@@ -447,7 +455,15 @@ async fn session(
                         let (_, id, _) = harness_subscription.take().unwrap();
                         if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() { break; }
                     }
-                    Err(WriteFailure::Ended) => break,
+                    Err(WriteFailure::Ended) => {
+                        let (code, reason) = if writer.still_live() {
+                            (4408, "harness_live_resume_required")
+                        } else {
+                            (4403, "revoked")
+                        };
+                        let _ = tokio::time::timeout(Duration::from_millis(250), close(&mut socket, code, reason)).await;
+                        break;
+                    },
                 }
             }
             Some(Ok((sequence, result))) = harness_live_tasks.join_next(), if !harness_live_tasks.is_empty() => {
@@ -468,7 +484,7 @@ async fn session(
                             "node": node, "session": session, "page": capture.page,
                         }).to_string();
                         let mut byte_refused = false;
-                        match send_audited_frame(&mut socket, &writer, &[&node], payload, None, |state, bytes| {
+                        match send_audited_frame(&mut socket, &writer, &[&node], payload, None, false, |state, bytes| {
                             if community {
                                 match capture.complete_public(&issuer, &hub, state, &record, bytes) {
                                     Ok(()) => true,
@@ -525,7 +541,13 @@ async fn session(
                         }
                         refused = 0;
                         client_tokens -= 1.0;
-                        match request::decode_for_role_with_public(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes,viewer || community,community && public_messages,community && public_transcripts) {
+                        let decoded = request::decode_for_role_with_public(text.as_bytes(),limits.max_json_depth,limits.max_string_bytes,viewer || community,community && public_messages,community && public_transcripts);
+                        if transcript_lane && decoded.as_ref().is_ok_and(|request|
+                            !matches!(request, ClientMessage::HarnessLive { .. } | ClientMessage::Unsubscribe { .. })) {
+                            if send_error(&mut socket, None, Code::Forbidden, false).await.is_err() { break; }
+                            continue;
+                        }
+                        match decoded {
                             Ok(ClientMessage::Hello { id, .. }) => {
                                 let _ = send_error(&mut socket,Some(id),Code::BadMessage,true).await;
                                 let _ = close(&mut socket,4400,"bad_message").await;
@@ -1417,7 +1439,7 @@ async fn send_pane(
     if payload.len() > super::pane_view::MAX_FRAME {
         return Err(WriteFailure::ScopeBeforeHandoff);
     }
-    send_audited_frame(socket, writer, &[node], payload, None, |state, _| {
+    send_audited_frame(socket, writer, &[node], payload, None, false, |state, _| {
         super::pane_view::complete(
             issuer,
             state,
@@ -1505,6 +1527,7 @@ async fn send_public_message_body(
         &[node],
         payload,
         Some((hub, &poll)),
+        false,
         |state, bytes| {
             let Ok(current) = state.community_record(&record.record_id) else {
                 return false;
@@ -1529,6 +1552,7 @@ async fn send_audited_frame(
     nodes: &[&str],
     payload: String,
     public_poll: Option<(&ReadHub, &Arc<super::public_projection::Poll>)>,
+    live_harness: bool,
     complete: impl FnOnce(&super::authority::State, usize) -> bool,
 ) -> Result<(), WriteFailure> {
     let bytes = payload.len();
@@ -1544,7 +1568,11 @@ async fn send_audited_frame(
         writer.queued_projection_gate(!nodes.is_empty(), true).await;
     }
     tokio::time::timeout(
-        Duration::from_millis(writer.limits.slow_consumer_close_ms),
+        Duration::from_millis(if live_harness {
+            writer.limits.slow_consumer_close_ms.min(2_000)
+        } else {
+            writer.limits.slow_consumer_close_ms
+        }),
         async {
             poll_fn(|cx| {
                 match writer.handoff(nodes.iter().copied(), None, || {
@@ -1578,6 +1606,10 @@ async fn send_audited_frame(
                         },
                     )
                     .map_err(|_| WriteFailure::ScopeBeforeHandoff)??;
+            }
+            #[cfg(test)]
+            if live_harness {
+                writer.queued_projection_gate(true, false).await;
             }
             poll_fn(|cx| {
                 match writer.handoff(nodes.iter().copied(), None, || {
@@ -1627,6 +1659,7 @@ async fn send_public_roster(
         &nodes,
         frame.to_string(),
         Some((hub, &poll)),
+        false,
         |state, bytes| {
             if record.class != super::authority::Class::Community {
                 return true;

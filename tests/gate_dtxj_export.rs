@@ -1569,10 +1569,10 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
             ..Default::default()
         },
     );
-    {
+    let generation = {
         let mut runtime = runtime.lock().unwrap();
         let config = runtime.config.clone();
-        assert!(runtime
+        runtime
             .store
             .register_fresh_root(
                 &config,
@@ -1583,11 +1583,50 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
                     cwd_hint: None,
                     label_override: None,
                     allow_candidate: false,
-                }
+                },
             )
             .unwrap()
-            .is_some());
-    }
+            .unwrap()
+            .generation
+    };
+    let epoch = "a".repeat(32);
+    let mut activity = xmsg::activity::ActivityEngine::disabled();
+    activity.enabled = true;
+    activity.state_epoch = epoch.clone();
+    let now = xmsg::storage::now_epoch_secs();
+    activity.rows.insert(
+        SESSION.into(),
+        xmsg::activity::store::StoredActivityRow {
+            address: SESSION.into(),
+            harness: xmsg::activity::ActivityHarness::Codex,
+            incarnation: generation,
+            owner: Some(xmsg::activity::OwnerProof {
+                pid: 42,
+                started_at: 123,
+            }),
+            state: xmsg::activity::ActivityState::Idle,
+            block: None,
+            reason: None,
+            open_correlations: Vec::new(),
+            last_native_seq: None,
+            last_event_id: None,
+            last_payload_digest: None,
+            changed_at: now,
+            fresh_at: now,
+            ended_at: None,
+            revision: 1,
+            stop_failed: false,
+        },
+    );
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    xmsg::activity::register_runtime(
+        &fixture.state.db,
+        xmsg::activity::ActivityRuntime {
+            engine: Arc::new(Mutex::new(activity)),
+            tx,
+        },
+    );
+    let witness = json!({"state_epoch":epoch,"incarnation":generation});
     xmsg::harness_transcript::install(
         &fixture.state.db,
         xmsg::harness_transcript::Config {
@@ -1618,13 +1657,14 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
     async fn open_live(
         fixture: &Fixture,
         checkpoint: Value,
+        witness: &Value,
     ) -> (hyper::body::Incoming, tokio::task::JoinHandle<()>) {
         let (mut sender, task) = fixture.connect().await;
         let request = hyper::Request::post("/fed/v2/observe/harness-live")
             .header("host", "localhost")
             .header("content-type", "application/json")
             .body(Full::new(Bytes::from(
-                json!({"session": SESSION, "checkpoint": checkpoint}).to_string(),
+                json!({"selection":{"session": SESSION, "checkpoint": checkpoint},"activity":witness}).to_string(),
             )))
             .unwrap();
         let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
@@ -1642,7 +1682,7 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
         Some(serde_json::from_slice(frame.unwrap().data_ref().unwrap()).unwrap())
     }
 
-    let (mut live, task) = open_live(&fixture, Value::Null).await;
+    let (mut live, task) = open_live(&fixture, Value::Null, &witness).await;
     let latest = live_frame(&mut live).await.unwrap();
     assert_eq!(latest["snapshot"], true);
     assert_eq!(latest["page"]["watermark"], 1);
@@ -1676,7 +1716,7 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
     drop(live);
     task.abort();
 
-    let (mut again, task) = open_live(&fixture, first_checkpoint.clone()).await;
+    let (mut again, task) = open_live(&fixture, first_checkpoint.clone(), &witness).await;
     assert_eq!(live_frame(&mut again).await.unwrap(), next);
     assert_eq!(
         live_frame(&mut again).await.unwrap()["page"]["rows"],
@@ -1691,18 +1731,67 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
 
     let replacement = format!("{header}\n{}\n", user("rewritten in place".into()));
     std::fs::write(&path, &replacement).unwrap();
-    let (mut reset, task) = open_live(&fixture, first_checkpoint).await;
+    let (mut reset, task) = open_live(&fixture, first_checkpoint, &witness).await;
     let gap = live_frame(&mut reset).await.unwrap();
     assert_eq!(gap["page"]["gap"], true);
     assert_eq!(gap["page"]["rows"], json!([]));
     assert_ne!(gap["page"]["incarnation"], next["page"]["incarnation"]);
     task.abort();
 
+    let (mut audit_stream, task) = open_live(&fixture, Value::Null, &witness).await;
+    assert!(live_frame(&mut audit_stream).await.is_some());
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_live_release BEFORE INSERT ON harness_transcript_audit
+         BEGIN SELECT RAISE(ABORT, 'fixture audit failure'); END;",
+        )
+        .unwrap();
+    writeln!(rollout, "{}", user("after ledger failure".into())).unwrap();
+    assert!(
+        live_frame(&mut audit_stream).await.is_none(),
+        "node released after ledger failure"
+    );
+    task.abort();
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER fail_live_release")
+        .unwrap();
+
+    let activity = xmsg::activity::runtime_for_db(&fixture.state.db).unwrap();
+    activity.engine.lock().unwrap().state_epoch = "b".repeat(32);
+    let (mut stale, task) = fixture.connect().await;
+    let request = hyper::Request::post("/fed/v2/observe/harness-live")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(
+            json!({
+                "selection":{"session":SESSION,"checkpoint":null},"activity":witness
+            })
+            .to_string(),
+        )))
+        .unwrap();
+    let response = stale.send_request(request).await.unwrap();
+    assert_ne!(
+        response.status(),
+        200,
+        "stale activity epoch opened a new stream"
+    );
+    task.abort();
+    activity.engine.lock().unwrap().state_epoch = "a".repeat(32);
+
     std::fs::rename(&path, sessions.join("detached")).unwrap();
     std::fs::write(path, format!("{header}\n{event}\n")).unwrap();
     let (status, refused) = fetch_harness_page(&fixture, query).await;
     assert_ne!(status, 200);
     assert!(!refused.to_string().contains(TEXT));
+    xmsg::activity::unregister_runtime(&fixture.state.db);
 }
 
 #[tokio::test]

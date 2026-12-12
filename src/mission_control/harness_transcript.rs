@@ -553,7 +553,7 @@ pub(super) async fn open_live(
     hub: &super::upstream::ReadHub,
     record: &Record,
     node: String,
-    query: crate::observe::harness_live::Query,
+    selection: crate::observe::harness_live::Selection,
 ) -> Result<
     (
         LiveBinding,
@@ -565,11 +565,12 @@ pub(super) async fn open_live(
         return Err(Code::Forbidden);
     }
     let (client, route, registration) = hub
-        .harness_source(&node, &query.session, true)
+        .harness_source(&node, &selection.session, true)
         .ok_or(Code::NotFoundOrDenied)?;
+    let activity = registration.activity.clone().ok_or(Code::Unsupported)?;
     let binding = LiveBinding {
         node,
-        session: query.session.clone(),
+        session: selection.session.clone(),
         route,
         registration,
         client,
@@ -598,7 +599,13 @@ pub(super) async fn open_live(
     }
     let connection = binding
         .client
-        .harness_live(&binding.node, query)
+        .harness_live(
+            &binding.node,
+            crate::observe::harness_live::Query {
+                selection,
+                activity,
+            },
+        )
         .await
         .map_err(super::upstream::fetch_code)?;
     Ok((binding, connection))
