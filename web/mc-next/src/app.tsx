@@ -6,11 +6,12 @@
  */
 import { Component, Fragment, h } from "preact";
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
 import type { ChannelMessageRow } from "../../mc-roster/src/projection.ts";
 import { describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
-import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
+import { type Client, type FetchJob, type HarnessLiveView, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
   type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
   hasAttention, harnessTarget, listConversations, loadPlace, pickerGroups, requestAtAddress, parseHash, partition, purgeObsolete,
@@ -716,20 +717,113 @@ function requestSig(client: Client, requests: PendingRequest[]): string {
   }).join("|");
 }
 
+function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number) {
+  if (ev.kind === "message") {
+    return (
+      <li key={key} class={`mc-tx mc-tx-${ev.role}`}>
+        <strong>{ev.role === "user" ? "User" : "Assistant"}</strong>
+        <p class="mc-tx-text">{ev.content.text}{ev.content.truncated ? <em class="mc-muted"> (truncated)</em> : null}</p>
+      </li>
+    );
+  }
+  if (ev.kind === "tool_call" || ev.kind === "tool_result") {
+    const field = ev.kind === "tool_call" ? ev.arguments : ev.output;
+    return (
+      <li key={key} class="mc-tx mc-tx-tool">
+        <details>
+          <summary>{ev.kind === "tool_call" ? `Tool call: ${sanitize(ev.name)}` : "Tool result"}</summary>
+          <pre class="mc-tx-pre">{field.text}{field.truncated ? "\n(truncated)" : ""}</pre>
+        </details>
+      </li>
+    );
+  }
+  return <li key={key} class="mc-tx mc-muted">{"error" in ev && ev.error ? "turn ended with an error" : ev.kind.replace(/_/g, " ")}</li>;
+}
+
+function LiveTranscript({ view, restart }: { view: HarnessLiveView | null; restart: () => void }) {
+  const latest = view?.checkpoint?.offset ?? 0;
+  const box = useRef<HTMLDivElement>(null);
+  const previousBox = useRef<HTMLDivElement | null>(null);
+  const following = useRef(view?.place?.following ?? true);
+  const incarnation = useRef(view?.checkpoint?.incarnation);
+  const [seen, setSeen] = useState(view?.place?.seen ?? 0);
+  const jump = () => {
+    following.current = true;
+    if (box.current) {
+      box.current.scrollTop = box.current.scrollHeight;
+      if (view) view.place = { top: box.current.scrollTop, following: true, seen: latest };
+    }
+    setSeen(latest);
+  };
+  useLayoutEffect(() => {
+    const next = view?.checkpoint?.incarnation;
+    if (next !== incarnation.current) following.current = true;
+    incarnation.current = next;
+    if (following.current) jump();
+    else if (box.current && box.current !== previousBox.current && view?.place) box.current.scrollTop = view.place.top;
+    previousBox.current = box.current;
+  }, [latest, view?.checkpoint?.incarnation]);
+
+  if (!view || view.state === "opening") {
+    return <p class="mc-state" data-live-transcript-state="opening">Loading the live transcript…</p>;
+  }
+  if (view.state === "gap" || view.state === "error") {
+    return (
+      <p class="mc-state" data-live-transcript-state={view.state}>
+        {view.state === "gap" ? "There is a gap in the live transcript." : `Live transcript unavailable: ${plainWhy(`transcript:${view.error}`)}.`}
+        {" "}<button type="button" class="mc-btn" onClick={restart}>Load latest transcript</button>
+      </p>
+    );
+  }
+  return (
+    <>
+      <div class="mc-tx-status">
+        <span class="mc-muted" data-live-transcript-state={view.state}>
+          {view.state === "reconnecting" ? "Reconnecting to the live transcript…" : "Live"}
+        </span>
+        {latest > seen ? <button type="button" class="mc-btn" onClick={jump}>New transcript entries</button> : null}
+      </div>
+      <div class="mc-live-transcript" ref={box} onScroll={(event) => {
+        const el = event.currentTarget;
+        following.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 8;
+        const appliedSeen = following.current ? latest : seen;
+        view.place = { top: el.scrollTop, following: following.current, seen: appliedSeen };
+        if (following.current) setSeen(appliedSeen);
+      }}>
+        {view.rows.length === 0 ? <p class="mc-state">No transcript entries yet.</p> : null}
+        <ol class="mc-tx-events" data-transcript-events>
+          {view.rows.map((row) => transcriptEvent(row.display, row.offset))}
+        </ol>
+      </div>
+    </>
+  );
+}
+
 /**
  * The session's harness transcript: a separate source from xmsg, read with the existing
  * `harness_transcript` read under the same grant as the current view. Read-only: nothing here writes.
  */
 function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }) {
-  const target = harnessTarget(client, conv);
+  const preferred = harnessTarget(client, conv);
+  const live = client.harnessLive?.key === conv.key ? client.harnessLive : null;
+  const target = live?.state === "unsupported" ? harnessTarget(client, conv, false) : preferred;
   const read = client.harness;
   const mine = typeof target !== "string" && read?.node === target.node && read.session === target.session ? read : null;
   const wsOpen = client.store.wsOpen;
   useEffect(() => {
-    if (typeof target !== "string" && !mine && wsOpen) client.readHarness(target.node, target.session);
+    if (!wsOpen) return;
+    if (typeof target === "string") {
+      if (typeof preferred === "string" && client.has("harness_live")) client.closeHarnessLive(conv.key);
+    } else if (target.live) {
+      client.watchHarnessLive(conv.key, target.node, target.session);
+    } else if (!mine) {
+      client.readHarness(target.node, target.session);
+    }
   });
   let body: ComponentChildren;
-  if (typeof target === "string") body = <p class="mc-state" data-transcript-state="none">{target}</p>;
+  if (typeof target !== "string" && target.live) {
+    body = <LiveTranscript view={live} restart={() => client.restartHarnessLive(conv.key, target.node, target.session)} />;
+  } else if (typeof target === "string") body = <p class="mc-state" data-transcript-state="none">{target}</p>;
   else if (!mine || mine.pending !== undefined && !mine.page) body = <p class="mc-state" data-transcript-state="loading">Loading the harness transcript…</p>;
   else if (mine.error === "stale_cursor") {
     body = (
@@ -750,28 +844,7 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
         {omitted ? <p class="mc-muted">{omitted} record{omitted === 1 ? "" : "s"} omitted.</p> : null}
         {page.events.length === 0 ? <p class="mc-state" data-transcript-state="empty">No transcript events in this page.</p> : null}
         <ol class="mc-tx-events" data-transcript-events>
-          {page.events.map((ev, i) => {
-            if (ev.kind === "message") {
-              return (
-                <li key={i} class={`mc-tx mc-tx-${ev.role}`}>
-                  <strong>{ev.role === "user" ? "User" : "Assistant"}</strong>
-                  <p class="mc-tx-text">{ev.content.text}{ev.content.truncated ? <em class="mc-muted"> (truncated)</em> : null}</p>
-                </li>
-              );
-            }
-            if (ev.kind === "tool_call" || ev.kind === "tool_result") {
-              const field = ev.kind === "tool_call" ? ev.arguments : ev.output;
-              return (
-                <li key={i} class="mc-tx mc-tx-tool">
-                  <details>
-                    <summary>{ev.kind === "tool_call" ? `Tool call: ${sanitize(ev.name)}` : "Tool result"}</summary>
-                    <pre class="mc-tx-pre">{field.text}{field.truncated ? "\n(truncated)" : ""}</pre>
-                  </details>
-                </li>
-              );
-            }
-            return <li key={i} class="mc-tx mc-muted">{ev.kind.replace(/_/g, " ")}</li>;
-          })}
+          {page.events.map(transcriptEvent)}
         </ol>
         {page.incomplete_tail ? <p class="mc-muted">Incomplete final record omitted.</p> : null}
         {page.next_cursor ? (
@@ -794,7 +867,12 @@ function TranscriptPane({ client, conv }: { client: Client; conv: Conversation }
 
 const FOLDS = new Map<string, Map<string, boolean>>();
 
-function ConversationView({ client, conv, all }: { client: Client; conv: Conversation; all: Conversation[] }) {
+type SourceTab = "xmsg" | "transcript";
+
+function ConversationView({ client, conv, all, chosen, onChoose }: {
+  client: Client; conv: Conversation; all: Conversation[];
+  chosen?: SourceTab; onChoose: (tab: SourceTab) => void;
+}) {
   const store = client.store;
   const epoch = useRef(client.epoch);
   // An unknown generation keeps and resumes nothing: no draft, no selection, no position.
@@ -838,7 +916,6 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
   const serverNow = store.nowServerMs(Date.now());
   const requests = requestsFor(client, conv, serverNow);
   // An empty xmsg conversation opens on the harness transcript, where the session's own work is.
-  const [chosen, setChosen] = useState<"xmsg" | "transcript" | null>(null);
   const xmsgEmpty = !client.viewer && rows.length === 0 && store.historyLoaded;
   const tab = chosen ?? (xmsgEmpty ? "transcript" : "xmsg");
 
@@ -866,9 +943,9 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
         </p>
         <div class="mc-sources" role="tablist" aria-label="Sources">
           <button type="button" role="tab" class="mc-source" data-source-tab="xmsg" aria-selected={tab === "xmsg"}
-            onClick={() => setChosen("xmsg")}>xmsg conversation</button>
+            onClick={() => { client.closeHarnessLive(conv.key); onChoose("xmsg"); }}>xmsg conversation</button>
           <button type="button" role="tab" class="mc-source" data-source-tab="transcript" aria-selected={tab === "transcript"}
-            onClick={() => setChosen("transcript")}>Harness transcript (separate source, read-only)</button>
+            onClick={() => onChoose("transcript")}>Harness transcript (separate source, read-only)</button>
         </div>
         <details class="mc-coverage" data-coverage>
           <summary>Coverage</summary>
@@ -901,6 +978,7 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
 export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
+  const [sourceChoice, setSourceChoice] = useState<{ key: string; tab: SourceTab } | null>(null);
   const [host, setHost] = useState("");
   // Read only after the hello has checked whose places these are (adoptPrincipal).
   const remembered = useRef<boolean>(!route);
@@ -914,6 +992,7 @@ export function App({ client }: { client: Client }) {
         seenEpoch.current = client.epoch;
         forgetPlaces(true);
         FOLDS.clear();
+        setSourceChoice(null);
         if (client.authorityLost) {
           // The conversation id leaves the address bar and this history entry too.
           window.history.replaceState(null, "", window.location.pathname);
@@ -922,7 +1001,13 @@ export function App({ client }: { client: Client }) {
       }
       setVersion((v) => v + 1);
     });
-    const onHash = () => { remembered.current = false; setRoute(parseHash(window.location.hash)); };
+    const onHash = () => {
+      remembered.current = false;
+      const next = parseHash(window.location.hash);
+      if (client.harnessLive && client.harnessLive.key !== next) client.closeHarnessLive();
+      setSourceChoice((choice) => choice?.key === next ? choice : null);
+      setRoute(next);
+    };
     window.addEventListener("hashchange", onHash);
     return () => { off(); window.removeEventListener("hashchange", onHash); };
   }, [client]);
@@ -939,6 +1024,9 @@ export function App({ client }: { client: Client }) {
     if (hit && route !== r) setRoute(r);
   }
   const selected = route ? all.find((c) => c.key === route) ?? null : null;
+  useEffect(() => {
+    if (synced && client.harnessLive && client.harnessLive.key !== selected?.key) client.closeHarnessLive();
+  });
   const serverNow = store.nowServerMs(Date.now());
   const requests = new Map(all.map((c) => [c.key, requestsFor(client, c, serverNow)]));
   const waiting = new Set(all.filter((c) => waitsOnPerson(requests.get(c.key)!)).map((c) => c.key));
@@ -953,7 +1041,9 @@ export function App({ client }: { client: Client }) {
   } else if (!synced) {
     main = <p class="mc-state" data-state="connecting">Connecting to Mission Control…</p>;
   } else if (selected) {
-    main = <ConversationView key={selected.key} client={client} conv={selected} all={all} />;
+    main = <ConversationView key={selected.key} client={client} conv={selected} all={all}
+      chosen={sourceChoice?.key === selected.key ? sourceChoice.tab : undefined}
+      onChoose={(tab) => setSourceChoice({ key: selected.key, tab })} />;
   } else if (route) {
     const [node, id] = JSON.parse(route) as [string, string, number];
     const newer = all.find((c) => c.node === node && c.id === id);
