@@ -151,6 +151,8 @@ export const LAST_KEY = "mc.next.last";
 /** The principal whose sign-in wrote the kept places; another principal never reads them. */
 const PRINCIPAL_KEY = "mc.next.principal";
 const TAB = new Map<string, Place>();
+/** The principal the drafts in TAB were typed under, in this tab's memory only. */
+let tabPrincipal: string | null = null;
 
 function storage(): Storage | null {
   try {
@@ -198,9 +200,16 @@ export function savePlace(key: string, place: Place): void {
   }
 }
 
-/** Revocation clears every kept place: a draft or selection may quote protected text. */
-export function forgetPlaces(): void {
-  TAB.clear();
+/**
+ * Clears every kept place. Authority loss keeps each conversation's typed draft in this tab's
+ * memory only (`keepDrafts`): it is shown again only under a fresh admitted hello for the same
+ * principal and conversation. Another principal (adoptPrincipal) clears the drafts too.
+ */
+export function forgetPlaces(keepDrafts = false): void {
+  for (const [key, place] of TAB) {
+    if (keepDrafts && place.draft) TAB.set(key, { anchor: null, selection: null, draft: place.draft });
+    else TAB.delete(key);
+  }
   const s = storage();
   if (!s) return;
   try {
@@ -223,7 +232,9 @@ export function adoptPrincipal(principal: string): void {
   } catch {
     kept = null;
   }
-  if (kept !== principal) forgetPlaces();
+  // Authority loss cleared the stored principal; this tab still knows whose drafts it holds.
+  if (kept !== principal) forgetPlaces(tabPrincipal === principal);
+  tabPrincipal = principal;
   try {
     storage()?.setItem(PRINCIPAL_KEY, principal);
   } catch {

@@ -814,6 +814,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'web/mc-next/src/app.tsx', anchor: 'class RequestCards' }],
 		note: 'Reads executor state; decisions hand off to the current Requests view. Inline decide is built behind a flag that is off. Adds no verb or grant.',
 	},
+	'mission-control.next-send': {
+		id: 'mission-control.next-send',
+		title: 'Sending from a conversation in the /next/ preview client',
+		owner: 'sini',
+		plannedSince: '2026-12-11',
+		evidence: [{ path: 'web/mc-next/src/client.ts', anchor: 'sendMessage(conv: Conversation, text: string)' }],
+		note: 'Uses the current view\'s browser send (prepare, then commit); adds no verb or grant. Needs mission_control.send and the send grant.',
+	},
 	'mission-control.executor-commands': {
 		id: 'mission-control.executor-commands',
 		title: 'Mission Control dispatch, stop, interrupt and typed-choice answers on the local executor',

@@ -67,6 +67,10 @@ a { color: var(--accent); }
 .mc-composer { border-top: 1px solid var(--line); background: var(--panel); padding: 0.5rem 1rem; }
 .mc-composer textarea { width: 100%; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0.4rem 0.5rem; resize: vertical; }
 .mc-note { margin: 0.25rem 0 0; font-size: 0.75rem; }
+.mc-send { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem 0.75rem; margin-top: 0.35rem; }
+.mc-send .mc-btn { font-size: 0.95rem; padding: 0.3rem 0.9rem; min-height: 2.25rem; }
+.mc-send-state { margin: 0; font-size: 0.85rem; flex: 1 1 18rem; }
+.mc-send-refused, .mc-send-unknown { color: var(--warn); }
 .mc-muted { color: var(--muted); }
 .mc-needs { grid-column: 2; justify-self: start; font-size: 0.72rem; font-weight: 600; color: var(--warn); border: 1px solid var(--warn); border-radius: 999px; padding: 0 0.4rem; }
 .mc-at-address { grid-column: 2; justify-self: start; font-size: 0.72rem; color: var(--muted); border: 1px dashed var(--muted); border-radius: 999px; padding: 0 0.4rem; }

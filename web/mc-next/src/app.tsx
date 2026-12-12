@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { ChannelMessageRow } from "../../mc-roster/src/projection.ts";
 import { describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
-import { type Client, type FetchJob, decisionBusy } from "./client.ts";
+import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
   type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
   listConversations, loadPlace, requestAtAddress, parseHash, partition, purgeObsolete, recallLast, rememberLast, requestCoverage,
@@ -400,22 +400,116 @@ function FoldRow({ item, names, serverNow, folds }: {
   );
 }
 
-/** The draft: uncontrolled, and never re-rendered for its conversation, so no update rewrites what is being typed. */
-class Composer extends Component<{ place: Place; onPlace: () => void; name: string }> {
-  shouldComponentUpdate(next: { place: Place; name: string }): boolean {
+interface ComposerProps {
+  place: Place;
+  onPlace: () => void;
+  name: string;
+  client: Client;
+  conv: Conversation;
+}
+
+/**
+ * The draft: uncontrolled, and never re-rendered for its conversation, so no update rewrites what is
+ * being typed. Enter inserts a newline and the button sends, as in the current client. The send
+ * controls and outcome re-render on their own (SendBar).
+ */
+class Composer extends Component<ComposerProps> {
+  private box: HTMLTextAreaElement | null = null;
+
+  shouldComponentUpdate(next: ComposerProps): boolean {
     return next.place !== this.props.place || next.name !== this.props.name;
   }
 
-  render({ place, onPlace, name }: { place: Place; onPlace: () => void; name: string }) {
+  private submit = (e: Event) => {
+    e.preventDefault();
+    const text = this.box?.value.trim() ?? "";
+    // The draft stays until a receipt confirms the send (SendBar clears it then).
+    if (text) this.props.client.sendMessage(this.props.conv, text);
+  };
+
+  render({ place, onPlace, name, client, conv }: ComposerProps) {
     return (
-      <form class="mc-composer" onSubmit={(e) => e.preventDefault()}>
-        <label for="mc-draft" class="mc-sr">Draft to {name}</label>
-        <textarea id="mc-draft" data-draft rows={2} placeholder={`Draft to ${name}`} defaultValue={place.draft}
+      <form class="mc-composer" onSubmit={this.submit} data-composer>
+        <label for="mc-draft" class="mc-sr">Message to {name}</label>
+        <textarea id="mc-draft" data-draft rows={2} placeholder={`Message to ${name}`} defaultValue={place.draft}
+          ref={(el) => { this.box = el as HTMLTextAreaElement | null; }}
           onInput={(e) => { place.draft = (e.currentTarget as HTMLTextAreaElement).value; onPlace(); }} />
-        <p class="mc-muted mc-note">Drafts stay in this tab and are never stored. Sending from the preview comes in a later slice; send from the current view.</p>
+        <SendBar client={client} conv={conv} place={place} box={() => this.box} />
       </form>
     );
   }
+}
+
+const UNAVAILABLE = "Sending isn't available on this Mission Control";
+
+const CANNOT_SEND: Record<string, string> = {
+  viewer: "Observers cannot send messages.",
+  offline: "Not connected: sending resumes once Mission Control admits this tab again. The draft stays here.",
+  unavailable: `${UNAVAILABLE}: the server did not offer send to this sign-in.`,
+  target: "Mission Control has no browser send for this session.",
+  generation: "This session's generation changed; open its current conversation to send.",
+};
+
+/** Server refusal codes in plain words. */
+const SEND_REFUSALS: Record<string, string> = {
+  unavailable: `${UNAVAILABLE} right now`,
+  executor_unreachable: `${UNAVAILABLE} right now: its sender could not be reached`,
+  unattested: `${UNAVAILABLE}: it has no sender to attest the message`,
+  target_changed: "the session changed since this conversation was shown",
+  not_found_or_denied: "not found, or not allowed by this grant",
+  forbidden: "this sign-in may not send here",
+  rate_limited: "too many commands; wait a minute",
+  bad_message: "the server could not accept this message",
+};
+
+/** Checks made here; nothing was committed when one fails. */
+const SEND_NOT_SENT: Record<string, string> = {
+  local_mismatch: "the server prepared something other than what you wrote",
+  local_too_large: "the message is larger than this connection accepts",
+  local_connection_lost: "the connection closed before the send was committed",
+};
+
+/** Exactly where a send stands: committed is not settled, and only a receipt settles it. */
+function sendText(s: SendState): string {
+  switch (s.stage) {
+    case "preparing": return "Sending: preparing; nothing is committed yet.";
+    case "committing": return "Sending: committed, waiting for the receipt. Not settled.";
+    case "sent": return `Sent: receipt for message ${s.messageId ?? "(no id reported)"}. It appears in this conversation when Mission Control observes it.`;
+    case "refused": return s.code && SEND_NOT_SENT[s.code]
+      ? `Not sent: ${SEND_NOT_SENT[s.code]}. The draft is kept.`
+      : `Refused (${s.code ?? "denied"}): ${SEND_REFUSALS[s.code ?? ""] ?? (s.code ?? "denied").replace(/_/g, " ")}. The draft is kept.`;
+    default: return "Outcome unknown: the send was committed but no receipt settled it. Check this conversation before sending again; nothing is resent automatically.";
+  }
+}
+
+/** The send button and the send's outcome. Re-renders on its own; it never touches the draft except to clear it on a confirmed send. */
+function SendBar({ client, conv, place, box }: { client: Client; conv: Conversation; place: Place; box: () => HTMLTextAreaElement | null }) {
+  const [, setV] = useState(0);
+  useEffect(() => client.on((c) => { if (c === "data") setV((v) => v + 1); }), [client]);
+  const state = client.sends.get(conv.key);
+  useEffect(() => {
+    if (state?.stage !== "sent" || state.cleared) return;
+    state.cleared = true;
+    // Cleared only when the draft is still exactly what was sent; anything typed since stays.
+    const el = box();
+    if (el && el.value.trim() === state.text) el.value = "";
+    if (place.draft.trim() === state.text) place.draft = "";
+  });
+  const blocked = client.sendBlocked(conv);
+  const busy = sendBusy(state?.stage);
+  return (
+    <div class="mc-send">
+      <button type="submit" class="mc-btn mc-btn-go" data-send disabled={blocked !== null || busy}>
+        {busy ? "Sending…" : "Send"}
+      </button>
+      {state ? (
+        <p class={`mc-send-state mc-send-${state.stage}`} role="status" data-send-state={state.stage}
+          data-send-code={state.code ?? ""} data-message-id={state.messageId ?? ""}>{sendText(state)}</p>
+      ) : null}
+      {blocked !== null && !busy ? <p class="mc-muted mc-note" data-send-blocked={blocked}>{CANNOT_SEND[blocked]}</p> : null}
+      <p class="mc-muted mc-note">Drafts stay in this tab and are never stored. Enter adds a new line; Send sends.</p>
+    </div>
+  );
 }
 
 const REFUSALS: Record<string, string> = {
@@ -642,7 +736,7 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
         folds={folds} onWant={(job) => client.want(job)} onPlace={save} />
       {unknown
         ? <p class="mc-muted mc-note mc-composer" data-no-draft>This session reports no generation, so Mission Control keeps no draft or place for it.</p>
-        : <Composer place={place} onPlace={save} name={conv.name} />}
+        : <Composer place={place} onPlace={save} name={conv.name} client={client} conv={conv} />}
     </section>
   );
 }
@@ -661,7 +755,7 @@ export function App({ client }: { client: Client }) {
       if (c !== "data") return;
       if (client.epoch !== seenEpoch.current) {
         seenEpoch.current = client.epoch;
-        forgetPlaces();
+        forgetPlaces(true);
         FOLDS.clear();
         if (client.authorityLost) {
           // The conversation id leaves the address bar and this history entry too.
