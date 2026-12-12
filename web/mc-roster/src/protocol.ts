@@ -304,7 +304,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "message_body", "text_batch"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "harness_live", "message_body", "text_batch"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -686,6 +686,23 @@ export type HarnessEvent = (
   | { kind: "tool_call"; name: string; arguments: HarnessText }
   | { kind: "tool_result"; output: HarnessText }
 ) & { timestamp?: string };
+export type HarnessLiveDisplay =
+  | { kind: "turn_started" | "turn_aborted" }
+  | { kind: "turn_completed"; error: boolean }
+  | { kind: "message"; role: "user" | "assistant"; content: HarnessText };
+
+export interface HarnessLiveRow {
+  offset: number;
+  display: HarnessLiveDisplay;
+}
+
+export interface HarnessLiveFrame {
+  node: string;
+  session: string;
+  snapshot: boolean;
+  page: { incarnation: string; watermark: number; rows: HarnessLiveRow[]; gap: boolean };
+}
+
 export interface HarnessPage {
   events: HarnessEvent[];
   ignored_records: number;
@@ -701,6 +718,47 @@ function decodeHarnessText(raw: unknown): HarnessText {
   const text = asString(value.text, "harness text.text");
   if (utf8ByteLength(text) > 2048) throw new DecodeError("harness text exceeds limit");
   return { text, truncated: asBool(value.truncated, "harness text.truncated") };
+}
+
+function decodeHarnessLive(raw: unknown): HarnessLiveFrame {
+  const frame = asObject(raw, "live harness frame", new Set(["v", "node", "session", "snapshot", "page"]));
+  asInt(frame.v, "live harness frame.v", 1, 1);
+  const p = asObject(frame.page, "live harness page", new Set(["incarnation", "watermark", "rows", "gap"]));
+  const incarnation = asString(p.incarnation, "live harness incarnation");
+  if (!/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/.test(incarnation)) throw new DecodeError("invalid harness incarnation");
+  const watermark = asInt(p.watermark, "live harness watermark", 0);
+  const gap = asBool(p.gap, "live harness gap");
+  const snapshot = asBool(frame.snapshot, "live harness snapshot");
+  const rows = asArray(p.rows, "live harness rows");
+  if (rows.length > 32 || (gap && (rows.length || snapshot))) throw new DecodeError("invalid harness live page");
+  let previous: number | undefined;
+  const decoded = rows.map((data): HarnessLiveRow => {
+    const row = asObject(data, "live harness row", new Set(["offset", "display"]));
+    const offset = asInt(row.offset, "live harness offset", 1, watermark);
+    if (previous !== undefined && offset !== previous + 1) throw new DecodeError("unordered harness live rows");
+    previous = offset;
+    const item = row.display as Record<string, unknown> | null;
+    const kind = asString(item?.kind, "live harness kind");
+    if (kind === "message") {
+      const value = asObject(item, "live harness message", new Set(["kind", "role", "content"]));
+      const role = asEnum(value.role, new Set(["user", "assistant"] as const), "live harness role");
+      return { offset, display: { kind, role, content: decodeHarnessText(value.content) } };
+    }
+    if (kind === "turn_completed") {
+      const value = asObject(item, "live harness completion", new Set(["kind", "error"]));
+      return { offset, display: { kind, error: asBool(value.error, "live harness error") } };
+    }
+    if (kind === "turn_aborted" || kind === "turn_started") {
+      asObject(item, "live harness turn", new Set(["kind"]));
+      return { offset, display: { kind } };
+    }
+    throw new DecodeError("invalid live harness event");
+  });
+  if (snapshot && (previous ?? 0) !== watermark) throw new DecodeError("invalid harness snapshot watermark");
+  return {
+    node: asString(frame.node, "live harness node"), session: asString(frame.session, "live harness session"),
+    snapshot, page: { incarnation, watermark, gap, rows: decoded },
+  };
 }
 
 function decodeHarnessPage(raw: unknown): HarnessPage {
@@ -797,6 +855,8 @@ export type ServerMessage =
   | CommandReceipt
   | { v: 1; type: "tick"; server_at: number }
   | { v: 1; type: "harness_transcript"; re: number; node: string; session: string; page: HarnessPage }
+  | { v: 1; type: "harness_live"; re: number; sub: string; frame: HarnessLiveFrame }
+  | { v: 1; type: "harness_live_end"; sub: string }
   | { v: 1; type: "pane_view"; re: number; node: string; session_id: string; generation: number; text: string; truncated: boolean }
   | {
       v: 1;
@@ -1560,6 +1620,19 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
           message: { id: asString(message.id, "receipt.message.id"), address: asString(message.address, "receipt.message.address") },
         }),
       };
+    }
+    case "harness_live": {
+      if (utf8ByteLength(raw) > 34 * 1024) throw new DecodeError("harness live frame exceeds limit");
+      asObject(o, "harness live", new Set(["v", "type", "re", "sub", "frame"]));
+      const sub = asString(o.sub, "harness live sub");
+      if (!SUB_RE.test(sub)) throw new DecodeError("invalid harness live sub");
+      return { v: 1, type, re: asInt(o.re, "harness live re", 1), sub, frame: decodeHarnessLive(o.frame) };
+    }
+    case "harness_live_end": {
+      asObject(o, "harness live end", new Set(["v", "type", "sub"]));
+      const sub = asString(o.sub, "harness live end sub");
+      if (!SUB_RE.test(sub)) throw new DecodeError("invalid harness live end sub");
+      return { v: 1, type, sub };
     }
     case "harness_transcript": {
       if (utf8ByteLength(raw) > 33 * 1024) throw new DecodeError("harness transcript exceeds limit");

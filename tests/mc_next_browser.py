@@ -233,6 +233,9 @@ class Fixture:
         self.ended = False          # add an ended (released) session on the workstation, active a moment ago
         self.harness_error = None   # answer harness_transcript reads with this error code
         self.attest = False         # set_approval rows carry an exact binding to their address's current generation
+        self.harness_live = False
+        self.harness_live_unsupported = False
+        self.history_before = None
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
         self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
                      BOX: exec_view(BOX, [exec_row("build-session", 3, BUILD)]),
@@ -256,6 +259,7 @@ class Fixture:
         if self.viewer:
             return base
         return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
+                + (["harness_live"] if self.harness_live else [])
                 + (["text_batch"] if self.batch and self.bodies else []) + (
             ["send"] if self.send_cap else []))
 
@@ -419,7 +423,8 @@ class Fixture:
         elif t == "history":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000,
-                "truncated": False, "items": history() + self.extra_history}))
+                "truncated": False, "items": history() + self.extra_history,
+                **({"before": self.history_before} if self.history_before and "before" not in msg else {})}))
         elif t == "message_body":
             mid = msg["message_id"]
             self.body_reads += 1
@@ -528,6 +533,10 @@ class Fixture:
                                            "message_id": mid, "replies": replies, "has_more": False}))
         elif (t == "prepare" and msg.get("verb") == "send") or (t == "commit" and msg["request_id"] in self.send_requests):
             self.reply_send(conn, msg)
+        elif t == "harness_live":
+            if self.harness_live_unsupported:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                                               "code": "unsupported", "fatal": False}))
         elif t == "harness_transcript":
             if self.harness_error:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": self.harness_error,
@@ -642,7 +651,9 @@ def make_handler(fx: Fixture):
                             break
                         if op == 0x1:
                             msg = json.loads(data)
-                            fx.frames.append(msg)
+                            with fx.cond:
+                                fx.frames.append(msg)
+                                fx.cond.notify_all()
                             fx.reply(conn, msg)
                 except OSError:
                     pass
@@ -1370,6 +1381,135 @@ def cell_empty_opens_transcript(run):
         expect(page.locator("[data-source-tab='xmsg']")).to_have_attribute("aria-selected", "true")
         expect(page.locator("[data-transcript-pane]")).to_have_count(0)
         assert len(frames_of(run.fx, "harness_transcript")) == 1, frames_of(run.fx, "harness_transcript")
+    finally:
+        context.close()
+
+
+def wait_live_open(fx, count):
+    with fx.cond:
+        assert fx.cond.wait_for(lambda: len(frames_of(fx, "harness_live")) >= count, timeout=8),             f"harness_live open {count} missing"
+        return frames_of(fx, "harness_live")[count - 1]
+
+
+def live_frame(fx, request, incarnation, entries, watermark, snapshot=False, gap=False, node=BOX):
+    rows = [{"offset": offset, "display": {"kind": "message", "role": "assistant",
+             "content": {"text": text, "truncated": False}}} for offset, text in entries]
+    ws_send_text(fx.conns[-1], json.dumps({"v": 1, "type": "harness_live",
+        "re": request["id"], "sub": request["sub"], "frame": {
+            "v": 1, "node": node, "session": request["query"]["session"], "snapshot": snapshot,
+            "page": {"incarnation": incarnation, "watermark": watermark, "rows": rows, "gap": gap}}}))
+
+
+def cell_transcript_live(run):
+    run.fx.harness_live = True
+    run.fx.history_before = "older"
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        page.locator("[data-source-tab='transcript']").click()
+        first = wait_live_open(run.fx, 1)
+        assert first["query"] == {"session": BUILD.split("@")[0], "checkpoint": None}, first
+        page.locator("[data-coverage] summary").click()
+        page.get_by_role("button", name="Load older history").click()
+        expect(page.get_by_role("button", name="Load older history")).to_have_count(0)
+        assert frames_of(run.fx, "history")[-1]["before"] == "older"
+        pane = page.locator("[data-transcript-pane]")
+        first_epoch = "01J00000000000000000000001"
+        live_frame(run.fx, first, first_epoch, [(4, "Snapshot text")], 4, snapshot=True)
+        expect(pane.get_by_text("Snapshot text")).to_have_count(1)
+        live_frame(run.fx, first, first_epoch, [(5, "Wrong source")], 5, node=LAP)
+        live_frame(run.fx, first, first_epoch, [(5, "Live text")], 5)
+        expect(pane.get_by_text("Wrong source")).to_have_count(0)
+        expect(pane.get_by_text("Live text")).to_have_count(1)
+        assert len(frames_of(run.fx, "harness_live")) == 1
+        assert not frames_of(run.fx, "harness_transcript")
+
+        ws_send_close(run.fx.conns[-1], 1011, "source disconnected")
+        second = wait_live_open(run.fx, 2)
+        assert second["query"]["checkpoint"] == {"incarnation": first_epoch, "offset": 5}, second
+        live_frame(run.fx, second, first_epoch, [(5, "Live text"), (6, "Replayed text")], 6)
+        expect(pane.get_by_text("Replayed text")).to_have_count(1)
+        expect(pane.get_by_text("Live text")).to_have_count(1)
+
+        ws_send_close(run.fx.conns[-1], 1011, "source disconnected")
+        third = wait_live_open(run.fx, 3)
+        assert third["query"]["checkpoint"]["offset"] == 6, third
+        new_epoch = "01J00000000000000000000002"
+        live_frame(run.fx, third, new_epoch, [], 4, gap=True)
+        expect(pane.locator("[data-live-transcript-state='gap']")).to_contain_text("gap")
+        pane.get_by_role("button", name="Load latest transcript").click()
+        fourth = wait_live_open(run.fx, 4)
+        assert fourth["query"]["checkpoint"] is None
+        live_frame(run.fx, fourth, new_epoch, [(4, "New incarnation")], 4, snapshot=True)
+        expect(pane.get_by_text("New incarnation")).to_have_count(1)
+        expect(pane.get_by_text("Replayed text")).to_have_count(0)
+        page.locator("[data-source-tab='xmsg']").click()
+        expect(pane).to_have_count(0)
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: any(f["sub"] == fourth["sub"]
+                for f in frames_of(run.fx, "unsubscribe")), timeout=5)
+    finally:
+        context.close()
+
+
+def cell_transcript_live_follow(run):
+    run.fx.harness_live = True
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        page.locator("[data-source-tab='transcript']").click()
+        request = wait_live_open(run.fx, 1)
+        epoch = "01J00000000000000000000001"
+        entries = [(i, f"Transcript entry {i}. " + "Long displayable text. " * 18) for i in range(1, 17)]
+        live_frame(run.fx, request, epoch, entries, 16, snapshot=True)
+        region = page.locator(".mc-live-transcript")
+        expect(region.get_by_text("Transcript entry 16.", exact=False)).to_have_count(1)
+        page.wait_for_function("""() => {
+            const box = document.querySelector(".mc-live-transcript");
+            return box.scrollTop > 0 && box.scrollHeight - box.clientHeight - box.scrollTop < 8;
+        }""")
+        region.evaluate("""el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")); }""")
+        live_frame(run.fx, request, epoch, [(17, "New text while reading earlier entries")], 17)
+        jump = page.get_by_role("button", name="New transcript entries")
+        expect(jump).to_be_visible()
+        assert region.evaluate("el => el.scrollTop") < 8
+        jump.click()
+        expect(jump).to_have_count(0)
+        live_frame(run.fx, request, epoch, [(18, "New text at the tail")], 18)
+        expect(region.get_by_text("New text at the tail")).to_have_count(1)
+        expect(jump).to_have_count(0)
+        assert region.evaluate("el => el.scrollHeight - el.clientHeight - el.scrollTop") < 8
+    finally:
+        context.close()
+
+
+def cell_transcript_live_revoked(run):
+    run.fx.harness_live = True
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        page.locator("[data-source-tab='transcript']").click()
+        request = wait_live_open(run.fx, 1)
+        live_frame(run.fx, request, "01J00000000000000000000001", [(4, "Protected live text")], 4, snapshot=True)
+        expect(page.get_by_text("Protected live text")).to_have_count(1)
+        run.fx.refuse_upgrade = True
+        ws_send_text(run.fx.conns[-1], json.dumps({
+            "v": 1, "type": "error", "code": "revoked", "fatal": True
+        }))
+        expect(page.get_by_text("Protected live text")).to_have_count(0)
+        expect(page.locator("[data-state='revoked']")).to_be_visible()
+        assert len(frames_of(run.fx, "harness_live")) == 1
+    finally:
+        context.close()
+
+
+def cell_transcript_live_legacy(run):
+    run.fx.harness_live = True
+    run.fx.harness_live_unsupported = True
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        page.locator("[data-source-tab='transcript']").click()
+        wait_live_open(run.fx, 1)
+        expect(page.locator("[data-transcript-pane]")).to_contain_text(TX_ASSISTANT, timeout=8000)
+        assert len(frames_of(run.fx, "harness_live")) == 1
+        assert len(frames_of(run.fx, "harness_transcript")) == 1
     finally:
         context.close()
 
@@ -2284,6 +2424,10 @@ CELLS = {
     "picker-host-filter": cell_picker_host_filter,
     "empty-opens-transcript": cell_empty_opens_transcript,
     "transcript-readonly": cell_transcript_readonly,
+    "transcript-live": cell_transcript_live,
+    "transcript-live-follow": cell_transcript_live_follow,
+    "transcript-live-revoked": cell_transcript_live_revoked,
+    "transcript-live-legacy": cell_transcript_live_legacy,
     "fold-reason-inline": cell_fold_reason_inline,
     "availability-words": cell_availability_words,
     "availability-words-delayed-read": cell_availability_words_delayed_read,
@@ -2321,7 +2465,7 @@ CELLS = {
     "send-no-echo": cell_send_no_echo,
     "flag-binding-echo": cell_flag_binding_echo,
 }
-WEBKIT_CELLS = ("bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives")
 # inline-* and flag-* cells build with INLINE_DECIDE on; flag-* cells' executor rows carry an exact
@@ -2334,6 +2478,10 @@ def build_edits(cell):
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ('live-omit-checkpoint', 'transcript-live', 'client.ts', 'query: { session, checkpoint: view.checkpoint ?? null }', 'query: { session, checkpoint: null }'),
+    ('live-ignore-source', 'transcript-live', 'client.ts', '    if (f.node !== view.node || f.session !== view.session) return true;', '    if (false) return true;'),
+    ('live-reapply-replay', 'transcript-live', 'client.ts', 'const fresh = previous ? p.rows.filter((row) => row.offset > previous.offset) : p.rows;', 'const fresh = p.rows;'),
+    ('live-follow-offscreen', 'transcript-live-follow', 'app.tsx', '    if (following.current) jump();', '    if (true) jump();'),
     ('legacy-auto-fallback', 'text-mixed-versions', 'model.ts', '    if (t.error === "unsupported") return { kind: "unsupported", job: { ...job, legacy: true } };', '    if (t.error === "unsupported") return { kind: "pending", job: { ...job, legacy: true } };'),
     ('legacy-retry-denied', 'text-mixed-versions', '../../mc-roster/src/projection.ts', '    if (msg.type === "error") item.code = msg.code;', '    if (msg.type === "error") item.code = "unsupported";'),
     ('legacy-wrong-reply', 'text-mixed-versions', '../../mc-roster/src/projection.ts', 'item.reply = msg.replies.find((reply) => reply.message_id === messageId && reply.seq === seq);', 'item.reply = msg.replies.length ? { ...msg.replies[0], seq } : undefined;'),
