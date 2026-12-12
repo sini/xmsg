@@ -17,6 +17,8 @@ pub(crate) struct HarnessAddressUpdate<'a> {
     pub(crate) start: Option<u64>,
     pub(crate) boot: Option<&'a str>,
     pub(crate) reason: Option<&'a str>,
+    /// The attested activity `(state_epoch, incarnation)` of a resolved address.
+    pub(crate) activity: Option<(&'a str, u64)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,6 +133,8 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
         // group from a later one that reused the pid.
         ("executions", "diagnostic_start INTEGER"),
         ("executions", "diagnostic_boot TEXT"),
+        ("harness_addresses", "activity_epoch TEXT"),
+        ("harness_addresses", "activity_incarnation INTEGER"),
     ] {
         let name = column.split(' ').next().unwrap_or(column);
         let present: bool = db
@@ -387,29 +391,37 @@ pub(crate) fn journal_reports(
         None
     } else {
         db.query_row(
-            "SELECT state,address,reason FROM harness_addresses WHERE session_id=?1 AND generation=?2",
+            "SELECT state,address,reason,activity_epoch,activity_incarnation FROM harness_addresses WHERE session_id=?1 AND generation=?2",
             params![session, integer(generation)?],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
                 ))
             },
         )
         .optional()
         .map_err(storage)?
-        .and_then(|(state, addr, reason)| {
+        .and_then(|(state, addr, reason, epoch, incarnation)| {
             let state = match state.as_str() {
                 "pending" => crate::protocol::HarnessAddressState::Pending,
                 "resolved" => crate::protocol::HarnessAddressState::Resolved,
                 "refused" => crate::protocol::HarnessAddressState::Refused,
                 _ => return None,
             };
+            // The attestation is reported only with a resolved address, and only whole.
+            let attested = matches!(state, crate::protocol::HarnessAddressState::Resolved)
+                .then_some(epoch.zip(incarnation.and_then(|i| u64::try_from(i).ok())))
+                .flatten();
             Some(crate::protocol::HarnessAddressReport {
                 state,
                 address: addr,
                 reason,
+                state_epoch: attested.as_ref().map(|(epoch, _)| epoch.clone()),
+                incarnation: attested.map(|(_, incarnation)| incarnation),
             })
         })
     };
@@ -1346,9 +1358,13 @@ impl Journal {
         };
         let pid_i64 = update.pid.map(i64::from);
         let start_i64 = update.start.map(integer).transpose()?;
+        let activity_incarnation = update
+            .activity
+            .map(|(_, incarnation)| integer(incarnation))
+            .transpose()?;
         self.db
             .execute(
-                "INSERT INTO harness_addresses SELECT ?1,?2,?3,?4,?5,?6,?7,?8 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?9) ON CONFLICT(session_id,generation) DO UPDATE SET address=excluded.address,pid=excluded.pid,start=excluded.start,boot=excluded.boot,state=excluded.state,reason=excluded.reason",
+                "INSERT INTO harness_addresses(session_id,generation,address,pid,start,boot,state,reason,activity_epoch,activity_incarnation) SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?10,?11 WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?9) ON CONFLICT(session_id,generation) DO UPDATE SET address=excluded.address,pid=excluded.pid,start=excluded.start,boot=excluded.boot,state=excluded.state,reason=excluded.reason,activity_epoch=excluded.activity_epoch,activity_incarnation=excluded.activity_incarnation",
                 params![
                     id.session_id,
                     generation,
@@ -1359,6 +1375,8 @@ impl Journal {
                     state_str,
                     update.reason,
                     identity,
+                    update.activity.map(|(epoch, _)| epoch),
+                    activity_incarnation,
                 ],
             )
             .map(drop)

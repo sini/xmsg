@@ -23,6 +23,14 @@ export interface SiblingAllowlistEntry {
 }
 
 export const FEATURES: Record<string, FeatureEntry> = {
+	'mission-control.approval-binding': {
+		id: 'mission-control.approval-binding',
+		title: 'Attested conversation binding for executor approvals',
+		owner: 'sini',
+		evidence: [],
+		note: 'Only for headless Claude ACP profiles with claude_session_mcp on. Mission Control releases first, then the daemon and the executor together.',
+		plannedSince: '2026-12-11',
+	},
 	'mission-control.approval-action': {
 		id: 'mission-control.approval-action',
 		title: 'Sanitized action summary on pending approvals',

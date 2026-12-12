@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use super::command_wire::Target;
+use super::executor_wire::{ExecutorBinding, HarnessAddressMirror, HarnessAddressState};
 use super::protocol::{Node, Status};
 use crate::activity::model::{ActivityReason, ActivityState};
 use crate::observe_export::Harness;
@@ -123,6 +124,36 @@ pub(super) fn resolve(node: Option<&Node>, target: &Target) -> Result<String, &'
         return Err("target_changed");
     }
     Ok(descriptor.id.clone())
+}
+
+/// The conversation an executor row is attested to (M4): emitted only for a resolved harness
+/// address that carries both attested fields and sits on the view's own node, and only while
+/// [`resolve`] matches it exactly against that node's current record; the endpoint is `resolve`'s.
+pub(super) fn executor_binding(
+    nodes: &std::collections::BTreeMap<String, std::sync::Arc<Node>>,
+    view_node: &str,
+    harness: Option<&HarnessAddressMirror>,
+) -> Option<ExecutorBinding> {
+    let harness = harness.filter(|h| h.state == HarnessAddressState::Resolved)?;
+    let address = harness.address.as_ref()?;
+    let state_epoch = harness.state_epoch.clone()?;
+    let incarnation = harness.incarnation?;
+    if address.rsplit_once('@').map(|(_, at)| at) != Some(view_node) {
+        return None;
+    }
+    let target = Target {
+        endpoint: address.clone(),
+        incarnation,
+        node: view_node.to_owned(),
+        selector: None,
+        state_epoch: state_epoch.clone(),
+    };
+    let endpoint = resolve(nodes.get(view_node).map(|node| node.as_ref()), &target).ok()?;
+    Some(ExecutorBinding {
+        endpoint,
+        state_epoch,
+        incarnation,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -318,6 +349,83 @@ mod tests {
             "node":"n1","endpoint":endpoint,"state_epoch":EPOCH,"incarnation":3
         }))
         .unwrap()
+    }
+
+    /// C9: an executor row's binding is emitted only for a resolved harness address with both
+    /// attested fields, on the view's own node, while `resolve` matches it exactly.
+    #[test]
+    fn c9_executor_binding_only_on_an_exact_resolved_match_on_the_same_node() {
+        let mirror = |state: &str, address: &str, epoch: Option<&str>, incarnation: Option<u64>| {
+            serde_json::from_value::<HarnessAddressMirror>(json!({
+                "state":state,"address":address,"state_epoch":epoch,"incarnation":incarnation
+            }))
+            .unwrap()
+        };
+        let x1 = format!("{ID}@n1");
+        let x2 = format!("{ID}@n2");
+        let mut n2 = node(vec![endpoint(&x2, Harness::Claude)]);
+        n2.node = "n2".into();
+        n2.endpoints[0].descriptor.node = "n2".into();
+        let nodes = std::collections::BTreeMap::from([
+            (
+                "n1".to_owned(),
+                std::sync::Arc::new(node(vec![endpoint(&x1, Harness::Claude)])),
+            ),
+            ("n2".to_owned(), std::sync::Arc::new(n2)),
+        ]);
+        let bind = |m: HarnessAddressMirror| executor_binding(&nodes, "n1", Some(&m));
+        assert_eq!(
+            bind(mirror("resolved", &x1, Some(EPOCH), Some(3))),
+            Some(ExecutorBinding {
+                endpoint: x1.clone(),
+                state_epoch: EPOCH.into(),
+                incarnation: 3,
+            })
+        );
+        assert_eq!(executor_binding(&nodes, "n1", None), None);
+        // Only a resolved address binds, whatever else the row carries.
+        for state in ["pending", "refused"] {
+            assert_eq!(
+                bind(mirror(state, &x1, Some(EPOCH), Some(3))),
+                None,
+                "{state}"
+            );
+        }
+        // Both attested fields, or none.
+        assert_eq!(bind(mirror("resolved", &x1, None, Some(3))), None);
+        assert_eq!(bind(mirror("resolved", &x1, Some(EPOCH), None)), None);
+        // An address on another node never binds a row of this node's executor, even where that
+        // node's activity matches it exactly.
+        assert_eq!(bind(mirror("resolved", &x2, Some(EPOCH), Some(3))), None);
+        assert_eq!(
+            executor_binding(
+                &nodes,
+                "n2",
+                Some(&mirror("resolved", &x2, Some(EPOCH), Some(3)))
+            )
+            .map(|b| b.endpoint),
+            Some(x2.clone()),
+            "the same attestation binds on its own node"
+        );
+        // The activity moved, or the node is not known: no binding, never the address string.
+        assert_eq!(bind(mirror("resolved", &x1, Some(EPOCH), Some(4))), None);
+        assert_eq!(
+            bind(mirror("resolved", &x1, Some(&"f".repeat(32)), Some(3))),
+            None
+        );
+        assert_eq!(
+            executor_binding(
+                &nodes,
+                "n3",
+                Some(&mirror(
+                    "resolved",
+                    &format!("{ID}@n3"),
+                    Some(EPOCH),
+                    Some(3)
+                ))
+            ),
+            None
+        );
     }
 
     #[test]

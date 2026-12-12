@@ -678,7 +678,7 @@ async fn lookup_executor_launch(
     } else {
         Default::default()
     };
-    let mut live = None;
+    let mut live: Option<(String, String)> = None;
     for (address, harness, registration) in tags {
         let registered = match harness.as_str() {
             "claude" => claims.iter().any(|(claim, _)| {
@@ -709,10 +709,64 @@ async fn lookup_executor_launch(
                 live = None;
                 break;
             }
-            live = Some(format!("{address}@{}", state.node_name));
+            live = Some((address, harness));
         }
     }
-    Ok(serde_json::json!({"status":"ok","address":live,"node":state.node_name}))
+    let mut response = serde_json::json!({
+        "status":"ok",
+        "address":live.as_ref().map(|(address, _)| format!("{address}@{}", state.node_name)),
+        "node":state.node_name,
+    });
+    if let Some(activity) =
+        live.filter(|(_, harness)| harness == "claude")
+            .and_then(|(address, _)| {
+                let db = state.db.lock().ok()?;
+                launch_activity(&db, &state.agy_config.proc_root, &address, pane_pid)
+            })
+    {
+        response["activity"] = activity;
+    }
+    Ok(response)
+}
+
+/// The activity binding a launch lookup attests: the session's `state_epoch` and incarnation,
+/// only while its activity row is owned by the pane's own live process and not ended. Only a bare
+/// Claude session id is looked up; an `id~N` instance never attests.
+fn launch_activity(
+    db: &rusqlite::Connection,
+    proc_root: &Path,
+    session_id: &str,
+    pane_pid: u32,
+) -> Option<serde_json::Value> {
+    if session_id.contains('~') {
+        return None;
+    }
+    let (state_epoch, incarnation, owner_pid, owner_started_at, ended_at) = db
+        .query_row(
+            "SELECT m.state_epoch,a.incarnation,a.owner_pid,a.owner_started_at,a.ended_at
+             FROM session_activity a JOIN session_activity_meta m ON m.singleton=1
+             WHERE a.address=?1",
+            [session_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            },
+        )
+        .ok()?;
+    // `ended_at` can stay NULL after the session stops, so the owner's liveness is load-bearing.
+    let owned = owner_pid == Some(i64::from(pane_pid))
+        && ended_at.is_none()
+        && owner_pid.zip(owner_started_at).is_some_and(|(pid, start)| {
+            u32::try_from(pid)
+                .is_ok_and(|pid| registry::is_pid_live_in(proc_root, pid, &start.to_string()))
+        });
+    let incarnation = u64::try_from(incarnation).ok()?;
+    owned.then(|| serde_json::json!({"state_epoch":state_epoch,"incarnation":incarnation}))
 }
 
 pub async fn run_agent_server_with_listener(
@@ -4609,6 +4663,134 @@ mod tests {
             long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
             fed_state: None,
         }
+    }
+
+    fn c1_proc_stat(proc_root: &Path, pid: u32, start: &str) {
+        let dir = proc_root.join(pid.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("stat"),
+            format!("{pid} (proc_{pid}) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {start} 0 0\n"),
+        )
+        .unwrap();
+    }
+
+    fn c1_session_file(sessions: &Path, pid: u32, session_id: &str, start: &str) {
+        let entry = serde_json::json!({
+            "pid": pid, "sessionId": session_id, "name": "c1", "cwd": "/workspace/c1",
+            "status": "idle", "kind": "interactive", "startedAt": 1000, "updatedAt": 2000,
+            "procStart": start,
+            "messagingSocketPath": sessions.join(format!("{pid}.sock")).display().to_string(),
+        });
+        fs::write(sessions.join(format!("{pid}.json")), entry.to_string()).unwrap();
+    }
+
+    /// C1: a launch lookup attests the session's activity only for one live bare-id Claude tag
+    /// whose activity row is owned by the pane's own live process and not ended.
+    #[tokio::test]
+    async fn c1_launch_lookup_attests_activity_only_for_the_live_owning_pane() {
+        const NONCE: &str = "0123456789abcdef0123456789abcdef";
+        const FORK_NONCE: &str = "fedcba9876543210fedcba9876543210";
+        const SESSION: &str = "0199cecf-5000-7000-8000-00000000c1c1";
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let proc_root = dir.path().join("proc");
+        fs::create_dir_all(&sessions).unwrap();
+        let mut state = test_app_state();
+        state.sessions_dirs = vec![sessions.clone()];
+        state.agy_config.proc_root = proc_root.clone();
+        // The pane (5000) and a second live instance of the same session (7000, `~2`).
+        c1_proc_stat(&proc_root, 5000, "201");
+        c1_session_file(&sessions, 5000, SESSION, "201");
+        c1_proc_stat(&proc_root, 7000, "401");
+        c1_session_file(&sessions, 7000, SESSION, "401");
+        // Another live process that is not the pane.
+        c1_proc_stat(&proc_root, 6000, "301");
+        let claims = crate::claim::sync_claims(
+            &state.db,
+            &state.agy_config.proc_root,
+            &state.sessions_dirs,
+            &state.node_name,
+        )
+        .await
+        .unwrap();
+        let claim = |pid: u32| claims.iter().find(|(c, _)| c.pid == pid).unwrap().0.clone();
+        let (pane, fork) = (claim(5000), claim(7000));
+        assert_eq!(pane.address(), SESSION, "the pane holds the bare id");
+        assert_ne!(
+            fork.address(),
+            SESSION,
+            "the second instance is an `~N` address"
+        );
+        record_executor_launch(&state, Some(NONCE), &pane.address(), "claude", &pane.reg());
+        record_executor_launch(
+            &state,
+            Some(FORK_NONCE),
+            &fork.address(),
+            "claude",
+            &fork.reg(),
+        );
+        let epoch = {
+            let db = state.db.lock().unwrap();
+            crate::activity::store::ensure_meta(&db).unwrap().0
+        };
+        let set_row = |owner_pid: u32, owner_started_at: i64, ended_at: Option<i64>| {
+            let db = state.db.lock().unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO session_activity(address,harness,incarnation,owner_pid,owner_started_at,state,open_correlations,changed_at,fresh_at,ended_at)
+                 VALUES(?1,'claude',?2,?3,?4,'idle','[]',1,1,?5)",
+                rusqlite::params![SESSION, owner_started_at, owner_pid, owner_started_at, ended_at],
+            )
+            .unwrap();
+        };
+        let lookup = |nonce: &'static str, pid: u32| {
+            let state = &state;
+            async move { lookup_executor_launch(state, nonce, pid).await.unwrap() }
+        };
+        let address = format!("{SESSION}@{}", state.node_name);
+
+        // One live tag, the activity row owned by the pane: attested.
+        set_row(5000, 201, None);
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert_eq!(
+            found["activity"],
+            serde_json::json!({"state_epoch": epoch, "incarnation": 201}),
+            "{found}"
+        );
+        // Owned by a live process other than the pane: none.
+        set_row(6000, 301, None);
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert!(found.get("activity").is_none(), "{found}");
+        // Ended, with a live matching owner: none.
+        set_row(5000, 201, Some(5));
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert!(found.get("activity").is_none(), "{found}");
+        // A dead owner whose `ended_at` stayed NULL (an earlier process under the pane's pid):
+        // none. The stop does not record `ended_at`, so liveness is what refuses it.
+        set_row(5000, 150, None);
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert!(found.get("activity").is_none(), "{found}");
+        // An `~N` tag never attests, even with an activity row its own live process owns.
+        set_row(7000, 401, None);
+        let found = lookup(FORK_NONCE, 7000).await;
+        assert_eq!(
+            found["address"],
+            format!("{}@{}", fork.address(), state.node_name).as_str()
+        );
+        assert!(found.get("activity").is_none(), "{found}");
+        // Two live tags for one pane: no address and no activity.
+        set_row(5000, 201, None);
+        let agy = "0199cecf-5000-7000-8000-00000000a9a9";
+        let info = crate::agy::AgySessionInfo::new(agy.into(), 5000, "201".into(), None);
+        record_executor_launch(&state, Some(NONCE), agy, "agy", &info.reg);
+        state.agy_store.write().unwrap().insert(agy.into(), info);
+        let found = lookup(NONCE, 5000).await;
+        assert!(found["address"].is_null(), "{found}");
+        assert!(found.get("activity").is_none(), "{found}");
     }
 
     fn count_session_tags(state: &AppState) -> i64 {

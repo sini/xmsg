@@ -22,9 +22,8 @@ export function generationOf(entry: EndpointEntry): number {
 
 /**
  * Inline Approve/Deny in the preview. Off: every request hands off to the current Requests view or the
- * session. Turn on only once the executor attests the registration incarnation an approval belongs to
- * and presents an authoritative action summary; until then the tests build with it on to keep the
- * decision path honest.
+ * session. Even on, only a request whose row the executor attests to this conversation (attestedGeneration)
+ * is decided inline; the tests build with it on to keep the decision path honest.
  */
 export const INLINE_DECIDE = false;
 
@@ -297,9 +296,9 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
   const view = client.viewer ? undefined : store.executors.get(conv.node);
   const entry = store.nodes.get(conv.node)?.endpoints.find((e) => e.descriptor.id === conv.id);
   if (view && entry && client.executorRead(conv.node) === "ok") {
-    // Matched by address only: the executor does not attest which registration incarnation a session
-    // row belongs to, so every request found here hands off unless attestedGeneration says otherwise.
-    for (const r of view.sessions.filter((row) => row.address === conv.id)) {
+    // A row at this address, or attested to it: every request found here hands off unless
+    // attestedGeneration ties its row to exactly this conversation's generation.
+    for (const r of view.sessions.filter((row) => row.address === conv.id || row.binding?.endpoint === conv.id)) {
       const href = requestsHref(conv.node, r.session_id, r.generation);
       const choice = r.pending_choice;
       if (choice && choice.expires_at * 1000 > serverNow) {
@@ -315,10 +314,11 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
       const attested = attestedGeneration(r, entry) === conv.generation;
       if (expiresAt !== undefined && expiresAt <= serverNow) out.push({ key, kind: "expired", what, expiresAt, action, unattested: !attested });
       else if (!pa?.approval_ref) out.push({ key, kind: "answer", what, expiresAt, action, unattested: !attested });
-      else if (INLINE_DECIDE && attested && client.has("commands") && view.commands?.includes("decide")) {
+      else if (INLINE_DECIDE && attested && r.binding && client.has("commands") && view.commands?.includes("decide")) {
         out.push({ key, kind: "decide", what, expiresAt, action, decide: {
           node: conv.node, session: r.session_id, generation: r.generation, convGeneration: conv.generation,
           toolLabel: pa.tool_label, expiresAt: pa.expires_at, approvalRef: pa.approval_ref, action: pa.action,
+          binding: r.binding,
         } });
       } else out.push({ key, kind: "handoff", what, expiresAt, action, href, unattested: !attested });
     }
@@ -334,11 +334,17 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
 }
 
 /**
- * The registration incarnation the executor attests a session row belongs to. The executor does not
- * attest one yet (Unit B), so no request is tied to a conversation generation and none is decided inline.
+ * The registration incarnation the executor attests a session row belongs to: the row's binding, only
+ * when it names exactly this endpoint, its current state_epoch and its current incarnation. Never by
+ * address; a row without a binding is attested to nothing.
  */
-export function attestedGeneration(_row: ExecutorSessionRow, _entry: EndpointEntry): number | undefined {
-  return undefined;
+export function attestedGeneration(row: ExecutorSessionRow, entry: EndpointEntry): number | undefined {
+  const b = row.binding;
+  const a = entry.activity;
+  if (!b || !a || b.endpoint !== entry.descriptor.id) return undefined;
+  if (b.state_epoch !== a.state_epoch) return undefined;
+  if (b.incarnation !== a.incarnation) return undefined;
+  return b.incarnation;
 }
 
 /** The approval's action summary in plain words, escaped; never the raw wire text. */
