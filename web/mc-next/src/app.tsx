@@ -373,7 +373,6 @@ export class MessageList extends Component<ListProps> {
 
   private recordAnchor(): void {
     if (this.restoring || this.adjusting) return;
-    this.pinAnchor = false;
     this.props.place.anchor = this.anchorNow();
     this.props.onPlace();
   }
