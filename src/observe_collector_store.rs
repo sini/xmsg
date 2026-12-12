@@ -124,6 +124,9 @@ pub enum StoreError {
     UnsafePath,
     #[error("observation storage unavailable")]
     Storage,
+    /// Another store call held the one slot: nothing was attempted.
+    #[error("observation storage busy")]
+    Busy,
     #[error("unsupported collector SQLite engine: required {required}, found {found}")]
     UnsupportedEngine {
         required: &'static str,
@@ -143,6 +146,8 @@ pub enum StoreError {
 }
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
+        // The variant carries no source: log the SQLite cause where it is lost.
+        tracing::warn!(error = %e, "collector SQLite error");
         if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
             Self::Full
         } else {
