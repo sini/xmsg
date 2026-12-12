@@ -1074,6 +1074,15 @@ fn hook_test_app_state(agy_config: AgyConfig, agy_store: xmsg::agy::AgyStore) ->
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pre_invocation_hook_registers_delivery_and_flushes_queued_message_without_model_command() {
+    pre_invocation_hook_delivery(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pre_invocation_hook_records_environment_after_watcher_wins() {
+    pre_invocation_hook_delivery(true).await;
+}
+
+async fn pre_invocation_hook_delivery(watcher_first: bool) {
     let _agy_root = AGY_ROOT.lock().await;
     use std::io::Write as _;
     use std::os::unix::io::AsRawFd as _;
@@ -1171,6 +1180,41 @@ exit 0
     assert_eq!(send_json["outcome"], "queued");
     assert!(!argv_log.exists(), "must not deliver before hook registers");
 
+    if watcher_first {
+        let pid = std::process::id();
+        let start = xmsg::process::starttime(&state.agy_config.proc_root, pid).unwrap();
+        {
+            let db = state.db.lock().unwrap();
+            xmsg::locator::record(&db, conv_id, "agy", conv_id, None).unwrap();
+            state.agy_store.write().unwrap().insert(
+                conv_id.into(),
+                xmsg::agy::AgySessionInfo::new_with_credentials(
+                    conv_id.into(),
+                    pid,
+                    start,
+                    xmsg::agy::AgyCredentials {
+                        ls_address: "127.0.0.1:19998".into(),
+                        csrf_token: canary_csrf.into(),
+                        is_stale: false,
+                    },
+                ),
+            );
+        }
+        xmsg::agy::flush_agy_queue(
+            &state.agy_config,
+            &state.agy_store,
+            &state.db,
+            conv_id,
+            conv_id,
+            state.reply_ttl,
+        )
+        .await;
+        assert!(
+            argv_log.exists(),
+            "watcher state must permit delivery before the hook"
+        );
+    }
+
     // The hook's check arms the proc watcher, which then sees the hook process carrying agy
     // credentials. Holding the hook's registration open for several watcher intervals makes the
     // watcher's registration of the same process land inside it on every run: it must not clear
@@ -1190,6 +1234,8 @@ exit 0
         ])
         .env("ANTIGRAVITY_LS_ADDRESS", "127.0.0.1:19999")
         .env("ANTIGRAVITY_CSRF_TOKEN", canary_csrf)
+        .env_remove("ZELLIJ_SESSION_NAME")
+        .env("TMUX_PANE", "%700")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1249,6 +1295,19 @@ exit 0
         loc_env.is_some(),
         "hook socket registration must record locator_metadata.env (watcher leaves it NULL)"
     );
+
+    if watcher_first {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&loc_env.unwrap()).unwrap(),
+            serde_json::json!({"kind":"tmux","ref":"%700"})
+        );
+        let store = state.agy_store.read().unwrap();
+        let observed_address = &store[conv_id].credentials.as_ref().unwrap().ls_address;
+        assert_eq!(
+            observed_address, "127.0.0.1:19998",
+            "locator refresh must retain the usable watcher credentials"
+        );
+    }
 
     server_handle.abort();
     http_handle.abort();

@@ -2826,16 +2826,27 @@ pub async fn run_register_server_with_listener(
                             }
                             notify_agy_escrow();
                         }
-                        let has_creds = {
+                        let (has_creds, needs_locator_env) = {
+                            let conn = db_clone.lock();
                             let store_lock = store_clone.read().unwrap();
-                            store_lock.values().any(|info| {
+                            let credentialed = store_lock.values().find(|info| {
                                 (info.conversation_id == conv_id || info.session_key == conv_id)
                                     && info
                                         .credentials
                                         .as_ref()
                                         .map(|c| !c.is_stale)
                                         .unwrap_or(false)
-                            })
+                            });
+                            let needs_locator_env = credentialed.is_some_and(|info| {
+                                conn.as_ref().is_ok_and(|conn| {
+                                    conn.query_row(
+                                        "SELECT NOT EXISTS(SELECT 1 FROM locator_metadata WHERE address = ?1 AND env IS NOT NULL)",
+                                        [&info.session_key],
+                                        |row| row.get::<_, bool>(0),
+                                    ).unwrap_or(false)
+                                })
+                            });
+                            (credentialed.is_some(), needs_locator_env)
                         };
                         let (watching, stand_down) = if has_creds {
                             stand_down_counts_clone.write().await.remove(conv_id);
@@ -2859,6 +2870,7 @@ pub async fn run_register_server_with_listener(
                             "status": "ok",
                             "hasCredentials": has_creds,
                             "has_credentials": has_creds,
+                            "needs_locator_env": needs_locator_env,
                             "watching": watching,
                             "stand_down": stand_down,
                             "standDown": stand_down,
@@ -2974,6 +2986,10 @@ pub async fn run_register_server_with_listener(
                     }
                     Ok(v) => {
                         let raw_label = v.get("label").and_then(|l| l.as_str()).map(str::to_string);
+                        let refresh_locator = v
+                            .get("refresh_locator")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         let locator_env = v.get("env").cloned().and_then(|value| {
                             serde_json::from_value::<crate::locator::Environment>(value).ok()
                         });
@@ -3017,6 +3033,15 @@ pub async fn run_register_server_with_listener(
                                                     info.pid != reg.pid
                                                         || info.starttime != reg.starttime
                                                 });
+                                            if refresh_locator && !registration_changed {
+                                                if let Some(credentials) = existing
+                                                    .and_then(|info| info.credentials.as_ref())
+                                                    .filter(|credentials| !credentials.is_stale)
+                                                {
+                                                    session_info.credentials =
+                                                        Some(credentials.clone());
+                                                }
+                                            }
                                             if raw_label.is_none() {
                                                 if let Some(existing) = existing {
                                                     session_info.label = existing.label.clone();

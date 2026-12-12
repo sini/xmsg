@@ -72,6 +72,9 @@ Mission Control access, node opt-in, audit, and the federated route are planned.
   `ANTIGRAVITY_CSRF_TOKEN` are present in the `PreInvocation` hook environment and the session has
   no fresh credentials yet, `xmsg register agy --hook --event pre-invocation` registers them
   automatically through the same presence-lock and ancestry checks and prints `{}`.
+  If the watcher already registered the session, the hook can fill in missing
+  terminal locator information through those same checks while retaining the
+  watcher's usable credentials.
 - **Sandbox Fallback (Arm B′):** Arm B′ applies when the hook environment lacks those variables
   or a registration check is refused (for example in a Linux sandbox where `/proc` is not readable).
   There, `xmsg register agy --hook --event pre-invocation` returns an `ephemeralMessage` telling
