@@ -1118,10 +1118,6 @@ async fn test_oracle_9_list_answer_from_another_peer_is_refused() {
         "sini.x": leaf_entry(&pa.ca_file(), URI_X, allow),
     });
     let a = Arc::new(start(pa, &ca_a, peers_a, None, None).await);
-    let asker = {
-        let a = a.clone();
-        tokio::spawn(async move { list(&a, Duration::from_secs(15)).await })
-    };
     let w = Origin {
         cert_der: &ca_w.cert_der,
         key_der: &ca_w.key_der,
@@ -1129,6 +1125,23 @@ async fn test_oracle_9_list_answer_from_another_peer_is_refused() {
     let x = Origin {
         cert_der: &ca_x.cert_der,
         key_der: &ca_x.key_der,
+    };
+    // The hub asks only a leaf that is polling it: W and X each poll once, with nothing queued.
+    for leaf in [&w, &x] {
+        let (status, _) = hop_client::request(
+            leaf,
+            &ca_a.pin,
+            a.fed_port,
+            "GET",
+            "/fed/v2/inbox?wait=0",
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+    }
+    let asker = {
+        let a = a.clone();
+        tokio::spawn(async move { list(&a, Duration::from_secs(15)).await })
     };
     let (status, item) = hop_client::request(
         &w,
