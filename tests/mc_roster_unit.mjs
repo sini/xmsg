@@ -5,10 +5,12 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey, recipientCopy } from "../web/mc-roster/src/projection.ts";
+import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey, bodyTextKey, selectReceiptBody } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 import { formatPendingAction } from "../web/mc-roster/src/status.ts";
-import { textFailure } from "../web/mc-roster/src/conversations.ts";
+import { ConversationsView, textFailure } from "../web/mc-roster/src/conversations.ts";
+
+import { rowText } from "../web/mc-next/src/model.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -1656,8 +1658,72 @@ test("recipient copies merge with the verified sender and stop at a new incarnat
     item("receiver", 2, { recipient_receipt: receipt }), item("gateway", 3, {})]);
   assert.equal(store.channelRows.length, 1);
   assert.equal(store.channelRows[0].from, receipt.sender);
-  assert.deepEqual(recipientCopy(store, store.channelRows[0], receipt.recipient), receipt);
-  assert.equal(recipientCopy(store, store.channelRows[0], "other@receiver"), undefined);
-  activity.incarnation += 1;
-  assert.equal(recipientCopy(store, store.channelRows[0], receipt.recipient), null);
+  const row = store.channelRows[0];
+  const access = { viewer: false, body: true, transcript: true };
+  const receive = store.nodes.get("receiver");
+  const wire = (node, text, extra = {}) => store.applyTextItem({
+    node, message_id: "one", ...(text ? { body: { text, truncated: false } } : {}), ...extra,
+  });
+  const preview = () => rowText(store, row, access, receipt.recipient);
+  const roster = () => {
+    const children = [];
+    const li = { dataset: {}, appendChild: (child) => children.push(child.textContent) };
+    new ConversationsView().renderSendText(store, row, li, "gateway", { onLoadMessageBody() {} });
+    return { text: children.join(" "), request: li.dataset.textNode };
+  };
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "document");
+  Object.defineProperty(globalThis, "document", {
+    configurable: true,
+    value: { createElement: () => ({ dataset: {}, append() {}, addEventListener() {} }) },
+  });
+  try {
+    store.capabilities.push("message_body", "text_batch");
+    assert.deepEqual(selectReceiptBody(store, row, receipt.recipient), { kind: "recipient", node: "receiver", receipt });
+    assert.equal(selectReceiptBody(store, row, "other@receiver"), undefined);
+    wire("receiver", "old recipient text", { receipt });
+    assert.equal(preview().text, "old recipient text");
+    assert.match(roster().text, /Recipient copy old recipient text/);
+    assert.equal(store.nodes.has("gateway"), false, "receipt-first needs no sender route");
+
+    store.nodes.set("gateway", { status: "healthy", endpoints: [] });
+    wire("receiver", undefined, { receipt, code: "unavailable" });
+    assert.equal(preview().kind, "none");
+    assert.equal(roster().request, undefined, "an ambiguous receipt refusal must not probe the sender");
+    wire("receiver", "old recipient text", { receipt });
+    store.nodes.delete("gateway");
+
+    receive.status = "unreachable";
+    assert.match(preview().why, /copy is unavailable/);
+    assert.equal(roster().request, undefined);
+    assert.equal(store.messageBodies.has(bodyTextKey("receiver", "one", receipt)), false);
+    wire("receiver", "late old recipient text", { receipt });
+    assert.equal(store.messageBodies.has(bodyTextKey("receiver", "one", receipt)), false);
+
+    store.nodes.set("gateway", { status: "healthy", endpoints: [] });
+    assert.equal(preview().job.node, "gateway");
+    assert.equal(preview().job.receipt, undefined);
+    assert.equal(roster().request, "gateway");
+    wire("gateway", "independent sender text");
+    for (const state of ["unreachable", "stale", "healthy"]) {
+      receive.status = state;
+      activity.incarnation = state === "healthy" ? 2 : 1;
+      assert.equal(preview().text, "independent sender text");
+      assert.equal(roster().text, "independent sender text");
+    }
+    wire("gateway", undefined, { code: "not_found_or_denied" });
+    assert.equal(preview().kind, "none");
+    assert.doesNotMatch(roster().text, /sender text|recipient text/);
+    assert.equal(roster().request, undefined);
+    store.nodes.delete("gateway");
+    assert.match(preview().why, /session changed/);
+    assert.equal(roster().request, undefined);
+    store.capabilities = [];
+    access.body = false;
+    assert.equal(preview().kind, "none");
+    assert.doesNotMatch(roster().text, /sender text|recipient text/);
+    assert.equal(roster().request, undefined);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "document", saved);
+    else delete globalThis.document;
+  }
 });

@@ -197,17 +197,38 @@ export function bodyTextKey(node: string, messageId: string, receipt?: Recipient
     : transcriptKey(node, messageId);
 }
 
-export function recipientCopy(store: RosterStore, row: ChannelMessageRow, selected?: string): RecipientReceipt | null | undefined {
-  const receipt = row.recipientReceipt;
-  if (!receipt || !store.capabilities.includes("recipient_body") || (selected && receipt.recipient !== selected)) return undefined;
-  const node = receipt.recipient.slice(receipt.recipient.lastIndexOf("@") + 1);
+type ReceiptState = "current" | "unavailable" | "replaced";
+
+function receiptState(store: RosterStore, receipt: RecipientReceipt): ReceiptState {
+  const node = receipt.recipient.split("@").at(-1)!;
   const view = store.nodes.get(node);
-  const current = view?.status === "healthy" && !view.history_hidden && !view.via_hub
-    && view.endpoints.some((e) => e.descriptor.id === receipt.recipient && e.activity_stale === false
-      && e.activity?.incarnation === receipt.incarnation && e.activity.state_epoch === receipt.state_epoch);
-  return current ? receipt : null;
+  const entry = view?.endpoints.find((e) => e.descriptor.id === receipt.recipient);
+  if (view?.status !== "healthy" || view.history_hidden || view.via_hub || store.isNodeUnreachable(node)
+      || entry?.activity_stale !== false || !entry.activity) return "unavailable";
+  return entry.activity.incarnation === receipt.incarnation && entry.activity.state_epoch === receipt.state_epoch
+    ? "current" : "replaced";
 }
 
+export function selectReceiptBody(store: RosterStore, row: ChannelMessageRow, selected?: string):
+  { kind: "recipient"; node: string; receipt: RecipientReceipt } |
+  { kind: "sender"; node: string } |
+  { kind: "unavailable" } | { kind: "replaced" } | undefined {
+  const receipt = row.recipientReceipt;
+  if (!receipt || !store.capabilities.includes("recipient_body") || (selected && receipt.recipient !== selected)) return;
+  const node = receipt.recipient.split("@").at(-1)!;
+  const state = receiptState(store, receipt);
+  if (state === "current") return { kind: "recipient", node, receipt };
+
+  if (row.message_id) store.messageBodies.delete(bodyTextKey(node, row.message_id, receipt));
+  const senderNode = receipt.sender.split("@").at(-1)!;
+  const sender = store.nodes.get(senderNode);
+  if (row.from === receipt.sender && senderNode !== node && sender?.status === "healthy"
+      && !sender.history_hidden && !store.isNodeUnreachable(senderNode)
+      && store.capabilities.includes("message_body") && store.capabilities.includes("text_batch")) {
+    return { kind: "sender", node: senderNode };
+  }
+  return { kind: state };
+}
 
 export interface ExecutorDecisionState {
   state: "preparing" | "committing" | "admitted" | "refused" | "effect_unknown";
@@ -226,6 +247,7 @@ export interface TranscriptState {
 export interface MessageBodyState {
   loading: boolean;
   body?: MessageBodyText | null;
+  receipt?: RecipientReceipt;
   error?: string;
 }
 
@@ -342,10 +364,22 @@ export class RosterStore {
     this.applyTextItem(item);
   }
 
+  private discardUnavailableRecipientBodies(): void {
+    for (const [key, cached] of this.messageBodies) {
+      if (cached.receipt && receiptState(this, cached.receipt) !== "current") this.messageBodies.delete(key);
+    }
+  }
+
   applyTextItem(msg: TextItem): void {
     const key = bodyTextKey(msg.node, msg.message_id, msg.receipt);
     if (msg.seq === undefined) {
-      this.messageBodies.set(key, msg.code !== undefined ? { loading: false, error: msg.code } : { loading: false, body: msg.body ?? null });
+      if (msg.receipt && receiptState(this, msg.receipt) !== "current") {
+        this.messageBodies.delete(key);
+        return;
+      }
+      this.messageBodies.set(key, msg.code !== undefined
+        ? { loading: false, error: msg.code, receipt: msg.receipt }
+        : { loading: false, body: msg.body ?? null, receipt: msg.receipt });
     } else {
       this.exactReplies.set(exactReplyKey(msg.node, msg.message_id, msg.seq), {
         loading: false, replies: msg.reply ? [msg.reply] : [], error: msg.code,
@@ -649,6 +683,7 @@ export class RosterStore {
             }
           }
         }
+        this.discardUnavailableRecipientBodies();
         return true;
       }
       case "event": {
@@ -682,6 +717,7 @@ export class RosterStore {
               this.invalidateNode(nodeName);
             }
           }
+          this.discardUnavailableRecipientBodies();
           return true;
         }
         if (kind === "endpoint_upserted") {
@@ -698,6 +734,7 @@ export class RosterStore {
             else nv.endpoints.push(entry);
             this.maybeQueueAnnouncement(nodeName, entry, msg.replayed === true);
           }
+          this.discardUnavailableRecipientBodies();
           return true;
         }
         if (kind === "endpoint_removed") {
@@ -706,6 +743,7 @@ export class RosterStore {
           if (nv) {
             nv.endpoints = nv.endpoints.filter((e) => e.descriptor.id !== (d.id as string));
           }
+          this.discardUnavailableRecipientBodies();
           return true;
         }
         if (kind === "activity_changed") {
@@ -720,6 +758,7 @@ export class RosterStore {
               this.maybeQueueAnnouncement(nodeName, ep, msg.replayed === true);
             }
           }
+          this.discardUnavailableRecipientBodies();
           return true;
         }
         if (kind === "exchange") {
@@ -750,6 +789,7 @@ export class RosterStore {
         if (kind === "attention_upserted") {
           const item = d.item as AttentionItem;
           this.attention.set(item.id, item);
+          this.discardUnavailableRecipientBodies();
           return true;
         }
         if (kind === "attention_cleared") {

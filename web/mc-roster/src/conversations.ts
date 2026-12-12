@@ -3,7 +3,7 @@
  * and a detail pane that always belongs to that selection. It reads the same projection as the
  * other views; it adds no data and no permission.
  */
-import { bodyTextKey, exactReplyKey, formatAgeMs, recipientCopy, transcriptKey } from "./projection.ts";
+import { bodyTextKey, exactReplyKey, formatAgeMs, selectReceiptBody, transcriptKey } from "./projection.ts";
 import type { ChannelMessageRow, RosterStore } from "./projection.ts";
 import type { EndpointEntry, RecipientReceipt } from "./protocol.ts";
 import type { RouteSelection } from "./route.ts";
@@ -625,12 +625,14 @@ export class ConversationsView {
 
   /** A send's text lives at the sender's node; the node marks every send `not_recorded`, so it is read whenever allowed. */
   private renderSendText(store: RosterStore, row: ChannelMessageRow, li: HTMLElement, fromNode: string | null, cb: ConversationCallbacks): void {
-    const receipt = recipientCopy(store, row);
-    if (receipt === null) {
-      li.appendChild(el("p", "mc-body mc-body-meta", "The recipient’s session changed"));
+    const source = selectReceiptBody(store, row);
+    if (source?.kind === "unavailable" || source?.kind === "replaced") {
+      li.appendChild(el("p", "mc-body mc-body-meta", source.kind === "replaced"
+        ? "The recipient’s session changed" : "The recipient copy is unavailable"));
       return;
     }
-    const known = receipt?.recipient.split("@").at(-1) ?? fromNode ?? row.stages.find((s) => s.kind === "message_recorded")?.node;
+    const receipt = source?.kind === "recipient" ? source.receipt : undefined;
+    const known = source?.node ?? fromNode ?? row.stages.find((s) => s.kind === "message_recorded")?.node;
     const node = known ?? row.stages[0]?.node;
     if (!cb.viewer && cb.onLoadMessageBody && store.capabilities.includes("message_body") && node && row.message_id) {
       const messageId = row.message_id;
