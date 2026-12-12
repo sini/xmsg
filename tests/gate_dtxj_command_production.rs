@@ -2601,3 +2601,57 @@ async fn l11_nested_leaf_state_keeps_the_collector_persisting() {
 async fn l11b_collector_without_a_leaf_persists_every_poll() {
     persists_every_poll(Wire::Socket, "no leaf").await;
 }
+
+/// L12: a hub's bare `list` does not wait on dial-out clients (leaves) that are not polling it,
+/// as Mission Control's leaf while its collector is down: each is reported `unreachable`,
+/// `not connected`, at once, instead of after the 5 s bound. Whether a connected leaf answers is
+/// its own grant, so one granted `list` by the hub and one not are both reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l12_hub_list_does_not_wait_on_absent_leaves() {
+    let directory = tempfile::tempdir().unwrap();
+    let hub = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let (cert, key) = (
+        directory.path().join("hub.pem"),
+        directory.path().join("hub.key"),
+    );
+    fs::write(&cert, hub.cert.pem()).unwrap();
+    fs::write(&key, hub.signing_key.serialize_pem()).unwrap();
+    let pin = |n: u8| format!("{n:02x}").repeat(32);
+    let (listing, silent) = (
+        xmsg::node::node_name_from_pin(&pin(0xa1)).unwrap(),
+        xmsg::node::node_name_from_pin(&pin(0xb2)).unwrap(),
+    );
+    let peers = directory.path().join("peers.json");
+    fs::write(
+        &peers,
+        json!({
+            listing.clone(): {"address":"127.0.0.1:9","pin":pin(0xa1),"leaf":true,"allow":["send","reply","list"]},
+            silent.clone(): {"address":"127.0.0.1:9","pin":pin(0xb2),"leaf":true,"allow":["send","reply","forward"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let daemon = Daemon::start_with(
+        &directory.path().join("daemon"),
+        &cert,
+        &key,
+        Some((free_port(), peers.as_path())),
+    );
+    let started = std::time::Instant::now();
+    let (status, body) = daemon.http("GET", "/v1/recipients", None).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "L12: list took {elapsed:?}: {body}"
+    );
+    let nodes = body["nodes"].as_array().expect("node statuses");
+    for leaf in [&listing, &silent] {
+        let absent = nodes
+            .iter()
+            .find(|n| n["node"] == leaf.as_str())
+            .unwrap_or_else(|| panic!("L12: {leaf} not reported: {body}"));
+        assert_eq!(absent["status"], "unreachable", "L12: {absent}");
+        assert_eq!(absent["detail"], "not connected", "L12: {absent}");
+    }
+}

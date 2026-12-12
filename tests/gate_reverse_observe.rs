@@ -2839,6 +2839,17 @@ async fn refusal_budget_survives_worker_restart_and_full_lane_keeps_controls_pro
 #[tokio::test]
 async fn control_scheduler_is_fair_with_observe_backlog_and_preserves_query_bindings() {
     let f = Arc::new(RelayFixture::new().await);
+    // The hub asks only a leaf that is polling it: the leaf polls once, with nothing queued.
+    let (status, _) = f
+        .request(
+            &f.leaf,
+            "GET",
+            "/fed/v2/inbox?control=true&wait=0&observe_relay=1",
+            vec![],
+            &[],
+        )
+        .await;
+    assert_eq!(status, 200);
     let identities = collectors(&f, 3);
     let mut callers = Vec::new();
     for (index, identity) in identities.iter().enumerate() {

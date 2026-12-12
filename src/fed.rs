@@ -3576,6 +3576,26 @@ pub struct ListQueries {
     pending: Mutex<HashMap<String, Vec<PendingList>>>,
     waiting: Mutex<HashMap<String, ListWaiter>>,
     strict_service_peers: Mutex<HashMap<String, bool>>,
+    /// Per dial-out client: its inbox polls in flight, and when its last one ended.
+    polling: Mutex<HashMap<String, (usize, std::time::Instant)>>,
+}
+
+/// How long after its last inbox poll a dial-out client still counts as connected: it polls
+/// again at once after each answer, and backs off at most 5 s after an error.
+const LEAF_POLL_GRACE: Duration = Duration::from_secs(10);
+
+/// An inbox poll in flight; its drop records when the client was last seen.
+pub(crate) struct LeafPoll<'a>(&'a ListQueries, String);
+
+impl Drop for LeafPoll<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut polling) = self.0.polling.lock() {
+            let entry = polling
+                .entry(self.1.clone())
+                .or_insert((1, std::time::Instant::now()));
+            *entry = (entry.0.saturating_sub(1), std::time::Instant::now());
+        }
+    }
 }
 
 /// A queued `list` query: its ID, whether it is read-only, for a routed list the member
@@ -3589,6 +3609,26 @@ type ListOutcome = Result<(FedListAnswer, String), String>;
 type ListWaiter = (String, tokio::sync::oneshot::Sender<ListOutcome>);
 
 impl ListQueries {
+    pub(crate) fn poll_started(&self, peer: &str) -> LeafPoll<'_> {
+        if let Ok(mut polling) = self.polling.lock() {
+            let entry = polling
+                .entry(peer.to_string())
+                .or_insert((0, std::time::Instant::now()));
+            *entry = (entry.0 + 1, std::time::Instant::now());
+        }
+        LeafPoll(self, peer.to_string())
+    }
+
+    /// Whether the dial-out client `peer` is polling, or polled within `LEAF_POLL_GRACE`: one
+    /// that is not would only let a `list` query wait out its timeout.
+    fn connected(&self, peer: &str) -> bool {
+        self.polling.lock().is_ok_and(|polling| {
+            polling
+                .get(peer)
+                .is_some_and(|(active, last)| *active > 0 || last.elapsed() < LEAF_POLL_GRACE)
+        })
+    }
+
     pub fn record_leaf_strict_service(&self, peer: &str, supported: bool) {
         if let Ok(mut map) = self.strict_service_peers.lock() {
             map.insert(peer.to_string(), supported);
@@ -5929,6 +5969,7 @@ async fn fed_get_inbox_handler(
     if !peer_cfg.leaf {
         return Err(AppError::OpDenied("peer is not a leaf".to_string()));
     }
+    let _polling = fed_state.list_queries.poll_started(&peer.name);
     fed_state
         .list_queries
         .record_leaf_strict_service(&peer.name, query.strict_service == Some(1));
@@ -8311,6 +8352,13 @@ async fn list_peer_via(
             false,
         );
     };
+    if peer.leaf && !fed_state.list_queries.connected(&peer.name) {
+        return (
+            Vec::new(),
+            NodeStatus::failed(&peer.name, "unreachable", LEAF_NOT_CONNECTED.to_string()),
+            false,
+        );
+    }
     let asked = async {
         if peer.leaf {
             let origin = match routing {
@@ -8399,6 +8447,9 @@ async fn list_peer_via(
 fn withholds_list(node: &str) -> NodeStatus {
     NodeStatus::failed(node, "unreachable", WITHHOLDS_LIST.to_string())
 }
+
+/// The detail of a dial-out client that is not polling its hub: it is not asked.
+pub const LEAF_NOT_CONNECTED: &str = "not connected";
 
 /// The detail of a node that withholds `list` from the asker.
 pub const WITHHOLDS_LIST: &str = "withholds list";
@@ -10941,6 +10992,8 @@ mod locator_readonly_tests {
         federation.peers = Arc::new(peers).into();
         let federation = Arc::new(federation);
         state.fed_state = Some(federation.clone());
+        // The leaf is connected: its inbox poll is in flight while the query is asked.
+        let _poll = federation.list_queries.poll_started(&expected_peer);
         let mut notified = federation.notify_tx.subscribe();
         let query = crate::locator::Query {
             address: Some(format!("remote-session@{lookup}")),
