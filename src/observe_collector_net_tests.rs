@@ -375,6 +375,7 @@ async fn inventory_is_bounded_literal_and_unique() {
 fn reset_spacing(client: &Client) {
     for source in &client.sources {
         *source.last_start.lock().unwrap() = None;
+        *source.projection_cooldown.lock().unwrap() = None;
     }
 }
 async fn observed(fixture: &Fixture, count: usize) {
@@ -406,6 +407,7 @@ async fn node_and_global_reservations_survive_forced_races() {
             effect_slot: Arc::new(Semaphore::new(1)),
             last_start: Mutex::new(None),
             text_unsupported_at: Mutex::new(None),
+            projection_cooldown: Mutex::new(None),
         });
     }
     let client = Arc::new(client);
@@ -1157,6 +1159,7 @@ async fn mixed_direct_and_relay_share_global_admission() {
             effect_slot: Arc::new(Semaphore::new(1)),
             last_start: Mutex::new(None),
             text_unsupported_at: Mutex::new(None),
+            projection_cooldown: Mutex::new(None),
         });
     }
     direct.hold.store(true, Ordering::SeqCst);
@@ -1542,6 +1545,7 @@ async fn gate431_reply_text_exempt_from_poll_gate() {
             effect_slot: Arc::new(Semaphore::new(1)),
             last_start: Mutex::new(None),
             text_unsupported_at: Mutex::new(None),
+            projection_cooldown: Mutex::new(None),
         }],
         slots: Arc::new(Semaphore::new(8)),
     };
@@ -1947,4 +1951,37 @@ async fn rs1b_collector_relay_source_routes_list_only_and_refuses_effects() {
 
     fixture.config["mission_control"]["remote_executors"][0]["commands"] = json!(["dispatch"]);
     assert_eq!(fixture.load().err(), Some(Error::Configuration));
+}
+
+#[tokio::test]
+async fn projection_polls_share_upstream_retry_after() {
+    let fixture = Fixture::new().await;
+    let config = fixture.load().unwrap();
+    let client = Client::new(&config).unwrap();
+    let node = &config.sources[0].node;
+    let list = json!({"call":{"request":{"verb":"list"}}});
+    fixture.set_responses(&[
+        ("429 Too Many Requests", "Retry-After: 3\r\n", b""),
+        ("200 OK", "Retry-After: 2\r\n", b"{}"),
+        ("200 OK", "", b"{}"),
+    ]);
+    assert!(matches!(
+        client.snapshot(0).await,
+        Err(Error::RateLimited(3))
+    ));
+    for _ in 0..3 {
+        assert_eq!(client.executor_call(node, &list).await, Err(Error::Pending));
+    }
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    let cooldown = &client.sources[0].projection_cooldown;
+    *cooldown.lock().unwrap() = Some(Instant::now());
+    assert_eq!(
+        client.executor_call(node, &list).await,
+        Err(Error::RateLimited(2))
+    );
+    assert!(matches!(client.snapshot(0).await, Err(Error::Pending)));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 2);
+    *cooldown.lock().unwrap() = Some(Instant::now());
+    assert_eq!(client.executor_call(node, &list).await.unwrap(), b"{}");
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 3);
 }

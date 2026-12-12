@@ -912,7 +912,9 @@ stored rows. See the [wire contract](/reference/http-and-sockets/#node-observati
 Planned: set the top-level `observe_poll_ms` in `collector.json` to set the minimum
 spacing between observation requests to each source. It defaults to `2000` milliseconds.
 The collector refuses to start with a value below `1000`. The 30-second snapshot
-refresh target and upstream rate-limit backoff still apply.
+refresh target still applies. Scheduled observation and remote executor reads
+to a source share the upstream retry delay. At the default spacing, snapshot
+refresh and event paging share up to 30 requests per minute.
 
 ## Retention and bounds
 

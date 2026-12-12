@@ -271,7 +271,14 @@ async fn executor_call(State(state): State<Arc<ExportState>>, request: Request) 
             Ok(Ok(prepared)) => prepared,
             Ok(Err(reason)) => {
                 tracing::info!(reason, "executor call refused before audit");
-                return Json(Outcome::Refused.body()).into_response();
+                let mut response = Json(Outcome::Refused.body()).into_response();
+                if matches!(reason, "limited" | "busy") {
+                    response.headers_mut().insert(
+                        axum::http::header::RETRY_AFTER,
+                        axum::http::HeaderValue::from_static("2"),
+                    );
+                }
+                return response;
             }
             Err(_) => return Json(Outcome::Refused.body()).into_response(),
         };
@@ -565,7 +572,10 @@ async fn executor_prepare(
         .get::<Arc<AuthenticatedPeer>>()
         .cloned()
         .ok_or("unauthenticated")?;
-    let admission = admit(state, &request).map_err(|_| "admission")?;
+    let admission = admit(state, &request).map_err(|error| match error {
+        AppError::RateLimited(_) => "limited",
+        _ => "admission",
+    })?;
     if request.uri().query().is_some() {
         return Err("query");
     }

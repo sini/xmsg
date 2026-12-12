@@ -3022,7 +3022,7 @@ struct TokenBucket {
     capacity: f64,
     tokens: f64,
     fill_rate_per_sec: f64,
-    last_update: Instant,
+    last_update: tokio::time::Instant,
 }
 
 impl TokenBucket {
@@ -3031,12 +3031,12 @@ impl TokenBucket {
             capacity,
             tokens: capacity,
             fill_rate_per_sec,
-            last_update: Instant::now(),
+            last_update: tokio::time::Instant::now(),
         }
     }
 
     fn take(&mut self, count: f64) -> bool {
-        let now = Instant::now();
+        let now = tokio::time::Instant::now();
         let elapsed = now.duration_since(self.last_update).as_secs_f64();
         self.last_update = now;
         self.tokens = (self.tokens + elapsed * self.fill_rate_per_sec).min(self.capacity);
@@ -3052,11 +3052,14 @@ impl TokenBucket {
 
 pub const DEFAULT_OBSERVE_TEXT_PER_MINUTE: u32 = 600;
 
+pub const DEFAULT_OBSERVE_PER_MINUTE: u32 = 240;
+
 #[derive(Debug)]
 pub struct RateLimiter {
     peer_limit: f64,
     principal_limit: f64,
     observe_text_limit: f64,
+    observe_limit: f64,
     peer_buckets: Mutex<HashMap<String, TokenBucket>>,
     principal_buckets: Mutex<HashMap<(String, String), TokenBucket>>,
     control_buckets: Mutex<HashMap<String, TokenBucket>>,
@@ -3068,6 +3071,7 @@ impl RateLimiter {
             peer_limit: peer_per_min as f64,
             principal_limit: principal_per_min as f64,
             observe_text_limit: f64::from(DEFAULT_OBSERVE_TEXT_PER_MINUTE),
+            observe_limit: peer_per_min as f64,
             peer_buckets: Mutex::new(HashMap::new()),
             principal_buckets: Mutex::new(HashMap::new()),
             control_buckets: Mutex::new(HashMap::new()),
@@ -3089,6 +3093,11 @@ impl RateLimiter {
             .take(1.0)
     }
 
+    pub fn with_observe_limit(mut self, requests_per_minute: u32) -> Self {
+        self.observe_limit = f64::from(requests_per_minute);
+        self
+    }
+
     pub fn check_control(&self, peer: &str) -> bool {
         let mut buckets = self.control_buckets.lock().unwrap();
         buckets
@@ -3098,10 +3107,15 @@ impl RateLimiter {
     }
 
     pub fn check_and_consume(&self, peer: &str, principal_key: Option<&str>) -> bool {
+        let limit = if peer.starts_with("observe:") {
+            self.observe_limit
+        } else {
+            self.peer_limit
+        };
         let mut p_buckets = self.peer_buckets.lock().unwrap();
         let peer_bucket = p_buckets
             .entry(peer.to_string())
-            .or_insert_with(|| TokenBucket::new(self.peer_limit, self.peer_limit / 60.0));
+            .or_insert_with(|| TokenBucket::new(limit, limit / 60.0));
 
         if !peer_bucket.take(1.0) {
             return false;
@@ -3121,6 +3135,39 @@ impl RateLimiter {
 
         true
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn projection_budget_sustains_a_fleet_with_three_open_views_per_node() {
+    let nodes: Vec<_> = (0..4)
+        .map(|_| RateLimiter::new(60, 20).with_observe_limit(DEFAULT_OBSERVE_PER_MINUTE))
+        .collect();
+    let mut totals = [0; 4];
+    for second in 0..360 {
+        let cursor_poll = if second % 30 == 0 { 0 } else { 1 };
+        for node in &nodes {
+            let mut request = |kind| {
+                assert!(
+                    node.check_and_consume("observe:collector", None),
+                    "limited at second {second}, request kind {kind}"
+                );
+                totals[kind] += 1;
+            };
+            request(2);
+            if second % 2 == 0 {
+                request(cursor_poll);
+                for _ in 0..3 {
+                    request(3);
+                }
+            }
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+    }
+    assert_eq!(totals, [48, 672, 1440, 2160]);
+    let node = &nodes[0];
+    assert!((0..60).all(|_| node.check_and_consume("ordinary-peer", None)));
+    assert!(!node.check_and_consume("ordinary-peer", None));
 }
 
 // -----------------------------------------------------------------------------

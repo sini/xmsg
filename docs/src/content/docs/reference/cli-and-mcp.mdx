@@ -368,6 +368,14 @@ for the Matrix destination, defaults, retention, and receipt behavior.
 
 Starts the local IPC and optional mTLS federation daemon:
 
+`--observe-per-minute` (`XMSG_OBSERVE_PER_MINUTE`, default `240`) sets the
+projection request budget per authenticated federation peer. With 2-second
+observation polls, a 1-second remote executor status poll, and three remote
+live views polling every 2 seconds, a collector uses up to 180 requests per
+minute per direct node, leaving 60 per minute for other projection calls.
+A relay hub shares that peer budget across its relayed sources. Size the hub
+budget for their combined polling rate.
+
 ```rust file=<rootDir>/src/main.rs#L349-L541
 ```
 

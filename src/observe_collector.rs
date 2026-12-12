@@ -1007,7 +1007,8 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
         }
         if let Some(error) = failure {
             if let net::Error::RateLimited(seconds) = error {
-                next_start = tokio::time::Instant::now() + Duration::from_secs(seconds);
+                next_start =
+                    next_start.max(tokio::time::Instant::now() + Duration::from_secs(seconds));
             }
             if error != net::Error::Pending {
                 mark_error(&state, source.node.clone(), error).await;
