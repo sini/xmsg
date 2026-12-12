@@ -7980,6 +7980,7 @@ async fn history_relay_keeps_origin_thread_and_frozen_cursor() {
     let tail = get(request_uri(None)).await;
     assert_eq!(tail.node, f.leaf.node);
     assert_eq!(tail.v, 1);
+    assert!(!tail.end_of_available_history);
     assert_eq!(tail.events[0].message_id.as_deref(), Some("record-2"));
     let query = HistoryQuery {
         v: 1,
@@ -7999,11 +8000,44 @@ async fn history_relay_keeps_origin_thread_and_frozen_cursor() {
     assert_eq!(back.watermark, tail.watermark);
     assert_eq!(back.events[0].message_id.as_deref(), Some("record-1"));
     assert!(back.before.is_none());
+    assert!(back.end_of_available_history);
     let mut token: Value = serde_json::from_str(tail.before.as_deref().unwrap()).unwrap();
     token["cursor"]["epoch"] = json!("prior-registration");
     let reset = get(request_uri(Some(&token.to_string()))).await;
     assert!(reset.gap);
+    assert!(!reset.end_of_available_history);
     assert!(reset.events.is_empty());
+
+    seed(8, "expired-thread");
+    let day_eight = xmsg::storage::now_epoch_secs() - 8 * 86_400;
+    {
+        let journal = rusqlite::Connection::open(f._dir.path().join("journal.sqlite")).unwrap();
+        assert_eq!(
+            journal
+                .execute(
+                    "UPDATE observer_events SET payload=json_set(payload,'$.observed_at',?1)
+                 WHERE json_extract(payload,'$.thread_id')='expired-thread'",
+                    [day_eight],
+                )
+                .unwrap(),
+            1
+        );
+        let db = f.leaf_state.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO message_bodies VALUES ('record-8',?1,'retained body',0)",
+            [day_eight],
+        )
+        .unwrap();
+        assert_eq!(
+            xmsg::message_body::install(&db, Some(30 * 86_400)).unwrap(),
+            0
+        );
+    }
+    let expired = get(request_uri(None).replace("history-thread", "expired-thread")).await;
+    assert!(expired.events.is_empty());
+    assert!(expired.before.is_none());
+    assert!(!expired.gap);
+    assert!(expired.end_of_available_history);
 
     drop(worker);
     reload(&f.leaf_state, |config| {

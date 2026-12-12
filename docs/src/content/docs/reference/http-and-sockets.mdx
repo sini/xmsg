@@ -412,6 +412,12 @@ branch and is not yet in a release.
 
 ### Node observation export
 
+The planned conversation history response sets `end_of_available_history` at
+the end of an authorized source page when there is no continuation or replay
+gap. That marks exhaustion of the available observation index for this source
+and thread. The index projection uses a seven-day window. Body retention is
+separate and does not extend paging coverage.
+
 <Status id="fleet-observer.collector" />
 
 These read-only routes require the literal
