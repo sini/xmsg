@@ -3050,10 +3050,13 @@ impl TokenBucket {
     }
 }
 
+pub const DEFAULT_OBSERVE_TEXT_PER_MINUTE: u32 = 600;
+
 #[derive(Debug)]
 pub struct RateLimiter {
     peer_limit: f64,
     principal_limit: f64,
+    observe_text_limit: f64,
     peer_buckets: Mutex<HashMap<String, TokenBucket>>,
     principal_buckets: Mutex<HashMap<(String, String), TokenBucket>>,
     control_buckets: Mutex<HashMap<String, TokenBucket>>,
@@ -3064,10 +3067,26 @@ impl RateLimiter {
         Self {
             peer_limit: peer_per_min as f64,
             principal_limit: principal_per_min as f64,
+            observe_text_limit: f64::from(DEFAULT_OBSERVE_TEXT_PER_MINUTE),
             peer_buckets: Mutex::new(HashMap::new()),
             principal_buckets: Mutex::new(HashMap::new()),
             control_buckets: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_observe_text_limit(mut self, per_minute: u32) -> Self {
+        self.observe_text_limit = f64::from(per_minute);
+        self
+    }
+
+    pub(crate) fn check_observe_text(&self, peer: &str) -> bool {
+        let limit = self.observe_text_limit;
+        self.peer_buckets
+            .lock()
+            .unwrap()
+            .entry(format!("observe-text:{peer}"))
+            .or_insert_with(|| TokenBucket::new(limit, limit / 60.0))
+            .take(1.0)
     }
 
     pub fn check_control(&self, peer: &str) -> bool {

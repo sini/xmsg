@@ -121,11 +121,7 @@ mod tests {
     use tower::ServiceExt;
 
     async fn post(transcript: bool, body: &Value) -> (u16, Value, Arc<crate::fed::FedState>) {
-        let entry = json!({"collector":{"address":"127.0.0.1:1",
-            "pin":format!("sha256:{}", "a".repeat(64)),"allow":["observe"],
-            "observe_transcript":transcript}});
-        let peers = Arc::new(crate::fed::PeersMap::load_from_json(&entry.to_string()).unwrap());
-        let fed = crate::executor_forward::tests::state(peers);
+        let fed = source(transcript);
         {
             let db = fed.db.lock().unwrap();
             crate::message_body::install(&db, Some(86_400)).unwrap();
@@ -162,6 +158,24 @@ mod tests {
                 crate::storage::insert_reply(&db, "m-sent", "replier-1", text, None, None).unwrap();
             }
         }
+        let response = request(&fed, "POST", "/fed/v2/observe/texts", body).await;
+        (response.0, response.1, fed)
+    }
+
+    fn source(transcript: bool) -> Arc<crate::fed::FedState> {
+        let entry = json!({"collector":{"address":"127.0.0.1:1",
+            "pin":format!("sha256:{}", "a".repeat(64)),"allow":["observe"],
+            "observe_transcript":transcript}});
+        let peers = Arc::new(crate::fed::PeersMap::load_from_json(&entry.to_string()).unwrap());
+        crate::executor_forward::tests::state(peers)
+    }
+
+    async fn request(
+        fed: &Arc<crate::fed::FedState>,
+        method: &str,
+        uri: &str,
+        body: &Value,
+    ) -> (u16, Value) {
         let router = crate::observe_fed::router(fed.clone());
         let peers = fed.current_peers();
         let config = peers.get_peer_config("collector").unwrap();
@@ -179,7 +193,9 @@ mod tests {
             user: "fixture".into(),
             remote_ip: "127.0.0.1".parse().unwrap(),
         });
-        let request = Request::post("/fed/v2/observe/texts")
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
             .header("content-type", "application/json")
             .extension(peer)
             .extension(crate::observe_fed::TlsAdmission { peers, config })
@@ -193,8 +209,28 @@ mod tests {
         (
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-            fed,
         )
+    }
+
+    #[tokio::test]
+    async fn one_batch_spends_one_text_token_and_keeps_projection_independent() {
+        let mut fed = source(true);
+        Arc::get_mut(&mut fed).unwrap().rate_limiter =
+            Arc::new(crate::fed::RateLimiter::new(2, 2).with_observe_text_limit(3));
+        let page = json!({"v":2,"items":[{"message_id":"first"},{"message_id":"second"}]});
+        let project = "/fed/v2/observe/snapshot?v=2";
+        let texts = "/fed/v2/observe/texts";
+        assert_eq!(request(&fed, "GET", project, &Value::Null).await.0, 200);
+        assert_eq!(request(&fed, "POST", texts, &page).await.0, 200);
+        assert_eq!(request(&fed, "GET", project, &Value::Null).await.0, 200);
+        assert_eq!(request(&fed, "GET", project, &Value::Null).await.0, 429);
+
+        for _ in 0..2 {
+            let (status, body) = request(&fed, "POST", texts, &page).await;
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body["items"].as_array().unwrap().len(), 2);
+        }
+        assert_eq!(request(&fed, "POST", texts, &page).await.0, 429);
     }
 
     /// One request answers bodies and exact replies in request order, under the single reads'

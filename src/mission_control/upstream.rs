@@ -140,6 +140,8 @@ pub(super) fn fetch_code(err: crate::observe_collector_net::Error) -> super::req
         | crate::observe_collector_net::Error::EndpointNotFound => {
             super::request::Code::Unsupported
         }
+        crate::observe_collector_net::Error::RateLimited(_)
+        | crate::observe_collector_net::Error::Pending => super::request::Code::RateLimited,
         _ => super::request::Code::Unavailable,
     }
 }
