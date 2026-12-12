@@ -87,6 +87,12 @@ itself, so it never reuses an old session's token or connection.
 
 ## Planned Conversations view
 
+The planned history pager opens at each authorized source's newest retained
+events and fetches earlier pages on demand. A page cursor freezes its source
+watermark, so new events do not move the back-page boundary. When retention or
+a replacement invalidates the cursor, the source reports a gap. Existing
+message fetching continues until the new pager is wired through the collector.
+
 This view is built and tested but not yet deployed.
 
 Mission Control opens on **Conversations**. The other views (**Fleet**, **Channel**, **Graph** and
