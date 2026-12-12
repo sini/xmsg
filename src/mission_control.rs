@@ -1281,6 +1281,9 @@ impl Issuer {
         {
             return response(StatusCode::NOT_FOUND, "text/plain", "not found\n");
         }
+        if self.config.preview_next && route == "/next" && method == Method::GET {
+            return redirect("/next/");
+        }
         if route == next_assets::JS_PATH && method == Method::GET {
             return response(
                 StatusCode::OK,

@@ -4051,6 +4051,7 @@ async fn next_preview_is_served_only_when_switched_on() {
     assert_eq!(unknown_status, StatusCode::NOT_FOUND);
     for asset in [
         "/next/",
+        "/next",
         super::next_assets::JS_PATH,
         super::next_assets::CSS_PATH,
     ] {
@@ -4107,6 +4108,11 @@ async fn next_preview_is_served_only_when_switched_on() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Without the trailing slash the preview redirects instead of answering not found.
+    let (status, hdrs, _) =
+        send_to_issuer(&issuer, Some(&hub), Method::GET, "/next", vec![], b"").await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(hdrs[header::LOCATION], "/next/");
     for (path, ctype, bytes) in [
         (
             super::next_assets::JS_PATH,
