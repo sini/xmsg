@@ -27,7 +27,7 @@ label means.
 - **Planned Conversations view.** Mission Control will open on a conversation view: named agents and threads, a chat timeline of who messaged whom with each message's delivery state, and a detail pane that always belongs to the selection. [Conversations](#planned-conversations-view).
 - **Planned Workspace view.** Scan every session for what it needs in plain words, open a request you can decide in one click, and work in one area per session that labels the live transcript and the xmsg conversation apart. [Workspace](#planned-workspace-view).
 - **Planned browser send.** An owner can send a message from the Conversations view to a Claude conversation the collector observes, and follow it from sending to its receipt and the reply. [Send a message](#planned-browser-send).
-- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. Requests waiting on you appear in their conversation, with a link to decide them in Requests. [Preview client](#planned-preview-client-at-next).
+- **Planned preview client.** A new Mission Control page at `/next/` opens a conversation with its message text, and keeps your place in it (scroll, selected text and draft) when you switch session or host within a tab. Requests waiting on you appear in their conversation, with a link to decide them in Requests. You can interrupt, restart or stop a session and answer a question with choices from its conversation. [Preview client](#planned-preview-client-at-next).
 - **Planned pane view.** Owners will be able to watch an opted-in local tmux pane as read-only text in Mission Control. Anything visible in that pane, including secrets, may appear in the browser.
 
 ## The honest boundary
@@ -287,8 +287,9 @@ the preview yet: send from the current view.
 <Status id="mission-control.next-requests" />
 
 The preview shows a request in the conversation it belongs to. It reads the existing executor state and
-needs no new setting or grant. It does not decide requests itself yet: you decide in the current view's
-Requests, or answer in the session.
+needs no new setting or grant. It does not decide tool approvals itself yet: you decide in the current
+view's Requests, or answer in the session. A question with choices can be answered in its card
+([session actions](#session-actions-in-the-preview)).
 
 - **A card in the conversation.** When the session's executor holds a tool approval or a question with
   choices, a card above the messages says what it is and when it expires. For an approval, the card
@@ -316,6 +317,33 @@ Requests, or answer in the session.
   executor details.
 - Status updates never take focus from an open request or from your draft, and a new request appearing
   never moves focus. When your access is revoked, every request card is cleared.
+
+### Session actions in the preview
+
+<Status id="mission-control.next-actions" />
+
+The conversation header offers the session actions the current view already has, over the same commands,
+and needs no new setting or grant. The preview shows an action only when your sign-in has commands and
+the session's executor offers that action to you. Otherwise it shows none.
+
+- **Interrupt turn** cancels the session's running turn. It names that exact session, generation and
+  turn, so it never reaches a later turn or a replacement session.
+- **Restart** appears only after an interrupt. It starts a new generation of the session. Restart asks
+  you to confirm in place first.
+- **Stop session** stops that generation of the session. Stop asks you to confirm in place first; Cancel
+  sends nothing.
+- **Answer** a question with choices in its request card, where the current view's Requests would offer
+  Answer. The preview reads the question and its options when you open it, shows your choice for review,
+  and sends it when you confirm. If the agent asked again in the meantime, the new question starts fresh.
+- Actions on a session on another node work the same way: Mission Control forwards them to that node.
+  While it does, the status says it is connecting to the remote node, then that the action was sent.
+
+Each action says exactly where it stands: preparing, sent but not settled, the executor's receipt, or
+refused with its reason, such as `target_changed` when the session moved on since it was shown. An
+action whose outcome is unknown, or that the server holds, is never sent again by Mission Control. The
+state belongs to that one session generation and turn or question, and a new generation starts with
+none. When your access is revoked or changes, every action in progress is cleared, and nothing returns
+until Mission Control has your access again. Approve and Deny are not in the preview yet.
 
 ## Fleet tree
 

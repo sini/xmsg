@@ -1,0 +1,7 @@
+{
+  "verb": "interrupt",
+  "node": "fixture.node",
+  "selector": { "kind": "turn", "session_id": "session-1", "generation": 1, "turn_id": "turn-2" },
+  "params": [],
+  "attention": { "state": "working", "stop_reason": null, "not_supported": [], "refused_permissions": 0 }
+}

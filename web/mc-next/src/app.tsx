@@ -10,11 +10,14 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import type { ChannelMessageRow } from "../../mc-roster/src/projection.ts";
 import { describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
+import { choiceClosedLabel, choiceDelivery, choiceSubmitReady } from "../../mc-roster/src/commands.ts";
+import type { ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
+import { type ActionState, type ActionTarget, actionBusy, actionKey } from "./actions.ts";
 import { type Client, type FetchJob, decisionBusy } from "./client.ts";
 import {
   type Access, type Conversation, type PendingRequest, type Place, type RowText, decisionKey, forgetPlaces, formatHash,
   listConversations, loadPlace, requestAtAddress, parseHash, partition, purgeObsolete, recallLast, rememberLast, requestCoverage,
-  actionText, requestsFor, requestsHref, rowText, rowsFor, savePlace, waitsOnPerson,
+  actionText, requestsFor, requestsHref, rowText, rowsFor, sanitize, savePlace, waitsOnPerson,
 } from "./model.ts";
 
 const CODE_WORDS: Record<string, string> = {
@@ -458,6 +461,163 @@ function Expiry({ client, at }: { client: Client; at: number }) {
   return <span class="mc-muted" data-expiry>{at > now ? `expires ${formatWhen(at, now)}` : "expired"}</span>;
 }
 
+const ACTION_REFUSALS: Record<string, string> = {
+  target_changed: "the session changed since this was shown; nothing was done",
+  forbidden: "this sign-in may not do that",
+  not_found_or_denied: "not found, or not allowed for this sign-in",
+  executor_unreachable: "the executor could not be reached",
+  local_mismatch: "the server prepared something other than what you asked, so it was not sent",
+  local_changed: "the session changed, or the review expired, before it was sent",
+};
+
+function executorRow(client: Client, t: ActionTarget): ExecutorSessionRow | undefined {
+  return client.store.executors.get(t.node)?.sessions.find((r) => r.session_id === t.session && r.generation === t.generation);
+}
+
+/** Exactly where an action stands: only a receipt settles it, and an unsettled one is never sent again. */
+function actionStatus(client: Client, s: ActionState, what: string): string {
+  const t = s.target;
+  switch (s.stage) {
+    case "reading": return "Reading the question…";
+    case "closed": return `${choiceClosedLabel(s.code ?? "closed")}.`;
+    case "unavailable": return "The question could not be read. Answer in the session.";
+    case "preparing": return `Preparing your ${what}; not sent yet.`;
+    case "review": return `Prepared; nothing is sent until you confirm.`;
+    case "committing":
+      if (s.phase === "connecting") return `Sent your ${what}; Mission Control is connecting to the remote node. Not settled.`;
+      if (s.phase === "sent") return `Sent your ${what} to the remote node; waiting for its receipt. Not settled.`;
+      return `Sent your ${what}; waiting for the executor's receipt. Not settled.`;
+    case "admitted":
+      if (t.verb === "choose") return `Receipt: ${choiceDelivery(t.choiceId!, executorRow(client, t)?.last_choice)}.`;
+      if (t.verb === "interrupt") return "Receipt: the executor admitted the interrupt. Cancel requested; the session reports when the turn ends.";
+      return `Receipt: the executor admitted the ${what}.`;
+    case "refused": {
+      const code = s.code ?? "denied";
+      const words = t.verb === "choose" && !code.startsWith("local_") ? choiceClosedLabel(code, s.executorCode)
+        : ACTION_REFUSALS[code] ?? code.replace(/_/g, " ");
+      return code.startsWith("local_") ? `Not sent: ${words}.` : `Refused (${code}): ${words}.`;
+    }
+    default:
+      return s.code === "held"
+        ? `Held: the server holds your ${what}; its outcome is not settled. Mission Control will not send it again.`
+        : `Outcome unknown: no receipt settled your ${what}. Mission Control will not send it again; check the session.`;
+  }
+}
+
+function ActionStatus({ client, s, what }: { client: Client; s: ActionState; what: string }) {
+  return (
+    <p class="mc-req-state" role="status" data-action-status={s.stage} data-action-code={s.code ?? ""} data-action-phase={s.phase ?? ""}>
+      {actionStatus(client, s, what)}
+    </p>
+  );
+}
+
+const SESSION_ACTIONS: { verb: "interrupt" | "replace" | "stop"; label: string; what: string }[] = [
+  { verb: "interrupt", label: "Interrupt turn", what: "interrupt" },
+  { verb: "replace", label: "Restart", what: "restart" },
+  { verb: "stop", label: "Stop session", what: "stop" },
+];
+
+/**
+ * Interrupt, Restart and Stop for the conversation's executor session (matched by address, as the
+ * current view does). Each is offered only when the hello admits commands and the node's executor
+ * offers the verb for this exact target; Stop and Restart have one in-place confirm step.
+ */
+function SessionActions({ client, conv }: { client: Client; conv: Conversation }) {
+  if (client.viewer) return null;
+  const row = client.store.executors.get(conv.node)?.sessions.find((r) => r.address === conv.id);
+  if (!row) return null;
+  const a = client.actions;
+  const base = { node: conv.node, session: row.session_id, generation: row.generation };
+  const items = SESSION_ACTIONS.map((x) => ({ ...x, t: { ...base, verb: x.verb,
+    ...(x.verb === "interrupt" ? { turn: row.turn_id ?? row.interrupt?.turn_id } : {}) } as ActionTarget }))
+    .filter((x) => a.offer(x.t) || a.get(x.t));
+  if (items.length === 0) return null;
+  return (
+    <div class="mc-actions" data-session-actions>
+      {items.map(({ t, label, what }) => {
+        const s = a.get(t);
+        return (
+          <div class="mc-action" key={actionKey(t)} data-action-verb={t.verb}>
+            {s?.stage === "review" ? (
+              <span class="mc-confirm" data-confirm={t.verb}>
+                {t.verb === "stop" ? `Stop generation ${t.generation} of this session?`
+                  : `Restart: generation ${t.generation} ends and a new generation of this session starts.`}
+                <button type="button" class="mc-btn mc-btn-go" data-action-confirm={t.verb} onClick={() => a.confirm(t)}>
+                  Confirm {what}
+                </button>
+                <button type="button" class="mc-btn" data-action-cancel={t.verb} onClick={() => a.cancel(t)}>Cancel</button>
+              </span>
+            ) : a.offer(t) && !actionBusy(s) ? (
+              <button type="button" class="mc-btn" data-session-action={t.verb} onClick={() => a.run(t)}>{label}</button>
+            ) : null}
+            {s && s.stage !== "review" ? <ActionStatus client={client} s={s} what={what} /> : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** A typed choice answered inline: its form is read live, the answer prepared, then confirmed. */
+function ChoiceAnswer({ client, t }: { client: Client; t: ActionTarget }) {
+  const a = client.actions;
+  const s = a.get(t);
+  if (s?.stage === "form" && s.form) {
+    const form = s.form;
+    return (
+      <form class="mc-choice-form" data-choice-form onSubmit={(e) => { e.preventDefault(); a.submit(t); }}>
+        <p class="mc-req-note">{sanitize(form.message, 500)}</p>
+        {form.selects.map((sel) => (
+          <fieldset key={sel.name}>
+            <legend>{sanitize(sel.title ?? sel.name, 120)}{sel.required ? " (required)" : ""}</legend>
+            {sel.options.map((o) => (
+              <label key={o.value} class="mc-choice-option">
+                <input type={sel.multi ? "checkbox" : "radio"} name={`${actionKey(t)}:${sel.name}`} value={o.value}
+                  data-choice-option={o.value} checked={s.picks?.[sel.name]?.includes(o.value) ?? false}
+                  onChange={(e) => a.pick(t, sel.name, o.value, (e.currentTarget as HTMLInputElement).checked)} />
+                {" "}{sanitize(o.title, 160)}
+              </label>
+            ))}
+          </fieldset>
+        ))}
+        <div class="mc-req-actions">
+          <button type="submit" class="mc-btn mc-btn-go" data-choice-action="submit"
+            disabled={!choiceSubmitReady(form, s.picks ?? {})}>Submit answer</button>
+          <button type="button" class="mc-btn" data-choice-action="cancel" onClick={() => a.cancel(t)}>Cancel</button>
+        </div>
+      </form>
+    );
+  }
+  if (s?.stage === "review" && s.form) {
+    const form = s.form;
+    return (
+      <div data-choice-review>
+        <ul class="mc-req-note">
+          {form.selects.filter((sel) => s.picks?.[sel.name]?.length).map((sel) => (
+            <li key={sel.name}>{sanitize(sel.title ?? sel.name, 120)}: {sel.options
+              .filter((o) => s.picks![sel.name].includes(o.value)).map((o) => sanitize(o.title, 160)).join(", ")}</li>
+          ))}
+        </ul>
+        <div class="mc-req-actions">
+          <button type="button" class="mc-btn mc-btn-go" data-choice-action="confirm" onClick={() => a.confirm(t)}>Confirm answer</button>
+          <button type="button" class="mc-btn" data-choice-action="cancel" onClick={() => a.cancel(t)}>Cancel</button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <>
+      {a.offer(t) && !actionBusy(s) ? (
+        <div class="mc-req-actions">
+          <button type="button" class="mc-btn mc-btn-go" data-choice-action="answer" onClick={() => a.open(t)}>Answer</button>
+        </div>
+      ) : null}
+      {s ? <ActionStatus client={client} s={s} what="answer" /> : null}
+    </>
+  );
+}
+
 const CURRENT_REQUESTS = "/#/requests";
 const UNATTESTED = "Matched to this conversation by its address only: the executor does not attest which generation of the session it belongs to.";
 
@@ -488,7 +648,7 @@ class RequestCards extends Component<CardsProps> {
 
 function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
   const head = req.unattested && req.kind !== "expired" ? "Request at this address"
-    : { decide: "Needs your decision", handoff: "Needs your decision", answer: "Still open", expired: "Expired",
+    : { decide: "Needs your decision", handoff: "Needs your decision", choice: "Needs your answer", answer: "Still open", expired: "Expired",
       waiting: "Waiting on a person" }[req.kind];
   const d = req.decide;
   const state = d ? client.store.executorDecisions.get(decisionKey(d.node, d.session, d.generation, d.approvalRef)) : undefined;
@@ -520,6 +680,7 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
           {" "}or answer in the session.
         </p>
       ) : null}
+      {req.kind === "choice" && req.choice ? <ChoiceAnswer client={client} t={req.choice} /> : null}
       {req.kind === "handoff" ? (
         <p class="mc-req-note" data-handoff>
           <a href={req.href} target="_blank" rel="noopener" data-open-in-requests>Open in Requests</a>
@@ -547,7 +708,9 @@ function requestSig(client: Client, requests: PendingRequest[]): string {
   return requests.map((r) => {
     const d = r.decide && client.store.executorDecisions.get(
       decisionKey(r.decide.node, r.decide.session, r.decide.generation, r.decide.approvalRef));
-    return `${r.key}:${r.kind}:${r.what}:${JSON.stringify(r.action ?? null)}:${r.unattested ?? ""}:${r.expiresAt ?? ""}:${d ? `${d.state}/${d.choice}/${d.code ?? ""}/${client.wasReconciled(d.requestId)}` : ""}`;
+    const c = r.choice && client.actions.get(r.choice);
+    const answer = c ? JSON.stringify([c.stage, c.code, c.phase, c.picks, !!c.form, executorRow(client, c.target)?.last_choice ?? null]) : "";
+    return `${r.key}:${r.kind}:${r.what}:${JSON.stringify(r.action ?? null)}:${r.unattested ?? ""}:${r.expiresAt ?? ""}:${d ? `${d.state}/${d.choice}/${d.code ?? ""}/${client.wasReconciled(d.requestId)}` : ""}:${r.choice ? client.actions.offer(r.choice) : ""}:${answer}`;
   }).join("|");
 }
 
@@ -616,6 +779,7 @@ function ConversationView({ client, conv, all }: { client: Client; conv: Convers
           <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
           <SessionStatus client={client} node={conv.node} id={conv.id} />
         </p>
+        <SessionActions client={client} conv={conv} />
         <nav class="mc-sources" aria-label="Sources">
           <span class="mc-source mc-source-current" aria-current="page">xmsg conversation</span>
           <a class="mc-source" data-transcript-link href={transcriptHref} target="_blank" rel="noopener">

@@ -89,3 +89,9 @@ a { color: var(--accent); }
   .mc-picker { border-right: 0; border-bottom: 1px solid var(--line); max-height: 30vh; }
   .mc-reply { margin-left: 1rem; }
 }
+.mc-actions { display: flex; flex-wrap: wrap; gap: 0.4rem 1rem; margin: 0 0 0.4rem; }
+.mc-action { display: flex; flex-direction: column; gap: 0.2rem; }
+.mc-action .mc-btn, .mc-confirm .mc-btn { min-height: 2.25rem; }
+.mc-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; font-size: 0.85rem; }
+.mc-choice-form fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 0.35rem 0; padding: 0.25rem 0.6rem; }
+.mc-choice-option { display: block; padding: 0.3rem 0; min-height: 2.25rem; }

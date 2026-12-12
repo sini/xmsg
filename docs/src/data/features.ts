@@ -798,6 +798,14 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		evidence: [{ path: 'web/mc-roster/src/workspace.ts', anchor: 'export class WorkspaceView' }],
 		note: 'Reads the existing session, activity and message data. Adds no server verb or grant.',
 	},
+	'mission-control.next-actions': {
+		id: 'mission-control.next-actions',
+		title: 'Session actions in the /next/ preview client',
+		owner: 'sini',
+		plannedSince: '2026-12-11',
+		evidence: [{ path: 'web/mc-next/src/actions.ts', anchor: 'export class Actions' }],
+		note: 'Interrupt, restart, stop and typed-choice answers over the existing commands. Adds no verb or grant.',
+	},
 	'mission-control.next-preview': {
 		id: 'mission-control.next-preview',
 		title: 'Mission Control preview client at /next/',

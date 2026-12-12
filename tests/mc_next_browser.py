@@ -66,6 +66,19 @@ APPROVAL_REF = "ar-synthetic-1"
 # The real server's prepared `decide` presentation, shared with the Rust test
 # decide_presentation_matches_the_shared_golden (src/mission_control/command.rs).
 DECIDE_GOLDEN = json.loads((REPO / "tests/fixtures/mc-decide-presentation.json").read_text())
+# The real server's prepared stop, interrupt, restart (`replace`) and `choose` presentations, shared with the
+# Rust test lifecycle_presentations_match_the_shared_goldens (src/mission_control/command.rs).
+LIFECYCLE_GOLDENS = {verb: json.loads((REPO / f"tests/fixtures/mc-{verb}-presentation.json").read_text())
+                     for verb in ("stop", "interrupt", "replace", "choose")}
+
+
+def lifecycle_presentation(msg, attention=None, expires_at=None):
+    """The server's prepared presentation for a lifecycle verb or `choose`: the golden's fields, from the request."""
+    verb = msg["verb"]
+    params = msg["params"]["answers"] if verb == "choose" else msg["params"]
+    fields = {"verb": verb, "node": msg["target"]["node"], "selector": msg["target"]["selector"],
+              "params": [{"name": k, "value": v} for k, v in params.items()], "attention": attention, "expires_at": expires_at}
+    return {k: fields[k] for k in LIFECYCLE_GOLDENS[verb]}
 
 
 def decide_presentation(msg, action=None, omit_ref=False, tool=None, other_action=None):
@@ -82,8 +95,9 @@ def decide_presentation(msg, action=None, omit_ref=False, tool=None, other_actio
                        if not (n == "approval_ref" and omit_ref) and p.get(n) is not None]}
 
 
-def exec_row(session_id, generation, address, approval=None):
-    """One executor session; `approval` is a pending_approval object (awaiting approval) or None (working)."""
+def exec_row(session_id, generation, address, approval=None, backend="tmux", **extra):
+    """One executor session; `approval` is a pending_approval object (awaiting approval) or None (working).
+    `extra` adds wire fields (turn_id, interrupt, pending_choice, last_choice)."""
     waiting = approval is not None
     attention = {"state": "awaiting_approval" if waiting else "working", "stop_reason": None, "not_supported": [],
                  "refused_permissions": 0}
@@ -92,7 +106,7 @@ def exec_row(session_id, generation, address, approval=None):
     return {"session_id": session_id, "generation": generation, "team_id": "synthetic", "harness": "claude",
             "repo_identity": "example/synthetic", "base_revision": "a" * 40,
             "state": "awaiting_approval" if waiting else "working", "attention": attention, "ready": True,
-            "address": address, "observed_at": NOW_MS - 1000, "backend": "tmux"}
+            "address": address, "observed_at": NOW_MS - 1000, "backend": backend, **extra}
 
 
 ACTION = {"subject": "git push origin main", "more": 2}
@@ -151,6 +165,13 @@ def history():
     return [{"kind": "exchange", "node": n, "event": e} for n, e in items]
 
 
+def choice_form(pending):
+    return {"choice_id": pending["choice_id"], "expires_at": pending["expires_at"],
+            "message": "Synthetic question: which closure check should run next?",
+            "selects": [{"name": "question_0", "title": "Closure check", "multi": False, "required": True,
+                         "options": [{"value": "Alpha 1", "title": "Alpha 1"}, {"value": "Beta 2", "title": "Beta 2"}]}]}
+
+
 BODIES = {f"m-{i}": send_text(i) for i in range(PAIRS)}
 BODIES["m-travel"] = TRAVEL_TEXT
 BODIES["m-late"] = LATE_TEXT
@@ -204,12 +225,13 @@ class Fixture:
         self.held = []
         self.held_prepared = []
         self.lookup_outcome = "effect_unknown"  # how a `lookup` of a decide's receipt is answered, or "error"
+        self.commands = True        # the grant includes commands
 
     def caps(self):
         base = ["observe", "activity"]
         if self.viewer:
             return base
-        return base + (["transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
+        return base + (["transcript", "message_body"] if self.bodies else []) + ["executor"] + (["commands"] if self.commands else [])
 
     def roster_shell(self) -> bytes:
         return (
@@ -230,6 +252,12 @@ class Fixture:
         self.exec[node]["sessions"] = rows + [exec_row(session_id, generation, address, appr)]
         if push:
             self.push_exec(node)
+
+    def exec_target(self, node, session_id, generation):
+        for r in self.exec.get(node, {}).get("sessions", []):
+            if r["session_id"] == session_id and r["generation"] == generation:
+                return r
+        return None
 
     def live_action(self, msg):
         """The current approval's action for a prepare's target, as the server reads it at prepare."""
@@ -375,6 +403,29 @@ class Fixture:
                         "text": REPLIES[mid], "truncated": False}] if mid in REPLIES else []
             ws_send_text(conn, json.dumps({"v": 1, "type": "transcript", "re": msg["id"], "node": msg["node"],
                                            "message_id": mid, "replies": replies, "has_more": False}))
+        elif t == "choice_view":
+            row = self.exec_target(msg["node"], msg["session_id"], msg["generation"]) or {}
+            pending = row.get("pending_choice")
+            out = {"v": 1, "type": "choice_view", "re": msg["id"], **{k: msg[k] for k in (
+                "node", "session_id", "generation", "turn_id", "choice_id")}}
+            if pending and pending["choice_id"] == msg["choice_id"] and row.get("turn_id") == msg["turn_id"]:
+                out.update(outcome="pending", choice=choice_form(pending))
+            else:
+                out.update(outcome="closed", code="stale_turn")
+            ws_send_text(conn, json.dumps(out))
+        elif t == "prepare" and msg["verb"] != "decide":
+            mode = self.decide_mode
+            if mode.startswith("prepare-error:"):
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": mode.split(":", 1)[1],
+                                               "fatal": False}))
+                return
+            sel = msg["target"]["selector"]
+            row = self.exec_target(msg["target"]["node"], sel["session_id"], sel["generation"]) or {}
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
+                "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "b" * 64, "expires_at": NOW_MS + 60000,
+                "presentation": lifecycle_presentation(msg, row.get("attention"),
+                                                       (row.get("pending_choice") or {}).get("expires_at"))}))
         elif t == "prepare":
             mode = self.decide_mode
             if mode.startswith("prepare-error:"):
@@ -400,6 +451,11 @@ class Fixture:
                 # Correlated to this commit but naming another request: it settles nothing.
                 ws_send_text(conn, json.dumps({**receipt, "re": msg["id"], "request_id": "f" * 32, "outcome": "admitted"}))
                 self.held.append({**receipt, "outcome": "admitted"})
+                return
+            if mode == "remote":
+                # A remote node: the server is still connecting to it; the test pushes what follows.
+                ws_send_text(conn, json.dumps({**receipt, "re": msg["id"], "outcome": "effect_unknown",
+                                               "transport_phase": "connecting"}))
                 return
             ws_send_text(conn, json.dumps({**receipt, "re": msg["id"], "outcome": "effect_unknown"}))
             if mode == "hold":
@@ -1013,6 +1069,13 @@ def cell_presentation_golden(run):
     action = next((q["value"] for q in want["params"] if q["name"] == "action"), None)
     got = decide_presentation(msg, action)
     assert got == want, (got, want)
+    for verb, golden in LIFECYCLE_GOLDENS.items():
+        req = {"verb": verb, "target": {"node": golden["node"], "selector": golden["selector"]},
+               "params": {"choice_id": "c" * 32, "answers": {p["name"]: p["value"] for p in golden["params"]}}
+               if verb == "choose" else {p["name"]: p["value"] for p in golden["params"]}}
+        want = json.loads(json.dumps(golden).replace('"EXPIRES_AT"', "1795000600"))
+        got = lifecycle_presentation(req, golden.get("attention"), 1795000600)
+        assert got == want, (verb, got, want)
 
 
 def cell_flag_omit_ref(run):
@@ -1060,7 +1123,8 @@ def cell_request_handoff(run):
         expect(page.locator("[data-requests='waiting']")).to_have_count(0)
         expect(page.locator("[data-requests='at-address']")).to_contain_text("1 session with a request at this address")
         hello = frames_of(run.fx, "hello")[0]
-        assert "commands" not in hello["capabilities"] and "executor" in hello["capabilities"], hello
+        # Commands are asked for the session actions; inline decide stays off (no [data-decide] above).
+        assert "commands" in hello["capabilities"] and "executor" in hello["capabilities"], hello
         run.fx.set_approval(WS1, "lead-session", 1, LEAD, None)
         expect(card(page)).to_have_count(0, timeout=5000)
         expect(at_address(page, WS1, LEAD)).to_have_count(0)
@@ -1462,6 +1526,267 @@ def cell_flag_revoke(run):
     finally:
         context.close()
 
+# --- session actions: interrupt, restart, stop, and a typed choice's answer ---------------------
+
+LIFE_COMMANDS = ("stop", "interrupt", "replace", "choose", "decide")
+
+
+def life_row(session_id, generation, address, **extra):
+    return exec_row(session_id, generation, address, backend="headless", turn_id="turn-7", **extra)
+
+
+def open_lifecycle(run, node=WS1, eid=LEAD, session="lead-session", generation=1, **extra):
+    """Opens a conversation whose executor session runs a turn the executor offers every action on."""
+    run.fx.exec[node] = exec_view(node, [life_row(session, generation, eid, **extra)], commands=LIFE_COMMANDS)
+    context, page = run.page(conv_hash(node, eid))
+    expect(page.locator(f"[data-conversation='{conv_key(node, eid)}']")).to_be_visible()
+    expect(page.locator("[data-session-actions]")).to_be_visible(timeout=8000)
+    return context, page
+
+
+def action(page, verb):
+    return page.locator(f"[data-session-action='{verb}']")
+
+
+def astatus(page, verb):
+    return page.locator(f"[data-action-verb='{verb}'] [data-action-status]")
+
+
+def cell_action_interrupt(run):
+    """Interrupt names the exact session, generation and turn, commits after the presentation check, and
+    only the receipt settles it: sent is shown as not settled."""
+    run.fx.decide_mode = "hold"
+    context, page = open_lifecycle(run)
+    try:
+        expect(action(page, "interrupt")).to_have_text("Interrupt turn")
+        action(page, "interrupt").click()
+        expect(astatus(page, "interrupt")).to_have_attribute("data-action-status", "committing", timeout=5000)
+        expect(astatus(page, "interrupt")).to_contain_text("Not settled")
+        pr = frames_of(run.fx, "prepare")
+        assert len(pr) == 1 and pr[0]["verb"] == "interrupt" and pr[0]["target"] == {
+            "node": WS1, "selector": {"kind": "turn", "session_id": "lead-session", "generation": 1, "turn_id": "turn-7"}}, pr
+        assert pr[0]["params"] == {}, pr[0]
+        cm = frames_of(run.fx, "commit")
+        assert len(cm) == 1 and cm[0]["request_id"] == pr[0]["request_id"] and \
+            cm[0]["intent"] == "intent_" + pr[0]["request_id"], cm
+        page.wait_for_timeout(400)
+        assert "Receipt" not in astatus(page, "interrupt").inner_text(), "sent was shown as settled"
+        run.fx.release()
+        expect(astatus(page, "interrupt")).to_have_attribute("data-action-status", "admitted", timeout=5000)
+        expect(astatus(page, "interrupt")).to_contain_text("Receipt: the executor admitted the interrupt")
+        expect(action(page, "interrupt")).to_have_count(0)
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_action_restart(run):
+    """Restart is offered only after an interrupt, is labelled Restart (never resume), and is confirmed in
+    place before commit. Its state belongs to that generation: the new generation inherits none of it."""
+    context, page = open_lifecycle(run)
+    try:
+        expect(action(page, "interrupt")).to_be_visible()
+        page.wait_for_timeout(300)
+        expect(action(page, "replace")).to_have_count(0)
+        run.fx.exec[WS1]["sessions"] = [life_row("lead-session", 1, LEAD,
+                                                 interrupt={"turn_id": "turn-7", "state": "protocol_cancelled"})]
+        run.fx.push_exec(WS1)
+        expect(action(page, "replace")).to_have_text("Restart", timeout=5000)
+        assert "resume" not in page.locator("[data-session-actions]").inner_text().lower()
+        action(page, "replace").click()
+        expect(page.locator("[data-confirm='replace']")).to_be_visible(timeout=5000)
+        page.wait_for_timeout(300)
+        pr = frames_of(run.fx, "prepare")
+        assert len(pr) == 1 and pr[0]["verb"] == "replace" and pr[0]["params"] == {"reason": "interrupted"} and \
+            pr[0]["target"] == {"node": WS1, "selector": {"kind": "execution", "session_id": "lead-session", "generation": 1}}, pr
+        assert not frames_of(run.fx, "commit"), "a restart was committed before its confirm"
+        page.locator("[data-action-confirm='replace']").click()
+        expect(astatus(page, "replace")).to_have_attribute("data-action-status", "admitted", timeout=5000)
+        assert len(frames_of(run.fx, "commit")) == 1
+        # The executor replaces generation 1 with generation 2, which is interrupted too: nothing carried over.
+        run.fx.exec[WS1]["sessions"] = [life_row("lead-session", 2, LEAD,
+                                                 interrupt={"turn_id": "turn-7", "state": "protocol_cancelled"})]
+        run.fx.push_exec(WS1)
+        expect(action(page, "replace")).to_be_visible(timeout=5000)
+        expect(page.locator("[data-action-status]")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_action_stop(run):
+    """Stop is prepared, confirmed in place, then sent. Cancel sends nothing."""
+    context, page = open_lifecycle(run)
+    try:
+        action(page, "stop").click()
+        expect(page.locator("[data-confirm='stop']")).to_contain_text("Stop generation 1 of this session?", timeout=5000)
+        page.wait_for_timeout(400)
+        pr = frames_of(run.fx, "prepare")
+        assert len(pr) == 1 and pr[0]["verb"] == "stop" and pr[0]["params"] == {} and \
+            pr[0]["target"] == {"node": WS1, "selector": {"kind": "execution", "session_id": "lead-session", "generation": 1}}, pr
+        assert not frames_of(run.fx, "commit"), "a stop was committed before its confirm"
+        page.locator("[data-action-cancel='stop']").click()
+        expect(action(page, "stop")).to_be_visible()
+        page.wait_for_timeout(300)
+        assert not frames_of(run.fx, "commit"), "a cancelled stop was committed"
+        action(page, "stop").click()
+        page.locator("[data-action-confirm='stop']").click()
+        expect(astatus(page, "stop")).to_have_attribute("data-action-status", "admitted", timeout=5000)
+        expect(astatus(page, "stop")).to_contain_text("Receipt: the executor admitted the stop.")
+        pr, cm = frames_of(run.fx, "prepare"), frames_of(run.fx, "commit")
+        assert len(cm) == 1 and cm[0]["request_id"] == pr[-1]["request_id"], (pr, cm)
+    finally:
+        context.close()
+
+
+def cell_action_choice(run):
+    """A typed choice is answered inline where the current view offers Answer: its form is read live, the
+    selected option is prepared, confirmed, then committed. A re-asked choice starts fresh, and a stale
+    answer refused by the server is shown and never resent."""
+    run.fx.exec[BOX] = exec_view(BOX, [exec_row("build-session", 3, BUILD, backend="headless", turn_id="turn-4",
+                                                pending_choice={"choice_id": "ch-1", "expires_at": NOW + 300, "selects": 1})],
+                                 commands=LIFE_COMMANDS)
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        c = card(page, "choice")
+        expect(c).to_contain_text("a question with choices", timeout=8000)
+        expect(c.locator("[data-open-in-requests]")).to_have_count(0)
+        c.locator("[data-choice-action='answer']").click()
+        expect(c.locator("[data-choice-form]")).to_contain_text("which closure check", timeout=5000)
+        cv = frames_of(run.fx, "choice_view")
+        assert len(cv) == 1 and {k: cv[0][k] for k in ("node", "session_id", "generation", "turn_id", "choice_id")} == {
+            "node": BOX, "session_id": "build-session", "generation": 3, "turn_id": "turn-4", "choice_id": "ch-1"}, cv
+        expect(c.locator("[data-choice-action='submit']")).to_be_disabled()
+        c.locator("[data-choice-option='Beta 2']").check()
+        c.locator("[data-choice-action='submit']").click()
+        expect(c.locator("[data-choice-review]")).to_contain_text("Closure check: Beta 2", timeout=5000)
+        pr = frames_of(run.fx, "prepare")
+        assert len(pr) == 1 and pr[0]["verb"] == "choose" and pr[0]["target"] == {
+            "node": BOX, "selector": {"kind": "turn", "session_id": "build-session", "generation": 3, "turn_id": "turn-4"}}, pr
+        assert pr[0]["params"] == {"choice_id": "ch-1", "answers": {"question_0": ["Beta 2"]}}, pr[0]["params"]
+        assert not frames_of(run.fx, "commit"), "an answer was committed before its confirm"
+        c.locator("[data-choice-action='confirm']").click()
+        expect(c.locator("[data-action-status]")).to_have_attribute("data-action-status", "admitted", timeout=5000)
+        expect(c.locator("[data-action-status]")).to_contain_text("Receipt: Answer recorded, not yet delivered")
+        # The agent re-asks: a new choice id, a fresh card with nothing carried over.
+        run.fx.exec[BOX]["sessions"][0]["pending_choice"] = {"choice_id": "ch-2", "expires_at": NOW + 300, "selects": 1}
+        run.fx.push_exec(BOX)
+        expect(card(page, "choice").locator("[data-choice-action='answer']")).to_be_visible(timeout=5000)
+        expect(card(page, "choice").locator("[data-action-status]")).to_have_count(0)
+        # A stale answer: the server refuses it as target_changed.
+        run.fx.decide_mode = "refuse:target_changed"
+        c = card(page, "choice")
+        c.locator("[data-choice-action='answer']").click()
+        c.locator("[data-choice-option='Alpha 1']").check()
+        c.locator("[data-choice-action='submit']").click()
+        c.locator("[data-choice-action='confirm']").click()
+        st = c.locator("[data-action-status]")
+        expect(st).to_have_attribute("data-action-code", "target_changed", timeout=5000)
+        expect(st).to_contain_text("Refused (target_changed): No longer pending")
+        expect(c.locator("[data-choice-action='answer']")).to_have_count(0)
+        page.wait_for_timeout(500)
+        assert len(frames_of(run.fx, "prepare")) == 2 and len(frames_of(run.fx, "commit")) == 2, "a refused answer was resent"
+    finally:
+        context.close()
+
+
+def cell_action_target_changed(run):
+    """A refusal for target_changed is shown as such, and the action is not offered again for that target."""
+    run.fx.decide_mode = "refuse:target_changed"
+    context, page = open_lifecycle(run)
+    try:
+        action(page, "interrupt").click()
+        st = astatus(page, "interrupt")
+        expect(st).to_have_attribute("data-action-code", "target_changed", timeout=5000)
+        expect(st).to_have_attribute("data-action-status", "refused")
+        expect(st).to_contain_text("Refused (target_changed): the session changed since this was shown")
+        expect(action(page, "interrupt")).to_have_count(0)
+        page.wait_for_timeout(600)
+        assert len(frames_of(run.fx, "prepare")) == 1 and len(frames_of(run.fx, "commit")) == 1, "target_changed was retried"
+    finally:
+        context.close()
+
+
+def cell_action_no_capability(run):
+    """Without the commands grant, or where the node's executor does not offer a verb, nothing is offered:
+    no session action, and a typed choice hands off."""
+    choice = {"choice_id": "ch-1", "expires_at": NOW + 300, "selects": 1}
+    for commands, cmds in ((False, LIFE_COMMANDS), (True, ("decide",))):
+        run.fx.reset()
+        run.fx.commands = commands
+        run.fx.exec[WS1] = exec_view(WS1, [life_row("lead-session", 1, LEAD, pending_choice=choice)], commands=cmds)
+        context, page = run.page(conv_hash(WS1, LEAD))
+        try:
+            expect(card(page)).to_be_visible(timeout=8000)
+            page.wait_for_timeout(500)
+            expect(page.locator("[data-session-actions], [data-session-action], [data-choice-action]")).to_have_count(0)
+            expect(card(page, "handoff")).to_contain_text("a question with choices")
+            assert not frames_of(run.fx, "prepare") and not frames_of(run.fx, "choice_view")
+        finally:
+            context.close()
+
+
+def cell_action_revoke(run):
+    """Revoked mid-action: the action in flight and an open confirm are cleared; after the readmit a late
+    receipt revives nothing, and the action is offered fresh."""
+    run.fx.decide_mode = "hold"
+    context, page = open_lifecycle(run)
+    try:
+        action(page, "interrupt").click()
+        expect(astatus(page, "interrupt")).to_have_attribute("data-action-status", "committing", timeout=5000)
+        action(page, "stop").click()
+        expect(page.locator("[data-confirm='stop']")).to_be_visible(timeout=5000)
+        ws_send_close(run.fx.conns[-1], 4403, "revoked")
+        expect(page.locator("[data-state='none-selected']")).to_be_visible(timeout=8000)
+        page.evaluate("h => { window.location.hash = h; }", conv_hash(WS1, LEAD))
+        expect(action(page, "interrupt")).to_be_visible(timeout=8000)
+        expect(page.locator("[data-action-status], [data-confirm]")).to_have_count(0)
+        run.fx.release()
+        page.wait_for_timeout(600)
+        expect(page.locator("[data-action-status]")).to_have_count(0)
+        assert len(frames_of(run.fx, "commit")) == 1, "the open stop confirm was committed"
+    finally:
+        context.close()
+
+
+def cell_action_remote(run):
+    """A remote node's action uses the same frames, naming that node; the server forwards it. Its receipts
+    show connecting, then sent, then the settled receipt; a stale phase frame changes nothing."""
+    run.fx.decide_mode = "remote"
+    context, page = open_lifecycle(run, BOX, BUILD, "build-session", 3)
+    try:
+        conns = len(run.fx.conns)
+        action(page, "interrupt").click()
+        st = astatus(page, "interrupt")
+        expect(st).to_have_attribute("data-action-phase", "connecting", timeout=5000)
+        expect(st).to_contain_text("connecting to the remote node. Not settled.")
+        pr, cm = frames_of(run.fx, "prepare"), frames_of(run.fx, "commit")
+        assert len(pr) == 1 and pr[0]["target"]["node"] == BOX and len(cm) == 1, (pr, cm)
+        assert len(run.fx.conns) == conns, "the action used another connection"
+        rid = cm[0]["request_id"]
+        receipt = {"v": 1, "type": "receipt", "request_id": rid, "receipt_id": "receipt_" + rid, "at": NOW_MS + 400}
+        run.fx.send({**receipt, "outcome": "effect_unknown", "transport_phase": "sent"})
+        expect(st).to_have_attribute("data-action-phase", "sent", timeout=5000)
+        run.fx.send({**receipt, "outcome": "effect_unknown", "transport_phase": "connecting"})
+        page.wait_for_timeout(400)
+        expect(st).to_have_attribute("data-action-phase", "sent")
+        run.fx.send({**receipt, "outcome": "admitted", "at": NOW_MS + 500})
+        expect(st).to_have_attribute("data-action-status", "admitted", timeout=5000)
+        run.fx.send({**receipt, "outcome": "effect_unknown", "transport_phase": "connecting"})
+        page.wait_for_timeout(400)
+        expect(st).to_have_attribute("data-action-status", "admitted")
+    finally:
+        context.close()
+
+
+def cell_attest_handoff(run):
+    """Built with an attested binding but inline decide off (the default): still no Approve or Deny."""
+    context, page = open_live_approval(run, kind="handoff")
+    try:
+        page.wait_for_timeout(400)
+        expect(page.locator("[data-decide]")).to_have_count(0)
+    finally:
+        context.close()
+
 CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
@@ -1502,6 +1827,15 @@ CELLS = {
     "flag-drop-unknown": cell_flag_drop_unknown,
     "flag-outcomes": cell_flag_outcomes,
     "flag-revoke": cell_flag_revoke,
+    "action-interrupt": cell_action_interrupt,
+    "action-restart": cell_action_restart,
+    "action-stop": cell_action_stop,
+    "action-choice": cell_action_choice,
+    "action-target-changed": cell_action_target_changed,
+    "action-no-capability": cell_action_no_capability,
+    "action-revoke": cell_action_revoke,
+    "action-remote": cell_action_remote,
+    "attest-handoff": cell_attest_handoff,
 }
 WEBKIT_CELLS = ("bodies", "return-exact", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus")
@@ -1515,6 +1849,8 @@ ATTEST_EDIT = ("model.ts", "export function attestedGeneration(_row: ExecutorSes
 def build_edits(cell):
     if cell.startswith("flag-"):
         return [INLINE_EDIT, ATTEST_EDIT]
+    if cell.startswith("attest-"):
+        return [ATTEST_EDIT]
     return [INLINE_EDIT] if cell.startswith("inline-") else []
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
@@ -1572,7 +1908,7 @@ MUTANTS = [
      " &&\n              routed.generation === sess.generation) row.classList.add", ") row.classList.add"),
     ("no-gone-notice", "request-open-target", "../../mc-roster/src/render.ts",
      "        panel.appendChild(gone);\n", ""),
-    ("inline-on-by-default", "request-handoff", "model.ts",
+    ("inline-on-by-default", "attest-handoff", "model.ts",
      "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;"),
     ("no-needs-you-marker", "request-viewer", "app.tsx",
      "              {waiting.has(c.key)", "              {false && waiting.has(c.key)"),
@@ -1622,6 +1958,33 @@ MUTANTS = [
      "          this.reconcile();\n        }", "        }"),
     ("refused-as-unknown", "flag-outcomes", "client.ts",
      '      } else if (msg.outcome === "refused") {', '      } else if (msg.outcome === "refused_never") {'),
+    # slice 4: session actions
+    ("interrupt-loses-turn", "action-interrupt", "actions.ts",
+     'kind: "turn", session_id: t.session, generation: t.generation, turn_id: t.turn! } }, params: {} };',
+     'kind: "execution", session_id: t.session, generation: t.generation } }, params: {} };'),
+    ("sent-as-settled", "action-interrupt", "actions.ts",
+     '      if (msg.outcome === "admitted") {', '      if (msg.outcome === "admitted" || re !== undefined) {'),
+    ("restart-without-interrupt", "action-restart", "actions.ts",
+     '      case "replace": return restartReason(row, true, false) === null;', '      case "replace": return true;'),
+    ("state-across-generations", "action-restart", "actions.ts",
+     "  return JSON.stringify([t.node, t.session, t.generation, t.verb,", "  return JSON.stringify([t.node, t.session, t.verb,"),
+    ("stop-without-confirm", "action-stop", "actions.ts",
+     '      } else if (s.target.verb === "interrupt") {', '      } else if (true) {'),
+    ("answers-dropped", "action-choice", "actions.ts",
+     "params: { choice_id: t.choiceId, answers: choiceAnswers(s!.form!, s!.picks!) },", "params: { choice_id: t.choiceId, answers: {} },"),
+    ("choice-state-across-choices", "action-choice", "actions.ts",
+     't.verb === "choose" ? t.choiceId :', 't.verb === "choose" ? "" :'),
+    ("target-changed-retry", "action-target-changed", "actions.ts",
+     '  if (s.stage === "refused") return s.code === "target_changed";', '  if (s.stage === "refused") return false;'),
+    ("actions-without-commands", "action-no-capability", "client.ts",
+     'this.store.wsOpen && this.has("commands") && this.executorRead(node)', 'this.store.wsOpen && this.executorRead(node)'),
+    ("revoke-keeps-actions", "action-revoke", "client.ts",
+     "    this.reconciled.clear();\n    this.actions.clear();\n", "    this.reconciled.clear();\n"),
+    ("settled-reverts", "action-remote", "actions.ts",
+     "        // Settled is final: the request is forgotten, so a phase frame that follows it applies to nothing.\n"
+     "        this.byRequest.delete(msg.request_id);\n", ""),
+    ("phase-moves-back", "action-remote", "actions.ts",
+     's.phase === "sent" && msg.transport_phase === "connecting" ? "sent" : ', ""),
 ]
 
 
@@ -1743,7 +2106,7 @@ def main():
             list(CELLS) if args.engine == "chromium" else list(WEBKIT_CELLS))
         viewport = DESKTOP if args.engine == "chromium" else IPAD_PORTRAIT
         failed = []
-        for edits in ([], [INLINE_EDIT], [INLINE_EDIT, ATTEST_EDIT]):
+        for edits in ([], [INLINE_EDIT], [ATTEST_EDIT], [INLINE_EDIT, ATTEST_EDIT]):
             group = [n for n in names if build_edits(n) == edits]
             if not group:
                 continue

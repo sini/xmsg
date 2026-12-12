@@ -10,6 +10,7 @@ import type { EndpointEntry, ExecutorPendingAction, ExecutorSessionRow } from ".
 import { listAgents } from "../../mc-roster/src/conversations.ts";
 import type { Agent } from "../../mc-roster/src/conversations.ts";
 import type { Client, DecideTarget, FetchJob } from "./client.ts";
+import type { ActionTarget } from "./actions.ts";
 
 export interface Conversation extends Agent {
   generation: number;
@@ -266,17 +267,20 @@ export function parseHash(hash: string): string | null {
  * A request shown in a conversation.
  *   decide:  an approval decided inline (INLINE_DECIDE, and attested to this conversation's generation);
  *   handoff: a live, unexpired executor request with a reference: open it in the current Requests view;
+ *   choice:  a typed choice answered inline, where the current Requests view would offer Answer;
  *   answer:  waiting on a person, with no approval reference: answer it in the session;
  *   expired: the executor's approval window passed; not decidable, and not counted;
  *   waiting: an observer sees that someone is waiting, with no action.
  */
 export interface PendingRequest {
   key: string;
-  kind: "decide" | "handoff" | "answer" | "expired" | "waiting";
+  kind: "decide" | "handoff" | "choice" | "answer" | "expired" | "waiting";
   what: string;
   /** Milliseconds, server time. */
   expiresAt?: number;
   decide?: DecideTarget;
+  /** The exact choice to answer, for a choice. */
+  choice?: ActionTarget;
   /** The current view's Requests row, for a handoff. */
   href?: string;
   action?: ExecutorPendingAction;
@@ -303,8 +307,13 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
       const href = requestsHref(conv.node, r.session_id, r.generation);
       const choice = r.pending_choice;
       if (choice && choice.expires_at * 1000 > serverNow) {
-        out.push({ key: decisionKey(conv.node, r.session_id, r.generation, `choice:${choice.choice_id}`), kind: "handoff",
-          what: "a question with choices", expiresAt: choice.expires_at * 1000, href, unattested: true });
+        // Answered inline exactly where the current Requests view offers Answer: a turn, and `choose` admitted.
+        const inline = r.turn_id !== undefined && client.actions.admits("choose", conv.node);
+        out.push({ key: decisionKey(conv.node, r.session_id, r.generation, `choice:${choice.choice_id}`),
+          kind: inline ? "choice" : "handoff", what: "a question with choices", expiresAt: choice.expires_at * 1000,
+          href, unattested: true, choice: inline ? {
+            verb: "choose", node: conv.node, session: r.session_id, generation: r.generation, turn: r.turn_id,
+            choiceId: choice.choice_id } : undefined });
       }
       if (r.attention.state !== "awaiting_approval") continue;
       const pa = r.attention.pending_approval;
