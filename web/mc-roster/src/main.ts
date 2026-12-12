@@ -390,7 +390,14 @@ class MissionControlClient {
     view.page = undefined;
     view.error = undefined;
     view.expanded.clear();
-    this.sendJson({ v: 1, type: "harness_transcript", id: view.pending, ...target, cursor });
+    this.sendJson({
+      v: 1,
+      type: "harness_transcript",
+      id: view.pending,
+      node: target.node,
+      session: target.session,
+      cursor,
+    });
     this.renderNow();
   }
 

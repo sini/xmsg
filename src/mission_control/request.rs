@@ -421,6 +421,21 @@ mod tests {
             Ok(Request::Subscribe { id: 1, .. })
         ));
     }
+
+    #[test]
+    fn harness_transcript_rejects_unknown_key_field() {
+        let with_key = br#"{"v":1,"type":"harness_transcript","id":2,"node":"n1","session":"00000000-0000-4000-8000-000000000001","key":"instance:n1:00000000-0000-4000-8000-000000000001"}"#;
+        assert_eq!(
+            decode(with_key, 16, 4096).unwrap_err().code,
+            Code::BadMessage
+        );
+
+        let without_key = br#"{"v":1,"type":"harness_transcript","id":2,"node":"n1","session":"00000000-0000-4000-8000-000000000001"}"#;
+        assert!(matches!(
+            decode(without_key, 16, 4096),
+            Ok(Request::HarnessTranscript { id: 2, .. })
+        ));
+    }
 }
 
 #[cfg(test)]
