@@ -1125,15 +1125,13 @@ def cell_dot_tooltip(run):
     """Each session dot carries a title and aria-label with the status and verification time or reason."""
     run.fx.legacy = True
     run.fx.activity[LEAD] = act("working", NOW - 30)
-    run.fx.activity[BUILD] = act("idle", NOW - 120)
-    run.fx.activity[AUDIT] = act("blocked", NOW - 15)
-    run.fx.activity[LEGACY] = None
+    run.fx.activity[BUILD] = act("blocked", NOW - 15)
     context, page = open_lead(run)
     try:
         for sid, prefix in (
             (LEAD, "Running · verified "),
-            (BUILD, "Idle · verified "),
-            (AUDIT, "Needs permission · verified "),
+            (AUDIT, "Idle · verified "),
+            (BUILD, "Needs permission · verified "),
         ):
             dot = page.locator(f".mc-session[data-session='{conv_key(WS1 if sid == LEAD else BOX, sid)}'] .mc-dot")
             expect(dot).to_have_attribute("title", re.compile(rf"^{re.escape(prefix)}.+ago$"))
