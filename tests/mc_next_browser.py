@@ -1135,7 +1135,7 @@ def cell_dot_tooltip(run):
     """Each session dot carries a title and aria-label with the status and verification time or reason."""
     run.fx.legacy = True
     run.fx.activity[LEAD] = act("working", NOW - 30)
-    run.fx.activity[BUILD] = act("blocked", NOW - 15)
+    run.fx.activity[BUILD] = {**act("blocked", NOW - 15), "block": "permission"}
     context, page = open_lead(run)
     try:
         for sid, prefix in (
