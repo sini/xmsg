@@ -535,6 +535,10 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_FED_LISTEN")]
     pub fed_listen: Option<String>,
 
+    /// Federation observation projection requests per minute per peer.
+    #[arg(long, env = "XMSG_OBSERVE_PER_MINUTE", default_value_t = xmsg::fed::DEFAULT_OBSERVE_PER_MINUTE, value_parser = clap::value_parser!(u32).range(1..))]
+    pub observe_per_minute: u32,
+
     /// Path to federation TLS certificate (PEM)
     #[arg(long, env = "XMSG_FED_CERT")]
     pub fed_cert: Option<PathBuf>,
@@ -2476,7 +2480,9 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             cert_der: cert_der.clone(),
             cert_chain_der: cert_chain_der.clone(),
             key_der: key_der.clone(),
-            rate_limiter: Arc::new(xmsg::fed::RateLimiter::new(60, 20)),
+            rate_limiter: Arc::new(
+                xmsg::fed::RateLimiter::new(60, 20).with_observe_limit(args.observe_per_minute),
+            ),
             db: db.clone(),
             sessions_dirs: sessions_dirs.clone(),
             agy_config: agy_config.clone(),

@@ -292,6 +292,7 @@ pub struct Source {
     slot: Arc<Semaphore>,
     effect_slot: Arc<Semaphore>,
     last_start: Mutex<Option<Instant>>,
+    projection_cooldown: Mutex<Option<Instant>>,
 }
 
 pub struct Client {
@@ -486,6 +487,7 @@ impl Client {
                 slot: Arc::new(Semaphore::new(1)),
                 effect_slot: Arc::new(Semaphore::new(1)),
                 last_start: Mutex::new(None),
+                projection_cooldown: Mutex::new(None),
             });
         }
         Ok(Self {
@@ -912,6 +914,10 @@ impl Client {
         if !source.supported {
             return Err(Error::Unsupported);
         }
+        let projection_poll = enforce_poll_gate
+            || path == "/fed/v2/observe/executor-list"
+            || (path == "/fed/v2/executor/call"
+                && !effect.as_ref().is_some_and(|write| write.effect_slot));
         let path = if source.relay.is_some() {
             path.replacen(
                 "/fed/v2/observe/",
@@ -937,6 +943,15 @@ impl Client {
                 .try_acquire_owned()
                 .map_err(|_| Error::Pending)?,
         };
+        if projection_poll
+            && source
+                .projection_cooldown
+                .lock()
+                .map_err(|_| Error::Unavailable)?
+                .is_some_and(|until| Instant::now() < until)
+        {
+            return Err(Error::Pending);
+        }
         if enforce_poll_gate {
             let mut last = source.last_start.lock().map_err(|_| Error::Unavailable)?;
             let now = Instant::now();
@@ -999,7 +1014,11 @@ impl Client {
                 if response.status() == hyper::StatusCode::FORBIDDEN {
                     return Err(Error::Denied);
                 }
-                if response.status() == hyper::StatusCode::TOO_MANY_REQUESTS {
+                if response.status() == hyper::StatusCode::TOO_MANY_REQUESTS
+                    || (projection_poll
+                        && response.status() == hyper::StatusCode::OK
+                        && response.headers().contains_key("retry-after"))
+                {
                     let seconds = response
                         .headers()
                         .get("retry-after")
@@ -1007,6 +1026,14 @@ impl Client {
                         .and_then(|v| v.parse::<u64>().ok())
                         .unwrap_or(2)
                         .clamp(2, 60);
+                    if projection_poll {
+                        let until = Instant::now() + Duration::from_secs(seconds);
+                        let mut cooldown = source
+                            .projection_cooldown
+                            .lock()
+                            .map_err(|_| Error::Unavailable)?;
+                        *cooldown = Some(cooldown.map_or(until, |previous| previous.max(until)));
+                    }
                     return Err(Error::RateLimited(seconds));
                 }
                 if source.relay.is_some() {
