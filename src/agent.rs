@@ -957,42 +957,54 @@ pub async fn run_agent_server_with_listener(
                     serde_json::from_str::<crate::activity::ActivityFrame>(trimmed)
                 {
                     if act_frame.action == "activity" {
-                        let mut attested_prompt = false;
                         if act_frame.harness == crate::activity::ActivityHarness::Claude {
                             let proc_root = &state_clone.agy_config.proc_root;
-                            let sessions = crate::registry::read_session_entries(
-                                &state_clone.sessions_dirs,
-                            );
-                            let attested =
-                                crate::process::Ancestry::from_peer(proc_root, &peer)
-                                    .take(32)
-                                    .find_map(|(pid, st)| {
-                                        sessions.iter().find_map(|entry| {
-                                            (entry.session_id == act_frame.session
-                                                && entry.pid == pid
-                                                && crate::process::claude_start_token_matches(
-                                                    proc_root,
-                                                    &st,
-                                                    &entry.proc_start,
-                                                ))
-                                            .then_some(crate::activity::OwnerProof {
-                                                pid,
-                                                started_at: st.parse::<u64>().unwrap_or(0),
-                                            })
+                            let mut walk = crate::process::Ancestry::from_peer(proc_root, &peer);
+                            // Step 0 pins peer.pid (SO_PEERPIDFD) and reads /proc/<peer_pid>/stat;
+                            // ack right after step 0 so the hook exits while its parent stays alive.
+                            let step0 = walk.next();
+                            let _ = writer.write_all(b"{\"ok\":true}\n").await;
+                            let _ = writer.flush().await;
+                            #[cfg(test)]
+                            tests::run_after_activity_ack_hook();
+
+                            let attested = step0.and_then(|s0| {
+                                let sessions = crate::registry::read_session_entries(
+                                    &state_clone.sessions_dirs,
+                                );
+                                std::iter::once(s0).chain(walk.take(31)).find_map(|(pid, st)| {
+                                    sessions.iter().find_map(|entry| {
+                                        (entry.session_id == act_frame.session
+                                            && entry.pid == pid
+                                            && crate::process::claude_start_token_matches(
+                                                proc_root,
+                                                &st,
+                                                &entry.proc_start,
+                                            ))
+                                        .then_some(crate::activity::OwnerProof {
+                                            pid,
+                                            started_at: st.parse::<u64>().unwrap_or(0),
                                         })
-                                    });
-                            act_frame.owner = attested;
-                            attested_prompt =
-                                attested.is_some() && act_frame.event == "user_prompt_submit";
-                        }
-                        // Ack once attestation is done, before any slow work: the hook
-                        // holds its fd open until this line so peer lookups see a live peer.
-                        let _ = writer.write_all(b"{\"ok\":true}\n").await;
-                        if attested_prompt {
-                            if let Ok(db) = state_clone.db.lock() {
-                                let _ = crate::awaited_reply::note_prompt(&db, &act_frame.session);
+                                    })
+                                })
+                            });
+                            let Some(attested) = attested else {
+                                continue;
+                            };
+                            act_frame.owner = Some(attested);
+                            if act_frame.event == "user_prompt_submit" {
+                                if let Ok(db) = state_clone.db.lock() {
+                                    let _ =
+                                        crate::awaited_reply::note_prompt(&db, &act_frame.session);
+                                }
                             }
+                            if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
+                                let _ = rt.tx.try_send(act_frame);
+                            }
+                            continue;
                         }
+                        let _ = writer.write_all(b"{\"ok\":true}\n").await;
+                        let _ = writer.flush().await;
                         if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
                             let _ = rt.tx.try_send(act_frame);
                         }
@@ -4649,6 +4661,15 @@ pub fn run_codex_revoke(
 mod tests {
     use super::*;
 
+    static AFTER_ACTIVITY_ACK_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn run_after_activity_ack_hook() {
+        if let Some(cb) = AFTER_ACTIVITY_ACK_HOOK.lock().unwrap().take() {
+            cb();
+        }
+    }
+
     fn test_app_state() -> AppState {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         crate::storage::init_db(&connection).unwrap();
@@ -5309,5 +5330,314 @@ mod tests {
             "expected Denied on Codex different-owner takeover, got {res:?}"
         );
         assert_eq!(count_session_tags(&state), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_activity_early_ack_binds_to_right_claude_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let my_pid = std::process::id();
+        let my_start = crate::process::starttime(Path::new("/proc"), my_pid).unwrap();
+        let session_id = "0199cecf-5000-7000-8000-00000000beef";
+        c1_session_file(&sessions, my_pid, session_id, &my_start);
+
+        let mut state = test_app_state();
+        state.sessions_dirs = vec![sessions];
+        state.agy_config.proc_root = PathBuf::from("/proc");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let engine = Arc::new(std::sync::Mutex::new(
+            crate::activity::ActivityEngine::disabled(),
+        ));
+        crate::activity::register_runtime(
+            &state.db,
+            crate::activity::ActivityRuntime { engine, tx },
+        );
+
+        let sock_dir = dir.path().join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let my_uid = unsafe { libc::getuid() };
+        let sock_path = sock_dir.join("agent.sock");
+        let listener = bind_agent_listener(&sock_path, my_uid).await.unwrap();
+        let srv_state = Arc::new(state);
+        let srv = tokio::spawn(async move {
+            let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+        });
+
+        let payload = serde_json::json!({
+            "session_id": session_id,
+            "hook_event_name": "UserPromptSubmit",
+        })
+        .to_string();
+        let frame = crate::activity::hook::normalize_hook_payload(
+            crate::activity::ActivityHarness::Claude,
+            payload.as_bytes(),
+            false,
+            None,
+        )
+        .unwrap();
+        let ok = crate::activity::hook::send_frame_with_deadline(
+            &sock_path,
+            &frame,
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(
+                    crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
+                ),
+        );
+        assert!(ok, "hook must receive early ack");
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            received.owner,
+            Some(crate::activity::OwnerProof {
+                pid: my_pid,
+                started_at: my_start.parse::<u64>().unwrap(),
+            })
+        );
+        srv.abort();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_activity_client_owner_not_trusted_and_unattested_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let my_pid = std::process::id();
+        let my_start = crate::process::starttime(Path::new("/proc"), my_pid).unwrap();
+        let attested_session = "0199cecf-5000-7000-8000-00000000c201";
+        let unattested_session = "0199cecf-5000-7000-8000-00000000c202";
+        c1_session_file(&sessions, my_pid, attested_session, &my_start);
+
+        let mut state = test_app_state();
+        state.sessions_dirs = vec![sessions];
+        state.agy_config.proc_root = PathBuf::from("/proc");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let engine = Arc::new(std::sync::Mutex::new(
+            crate::activity::ActivityEngine::disabled(),
+        ));
+        crate::activity::register_runtime(
+            &state.db,
+            crate::activity::ActivityRuntime { engine, tx },
+        );
+
+        let sock_dir = dir.path().join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let my_uid = unsafe { libc::getuid() };
+        let sock_path = sock_dir.join("agent.sock");
+        let listener = bind_agent_listener(&sock_path, my_uid).await.unwrap();
+        let srv_state = Arc::new(state);
+        let srv = tokio::spawn(async move {
+            let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+        });
+
+        let forged_owner = Some(crate::activity::OwnerProof {
+            pid: 999_999,
+            started_at: 42,
+        });
+        let unattested_payload = serde_json::json!({
+            "session_id": unattested_session,
+            "hook_event_name": "UserPromptSubmit",
+        })
+        .to_string();
+        let unattested_frame = crate::activity::hook::normalize_hook_payload(
+            crate::activity::ActivityHarness::Claude,
+            unattested_payload.as_bytes(),
+            false,
+            forged_owner,
+        )
+        .unwrap();
+        assert!(crate::activity::hook::send_frame_with_deadline(
+            &sock_path,
+            &unattested_frame,
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(
+                    crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS
+                ),
+        ));
+
+        let attested_payload = serde_json::json!({
+            "session_id": attested_session,
+            "hook_event_name": "UserPromptSubmit",
+        })
+        .to_string();
+        let attested_frame = crate::activity::hook::normalize_hook_payload(
+            crate::activity::ActivityHarness::Claude,
+            attested_payload.as_bytes(),
+            false,
+            forged_owner,
+        )
+        .unwrap();
+        assert!(crate::activity::hook::send_frame_with_deadline(
+            &sock_path,
+            &attested_frame,
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(
+                    crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS
+                ),
+        ));
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.session, attested_session);
+        assert_eq!(
+            received.owner,
+            Some(crate::activity::OwnerProof {
+                pid: my_pid,
+                started_at: my_start.parse::<u64>().unwrap(),
+            })
+        );
+        srv.abort();
+    }
+
+    #[test]
+    fn hook_deadline_respects_measured_budget() {
+        assert_eq!(
+            crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
+            crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS + 100
+        );
+        assert!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS <= 200);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("wedged.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let accept_thread = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        });
+
+        let frame = crate::activity::hook::normalize_hook_payload(
+            crate::activity::ActivityHarness::Claude,
+            br#"{"session_id":"0199cecf-5000-7000-8000-00000000d3ad","hook_event_name":"UserPromptSubmit"}"#,
+            false,
+            None,
+        )
+        .unwrap();
+
+        let t0 = std::time::Instant::now();
+        let ok = crate::activity::hook::send_frame_with_deadline(
+            &sock_path,
+            &frame,
+            t0 + std::time::Duration::from_millis(
+                crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
+            ),
+        );
+        let elapsed = t0.elapsed();
+        assert!(!ok, "wedged server without ack must fail-open via timeout");
+        assert!(
+            elapsed
+                < std::time::Duration::from_millis(
+                    crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS + 150
+                ),
+            "hook took {:?}, expected bounded by ack cap ({} ms)",
+            elapsed,
+            crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS
+        );
+        let _ = accept_thread.join();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_activity_step0_pinned_before_ack_survives_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let proc_root = dir.path().join("proc");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&proc_root).unwrap();
+
+        let my_pid = std::process::id();
+        let parent_pid: u32 = 42424;
+        let session_id = "0199cecf-5000-7000-8000-00000000d404";
+
+        // Parent (42424) holds the Claude session; peer (my_pid) has ppid=42424 in synthetic /proc.
+        c1_proc_stat(&proc_root, parent_pid, "200");
+        c1_session_file(&sessions, parent_pid, session_id, "200");
+        let peer_dir = proc_root.join(my_pid.to_string());
+        fs::create_dir_all(&peer_dir).unwrap();
+        fs::write(
+            peer_dir.join("stat"),
+            format!("{my_pid} (hook) S {parent_pid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 300 0 0\n"),
+        )
+        .unwrap();
+
+        let mut state = test_app_state();
+        state.sessions_dirs = vec![sessions];
+        state.agy_config.proc_root = proc_root.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let engine = Arc::new(std::sync::Mutex::new(
+            crate::activity::ActivityEngine::disabled(),
+        ));
+        crate::activity::register_runtime(
+            &state.db,
+            crate::activity::ActivityRuntime { engine, tx },
+        );
+
+        let sock_dir = dir.path().join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let my_uid = unsafe { libc::getuid() };
+        let sock_path = sock_dir.join("agent.sock");
+        let listener = bind_agent_listener(&sock_path, my_uid).await.unwrap();
+        let srv_state = Arc::new(state);
+        let srv = tokio::spawn(async move {
+            let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+        });
+
+        // Simulate the hook process being reaped the instant the ack is flushed.
+        *AFTER_ACTIVITY_ACK_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = fs::remove_dir_all(&peer_dir);
+        }));
+
+        let payload = serde_json::json!({
+            "session_id": session_id,
+            "hook_event_name": "UserPromptSubmit",
+        })
+        .to_string();
+        let frame = crate::activity::hook::normalize_hook_payload(
+            crate::activity::ActivityHarness::Claude,
+            payload.as_bytes(),
+            false,
+            None,
+        )
+        .unwrap();
+        let ok = crate::activity::hook::send_frame_with_deadline(
+            &sock_path,
+            &frame,
+            std::time::Instant::now()
+                + std::time::Duration::from_millis(
+                    crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
+                ),
+        );
+        assert!(ok);
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("step 0 must pin peer before ack so post-ack reap still binds to parent")
+            .unwrap();
+        assert_eq!(
+            received.owner,
+            Some(crate::activity::OwnerProof {
+                pid: parent_pid,
+                started_at: 200,
+            })
+        );
+        srv.abort();
     }
 }
