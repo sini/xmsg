@@ -541,6 +541,7 @@
   "runtime_process::tests::c1m_malformed_daemon_activity_reads_as_absent_and_never_refuses",
   "runtime_process::tests::c2_activity_attestation_fills_once_clears_on_change_and_keeps_on_absence",
   "runtime_process::tests::c3_harness_address_report_carries_the_attestation_only_when_resolved_and_current",
+  "runtime_process::tests::c3_non_resolved_harness_address_drops_populated_attestation_pair",
   "runtime_process::tests::changed_command_inventory_is_recorded_within_its_own_bound",
   "runtime_process::tests::content_limit_ends_generation",
   "runtime_process::tests::content_overflow_is_terminal",
