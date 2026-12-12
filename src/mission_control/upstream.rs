@@ -257,6 +257,26 @@ impl ReadHub {
         }
     }
 
+    /// Revalidates one row's harness address against this hub's current node records.
+    pub(super) fn executor_binding(
+        &self,
+        node: &str,
+        harness: Option<&super::executor_wire::HarnessAddressMirror>,
+    ) -> Option<super::executor_wire::ExecutorBinding> {
+        let state = self.state.lock().ok()?;
+        super::send::executor_binding(state.hub.nodes_ref(), node, harness)
+    }
+
+    #[cfg(test)]
+    pub(super) fn apply_node(&self, node: super::protocol::Node, at: i64) {
+        self.state
+            .lock()
+            .unwrap()
+            .hub
+            .apply(node, Vec::new(), Vec::new(), at, Instant::now())
+            .unwrap();
+    }
+
     pub(crate) fn accept_executor(
         &self,
         view: super::executor_wire::ExecutorView,

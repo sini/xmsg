@@ -95,7 +95,15 @@ pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut
         && issuer
             .commands
             .executor_command_allowed(record, "choose", &view.node);
+    // Only the owner receives conversation bindings, revalidated against the current node record.
+    let show_binding = matches!(record.grants, Grants::Owner);
+    if show_binding {
+        issuer.commands.bind_executor_view(view);
+    }
     for session in &mut view.sessions {
+        if !show_binding {
+            session.binding = None;
+        }
         if !show_attach {
             session.attach_command = None;
         }
@@ -637,5 +645,70 @@ mod decision_tests {
             [1, 1],
             "the scoped approver's row lost action"
         );
+    }
+
+    /// ExecutorSessionRow.binding is owner-only across both initial snapshots and deltas;
+    /// executor-only records must never receive `binding`.
+    #[tokio::test]
+    async fn c9_binding_is_owner_only_in_snapshot_and_delta() {
+        let now = crate::storage::now_epoch_secs();
+        let oidc = Fixture::new_at(now).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = config(&oidc.issuer());
+        settings.executor = Some(ExecutorConfig {
+            lifecycle_socket: directory.path().join("lifecycle.sock"),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["decide".into()],
+            poll_ms: 5_000,
+            approval_socket: Some(directory.path().join("approval.sock")),
+            approval_credential_file: Some(directory.path().join("approval.credential")),
+        });
+        let issuer = issuer_with_config(&oidc, &directory, false, settings).await;
+        let (owner, _, _) = transport_owner_records(&issuer, &oidc.issuer());
+        let owner = owner.record;
+        let mut exec_only = owner.clone();
+        exec_only.grants = Grants::Granted {
+            preset: None,
+            permissions: vec![Permission::Observe, Permission::ExecutorObserve],
+            scope: vec![Scope::Executor {
+                node: "fixture.node".into(),
+            }],
+            grant_name: "executor-observer".into(),
+        };
+
+        let view: ExecutorView = serde_json::from_value(json!({
+            "node":"fixture.node","delivery":"live","observed_at":now*1000,
+            "available":{"state":"ok"},"truncated":false,"templates":[],
+            "sessions":[{
+                "session_id":"s-1","generation":1,"team_id":"fixture-team",
+                "harness":"claude","repo_identity":"fixture-repo","base_revision":"a".repeat(40),
+                "state":"working","ready":true,"address":null,"observed_at":now*1000,
+                "attention":{"state":"working","stop_reason":null,"not_supported":[],
+                    "refused_permissions":0},
+                "binding":{"endpoint":"0199cecf-0123-7000-8000-000000000123@fixture.node",
+                    "state_epoch":"0a1b2c3d4e5f60718293a4b5c6d7e8f9","incarnation":3}
+            }]
+        }))
+        .unwrap();
+        assert!(view.sessions[0].binding.is_some());
+
+        let mut owner_view = view.clone();
+        project_executor_view(&issuer, &owner, &mut owner_view);
+        assert!(owner_view.sessions[0].binding.is_some());
+
+        let mut exec_view = view.clone();
+        project_executor_view(&issuer, &exec_only, &mut exec_view);
+        assert!(exec_view.sessions[0].binding.is_none());
+
+        let original = Delta::ExecutorChanged { view: view.clone() };
+        let owner_delta = project_executor_delta(&issuer, &owner, &original);
+        assert!(serde_json::to_string(owner_delta.as_ref())
+            .unwrap()
+            .contains("\"binding\""));
+        let exec_delta = project_executor_delta(&issuer, &exec_only, &original);
+        assert!(!serde_json::to_string(exec_delta.as_ref())
+            .unwrap()
+            .contains("\"binding\""));
     }
 }

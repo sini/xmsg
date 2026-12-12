@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS session_activity (
     revision INTEGER NOT NULL DEFAULT 0,
     owner_pid INTEGER,
     owner_started_at INTEGER,
+    owner_boot_id TEXT,
     state TEXT NOT NULL,
     block TEXT,
     reason TEXT,
@@ -246,18 +247,22 @@ pub fn commit_row(
     row.revision = next_rev;
 
     let corr_json = serde_json::to_string(&row.open_correlations).unwrap_or_else(|_| "[]".into());
+    let owner_boot_id = row
+        .owner
+        .and_then(|_| crate::process_identity::launch_boot_id());
     tx.execute(
         "INSERT INTO session_activity (
-            address, harness, incarnation, revision, owner_pid, owner_started_at,
+            address, harness, incarnation, revision, owner_pid, owner_started_at, owner_boot_id,
             state, block, reason, open_correlations, last_native_seq,
             last_event_id, last_payload_digest, changed_at, fresh_at, ended_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(address) DO UPDATE SET
             harness = excluded.harness,
             incarnation = excluded.incarnation,
             revision = excluded.revision,
             owner_pid = excluded.owner_pid,
             owner_started_at = excluded.owner_started_at,
+            owner_boot_id = excluded.owner_boot_id,
             state = excluded.state,
             block = excluded.block,
             reason = excluded.reason,
@@ -275,6 +280,7 @@ pub fn commit_row(
             row.revision as i64,
             row.owner.map(|o| o.pid as i64),
             row.owner.map(|o| o.started_at as i64),
+            owner_boot_id,
             row.state.as_str(),
             row.block.map(BlockKind::as_str),
             row.reason.map(ActivityReason::as_str),
