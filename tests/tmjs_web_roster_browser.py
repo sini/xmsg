@@ -1297,6 +1297,9 @@ def check_harness_transcript(browser, state, origin, harness, *, enabled=True):
                     assert time.monotonic() < deadline, "missing harness transcript request"
                     time.sleep(0.01)
                 msg = frames()[-1]
+                assert set(msg.keys()) <= {"v", "type", "id", "node", "session", "cursor"}, (
+                    f"unexpected keys in harness_transcript: {msg!r}"
+                )
                 assert msg["session"] == session and msg["node"] == "laptop-a"
                 return msg
 
