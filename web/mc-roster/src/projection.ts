@@ -204,7 +204,8 @@ function receiptState(store: RosterStore, receipt: RecipientReceipt): ReceiptSta
   const view = store.nodes.get(node);
   const entry = view?.endpoints.find((e) => e.descriptor.id === receipt.recipient);
   if (view?.status !== "healthy" || view.history_hidden || view.via_hub || store.isNodeUnreachable(node)
-      || entry?.activity_stale !== false || !entry.activity) return "unavailable";
+      || entry?.descriptor.state !== "registered" || entry.activity_stale !== false
+      || !entry.activity) return "unavailable";
   return entry.activity.incarnation === receipt.incarnation && entry.activity.state_epoch === receipt.state_epoch
     ? "current" : "replaced";
 }
