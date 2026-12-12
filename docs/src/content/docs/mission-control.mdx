@@ -309,9 +309,10 @@ Requests, or answer in the session.
   ([attested activity](/reference/executor-contracts/#attested-activity-on-harness_address)). A
   request's card then belongs to a conversation only when that attestation names exactly its
   endpoint, its `state_epoch` and its generation, never by address alone. A replacement at the same
-  address, or the same generation after the activity store was reset, gets no card to decide. Inline
-  Approve stays off in the preview for now; every other session, Codex, agy and tmux-backed teammates
-  included, keeps answering in the session.
+  address, or the same generation after the activity store was reset, gets no card to decide. An
+  attested request marks its conversation **needs you** and still opens in Requests: inline Approve
+  stays off in the preview for now. Every other session, Codex, agy and tmux-backed teammates
+  included, keeps the address-only card.
 - **Only live, verified requests count.** A request counts only when the executor reports it now,
   before it expires. A session that is waiting on background work, that Mission Control lost contact
   with, or that reports no activity never shows as needing you. An expired approval shows as expired.
