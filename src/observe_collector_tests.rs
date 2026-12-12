@@ -35,7 +35,7 @@ fn fixed_response_policy_and_health_contain_no_metadata() {
 
 use crate::observe_collector_auth::AuthConfig;
 use crate::observe_export::{ExportSnapshot, SnapshotAvailability};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4117,3 +4117,303 @@ async fn mission_control_sc7_activity_never_prepares_a_command() {
 
 #[path = "observe_collector_remote_command_tests.rs"]
 mod remote_command_tests;
+
+fn projection_stream_store(path: &std::path::Path, node: &str) -> Arc<Store> {
+    Arc::new(
+        Store::open(
+            path,
+            vec![NodePolicy {
+                relay: None,
+                node: node.into(),
+                labels: false,
+                supported: true,
+            }],
+            Arc::new(|| 1000),
+        )
+        .unwrap(),
+    )
+}
+
+fn projection_http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{headers}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+fn projection_snapshot(node: &str, scope: &str) -> Vec<u8> {
+    projection_http(
+        "200 OK",
+        "x-xmsg-observe-events-stream: 1\r\n",
+        &serde_json::to_vec(&ExportSnapshot {
+            v: 2,
+            node: node.into(),
+            scope: scope.into(),
+            observed_at: 1000,
+            endpoints: vec![],
+            truncated: false,
+            available: SnapshotAvailability::Available,
+            activity: crate::activity::SnapshotActivity {
+                status: crate::activity::ActivityStatus::Disabled,
+                complete: true,
+            },
+        })
+        .unwrap(),
+    )
+}
+
+fn streamed_event_page(node: &str, offset: i64, has_more: bool) -> Value {
+    let mut event = scheduler_page(node);
+    event.events[0].sequence = offset;
+    event.next = offset;
+    event.has_more = has_more;
+    json!({"type":"page","boundary":false,"page":event})
+}
+
+fn projection_chunks(frames: &[Value], finish: bool) -> Vec<u8> {
+    let mut out = b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+    for frame in frames {
+        let body = format!("{frame}\n");
+        out.extend_from_slice(format!("{:X}\r\n", body.len()).as_bytes());
+        out.extend_from_slice(body.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    if finish {
+        out.extend_from_slice(b"0\r\n\r\n");
+    }
+    out
+}
+
+fn projection_ledger_has_events_poll(source: &net::tests::Fixture) -> bool {
+    source
+        .ledger
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.starts_with("GET /fed/v2/observe/events?"))
+}
+
+#[tokio::test]
+async fn projection_stream_retires_fixed_polls_and_restarts_from_durable_application() {
+    let fixture = Fixture::new().await;
+    let mut exporter = net::tests::Fixture::new().await;
+    exporter.config["observe_poll_ms"] = json!(1000);
+    let config = exporter.load().unwrap();
+    let node = &config.sources[0].node;
+    let directory = fixture.files.path().join("projection-stream-restart");
+    let mut client = Client::new(&config).unwrap();
+    client.snapshot_interval = Duration::from_millis(2200);
+    let snapshot = projection_snapshot(node, &"a".repeat(64));
+    exporter.set_raw_responses(vec![
+        snapshot.clone(),
+        projection_chunks(
+            &[
+                streamed_event_page(node, 1, true),
+                streamed_event_page(node, 2, false),
+            ],
+            false,
+        ),
+        snapshot.clone(),
+    ]);
+    let store = projection_stream_store(&directory, node);
+    let state = scheduler_state(&fixture, node, store.clone());
+    let task = tokio::spawn(poll_source(Arc::new(client), state, 0));
+    tokio::time::timeout(Duration::from_secs(8), exporter.wait_for_requests(3))
+        .await
+        .unwrap();
+    {
+        let ledger = exporter.ledger.lock().unwrap();
+        assert!(
+            ledger[1].starts_with("GET /fed/v2/observe/events/stream?"),
+            "{ledger:?}"
+        );
+        assert!(
+            ledger[2].starts_with("GET /fed/v2/observe/snapshot?"),
+            "{ledger:?}"
+        );
+    }
+    assert!(!projection_ledger_has_events_poll(&exporter));
+    assert_eq!(store.cursor(node).unwrap().next, 2);
+    task.abort();
+    let _ = task.await;
+    drop(store);
+
+    exporter.set_raw_responses(vec![
+        snapshot,
+        projection_chunks(
+            &[
+                streamed_event_page(node, 3, true),
+                streamed_event_page(node, 4, false),
+            ],
+            false,
+        ),
+    ]);
+    let reopened = projection_stream_store(&directory, node);
+    assert_eq!(reopened.cursor(node).unwrap().next, 2);
+    let state = scheduler_state(&fixture, node, reopened.clone());
+    let task = tokio::spawn(poll_source(
+        Arc::new(Client::new(&config).unwrap()),
+        state,
+        0,
+    ));
+    eventually(|| reopened.cursor(node).unwrap().next == 4).await;
+    task.abort();
+    let _ = task.await;
+    assert!(!projection_ledger_has_events_poll(&exporter));
+    let ledger = exporter.ledger.lock().unwrap();
+    assert!(
+        ledger[4].starts_with("GET /fed/v2/observe/events/stream?")
+            && ledger[4].contains("after=2"),
+        "{ledger:?}"
+    );
+    let db = rusqlite::Connection::open(directory.join("collector.sqlite")).unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 4);
+}
+
+#[tokio::test]
+async fn projection_stream_rebases_a_gap_only_after_an_authenticated_inventory() {
+    let fixture = Fixture::new().await;
+    let exporter = net::tests::Fixture::new().await;
+    let config = exporter.load().unwrap();
+    let node = &config.sources[0].node;
+    let store = projection_stream_store(&fixture.files.path().join("projection-gap"), node);
+    store
+        .ingest_page(node, &Default::default(), scheduler_page(node))
+        .unwrap();
+    let snapshot = projection_snapshot(node, &"a".repeat(64));
+    let mut gap = streamed_event_page(node, 42, false);
+    gap["boundary"] = json!(true);
+    gap["page"]["gaps"] = json!([{"reason":"cursor_evicted","unknown_loss":false}]);
+    gap["page"]["events"] = json!([]);
+    exporter.set_raw_responses(vec![
+        snapshot.clone(),
+        projection_chunks(&[gap, streamed_event_page(node, 43, false)], false),
+        snapshot,
+    ]);
+    let state = scheduler_state(&fixture, node, store.clone());
+    let task = tokio::spawn(poll_source(
+        Arc::new(Client::new(&config).unwrap()),
+        state,
+        0,
+    ));
+    eventually(|| store.cursor(node).unwrap().next == 43).await;
+    task.abort();
+    let _ = task.await;
+    assert!(!projection_ledger_has_events_poll(&exporter));
+    let ledger = exporter.ledger.lock().unwrap();
+    assert!(ledger[1].contains("after=1"), "{ledger:?}");
+    assert!(
+        ledger[2].starts_with("GET /fed/v2/observe/snapshot?"),
+        "{ledger:?}"
+    );
+    let view = store.view(Some(node), 200).unwrap();
+    assert!(view[0]
+        .gaps
+        .iter()
+        .any(|gap| gap.reason == crate::observe_export::Reason::CursorEvicted));
+}
+
+#[tokio::test]
+async fn projection_stream_downgrades_only_on_explicit_unsupported() {
+    for (status, should_poll) in [("404 Not Found", true), ("403 Forbidden", false)] {
+        let fixture = Fixture::new().await;
+        let mut exporter = net::tests::Fixture::new().await;
+        exporter.config["observe_poll_ms"] = json!(1000);
+        let config = exporter.load().unwrap();
+        let node = &config.sources[0].node;
+        let store =
+            projection_stream_store(&fixture.files.path().join("projection-downgrade"), node);
+        let snapshot = projection_snapshot(node, &"a".repeat(64));
+        let denial = projection_http(status, "", b"");
+        let responses = if should_poll {
+            vec![
+                snapshot.clone(),
+                denial,
+                snapshot,
+                projection_http(
+                    "200 OK",
+                    "",
+                    &serde_json::to_vec(&scheduler_page(node)).unwrap(),
+                ),
+            ]
+        } else {
+            vec![snapshot, denial]
+        };
+        exporter.set_raw_responses(responses);
+        let state = scheduler_state(&fixture, node, store.clone());
+        let task = tokio::spawn(poll_source(
+            Arc::new(Client::new(&config).unwrap()),
+            state.clone(),
+            0,
+        ));
+        let expected = if should_poll { 4 } else { 3 };
+        tokio::time::timeout(Duration::from_secs(9), exporter.wait_for_requests(expected))
+            .await
+            .unwrap();
+        if !should_poll {
+            assert!(state.denied.lock().unwrap().contains(node));
+        }
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            projection_ledger_has_events_poll(&exporter),
+            should_poll,
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn projection_stream_liveness_does_not_refresh_lagging_or_half_open_sources() {
+    use crate::observe_export::Reason;
+    let fixture = Fixture::new().await;
+    let exporter = net::tests::Fixture::new().await;
+    let config = exporter.load().unwrap();
+    let node = &config.sources[0].node;
+    let store = projection_stream_store(&fixture.files.path().join("projection-liveness"), node);
+    let snapshot = projection_snapshot(node, &"a".repeat(64));
+    let heartbeat = json!({
+        "type":"heartbeat", "node":node, "epoch":"fixture-epoch", "scope":"a".repeat(64), "next":1,
+    });
+    let mut catch_up = streamed_event_page(node, 2, false);
+    catch_up["page"]["gaps"] = json!([{"reason":Reason::PolicyFiltered,"unknown_loss":false}]);
+    exporter.set_raw_responses(vec![
+        snapshot,
+        projection_chunks(&[streamed_event_page(node, 1, true), heartbeat], false),
+        projection_chunks(&[catch_up], false),
+        projection_http("403 Forbidden", "", b""),
+    ]);
+    let state = scheduler_state(&fixture, node, store.clone());
+    let task = tokio::spawn(poll_source(
+        Arc::new(Client::new(&config).unwrap()),
+        state.clone(),
+        0,
+    ));
+    eventually(|| state.failures.lock().unwrap().get(node) == Some(&UnavailableKind::Malformed))
+        .await;
+    assert!(!state.success.lock().unwrap().contains_key(node));
+    assert_eq!(store.cursor(node).unwrap().next, 1);
+    tokio::time::timeout(Duration::from_secs(18), exporter.wait_for_requests(4))
+        .await
+        .unwrap();
+    eventually(|| state.denied.lock().unwrap().contains(node)).await;
+    assert_eq!(
+        state.failures.lock().unwrap().get(node),
+        Some(&UnavailableKind::Timeout)
+    );
+    assert!(exporter.ledger.lock().unwrap()[3].contains("after=2"));
+    assert_eq!(
+        store.cursor(node).unwrap().next,
+        0,
+        "denial purges the committed cursor"
+    );
+    assert!(!projection_ledger_has_events_poll(&exporter));
+    task.abort();
+    let _ = task.await;
+}

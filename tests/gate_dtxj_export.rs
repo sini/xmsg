@@ -2134,3 +2134,142 @@ fn assert_audit_holds_no_body(db: &rusqlite::Connection, canary: &str) {
     db.execute("DELETE FROM message_body_audit WHERE peer = 'control'", [])
         .unwrap();
 }
+
+async fn open_projection_stream(
+    fixture: &Fixture,
+    suffix: &str,
+) -> (hyper::body::Incoming, tokio::task::JoinHandle<()>) {
+    let (mut sender, task) = fixture.connect().await;
+    let request = hyper::Request::get(format!("/fed/v2/observe/events/stream?v=2&limit=2{suffix}"))
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    (response.into_body(), task)
+}
+
+async fn stream_frame(body: &mut hyper::body::Incoming) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(8), body.frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    serde_json::from_slice(frame.data_ref().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn projection_stream_drains_coalesced_commits_and_resumes_without_a_blind_window() {
+    let fixture = Fixture::new(&["observe"]).await;
+    let (mut body, task) = open_projection_stream(&fixture, "").await;
+    let first = stream_frame(&mut body).await;
+    let cursor = &first["page"];
+    let suffix = format!(
+        "&epoch={}&scope={}&after={}",
+        cursor["epoch"].as_str().unwrap(),
+        cursor["scope"].as_str().unwrap(),
+        cursor["next"].as_i64().unwrap()
+    );
+    let last = cursor["next"].as_i64().unwrap();
+    fixture.observer.publish(
+        (1..=5)
+            .map(|i| Observation {
+                kind: "message_recorded".into(),
+                from: Some(format!("sender@{}", fixture.state.node_name)),
+                to: Some(format!("receiver@{}", fixture.state.node_name)),
+                message_id: Some(format!("burst-{i}")),
+                body_availability: "not_recorded".into(),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    assert!(fixture.observer.flush_for_test(Duration::from_secs(3)));
+    let sent = stream_frame(&mut body).await;
+    assert_eq!(sent["page"]["next"], last + 2);
+    drop(body);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+
+    fixture.controls.before_emit.arm(1);
+    let commit_past_ceiling = async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.controls.before_emit.wait_for(1),
+        )
+        .await
+        .unwrap();
+        fixture.observer.publish(vec![Observation {
+            kind: "message_recorded".into(),
+            from: Some(format!("sender@{}", fixture.state.node_name)),
+            to: Some(format!("receiver@{}", fixture.state.node_name)),
+            message_id: Some("after-replay-ceiling".into()),
+            body_availability: "not_recorded".into(),
+            ..Default::default()
+        }]);
+        assert!(fixture.observer.flush_for_test(Duration::from_secs(3)));
+        fixture.controls.before_emit.release();
+    };
+    let ((mut resumed, task), ()) = tokio::join!(
+        open_projection_stream(&fixture, &suffix),
+        commit_past_ceiling
+    );
+    let mut offsets = Vec::new();
+    for _ in 0..3 {
+        let frame = stream_frame(&mut resumed).await;
+        assert_eq!(frame["type"], "page");
+        assert_eq!(
+            frame["page"]["has_more"], true,
+            "still behind the committed head: {frame}"
+        );
+        offsets.extend(
+            frame["page"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["sequence"].as_i64().unwrap()),
+        );
+    }
+    assert_eq!(offsets, (last + 1..=last + 5).collect::<Vec<_>>());
+    let next = tokio::time::timeout(Duration::from_secs(2), stream_frame(&mut resumed))
+        .await
+        .expect("commit past the replay ceiling waited for another hint");
+    assert_eq!(next["type"], "page");
+    assert_eq!(next["page"]["events"][0]["sequence"], last + 6);
+    assert_eq!(next["page"]["has_more"], false);
+    let heartbeat = stream_frame(&mut resumed).await;
+    assert_eq!(heartbeat["type"], "heartbeat");
+    assert_eq!(heartbeat["next"], last + 6);
+    task.abort();
+}
+
+#[tokio::test]
+async fn projection_stream_rechecks_authority_before_release() {
+    let fixture = Fixture::new(&["observe"]).await;
+    let (mut body, task) = open_projection_stream(&fixture, "").await;
+    assert_eq!(stream_frame(&mut body).await["type"], "page");
+    fixture.controls.before_emit.arm(1);
+    fixture.observer.publish(vec![Observation {
+        kind: "message_recorded".into(),
+        from: Some(format!("sender@{}", fixture.state.node_name)),
+        to: Some(format!("receiver@{}", fixture.state.node_name)),
+        message_id: Some("after-withdrawal".into()),
+        ..Default::default()
+    }]);
+    assert!(fixture.observer.flush_for_test(Duration::from_secs(3)));
+    let revoke = async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.controls.before_emit.wait_for(1),
+        )
+        .await
+        .unwrap();
+        fixture.configure(|peer| peer["targets"] = json!(["only-this-address"]));
+        fixture.controls.before_emit.release();
+    };
+    let (denied, ()) = tokio::join!(stream_frame(&mut body), revoke);
+    assert_eq!(denied, json!({"type":"denied"}));
+    task.abort();
+}

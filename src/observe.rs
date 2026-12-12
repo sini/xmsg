@@ -252,6 +252,7 @@ impl Queue {
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
+    commits: tokio::sync::watch::Sender<()>,
     stopped: AtomicBool,
     available: AtomicBool,
     dropped: AtomicU64,
@@ -397,6 +398,7 @@ impl Observer {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
+            commits: tokio::sync::watch::channel(()).0,
             stopped: AtomicBool::new(false),
             available: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
@@ -517,12 +519,24 @@ impl Observer {
         &self.node
     }
 
-    pub fn page(&self, query: Query) -> Result<Page, Error> {
+    pub(crate) fn subscribe_commits(&self) -> tokio::sync::watch::Receiver<()> {
+        self.shared.commits.subscribe()
+    }
+
+    pub(crate) fn page_until(
+        &self,
+        query: Query,
+        ceiling: Option<i64>,
+    ) -> Result<(Page, i64), Error> {
         query.validate()?;
         if !self.shared.available.load(Ordering::Acquire) {
             return Err(Error::Unavailable);
         }
-        read_page(&self.path, &self.shared, query).map_err(|_| Error::Unavailable)
+        read_page(&self.path, &self.shared, query, ceiling).map_err(|_| Error::Unavailable)
+    }
+
+    pub fn page(&self, query: Query) -> Result<Page, Error> {
+        self.page_until(query, None).map(|(page, _)| page)
     }
 }
 
@@ -893,6 +907,7 @@ fn writer(shared: Arc<Shared>, path: PathBuf, node: String, config: Config) {
                 tracing::info!(class = "recovered", "observation journal available");
             }
             shared.available.store(true, Ordering::Release);
+            shared.commits.send_replace(());
             maintenance = Instant::now() + config.maintenance_interval;
             shared.wake.notify_all();
         }
@@ -939,7 +954,12 @@ fn controls_ready(shared: &Shared) -> bool {
     !shared.stopped.load(Ordering::Acquire)
 }
 
-fn read_page(path: &Path, shared: &Shared, query: Query) -> JournalResult<Page> {
+fn read_page(
+    path: &Path,
+    shared: &Shared,
+    query: Query,
+    ceiling: Option<i64>,
+) -> JournalResult<(Page, i64)> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::from_millis(5000))?;
     let tx = conn.unchecked_transaction()?;
@@ -956,7 +976,7 @@ fn read_page(path: &Path, shared: &Shared, query: Query) -> JournalResult<Page> 
             ))
         },
     )?;
-    let head: i64 = tx.query_row(
+    let live_head: i64 = tx.query_row(
         "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='observer_events'),0)",
         [],
         |row| row.get(0),
@@ -966,6 +986,15 @@ fn read_page(path: &Path, shared: &Shared, query: Query) -> JournalResult<Page> 
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let head = match ceiling {
+        Some(ceiling)
+            if query.epoch.as_ref() == Some(&epoch)
+                && minimum.is_some_and(|minimum| minimum <= ceiling) =>
+        {
+            live_head.min(ceiling)
+        }
+        _ => live_head,
+    };
     let floor = minimum.unwrap_or_else(|| head.saturating_add(1));
     let limit = query.limit.unwrap_or(100);
     let mut after = query.after.unwrap_or(0);
@@ -1091,7 +1120,7 @@ fn read_page(path: &Path, shared: &Shared, query: Query) -> JournalResult<Page> 
             .map_or(after.min(head), |event| event.sequence);
         page.has_more = true;
     }
-    Ok(page)
+    Ok((page, live_head))
 }
 
 fn sequence_gap_count(page: &Page, after: i64, initial: bool) -> u64 {

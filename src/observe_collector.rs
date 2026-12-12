@@ -936,6 +936,202 @@ async fn publish_poll_view(state: &State, node: &str) {
     }
 }
 
+#[derive(Debug)]
+enum EventStreamError {
+    Network(net::Error),
+    Storage(StoreError),
+}
+
+impl From<net::Error> for EventStreamError {
+    fn from(value: net::Error) -> Self {
+        Self::Network(value)
+    }
+}
+
+impl From<StoreError> for EventStreamError {
+    fn from(value: StoreError) -> Self {
+        Self::Storage(value)
+    }
+}
+
+async fn stream_cursor(
+    state: &State,
+    node: &str,
+) -> Result<crate::observe_collector_store::Cursor, StoreError> {
+    let node = node.to_owned();
+    store_call_counted(
+        state.store.clone(),
+        state.store_slots.clone(),
+        Some(state.store_slot_refusals.clone()),
+        move |store| store.cursor(&node),
+    )
+    .await
+}
+
+async fn store_stream_snapshot(
+    state: &State,
+    node: &str,
+    snapshot: crate::observe_export::ExportSnapshot,
+) -> Result<(), StoreError> {
+    let node = node.to_owned();
+    store_call_counted(
+        state.store.clone(),
+        state.store_slots.clone(),
+        Some(state.store_slot_refusals.clone()),
+        move |store| store.ingest_snapshot(&node, snapshot),
+    )
+    .await
+    .map(|_| ())
+}
+
+fn stream_scope_hidden(state: &State, node: &str) -> bool {
+    state
+        .denied
+        .lock()
+        .map_or(true, |denied| denied.contains(node))
+        || state
+            .scope_hidden
+            .lock()
+            .map_or(true, |hidden| hidden.contains(node))
+}
+
+async fn apply_event_stream(
+    client: &Arc<Client>,
+    state: &State,
+    index: usize,
+    mut cursor: crate::observe_collector_store::Cursor,
+) -> Result<(), EventStreamError> {
+    let node = &client.sources[index].node;
+    let mut stream = client.event_stream(index, &cursor).await?;
+    let mut caught_up = false;
+    let mut inventories = tokio::task::JoinSet::new();
+    let cadence = client.snapshot_interval;
+    let mut inventory_at = tokio::time::Instant::now() + cadence;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(inventory_at), if inventories.is_empty() && caught_up => {
+                let client = client.clone();
+                let scope = cursor.scope.clone();
+                inventory_at = tokio::time::Instant::now() + cadence;
+                inventories.spawn(async move { (scope, client.snapshot(index).await) });
+            }
+            Some(result) = inventories.join_next(), if !inventories.is_empty() => {
+                let (requested_scope, snapshot) = result.map_err(|_| net::Error::Unavailable)?;
+                match snapshot {
+                    Ok(snapshot) if requested_scope == cursor.scope && !stream_scope_hidden(state, node) => {
+                        if cursor.scope.as_deref() != Some(&snapshot.scope) {
+                            observe_scope(state, node, &snapshot.scope);
+                            return Err(net::Error::StaleCursor.into());
+                        }
+                        store_stream_snapshot(state, node, snapshot).await?;
+                        publish_poll_view(state, node).await;
+                    }
+                    Err(net::Error::Denied) => return Err(net::Error::Denied.into()),
+                    Err(net::Error::RateLimited(seconds)) => {
+                        inventory_at = inventory_at.max(tokio::time::Instant::now() + Duration::from_secs(seconds));
+                    }
+                    _ => {}
+                }
+            }
+            update = stream.next() => {
+                match update? {
+                    net::StreamUpdate::Heartbeat(through) => {
+                        if !caught_up || through != cursor || stream_scope_hidden(state, node) {
+                            return Err(net::Error::Malformed.into());
+                        }
+                        accepted_scope(state, node, through.scope.ok_or(net::Error::Malformed)?);
+                        publish_poll_view(state, node).await;
+                    }
+                    net::StreamUpdate::Page(page, boundary) => {
+                        let scope = page.page.scope.clone();
+                        observe_scope(state, node, &scope);
+                        if boundary {
+                            if let Some(issuer) = &state.issuer {
+                                issuer.set_node_masked(node, true);
+                            }
+                            if let Some(hub) = &state.read_hub {
+                                let _ = hub.mask_poll(node, false, state.store.epoch_now());
+                            }
+                            if let Ok(mut hidden) = state.scope_hidden.lock() {
+                                hidden.insert(node.to_owned());
+                            }
+                        }
+                        let snapshot = if boundary || stream_scope_hidden(state, node) {
+                            inventories.abort_all();
+                            let snapshot = client.revalidate_snapshot(index).await?;
+                            if snapshot.scope != scope {
+                                return Err(net::Error::StaleCursor.into());
+                            }
+                            Some(snapshot)
+                        } else {
+                            None
+                        };
+                        let applied = crate::observe_collector_store::Cursor {
+                            epoch: Some(page.page.epoch.clone()), scope: Some(scope.clone()),
+                            next: page.page.next,
+                        };
+                        caught_up = !page.page.has_more;
+                        let previous = cursor;
+                        let name = node.clone();
+                        store_call_counted(
+                            state.store.clone(), state.store_slots.clone(),
+                            Some(state.store_slot_refusals.clone()),
+                            move |store| store.ingest_decoded_page(&name, &previous, page),
+                        ).await?;
+                        cursor = applied;
+                        if let Some(snapshot) = snapshot {
+                            store_stream_snapshot(state, node, snapshot).await?;
+                            inventory_at = tokio::time::Instant::now() + cadence;
+                        }
+                        if caught_up {
+                            accepted_scope(state, node, scope);
+                        } else if let Ok(mut success) = state.success.lock() {
+                            success.remove(node);
+                        }
+                        publish_poll_view(state, node).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn stream_source(client: Arc<Client>, state: Arc<State>, index: usize) {
+    let node = &client.sources[index].node;
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let started = tokio::time::Instant::now();
+        let failure = match stream_cursor(&state, node).await {
+            Ok(cursor) => apply_event_stream(&client, &state, index, cursor).await,
+            Err(error) => Err(error.into()),
+        };
+        if started.elapsed() >= FRESH {
+            backoff = Duration::from_secs(1);
+        }
+        let delay = match failure {
+            Err(EventStreamError::Network(net::Error::Unsupported)) => return,
+            Err(EventStreamError::Network(error)) => {
+                let delay = match error {
+                    net::Error::RateLimited(seconds) => backoff.max(Duration::from_secs(seconds)),
+                    _ => backoff,
+                };
+                if error != net::Error::Pending {
+                    mark_error(&state, node.clone(), error).await;
+                    publish_poll_view(&state, node).await;
+                }
+                delay
+            }
+            Err(EventStreamError::Storage(error)) => {
+                mark_storage_error(&state, node.clone(), error).await;
+                backoff
+            }
+            Ok(()) => backoff,
+        };
+        tokio::time::sleep(delay).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
 async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
     let source = &client.sources[index];
     if !source.supported {
@@ -945,13 +1141,14 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
     let mut snapshot_due = true;
     let mut snapshot_at = tokio::time::Instant::now();
     let mut backfill = false;
+    let mut tried_stream = false;
     loop {
         let started = tokio::time::Instant::now();
         let mut next_start = started + client.observe_poll_interval;
         let mut failure = None;
         if snapshot_due || (!backfill && started >= snapshot_at) {
             snapshot_due = false;
-            snapshot_at = started + Duration::from_secs(30);
+            snapshot_at = started + client.snapshot_interval;
             match client.snapshot(index).await {
                 Ok(snapshot) => {
                     on_response_received(&state, &source.node);
@@ -1037,6 +1234,19 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
             }
         }
         publish_poll_view(&state, &source.node).await;
+        if !snapshot_due
+            && !tried_stream
+            && source.relay.is_none()
+            && source
+                .event_stream_supported
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            tried_stream = true;
+            stream_source(client.clone(), state.clone(), index).await;
+            snapshot_due = true;
+            backfill = false;
+        }
+
         tokio::time::sleep_until(next_start).await;
     }
 }
