@@ -1297,6 +1297,9 @@ test("status vocabulary: one reading per session, with its verified time; delaye
   const act = (state, extra = {}) => ({ state, state_epoch: "e", incarnation: 1, revision: 1, changed_at: 10, fresh_at: 20, ...extra });
   const ep = (activity, d = {}) => ({ descriptor: { id: "a@n", node: "n", kind: "instance", harness: "claude", state: "registered", ...d }, activity });
   assert.equal(endpointStatus(ep(act("working")), node, false).status, "running");
+  assert.equal(endpointStatus(ep(act("working")), node, false, 20 + 1799).status, "running");
+  assert.equal(endpointStatus(ep(act("working")), node, false, 20 + 1800).status, "unknown");
+  assert.equal(endpointStatus(ep(act("working", { reason: "background" })), node, false, 20 + 1800).status, "unknown");
   assert.equal(endpointStatus(ep(act("working", { reason: "background" })), node, false).status, "background");
   assert.equal(endpointStatus(ep(act("blocked", { block: "input" })), node, false).status, "needs_human");
   assert.equal(endpointStatus(ep(act("idle")), node, false).status, "idle");

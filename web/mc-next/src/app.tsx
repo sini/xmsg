@@ -81,7 +81,7 @@ function SessionStatus({ client, node, id }: { client: Client; node: string; id:
   const entry = nv?.endpoints.find((e) => e.descriptor.id === id);
   if (!nv || !entry) return <span class="mc-status" data-session-status="gone">no longer reported</span>;
   const stale = nodeIsStale(store, nv);
-  const reading = endpointStatus(entry, nv, stale);
+  const reading = endpointStatus(entry, nv, stale, store.nowServerMs(now) / 1000);
   const text = describeStatus(reading, store.nowServerMs(now));
   return (
     <span class={`mc-status mc-status-${reading.status}`} data-session-status={reading.status}>

@@ -91,7 +91,7 @@ export function listAgents(store: RosterStore): Agent[] {
       agents.push({
         node: node.node, id: d.id, label, harness: d.harness, host: hostGroup(node.node).label, entry,
         name: label ?? `${d.harness} session ${shortId(d.id)}`,
-        status: endpointStatus(entry, node, stale),
+        status: endpointStatus(entry, node, stale, store.nowServerMs(Date.now()) / 1000),
       });
     }
   }
