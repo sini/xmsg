@@ -20,7 +20,9 @@ LINUX_ONLY_TESTS = {
     "lifecycle::tests::n1_dead_prior_generation_pid_does_not_block_target_generation_approval",
     "supervisor::tests::serve_restart_fences_a_live_supervisor_that_does_not_answer",
     "supervisor::tests::terminal_profile_record_uses_profile_revision_and_rejects_policy_replacement",
-    # The owned-descendant walk behind the harness-address sweep is Linux-only.
+    # Owned-descendant and boot_id attestation checks are Linux-only.
+    "runtime_process::tests::c1m_malformed_daemon_activity_reads_as_absent_and_never_refuses",
+    "runtime_process::tests::c3_harness_address_report_carries_the_attestation_only_when_resolved_and_current",
     "runtime_process::tests::owned_descendants_fails_closed_on_non_notfound_walk_error",
     "runtime_process::tests::owned_descendants_tracks_fork_tree_excludes_siblings_and_fails_on_cap",
     "runtime_process::tests::refresh_harness_address_ignores_partial_lookup_errors_and_fires_ready_by_timeout",

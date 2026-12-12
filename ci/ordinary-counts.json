@@ -160,6 +160,7 @@
       {"tests": 2, "desc": "Mission Control stale-node binding revalidation and owner-only binding projection tests"},
       {"tests": 2, "desc": "Mission Control scoped-approver prepare binding omission and restart-policy boot preservation tests"},
       {"tests": 2, "desc": "Codex harness stream replay and retention fence tests"},
+      {"tests": 1, "desc": "boot_id_for_proc_root synthetic and live-root test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
