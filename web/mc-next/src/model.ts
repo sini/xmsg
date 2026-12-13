@@ -405,7 +405,7 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
       const attested = attestedGeneration(r, entry) === conv.generation;
       if (expiresAt !== undefined && expiresAt <= serverNow) out.push({ key, kind: "expired", what, expiresAt, action, unattested: !attested });
       else if (!pa?.approval_ref) out.push({ key, kind: "answer", what, expiresAt, action, unattested: !attested });
-      else if (INLINE_DECIDE && attested && r.binding && client.canDecide(conv.node)) {
+      else if (INLINE_DECIDE && attested && r.binding && client.canDecide(conv.node) && hasUsableAction(pa.action)) {
         out.push({ key, kind: "decide", what, expiresAt, action, decide: {
           node: conv.node, session: r.session_id, generation: r.generation, convGeneration: conv.generation,
           toolLabel: pa.tool_label, expiresAt: pa.expires_at, approvalRef: pa.approval_ref, action: pa.action,
@@ -436,6 +436,13 @@ export function attestedGeneration(row: ExecutorSessionRow, entry: EndpointEntry
   if (b.state_epoch !== a.state_epoch) return undefined;
   if (b.incarnation !== a.incarnation) return undefined;
   return b.incarnation;
+}
+
+/** An inline decision needs a displayed action subject. */
+export function hasUsableAction(action: unknown): action is ExecutorPendingAction {
+  if (action === null || typeof action !== "object") return false;
+  const { subject, withheld } = action as Partial<ExecutorPendingAction>;
+  return !withheld && typeof subject === "string" && subject.trim().length > 0;
 }
 
 /** The approval's action summary in plain words, escaped; never the raw wire text. */

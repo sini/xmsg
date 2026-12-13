@@ -387,8 +387,8 @@ Requests or ask you to answer in the session.
 - <Status id="mission-control.approval-binding" /> **Planned inline Approve and Deny.** For a headless
   Claude session with `claude_session_mcp` on, the executor can attest the conversation
   ([attested activity](/reference/executor-contracts/#attested-activity-on-harness_address)).
-  Inline controls require a current decision grant and a match on the endpoint, activity epoch and
-  incarnation. When you select **Approve** or **Deny**, Mission Control compares the prepared
+  Inline controls require a visible action summary, a current decision grant and a match on the
+  endpoint, activity epoch and incarnation. When you select **Approve** or **Deny**, Mission Control compares the prepared
   approval reference, action and binding with the card. Any mismatch, expired approval or replacement
   before commit stops the decision. The receipt reports whether the executor admitted it.
 - **Only live, verified requests count.** A request counts only when the executor reports it now,
