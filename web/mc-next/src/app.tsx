@@ -751,7 +751,7 @@ function sendText(s: SendState): string {
     case "refused": return s.code && SEND_NOT_SENT[s.code]
       ? `Not sent: ${SEND_NOT_SENT[s.code]}. The draft is kept.`
       : `Not sent: ${SEND_REFUSALS[s.code ?? ""] ?? "Mission Control refused this send; try again or send from a terminal"}. The draft is kept.`;
-    default: return "Outcome unknown: the send was committed but no receipt settled it. Check this conversation before sending again; nothing is resent automatically.";
+    default: return "Outcome unknown: Mission Control cannot confirm the effect. Check the conversation or the recipient before sending the same text again.";
   }
 }
 
@@ -760,6 +760,12 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
   const [, setV] = useState(0);
   useEffect(() => client.on((c) => { if (c === "data") setV((v) => v + 1); }), [client]);
   const state = client.sendState(conv);
+  useEffect(() => {
+    const input = box();
+    const change = () => setV((v) => v + 1);
+    input?.addEventListener("input", change);
+    return () => input?.removeEventListener("input", change);
+  }, [place]);
   useEffect(() => {
     if (state?.stage !== "sent" || state.cleared) return;
     state.cleared = true;
@@ -770,9 +776,10 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
   });
   const blocked = client.sendBlocked(conv);
   const busy = sendBusy(state?.stage);
+  const sameUnknownDraft = state?.stage === "unknown" && box()?.value.trim() === state.text;
   return (
     <div class="mc-send">
-      <button type="submit" class="mc-btn mc-btn-go" data-send disabled={blocked !== null || busy}>
+      <button type="submit" class="mc-btn mc-btn-go" data-send disabled={blocked !== null || busy || sameUnknownDraft}>
         {busy ? "Sending…" : "Send"}
       </button>
       {state ? (

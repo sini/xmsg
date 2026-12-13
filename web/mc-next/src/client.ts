@@ -80,7 +80,7 @@ export type ExecutorRead = "ok" | "loading" | "unreachable" | "refused" | "not_r
  *   committing: committed; only a receipt settles it;
  *   sent:       the receipt admitted it (the message id is the daemon's);
  *   refused:    a server code, or a local_* check that stopped it before commit;
- *   unknown:    committed, and no receipt settled it (the connection dropped, or lookups ran out).
+ *   unknown:    the durable record reports a terminal ambiguous effect.
  */
 export interface SendState {
   stage: "preparing" | "committing" | "sent" | "refused" | "unknown";
@@ -92,7 +92,6 @@ export interface SendState {
   seenMessageKeys: Set<string>;
   code?: string;
   messageId?: string;
-  lookups: number;
   /** Set once the composer has handled a confirmed send's draft. */
   cleared?: boolean;
 }
@@ -203,6 +202,7 @@ export class Client {
   sendDisplay?: string;
   private sendScope?: string;
   private sendById = new Map<number, string>();
+  private sendPolls = new Map<string, number>();
   readonly sessionActions = new Map<string, SessionActionState>();
   private maxClientMessageBytes = 16_384;
   /** The harness transcript page on screen (one at a time, read-only). */
@@ -986,7 +986,9 @@ export class Client {
 
   /** One send through the current client's path: prepare, then commit as soon as the server binds it. */
   sendMessage(conv: Conversation, text: string): void {
-    if (this.sendBlocked(conv) !== null || sendBusy(this.sendState(conv)?.stage)) return;
+    const previous = this.sendState(conv);
+    if (this.sendBlocked(conv) !== null || sendBusy(previous?.stage) ||
+        (previous?.stage === "unknown" && previous.text === text)) return;
     const activity = this.store.nodes.get(conv.node)?.endpoints.find((e) => e.descriptor.id === conv.id)?.activity;
     if (!activity) return;
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -999,7 +1001,7 @@ export class Client {
     };
     const state: SendState = {
       stage: "preparing", text, requestId, conversation: conv.key,
-      stateEpoch: activity.state_epoch, at: frame.requested_at, lookups: 0,
+      stateEpoch: activity.state_epoch, at: frame.requested_at,
       seenMessageKeys: new Set(this.store.channelRows.flatMap((row) =>
         row.rowKind === "message" && row.to === conv.id ? [row.key] : [])),
     };
@@ -1024,6 +1026,7 @@ export class Client {
   private clearSends(): void {
     this.sends.clear();
     this.outgoing.clear();
+    this.stopSendPolls();
     this.sendById.clear();
   }
 
@@ -1035,14 +1038,38 @@ export class Client {
   }
 
   private lookUpSend(requestId: string): void {
+    for (const [id, request] of this.sendById) {
+      if (request === requestId) this.sendById.delete(id);
+    }
     const id = this.nextId++;
     this.sendById.set(id, requestId);
     this.send({ v: 1, type: "lookup", id, request_id: requestId });
   }
 
+  private pollSend(requestId: string, delay = 2_000): void {
+    const ws = this.ws;
+    if (this.sendPolls.has(requestId) || !this.store.wsOpen) return;
+    this.sendPolls.set(requestId, window.setTimeout(() => {
+      this.sendPolls.delete(requestId);
+      const state = this.outgoing.get(requestId);
+      if (this.ws === ws && state?.stage === "committing" && this.sendTargetCurrent(state)) {
+        this.lookUpSend(requestId);
+        this.pollSend(requestId, Math.min(30_000, delay * 2));
+      }
+    }, delay));
+  }
+
+  private stopSendPolls(): void {
+    for (const timer of this.sendPolls.values()) window.clearTimeout(timer);
+    this.sendPolls.clear();
+  }
+
   private reconcileSends(): void {
     for (const state of this.outgoing.values()) {
-      if (state.stage === "unknown" && this.sendTargetCurrent(state)) this.lookUpSend(state.requestId);
+      if (state.stage === "committing" && this.sendTargetCurrent(state)) {
+        this.lookUpSend(state.requestId);
+        this.pollSend(state.requestId);
+      }
     }
   }
 
@@ -1068,6 +1095,7 @@ export class Client {
         this.sendById.set(commit, state.requestId);
         this.setSend({ ...state, stage: "committing" });
         this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
+        this.pollSend(state.requestId);
       }
     } else if (msg.type === "receipt") {
       if (state.stage !== "committing" && state.stage !== "unknown" &&
@@ -1077,20 +1105,12 @@ export class Client {
         this.setSend({ ...state, stage: "sent", messageId: msg.message.id });
       } else if (msg.outcome === "refused") {
         this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });
-      } else if (state.lookups >= 10) {
+      } else if (msg.code === "outcome_unknown") {
         this.setSend({ ...state, stage: "unknown" });
-      } else {
-        this.setSend({ ...state, lookups: state.lookups + 1 });
-        const ws = this.ws;
-        window.setTimeout(() => {
-          const current = this.outgoing.get(state.requestId);
-          if (this.ws === ws && current && this.sendTargetCurrent(current) &&
-              (current.stage === "committing" || current.stage === "unknown")) this.lookUpSend(state.requestId);
-        }, 2000);
       }
     } else if (state.stage === "preparing") {
       this.setSend({ ...state, stage: "refused", code: msg.code });
-    } else if (state.stage === "committing") {
+    } else if (state.stage === "committing" && msg.code === "not_found") {
       this.setSend({ ...state, stage: "unknown" });
     }
     this.emit("data");
@@ -1098,9 +1118,9 @@ export class Client {
   }
 
   private closeSends(): void {
+    this.stopSendPolls();
     for (const state of this.outgoing.values()) {
-      if (state.stage === "committing") this.setSend({ ...state, stage: "unknown" });
-      else if (state.stage === "preparing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });
+      if (state.stage === "preparing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });
     }
     this.sendById.clear();
   }

@@ -1144,6 +1144,12 @@ fn stored(
     }
     if let Some(code) = &item.code {
         body["code"] = json!(code);
+    } else if matches!(request, StoredCommandRequest::Send(_)) {
+        match item.state {
+            Phase::Reserved | Phase::Submitting => body["code"] = json!("pending"),
+            Phase::EffectUnknown => body["code"] = json!("outcome_unknown"),
+            _ => {}
+        }
     }
     if let Some(executor) = &item.executor_json {
         if let Ok(mut value) = serde_json::from_str::<Value>(executor) {

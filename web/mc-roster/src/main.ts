@@ -107,7 +107,11 @@ class MissionControlClient {
     { key: string; requestId: string; choice: "approve" | "deny"; phase: "prepare" | "commit" }
   >();
   /** Browser sends by conversation, and the frames and requests that belong to them. */
-  private readonly sends = new Map<string, SendView & { requestId: string; lookups: number }>();
+  private readonly sends = new Map<string, SendView & {
+    requestId: string; committed: boolean; stateEpoch: string; incarnation: number;
+  }>();
+  private readonly sendPolls = new Map<string, number>();
+  private sendPrincipal?: string;
   private readonly pendingSends = new Map<number, string>();
   private readonly sendByRequest = new Map<string, string>();
   private readonly pendingByRequestId = new Map<
@@ -362,7 +366,10 @@ class MissionControlClient {
         else this.store.exactReplies.delete(exactReplyKey(node, messageId, seq));
         this.renderNow();
       },
-      sendState: (agent) => this.sends.get(sendKey(agent.node, agent.id)),
+      sendState: (agent) => {
+        const key = sendKey(agent.node, agent.id);
+        return this.sendTargetCurrent(key) ? this.sends.get(key) : undefined;
+      },
       onSend: (agent, text) => this.sendMessage(agent, text),
     });
     const harness = this.liveRoot.querySelector<HTMLElement>("[data-harness-scroll]");
@@ -628,6 +635,7 @@ class MissionControlClient {
   /** Forget grant-scoped content and abandon every in-flight read, so nothing read under the old grant renders. */
   private dropGrantScoped(): void {
     this.store.clearGrantScoped();
+    this.clearSends();
     this.textHalted = true;
     this.pendingMessageBodies.clear();
     this.pendingLegacyText.clear();
@@ -919,7 +927,9 @@ class MissionControlClient {
     if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("send")) return;
     const key = sendKey(agent.node, agent.id);
     const activity = agent.entry.activity;
-    if (!activity || this.sends.get(key)?.stage === "sending") return;
+    const prior = this.sendTargetCurrent(key) ? this.sends.get(key) : undefined;
+    if (!activity || prior?.stage === "sending" ||
+        (prior?.stage === "unknown" && prior.text === text)) return;
     const requestId = this.randomRequestId();
     const id = this.nextId++;
     const frame = {
@@ -928,68 +938,112 @@ class MissionControlClient {
       target: { node: agent.node, endpoint: agent.id, state_epoch: activity.state_epoch, incarnation: activity.incarnation },
       params: { text },
     };
+    const state = { text, requestId, committed: false, stateEpoch: activity.state_epoch, incarnation: activity.incarnation };
     if (utf8ByteLength(JSON.stringify(frame)) > this.maxClientMessageBytes) {
-      this.sends.set(key, { stage: "refused", code: "message_too_large", text, requestId, lookups: 0 });
+      this.sends.set(key, { ...state, stage: "refused", code: "message_too_large" });
     } else {
-      this.pendingSends.set(id, key);
+      this.pendingSends.set(id, requestId);
       this.sendByRequest.set(requestId, key);
-      this.sends.set(key, { stage: "sending", text, requestId, lookups: 0 });
+      this.sends.set(key, { ...state, stage: "sending" });
       this.sendJson(frame);
     }
     this.renderNow();
   }
 
-  private receiveSend(msg: ServerMessage): boolean {
-    if (msg.type === "prepared" && msg.re !== undefined && this.pendingSends.has(msg.re)) {
-      const key = this.pendingSends.get(msg.re)!;
-      this.pendingSends.delete(msg.re);
+  private sendTargetCurrent(key: string): boolean {
+    const state = this.sends.get(key);
+    const [node, endpoint] = key.split("\u0000");
+    const view = this.store.nodes.get(node);
+    const activity = view?.endpoints.find((entry) => entry.descriptor.id === endpoint)?.activity;
+    return !!state && !view?.history_hidden && activity?.state_epoch === state.stateEpoch &&
+      activity.incarnation === state.incarnation;
+  }
+
+  private stopSendPolls(): void {
+    for (const timer of this.sendPolls.values()) window.clearTimeout(timer);
+    this.sendPolls.clear();
+  }
+
+  private clearSends(): void {
+    this.stopSendPolls();
+    this.sends.clear();
+    this.sendByRequest.clear();
+    this.pendingSends.clear();
+  }
+
+  private lookupSend(requestId: string): void {
+    for (const [id, request] of this.pendingSends) {
+      if (request === requestId) this.pendingSends.delete(id);
+    }
+    const id = this.nextId++;
+    this.pendingSends.set(id, requestId);
+    this.sendJson({ v: 1, type: "lookup", id, request_id: requestId });
+  }
+
+  private pollSend(key: string, requestId: string, delay = 2_000): void {
+    const ws = this.ws;
+    if (this.sendPolls.has(requestId) || !this.store.wsOpen) return;
+    this.sendPolls.set(requestId, window.setTimeout(() => {
+      this.sendPolls.delete(requestId);
       const state = this.sends.get(key);
-      if (!state || state.requestId !== msg.request_id) return true;
-      const [node, endpoint] = key.split("\u0000");
-      if (msg.presentation.verb !== "send" || msg.presentation.node !== node || msg.presentation.endpoint !== endpoint ||
-          msg.presentation.params[0]?.value !== state.text) {
+      if (this.ws === ws && state?.requestId === requestId && state.stage === "sending" &&
+          state.committed && this.sendTargetCurrent(key)) {
+        this.lookupSend(requestId);
+        this.pollSend(key, requestId, Math.min(30_000, delay * 2));
+      }
+    }, delay));
+  }
+
+  private reconcileSends(): void {
+    if (!this.store.capabilities.includes("send")) return;
+    for (const [key, state] of this.sends) {
+      if (state.stage === "sending" && state.committed && this.sendTargetCurrent(key)) {
+        this.lookupSend(state.requestId);
+        this.pollSend(key, state.requestId);
+      }
+    }
+  }
+
+  private receiveSend(msg: ServerMessage): boolean {
+    const correlated = "re" in msg && msg.re !== undefined ? this.pendingSends.get(msg.re) : undefined;
+    const request = msg.type === "receipt" ? msg.request_id : correlated;
+    const key = request === undefined ? undefined : this.sendByRequest.get(request);
+    const state = key === undefined ? undefined : this.sends.get(key);
+    if (!key || !state || state.requestId !== request ||
+        (correlated !== undefined && correlated !== request)) return false;
+    if (msg.type !== "prepared" && msg.type !== "receipt" && msg.type !== "error") return false;
+    if (msg.re !== undefined) this.pendingSends.delete(msg.re);
+    if (state.stage !== "sending" || !this.sendTargetCurrent(key)) return true;
+    const [node, endpoint] = key.split("\u0000");
+
+    if (msg.type === "prepared") {
+      if (state.committed || state.requestId !== msg.request_id) return true;
+      const p = msg.presentation;
+      if (p.verb !== "send" || p.node !== node || p.endpoint !== endpoint || p.state_epoch !== state.stateEpoch ||
+          p.incarnation !== state.incarnation || p.params[0]?.value !== state.text) {
         this.sends.set(key, { ...state, stage: "refused", code: "prepared_mismatch" });
       } else {
         const commit = this.nextId++;
-        this.pendingSends.set(commit, key);
+        this.pendingSends.set(commit, state.requestId);
+        this.sends.set(key, { ...state, committed: true });
         this.sendJson({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
+        this.pollSend(key, state.requestId);
       }
-      this.renderNow();
-      return true;
-    }
-    if (msg.type === "receipt") {
-      const key = this.sendByRequest.get(msg.request_id);
-      const state = key ? this.sends.get(key) : undefined;
-      if (!key || !state || state.requestId !== msg.request_id) return false;
-      if (msg.re !== undefined) this.pendingSends.delete(msg.re);
-      if (msg.outcome === "admitted") {
-        this.sends.set(key, { ...state, stage: "admitted", messageId: msg.message?.id });
+    } else if (msg.type === "receipt") {
+      if (msg.outcome === "admitted" && state.committed && msg.message?.id && msg.message.address === endpoint) {
+        this.sends.set(key, { ...state, stage: "admitted", messageId: msg.message.id });
       } else if (msg.outcome === "refused") {
         this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
-      } else if (state.lookups >= 10) {
+      } else if (state.committed && msg.code === "outcome_unknown") {
         this.sends.set(key, { ...state, stage: "unknown" });
-      } else {
-        // In flight: the settled receipt is pushed; a lookup covers a push this connection missed.
-        this.sends.set(key, { ...state, lookups: state.lookups + 1 });
-        window.setTimeout(() => {
-          if (this.sends.get(key)?.stage !== "sending") return;
-          const lookup = this.nextId++;
-          this.pendingSends.set(lookup, key);
-          this.sendJson({ v: 1, type: "lookup", id: lookup, request_id: msg.request_id });
-        }, 2000);
       }
-      this.renderNow();
-      return true;
+    } else if (!state.committed) {
+      this.sends.set(key, { ...state, stage: "refused", code: msg.code });
+    } else if (msg.code === "not_found") {
+      this.sends.set(key, { ...state, stage: "unknown" });
     }
-    if (msg.type === "error" && msg.re !== undefined && this.pendingSends.has(msg.re)) {
-      const key = this.pendingSends.get(msg.re)!;
-      this.pendingSends.delete(msg.re);
-      const state = this.sends.get(key);
-      if (state?.stage === "sending") this.sends.set(key, { ...state, stage: "refused", code: msg.code });
-      this.renderNow();
-      return true;
-    }
-    return false;
+    this.renderNow();
+    return true;
   }
 
   /** Reads a parked choice's form; the reply is rendered and kept only for this answer. */
@@ -1290,6 +1344,8 @@ class MissionControlClient {
         }
         if (this.receiveHarness(msg)) return;
         if (msg.type === "hello") {
+          if (this.sendPrincipal !== msg.actor.principal || !msg.capabilities.includes("send")) this.clearSends();
+          this.sendPrincipal = msg.actor.principal;
           // The grant is admitted: text may be read under it.
           this.textHalted = false;
           this.paneNodes.clear();
@@ -1438,9 +1494,12 @@ class MissionControlClient {
           this.pendingTranscripts.clear();
           this.textBatch = null;
           this.textReads.clear();
+          this.clearSends();
         }
+        if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") this.reconcileSends();
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.applyPendingRoute();
+          this.reconcileSends();
           this.readmit4401Active = false;
           this.readmit4403Active = false;
           if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) {
@@ -1472,6 +1531,13 @@ class MissionControlClient {
       if (this.ws !== ws) return;
       this.ws = null;
       this.store.wsOpen = false;
+      this.stopSendPolls();
+      this.pendingSends.clear();
+      for (const [key, state] of this.sends) {
+        if (!state.committed && state.stage === "sending") {
+          this.sends.set(key, { ...state, stage: "refused", code: "connection_lost_before_commit" });
+        }
+      }
       this.pane = null;
       this.harnessView = null;
       this.paneNodes.clear();
@@ -1558,6 +1624,7 @@ class MissionControlClient {
       return;
     }
     if (code === 4403) {
+      this.clearSends();
       this.command = null;
       this.pendingLaunch = null;
       this.launchDraft = { team: "", base: "", brief: "" };
@@ -1585,6 +1652,7 @@ class MissionControlClient {
   }
 
   private stopForReauth(): void {
+    this.clearSends();
     this.store.stoppedAuth = true;
     // The shell's synchronizer token belongs to the dead session; offer Sign in only.
     document.querySelector("form[action='/logout']")?.setAttribute("hidden", "");
