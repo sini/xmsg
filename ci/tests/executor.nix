@@ -5,6 +5,34 @@
     let
       lib = pkgs.lib;
       craneLib = inputs.crane.mkLib pkgs;
+      package = inputs.xmsg.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      browserArgs = {
+        pname = "xmsg-ordinary-tests";
+        version = package.version;
+        src = package.src;
+        strictDeps = true;
+        CARGO_PROFILE = "dev";
+      };
+      browserFixture =
+        (craneLib.cargoTest (
+          browserArgs
+          // {
+            pname = "xmsg-executor-browser-fixture";
+            cargoArtifacts = craneLib.buildDepsOnly browserArgs;
+            nativeBuildInputs = [ pkgs.python3 ];
+          }
+        )).overrideAttrs
+          {
+            checkPhase = ''
+              runHook preCheck
+              cargoWithProfile test --locked --lib --no-run --message-format=json > browser.jsonl
+              runHook postCheck
+            '';
+            installPhase = ''
+              mkdir -p "$out/bin"
+              cp "$(python3 ${../checks/lib-test-binary.py} browser.jsonl)" "$out/bin/browser-test"
+            '';
+          };
       src = lib.cleanSourceWith {
         src = ../..;
         filter =
@@ -64,6 +92,7 @@
           }
         )).overrideAttrs
           {
+            __darwinAllowLocalNetworking = true;
             checkPhase = ''
               runHook preCheck
               set -o pipefail
@@ -93,13 +122,21 @@
                 --platform ${
                   if pkgs.stdenv.hostPlatform.isDarwin then "darwin" else "linux"
                 } --output executor-census.json
+              cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked \
+                --lib --no-run --message-format=json > executor-lib.jsonl
+              XMSG_EXECUTOR_LIB_TEST_BIN="$(python3 ${../checks/lib-test-binary.py} executor-lib.jsonl)"
+              export XMSG_EXECUTOR_LIB_TEST_BIN
+              run_captured direct-browser-stop ${browserFixture}/bin/browser-test --ignored \
+                scoped_browser_stop_reaches_the_real_executor_grant
+              grep -F "test result: ok. 1 passed; 0 failed;" direct-browser-stop.log
               cargoWithProfile clippy --manifest-path extensions/executor/Cargo.toml --all-targets --locked -- -D warnings
               cargo fmt --manifest-path extensions/executor/Cargo.toml -- --check
               runHook postCheck
             '';
             installPhase = ''
               mkdir -p "$out"
-              cp executor-list.log executor-list.stderr.log executor-tests.log executor-tests.stderr.log executor-census.json "$out/"
+              cp executor-list.log executor-list.stderr.log executor-tests.log executor-tests.stderr.log \
+                executor-census.json direct-browser-stop.log direct-browser-stop.stderr.log "$out/"
             '';
           };
     };

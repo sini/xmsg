@@ -5,7 +5,11 @@ from pathlib import Path
 import re
 
 
-HELPER_ENTRYPOINTS = {"supervisor::tests::fixture_process_entrypoint", "control::tests::bridge_live_peer_fixture"}
+HELPER_ENTRYPOINTS = {
+    "supervisor::tests::fixture_process_entrypoint",
+    "control::tests::bridge_live_peer_fixture",
+    "remote_principal_tests::scoped_browser_stop_socket_fixture",
+}
 
 # Tests gated with #[cfg(target_os = "linux")] because they exercise Linux /proc
 # process-lineage attestation or /proc start-time/boot_id fencing (fail-closed on darwin).

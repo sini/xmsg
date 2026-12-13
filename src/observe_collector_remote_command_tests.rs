@@ -4484,3 +4484,142 @@ async fn r8_remote_interrupt_and_restart_are_attributed_to_the_committing_owner(
         .collect();
     assert_eq!(fixture.node_effect_rows(), expected);
 }
+
+#[tokio::test]
+#[ignore = "run by executor-contracts with the standalone executor fixture"]
+async fn scoped_browser_stop_reaches_the_real_executor_grant() {
+    let directory = private_tempdir();
+    let socket_directory = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(
+        socket_directory.path(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let socket_directory_path = socket_directory.path().canonicalize().unwrap();
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let forward =
+        ForwardingFixture::start(&directory, &["observe", "executor_observe", "execute"]).await;
+    let node = &forward.node;
+    let granted = format!("remote:{}/{}#delegate", forward.peer, oidc.issuer());
+    let fixture_binary = std::env::var_os("XMSG_EXECUTOR_LIB_TEST_BIN").unwrap();
+    let mut executor = tokio::process::Command::new(fixture_binary)
+        .args([
+            "--ignored",
+            "--exact",
+            "remote_principal_tests::scoped_browser_stop_socket_fixture",
+            "--nocapture",
+        ])
+        .env("XMSG_STOP_FIXTURE_DIR", &socket_directory_path)
+        .env("XMSG_STOP_FIXTURE_PRINCIPAL", granted)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(LIMIT, async {
+        while !socket_directory.path().join("ready").exists() {
+            assert!(
+                executor.try_wait().unwrap().is_none(),
+                "executor fixture failed before listening"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("executor fixture did not listen");
+    crate::executor_forward::install(
+        &forward.fed.db,
+        crate::executor_forward::Config {
+            approval: None,
+            socket: socket_directory_path.join("life.sock"),
+            read_retention_secs: crate::executor_forward::DEFAULT_READ_RETENTION_SECS,
+            effect_retention_secs: crate::executor_forward::DEFAULT_EFFECT_RETENTION_SECS,
+        },
+    );
+    let mut settings = crate::mission_control::tests::config_with_fixture_grants(
+        &oidc.issuer(),
+        json!([
+            {"name":"delegate","match":{"subject":{"iss":oidc.issuer(),"sub":"delegate"}},
+             "preset":"operator","scope":[{"kind":"node","node":node}],"expires_at":"never"},
+            {"name":"no-stop-grant","match":{"subject":{"iss":oidc.issuer(),"sub":"no-stop-grant"}},
+             "preset":"operator","scope":[{"kind":"node","node":node}],"expires_at":"never"}
+        ]),
+    );
+    settings.remote_executors = vec![serde_json::from_value(json!({
+        "node":node,"observe":true,"commands":["stop"],
+        "actor":{"iss":POLL_ISSUER,"sub":POLL_SUBJECT}
+    }))
+    .unwrap()];
+    let (issuer, authority, _) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        settings,
+        node,
+        OWNER_SUBJECT,
+    )
+    .await;
+    issuer.set_remote_executor_client(forward.net.clone());
+    let mut view =
+        serde_json::from_value::<crate::mission_control::executor_wire::ExecutorView>(json!({
+            "node":node,"delivery":"delayed","observed_at":chrono::Utc::now().timestamp_millis(),
+            "available":{"state":"ok"},"truncated":false,"sessions":[],"templates":[]
+        }))
+        .unwrap();
+    view.sessions.push(serde_json::from_value(json!({
+        "backend":"headless","session_id":"session-1","generation":1,"team_id":"team",
+        "harness":"claude","repo_identity":"repo","base_revision":"b".repeat(40),
+        "state":"working","attention":{"state":"working","stop_reason":null,"not_supported":[],"refused_permissions":0},
+        "ready":false,"address":null,"observed_at":chrono::Utc::now().timestamp_millis()
+    })).unwrap());
+    issuer.observe_executor(&mut view);
+    let browser_server = Fixture::command_fixture(issuer.clone()).await;
+    for (index, subject, outcome) in [(0, "delegate", "admitted"), (1, "no-stop-grant", "refused")]
+    {
+        let actor = authority
+            .login_with_grants(
+                &crate::enroll_ca::VerifiedClaims {
+                    provider: oidc.issuer(),
+                    iss: oidc.issuer(),
+                    sub: subject.into(),
+                    email: None,
+                    email_verified: false,
+                    hd: None,
+                    groups: vec![],
+                    preferred_username: None,
+                },
+                &oidc.issuer(),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        let mut ws = browser(&browser_server, &actor.handle, true).await;
+        let id = format!("{:032x}", 9001 + index);
+        let prepared = exchange(&mut ws, 2, json!({
+            "v":1,"type":"prepare","request_id":id,"requested_at":chrono::Utc::now().timestamp_millis(),
+            "verb":"stop","target":{"node":node,"selector":{"kind":"execution","session_id":"session-1","generation":1}},
+            "params":{}
+        })).await;
+        assert_eq!(prepared["type"], "prepared", "{prepared}");
+        exchange(&mut ws, 3, json!({
+            "v":1,"type":"commit","request_id":id,"intent":prepared["intent"],"digest":prepared["digest"]
+        })).await;
+        let audit = settled(&authority, &id).await;
+        let receipt = exchange(&mut ws, 4, json!({"v":1,"type":"lookup","request_id":id})).await;
+        assert_eq!(audit.outcome.as_deref(), Some(outcome), "{receipt}");
+        assert_eq!(receipt["outcome"], outcome, "{receipt}");
+        if outcome == "refused" {
+            assert_eq!(receipt["executor"]["code"], "grant_denied", "{receipt}");
+        } else {
+            assert_eq!(
+                receipt["executor"]["receipt"]["admission"]["state"],
+                "durable"
+            );
+        }
+    }
+    assert!(tokio::time::timeout(LIMIT, executor.wait())
+        .await
+        .unwrap()
+        .unwrap()
+        .success());
+}

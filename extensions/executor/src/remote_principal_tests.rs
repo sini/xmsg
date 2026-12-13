@@ -893,3 +893,63 @@ fn remote_interrupt_and_replace_are_fresh_replayable_remote_effects() {
         assert_eq!(old["code"], "deadline_expired", "{verb}: {old}");
     }
 }
+
+#[test]
+#[ignore = "test-only subprocess fixture entrypoint"]
+fn scoped_browser_stop_socket_fixture() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let directory = std::path::PathBuf::from(std::env::var_os("XMSG_STOP_FIXTURE_DIR").unwrap());
+    let granted = std::env::var("XMSG_STOP_FIXTURE_PRINCIPAL").unwrap();
+    let fixture = base();
+    let config = configuration(
+        &fixture,
+        true,
+        vec![grant(
+            &granted,
+            Verb::Stop,
+            GrantTarget::Session {
+                session_id: "session-1".into(),
+                generation: 1,
+            },
+        )],
+    );
+    let executor = ControlService::open_owner_trust(
+        &config.paths.journal,
+        xmsg::client::current_uid(),
+        config.control.clone(),
+        crate::auth::ProvisionedCredentials::from_bytes(OWNER_PROOF, APPROVAL_PROOF).unwrap(),
+    )
+    .unwrap()
+    .with_runtime_configuration(config)
+    .unwrap();
+    assert_eq!(
+        state(&as_owner(&executor, dispatch_request("seed-dispatch"))),
+        "allowed"
+    );
+    let socket = directory.join("life.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(directory.join("ready"), b"ready").unwrap();
+    for _ in 0..2 {
+        let (stream, _) = listener.accept().unwrap();
+        executor.handle_lifecycle_connection(stream).unwrap();
+    }
+
+    let journal = executor.journal.lock().unwrap();
+    let stops: Vec<String> = journal
+        .db
+        .prepare("SELECT principal FROM admissions WHERE verb='\"stop\"'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(stops, [granted]);
+    let effects: i64 = journal
+        .db
+        .query_row("SELECT count(*) FROM execution_effects", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(effects, 0);
+}

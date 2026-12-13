@@ -3836,6 +3836,90 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_browser_unsafe_dispatch_is_refused_at_remote_commit() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::super::tests::config(&oidc.issuer());
+        config.grants = serde_json::from_value(json!([
+            {"name":"unsafe-local-operator","match":{"subject":{"iss":oidc.issuer(),"sub":"operator"}},
+             "permissions":["operate","launch_unsafe"],
+             "scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"}
+        ])).unwrap();
+        let (mut issuer, authority, _) = super::super::tests::remote_command_fixture(
+            &oidc,
+            &directory,
+            config,
+            "fixture.node",
+            "fixture-owner",
+        )
+        .await;
+        let operator = authority
+            .login_with_grants(
+                &crate::enroll_ca::VerifiedClaims {
+                    provider: oidc.issuer(),
+                    iss: oidc.issuer(),
+                    sub: "operator".into(),
+                    email: None,
+                    email_verified: false,
+                    hd: None,
+                    groups: vec![],
+                    preferred_username: None,
+                },
+                &oidc.issuer(),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap()
+            .record;
+        assert!(operator
+            .grants
+            .has_permission(super::super::authority::Permission::LaunchUnsafe));
+
+        // Prepare against a local executor, then make the same node and template remote
+        // before commit. The stored intent still names the attested unsafe template.
+        Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: directory.path().join("unused.sock"),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5_000,
+            approval_socket: None,
+            approval_credential_file: None,
+        }));
+        let mut view = attested_view();
+        view.templates[0].profile_mode = "unsafe".into();
+        issuer.observe_executor(&mut view);
+        let local_intent =
+            prepare(&issuer, &operator, "ws", executor_dispatch(771, now_ms())).unwrap();
+        assert_eq!(
+            local_intent.body["type"], "prepared",
+            "{}",
+            local_intent.body
+        );
+
+        let remote: RemoteExecutorConfig = serde_json::from_value(json!({
+            "node":"fixture.node","observe":true,"commands":["dispatch"],
+            "actor":{"iss":"https://poll.fixture","sub":"poller"}
+        }))
+        .unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands =
+            Commands::configured(None).with_remotes(&[remote]);
+        issuer.observe_executor(&mut view);
+        let declined = prepare(&issuer, &operator, "ws", executor_dispatch(772, now_ms())).unwrap();
+        assert_eq!(
+            declined.body["code"], "launch_unsafe_required",
+            "{}",
+            declined.body
+        );
+        assert_eq!(
+            commit(&issuer, &operator, "ws", &local_intent).err(),
+            Some(Refusal::NOT_FOUND)
+        );
+    }
+
+    #[tokio::test]
     async fn remote_approval_review_and_decision_require_the_owner_browser() {
         use super::super::authority::Permission;
 

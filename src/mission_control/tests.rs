@@ -4,6 +4,12 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use tempfile::TempDir;
 
+pub(crate) fn config_with_fixture_grants(issuer: &str, grants: serde_json::Value) -> Config {
+    let mut settings = config(issuer);
+    settings.grants = serde_json::from_value(grants).unwrap();
+    settings
+}
+
 pub(crate) fn config(issuer: &str) -> Config {
     serde_json::from_value(json!({
         "public_origin": "https://collector.example",

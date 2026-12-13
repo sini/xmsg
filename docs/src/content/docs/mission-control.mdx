@@ -776,7 +776,9 @@ default to off. Enable an observed direct node with
 entry. The node must grant the collector peer `execute`, and the executor
 must grant the verified actor permission to dispatch the template or stop the
 execution. The collector forwards the actor's verified issuer and subject, including
-for scoped operators. [Configure direct executor access](/operations/fleet-observer/#observe-remote-executor-sessions).
+for scoped operators. The collector refuses unsafe remote dispatch at
+submission for scoped operators, even with `launch_unsafe`.
+[Configure direct executor access](/operations/fleet-observer/#observe-remote-executor-sessions).
 
 The same review and confirmation flow applies. Every attempt keeps its
 original timestamp and is audited. During the connection phase, the receipt

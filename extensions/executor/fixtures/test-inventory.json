@@ -518,6 +518,7 @@
   "remote_principal_tests::remote_stop_checks_the_revoked_record_before_touching_the_execution",
   "remote_principal_tests::remote_with_caller_context_or_without_owner_trust_is_refused",
   "remote_principal_tests::revoking_the_remote_record_refuses_remote_admission_and_recheck_only",
+  "remote_principal_tests::scoped_browser_stop_socket_fixture",
   "remote_principal_tests::the_shared_remote_envelope_runs_as_its_remote_principal",
   "resume_reconnect_and_new_generation_load_are_explicitly_different",
   "runtime_config::tests::a_runtime_root_too_long_for_its_sockets_is_refused_at_read",
