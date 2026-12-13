@@ -3331,11 +3331,11 @@ def cell_phone_portrait(run):
         toggle.click()
         expect(page.locator("nav.mc-picker")).not_to_be_visible()
 
-        # Transcript tabs fit and switch without horizontal scroll.
-        page.get_by_role("tab", name="Harness transcript (separate source, read-only)").click()
-        expect(page.locator("[data-transcript-pane]")).to_be_visible(timeout=8000)
+        # Source buttons fit and switch without horizontal scroll.
+        page.get_by_role("button", name="Harness transcript", exact=True).click()
+        expect(page.locator("[data-transcript-label]")).to_be_visible(timeout=8000)
         _assert_no_horizontal_scroll(page)
-        page.get_by_role("tab", name="xmsg conversation").click()
+        page.get_by_role("button", name="Both sources", exact=True).click()
 
         # Approve/Deny, Send, and Stop review/confirm controls meet 44px thumb-target height and sit within viewport width.
         for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-send]", "[data-stop-session] .mc-btn"):
@@ -3363,6 +3363,7 @@ def cell_phone_landscape(run):
         _assert_no_horizontal_scroll(page)
         expect(page.locator("nav.mc-picker")).not_to_be_visible()
         expect(page.locator("[data-drawer-toggle]")).to_be_visible()
+        expect(page.get_by_role("button", name="Harness transcript", exact=True)).to_be_visible()
         for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-draft]", "[data-send]"):
             box = page.locator(sel).bounding_box()
             assert box and box["y"] >= 0 and box["y"] + box["height"] <= 391, (sel, box)

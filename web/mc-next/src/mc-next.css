@@ -133,20 +133,24 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
   .mc-source { min-height: 2.75rem; padding: 0.35rem 0.75rem; }
   .mc-reply { margin-left: 0.75rem; }
   .mc-requests { max-height: 35dvh; overflow-y: auto; padding: 0.4rem 0.75rem; }
-  .mc-req-actions .mc-btn, .mc-send .mc-btn, [data-stop-session] .mc-btn { min-height: 2.75rem; min-width: 4.5rem; }
-  [data-stop-session] [role="group"] { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+  .mc-req-actions .mc-btn, .mc-send .mc-btn, [data-stop-session] .mc-btn, [data-interrupt-turn] .mc-btn { min-height: 2.75rem; min-width: 4.5rem; }
+  [data-stop-session] [role="group"], [data-interrupt-turn] [role="group"] { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
   .mc-composer { padding: 0.4rem 0.75rem; }
 }
 @media (max-height: 30rem) {
   .mc-bar { padding: 0.25rem 0.75rem; gap: 0.4rem; flex-wrap: nowrap; overflow-x: auto; }
   .mc-bar h1 { font-size: 0.9rem; white-space: nowrap; }
   .mc-bar .mc-btn, .mc-conn { white-space: nowrap; }
-  .mc-conv-head { padding: 0.3rem 0.75rem 0.25rem; }
+  .mc-conv-head { padding: 0.25rem 0.75rem; }
   .mc-conv-head h2 { font-size: 1rem; }
-  .mc-conv-meta, .mc-coverage, .mc-composer .mc-note:last-child { display: none; }
-  .mc-requests { max-height: 26dvh; padding: 0.25rem 0.75rem; }
-  .mc-composer { padding: 0.3rem 0.75rem; }
-  .mc-composer textarea { max-height: 2.5rem; }
+  .mc-conv-meta, .mc-coverage, .mc-composer .mc-note:last-child,
+  [data-stop-session] .mc-muted, [data-interrupt-turn] .mc-muted { display: none; }
+  [data-stop-session], [data-interrupt-turn] { display: inline-flex; align-items: center; gap: 0.35rem; margin: 0.15rem 0.4rem 0.15rem 0; }
+  .mc-filters { margin-top: 0.2rem; }
+  .mc-requests { max-height: 32dvh; padding: 0.25rem 0.75rem; }
+  .mc-req { padding: 0.35rem 0.6rem; margin-bottom: 0.25rem; }
+  .mc-composer { padding: 0.25rem 0.75rem; }
+  .mc-composer textarea { max-height: 2.4rem; }
 }
 
 [data-transcript-pane] { overflow-anchor: none; }
