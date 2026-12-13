@@ -597,15 +597,18 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
         "XH1-D1: root PreToolUse without spoofed as_agent must omit updatedInput: {v2b}"
     );
 
-    // 3. Malformed stdin -> exit 2 and no `updatedInput`.
+    // 3. Unparseable stdin -> non-blocking exit 1 and no `updatedInput`.
     let (rc3, out3, _err3) = run_hook_stdin("{malformed json");
-    assert_eq!(rc3, 2, "O1: malformed stdin must exit 2 (got {rc3})");
+    assert_eq!(
+        rc3, 1,
+        "unparseable stdin must exit 1 (non-blocking) (got {rc3})"
+    );
     assert!(
         !out3.contains("updatedInput"),
-        "O1: malformed stdin must not emit updatedInput: {out3}"
+        "malformed stdin must not emit updatedInput: {out3}"
     );
 
-    // 4. PreToolUse missing object `tool_input` -> exit 2 and no `updatedInput`.
+    // 4. PreToolUse missing object `tool_input` -> deliberate refusal exit 2 and no `updatedInput`.
     let (rc4, out4, _err4) = run_hook_stdin(
         &json!({
             "hook_event_name": "PreToolUse",
@@ -615,6 +618,95 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
     );
     assert_eq!(rc4, 2, "O1: missing tool_input must exit 2 (got {rc4})");
     assert!(!out4.contains("updatedInput"));
+}
+
+#[test]
+fn test_claude_hook_non_blocking_exits_for_all_installed_events() {
+    use std::process::{Command, Stdio};
+
+    let run_with_args = |extra_args: &[&str], stdin_payload: &str| -> (i32, String, String) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_xmsg"))
+            .args(["register", "claude", "--hook"])
+            .args(extra_args)
+            .env("XDG_RUNTIME_DIR", "/tmp/xmsg-nonexistent-runtime-dir")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn xmsg register claude --hook");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(stdin_payload.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    };
+
+    // 1. Missing --db-path / endpoint_resolution failure must never block any installed event.
+    let db_args = ["--db-path", "/tmp/xmsg-nonexistent-db-dir/xmsg.db"];
+    for payload in [
+        json!({
+            "hook_event_name": "PreToolUse",
+            "agent_id": "0123456789abcdef0",
+            "tool_name": "mcp__xmsg__send",
+            "tool_input": {"to": "recip", "text": "secret-body"}
+        }),
+        json!({"hook_event_name": "PostToolUse", "tool_name": "Agent", "tool_response": {}}),
+        json!({"hook_event_name": "SubagentStart", "agent_id": "sub-1"}),
+        json!({"hook_event_name": "SubagentStop", "agent_id": "sub-1"}),
+        json!({"hook_event_name": "Stop", "session_id": "sess-1"}),
+        json!({"hook_event_name": "StopFailure", "session_id": "sess-1"}),
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": "sess-1"}),
+    ] {
+        let (rc, out, _err) = run_with_args(&db_args, &payload.to_string());
+        assert_eq!(
+            rc, 0,
+            "missing socket/endpoint must degrade harmlessly for {}: rc={rc}, out={out}",
+            payload["hook_event_name"]
+        );
+    }
+
+    // 2. Real internal/payload errors on observational events must exit 1 (never 2), emit empty
+    //    stdout (no misleading decision), and never leak sensitive payload values in stderr.
+    for payload in [
+        json!({"hook_event_name": "SubagentStart", "secret": "sensitive-token-123"}),
+        json!({"hook_event_name": "SubagentStop", "secret": "sensitive-token-123"}),
+        json!({"hook_event_name": "PostToolUse", "secret": "sensitive-token-123"}),
+        json!({"hook_event_name": "PostToolUse", "tool_name": "Agent", "secret": "sensitive-token-123"}),
+        json!({"hook_event_name": "UnknownFutureEvent", "secret": "sensitive-token-123"}),
+    ] {
+        let (rc, out, err) = run_with_args(&[], &payload.to_string());
+        assert_eq!(
+            rc, 1,
+            "observational/payload error must exit 1 (non-blocking) for {}: rc={rc}, stderr={err}",
+            payload["hook_event_name"]
+        );
+        assert!(out.is_empty(), "error path must emit empty stdout: {out:?}");
+        assert!(
+            !err.contains("sensitive-token-123"),
+            "stderr must not echo sensitive payload: {err:?}"
+        );
+    }
+
+    // 3. Deliberate PreToolUse identity-check refusal still exits 2.
+    let (rc_refuse, out_refuse, _err_refuse) = run_with_args(
+        &[],
+        &json!({
+            "hook_event_name": "PreToolUse",
+            "agent_id": 12345
+        })
+        .to_string(),
+    );
+    assert_eq!(
+        rc_refuse, 2,
+        "deliberate PreToolUse identity refusal must exit 2"
+    );
+    assert!(out_refuse.is_empty());
 }
 
 // =============================================================================

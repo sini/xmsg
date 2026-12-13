@@ -112,6 +112,13 @@ events to `agent.sock`. Thus each subagent gets a delegated sub-address (`<P>/<n
   checked and attested the hook's process, so a quick hook exit cannot drop the frame. A daemon
   that never replies costs at most 500 ms; the hook then exits normally.
 
+- **Hook failure semantics:** Observational hooks (`SubagentStart`, `SubagentStop`, `PostToolUse`,
+  `Stop`, `StopFailure`, and `UserPromptSubmit`) never return exit code `2` (which Claude Code
+  treats as blocking). A missing or unreachable `agent.sock` degrades harmlessly with exit `0`,
+  while malformed or incomplete payloads exit `1` (non-blocking diagnostic on stderr) with empty
+  stdout. Only `PreToolUse` identity-check failures (missing `tool_input` or non-string `agent_id`)
+  exit `2` to fail closed on `as_agent` stamping.
+
 ## Manual setup without Home Manager
 
 <Status id="xmsg.claude-install" />

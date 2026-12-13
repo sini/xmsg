@@ -3008,19 +3008,30 @@ pub async fn handle_subagent_frame(
 }
 
 /// Runs `xmsg register claude --hook`: processes a Claude Code hook JSON payload from
-/// `input` (`PreToolUse`, `SubagentStart`, `PostToolUse`, `SubagentStop`).
-/// Returns `Ok(stdout_json)` on success, or `Err(reason)` on any failure (caller exits 2 per E6).
-pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String, String> {
+/// `input` (`PreToolUse`, `SubagentStart`, `PostToolUse`, `SubagentStop`, `Stop`, `StopFailure`,
+/// `UserPromptSubmit`).
+/// Returns `Ok(stdout_json)` on success, or `Err((exit_code, reason))` where `exit_code == 2` is
+/// reserved strictly for deliberate `PreToolUse` identity-check refusals and `exit_code == 1` is a
+/// non-blocking diagnostic for observational hooks and internal/payload errors.
+pub fn run_claude_hook_exit(
+    input: &str,
+    agent_sock: Option<&Path>,
+) -> Result<String, (i32, String)> {
     use serde_json::Value;
-    let val: Value =
-        serde_json::from_str(input).map_err(|e| format!("malformed hook JSON on stdin: {e}"))?;
+    let val: Value = serde_json::from_str(input)
+        .map_err(|e| (1, format!("malformed hook JSON on stdin: {e}")))?;
     let obj = val
         .as_object()
-        .ok_or_else(|| "hook stdin JSON must be an object".to_string())?;
+        .ok_or_else(|| (1, "hook stdin JSON must be an object".to_string()))?;
     let event_name = obj
         .get("hook_event_name")
         .and_then(Value::as_str)
-        .ok_or_else(|| "missing string 'hook_event_name' in hook JSON".to_string())?;
+        .ok_or_else(|| {
+            (
+                1,
+                "missing string 'hook_event_name' in hook JSON".to_string(),
+            )
+        })?;
 
     let resolve_sock = || -> Result<PathBuf, String> {
         match agent_sock {
@@ -3038,15 +3049,24 @@ pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String,
     match event_name {
         "PreToolUse" => {
             // E6: PreToolUse does no socket I/O; it only reads stdin and writes stdout.
+            // Deliberate fail-closed identity-check refusals exit 2 to block spoofed `as_agent`.
             let tool_input = obj
                 .get("tool_input")
                 .and_then(Value::as_object)
-                .ok_or_else(|| "PreToolUse hook input missing 'tool_input' object".to_string())?;
+                .ok_or_else(|| {
+                    (
+                        2,
+                        "PreToolUse hook input missing 'tool_input' object".to_string(),
+                    )
+                })?;
             let agent_id = match obj.get("agent_id") {
                 None | Some(Value::Null) => "",
                 Some(Value::String(s)) => s.trim(),
                 Some(_) => {
-                    return Err("'agent_id' in PreToolUse hook input must be a string".to_string())
+                    return Err((
+                        2,
+                        "'agent_id' in PreToolUse hook input must be a string".to_string(),
+                    ))
                 }
             };
             if !agent_id.is_empty() {
@@ -3087,7 +3107,10 @@ pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String,
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
-                    "SubagentStart hook input missing non-empty 'agent_id'".to_string()
+                    (
+                        1,
+                        "SubagentStart hook input missing non-empty 'agent_id'".to_string(),
+                    )
                 })?;
             let mut frame = serde_json::json!({
                 "action": "subagent",
@@ -3112,14 +3135,17 @@ pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String,
             let tool_name = obj
                 .get("tool_name")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "PostToolUse hook input missing 'tool_name'".to_string())?;
+                .ok_or_else(|| (1, "PostToolUse hook input missing 'tool_name'".to_string()))?;
             match tool_name {
                 "Agent" => {
                     let tool_resp = obj
                         .get("tool_response")
                         .and_then(Value::as_object)
                         .ok_or_else(|| {
-                            "PostToolUse(Agent) missing 'tool_response' object".to_string()
+                            (
+                                1,
+                                "PostToolUse(Agent) missing 'tool_response' object".to_string(),
+                            )
                         })?;
                     let agent_id = tool_resp
                         .get("agentId")
@@ -3191,7 +3217,10 @@ pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String,
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
-                    "SubagentStop hook input missing non-empty 'agent_id'".to_string()
+                    (
+                        1,
+                        "SubagentStop hook input missing non-empty 'agent_id'".to_string(),
+                    )
                 })?;
             let frame = serde_json::json!({
                 "action": "subagent",
@@ -3227,8 +3256,12 @@ pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String,
             }
             Ok("{}".to_string())
         }
-        other => Err(format!("unsupported hook_event_name '{other}'")),
+        other => Err((1, format!("unsupported hook_event_name '{other}'"))),
     }
+}
+
+pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String, String> {
+    run_claude_hook_exit(input, agent_sock).map_err(|(_, msg)| msg)
 }
 
 async fn resolve_codex_mcp_caller_and_drain(

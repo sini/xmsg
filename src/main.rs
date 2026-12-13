@@ -1153,12 +1153,12 @@ fn run_register_claude(args: RegisterClaudeArgs) {
     use std::io::Read;
     if !args.hook {
         eprintln!("xmsg register claude error: --hook is required");
-        std::process::exit(2);
+        std::process::exit(1);
     }
     let mut input = String::new();
     if let Err(e) = std::io::stdin().read_to_string(&mut input) {
         eprintln!("xmsg register claude error: failed to read stdin: {e}");
-        std::process::exit(2);
+        std::process::exit(1);
     }
     let selected = if args.db_path.is_some() {
         match xmsg::install_paths::resolve_client_endpoint(
@@ -1169,20 +1169,20 @@ fn run_register_claude(args: RegisterClaudeArgs) {
         ) {
             Ok(path) => Some(path),
             Err(_) => {
-                eprintln!("xmsg register claude error: endpoint_resolution");
-                std::process::exit(2);
+                eprintln!("xmsg register claude warning: endpoint_resolution");
+                None
             }
         }
     } else {
         args.sock
     };
-    match xmsg::agent::run_claude_hook(&input, selected.as_deref()) {
+    match xmsg::agent::run_claude_hook_exit(&input, selected.as_deref()) {
         Ok(out) => {
             println!("{out}");
         }
-        Err(e) => {
+        Err((code, e)) => {
             eprintln!("xmsg register claude error: {e}");
-            std::process::exit(2);
+            std::process::exit(code);
         }
     }
 }
