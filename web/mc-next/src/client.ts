@@ -87,6 +87,7 @@ export interface SendState {
   requestId: string;
   code?: string;
   messageId?: string;
+  deliveryOutcome?: string;
   lookups: number;
   /** Set once the composer has handled a confirmed send's draft. */
   cleared?: boolean;
@@ -991,11 +992,20 @@ export class Client {
       if (msg.re !== undefined) this.sendById.delete(msg.re);
       if (msg.outcome === "admitted") {
         this.sendByRequest.delete(msg.request_id);
-        this.sends.set(key, { ...state, stage: "sent", messageId: msg.message?.id });
+        this.sends.set(key, {
+          ...state,
+          stage: "sent",
+          messageId: msg.message?.id,
+          deliveryOutcome: msg.message?.outcome,
+        });
       } else if (msg.outcome === "refused") {
         this.sendByRequest.delete(msg.request_id);
         this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
-      } else if (state.lookups >= 10) {
+      } else if (
+        (msg.outcome === "effect_unknown" && msg.code !== "pending" && msg.code !== "outcome_unknown") ||
+        state.lookups >= 10
+      ) {
+        this.sendByRequest.delete(msg.request_id);
         this.sends.set(key, { ...state, stage: "unknown" });
       } else {
         // In flight (or held): the settled receipt is pushed; a lookup covers a push this connection missed.

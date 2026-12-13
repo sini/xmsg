@@ -188,7 +188,11 @@ pub(super) fn executor_binding(
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SendOutcome {
-    Admitted { id: String, address: String },
+    Admitted {
+        id: String,
+        address: String,
+        outcome: String,
+    },
     Refused(&'static str),
     EffectUnknown,
 }
@@ -339,9 +343,16 @@ fn answer(status: Option<u16>, body: &[u8]) -> SendOutcome {
     match status {
         Some(202) => serde_json::from_slice::<crate::client::wire::SendResult>(body).map_or(
             SendOutcome::EffectUnknown,
-            |sent| SendOutcome::Admitted {
-                id: sent.message_id,
-                address: sent.address,
+            |sent| match sent.outcome.as_str() {
+                "delivered" | "queued" | "accepted" => SendOutcome::Admitted {
+                    id: sent.message_id,
+                    address: sent.address,
+                    outcome: sent.outcome,
+                },
+                "delivery_failed" | "gone" | "not_found" | "failed" | "expired" | "denied" => {
+                    SendOutcome::Refused("denied")
+                }
+                _ => SendOutcome::EffectUnknown,
             },
         ),
         Some(409)
@@ -630,8 +641,45 @@ mod tests {
             answer_raw(ok),
             SendOutcome::Admitted {
                 id: "m1".into(),
-                address: "a@n".into()
+                address: "a@n".into(),
+                outcome: "delivered".into(),
             }
+        );
+        assert_eq!(
+            answer(
+                Some(202),
+                br#"{"message_id":"m2","address":"a@n","outcome":"queued"}"#
+            ),
+            SendOutcome::Admitted {
+                id: "m2".into(),
+                address: "a@n".into(),
+                outcome: "queued".into(),
+            }
+        );
+        assert_eq!(
+            answer(
+                Some(202),
+                br#"{"message_id":"m3","address":"a@n","outcome":"accepted"}"#
+            ),
+            SendOutcome::Admitted {
+                id: "m3".into(),
+                address: "a@n".into(),
+                outcome: "accepted".into(),
+            }
+        );
+        assert_eq!(
+            answer(
+                Some(202),
+                br#"{"message_id":"m4","address":"a@n","outcome":"delivery_unknown"}"#
+            ),
+            SendOutcome::EffectUnknown
+        );
+        assert_eq!(
+            answer(
+                Some(202),
+                br#"{"message_id":"m5","address":"a@n","outcome":"delivery_failed"}"#
+            ),
+            SendOutcome::Refused("denied")
         );
         assert_eq!(
             answer_raw(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 2\r\n\r\n{}"),

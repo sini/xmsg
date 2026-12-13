@@ -958,10 +958,18 @@ class MissionControlClient {
       if (!key || !state || state.requestId !== msg.request_id) return false;
       if (msg.re !== undefined) this.pendingSends.delete(msg.re);
       if (msg.outcome === "admitted") {
-        this.sends.set(key, { ...state, stage: "admitted", messageId: msg.message?.id });
+        this.sends.set(key, {
+          ...state,
+          stage: "admitted",
+          messageId: msg.message?.id,
+          deliveryOutcome: msg.message?.outcome,
+        });
       } else if (msg.outcome === "refused") {
         this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
-      } else if (state.lookups >= 10) {
+      } else if (
+        (msg.outcome === "effect_unknown" && msg.code !== "pending" && msg.code !== "outcome_unknown") ||
+        state.lookups >= 10
+      ) {
         this.sends.set(key, { ...state, stage: "unknown" });
       } else {
         // In flight: the settled receipt is pushed; a lookup covers a push this connection missed.
