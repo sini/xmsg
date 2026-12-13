@@ -2814,7 +2814,9 @@ def cell_send_no_capability(run):
         expect(page.locator("[data-draft]")).to_have_value("Synthetic draft with no send grant.")
         expect(send_state(page)).to_have_count(0)
         run.fx.send_cap = True
-        _, other = run.page(conv_hash(BOX, BUILD), context=context)
+        pi_id = f"7a8b9c0d-1111-4000-8000-0000000000p1@{BOX}"
+        _, other = run.page(conv_hash(BOX, pi_id), context=context)
+        run.fx.push({"kind": "endpoint_upserted", "node": BOX, **endpoint(pi_id, BOX, "pi", "pi-session", act("idle", NOW - 20))})
         expect(other.locator("[data-send-blocked='target']")).to_contain_text("no browser send for this session", timeout=8000)
         expect(other.locator("[data-send]")).to_be_disabled()
     finally:
