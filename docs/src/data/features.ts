@@ -114,6 +114,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-12',
 		evidence: [{ path: 'src/observe/harness_live.rs', anchor: 'pub(crate) struct HistoryFence' }],
 	},
+	'mc.session-timeline': {
+		id: 'mc.session-timeline',
+		title: 'Interleaved Mission Control session timeline',
+		owner: 'sini',
+		plannedSince: '2026-12-13',
+		evidence: [{ path: 'tests/mc_next_browser.py', anchor: 'def cell_merged_timeline' }],
+	},
 	'mc.direct-projection-stream': {
 		id: 'mc.direct-projection-stream',
 		title: 'Direct node observation projection streaming',
