@@ -18,6 +18,7 @@ pub(crate) enum Permission {
     ExecutorObserve,
     LiveView,
     Transcript,
+    ObserveTranscript,
     TerminalView,
     TerminalInput,
     Dispatch,
@@ -136,6 +137,16 @@ pub(crate) enum GrantSelector {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct TranscriptTarget {
+    pub node: String,
+    pub endpoint: String,
+    pub origin: String,
+    pub registration: String,
+    pub activity: crate::observe::harness_live::ActivityWitness,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct GrantEntry {
     pub name: String,
     pub selector: GrantSelector,
@@ -145,6 +156,8 @@ pub(crate) struct GrantEntry {
     pub scope: Vec<Scope>,
     pub expires_at: Option<i64>,
     pub legacy_viewer: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcript_targets: Vec<TranscriptTarget>,
 }
 
 impl GrantEntry {
@@ -157,6 +170,7 @@ impl GrantEntry {
             scope: vec![Scope::Fleet],
             expires_at: None,
             legacy_viewer: false,
+            transcript_targets: Vec::new(),
         }
     }
 
@@ -550,6 +564,29 @@ fn parse_entry(
     scope.sort_unstable();
     scope.dedup();
 
+    let transcript_targets: Vec<TranscriptTarget> = raw
+        .remove("transcript_targets")
+        .map_or(Ok(Vec::new()), |value| {
+            serde_json::from_value(value).map_err(|_| error("invalid transcript targets"))
+        })?;
+    if permissions.contains(&Permission::ObserveTranscript) {
+        if !permissions.contains(&Permission::Observe) || !permissions.contains(&Permission::ObserveFull)
+            || scope.len() != transcript_targets.len()
+            || scope.iter().any(|scope| !matches!(scope, Scope::Session { node, endpoint }
+                if transcript_targets.iter().filter(|target| target.node == *node && target.endpoint == *endpoint).count() == 1))
+            || transcript_targets.iter().any(|target|
+                !target.activity.valid()
+                    || !crate::harness_transcript::valid_fingerprint(&target.origin)
+                    || !crate::harness_transcript::valid_fingerprint(&target.registration)
+                    || !target.endpoint.split_once('@').is_some_and(|(session, node)|
+                        node == target.node && crate::claim::is_uuid_shaped(session)))
+        {
+            return Err(error("observe_transcript requires observe, observe_full and one pinned transcript target per exact session scope"));
+        }
+    } else if !transcript_targets.is_empty() {
+        return Err(error("transcript targets require observe_transcript"));
+    }
+
     let expires_at = match raw.remove("expires_at") {
         Some(Value::String(value)) if value == "never" => None,
         Some(Value::Number(value)) => Some(
@@ -575,6 +612,7 @@ fn parse_entry(
         scope,
         expires_at,
         legacy_viewer: false,
+        transcript_targets,
     })
 }
 

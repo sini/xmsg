@@ -1197,7 +1197,10 @@ impl Client {
             .await
         {
             Err(Error::LegacyHarnessTranscript)
-                if query.newest_first && query.cursor.is_none() && query.live_before.is_none() =>
+                if query.newest_first
+                    && query.cursor.is_none()
+                    && query.live_before.is_none()
+                    && query.expected.is_none() =>
             {
                 let mut legacy = query.clone();
                 legacy.newest_first = false;
@@ -1400,6 +1403,19 @@ impl Client {
             answer => answer.map_err(|_| ()),
         };
         Some(poller.view(&request_id, remote_reply(answer), now_ms))
+    }
+
+    pub(crate) fn harness_origin(&self, node: &str) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let source = self
+            .sources
+            .iter()
+            .find(|source| source.node == node && source.supported)?;
+        let peer = source.peer.as_ref()?;
+        let pin = crate::fed::normalize_pin(peer.pin.as_deref()?);
+        let route = self.harness_route(node)?;
+        let bytes = serde_json::to_vec(&(node, route, pin)).ok()?;
+        Some(hex::encode(Sha256::digest(bytes)))
     }
 
     pub(crate) fn harness_route(&self, node: &str) -> Option<String> {

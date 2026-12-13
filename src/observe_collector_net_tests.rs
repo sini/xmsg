@@ -2018,6 +2018,7 @@ async fn harness_tail_negotiates_legacy_only_on_first_page() {
         page: 1,
         newest_first: true,
         live_before: None,
+        expected: None,
         audience: crate::observe_export::Audience::Owner,
     };
     let page = client.harness_transcript(&node, &query).await.unwrap();
