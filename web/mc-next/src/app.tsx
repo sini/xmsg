@@ -616,7 +616,7 @@ class Composer extends Component<ComposerProps> {
         <label for="mc-draft" class="mc-sr">Message to {name}</label>
         <textarea id="mc-draft" data-draft rows={2} placeholder={`Message to ${name}`} defaultValue={place.draft}
           ref={(el) => { this.box = el as HTMLTextAreaElement | null; }}
-          onFocus={(e) => (e.currentTarget as HTMLTextAreaElement).scrollIntoView({ block: "nearest" })}
+          onFocus={(e) => (e.currentTarget as HTMLTextAreaElement).closest("form")?.scrollIntoView({ block: "nearest" })}
           onInput={(e) => { place.draft = (e.currentTarget as HTMLTextAreaElement).value; onPlace(); }} />
         <SendBar client={client} conv={conv} place={place} box={() => this.box} />
       </form>

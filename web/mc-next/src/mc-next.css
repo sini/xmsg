@@ -137,9 +137,15 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
   .mc-composer { padding: 0.4rem 0.75rem; }
 }
 @media (max-height: 30rem) {
-  .mc-bar { padding: 0.3rem 0.75rem; gap: 0.5rem; }
+  .mc-bar { padding: 0.25rem 0.75rem; gap: 0.4rem; flex-wrap: nowrap; overflow-x: auto; }
+  .mc-bar h1 { font-size: 0.9rem; white-space: nowrap; }
+  .mc-bar .mc-btn, .mc-conn { white-space: nowrap; }
+  .mc-conv-head { padding: 0.3rem 0.75rem 0.25rem; }
   .mc-conv-head h2 { font-size: 1rem; }
   .mc-conv-meta, .mc-coverage, .mc-composer .mc-note:last-child { display: none; }
+  .mc-requests { max-height: 26dvh; padding: 0.25rem 0.75rem; }
+  .mc-composer { padding: 0.3rem 0.75rem; }
+  .mc-composer textarea { max-height: 2.5rem; }
 }
 
 [data-transcript-pane] { overflow-anchor: none; }
