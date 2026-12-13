@@ -5283,6 +5283,11 @@ async fn test_routed_list_needs_the_destinations_route_not_the_hubs_grant() {
         ..TRIO
     })
     .await;
+    let first_poll = leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=0&routed_list=1", None).await;
+    assert!(
+        first_poll.is_null(),
+        "expected an empty first poll: {first_poll}"
+    );
     let leaf_address = format!("{ROUTE_LEAF_SESSION}@{}", trio.leaf_node);
     let denied = list_on(&trio.origin, Some(&trio.leaf_node)).await;
     assert_eq!(denied["status"], "ok", "{denied}");
