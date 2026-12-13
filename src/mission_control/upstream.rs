@@ -181,6 +181,9 @@ pub(crate) struct ReadHub {
     snapshot_hold: Mutex<Option<Duration>>,
     #[cfg(test)]
     history_lock_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    pub(super) live_open_lock_probe:
+        Mutex<Option<std::sync::Arc<(std::sync::Barrier, std::sync::Barrier)>>>,
 }
 
 struct ReadState {
@@ -205,6 +208,8 @@ impl ReadHub {
             snapshot_hold: Mutex::new(None),
             #[cfg(test)]
             history_lock_probe: Mutex::new(None),
+            #[cfg(test)]
+            live_open_lock_probe: Mutex::new(None),
             state: Mutex::new(ReadState {
                 hub: Hub::new(ReplayLimits {
                     events: limits.replay_events,
@@ -1281,13 +1286,10 @@ mod tests {
         use super::super::protocol::NodeStatus as WireStatus;
         use std::{
             net::{TcpListener, TcpStream},
-            process::Command,
             sync::{Arc, Barrier},
         };
 
-        const PROBE: &str = "XMSG_READ_LOCK_PROBE";
-        const MARKER: &str = "XMSG_READ_LOCK_MARKER";
-        if let Some(mode) = std::env::var_os(PROBE) {
+        if let Some(mode) = std::env::var_os(LOCK_PROBE_MODE) {
             use std::os::unix::fs::PermissionsExt;
             let directory = tempfile::tempdir().unwrap();
             std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
@@ -1348,7 +1350,7 @@ mod tests {
             );
             let hub_locked = Arc::new(Barrier::new(2));
             let authority_locked = Arc::new(Barrier::new(2));
-            let marker = std::env::var_os(MARKER).unwrap();
+            let marker = std::env::var_os(LOCK_PROBE_MARKER).unwrap();
             *hub.history_lock_probe.lock().unwrap() = Some(Box::new({
                 let hub_locked = hub_locked.clone();
                 let authority_locked = authority_locked.clone();
@@ -1409,45 +1411,165 @@ mod tests {
             return;
         }
 
+        let name = "mission_control::upstream::tests::history_and_live_release_finish_without_reverse_authority_locking";
+        run_lock_probe(name, "normal");
+        run_lock_probe(name, "reverse");
+    }
+
+    const LOCK_PROBE_MODE: &str = "XMSG_READ_LOCK_PROBE";
+    const LOCK_PROBE_MARKER: &str = "XMSG_READ_LOCK_MARKER";
+
+    fn run_lock_probe(name: &str, mode: &str) {
         let directory = tempfile::tempdir().unwrap();
-        let this_test = "mission_control::upstream::tests::history_and_live_release_finish_without_reverse_authority_locking";
-        for mode in ["normal", "reverse"] {
-            let marker = directory.path().join(mode);
-            let mut child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", this_test])
-                .env(PROBE, mode)
-                .env(MARKER, &marker)
-                .spawn()
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(15);
-            let mut both_locked = None;
-            loop {
-                if marker.exists() && both_locked.is_none() {
-                    both_locked = Some(Instant::now());
-                }
-                if let Some(status) = child.try_wait().unwrap() {
-                    assert!(
-                        status.success() && mode == "normal" && both_locked.is_some(),
-                        "{mode} probe exited: {status}"
-                    );
-                    break;
-                }
-                if mode == "reverse"
-                    && both_locked.is_some_and(|at| at.elapsed() >= Duration::from_millis(250))
-                {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    child.kill().unwrap();
-                    child.wait().unwrap();
-                    panic!(
-                        "{mode} lock-order probe did not complete or reach the arranged lock order"
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(10));
+        let marker = directory.path().join("both-locked");
+        let log_path = directory.path().join("probe.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env(LOCK_PROBE_MODE, mode)
+            .env(LOCK_PROBE_MARKER, &marker)
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut both_locked = None;
+        loop {
+            if marker.exists() && both_locked.is_none() {
+                both_locked = Some(Instant::now());
             }
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(
+                    status.success() && mode != "reverse" && both_locked.is_some(),
+                    "{mode} probe exited: {status}: {}",
+                    std::fs::read_to_string(&log_path).unwrap_or_default()
+                );
+                break;
+            }
+            if mode == "reverse"
+                && both_locked.is_some_and(|at| at.elapsed() >= Duration::from_millis(250))
+            {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{mode} lock-order probe did not complete or reach the arranged lock order");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn history_and_harness_live_open_finish_with_both_locks_in_use() {
+        let name = "mission_control::upstream::tests::history_and_harness_live_open_finish_with_both_locks_in_use";
+        if std::env::var_os(LOCK_PROBE_MODE).is_none() {
+            run_lock_probe(name, "open");
+            return;
+        }
+
+        use super::super::authority::Scope;
+        use crate::observe::harness_live::Selection;
+        use crate::observe_collector_net::{tests::Fixture as Source, Client};
+        use std::sync::{Arc, Barrier};
+        const SESSION: &str = "33333333-3333-4333-8333-333333333333";
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let source = Source::new().await;
+            let config = source.load().unwrap();
+            let node = config.sources[0].node.clone();
+            let client = Arc::new(Client::new(&config).unwrap());
+            source.set_response("200 OK", "Content-Type: application/x-ndjson\r\n", b"");
+            let oidc = crate::enroll_oidc::signed_fixture::Fixture::new_at(
+                crate::storage::now_epoch_secs(),
+            )
+            .await;
+            let directory = tempfile::tempdir().unwrap();
+            let (issuer, _) = super::super::tests::transport_with_settings(
+                &oidc,
+                &directory,
+                900,
+                None,
+                None,
+                &[&node],
+            )
+            .await;
+            let owner = issuer
+                .authority
+                .login("alice@example.org", &oidc.issuer(), "transport-owner", None)
+                .unwrap();
+            let hub = Arc::new(ReadHub::new(&super::super::limits::ReadLimits::default()).unwrap());
+            hub.seed_nodes_for_test(vec![Node {
+                node: node.clone(),
+                status: Status::Healthy,
+                delivery: Delivery::Live,
+                last_success_at: Some(1000),
+                last_source_at: Some(1000),
+                via_hub: None,
+                history_hidden: false,
+                last_activity_at: None,
+                activity_authority: None,
+                endpoints: vec![serde_json::from_value(serde_json::json!({
+                    "descriptor":{"id":format!("{SESSION}@{node}"),"node":node,
+                        "kind":"instance","harness":"codex","state":"registered"},
+                    "activity":{"state_epoch":"a".repeat(32),"incarnation":1,"revision":1,
+                        "state":"idle","changed_at":1000,"fresh_at":1000},
+                    "activity_stale":false,
+                }))
+                .unwrap()],
+                endpoints_truncated: false,
+                exchanges: vec![],
+                source_gaps: vec![],
+            }]);
+            hub.set_harness_transcript_client(client);
+            let barriers = Arc::new((Barrier::new(2), Barrier::new(2)));
+            *hub.live_open_lock_probe.lock().unwrap() = Some(barriers.clone());
+            *hub.history_lock_probe.lock().unwrap() = Some(Box::new({
+                let barriers = barriers.clone();
+                move || {
+                    barriers.1.wait();
+                    std::fs::write(
+                        std::env::var_os(LOCK_PROBE_MARKER).unwrap(),
+                        b"both locks held",
+                    )
+                    .unwrap();
+                }
+            }));
+            let masks = issuer.authority.masked_nodes().unwrap();
+            let history = std::thread::spawn({
+                let hub = hub.clone();
+                move || {
+                    barriers.0.wait();
+                    hub.history_page(&[Scope::Fleet], &Scope::Fleet, None, 1, &masks)
+                        .unwrap();
+                }
+            });
+            let selection = Selection {
+                session: SESSION.into(),
+                checkpoint: None,
+            };
+            let opened = super::super::harness_transcript::open_live(
+                &issuer,
+                &hub,
+                &owner.record,
+                node,
+                selection,
+            )
+            .await;
+            history.join().unwrap();
+            assert!(opened.is_ok(), "live open failed: {:?}", opened.err());
+            assert!(issuer
+                .authority
+                .audit_records()
+                .unwrap()
+                .iter()
+                .any(|row| row.action == "harness_live_open"));
+        });
     }
 }
