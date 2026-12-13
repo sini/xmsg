@@ -244,8 +244,11 @@ pub fn runtime_snapshot_activity(db: &Arc<Mutex<Connection>>) -> SnapshotActivit
         })
 }
 
-pub const UNVERIFIED_ACTIVITY_HINT_TEXT: &str = "activity received, status unverified";
-pub const UNVERIFIED_ACTIVITY_HINT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// INTERNAL-ONLY: ephemeral hint text recorded for over-cap Claude hooks on an unambiguous live
+/// registration. Has no UI or external consumer yet.
+pub const INTERNAL_UNVERIFIED_ACTIVITY_HINT_TEXT: &str = "activity received, status unverified";
+pub const INTERNAL_UNVERIFIED_ACTIVITY_HINT_TTL: std::time::Duration =
+    std::time::Duration::from_secs(30);
 
 #[derive(Default)]
 struct UnverifiedHookStatus {
@@ -256,7 +259,8 @@ struct UnverifiedHookStatus {
 static UNVERIFIED_HOOK_STATUS: LazyLock<Mutex<HashMap<usize, UnverifiedHookStatus>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub fn record_unverified_hook_hint(
+/// INTERNAL-ONLY: records an ephemeral unverified-activity hint with no UI or external consumer.
+pub fn record_internal_unverified_hook_hint(
     db: &Arc<Mutex<Connection>>,
     session_id: &str,
     now: std::time::Instant,
@@ -265,13 +269,15 @@ pub fn record_unverified_hook_hint(
     if let Ok(mut map) = UNVERIFIED_HOOK_STATUS.lock() {
         let entry = map.entry(key).or_default();
         entry.hints.retain(|_, exp| *exp > now);
-        entry
-            .hints
-            .insert(session_id.to_owned(), now + UNVERIFIED_ACTIVITY_HINT_TTL);
+        entry.hints.insert(
+            session_id.to_owned(),
+            now + INTERNAL_UNVERIFIED_ACTIVITY_HINT_TTL,
+        );
     }
 }
 
-pub fn unverified_hook_hint(
+/// INTERNAL-ONLY: reads the ephemeral unverified-activity hint (test-only consumer).
+pub fn internal_unverified_hook_hint(
     db: &Arc<Mutex<Connection>>,
     session_id: &str,
     now: std::time::Instant,
@@ -284,7 +290,7 @@ pub fn unverified_hook_hint(
         .hints
         .get(session_id)
         .filter(|exp| **exp > now)
-        .map(|_| UNVERIFIED_ACTIVITY_HINT_TEXT)
+        .map(|_| INTERNAL_UNVERIFIED_ACTIVITY_HINT_TEXT)
 }
 
 pub fn record_unverified_hook_drop(db: &Arc<Mutex<Connection>>) {
