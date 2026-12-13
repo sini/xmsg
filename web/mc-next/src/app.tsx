@@ -1124,33 +1124,47 @@ const FOLDS = new Map<string, Map<string, boolean>>();
 
 type SourceTab = "xmsg" | "transcript";
 
-function StopSession({ client, conv }: { client: Client; conv: Conversation }) {
+function SessionActions({ client, conv }: { client: Client; conv: Conversation }) {
   if (client.viewer) return null;
-  const reason = client.stopUnavailable(conv);
-  const stop = client.stops.get(conv.key);
+  const state = client.sessionActions.get(conv.key);
+  const pendingVerb = state?.target.command.verb;
   return (
-    <div data-stop-session>
-      {stop?.stage === "review" ? (
-        <div role="group" aria-label="Confirm stop" aria-describedby="mc-stop-review">
-          <p id="mc-stop-review">Stop {conv.name} on {conv.host} (execution generation {stop.target.command.target.selector.generation})?
-            This ends the executor session.</p>
-          <button type="button" class="mc-btn" onClick={() => client.confirmStop(conv)}>Confirm stop</button>
-          <button type="button" class="mc-btn" onClick={() => client.cancelStop(conv.key)}>Cancel</button>
-        </div>
-      ) : (
-        <>
-          <button type="button" class="mc-btn" disabled={reason !== null || (stop !== undefined && stop.stage !== "refused")}
-            onClick={() => client.reviewStop(conv)}>Review stop</button>
-        </>
-      )}
-      {reason ? <p class="mc-muted">{reason}</p> : null}
-      <div role="status" aria-live="polite" aria-atomic="true" data-stop-state={stop?.stage}>
-        {stop?.stage === "preparing" ? "Preparing stop for review."
-          : stop?.stage === "committing" ? "Waiting for the stop receipt."
-          : stop?.stage === "admitted" ? "The executor admitted the stop."
-          : stop?.stage === "unknown" ? "The stop may have run. Check executor status."
-          : stop?.stage === "refused" ? `Stop refused (${stop.code}).` : null}
-      </div>
+    <div>
+      {(["stop", "interrupt"] as const).map((verb) => {
+        const action = pendingVerb === verb ? state : undefined;
+        const reason = client.sessionActionUnavailable(conv, verb);
+        const label = verb === "stop" ? "Stop" : "Interrupt";
+        const selector = action?.target.command.target.selector;
+        return (
+          <div key={verb} data-stop-session={verb === "stop" ? "" : undefined}
+            data-interrupt-turn={verb === "interrupt" ? "" : undefined}>
+            {action?.stage === "review" && selector ? (
+              <div role="group" aria-label={`Confirm ${verb}`} aria-describedby={`mc-${verb}-review`}>
+                <p id={`mc-${verb}-review`}>
+                  {label} {conv.name} on {conv.host} (execution generation {selector.generation}
+                  {selector.kind === "turn" ? `, turn ${selector.turn_id}` : ""})?
+                  {verb === "stop" ? " This ends the executor session." : " This requests cancellation of the active turn."}
+                </p>
+                <button type="button" class="mc-btn" onClick={() => client.confirmSessionAction(conv)}>Confirm {verb}</button>
+                <button type="button" class="mc-btn" onClick={() => client.cancelSessionAction(conv.key)}>Cancel</button>
+              </div>
+            ) : (
+              <button type="button" class="mc-btn" disabled={reason !== null || client.sessionActionBusy(conv, verb)}
+                onClick={() => client.reviewSessionAction(conv, verb)}>Review {verb}</button>
+            )}
+            {reason ? <p class="mc-muted">{reason}</p> : null}
+            <div role="status" aria-live="polite" aria-atomic="true"
+              data-stop-state={verb === "stop" ? action?.stage : undefined}
+              data-interrupt-state={verb === "interrupt" ? action?.stage : undefined}>
+              {action?.stage === "preparing" ? `Preparing ${verb} for review.`
+                : action?.stage === "committing" ? `Waiting for the ${verb} receipt.`
+                : action?.stage === "admitted" ? (verb === "interrupt" ? "Cancel requested." : "The executor admitted the stop.")
+                : action?.stage === "unknown" ? `The ${verb} may have run. Check executor status.`
+                : action?.stage === "refused" ? `${label} refused (${action.code}).` : null}
+            </div>
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -1277,7 +1291,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
           <SessionStatus client={client} node={conv.node} id={conv.id} />
         </p>
-        <StopSession client={client} conv={conv} />
+        <SessionActions client={client} conv={conv} />
         <div class="mc-sources" role="tablist" aria-label="Sources" onKeyDown={(e) => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
           e.preventDefault();

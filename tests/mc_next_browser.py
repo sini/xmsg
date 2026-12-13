@@ -583,14 +583,14 @@ class Fixture:
                         **empty, "newest_first": True}
             ws_send_text(conn, json.dumps({"v": 1, "type": "harness_transcript", "re": msg["id"], "node": msg["node"],
                                            "session": msg["session"], "page": page}))
-        elif t == "prepare" and msg.get("verb") == "stop":
+        elif t == "prepare" and msg.get("verb") in ("stop", "interrupt"):
             selector = dict(msg["target"]["selector"])
             if self.decide_mode == "wrong-stop-generation":
                 selector["generation"] += 1
             prepared = {"v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                         "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "b" * 64,
                         "expires_at": NOW_MS + 60000, "presentation": {
-                        "node": msg["target"]["node"], "verb": "stop", "selector": selector, "params": []}}
+                        "node": msg["target"]["node"], "verb": msg["verb"], "selector": selector, "params": []}}
             ws_send_text(conn, json.dumps(prepared))
         elif t == "prepare":
             mode = self.decide_mode
@@ -3112,7 +3112,68 @@ def cell_stop_replaced(run):
         context.close()
 
 
+def offer_interrupt(fx, turn, push=False, backend="headless"):
+    row = exec_row("lead-session", 12, LEAD, binding=bound(LEAD))
+    row["backend"] = backend
+    if turn is not None:
+        row["turn_id"] = turn
+    fx.exec[WS1]["sessions"] = [row]
+    fx.exec[WS1]["commands"] = ["stop", "interrupt"]
+    if push:
+        fx.push_exec(WS1)
+
+
+def cell_interrupt_confirm(run):
+    offer_interrupt(run.fx, "turn-1", backend="tmux")
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        interrupt = page.get_by_role("button", name="Review interrupt")
+        expect(page.locator("[data-interrupt-turn]")).to_contain_text("Terminal-backed session")
+        expect(interrupt).to_be_disabled()
+        assert not frames_of(run.fx, "prepare")
+
+        offer_interrupt(run.fx, "turn-1", push=True)
+        interrupt.click()
+        review = page.get_by_role("group", name="Confirm interrupt")
+        expect(review).to_contain_text("execution generation 12, turn turn-1")
+        prepare = frames_of(run.fx, "prepare")[0]
+        assert prepare["verb"] == "interrupt"
+        assert prepare["target"] == {"node": WS1, "selector": {
+            "kind": "turn", "session_id": "lead-session", "generation": 12, "turn_id": "turn-1"}}
+        assert not frames_of(run.fx, "commit")
+        review.get_by_role("button", name="Confirm interrupt").click()
+        state = page.locator("[data-interrupt-state='admitted']")
+        expect(state).to_contain_text("Cancel requested")
+        expect(state).to_have_attribute("aria-live", "polite")
+        expect(page.get_by_role("button", name="Review stop")).to_be_enabled()
+        offer_interrupt(run.fx, "turn-2", push=True)
+        expect(interrupt).to_be_enabled()
+    finally:
+        context.close()
+
+
+def cell_interrupt_turn_replaced(run):
+    offer_interrupt(run.fx, "turn-1")
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        page.get_by_role("button", name="Review interrupt").click()
+        confirm = page.get_by_role("button", name="Confirm interrupt")
+        expect(confirm).to_be_visible()
+        offer_interrupt(run.fx, None, push=True)
+        region = page.locator("[data-interrupt-turn]")
+        expect(region).to_contain_text("No active turn")
+        offer_interrupt(run.fx, "turn-2", push=True)
+        expect(region).not_to_contain_text("No active turn")
+        confirm.click()
+        expect(page.locator("[data-interrupt-state='refused']")).to_contain_text("target_changed")
+        assert not frames_of(run.fx, "commit")
+    finally:
+        context.close()
+
+
 CELLS = {
+    "interrupt-confirm": cell_interrupt_confirm,
+    "interrupt-turn-replaced": cell_interrupt_turn_replaced,
     "stop-confirm": cell_stop_confirm,
     "stop-unavailable": cell_stop_unavailable,
     "stop-replaced": cell_stop_replaced,
@@ -3214,6 +3275,11 @@ WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-e
                 "send-receipt", "send-draft-survives")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("interrupt-ignore-terminal-backend", "interrupt-confirm", "../../mc-roster/src/commands.ts",
+     '  if (row.backend === "tmux") return "Terminal-backed session: interrupt is not supported.";\n', ""),
+    ("interrupt-ignore-turn-review", "interrupt-turn-replaced", "../../mc-roster/src/commands.ts",
+     '(request.verb !== "interrupt" || selector.turn_id === request.target.selector.turn_id)', "true"),
+
     ("a11y-no-focus-ring", "a11y-keyboard-and-roles", "mc-next.css",
      "  outline: 2px solid var(--accent);", "  outline: none;"),
     ("a11y-tablist-no-arrows", "a11y-keyboard-and-roles", "app.tsx",
@@ -3224,7 +3290,7 @@ MUTANTS = [
     ("stop-without-binding-recheck", "stop-replaced", "client.ts",
      ' || !sameBinding(target.binding, state.target.binding)', ""),
     ("stop-without-grant", "stop-unavailable", "client.ts",
-     ' || !view?.commands?.includes("stop")', ""),
+     ' || !view?.commands?.includes(verb)', ""),
     ("stop-with-wrong-review", "stop-unavailable", "client.ts",
      "reviewMatches(state.target.command, msg)\n", "true\n"),
     ("claude-live-disabled", "claude-live", "model.ts",

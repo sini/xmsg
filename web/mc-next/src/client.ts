@@ -15,7 +15,7 @@ import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/s
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
 import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt } from "../../mc-roster/src/protocol.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
-import { reviewMatches } from "../../mc-roster/src/commands.ts";
+import { interruptReason, reviewMatches } from "../../mc-roster/src/commands.ts";
 import type { ExecutorCommand } from "../../mc-roster/src/commands.ts";
 import type { PreparedCommand } from "../../mc-roster/src/protocol.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
@@ -24,15 +24,16 @@ import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey, hasUsab
 import type { Conversation } from "./model.ts";
 import type { ExecutorBinding, ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
 
-type StopCommand = Extract<ExecutorCommand, { verb: "stop" }>;
+export type SessionAction = "stop" | "interrupt";
+type SessionCommand = Extract<ExecutorCommand, { verb: SessionAction }>;
 
-interface StopTarget {
-  command: StopCommand;
+interface SessionTarget {
+  command: SessionCommand;
   binding: ExecutorBinding;
 }
 
-type StopState = {
-  target: StopTarget;
+type SessionActionState = {
+  target: SessionTarget;
   requestId: string;
 } & (
   | { stage: "preparing" | "committing"; correlation: number }
@@ -193,7 +194,7 @@ export class Client {
   readonly sends = new Map<string, SendState>();
   private sendById = new Map<number, string>();
   private sendByRequest = new Map<string, string>();
-  readonly stops = new Map<string, StopState>();
+  readonly sessionActions = new Map<string, SessionActionState>();
   private maxClientMessageBytes = 16_384;
   /** The harness transcript page on screen (one at a time, read-only). */
   harness: HarnessView | null = null;
@@ -410,7 +411,7 @@ export class Client {
     this.harness = null;
     this.closeHarnessLive();
     this.forgetExecutors();
-    this.stops.clear();
+    this.sessionActions.clear();
     // In-flight and settled sends go too; the typed draft is the tab's (model.ts forgetPlaces).
     this.sends.clear();
     this.sendById.clear();
@@ -444,7 +445,7 @@ export class Client {
     this.inFlight = null;
     this.batch = null;
     this.bindings.clear();
-    this.stops.clear();
+    this.sessionActions.clear();
     this.harness = null;
     this.closeHarnessLive();
     this.decideById.clear();
@@ -528,13 +529,13 @@ export class Client {
         if (this.settleHarness(msg)) return;
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
         if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript" || msg.type === "harness_live" || msg.type === "harness_live_end" || msg.type === "text_item" || msg.type === "text_batch_done") return;
-        if (this.receiveSend(msg) || this.receiveStop(msg)) return;
+        if (this.receiveSend(msg) || this.receiveSessionAction(msg)) return;
         if (this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
           if (this.harnessLivePrincipal !== msg.actor.principal || !msg.capabilities.includes("harness_live_lane")) {
             this.closeHarnessLive();
           }
-          if (this.harnessLivePrincipal !== msg.actor.principal) this.stops.clear();
+          if (this.harnessLivePrincipal !== msg.actor.principal) this.sessionActions.clear();
           this.harnessLivePrincipal = msg.actor.principal;
           adoptPrincipal(msg.actor.principal);
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
@@ -603,9 +604,9 @@ export class Client {
     this.decideById.clear();
     this.decideByRequest.clear();
     this.lookupById.clear();
-    for (const [key, state] of this.stops) {
-      if (state.stage === "committing") this.stops.set(key, { ...state, stage: "unknown" });
-      if (state.stage === "preparing" || state.stage === "review") this.stops.delete(key);
+    for (const [key, state] of this.sessionActions) {
+      if (state.stage === "committing") this.sessionActions.set(key, { ...state, stage: "unknown" });
+      if (state.stage === "preparing" || state.stage === "review") this.sessionActions.delete(key);
     }
   }
 
@@ -640,15 +641,15 @@ export class Client {
     }
   }
 
-  private stopTarget(conv: Conversation): StopTarget | string {
-    if (this.viewer || !this.admitted || !this.store.wsOpen) return "Stop is unavailable on this connection.";
+  private sessionTarget(conv: Conversation, verb: SessionAction): SessionTarget | string {
+    if (this.viewer || !this.admitted || !this.store.wsOpen) return "Session controls are unavailable on this connection.";
     const node = this.store.nodes.get(conv.node);
     if (node?.status !== "healthy" || node.history_hidden || this.executorRead(conv.node) !== "ok") {
       return "Current executor status is unavailable.";
     }
     const view = this.store.executors.get(conv.node);
-    if (!this.has("commands") || !view?.commands?.includes("stop")) {
-      return "Stop is unavailable for this node or sign-in.";
+    if (!this.has("commands") || !view?.commands?.includes(verb)) {
+      return `${verb === "stop" ? "Stop" : "Interrupt"} is unavailable for this node or sign-in.`;
     }
     if (view.delivery !== "live" || view.truncated) return "Current executor status is unavailable.";
     const entry = node.endpoints.find((item) => item.descriptor.id === conv.id);
@@ -656,6 +657,16 @@ export class Client {
     const row = rows[0];
     if (rows.length !== 1 || !row.binding) return "No exact executor binding for this conversation.";
     if (["stopped", "closed", "failed"].includes(row.state)) return "This execution has already ended.";
+    if (verb === "interrupt") {
+      const reason = interruptReason(row, true, false);
+      if (reason !== null || !row.turn_id) return reason ?? "No active turn.";
+      return {
+        binding: row.binding,
+        command: { verb: "interrupt", target: { node: conv.node, selector: {
+          kind: "turn", session_id: row.session_id, generation: row.generation, turn_id: row.turn_id,
+        } }, params: {} },
+      };
+    }
     return {
       binding: row.binding,
       command: { verb: "stop", target: { node: conv.node, selector: {
@@ -664,68 +675,78 @@ export class Client {
     };
   }
 
-  stopUnavailable(conv: Conversation): string | null {
-    const target = this.stopTarget(conv);
+  sessionActionUnavailable(conv: Conversation, verb: SessionAction): string | null {
+    const target = this.sessionTarget(conv, verb);
     return typeof target === "string" ? target : null;
   }
 
-  reviewStop(conv: Conversation): void {
-    const current = this.stops.get(conv.key);
-    if (current && current.stage !== "refused") return;
-    const target = this.stopTarget(conv);
+  sessionActionBusy(conv: Conversation, verb: SessionAction): boolean {
+    const prior = this.sessionActions.get(conv.key);
+    if (!prior || prior.stage === "refused") return false;
+    if (prior.stage !== "admitted" || prior.target.command.verb === "stop") return true;
+    if (verb === "stop") return false;
+    const target = this.sessionTarget(conv, verb);
+    const old = prior.target.command.target.selector;
+    const next = typeof target === "string" ? undefined : target.command.target.selector;
+    return old.kind !== "turn" || next?.kind !== "turn" || old.turn_id === next.turn_id;
+  }
+
+  reviewSessionAction(conv: Conversation, verb: SessionAction): void {
+    if (this.sessionActionBusy(conv, verb)) return;
+    const target = this.sessionTarget(conv, verb);
     if (typeof target === "string") return;
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
       byte.toString(16).padStart(2, "0")).join("");
     const id = this.nextId++;
-    this.stops.set(conv.key, { stage: "preparing", correlation: id, target, requestId });
+    this.sessionActions.set(conv.key, { stage: "preparing", correlation: id, target, requestId });
     this.send({ v: 1, type: "prepare", id, request_id: requestId,
       requested_at: Math.floor(this.store.nowServerMs(Date.now())), ...target.command });
     this.emit("data");
   }
 
-  confirmStop(conv: Conversation): void {
-    const state = this.stops.get(conv.key);
+  confirmSessionAction(conv: Conversation): void {
+    const state = this.sessionActions.get(conv.key);
     if (state?.stage !== "review") return;
-    const target = this.stopTarget(conv);
+    const target = this.sessionTarget(conv, state.target.command.verb);
     if (typeof target === "string" || !sameBinding(target.binding, state.target.binding) ||
         !reviewMatches(target.command, state.prepared) ||
         state.prepared.expires_at <= this.store.nowServerMs(Date.now())) {
-      this.stops.set(conv.key, { ...state, stage: "refused", code: "target_changed" });
+      this.sessionActions.set(conv.key, { ...state, stage: "refused", code: "target_changed" });
     } else {
       const id = this.nextId++;
-      this.stops.set(conv.key, { ...state, stage: "committing", correlation: id });
+      this.sessionActions.set(conv.key, { ...state, stage: "committing", correlation: id });
       this.send({ v: 1, type: "commit", id, request_id: state.requestId,
         intent: state.prepared.intent, digest: state.prepared.digest });
     }
     this.emit("data");
   }
 
-  cancelStop(key: string): void {
-    if (this.stops.get(key)?.stage !== "review") return;
-    this.stops.delete(key);
+  cancelSessionAction(key: string): void {
+    if (this.sessionActions.get(key)?.stage !== "review") return;
+    this.sessionActions.delete(key);
     this.emit("data");
   }
 
-  private receiveStop(msg: ServerMessage): boolean {
+  private receiveSessionAction(msg: ServerMessage): boolean {
     if (msg.type !== "prepared" && msg.type !== "receipt" && msg.type !== "error") return false;
-    for (const [key, state] of this.stops) {
+    for (const [key, state] of this.sessionActions) {
       if (state.stage !== "preparing" && state.stage !== "committing") continue;
       const correlated = msg.re === state.correlation;
       if (msg.type === "prepared" && state.stage === "preparing" && correlated) {
         if (msg.request_id !== state.requestId) return true;
-        this.stops.set(key, reviewMatches(state.target.command, msg)
+        this.sessionActions.set(key, reviewMatches(state.target.command, msg)
           ? { ...state, stage: "review", prepared: msg }
           : { ...state, stage: "refused", code: "local_mismatch" });
       } else if (msg.type === "error" && correlated) {
-        this.stops.set(key, { ...state, stage: "refused", code: msg.code });
+        this.sessionActions.set(key, { ...state, stage: "refused", code: msg.code });
       } else if (msg.type === "receipt" && msg.request_id === state.requestId &&
           (correlated || (msg.re === undefined && state.stage === "committing"))) {
         if (msg.outcome === "refused") {
-          this.stops.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
+          this.sessionActions.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
         } else if (state.stage === "committing" && msg.outcome === "admitted") {
-          this.stops.set(key, { ...state, stage: "admitted" });
+          this.sessionActions.set(key, { ...state, stage: "admitted" });
         } else if (state.stage === "committing" && msg.re === undefined && msg.outcome === "effect_unknown") {
-          this.stops.set(key, { ...state, stage: "unknown" });
+          this.sessionActions.set(key, { ...state, stage: "unknown" });
         }
       } else {
         continue;

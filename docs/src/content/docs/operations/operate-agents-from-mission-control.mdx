@@ -163,6 +163,10 @@ stop may have run and does not send it again.
 
 <Status id="mission-control.interrupt" />
 
+In the preview, **Review interrupt** shows the active turn and execution generation.
+Confirm to request cancellation. The preview checks the current binding and Interrupt
+grant again before it commits. A turn that ended or was replaced needs a fresh review.
+
 **Interrupt turn** sits beside **Stop session** in the session detail. It cancels the turn the
 detail shows, by its exact session, generation and turn, with the same review and confirmation as
 Stop. When it is unavailable, it says why:
