@@ -269,10 +269,11 @@ fn current_projection(
         labels && config.observe_labels,
     )
     .map_err(|_| denied())?;
-    if projection.fingerprint() != scope.fingerprint()
-        || (scope.recipient_receipts && !config.observe_transcript)
-    {
+    if !projection.covers(scope) || (scope.recipient_receipts && !config.observe_transcript) {
         return Err(denied());
+    }
+    if projection.fingerprint() != scope.fingerprint() {
+        return Err(unavailable());
     }
     if !Arc::ptr_eq(&peers, &admission.peers)
         && peer.leaf_authority.mode == crate::fed::AdmissionMode::Ca

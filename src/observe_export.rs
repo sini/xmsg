@@ -77,6 +77,16 @@ impl Scope {
     pub fn node(&self) -> &str {
         &self.node
     }
+    pub(crate) fn covers(&self, earlier: &Self) -> bool {
+        self.node == earlier.node
+            && (!earlier.effective_labels || self.effective_labels)
+            && match (&self.targets, &earlier.targets) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(current), Some(earlier)) => earlier.is_subset(current),
+            }
+    }
+
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
