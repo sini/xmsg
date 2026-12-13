@@ -3076,6 +3076,10 @@ async fn s10_codex_mc_send_e2e_and_target_changed() {
     assert_eq!(prepared["type"], "prepared", "S10 prepare: {prepared}");
     let settled = send.commit_and_wait(req_ok, &prepared).await;
     assert_eq!(settled["outcome"], "admitted", "S10 positive: {settled}");
+    assert_eq!(
+        settled["message"]["outcome"], "queued",
+        "S10 positive queued: {settled}"
+    );
 
     {
         let db = db.lock().unwrap();
@@ -3129,6 +3133,76 @@ async fn s10_codex_mc_send_e2e_and_target_changed() {
         "stale Codex target_binding must queue zero messages"
     );
     server.abort();
+    let _ = fs::remove_file(&sock_path);
+
+    // 3. Codex delivery_unknown -> effect_unknown (no resubmit on replay/lookup), and delivered -> admitted(delivered).
+    let posts = Arc::new(AtomicUsize::new(0));
+    let posts_srv = posts.clone();
+    let addr_srv = format!("{Y}@{}", send.export.node);
+    let mock_app = axum::Router::new().route(
+        "/v1/messages/bound",
+        axum::routing::post(move || {
+            let posts_srv = posts_srv.clone();
+            let addr_srv = addr_srv.clone();
+            async move {
+                let n = posts_srv.fetch_add(1, Ordering::SeqCst);
+                let (id, outcome) = if n == 0 {
+                    ("m-codex-unk", "delivery_unknown")
+                } else {
+                    ("m-codex-del", "delivered")
+                };
+                (
+                    StatusCode::ACCEPTED,
+                    axum::Json(json!({
+                        "message_id": id,
+                        "address": addr_srv,
+                        "outcome": outcome,
+                    })),
+                )
+            }
+        }),
+    );
+    let mock_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let mock_server = tokio::spawn(async move {
+        axum::serve(mock_listener, mock_app).await.unwrap();
+    });
+
+    let req_unk = "3333333333333333333333333333cccc";
+    let (status, prepared_unk) = send
+        .prepare(&send.handle, req_unk, &send.target(Y, inc))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let settled_unk = send.commit_and_wait(req_unk, &prepared_unk).await;
+    assert_eq!(
+        settled_unk["outcome"], "effect_unknown",
+        "S10 delivery_unknown: {settled_unk}"
+    );
+    let (status, replayed_unk) = send.commit(&send.handle, &prepared_unk).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replayed_unk["outcome"], "effect_unknown", "{replayed_unk}");
+    assert_eq!(replayed_unk["receipt_id"], settled_unk["receipt_id"]);
+    assert_eq!(
+        posts.load(Ordering::SeqCst),
+        1,
+        "delivery_unknown must never resubmit"
+    );
+
+    let req_del = "3333333333333333333333333333dddd";
+    let (status, prepared_del) = send
+        .prepare(&send.handle, req_del, &send.target(Y, inc))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let settled_del = send.commit_and_wait(req_del, &prepared_del).await;
+    assert_eq!(
+        settled_del["outcome"], "admitted",
+        "S10 delivered: {settled_del}"
+    );
+    assert_eq!(
+        settled_del["message"]["outcome"], "delivered",
+        "S10 delivered outcome: {settled_del}"
+    );
+    assert_eq!(posts.load(Ordering::SeqCst), 2);
+    mock_server.abort();
 }
 
 /// S11: Agy end-to-end destination binding verification, replacement refusal (`target_changed`),

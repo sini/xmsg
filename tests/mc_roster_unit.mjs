@@ -1348,6 +1348,10 @@ test("browser send: the receipt message and the send presentation decode strictl
   };
   const decoded = decodeServerMessage(JSON.stringify(receipt), 262144, true);
   assert.deepEqual(decoded.message, receipt.message);
+  for (const outcome of ["delivered", "queued", "accepted"]) {
+    const withOutcome = { ...receipt, message: { ...receipt.message, outcome } };
+    assert.equal(decodeServerMessage(JSON.stringify(withOutcome), 262144, true).message.outcome, outcome);
+  }
   for (const message of [{ ...receipt.message, principal: "p" }, { id: 7, address: "a@n" }, "m1"]) {
     assert.throws(() => decodeServerMessage(JSON.stringify({ ...receipt, message }), 262144, true), DecodeError);
   }
