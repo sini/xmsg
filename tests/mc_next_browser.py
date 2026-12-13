@@ -596,6 +596,12 @@ class Fixture:
                     other_action={"subject": "rm -rf /tmp/synthetic", "more": 0} if mode == "tamper-action" else None,
                     binding=None if mode == "omit-binding" else
                     bound(LEAD, 2) if mode == "tamper-binding" else self.live_binding(msg))}
+            if mode in ("omit-action", "empty-action"):
+                params = prepared["presentation"]["params"]
+                if mode == "omit-action":
+                    prepared["presentation"]["params"] = [p for p in params if p["name"] != "action"]
+                else:
+                    next(p for p in params if p["name"] == "action")["value"] = {"subject": "", "more": 0}
             if mode == "tamper-ref":
                 next(p for p in prepared["presentation"]["params"] if p["name"] == "approval_ref")["value"] = "wrong-ref"
             if mode == "hold-prepared":
@@ -2146,6 +2152,27 @@ def cell_flag_epoch_replaced(run):
         context.close()
 
 
+def cell_flag_no_summary(run):
+    """Inline decisions require a displayed summary throughout prepare and commit."""
+    context, page = open_live_approval(run, approval(action=None), kind="handoff")
+    try:
+        for index, action in enumerate((None, {"subject": " ", "more": 0}, {"withheld": True, "more": 1})):
+            ref = f"no-summary-{index}"
+            run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref=ref, action=action))
+            row = page.locator("[data-request]").filter(has=page.locator("[data-open-in-requests]"))
+            expect(row).to_have_attribute("data-request", re.compile(ref), timeout=5000)
+            expect(page.locator("[data-decide]")).to_have_count(0)
+        assert not frames_of(run.fx, "prepare")
+        for mode in ("omit-action", "empty-action"):
+            run.fx.decide_mode = mode
+            run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref=mode))
+            card(page, "decide").locator("[data-decide='approve']").click()
+            expect(status_of(page)).to_have_attribute("data-decide-code", "local_mismatch", timeout=5000)
+            assert not frames_of(run.fx, "commit"), mode
+    finally:
+        context.close()
+
+
 def cell_request_open_target(run):
     """"Open in Requests" names one exact executor session generation. Followed while it is pending, the
     current view selects that row; followed after a newer generation superseded it, it says so and selects
@@ -3009,6 +3036,7 @@ CELLS = {
     "send-no-echo": cell_send_no_echo,
     "flag-binding-echo": cell_flag_binding_echo,
     "flag-epoch-replaced": cell_flag_epoch_replaced,
+    "flag-no-summary": cell_flag_no_summary,
     "stream-filter-defaults": cell_stream_filter_defaults,
     "stream-filter-kinds": cell_stream_filter_kinds,
     "stream-filter-anchor": cell_stream_filter_anchor,
@@ -3168,6 +3196,8 @@ MUTANTS = [
      " &&\n              routed.generation === sess.generation) row.classList.add", ") row.classList.add"),
     ("no-gone-notice", "request-open-target", "../../mc-roster/src/render.ts",
      "        panel.appendChild(gone);\n", ""),
+    ("inline-summary-optional", "flag-no-summary", "model.ts",
+     " && hasUsableAction(pa.action)", ""),
     ("inline-disabled", "inline-attested", "model.ts",
      "export const INLINE_DECIDE = true;", "export const INLINE_DECIDE = false;"),
     ("decide-permission-unchecked", "request-attested-handoff", "client.ts",
@@ -3200,7 +3230,7 @@ MUTANTS = [
     ("binding-echo-unchecked", "flag-binding-echo", "client.ts",
      "          !sameBinding(param(\"binding\"), d.target.binding) ||\n", ""),
     ("action-unchecked", "flag-changed-before-commit", "client.ts",
-     " ||\n          JSON.stringify(param(\"action\") ?? null) !== JSON.stringify(d.target.action ?? null);", ";"),
+     " || JSON.stringify(action) !== JSON.stringify(d.target.action);", ";"),
     ("revoke-keeps-decision", "flag-revoke", "../../mc-roster/src/projection.ts",
      "    this.executorDecisions.clear();\n    this.selectedNode = null;\n", "    this.selectedNode = null;\n"),
     ("raw-tool-label", "request-sanitized", "model.ts",

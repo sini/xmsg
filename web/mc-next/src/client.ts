@@ -17,7 +17,7 @@ import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientRec
 import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
-import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey } from "./model.ts";
+import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey, hasUsableAction } from "./model.ts";
 import type { Conversation } from "./model.ts";
 import type { ExecutorBinding, ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
 
@@ -628,7 +628,7 @@ export class Client {
     const entry = row?.binding ? this.store.nodes.get(t.node)?.endpoints.find((e) => e.descriptor.id === row.binding?.endpoint) : undefined;
     return this.canDecide(t.node) && row?.attention.state === "awaiting_approval" &&
       pa?.approval_ref === t.approvalRef && pa.tool_label === t.toolLabel && pa.expires_at === t.expiresAt &&
-      JSON.stringify(pa.action ?? null) === JSON.stringify(t.action ?? null) &&
+      hasUsableAction(pa.action) && JSON.stringify(pa.action) === JSON.stringify(t.action) &&
       pa.expires_at * 1000 > this.store.nowServerMs(Date.now()) &&
       sameBinding(row.binding, t.binding) && entry !== undefined &&
       attestedGeneration(row, entry) === t.convGeneration;
@@ -677,12 +677,13 @@ export class Client {
       const param = (name: string) => p.params.find((e) => e.name === name)?.value;
       // A server that omits the approval reference cannot verify the decision shown.
       const unverifiable = param("approval_ref") === undefined;
+      const action = param("action");
       const mismatch = unverifiable || msg.request_id !== d.requestId || p.verb !== "decide" || p.node !== d.target.node ||
           p.selector.session_id !== d.target.session || p.selector.generation !== d.target.generation ||
           param("decision") !== d.choice || param("approval_ref") !== d.target.approvalRef ||
           param("tool_label") !== d.target.toolLabel || param("expires_at") !== d.target.expiresAt ||
           !sameBinding(param("binding"), d.target.binding) ||
-          JSON.stringify(param("action") ?? null) !== JSON.stringify(d.target.action ?? null);
+          !hasUsableAction(action) || JSON.stringify(action) !== JSON.stringify(d.target.action);
       // Re-checked at commit time: the session may have been replaced, or the approval answered,
       // changed or expired, while the prepare was in flight. Nothing is committed then.
       const changed = !mismatch && !this.stillCurrent(d.target);
