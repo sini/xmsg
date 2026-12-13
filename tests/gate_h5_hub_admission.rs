@@ -240,6 +240,7 @@ fn make_envelope(target: &str, body: &str) -> FedEnvelope {
         thread_id: format!("thr-{}", ulid::Ulid::new()),
         created_at: 1000,
         forwarded: None,
+        target_binding: None,
     }
 }
 

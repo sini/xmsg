@@ -94,6 +94,8 @@ pub struct SendRequest {
     pub from: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub target_binding: Option<crate::surface::TargetBinding>,
 }
 
 /// `POST /v1/messages/{id}/replies` (A13).
@@ -107,6 +109,8 @@ pub struct ReplyRequest {
     pub attachments: Vec<crate::client::AttachmentRef>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub target_binding: Option<crate::surface::TargetBinding>,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -1291,7 +1295,23 @@ async fn send_handler(
         ));
     }
     let sender = http_sender(&state, &peer, req.from.as_deref()).await;
-    let res = if let Some(Extension(author)) =
+    let res = if let Some(binding) = req.target_binding {
+        binding.validate()?;
+        if req.awaits_reply || !req.attachments.is_empty() {
+            return Err(AppError::BadRequest(
+                "target_binding cannot be combined with awaits_reply or attachments".into(),
+            ));
+        }
+        surface::send_with_target_binding(
+            &state,
+            &sender,
+            &req.to,
+            &req.text,
+            req.idempotency_key.as_deref(),
+            binding,
+        )
+        .await?
+    } else if let Some(Extension(author)) =
         author.filter(|_| !req.awaits_reply && req.attachments.is_empty())
     {
         surface::send_owner_attested(

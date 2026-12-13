@@ -860,6 +860,7 @@ async fn service_only_federation_refuses_label_and_leaf_fallbacks() {
             created_at: now,
             forwarded: None,
             attachments: Vec::new(),
+            target_binding: None,
         };
         let refusal = xmsg::fed::send_federated_message(&sender.fed_state, "receiver", &envelope)
             .await
@@ -910,6 +911,7 @@ async fn service_only_federation_refuses_label_and_leaf_fallbacks() {
         created_at: now,
         forwarded: None,
         attachments: Vec::new(),
+        target_binding: None,
     };
     let receipt = xmsg::fed::send_federated_message(&sender.fed_state, "relay", &forwarded)
         .await

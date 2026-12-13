@@ -931,8 +931,11 @@ impl Commands {
         }
     }
 
-    /// The plane-A binding: `Ok` is the resolved address the message goes to.
-    fn binding(&self, target: &Target) -> Result<String, &'static str> {
+    /// The plane-A binding: `Ok` is the resolved address (and optional destination binding) the message goes to.
+    pub(super) fn resolve_target(
+        &self,
+        target: &Target,
+    ) -> Result<plane_a::ResolvedTarget, &'static str> {
         #[cfg(test)]
         if let Some(fixture) = &self.fixture {
             let bindings = fixture.bindings.lock().map_err(|_| "denied")?;
@@ -952,11 +955,20 @@ impl Commands {
             if binding != target {
                 return Err("target_changed");
             }
-            return Ok(binding.endpoint.clone());
+            return Ok(plane_a::ResolvedTarget {
+                endpoint: binding.endpoint.clone(),
+                binding: None,
+            });
         }
         let hub = self.send_view.get().ok_or("denied")?;
         hub.with_node(&target.node, |node| plane_a::resolve(node, target))
             .unwrap_or(Err("denied"))
+    }
+
+    /// The plane-A binding: `Ok` is the resolved address the message goes to.
+    fn binding(&self, target: &Target) -> Result<String, &'static str> {
+        self.resolve_target(target)
+            .map(|resolved| resolved.endpoint)
     }
 }
 
@@ -2290,36 +2302,56 @@ impl Issuer {
                     .command_entitled_stored(&state, &row.record_id, &request)
                     .map_err(|_| "denied")
                     .and_then(|record| {
-                        let to = issuer.commands.binding(&send.target)?;
-                        let author = state.owner_send_identity(&record).ok().flatten().map(
-                            |(issuer, subject)| crate::owner_attested_send::Author {
-                                issuer,
-                                subject,
-                                node: send.target.node.clone(),
-                                endpoint: to.clone(),
-                                state_epoch: send.target.state_epoch.clone(),
-                                incarnation: send.target.incarnation,
-                            },
-                        );
-                        Ok((to, author))
+                        let resolved = issuer.commands.resolve_target(&send.target)?;
+                        let author = if resolved.binding.is_none() {
+                            state.owner_send_identity(&record).ok().flatten().map(
+                                |(issuer, subject)| crate::owner_attested_send::Author {
+                                    issuer,
+                                    subject,
+                                    node: send.target.node.clone(),
+                                    endpoint: resolved.endpoint.clone(),
+                                    state_epoch: send.target.state_epoch.clone(),
+                                    incarnation: send.target.incarnation,
+                                },
+                            )
+                        } else {
+                            None
+                        };
+                        Ok((resolved, author))
                     })
             };
             let outcome = match (to, issuer.commands.send.as_ref()) {
                 (Err(code), _) => SendOutcome::Refused(code),
                 (Ok(_), None) => SendOutcome::Refused("unattested"),
-                (Ok((to, _)), Some(plane_a::SendConfig::HttpSocket(socket))) => {
+                (Ok((resolved, _)), Some(plane_a::SendConfig::HttpSocket(socket))) => {
                     let socket = socket.clone();
                     let (text, key) = (send.params.text.clone(), key.clone());
-                    tokio::task::spawn_blocking(move || plane_a::post(&socket, &to, &text, &key))
-                        .await
-                        .unwrap_or(SendOutcome::EffectUnknown)
+                    tokio::task::spawn_blocking(move || {
+                        plane_a::post(
+                            &socket,
+                            &resolved.endpoint,
+                            &text,
+                            &key,
+                            resolved.binding.as_ref(),
+                        )
+                    })
+                    .await
+                    .unwrap_or(SendOutcome::EffectUnknown)
                 }
                 // Starting, failed or exited: nothing is called.
-                (Ok((to, author)), Some(plane_a::SendConfig::Leaf(_))) => {
+                (Ok((resolved, author)), Some(plane_a::SendConfig::Leaf(_))) => {
                     match issuer.commands.leaf_router() {
                         None => SendOutcome::Refused("executor_unreachable"),
                         Some(router) => {
-                            plane_a::post_leaf(router, &to, &send.params.text, &key, author).await
+                            plane_a::post_leaf(
+                                router,
+                                &resolved.endpoint,
+                                &send.params.text,
+                                &key,
+                                author,
+                                resolved.binding.as_ref(),
+                            )
+                            .await
                         }
                     }
                 }
