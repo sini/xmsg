@@ -260,8 +260,48 @@ export function exactReplyKey(node: string, messageId: string, seq: number): str
   return `${transcriptKey(node, messageId)}\0${seq}`;
 }
 
+export interface ResolvedAddressName {
+  text: string;
+  title?: string;
+  masked?: boolean;
+}
+
+const UUID_ADDR_PREFIX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\/|$)/i;
+
+/**
+ * Resolve an address to a display name in order:
+ * 1. live endpoint label; 2. retained descriptor label; 3. service name;
+ * 4. short `<8-char id>…@<node>` with the full address as `title`.
+ * Returns `"outside your grant"` only when the node is explicitly masked (`history_hidden`).
+ */
+export function resolveAddressName(
+  store: RosterStore,
+  address: string | undefined,
+  liveNames: Map<string, string>,
+): ResolvedAddressName {
+  if (!address) return { text: "unknown" };
+  const at = address.lastIndexOf("@");
+  const local = at >= 0 ? address.slice(0, at) : address;
+  const node = at >= 0 ? address.slice(at + 1) : "";
+  if (node && store.nodes.get(node)?.history_hidden === true) {
+    return { text: "outside your grant", title: "Outside your grant", masked: true };
+  }
+  const live = liveNames.get(address);
+  if (live) return { text: live };
+  const retained = store.retainedDescriptors.get(address);
+  if (retained?.label?.trim()) {
+    return { text: retained.label.trim(), title: address };
+  }
+  if (retained?.kind === "service" || (at >= 0 && local && !UUID_ADDR_PREFIX.test(local))) {
+    return { text: local, title: address };
+  }
+  const shortLocal = local.length > 8 ? `${local.slice(0, 8)}…` : local;
+  return { text: at >= 0 ? `${shortLocal}@${node}` : shortLocal, title: address };
+}
+
 export class RosterStore {
   readonly subs = new Map<string, SubRecord>();
+  readonly retainedDescriptors = new Map<string, { node: string; kind: string; label?: string }>();
   private nextSubSeq = 1;
   nodeOrder: string[] = [];
   nodes = new Map<string, NodeView>();
@@ -365,6 +405,16 @@ export class RosterStore {
     this.applyTextItem(item);
   }
 
+  private rememberEndpoints(node: string, endpoints: EndpointEntry[]): void {
+    for (const entry of endpoints) {
+      this.retainedDescriptors.set(entry.descriptor.id, {
+        node,
+        kind: entry.descriptor.kind,
+        label: entry.descriptor.label,
+      });
+    }
+  }
+
   private discardUnavailableRecipientBodies(): void {
     for (const [key, cached] of this.messageBodies) {
       if (cached.receipt && receiptState(this, cached.receipt) !== "current") this.messageBodies.delete(key);
@@ -391,6 +441,7 @@ export class RosterStore {
   clearAllForReauth(): void {
     this.clearGrantScoped();
     this.nodes.clear();
+    this.retainedDescriptors.clear();
     this.nodeOrder = [];
     this.attention.clear();
     this.executors.clear();
@@ -419,6 +470,9 @@ export class RosterStore {
   }
 
   invalidateNode(nodeName: string): void {
+    for (const [id, desc] of this.retainedDescriptors) {
+      if (desc.node === nodeName) this.retainedDescriptors.delete(id);
+    }
     const existing = this.nodes.get(nodeName);
     if (existing) {
       existing.endpoints = [];
@@ -656,6 +710,9 @@ export class RosterStore {
             for (const nv of p.nodes) {
               nextOrder.push(nv.node);
               nextMap.set(nv.node, nv);
+              if (!nv.history_hidden && nv.status !== "removed_retained") {
+                this.rememberEndpoints(nv.node, nv.endpoints);
+              }
             }
           }
           this.nodeOrder = nextOrder;
@@ -674,6 +731,9 @@ export class RosterStore {
             for (const nv of p.nodes) {
               if (nv.node === rec.node) {
                 this.nodes.set(nv.node, nv);
+                if (!nv.history_hidden && nv.status !== "removed_retained") {
+                  this.rememberEndpoints(nv.node, nv.endpoints);
+                }
               }
             }
           }
@@ -733,6 +793,7 @@ export class RosterStore {
             const idx = nv.endpoints.findIndex((e) => e.descriptor.id === entry.descriptor.id);
             if (idx >= 0) nv.endpoints[idx] = entry;
             else nv.endpoints.push(entry);
+            this.rememberEndpoints(nodeName, [entry]);
             this.maybeQueueAnnouncement(nodeName, entry, msg.replayed === true);
           }
           this.discardUnavailableRecipientBodies();

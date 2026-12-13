@@ -3,7 +3,7 @@
  * and a detail pane that always belongs to that selection. It reads the same projection as the
  * other views; it adds no data and no permission.
  */
-import { bodyTextKey, exactReplyKey, formatAgeMs, selectReceiptBody, transcriptKey } from "./projection.ts";
+import { bodyTextKey, exactReplyKey, formatAgeMs, resolveAddressName, selectReceiptBody, transcriptKey } from "./projection.ts";
 import type { ChannelMessageRow, RosterStore } from "./projection.ts";
 import type { EndpointEntry, RecipientReceipt } from "./protocol.ts";
 import type { RouteSelection } from "./route.ts";
@@ -307,7 +307,7 @@ export class ConversationsView {
       main.dataset.timelineFor = JSON.stringify(["agent", agent.node, agent.id]);
     } else if (thread) {
       rows = thread.rows;
-      heading = this.threadTitle(thread, byId);
+      heading = this.threadTitle(store, thread, byId);
       sub = `${thread.rows.length} message${thread.rows.length === 1 ? "" : "s"}`;
       main.dataset.timelineFor = JSON.stringify(["thread", thread.key]);
     } else {
@@ -438,14 +438,10 @@ export class ConversationsView {
     return form;
   }
 
-  private threadTitle(thread: Thread, byId: Map<string, Agent>): string {
-    const names = thread.participants.slice(0, 3).map((id) => byId.get(id)?.name ?? this.outsideName(id));
+  private threadTitle(store: RosterStore, thread: Thread, byId: Map<string, Agent>): string {
+    const liveNames = new Map([...byId].map(([k, a]) => [k, a.name]));
+    const names = thread.participants.slice(0, 3).map((id) => resolveAddressName(store, id, liveNames).text);
     return names.join(" ↔ ") + (thread.participants.length > 3 ? ` +${thread.participants.length - 3}` : "");
-  }
-
-  private outsideName(id: string): string {
-    const at = id.lastIndexOf("@");
-    return at >= 0 ? `agent on ${id.slice(at + 1)}` : "agent outside your view";
   }
 
   private renderRail(
@@ -524,7 +520,7 @@ export class ConversationsView {
 
     rail.appendChild(el("h3", "mc-rail-head", "Conversations"));
     const tlist = keepContainer(el("ul", "mc-rail-list"), "threads");
-    const tshown = threads.filter((t) => !q || this.threadTitle(t, byId).toLowerCase().includes(q));
+    const tshown = threads.filter((t) => !q || this.threadTitle(store, t, byId).toLowerCase().includes(q));
     for (const t of tshown) {
       const li = el("li");
       li.dataset.keep = JSON.stringify(["thread", t.key]);
@@ -533,7 +529,7 @@ export class ConversationsView {
       b.dataset.thread = t.key;
       b.dataset.railKey = JSON.stringify(["thread", t.key]);
       b.setAttribute("aria-current", String(sel?.kind === "thread" && sel.thread === t.key));
-      b.appendChild(el("span", "mc-rail-name", this.threadTitle(t, byId)));
+      b.appendChild(el("span", "mc-rail-name", this.threadTitle(store, t, byId)));
       const sub = el("span", "mc-rail-sub",
         `${t.rows.length} message${t.rows.length === 1 ? "" : "s"} · ${formatAgeMs(cb.serverNow - t.lastAt * 1000)} ago`);
       sub.dataset.live = "";
@@ -611,8 +607,10 @@ export class ConversationsView {
   private participant(store: RosterStore, id: string | undefined, byId: Map<string, Agent>, cb: ConversationCallbacks): HTMLElement {
     const a = id ? byId.get(id) : undefined;
     if (!a) {
-      const span = el("span", "mc-who mc-who-outside", id ? this.outsideName(id) : "unknown sender");
-      span.title = "Not a session your grant shows";
+      const liveNames = new Map([...byId].map(([k, v]) => [k, v.name]));
+      const resolved = resolveAddressName(store, id, liveNames);
+      const span = el("span", resolved.masked ? "mc-who mc-who-outside" : "mc-who", resolved.text);
+      if (resolved.title) span.title = resolved.title;
       return span;
     }
     const b = el("button", "mc-who", a.name);
@@ -772,7 +770,7 @@ export class ConversationsView {
 
   private renderThreadDetail(store: RosterStore, thread: Thread, byId: Map<string, Agent>, cb: ConversationCallbacks): HTMLElement {
     const box = el("section", "mc-convo-card");
-    box.appendChild(el("h3", undefined, this.threadTitle(thread, byId)));
+    box.appendChild(el("h3", undefined, this.threadTitle(store, thread, byId)));
     box.appendChild(el("p", "mc-muted", `Conversation · ${thread.rows.length} message${thread.rows.length === 1 ? "" : "s"} · last ${formatWhen(thread.lastAt * 1000, cb.serverNow)}`));
     box.appendChild(el("h4", undefined, "Participants"));
     const ul = el("ul", "mc-plain-list");
