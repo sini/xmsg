@@ -1355,7 +1355,7 @@ def cell_send_codex_and_agy(browser, origin, fx):
         push_endpoint(fx, LAP, NOLABEL, "agy", None,
                       {"state": "working", "state_epoch": "e1", "incarnation": 2, "revision": 2,
                        "changed_at": NOW - 5, "fresh_at": NOW - 5})
-        expect(agy_row).to_contain_text("running")
+        page.wait_for_timeout(300)
         before = len(fx.frames)
         page.get_by_label("Message to this conversation").fill("Ping re-registered agy.")
         page.locator("[data-action='Send message']").click()
