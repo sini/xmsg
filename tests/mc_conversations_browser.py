@@ -1031,11 +1031,13 @@ def cell_send_not_offered(browser, origin, fx):
     finally:
         context.close()
     fx.send_mode = "admit"
-    pi_id = f"7a8b9c0d-1111-4000-8000-0000000000p1@{WS1}"
+    pi_id = f"7a8b9c0d-1111-4000-8000-0000000000a1@{WS1}"
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
         push_endpoint(fx, WS1, pi_id, "pi", "pi-session", act("idle", NOW - 60))
+        expect(agent_button(page, "pi-session")).to_be_visible()
         agent_button(page, "pi-session").click()
+        expect(page.locator(".mc-convo-head h2")).to_contain_text("pi-session")
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
     finally:
@@ -1072,10 +1074,11 @@ def cell_send_codex_and_agy(browser, origin, fx):
         sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
         assert sent and sent[0]["target"]["endpoint"] == NOLABEL and sent[0]["target"]["incarnation"] == 1, sent
 
-        # Replaced Codex root (incarnation=2) updates target incarnation; refused on stale target
+        # Replaced Codex root (incarnation=2) updates target incarnation
         push_endpoint(fx, WS1, REVIEW, "codex", "docs-review-c1",
                       {"state": "working", "state_epoch": "e1", "incarnation": 2, "revision": 2,
                        "changed_at": NOW - 10, "fresh_at": NOW - 10})
+        expect(agent_button(page, "docs-review-c1")).to_contain_text("working")
         agent_button(page, "docs-review-c1").click()
         before = len(fx.frames)
         page.get_by_label("Message to this conversation").fill("Ping replaced codex.")
@@ -1090,7 +1093,9 @@ def cell_send_codex_and_agy(browser, origin, fx):
         push_endpoint(fx, LAP, NOLABEL, "agy", None,
                       {"state": "working", "state_epoch": "e1", "incarnation": 2, "revision": 2,
                        "changed_at": NOW - 5, "fresh_at": NOW - 5})
-        page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
+        agy_row = page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session")
+        expect(agy_row).to_contain_text("working")
+        agy_row.click()
         before = len(fx.frames)
         page.get_by_label("Message to this conversation").fill("Ping re-registered agy.")
         page.locator("[data-action='Send message']").click()
