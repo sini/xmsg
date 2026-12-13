@@ -484,51 +484,13 @@ jobs:
       - name: cargo test
         run: cargo test --locked --no-fail-fast
 
-  lock-probe:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name == 'workflow_dispatch' && inputs.lock_probe) }}
+  focused-routed-list:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.lock_probe }}
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ inputs.revision || github.sha }}
-      - name: Install toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal
-      - name: Preserve admission diagnostics in disposable checkout
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Run only the routed list policy test
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('src/codex.rs')
-          s = p.read_text()
-          old = 'let Ok(watch) = LockLeaseWatch::install(&canon_home, root_id) else {\n                continue;\n            };'
-          new = '''let watch = match LockLeaseWatch::install(&canon_home, root_id) {
-              Ok(watch) => watch,
-              Err(error) => { eprintln!("XF6 install root={root_id} pid={owner_pid}: {error}"); continue; }
-          };'''
-          assert s.count(old) == 1
-          s = s.replace(old, new)
-          old = '.verify_continuity(&config.proc_root, owner_pid, owner_starttime)\n                .is_err()'
-          new = '.verify_continuity(&config.proc_root, owner_pid, owner_starttime)\n                .inspect_err(|error| eprintln!("XF6 verify root={root_id} pid={owner_pid}: {error}"))\n                .is_err()'
-          assert s.count(old) == 1
-          p.write_text(s.replace(old, new))
-          PY
-      - name: Compile once
-        run: cargo +1.95.0 test --locked -j 4 --test gate_ha9_codex --no-run
-      - name: Twenty fixture-suite iterations without retries
-        shell: bash
-        env:
-          TEST_FILTER: ${{ inputs.test_filter }}
-        run: |
-          failures=0
-          for iteration in $(seq 1 20); do
-            echo "XF6 iteration=$iteration begin"
-            if cargo +1.95.0 test --locked -j 4 --test gate_ha9_codex "$TEST_FILTER" -- --nocapture > "iteration-$iteration.log" 2>&1; then
-              echo "XF6 iteration=$iteration PASS"
-            else
-              failures=$((failures+1))
-              echo "XF6 iteration=$iteration FAIL"
-            fi
-            cat "iteration-$iteration.log"
-          done
-          echo "XF6 failures=$failures/20"
-          test "$failures" -eq 0
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 test --locked -j 4 --test fed_p1 test_routed_list_needs_the_destinations_route_not_the_hubs_grant -- --exact
