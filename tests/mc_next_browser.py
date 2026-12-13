@@ -3150,10 +3150,10 @@ def cell_phone_portrait(run):
         _assert_no_horizontal_scroll(page)
         page.get_by_role("tab", name="xmsg conversation").click()
 
-        # Approve/Deny and Send meet 44px thumb-target height and sit within viewport width.
-        for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-send]"):
-            box = page.locator(sel).bounding_box()
-            assert box and box["height"] >= 44 and box["x"] + box["width"] <= 391, (sel, box)
+        # Approve/Deny, Send, and Stop review/confirm controls meet 44px thumb-target height and sit within viewport width.
+        for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-send]", "[data-stop-session] .mc-btn"):
+            box = page.locator(sel).first.bounding_box()
+            assert box and box["height"] >= 44 and box["x"] + box["width"] <= 391 and box["y"] + box["height"] <= 845, (sel, box)
 
         # Simulated on-screen keyboard: viewport height shrinks, input & Send stay visible without horizontal scroll.
         page.set_viewport_size({"width": 390, "height": 420})
@@ -3293,8 +3293,8 @@ MUTANTS = [
     ("phone-drawer-always-open", "phone-portrait", "mc-next.css",
      "  .mc-picker[data-drawer-closed] { display: none; }", "  .mc-picker[data-drawer-closed] { display: block; }"),
     ("phone-small-tap-targets", "phone-portrait", "mc-next.css",
-     "  .mc-req-actions .mc-btn, .mc-send .mc-btn { min-height: 2.75rem; min-width: 4.5rem; }",
-     "  .mc-req-actions .mc-btn, .mc-send .mc-btn { min-height: 1rem; min-width: 1rem; }"),
+     "  .mc-req-actions .mc-btn, .mc-send .mc-btn, [data-stop-session] .mc-btn { min-height: 2.75rem; min-width: 4.5rem; }",
+     "  .mc-req-actions .mc-btn, .mc-send .mc-btn, [data-stop-session] .mc-btn { min-height: 1rem; min-width: 1rem; }"),
     ("phone-landscape-hides-composer", "phone-landscape", "mc-next.css",
      "@media (max-width: 47.99rem), (max-height: 30rem) {", "@media (max-width: 47.99rem) {"),
     ("a11y-no-focus-ring", "a11y-keyboard-and-roles", "mc-next.css",
