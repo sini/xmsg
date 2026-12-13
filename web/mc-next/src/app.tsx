@@ -338,8 +338,9 @@ function pointAt(container: Element, offset: number): [Node, number] {
  * The reading stream. A class component for getSnapshotBeforeUpdate: before any update it notes
  * the first row in view, and after it puts that row back where it was (or keeps the bottom pinned).
  */
-export class MessageList extends Component<ListProps, { newEntries: boolean }> {
-  state = { newEntries: false };
+export class MessageList extends Component<ListProps, { newEntry: string | null }> {
+  state: { newEntry: string | null } = { newEntry: null };
+  private followKey: string | null = null;
   private previousTop = 0;
   private box: HTMLElement | null = null;
   private observer: IntersectionObserver | null = null;
@@ -354,8 +355,8 @@ export class MessageList extends Component<ListProps, { newEntries: boolean }> {
   private onScroll = () => this.recordAnchor();
   private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; };
 
-  shouldComponentUpdate(next: ListProps, state: { newEntries: boolean }): boolean {
-    return next.sig !== this.props.sig || state.newEntries !== this.state.newEntries;
+  shouldComponentUpdate(next: ListProps, state: { newEntry: string | null }): boolean {
+    return next.sig !== this.props.sig || state.newEntry !== this.state.newEntry;
   }
 
   componentDidMount(): void {
@@ -404,6 +405,17 @@ export class MessageList extends Component<ListProps, { newEntries: boolean }> {
   }
 
   componentDidUpdate(previous: ListProps, _s: unknown, anchor: { row: string; offset: number; fallbacks: string[] } | null): void {
+    const key = (item: Item) => item.kind === "msg" ? item.row.key : item.key;
+    let arrival: string | null = null;
+    if (previous.sig !== this.props.sig) {
+      const oldKeys = new Set(previous.items.map(key));
+      for (const item of this.props.items) {
+        if (!oldKeys.has(key(item)) && (
+          item.kind === "tx" && item.order[3] > 0 && this.props.live ||
+          item.kind === "msg" && item.scope === "bound"
+        )) arrival = key(item);
+      }
+    }
     if (this.restoring) this.restore();
     else if (anchor) {
       if (this.box && !this.box.querySelector(`[data-item="${CSS.escape(anchor.row)}"]`)) {
@@ -413,26 +425,26 @@ export class MessageList extends Component<ListProps, { newEntries: boolean }> {
         this.scrollToAnchor(anchor);
       }
     } else {
+      if (arrival) this.followKey = arrival;
       this.scrollToAnchor(null);
     }
-    if (anchor && previous.sig !== this.props.sig && !this.state.newEntries) {
-      const key = (item: Item) => item.kind === "msg" ? item.row.key : item.key;
-      const oldKeys = new Set(previous.items.map(key));
-      const arrived = this.props.items.some((item) => !oldKeys.has(key(item)) && (
-        item.kind === "tx" && item.order[3] > 0 && this.props.live ||
-        item.kind === "msg" && item.scope === "bound"
-      ));
-      if (arrived) this.setState({ newEntries: true });
-    }
+    if (arrival && anchor && arrival !== this.state.newEntry) this.setState({ newEntry: arrival });
     this.previousTop = this.box?.scrollTop ?? 0;
     this.observePending();
+  }
+
+  private followTop(box: HTMLElement): number {
+    const limit = box.scrollHeight - box.clientHeight;
+    const row = this.followKey && box.querySelector<HTMLElement>(`[data-item="${CSS.escape(this.followKey)}"]`);
+    if (!row || row === row.parentElement?.lastElementChild) return limit;
+    return Math.max(0, Math.min(limit, box.scrollTop + row.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom));
   }
 
   /** The first row whose bottom is in view, or null when the reader is at the bottom. */
   private anchorNow(): { row: string; offset: number } | null {
     const box = this.box;
     if (!box) return null;
-    if (box.scrollHeight - box.scrollTop - box.clientHeight < 4) return null;
+    if (box.scrollHeight - box.scrollTop - box.clientHeight < 4 || Math.abs(box.scrollTop - this.followTop(box)) < 4) return null;
     const top = box.getBoundingClientRect().top;
     for (const el of box.querySelectorAll<HTMLElement>("[data-item]:not([data-section])")) {
       const r = el.getBoundingClientRect();
@@ -446,7 +458,7 @@ export class MessageList extends Component<ListProps, { newEntries: boolean }> {
     const box = this.box;
     if (!box) return false;
     if (!anchor) {
-      box.scrollTop = box.scrollHeight;
+      box.scrollTop = this.followTop(box);
       return true;
     }
     const el = box.querySelector<HTMLElement>(`[data-item="${CSS.escape(anchor.row)}"]`);
@@ -494,7 +506,8 @@ export class MessageList extends Component<ListProps, { newEntries: boolean }> {
     const up = top < this.previousTop;
     this.previousTop = top;
     this.props.place.anchor = this.anchorNow();
-    if (!this.props.place.anchor && this.state.newEntries) this.setState({ newEntries: false });
+    if (this.props.place.anchor) this.followKey = null;
+    else if (this.state.newEntry) this.setState({ newEntry: null });
     if (up && top <= 32) this.props.onEarlier?.();
     this.props.onPlace();
   }
@@ -542,10 +555,11 @@ export class MessageList extends Component<ListProps, { newEntries: boolean }> {
       <div class={`mc-stream${live ? " mc-live-transcript" : ""}`} ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
         aria-label="Session timeline" data-stream>
         {earlier}
-        {this.state.newEntries ? <div class="mc-new-entries"><button type="button" class="mc-btn" onClick={() => {
+        {this.state.newEntry ? <div class="mc-new-entries"><button type="button" class="mc-btn" onClick={() => {
+          this.followKey = this.state.newEntry;
           this.scrollToAnchor(null);
-          this.setState({ newEntries: false });
-        }}>{"New entries"}</button></div> : null}
+          this.setState({ newEntry: null });
+        }}>New entries</button></div> : null}
         <ol class="mc-items" aria-live="polite" aria-relevant="additions" data-transcript-events={items.some((item) => item.kind === "tx") ? "" : undefined}>
           {items.map((it) => it.kind === "msg"
             ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
