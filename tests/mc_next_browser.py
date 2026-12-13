@@ -219,7 +219,7 @@ class Fixture:
         self.drop_text_batch_once = False
         self.replaced = False       # the lead session was replaced by LEAD2 (same label)
         self.refuse_upgrade = False
-        self.probe_status = 200
+        self.probe_status = None
         self.probe_count = 0
         self.hold_hello = False
         self.box_stale = False
@@ -744,7 +744,7 @@ def make_handler(fx: Fixture):
                 with fx.cond:
                     fx.probe_count += 1
                     fx.cond.notify_all()
-                self.send_response(fx.probe_status)
+                self.send_response(fx.probe_status or (403 if fx.refuse_upgrade else 200))
                 self.send_header("Content-Length", "0")
                 self.end_headers()
             else:
@@ -1464,6 +1464,8 @@ def cell_scope_reset(run):
         run.fx.send({"v": 1, "type": "gap", "sub": "fleet", "reason": "scope_changed", "unknown_loss": False, "reset": True})
         run.fx.send({"v": 1, "type": "snapshot", "sub": "fleet", "part": 0, "final": True, "stream_epoch": "e2",
                      "cursor": "fleet_c2", "server_at": NOW_MS + 200, "truncated": False, "nodes": run.fx.nodes()})
+        run.fx.send({"v": 1, "type": "continuity_ready", "sub": "fleet",
+                     "read_scope": {**run.fx.read_proof(), "epoch": "e2"}})
         expect(page.locator("[data-fold]").filter(has_text="not found or denied").first).to_be_attached(timeout=8000)
         page.wait_for_timeout(800)
         whole = page.locator("body").inner_text()

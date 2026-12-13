@@ -734,7 +734,15 @@ export class Client {
           this.send({ v: 1, type: "subscribe", id: this.nextId++, sub: att.sub, scope: { kind: "attention" },
             ...(att.cursor ? { cursor: att.cursor } : {}) });
         }
-        if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") this.resetScope();
+        if (msg.type === "gap" && msg.sub === "fleet" && msg.reset) {
+          this.store.wsOpen = false;
+          this.store.reconnecting = true;
+          if (msg.reason === "scope_changed") {
+            this.confirmedReadScope = undefined;
+            this.helloReadScope = undefined;
+            this.resetScope();
+          }
+        }
         this.bind(msg);
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
         if (changed) {
