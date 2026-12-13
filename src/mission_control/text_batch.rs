@@ -24,6 +24,7 @@ use crate::observe_texts::{TextQuery, TextStatus};
 
 /// Origins one batch reads at once.
 pub(super) const ORIGINS_AT_ONCE: usize = 8;
+const READ_WINDOW: std::time::Duration = std::time::Duration::from_secs(12);
 /// Batches one connection may have in flight; another is refused `rate_limited`.
 pub(super) const BATCHES_PER_CONNECTION: usize = 2;
 const CACHE_TTL: Duration = Duration::from_secs(30);
@@ -219,6 +220,7 @@ async fn read_origin(
     fetcher: Arc<dyn super::upstream::TranscriptFetcher>,
     node: String,
     items: Vec<TextItem>,
+    deadline: tokio::time::Instant,
 ) -> (String, Vec<(TextItem, Outcome)>) {
     let queries: Vec<TextQuery> = items
         .iter()
@@ -228,16 +230,21 @@ async fn read_origin(
             receipt: item.receipt.clone(),
         })
         .collect();
-    let read = fetcher
-        .fetch_texts(&node, &queries)
-        .await
-        .and_then(|results| {
-            if results.len() == items.len() {
-                Ok(results)
-            } else {
-                Err(crate::observe_collector_net::Error::Malformed)
-            }
-        });
+    use crate::observe_collector_net::Error;
+    let read = if tokio::time::Instant::now() >= deadline {
+        Err(Error::Pending)
+    } else {
+        tokio::time::timeout_at(deadline, fetcher.fetch_texts(&node, &queries))
+            .await
+            .unwrap_or(Err(Error::Pending))
+    }
+    .and_then(|results| {
+        if results.len() == items.len() {
+            Ok(results)
+        } else {
+            Err(crate::observe_collector_net::Error::Malformed)
+        }
+    });
     let answers = match read {
         Ok(results) => items
             .into_iter()
@@ -255,7 +262,11 @@ async fn read_origin(
             })
             .collect(),
         Err(error) => {
-            let code = super::upstream::fetch_code(error);
+            let code = if error == crate::observe_collector_net::Error::Pending {
+                Code::Deferred
+            } else {
+                super::upstream::fetch_code(error)
+            };
             items.into_iter().map(|item| (item, Err(code))).collect()
         }
     };
@@ -369,9 +380,10 @@ pub(super) async fn run(
         origins.entry(item.node.clone()).or_default().push(item);
     }
     let mut reads = Vec::new();
+    let deadline = tokio::time::Instant::now() + READ_WINDOW;
     for (node, items) in origins {
         match hub.transcript_fetcher_for(super::transport::grants(&record), &node, &masked) {
-            Ok(fetcher) => reads.push(read_origin(fetcher, node, items)),
+            Ok(fetcher) => reads.push(read_origin(fetcher, node, items, deadline)),
             Err(code) => now.extend(items.into_iter().map(|item| (item, Err(code)))),
         }
     }

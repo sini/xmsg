@@ -216,6 +216,7 @@ class Fixture:
         self.rev = 1
         self.bodies = True          # the grant includes message_body and transcript
         self.batch = False          # the hello offers text_batch: a page of rows in one request
+        self.drop_text_batch_once = False
         self.replaced = False       # the lead session was replaced by LEAD2 (same label)
         self.refuse_upgrade = False
         self.box_stale = False
@@ -501,6 +502,9 @@ class Fixture:
             else:
                 answer()
         elif t == "text_batch":
+            if self.drop_text_batch_once:
+                self.drop_text_batch_once = False
+                return
             for item in msg["items"]:
                 mid, seq = item["message_id"], item.get("seq")
                 out = {"v": 1, "type": "text_item", "re": msg["id"], "node": item["node"], "message_id": mid}
@@ -819,6 +823,23 @@ def cell_text_batch(run):
         # One request for the page, one for the row whose answer was rate limited.
         assert len(batches) == 2, f"{len(batches)} text_batch requests: {[len(f['items']) for f in batches]}"
         assert batches[1]["items"] == [{"node": BOX, "message_id": f"m-{PAIRS - 2}", "seq": 1}], batches[1]["items"]
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_text_watchdog(run):
+    """A lost batch response is retried once without dropping the authenticated socket."""
+    run.fx.batch = True
+    run.fx.drop_text_batch_once = True
+    before = len(run.fx.frames)
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        expect(page.locator(".mc-text").filter(has_text=send_text(PAIRS - 1))).to_be_visible(timeout=22000)
+        batches = [f for f in run.fx.frames[before:] if f.get("type") == "text_batch"]
+        assert len(batches) == 2, batches
+        assert batches[0]["id"] != batches[1]["id"]
+        assert batches[0]["items"] == batches[1]["items"]
         assert not page.errors, page.errors
     finally:
         context.close()
@@ -3386,6 +3407,7 @@ CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
     "text-batch": cell_text_batch,
+    "text-watchdog": cell_text_watchdog,
     "text-mixed-seqs": cell_text_mixed_sequences,
     "text-mixed-versions": cell_text_mixed_versions,
     "drag-select": cell_drag_select,

@@ -14,6 +14,7 @@ import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/s
  */
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
 import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt } from "../../mc-roster/src/protocol.ts";
+import { TextReadRetry } from "../../mc-roster/src/text-read.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
 import { interruptReason, reviewMatches } from "../../mc-roster/src/commands.ts";
 import type { ExecutorCommand } from "../../mc-roster/src/commands.ts";
@@ -137,7 +138,6 @@ export interface HarnessLiveView {
 
 const LIVE_HARNESS_ROWS = 256;
 
-const RATE_BACKOFF_MS = 15_000;
 /** One text_batch: a page of rows, well inside the 16 KiB client frame. */
 const BATCH_ROWS = 100;
 const BATCH_BYTES = 12 * 1024;
@@ -172,7 +172,7 @@ export class Client {
   /** The text_batch in flight: its unanswered jobs by exact key. */
   private pumpQueued = false;
   private batch: { id: number; jobs: Map<string, FetchJob>; epoch: number } | null = null;
-  private backoffUntil = 0;
+  private textReads = new TextReadRetry();
   /** Set when authority is lost; no read is sent again until a new connection is admitted. */
   private halted = false;
   /** False until this connection's own hello arrives; no projection frame applies before it. */
@@ -243,7 +243,7 @@ export class Client {
 
   private pump(): void {
     if (this.halted || this.inFlight || this.batch || !this.store.wsOpen || this.queue.length === 0) return;
-    const wait = this.backoffUntil - Date.now();
+    const wait = this.textReads.backoffUntil - Date.now();
     if (wait > 0) {
       if (this.timer === null) this.timer = window.setTimeout(() => { this.timer = null; this.pump(); }, wait);
       return;
@@ -252,6 +252,7 @@ export class Client {
     const job = this.queue.shift()!;
     const id = this.nextId++;
     this.inFlight = { id, job, epoch: this.epoch };
+    this.watchText(id);
     const key = bodyTextKey(job.node, job.messageId, job.receipt);
     if (job.legacy) {
       if (this.store.legacyTextState(job)?.error === "unsupported") {
@@ -259,6 +260,7 @@ export class Client {
         this.send(legacyTextRequest(id, job));
       } else {
         this.inFlight = null;
+        this.textReads.finish(id);
         this.pump();
       }
     } else if (job.kind === "body") {
@@ -295,6 +297,7 @@ export class Client {
     this.queue = rest;
     const id = this.nextId++;
     this.batch = { id, jobs, epoch: this.epoch };
+    this.watchText(id);
     for (const job of jobs.values()) {
       const key = bodyTextKey(job.node, job.messageId, job.receipt);
       if (job.kind === "body") this.store.messageBodies.set(key, { loading: true });
@@ -314,40 +317,45 @@ export class Client {
     }
     if (msg.type !== "text_batch_done" && msg.type !== "error") return false;
     this.batch = null;
-    if (msg.type === "error" && msg.code === "rate_limited") this.backoffUntil = Date.now() + RATE_BACKOFF_MS;
+    this.textReads.finish(b.id);
     if (b.epoch === this.epoch) {
-      // A row the batch did not answer is not left loading; a refused batch is asked again later.
-      for (const job of b.jobs.values()) {
-        const key = bodyTextKey(job.node, job.messageId, job.receipt);
-        const replyKey = job.kind === "reply" && job.seq !== undefined ? exactReplyKey(job.node, job.messageId, job.seq) : null;
-        const st = replyKey === null ? this.store.messageBodies.get(key) : this.store.exactReplies.get(replyKey);
-        if (!st?.loading) continue;
-        if (msg.type === "error" && msg.code !== "rate_limited") {
-          if (replyKey === null) this.store.messageBodies.set(key, { loading: false, error: msg.code });
-          else this.store.exactReplies.set(replyKey, { loading: false, error: msg.code });
-          continue;
-        }
-        if (replyKey === null) this.store.messageBodies.delete(key);
-        else this.store.exactReplies.delete(replyKey);
-        if (msg.type === "error") this.queue.push(job);
-      }
+      const code = msg.type === "error" ? msg.code : "deferred";
+      for (const job of b.jobs.values()) this.settleBatchJob(job, code);
       this.emit("data");
     }
     this.pump();
     return true;
   }
 
-  private applyItem(b: NonNullable<Client["batch"]>, msg: TextItem): void {
-    const key = bodyTextKey(msg.node, msg.message_id, msg.receipt);
-    const job: FetchJob = msg.seq === undefined ? { kind: "body", node: msg.node, messageId: msg.message_id, receipt: msg.receipt }
-      : { kind: "reply", node: msg.node, messageId: msg.message_id, seq: msg.seq };
-    if (!b.jobs.delete(jobKey(job))) return;
-    if (msg.code === "rate_limited") {
-      this.backoffUntil = Date.now() + RATE_BACKOFF_MS;
-      if (msg.seq === undefined) this.store.messageBodies.delete(key);
-      else this.store.exactReplies.delete(exactReplyKey(msg.node, msg.message_id, msg.seq));
+  private watchText(id: number): void {
+    this.textReads.watch(id, () => {
+      this.settleFetch({ v: 1, type: "error", re: id, code: "deferred", fatal: false });
+    });
+  }
+
+  private settleBatchJob(job: FetchJob, code: string): void {
+    const states = job.seq === undefined ? this.store.messageBodies : this.store.exactReplies;
+    const key = job.seq === undefined ? bodyTextKey(job.node, job.messageId, job.receipt)
+      : exactReplyKey(job.node, job.messageId, job.seq);
+    if (this.textReads.retry(jobKey(job), code)) {
+      states.delete(key);
       this.queue.push(job);
     } else {
+      states.set(key, { loading: false, error: code });
+    }
+  }
+
+  private applyItem(b: NonNullable<Client["batch"]>, msg: TextItem): void {
+    const item: FetchJob = msg.seq === undefined ? { kind: "body", node: msg.node, messageId: msg.message_id, receipt: msg.receipt }
+      : { kind: "reply", node: msg.node, messageId: msg.message_id, seq: msg.seq };
+    const key = jobKey(item);
+    const job = b.jobs.get(key);
+    if (!job) return;
+    b.jobs.delete(key);
+    if (msg.code !== undefined) {
+      this.settleBatchJob(job, msg.code);
+    } else {
+      this.textReads.settled(key);
       this.store.applyTextItem(msg);
     }
     this.emit("data");
@@ -360,13 +368,13 @@ export class Client {
     if (!f || !("re" in msg) || msg.re !== f.id) return false;
     if (msg.type !== "message_body" && msg.type !== "transcript" && msg.type !== "error") return false;
     this.inFlight = null;
+    this.textReads.finish(f.id);
     if (f.epoch !== this.epoch) return true;
     const key = transcriptKey(f.job.node, f.job.messageId);
     if (f.job.legacy) {
       this.store.settleLegacyText(f.job, msg);
     } else if (msg.type === "error") {
-      if (msg.code === "rate_limited") {
-        this.backoffUntil = Date.now() + RATE_BACKOFF_MS;
+      if (this.textReads.retry(jobKey(f.job), msg.code)) {
         if (f.job.kind === "body") this.store.messageBodies.delete(key);
         else {
           const prev = this.store.transcripts.get(key);
@@ -380,6 +388,7 @@ export class Client {
         this.store.transcripts.set(key, { loading: false, error: msg.code, replies: this.store.transcripts.get(key)?.replies });
       }
     } else {
+      this.textReads.settled(jobKey(f.job));
       this.store.applyMessage(msg, 0, Date.now());
     }
     this.emit("data");
@@ -408,6 +417,7 @@ export class Client {
     this.queue = [];
     this.inFlight = null;
     this.batch = null;
+    this.textReads.clear();
     // Also clears message bodies and replies (RosterStore.clearGrantScoped).
     this.store.clearAllForReauth();
     this.historyRequest = undefined;
@@ -449,6 +459,7 @@ export class Client {
     this.queue = [];
     this.inFlight = null;
     this.batch = null;
+    this.textReads.clear();
     this.bindings.clear();
     this.sessionActions.clear();
     this.harness = null;
@@ -583,6 +594,7 @@ export class Client {
       this.inFlight = null;
       this.harness = null;
       this.batch = null;
+      this.textReads.clear();
       this.closeExecutors();
       this.closeSends();
       if (ev.code === 4409) {

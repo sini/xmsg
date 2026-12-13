@@ -4,6 +4,7 @@ import { endpointSelection as agentSelection, executorSelection, sessionPanel, t
 import { choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import type { LegacyTextTarget } from "./projection.ts";
+import { TextReadRetry } from "./text-read.ts";
 import { bodyTextKey, CLIENT_DEFAULTS, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
 import type { ExecutorSessionRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt } from "./protocol.ts";
@@ -67,6 +68,7 @@ class MissionControlClient {
   private readonly pendingLegacyText = new Map<number, LegacyTextTarget>();
   private readonly pendingTranscripts = new Map<number, string>();
   private readonly pendingMessageBodies = new Map<number, string>();
+  private textReads = new TextReadRetry();
   private textBackoffUntil = 0;
   /** The text_batch in flight: its id, its rows' keys, and the reply seqs still unanswered per message. */
   private textBatch: { id: number; bodies: Set<string>; replies: Set<string> } | null = null;
@@ -380,7 +382,7 @@ class MissionControlClient {
    */
   private readText(): void {
     if (this.viewer || this.textHalted || !this.store.wsOpen) return;
-    const wait = this.textBackoffUntil - Date.now();
+    const wait = Math.max(this.textBackoffUntil, this.textReads.backoffUntil) - Date.now();
     if (wait > 0) {
       this.textTimer ??= window.setTimeout(() => { this.textTimer = null; this.renderNow(); }, wait);
       return;
@@ -437,26 +439,29 @@ class MissionControlClient {
     for (const key of bodies) this.store.messageBodies.set(key, { loading: true });
     for (const key of replies) this.store.exactReplies.set(key, { loading: true });
     this.textBatch = { id, bodies, replies };
+    this.textReads.watch(id, () => {
+      if (this.textBatch?.id !== id) return;
+      this.settleTextBatch("deferred");
+      this.renderNow();
+    });
     this.sendJson({ v: 1, type: "text_batch", id, items });
   }
 
-  /** Ends the batch in flight: a row it did not answer is not left loading. */
-  private settleTextBatch(code?: string): void {
+  /** Ends the batch in flight and handles any missing item frames. */
+  private settleTextBatch(code = "deferred"): void {
     const batch = this.textBatch;
     if (!batch) return;
     this.textBatch = null;
-    if (code === "rate_limited") this.textBackoffUntil = Date.now() + TEXT_BACKOFF_MS;
-    const failed = code && code !== "rate_limited" ? { loading: false, error: code } : null;
-    for (const key of batch.bodies) {
-      if (!this.store.messageBodies.get(key)?.loading) continue;
-      if (failed) this.store.messageBodies.set(key, failed);
-      else this.store.messageBodies.delete(key);
-    }
-    for (const key of batch.replies) {
-      if (!this.store.exactReplies.get(key)?.loading) continue;
-      if (failed) this.store.exactReplies.set(key, failed);
-      else this.store.exactReplies.delete(key);
-    }
+    this.textReads.finish(batch.id);
+    for (const key of batch.bodies) this.settleTextKey(key, false, code);
+    for (const key of batch.replies) this.settleTextKey(key, true, code);
+  }
+
+  private settleTextKey(key: string, reply: boolean, code: string): void {
+    const states = reply ? this.store.exactReplies : this.store.messageBodies;
+    if (!states.get(key)?.loading) return;
+    if (this.textReads.retry(key, code)) states.delete(key);
+    else states.set(key, { loading: false, error: code });
   }
 
   private receiveTextItem(msg: TextItem): void {
@@ -465,11 +470,10 @@ class MissionControlClient {
     const key = bodyTextKey(msg.node, msg.message_id, msg.receipt);
     const replyKey = msg.seq === undefined ? null : exactReplyKey(msg.node, msg.message_id, msg.seq);
     if (replyKey === null ? !batch.bodies.delete(key) : !batch.replies.delete(replyKey)) return;
-    if (msg.code === "rate_limited") {
-      this.textBackoffUntil = Date.now() + TEXT_BACKOFF_MS;
-      if (replyKey === null) this.store.messageBodies.delete(key);
-      else this.store.exactReplies.delete(replyKey);
+    if (msg.code !== undefined) {
+      this.settleTextKey(replyKey ?? key, replyKey !== null, msg.code);
     } else {
+      this.textReads.settled(replyKey ?? key);
       this.store.applyTextItem(msg);
     }
     this.textRender ??= requestAnimationFrame(() => {
@@ -629,6 +633,7 @@ class MissionControlClient {
     this.pendingLegacyText.clear();
     this.pendingTranscripts.clear();
     this.textBatch = null;
+    this.textReads.clear();
     this.harnessView = null;
     this.pane = null;
     // A choice's form is read under the grant too; its reads and answers are abandoned with it.
@@ -1432,6 +1437,7 @@ class MissionControlClient {
           this.pendingLegacyText.clear();
           this.pendingTranscripts.clear();
           this.textBatch = null;
+          this.textReads.clear();
         }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.applyPendingRoute();
@@ -1476,6 +1482,8 @@ class MissionControlClient {
       this.pendingLegacyText.clear();
       this.pendingTranscripts.clear();
       this.pendingMessageBodies.clear();
+      this.settleTextBatch("deferred");
+      this.textReads.clear();
       this.store.executors.clear();
       this.store.executorRejections.clear();
       this.store.selectedExecutorSub = null;

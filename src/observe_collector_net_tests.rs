@@ -2189,3 +2189,41 @@ async fn harness_tail_negotiates_legacy_only_on_first_page() {
     ));
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 4);
 }
+
+#[tokio::test]
+async fn text_read_waits_for_a_held_slot_without_sending_twice() {
+    let fixture = Fixture::new().await;
+    let client = Client::new(&fixture.load().unwrap()).unwrap();
+    let source = &client.sources[0];
+    let permit = source.slot.clone().try_acquire_owned().unwrap();
+    let items = [crate::observe_texts::TextQuery {
+        message_id: "held-text".into(),
+        seq: None,
+        receipt: None,
+    }];
+    fixture.set_response(
+        "200 OK",
+        "",
+        &serde_json::to_vec(&json!({
+            "v":2,"node":source.node,"items":[{"message_id":"held-text","status":"ok"}]
+        }))
+        .unwrap(),
+    );
+    let read = client.texts(&source.node, &items);
+    tokio::pin!(read);
+    let first_poll = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(read.as_mut(), cx))
+    })
+    .await;
+    assert!(first_poll.is_pending());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let after_wait = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(read.as_mut(), cx))
+    })
+    .await;
+    assert!(after_wait.is_pending(), "{after_wait:?}");
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+    drop(permit);
+    assert_eq!(read.await.unwrap().items.len(), 1);
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+}
