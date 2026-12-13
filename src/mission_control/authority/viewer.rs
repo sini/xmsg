@@ -167,6 +167,7 @@ impl ViewerPolicy {
                 scope: entry.scope.clone(),
                 expires_at: Some(entry.expires_at),
                 legacy_viewer: true,
+                transcript_targets: Vec::new(),
             })
             .chain(self.viewer_groups.iter().map(|entry| GrantEntry {
                 name: format!("viewer_groups[{}]", entry.group),
@@ -176,6 +177,7 @@ impl ViewerPolicy {
                 scope: entry.scope.clone(),
                 expires_at: Some(entry.expires_at),
                 legacy_viewer: true,
+                transcript_targets: Vec::new(),
             }))
     }
 

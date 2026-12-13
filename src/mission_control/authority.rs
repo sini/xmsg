@@ -594,6 +594,10 @@ CREATE TABLE IF NOT EXISTS reviewer_invites (
     state TEXT NOT NULL CHECK(state IN ('pending','redeemed','revoked')),
     redeemed_record TEXT
 );
+CREATE TABLE IF NOT EXISTS reviewer_transcript_invites (
+    invite_id TEXT PRIMARY KEY REFERENCES reviewer_invites(invite_id) ON DELETE CASCADE,
+    grant_digest BLOB NOT NULL
+);
 CREATE INDEX IF NOT EXISTS reviewer_invites_pending ON reviewer_invites(expires_at) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS native_parent_leases (
     record_id TEXT PRIMARY KEY REFERENCES records(id)

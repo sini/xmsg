@@ -27,6 +27,15 @@ pub(in crate::mission_control) struct ReviewerSession {
     pub expires_at: i64,
 }
 
+fn transcript_grant_digest(grant: &GrantEntry) -> Result<Option<Vec<u8>>> {
+    use sha2::{Digest, Sha256};
+    if grant.has_permission(Permission::ObserveTranscript) {
+        Ok(Some(Sha256::digest(encode(grant)?.as_bytes()).to_vec()))
+    } else {
+        Ok(None)
+    }
+}
+
 fn invite_grant<'a>(
     policy: &'a GrantPolicy,
     name: &str,
@@ -100,6 +109,7 @@ impl Authority {
         let (grant, label) =
             invite_grant(&state.grant_policy, grant_name, at).ok_or(AuthorityError::Denied)?;
         let label = label.to_owned();
+        let grant_digest = transcript_grant_digest(grant)?;
         let expiry = at.saturating_add(ttl as i64).min(grant.expiry_limit());
         let tx = state
             .conn
@@ -120,6 +130,12 @@ impl Authority {
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'pending')",
             params![digest.as_slice(),id,grant_name,label,owner.principal,manager,at,expiry],
         )?;
+        if let Some(grant_digest) = grant_digest {
+            tx.execute(
+                "INSERT INTO reviewer_transcript_invites(invite_id,grant_digest) VALUES(?1,?2)",
+                params![id, grant_digest],
+            )?;
+        }
         tx.execute(
             "INSERT INTO audit(at,action,principal,record_id,grant_name,outcome) VALUES(?1,'invite_mint',?2,?3,?4,?5)",
             params![at,owner.principal,manager,grant_name,id],
@@ -137,16 +153,18 @@ impl Authority {
         };
         let state = self.locked()?;
         let at = now();
-        let row: Option<(String, String, i64)> = state.conn.query_row(
-            "SELECT grant_name,label,expires_at FROM reviewer_invites WHERE digest=?1 AND state='pending' AND expires_at>?2",
-            params![digest.as_slice(),at], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        let row: Option<(String, String, i64, Option<Vec<u8>>)> = state.conn.query_row(
+            "SELECT grant_name,label,expires_at,grant_digest FROM reviewer_invites LEFT JOIN reviewer_transcript_invites USING(invite_id) WHERE digest=?1 AND state='pending' AND expires_at>?2",
+            params![digest.as_slice(),at], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         ).optional()?;
-        Ok(row.and_then(|(grant, label, expires_at)| {
+        Ok(row.and_then(|(grant, label, expires_at, pinned)| {
             let (entry, current) = invite_grant(&state.grant_policy, &grant, at)?;
-            (current == label).then(|| InvitePreview {
-                label,
-                preset: entry.preset,
-                expires_at: expires_at.min(entry.expiry_limit()),
+            (current == label && transcript_grant_digest(entry).ok()? == pinned).then(|| {
+                InvitePreview {
+                    label,
+                    preset: entry.preset,
+                    expires_at: expires_at.min(entry.expiry_limit()),
+                }
             })
         }))
     }
@@ -160,15 +178,16 @@ impl Authority {
         let tx = state
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let Some((id, name, label)) = tx
+        let Some((id, name, label, pinned)) = tx
             .query_row(
-                "SELECT invite_id,grant_name,label FROM reviewer_invites WHERE digest=?1",
+                "SELECT invite_id,grant_name,label,grant_digest FROM reviewer_invites LEFT JOIN reviewer_transcript_invites USING(invite_id) WHERE digest=?1",
                 [digest.as_slice()],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, Option<Vec<u8>>>(3)?,
                     ))
                 },
             )
@@ -178,7 +197,9 @@ impl Authority {
             return Err(AuthorityError::Denied);
         };
         let grant = invite_grant(&policy, &name, at)
-            .filter(|(_, current)| *current == label)
+            .filter(|(entry, current)| {
+                *current == label && transcript_grant_digest(entry).ok().as_ref() == Some(&pinned)
+            })
             .map(|(entry, _)| entry);
         let changed = if grant.is_some() {
             tx.execute(

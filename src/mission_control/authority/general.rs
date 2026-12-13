@@ -600,6 +600,24 @@ impl State {
             .map_err(Into::into)
     }
 
+    pub(in crate::mission_control) fn transcript_target(
+        &self,
+        record: &Record,
+        node: &str,
+        endpoint: &str,
+    ) -> Option<super::grant_policy::TranscriptTarget> {
+        let (_, raw) = self.general_grant(&record.record_id).ok()??;
+        let saved = decode_record_grant(&raw).ok()?;
+        if !saved.chosen.is_active(now()) {
+            return None;
+        }
+        saved
+            .chosen
+            .transcript_targets
+            .into_iter()
+            .find(|target| target.node == node && target.endpoint == endpoint)
+    }
+
     pub(super) fn general_grant(&self, id: &str) -> Result<Option<(String, String)>> {
         self.conn
             .query_row(
