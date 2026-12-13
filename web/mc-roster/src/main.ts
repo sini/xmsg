@@ -1038,7 +1038,10 @@ class MissionControlClient {
       } else if (msg.outcome === "refused") {
         this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
       } else if (
-        (msg.outcome === "effect_unknown" && msg.code !== "pending" && msg.code !== "outcome_unknown") ||
+        ((msg.re === undefined || msg.lookup === true) &&
+          msg.outcome === "effect_unknown" &&
+          msg.code !== "pending" &&
+          msg.code !== "outcome_unknown") ||
         state.committed && msg.code === "outcome_unknown"
       ) {
         this.sends.set(key, { ...state, stage: "unknown" });
