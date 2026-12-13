@@ -230,7 +230,7 @@ export class Client {
       for (const l of this.listeners) l(change);
       return;
     }
-    if (immediate) {
+    if (immediate || this.halted) {
       if (this.dataTimer !== null) {
         window.clearTimeout(this.dataTimer);
         this.dataTimer = null;
@@ -591,7 +591,7 @@ export class Client {
     this.sessionActions.clear();
     // In-flight and settled sends go too; the typed draft is the tab's (model.ts forgetPlaces).
     this.clearSends();
-    this.emit("data", true);
+    this.emit("data");
   }
 
   /**
