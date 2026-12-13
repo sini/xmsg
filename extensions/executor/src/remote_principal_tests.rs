@@ -893,3 +893,5 @@ fn remote_interrupt_and_replace_are_fresh_replayable_remote_effects() {
         assert_eq!(old["code"], "deadline_expired", "{verb}: {old}");
     }
 }
+
+mod routed_stop;

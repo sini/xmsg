@@ -988,6 +988,7 @@ dependencies = [
  "hex",
  "libc",
  "rcgen",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
