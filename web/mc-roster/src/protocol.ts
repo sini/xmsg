@@ -304,7 +304,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -713,6 +713,7 @@ export type HarnessLiveDisplay =
 
 export interface HarnessLiveRow {
   offset: number;
+  timestamp?: string;
   display: HarnessLiveDisplay;
 }
 
@@ -754,24 +755,28 @@ function decodeHarnessLive(raw: unknown): HarnessLiveFrame {
   if (rows.length > 32 || (gap && (rows.length || snapshot))) throw new DecodeError("invalid harness live page");
   let previous: number | undefined;
   const decoded = rows.map((data): HarnessLiveRow => {
-    const row = asObject(data, "live harness row", new Set(["offset", "display"]));
+    const row = asObject(data, "live harness row", new Set(["offset", "display", "timestamp"]));
     const offset = asInt(row.offset, "live harness offset", 1, watermark);
     if (previous !== undefined && offset !== previous + 1) throw new DecodeError("unordered harness live rows");
+    const timestamp = row.timestamp === undefined ? undefined : asString(row.timestamp, "live harness timestamp");
+    if (timestamp !== undefined && (timestamp.length > 40 || !Number.isFinite(Date.parse(timestamp)))) {
+      throw new DecodeError("invalid harness live timestamp");
+    }
     previous = offset;
     const item = row.display as Record<string, unknown> | null;
     const kind = asString(item?.kind, "live harness kind");
     if (kind === "message") {
       const value = asObject(item, "live harness message", new Set(["kind", "role", "content"]));
       const role = asEnum(value.role, new Set(["user", "assistant"] as const), "live harness role");
-      return { offset, display: { kind, role, content: decodeHarnessText(value.content) } };
+      return { offset, timestamp, display: { kind, role, content: decodeHarnessText(value.content) } };
     }
     if (kind === "turn_completed") {
       const value = asObject(item, "live harness completion", new Set(["kind", "error"]));
-      return { offset, display: { kind, error: asBool(value.error, "live harness error") } };
+      return { offset, timestamp, display: { kind, error: asBool(value.error, "live harness error") } };
     }
     if (kind === "turn_aborted" || kind === "turn_started") {
       asObject(item, "live harness turn", new Set(["kind"]));
-      return { offset, display: { kind } };
+      return { offset, timestamp, display: { kind } };
     }
     throw new DecodeError("invalid live harness event");
   });

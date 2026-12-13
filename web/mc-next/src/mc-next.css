@@ -56,7 +56,7 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
 .mc-status-offline { color: var(--bad); }
 .mc-sources { display: flex; gap: 0.5rem; flex-wrap: wrap; font-size: 0.85rem; }
 .mc-source { font: inherit; padding: 0.15rem 0.5rem; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
-.mc-source[aria-selected="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.mc-source[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .mc-filters { display: flex; flex-wrap: wrap; gap: 0.35rem 0.75rem; align-items: center; margin-top: 0.4rem; font-size: 0.78rem; }
 .mc-filter-group { display: flex; flex-wrap: wrap; gap: 0.25rem; align-items: center; }
 .mc-filter-label { color: var(--muted); margin-right: 0.1rem; }
@@ -128,3 +128,5 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
 }
 
 [data-transcript-pane] { overflow-anchor: none; }
+
+.mc-new-entries { position: sticky; top: 0; height: 0; z-index: 1; }

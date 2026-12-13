@@ -4791,6 +4791,7 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
         format!("{claude_page}\n").as_bytes(),
     );
     let selection = Selection {
+        timestamps: false,
         session: SESSION.into(),
         checkpoint: None,
     };
@@ -4882,6 +4883,7 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
             record,
             node.clone(),
             Selection {
+                timestamps: false,
                 session: SESSION.into(),
                 checkpoint,
             },

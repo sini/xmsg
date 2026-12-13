@@ -239,6 +239,9 @@ class Fixture:
         self.attest = False         # set_approval rows carry an exact binding to their address's current generation
         self.harness_live = False
         self.harness_live_history = False
+        self.harness_live_timestamps = False
+        self.earlier_transcript_timestamp = None
+        self.earlier_history = []
         self.harness_live_claude = False
         self.harness_live_unsupported = False
         self.history_before = None
@@ -270,6 +273,7 @@ class Fixture:
         return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
                 + (["harness_live_lane"] if self.harness_live else [])
                 + (["harness_live_history"] if self.harness_live_history else [])
+                + (["harness_live_timestamps"] if self.harness_live_timestamps else [])
                 + (["harness_live_claude"] if self.harness_live_claude else [])
                 + (["text_batch"] if self.batch and self.bodies else []) + (
             ["send"] if self.send_cap else []))
@@ -427,6 +431,8 @@ class Fixture:
         if t == "hello":
             offered = msg.get("capabilities")
             caps = (["harness_live"] if self.harness_live else []) if offered == ["harness_live"] else self.caps()
+            if "harness_live_timestamps" not in (offered or []):
+                caps = [cap for cap in caps if cap != "harness_live_timestamps"]
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": caps,
                 "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser"},
@@ -436,7 +442,7 @@ class Fixture:
         elif t == "history":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000,
-                "truncated": False, "items": history() + self.extra_history,
+                "truncated": False, "items": history() + self.extra_history + (self.earlier_history if "before" in msg else []),
                 **({"before": self.history_before} if self.history_before and "before" not in msg else {})}))
         elif t == "message_body":
             mid = msg["message_id"]
@@ -579,7 +585,8 @@ class Fixture:
                                       for i in range(36)] + page["events"]
             if self.harness_live_history and msg.get("live_before"):
                 page = {"events": [{"kind": "message", "role": "assistant",
-                                    "content": {"text": "Before the live snapshot", "truncated": False}}],
+                                    "content": {"text": "Before the live snapshot", "truncated": False},
+                                    **({"timestamp": self.earlier_transcript_timestamp} if self.earlier_transcript_timestamp else {})}],
                         **empty, "newest_first": True}
             ws_send_text(conn, json.dumps({"v": 1, "type": "harness_transcript", "re": msg["id"], "node": msg["node"],
                                            "session": msg["session"], "page": page}))
@@ -1288,7 +1295,7 @@ def cell_same_address_replacement(run):
         expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD, 2)}']")).to_be_visible()
         expect(page.locator("[data-scope='bound']")).to_have_count(0)
         expect(page.locator("[data-scope='history'] .mc-text").filter(has_text=GEN1_TEXT)).to_be_visible()
-        expect(page.locator("[data-section='history']")).to_contain_text("earlier generation 1")
+        expect(page.locator("[data-section='history']")).to_contain_text("no verified conversation generation")
         expect(page.locator("[data-draft]")).to_have_value("")
         live(run, "m-g2", LEAD, BUILD, 902)
         expect(page.locator("[data-scope='bound'] .mc-text").filter(has_text=GEN2_TEXT)).to_be_visible(timeout=5000)
@@ -1521,20 +1528,19 @@ def cell_picker_host_filter(run):
 
 
 def cell_empty_opens_transcript(run):
-    """An empty xmsg conversation says so plainly and opens the harness transcript; a busy one opens on xmsg."""
+    """The merged view shows harness entries even when the xmsg lane is empty."""
     context, page = run.page(conv_hash(WS1, QUIET))
     try:
         expect(page.locator("[data-state='no-messages']")).to_contain_text("No xmsg messages with this session yet.")
-        expect(page.locator("[data-state='no-messages']")).to_contain_text("open the Harness transcript tab")
-        expect(page.locator("[data-source-tab='transcript']")).to_have_attribute("aria-selected", "true")
+        expect(page.locator("[data-source-tab='both']")).to_have_attribute("aria-pressed", "true")
         expect(page.locator("[data-transcript-pane]")).to_contain_text(TX_USER, timeout=8000)
         reads = frames_of(run.fx, "harness_transcript")
         assert len(reads) == 1 and reads[0]["node"] == WS1 and f"{reads[0]['session']}@{WS1}" == QUIET, reads
         assert set(reads[0]) == {"v", "type", "id", "node", "session"}, reads[0]
         page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD)}']").click()
         expect(page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 1))).to_be_visible(timeout=8000)
-        expect(page.locator("[data-source-tab='xmsg']")).to_have_attribute("aria-selected", "true")
-        expect(page.locator("[data-transcript-pane]")).to_have_count(0)
+        expect(page.locator("[data-source-tab='both']")).to_have_attribute("aria-pressed", "true")
+        expect(page.locator("[data-transcript-pane]")).to_contain_text(TX_USER, timeout=8000)
         assert len(frames_of(run.fx, "harness_transcript")) == 2, frames_of(run.fx, "harness_transcript")
     finally:
         context.close()
@@ -1546,9 +1552,12 @@ def wait_live_open(fx, count):
         return frames_of(fx, "harness_live")[count - 1]
 
 
-def live_frame(fx, request, incarnation, entries, watermark, snapshot=False, gap=False, node=BOX):
+def live_frame(fx, request, incarnation, entries, watermark, snapshot=False, gap=False, node=BOX, times=None):
     rows = [{"offset": offset, "display": {"kind": "message", "role": "assistant",
              "content": {"text": text, "truncated": False}}} for offset, text in entries]
+    for row in rows:
+        if times and row["offset"] in times:
+            row["timestamp"] = times[row["offset"]]
     ws_send_text(fx.conns[-1], json.dumps({"v": 1, "type": "harness_live",
         "re": request["id"], "sub": request["sub"], "frame": {
             "v": 1, "node": node, "session": request["query"]["session"], "snapshot": snapshot,
@@ -1563,7 +1572,6 @@ def exercise_transcript_live(run, node, endpoint_id):
     run.fx.history_before = "older"
     context, page = run.page(conv_hash(node, endpoint_id))
     try:
-        page.locator("[data-source-tab='transcript']").click()
         first = wait_live_open(run.fx, 1)
         assert first["query"] == {"session": endpoint_id.split("@")[0], "checkpoint": None}, first
         page.locator("[data-coverage] summary").click()
@@ -1594,7 +1602,7 @@ def exercise_transcript_live(run, node, endpoint_id):
         assert third["query"]["checkpoint"]["offset"] == 6, third
         new_epoch = "01J00000000000000000000002"
         send_frame(third, new_epoch, [], 4, gap=True)
-        expect(pane.locator("[data-live-transcript-state='gap']")).to_contain_text("Some live transcript entries were missed")
+        expect(pane.locator("[data-live-transcript-state='gap']")).to_contain_text("Harness transcript gap.")
         pane.get_by_role("button", name="Load latest transcript").click()
         fourth = wait_live_open(run.fx, 4)
         assert fourth["query"]["checkpoint"] is None
@@ -1671,7 +1679,7 @@ def cell_transcript_live_follow(run):
         }""")
         region.evaluate("""el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")); }""")
         live_frame(run.fx, request, epoch, [(17, "New text while reading earlier entries")], 17)
-        jump = page.get_by_role("button", name="New transcript entries")
+        jump = page.get_by_role("button", name="New entries")
         expect(jump).to_be_visible()
         assert region.evaluate("el => el.scrollTop") < 8
         jump.click()
@@ -1736,10 +1744,10 @@ def cell_transcript_readonly(run):
         page.locator("[data-source-tab='transcript']").click()
         pane = page.locator("[data-transcript-pane]")
         expect(pane.locator("[data-transcript-label]")).to_contain_text(
-            "Harness transcript · a separate source from the xmsg conversation, read-only")
+            "Harness transcript · read-only")
         expect(pane).to_contain_text(TX_ASSISTANT, timeout=8000)
         expect(pane.locator("textarea, input, select, [contenteditable]")).to_have_count(0)
-        expect(pane.locator("details summary").first).to_have_text("Tool call: Bash")
+        expect(pane.locator("details summary").first).to_have_text("Harness · Tool call: Bash")
         expect(page.locator("[data-xmsg-pane]")).to_be_hidden()
         before = len(run.fx.frames)
         pane.get_by_role("button", name="Load more").click()
@@ -1760,13 +1768,14 @@ def cell_transcript_tail_anchor(run):
     try:
         page.locator("[data-source-tab='transcript']").click()
         pane = page.locator("[data-transcript-pane]")
-        rows = pane.locator("[data-transcript-events] li")
+        rows = pane.locator("[data-transcript-events] li[data-lane='harness']")
         expect(rows).to_have_count(42)
         expect(rows.last).to_contain_text("turn ended with an error")
-        assert pane.evaluate("(el) => el.scrollHeight - el.clientHeight - el.scrollTop") <= 1
+        assert pane.locator("[data-stream]").evaluate("(el) => el.scrollHeight - el.clientHeight - el.scrollTop") <= 1
         anchor = pane.locator('[data-harness-row="-42"]')
-        old_top = pane.evaluate("""el => {
+        old_top = pane.locator("[data-stream]").evaluate("""el => {
             el.scrollTop = 12;
+            el.dispatchEvent(new Event("scroll"));
             return el.querySelector('[data-harness-row="-42"]').getBoundingClientRect().top;
         }""")
         expect(rows.first).to_contain_text(TX_PAGE2)
@@ -1785,12 +1794,13 @@ def cell_transcript_tail_retry(run):
     try:
         page.locator("[data-source-tab='transcript']").click()
         pane = page.locator("[data-transcript-pane]")
-        rows = pane.locator("[data-transcript-events] li")
+        rows = pane.locator("[data-transcript-events] li[data-lane='harness']")
         expect(rows).to_have_count(42)
         anchor = pane.locator('[data-harness-row="-42"]')
         run.fx.harness_error = "rate_limited"
-        old_top = pane.evaluate("""el => {
+        old_top = pane.locator("[data-stream]").evaluate("""el => {
             el.scrollTop = 12;
+            el.dispatchEvent(new Event("scroll"));
             return el.querySelector('[data-harness-row="-42"]').getBoundingClientRect().top;
         }""")
         retry = pane.get_by_role("button", name="Try again")
@@ -2768,11 +2778,10 @@ def cell_stream_filter_kinds(run):
         expect(page.locator("[data-filter='txThinking']")).to_have_count(0)
         # Check chronological interleaving in the bound section: m-g1 -> TX_USER -> m-g2
         keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(e => e.dataset.item)")
-        idx_bound = keys.index("section:bound")
         idx_live1 = keys.index("msg:m-g1:")
-        idx_tx_user = keys.index("tx:page:1")
+        idx_tx_user = keys.index("tx:archive:1")
         idx_live2 = keys.index("msg:m-g2:")
-        assert idx_bound < idx_live1 < idx_tx_user < idx_live2, (idx_bound, idx_live1, idx_tx_user, idx_live2, keys)
+        assert idx_live1 < idx_tx_user < idx_live2, (idx_live1, idx_tx_user, idx_live2, keys)
 
         checks = [
             ("txUser", "[data-stream] [data-tx-kind='txUser']", 1),
@@ -2863,7 +2872,7 @@ def cell_stream_filter_persist(run):
 
 
 def cell_stream_filter_live_and_divider(run):
-    """Untimed live rows stay in offset order in their own lane after dated xmsg rows; late history stays above the divider."""
+    """Untimed live rows stay in offset order in their own lane after dated xmsg rows; retained history stays identified and sorted."""
     run.fx.harness_live = True
     context, page = run.page(conv_hash(BOX, BUILD))
     try:
@@ -2871,25 +2880,25 @@ def cell_stream_filter_live_and_divider(run):
         epoch = "01J00000000000000000000001"
         live_frame(run.fx, first, epoch, [(1, "Live snapshot row")], 1, snapshot=True)
         expect(page.locator("[data-item='section:tx-untimed']")).to_be_visible(timeout=8000)
-        expect(page.locator("[data-stream] [data-item='tx:live:1']")).to_contain_text("Live snapshot row")
+        expect(page.locator("[data-stream] [data-item='tx:01J00000000000000000000001:1']")).to_contain_text("Live snapshot row")
         live_frame(run.fx, first, epoch, [(2, "Live appended row")], 2)
-        expect(page.locator("[data-stream] [data-item='tx:live:2']")).to_contain_text("Live appended row")
+        expect(page.locator("[data-stream] [data-item='tx:01J00000000000000000000001:2']")).to_contain_text("Live appended row")
 
         # Reconnect and replay/append
         ws_send_close(run.fx.conns[-1], 1011, "source disconnected")
         second = wait_live_open(run.fx, 2)
         assert second["query"]["checkpoint"] == {"incarnation": epoch, "offset": 2}, second
         live_frame(run.fx, second, epoch, [(2, "Live appended row"), (3, "Live reconnected row")], 3)
-        expect(page.locator("[data-stream] [data-item='tx:live:3']")).to_contain_text("Live reconnected row")
+        expect(page.locator("[data-stream] [data-item='tx:01J00000000000000000000001:3']")).to_contain_text("Live reconnected row")
         keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(e => e.dataset.item)")
         idx_msg = keys.index("msg:m-0:")
         idx_lane = keys.index("section:tx-untimed")
-        idx_l1, idx_l2, idx_l3 = keys.index("tx:live:1"), keys.index("tx:live:2"), keys.index("tx:live:3")
+        idx_l1, idx_l2, idx_l3 = keys.index("tx:01J00000000000000000000001:1"), keys.index("tx:01J00000000000000000000001:2"), keys.index("tx:01J00000000000000000000001:3")
         assert idx_msg < idx_lane < idx_l1 < idx_l2 < idx_l3, (idx_msg, idx_lane, idx_l1, idx_l2, idx_l3, keys)
     finally:
         context.close()
 
-    # Late retained history row with overlapping/newer timestamp stays above section:bound
+    # Late retained history still has its own provenance and sorts by timestamp.
     run.fx.reset()
     context, page = open_lead(run)
     try:
@@ -2904,9 +2913,8 @@ def cell_stream_filter_live_and_divider(run):
         expect(page.locator("[data-fold='fold:history:msg:m-late-history:']")).to_be_attached(timeout=8000)
         keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(e => e.dataset.item)")
         idx_late = keys.index("fold:history:msg:m-late-history:")
-        idx_bound = keys.index("section:bound")
         idx_b1 = keys.index("msg:m-g1:")
-        assert idx_late < idx_bound < idx_b1, (idx_late, idx_bound, idx_b1, keys)
+        assert idx_b1 < idx_late, (idx_late, idx_b1, keys)
     finally:
         context.close()
 
@@ -3007,21 +3015,23 @@ def cell_a11y_keyboard_and_roles(run):
         expect(page.get_by_role("toolbar", name="Stream filters")).to_be_visible()
         expect(page.get_by_role("button", name="User", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="Sends", exact=True)).to_be_visible()
-        expect(page.get_by_role("tab", name="xmsg conversation")).to_have_attribute("aria-selected", "true")
-        expect(page.get_by_role("tab", name="Harness transcript (separate source, read-only)")).to_be_visible()
+        expect(page.get_by_role("group", name="Visible sources")).to_be_visible()
+        expect(page.get_by_role("button", name="Both sources")).to_have_attribute("aria-pressed", "true")
+        expect(page.get_by_role("button", name="Harness transcript")).to_be_visible()
         expect(page.get_by_role("textbox", name="Message to design-lead")).to_be_visible()
         expect(page.get_by_role("button", name="Send", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="Approve")).to_be_visible()
         expect(page.get_by_role("button", name="Deny")).to_be_visible()
 
-        # Tablist keyboard navigation (ArrowRight switches to Harness transcript, ArrowLeft returns to xmsg).
-        xmsg_tab = page.get_by_role("tab", name="xmsg conversation")
-        tx_tab = page.get_by_role("tab", name="Harness transcript (separate source, read-only)")
-        xmsg_tab.focus()
-        page.keyboard.press("ArrowRight")
-        expect(tx_tab).to_have_attribute("aria-selected", "true")
-        page.keyboard.press("ArrowLeft")
-        expect(xmsg_tab).to_have_attribute("aria-selected", "true")
+        # Keyboard selection switches visibility without changing the single stream.
+        transcript = page.get_by_role("button", name="Harness transcript")
+        transcript.focus()
+        page.keyboard.press("Enter")
+        expect(transcript).to_have_attribute("aria-pressed", "true")
+        both = page.get_by_role("button", name="Both sources")
+        both.focus()
+        page.keyboard.press("Enter")
+        expect(both).to_have_attribute("aria-pressed", "true")
 
         # Live regions announce new messages and refusals politely.
         expect(page.locator("ol.mc-items")).to_have_attribute("aria-live", "polite")
@@ -3171,9 +3181,83 @@ def cell_interrupt_turn_replaced(run):
         context.close()
 
 
+def cell_merged_timeline(run):
+    """A delayed harness lane remains provisional while xmsg is visible, then interleaves."""
+    run.fx.harness_live = True
+    run.fx.harness_live_claude = True
+    run.fx.harness_live_timestamps = True
+    context, page = open_lead(run)
+    try:
+        check = page.locator("[data-timeline-coverage]")
+        expect(check).to_have_attribute("data-timeline-coverage", "provisional")
+        first = wait_live_open(run.fx, 1)
+        assert first["query"].get("timestamps") is True
+        def xmsg(mid, at):
+            run.fx.seq += 1
+            ws_send_text(run.fx.conns[0], json.dumps({"v": 1, "type": "event", "sub": "fleet",
+                "seq": run.fx.seq, "cursor": f"c{run.fx.seq}", "at": NOW_MS + at * 1000,
+                "delta": {"kind": "exchange", "node": WS1,
+                    "event": event(at, NOW + at, "message_recorded", LEAD, BUILD, mid, "not_recorded")}}))
+        xmsg("m-g1", 10)
+        expect(page.locator("[data-item='msg:m-g1:']")).to_be_visible()
+        expect(check).to_have_attribute("data-timeline-coverage", "provisional")
+        stamp = iso_at(NOW + 10)
+        epoch = "01J00000000000000000000001"
+        live_frame(run.fx, first, epoch, [(1, "Tied transcript"), (2, "Second tied transcript")], 2,
+                   snapshot=True, node=WS1, times={1: stamp, 2: stamp})
+        expect(check).to_have_attribute("data-timeline-coverage", "ready")
+        xmsg("m-g2", 20)
+        live_frame(run.fx, first, epoch, [(3, "Mid-turn transcript")], 3, node=WS1, times={3: iso_at(NOW + 15)})
+        expect(page.get_by_text("Mid-turn transcript", exact=True)).to_be_visible()
+        keys = page.locator("[data-stream] [data-item]").evaluate_all("els => els.map(el => el.dataset.item)")
+        want = [f"tx:{epoch}:1", f"tx:{epoch}:2", "msg:m-g1:", f"tx:{epoch}:3", "msg:m-g2:"]
+        assert [k for k in keys if k in want] == want, keys
+        expect(page.locator("[data-stream] [data-lane='harness']")).to_have_count(3)
+        page.locator("[data-filter='txAssistant']").click()
+        expect(page.locator("[data-stream] [data-lane='harness']")).to_have_count(0)
+        expect(page.locator("[data-stream] [data-lane='xmsg']").first).to_be_attached()
+        page.locator("[data-filter='txAssistant']").click()
+        expect(page.locator("[data-stream] [data-lane='harness']")).to_have_count(3)
+    finally:
+        context.close()
+
+
+def cell_merged_pages(run):
+    """One older action sends both independent cursors, preserving the current row's screen position."""
+    run.fx.harness_live = True
+    run.fx.harness_live_claude = True
+    run.fx.harness_live_timestamps = True
+    run.fx.harness_live_history = True
+    run.fx.harness_tail = True
+    run.fx.history_before = "older"
+    run.fx.earlier_transcript_timestamp = iso_at(NOW - 2500)
+    context, page = open_lead(run)
+    try:
+        request = wait_live_open(run.fx, 1)
+        epoch = "01J00000000000000000000001"
+        entries = [(i, f"Timeline anchor row {i}. " + "Long displayable text. " * 18) for i in range(20, 36)]
+        live_frame(run.fx, request, epoch, entries, 35, snapshot=True, node=WS1,
+                   times={i: iso_at(NOW + i) for i in range(20, 36)})
+        region = page.locator("[data-stream]")
+        anchor = region.locator(f'[data-item="tx:{epoch}:20"]')
+        expect(anchor).to_be_attached()
+        anchor.evaluate("el => el.scrollIntoView({block:'start'})")
+        before = anchor.evaluate("el => el.getBoundingClientRect().top")
+        # Invoke the older control without Playwright scrolling it into view first.
+        region.get_by_role("button", name="Load earlier", exact=True).evaluate("button => button.click()")
+        expect(region.get_by_text("Before the live snapshot")).to_have_count(1)
+        assert frames_of(run.fx, "history")[-1]["before"] == "older"
+        assert frames_of(run.fx, "harness_transcript")[-1]["live_before"] == {"incarnation": epoch, "offset": 20}
+        assert abs(anchor.evaluate("el => el.getBoundingClientRect().top") - before) <= 2
+    finally:
+        context.close()
+
+
 CELLS = {
     "interrupt-confirm": cell_interrupt_confirm,
     "interrupt-turn-replaced": cell_interrupt_turn_replaced,
+    "merged-timeline": cell_merged_timeline,
+    "merged-pages": cell_merged_pages,
     "stop-confirm": cell_stop_confirm,
     "stop-unavailable": cell_stop_unavailable,
     "stop-replaced": cell_stop_replaced,
@@ -3282,11 +3366,8 @@ MUTANTS = [
 
     ("a11y-no-focus-ring", "a11y-keyboard-and-roles", "mc-next.css",
      "  outline: 2px solid var(--accent);", "  outline: none;"),
-    ("a11y-tablist-no-arrows", "a11y-keyboard-and-roles", "app.tsx",
-     '          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;', "          return;"),
-    ("a11y-stream-no-live", "a11y-keyboard-and-roles", "app.tsx",
-     '        <ol class="mc-items" aria-live="polite" aria-relevant="additions">', '        <ol class="mc-items">'),
-
+    ('a11y-source-not-pressed', 'a11y-keyboard-and-roles', 'app.tsx', 'aria-pressed={filter === source}', 'aria-pressed={false}'),
+    ('a11y-stream-no-live', 'a11y-keyboard-and-roles', 'app.tsx', 'class="mc-items" aria-live="polite" aria-relevant="additions"', 'class="mc-items"'),
     ("stop-without-binding-recheck", "stop-replaced", "client.ts",
      ' || !sameBinding(target.binding, state.target.binding)', ""),
     ("stop-without-grant", "stop-unavailable", "client.ts",
@@ -3310,21 +3391,15 @@ MUTANTS = [
      "  if (node && store.nodes.get(node)?.history_hidden === true) {", "  if (false) {"),
     ("older-retry-discards-rows", "transcript-tail-retry", "client.ts",
      "page: retryableHarnessPageError(msg.code) ? h.page : undefined", "page: undefined"),
-    ("live-history-uses-tail-offset", "transcript-live-history", "app.tsx",
-     "incarnation: view.checkpoint.incarnation, offset: first", "incarnation: view.checkpoint.incarnation, offset: latest"),
-    ("live-history-unanchored-prepend", "transcript-live-history", "app.tsx",
-     "element.scrollTop += top - saved.top;", "element.scrollTop = element.scrollHeight;"),
-
-    ("tail-drop-scroll-anchor", "transcript-tail-anchor", "app.tsx",
-     "viewport.scrollTop + top - saved.top", "viewport.scrollHeight"),
-    ("tail-hide-legacy-label", "transcript-tail-legacy", "app.tsx",
-     "<p class=\"mc-muted\">{legacyTranscriptNotice}</p>", "null"),
-
+    ('live-history-uses-tail-offset', 'transcript-live-history', 'app.tsx', 'offset: live.rows[0].offset', 'offset: live.checkpoint.offset'),
+    ('timeline-unanchored-prepend', 'merged-pages', 'app.tsx', 'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(null);'),
+    ('tail-drop-scroll-anchor', 'transcript-tail-anchor', 'app.tsx', 'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(null);'),
+    ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> {legacyTranscriptNotice}</span>', 'null'),
     ('live-only-revoke', 'transcript-live-revoked', 'client.ts', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          this.loseAuthority(msg.code);\n          return;', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          ws.close(1000, "transcript revoked");\n          return;'),
-    ('live-omit-checkpoint', 'transcript-live', 'client.ts', 'query: { session, checkpoint: view.checkpoint ?? null }', 'query: { session, checkpoint: null }'),
+    ('live-omit-checkpoint', 'transcript-live', 'client.ts', 'query: { session, checkpoint: view.checkpoint ?? null,', 'query: { session, checkpoint: null,'),
     ('live-ignore-source', 'transcript-live', 'client.ts', '    if (f.node !== view.node || f.session !== view.session) return;', '    if (false) return;'),
     ('live-reapply-replay', 'transcript-live', 'client.ts', 'const fresh = previous ? p.rows.filter((row) => row.offset > previous.offset) : p.rows;', 'const fresh = p.rows;'),
-    ('live-follow-offscreen', 'transcript-live-follow', 'app.tsx', '    if (following.current) jump();', '    if (true) jump();'),
+    ('live-follow-offscreen', 'transcript-live-follow', 'app.tsx', 'else if (anchor) {', 'else if (false && anchor) {'),
     ('legacy-auto-fallback', 'text-mixed-versions', 'model.ts', '    if (t.error === "unsupported") return { kind: "unsupported", job: { ...job, legacy: true } };', '    if (t.error === "unsupported") return { kind: "pending", job: { ...job, legacy: true } };'),
     ('legacy-retry-denied', 'text-mixed-versions', '../../mc-roster/src/projection.ts', '    if (msg.type === "error") item.code = msg.code;', '    if (msg.type === "error") item.code = "unsupported";'),
     ('legacy-wrong-reply', 'text-mixed-versions', '../../mc-roster/src/projection.ts', 'item.reply = msg.replies.find((reply) => reply.message_id === messageId && reply.seq === seq);', 'item.reply = msg.replies.length ? { ...msg.replies[0], seq } : undefined;'),
@@ -3419,10 +3494,8 @@ MUTANTS = [
      "  const { active, inactive } = pickerGroups(client.store, shown, pinned, serverNowMs / 1000);",
      "  const { active } = pickerGroups(client.store, shown, pinned, serverNowMs / 1000);\n"
      "  const { inactive } = pickerGroups(client.store, conversations, pinned, serverNowMs / 1000);"),
-    ("empty-stays-on-xmsg", "empty-opens-transcript", "app.tsx",
-     '  const tab = chosen ?? (xmsgEmpty ? "transcript" : "xmsg");', '  const tab = chosen ?? "xmsg";'),
-    ("transcript-unlabelled", "transcript-readonly", "app.tsx",
-     "        Harness transcript · a separate source from the xmsg conversation, read-only.", "        Transcript."),
+    ('empty-stays-on-xmsg', 'empty-opens-transcript', 'app.tsx', 'const showHarness = filter !== "xmsg"', 'const showHarness = filter === "transcript"'),
+    ('transcript-unlabelled', 'transcript-readonly', 'app.tsx', '"Harness transcript · read-only"', '"Transcript"'),
     ("reason-behind-click", "fold-reason-inline", "app.tsx",
      ' without text: {reason}{pending > 0 ? ` (loading ${pending})` : ""} · {first', " without text · {first"),
     ("code-word-missing", "availability-words", "app.tsx",
@@ -3538,26 +3611,15 @@ MUTANTS = [
      '    this.emit("data");'),
     ("send-revoke-drops-draft", "send-revoke", "app.tsx",
      "        forgetPlaces(true);", "        forgetPlaces();"),
-    ("send-optimistic-echo", "send-no-echo", "app.tsx",
-     '  const boundItems = readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters);',
-     '  const boundItems = readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters);\n'
-     '  const echo = client.sends.get(conv.key);\n'
-     '  if (echo?.stage === "sent") boundItems.push({ kind: "section", scope: "bound", key: "echo", label: echo.text });'),
+    ('send-optimistic-echo', 'send-no-echo', 'app.tsx', '  const untimed = items.findIndex(', '  const echo = client.sends.get(conv.key);\n  if (echo?.stage === "sent") items.push({ kind: "section", scope: "bound", key: "echo", label: echo.text });\n  const untimed = items.findIndex('),
     ("filter-meta-on-by-default", "stream-filter-defaults", "model.ts",
      "  xmsgMeta: false,", "  xmsgMeta: true,"),
-    ("filter-tx-ignored", "stream-filter-kinds", "app.tsx",
-     "    if (!filters[transcriptFilterKey(ev)]) continue;", "    if (false) continue;"),
+    ('filter-tx-ignored', 'stream-filter-kinds', 'app.tsx', 'showHarness && filters[transcriptFilterKey(ev)]', 'showHarness'),
     ("filter-xmsg-ignored", "stream-filter-kinds", "app.tsx",
      "    const want = row.reply_id !== undefined ? filters.xmsgReply : filters.xmsgSend;", "    const want = true;"),
-    ("filter-no-interleave", "stream-filter-kinds", "app.tsx",
-     "  const combinedBound = [...boundItems, ...txItemsTimed].sort((a, b) => itemSortAt(a) - itemSortAt(b));",
-     "  const combinedBound = [...boundItems, ...txItemsTimed];"),
-    ("filter-untimed-jumps-ahead", "stream-filter-live-and-divider", "app.tsx",
-     "    } else {\n      txItemsUntimed.push({ kind: \"tx\", scope: \"bound\", key, ev, sortAt: 0 });\n    }",
-     "    } else {\n      txItemsTimed.push({ kind: \"tx\", scope: \"bound\", key, ev, sortAt: 0 });\n    }"),
-    ("filter-history-crosses-divider", "stream-filter-live-and-divider", "app.tsx",
-     "    items.push(...historyItems);\n  }\n  if (history.length && !unknown) {\n    items.push({ kind: \"section\", scope: \"bound\", key: \"section:bound\", label: \"Live since you opened this session\" });\n  }\n  items.push(...combinedBound);",
-     "  }\n  if (history.length && !unknown) {\n    items.push({ kind: \"section\", scope: \"bound\", key: \"section:bound\", label: \"Live since you opened this session\" });\n  }\n  items.push(...[...historyItems, ...combinedBound].sort((a, b) => itemSortAt(a) - itemSortAt(b)));"),
+    ('timeline-sort-by-lane', 'merged-timeline', 'app.tsx', 'compareDisplay(displayKey(a), displayKey(b)));', 'a.kind.localeCompare(b.kind) || compareDisplay(displayKey(a), displayKey(b)));'),
+    ('filter-untimed-jumps-ahead', 'stream-filter-live-and-divider', 'app.tsx', 'Number.isFinite(ms) ? ms : Infinity', 'Number.isFinite(ms) ? ms : 0'),
+    ('timeline-advance-past-pending-lane', 'merged-timeline', 'app.tsx', 'const provisional = xmsgUnresolved || harnessUnresolved;', 'const provisional = xmsgUnresolved;'),
     ("filter-no-persist", "stream-filter-persist", "model.ts",
      "    localStorage.setItem(FILTER_KEY, JSON.stringify(filters));", ""),
     ("filter-anchor-no-fallback", "stream-filter-anchor", "app.tsx",

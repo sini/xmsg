@@ -320,26 +320,20 @@ In this first version you can:
   not found or denied for
   this sign-in; and this sign-in's grant does not allow the read. A conversation
   whose messages all lack text says so once, with the reason.
-- **Filter and interleave the stream.** Each session view shows a compact filter bar with browser-wide
-  toggles for transcript entry kinds (**User**, **Assistant**, **Tool calls**, **Tool results**,
-  **Thinking** when present, and **Turns**) and xmsg events (**Sends**, **Replies**, and
-  **Metadata-only**). All toggles start on except **Metadata-only**, which starts off. Retained address
-  history stays in its own **History at this address** section; in the live session stream, dated
-  transcript entries and xmsg messages interleave chronologically when both sources have toggles on,
-  while untimed transcript rows stay in offset order under **Harness transcript · untimed (in offset
-  order)**. Hiding a kind keeps your scroll anchor when it stays visible or moves to the nearest
-  visible row. Filter choices persist browser-wide across sessions and reloads.
-- **Read the harness transcript.** Each session has two sources, shown as tabs: the **xmsg
-  conversation** (messages sent with xmsg to and from the session) and the **Harness transcript** (what
-  the session's harness recorded: prompts, answers and tool calls). Many sessions never exchange xmsg
-  messages, so their conversation says **No xmsg messages with this session yet**, and the page opens
-  on the transcript instead. The transcript is read-only, a page at a time, with the same read and grant
-  as the current view's transcript. It is available for registered Codex, Claude and agy sessions on a
-  host Mission Control can reach. <Status id="mc.harness-transcript-tail" /> <Status id="mc.harness-live-history" />. The paged view opens at the newest
-  recorded entries and scrolls to the bottom, and live Codex streams load earlier history pages
-  without moving your place. Scroll up or choose **Load
-  earlier** to see older entries without moving your place. The view labels
-  nodes that still page oldest-first.
+- **Read the session timeline (planned).** The preview opens at the newest entries in one
+  timeline. Labels distinguish xmsg messages from read-only harness transcript entries. Dated
+  entries interleave by their recorded timestamps, with consistent ordering for ties. Transcript
+  entries without a timestamp stay together in offset order. An address-history label identifies
+  xmsg rows whose session generation could not be verified.
+- **Filter and page back.** Choose **Both sources**, **xmsg conversation**, or **Harness transcript**
+  to control which sources are visible. The entry-kind filters further narrow the list and persist
+  across sessions and reloads. Scroll up or choose **Load earlier** to request older entries from
+  each visible source with more history. The view keeps your place as pages arrive. When you are
+  away from the bottom, **New entries** takes you back to the tail.
+- **Check coverage.** The sources keep their own cursors and permissions. A pending or unavailable
+  source leaves the timeline provisional. Gaps and read refusals appear next to the affected
+  source's status. Older nodes that page their transcripts oldest-first show that limitation.
+  <Status id="mc.harness-transcript-tail" /> <Status id="mc.harness-live-history" />.
 - **See status.** The session's status line says when Mission Control lost contact with its node.
   **Coverage** shows how many messages have text and how far back history goes.
 
@@ -526,11 +520,11 @@ floor is reached. Viewers do not receive history backfill.
 
 ### Planned live Codex and Claude transcripts
 
-Open **Harness transcript** in the Mission Control preview to watch a
+Open a session in the Mission Control preview to watch a
 registered Codex or Claude session on a direct source. The newest page includes text
 and later entries arrive on the same transcript connection. Controls use
 the ordinary connection. When you are reading earlier
-entries, **New transcript entries** takes you back to the tail.
+entries, **New entries** takes you back to the tail.
 
 <Status id="mc.harness-live-history" />. Scroll up or select **Load earlier**
 to read past the live snapshot while the stream continues. A temporarily

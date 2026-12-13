@@ -607,6 +607,7 @@ struct HarnessStream {
     requester: Arc<AuthenticatedPeer>,
     query: crate::observe::harness_live::Query,
     harness: crate::observe::harness_live::Harness,
+    timestamps: bool,
     deadline: std::time::Instant,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -686,6 +687,10 @@ async fn harness_live_inner(
     if request.uri().query().is_some() {
         return Err(bad_query());
     }
+    let timestamps = request
+        .headers()
+        .get(crate::observe::harness_live::TIMESTAMPS_HEADER)
+        .is_some_and(|value| value == "1");
     let bytes = tokio::time::timeout(
         REQUEST_BUDGET,
         axum::body::to_bytes(
@@ -720,6 +725,7 @@ async fn harness_live_inner(
         requester,
         query,
         harness,
+        timestamps,
         deadline: std::time::Instant::now() + Duration::from_secs(300),
         _permit: permit,
     });
@@ -738,7 +744,7 @@ async fn harness_live_inner(
                 return None;
             }
             let snapshot = first.is_some() && query.selection.checkpoint.is_none();
-            let Capture { page, proof } = if let Some(first) = first {
+            let Capture { mut page, proof } = if let Some(first) = first {
                 first
             } else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -746,6 +752,11 @@ async fn harness_live_inner(
             };
             if !stream.current() {
                 return None;
+            }
+            if !stream.timestamps {
+                for row in &mut page.rows {
+                    row.timestamp = None;
+                }
             }
             let ended = page.gap;
             let offset = if snapshot {
