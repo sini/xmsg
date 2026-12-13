@@ -1585,7 +1585,7 @@ def exercise_transcript_live(run, node, endpoint_id):
         assert third["query"]["checkpoint"]["offset"] == 6, third
         new_epoch = "01J00000000000000000000002"
         send_frame(third, new_epoch, [], 4, gap=True)
-        expect(pane.locator("[data-live-transcript-state='gap']")).to_contain_text("gap")
+        expect(pane.locator("[data-live-transcript-state='gap']")).to_contain_text("Some live transcript entries were missed")
         pane.get_by_role("button", name="Load latest transcript").click()
         fourth = wait_live_open(run.fx, 4)
         assert fourth["query"]["checkpoint"] is None
