@@ -1573,7 +1573,7 @@ def exercise_transcript_live(run, node, endpoint_id):
         assert not frames_of(run.fx, "harness_transcript")
 
         ws_send_close(run.fx.conns[-1], 1011, "source disconnected")
-        expect(pane.locator("[data-live-transcript-state='reconnecting']")).to_contain_text("Live unavailable, resuming")
+        expect(pane.locator("[data-live-transcript-state='reconnecting']")).to_contain_text("Live stream disconnected; reconnecting automatically")
         second = wait_live_open(run.fx, 2)
         assert second["query"]["checkpoint"] == {"incarnation": first_epoch, "offset": 5}, second
         send_frame(second, first_epoch, [(5, "Live text"), (6, "Replayed text")], 6)
