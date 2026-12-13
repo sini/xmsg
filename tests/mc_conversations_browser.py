@@ -277,6 +277,9 @@ class Fixture:
                 "presentation": {"verb": "send", "node": target["node"], "endpoint": target["endpoint"],
                                  "incarnation": target["incarnation"], "state_epoch": target["state_epoch"],
                                  "params": [{"name": "text", "value": msg["params"]["text"]}]}}))
+        elif t == "lookup" and self.send_mode == "lookup-denied" and msg["request_id"] in self.prepared:
+            ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                                           "code": "not_found_or_denied", "fatal": False}))
         elif t == "commit" and msg["request_id"] in self.prepared:
             endpoint = self.prepared[msg["request_id"]]
             receipt = {"v": 1, "type": "receipt", "request_id": msg["request_id"], "receipt_id": "r_send", "at": NOW_MS}
@@ -299,7 +302,8 @@ class Fixture:
                 time.sleep(0.6)
                 reply = event(21, NOW, "reply_recorded", endpoint, None, "m-mc", "not_recorded", reply_id=1, outcome="pushed")
                 self.push(node, {k: v for k, v in reply.items() if v is not None})
-            threading.Timer(0.8, settle).start()
+            if self.send_mode != "lookup-denied":
+                threading.Timer(0.8, settle).start()
         elif t == "choice_view":
             # The executor's `choice` read: a form for `choice-live`, nothing for any other.
             reply = {"v": 1, "type": "choice_view", "re": msg["id"], **{k: msg[k] for k in (
@@ -975,6 +979,23 @@ def cell_send_refused(browser, origin, fx):
         status = page.locator("form[data-composer='send'] [data-send-state]")
         expect(status).to_have_attribute("data-send-state", "refused", timeout=4000)
         expect(status).to_have_text("Not sent: not found or denied.")
+    finally:
+        fx.send_mode = None
+        context.close()
+
+
+def cell_send_lookup_denied(browser, origin, fx):
+    fx.send_mode = "lookup-denied"
+    context, page = open_page(browser, origin, fx)
+    try:
+        agent_button(page, "xmsg-design-2a").click()
+        page.get_by_label("Message to this conversation").fill("Synthetic message with an unavailable receipt")
+        before = len(fx.frames)
+        page.locator("[data-action='Send message']").click()
+        expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute("data-send-state", "unknown")
+        sent = [f for f in fx.frames[before:] if f.get("type") in ("prepare", "commit", "lookup")]
+        assert [f["type"] for f in sent] == ["prepare", "commit", "lookup"], sent
+        assert len({f["request_id"] for f in sent}) == 1
     finally:
         fx.send_mode = None
         context.close()
@@ -1692,6 +1713,7 @@ CELLS = [
     ("light theme uses the light tokens", cell_light),
     ("send: an owner sees sending, the receipt, then the reply", cell_send_owner),
     ("send: a refusal is rendered", cell_send_refused),
+    ("send: an unavailable receipt is unknown", cell_send_lookup_denied),
     ("send: a viewer gets no composer", cell_send_viewer),
     ("send: no server capability, or not a conversation, keeps it read-only", cell_send_not_offered),
     ("text: an owner sees a send's text and a reply's text without a click", cell_text_owner),
