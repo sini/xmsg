@@ -141,6 +141,7 @@ export class WorkspaceView {
   private workspace: string | null = null;
   /** Show only the sessions waiting on a person. */
   private needsOnly = false;
+  private waiting: Agent[] = [];
   /** The compact session picker (portrait tablet) is open. */
   private pickerOpen = false;
   /** Phone: show the session list instead of the focused pane. */
@@ -176,6 +177,7 @@ export class WorkspaceView {
     if (this.workspace !== null && !groups.some((g) => g.host === this.workspace)) this.workspace = null;
     const blockers = new Map(agents.map((a) => [a, blockerOf(store, a, cb.viewer, cb.serverNow)]));
     const needs = agents.filter((a) => blockers.get(a));
+    this.waiting = needs;
     if (needs.length === 0) this.needsOnly = false;
 
     const classes = ["mc-ws"];
@@ -190,11 +192,12 @@ export class WorkspaceView {
     // The host filter narrows both groups.
     const away = hidden.filter((a) => this.workspace === null || a.host === this.workspace);
     shell.appendChild(this.renderRail(groupWorkspaces(shown), agents, away, needs, blockers, agent, cb));
-    const main = el("section", "mc-ws-main");
+    const main = keepContainer(el("section", "mc-ws-main"), "ws-main");
     main.setAttribute("aria-label", "Focused session");
     if (agent) {
       const back = el("button", "mc-ws-back", "← Back to sessions");
       back.type = "button";
+      back.dataset.keep = "ws-back";
       back.dataset.wsBack = "";
       back.dataset.railKey = "ws-back";
       back.addEventListener("click", () => {
@@ -212,11 +215,12 @@ export class WorkspaceView {
 
   /** Host workspaces, the jump to whoever is waiting on a person, and what is moving. */
   private renderBar(agents: Agent[], groups: WorkspaceGroup[], needs: Agent[], cb: WorkspaceCallbacks): HTMLElement {
-    const bar = el("nav", "mc-ws-bar");
+    const bar = keepContainer(el("nav", "mc-ws-bar"), "ws-bar");
     bar.setAttribute("aria-label", "Host workspaces");
     if (needs.length) {
       const jump = el("button", "mc-ws-needs", `${needs.length} need${needs.length === 1 ? "s" : ""} a human`);
       jump.type = "button";
+      jump.dataset.keep = "ws-needs";
       jump.dataset.needsJump = String(needs.length);
       jump.dataset.railKey = "needs-jump";
       jump.setAttribute("aria-pressed", String(this.needsOnly));
@@ -226,7 +230,8 @@ export class WorkspaceView {
         if (!this.needsOnly) return cb.rerender();
         this.workspace = null;
         this.phoneList = false;
-        const current = needs.find((a) => key(a) === this.lastSelected) ?? needs[0];
+        const current = this.waiting.find((a) => key(a) === this.lastSelected) ?? this.waiting[0];
+        if (!current) return cb.rerender();
         cb.onSelectAgent(current.node, current.id);
         document.querySelector<HTMLElement>("[data-request-card]")?.focus({ preventScroll: true });
       });
@@ -235,20 +240,23 @@ export class WorkspaceView {
       // "Nobody is waiting" is only true when every session is reporting; otherwise say what is known.
       const blind = notReporting(agents);
       const none = el("span", "mc-ws-needs-none", blind || agents.length === 0 ? "No verified requests" : "No one is waiting on a person");
+      none.dataset.keep = "ws-needs";
       none.dataset.needsJump = "0";
       none.dataset.visibility = blind || agents.length === 0 ? "incomplete" : "complete";
       bar.appendChild(none);
       if (blind || agents.length === 0) {
         const hint = el("span", "mc-ws-needs-hint", agents.length === 0 ? "no sessions are visible to you"
           : `${blind} session${blind === 1 ? " is" : "s are"} not reporting, so a request there would not show`);
+        hint.dataset.keep = "ws-needs-hint";
         hint.dataset.visibilityHint = "";
         bar.appendChild(hint);
       }
     }
-    const hosts = el("div", "mc-ws-hosts");
+    const hosts = keepContainer(el("div", "mc-ws-hosts"), "ws-hosts");
     const button = (label: string, host: string | null, agentsHere: Agent[]) => {
       const b = el("button", "mc-ws-host");
       b.type = "button";
+      b.dataset.keep = JSON.stringify(["ws-host", host]);
       b.dataset.workspace = host ?? "";
       b.setAttribute("aria-pressed", String(this.workspace === host));
       b.append(el("span", "mc-ws-host-name", label), el("span", "mc-ws-host-count", `${agentsHere.length}`));
@@ -265,6 +273,7 @@ export class WorkspaceView {
     const running = agents.filter((a) => a.status.status === "running").length;
     const background = agents.filter((a) => a.status.status === "background").length;
     const work = el("p", "mc-ws-work");
+    work.dataset.keep = "ws-work";
     work.dataset.backgroundWork = String(background);
     const dot = el("span", background || running ? "mc-ws-pulse mc-ws-pulse-on" : "mc-ws-pulse");
     dot.setAttribute("aria-hidden", "true");
@@ -279,6 +288,7 @@ export class WorkspaceView {
   private renderPicker(selected: Agent | undefined, cb: WorkspaceCallbacks): HTMLElement {
     const b = el("button", "mc-ws-picker");
     b.type = "button";
+    b.dataset.keep = "ws-picker";
     b.dataset.wsPicker = "";
     b.dataset.railKey = "ws-picker";
     b.setAttribute("aria-expanded", String(this.pickerOpen));
@@ -450,16 +460,15 @@ export class WorkspaceView {
 
   /** Fast switching between the sessions opened here: arrows move and select, Delete closes. */
   private renderTabs(byKey: Map<string, Agent>, selected: Agent | undefined, cb: WorkspaceCallbacks): HTMLElement {
-    const strip = el("div", "mc-ws-tabs");
+    const strip = keepContainer(el("div", "mc-ws-tabs"), "ws-tabs");
     strip.setAttribute("role", "tablist");
     strip.setAttribute("aria-label", "Open sessions");
     const select = (k: string) => {
-      const a = byKey.get(k);
-      if (!a) return;
-      cb.onSelectAgent(a.node, a.id);
+      if (!this.tabs.includes(k)) return;
+      const [node, id] = JSON.parse(k) as [string, string];
+      cb.onSelectAgent(node, id);
       document.querySelector<HTMLElement>(`[data-ws-tab='${CSS.escape(k)}']`)?.focus({ preventScroll: true });
     };
-    let current: HTMLElement | null = null;
     for (const k of this.tabs) {
       const a = byKey.get(k)!;
       const isCurrent = selected === a;
@@ -490,26 +499,27 @@ export class WorkspaceView {
       close.addEventListener("click", () => this.closeTab(k, cb));
       const wrap = el("span", isCurrent ? "mc-ws-tabwrap mc-ws-tabwrap-current" : "mc-ws-tabwrap");
       wrap.append(tab, close);
-      if (isCurrent) current = wrap;
+      wrap.dataset.keep = k;
       strip.appendChild(wrap);
     }
     if (this.tabs.length === 0) strip.appendChild(el("span", "mc-muted mc-ws-tabs-empty", "Sessions you open appear here as tabs."));
     // Keep the strip where the viewer scrolled it, and bring a newly selected tab fully into view.
     strip.addEventListener("scroll", () => { this.tabScroll = strip.scrollLeft; });
-    const shownFor = selected ? key(selected) : null;
-    const wrapNow: HTMLElement | null = current;
     queueMicrotask(() => {
-      // One task can render twice; only the strip still on the page counts.
-      if (!strip.isConnected) return;
-      strip.scrollLeft = this.tabScroll;
-      if (wrapNow && shownFor !== this.tabShownFor) {
-        const left = wrapNow.offsetLeft;
-        const right = left + wrapNow.offsetWidth;
-        if (left < strip.scrollLeft) strip.scrollLeft = left;
-        else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollLeft = right - strip.clientWidth;
+      const live = document.querySelector<HTMLElement>("[data-mc-workspace] .mc-ws-tabs");
+      if (!live) return;
+      if (live === strip) live.scrollLeft = this.tabScroll;
+      const tab = live.querySelector<HTMLElement>("[aria-selected='true']");
+      const wrap = tab?.parentElement;
+      const shownFor = tab?.dataset.wsTab ?? null;
+      if (wrap && shownFor !== this.tabShownFor) {
+        const left = wrap.offsetLeft;
+        const right = left + wrap.offsetWidth;
+        if (left < live.scrollLeft) live.scrollLeft = left;
+        else if (right > live.scrollLeft + live.clientWidth) live.scrollLeft = right - live.clientWidth;
       }
       this.tabShownFor = shownFor;
-      this.tabScroll = strip.scrollLeft;
+      this.tabScroll = live.scrollLeft;
     });
     return strip;
   }
@@ -528,15 +538,17 @@ export class WorkspaceView {
   private renderPane(
     store: RosterStore, agents: Agent[], agent: Agent | undefined, blocker: Blocker | null, cb: WorkspaceCallbacks,
   ): HTMLElement {
-    const pane = el("article", "mc-ws-pane");
+    const pane = keepContainer(el("article", "mc-ws-pane"), agent ? `ws-pane:${key(agent)}` : "ws-pane:empty");
     const sel = cb.selection;
     if (!agent) {
       const p = el("p", "mc-empty-state");
+      p.dataset.keep = "ws-empty";
       if (sel?.kind === "thread") {
         p.dataset.emptyState = "none";
         p.textContent = "This selection is a conversation, not a session.";
         const open = el("button", "mc-btn mc-btn-small", "Open in Conversations");
         open.type = "button";
+        open.dataset.keep = "ws-open-conversation";
         open.addEventListener("click", () => cb.onOpenView("conversations"));
         pane.append(p, open);
       } else if (sel) {
@@ -553,13 +565,16 @@ export class WorkspaceView {
     pane.dataset.paneFor = JSON.stringify(["agent", agent.node, agent.id]);
     const { executor, live: executorLive } = executorFor(store, agent, cb.viewer);
 
-    const head = el("header", "mc-ws-pane-head");
+    const head = keepContainer(el("header", "mc-ws-pane-head"), "ws-pane-head");
     const title = el("div", "mc-ws-title");
+    title.dataset.keep = "ws-title";
     title.append(statusDot(agent.status), el("h2", undefined, agent.name),
       el("span", "mc-muted", `${agent.harness} on ${agent.host}${agent.label ? "" : " · label unavailable from this node"}`));
     head.appendChild(title);
     const line = el("p", "mc-ws-state");
+    line.dataset.keep = "ws-state";
     const status = el("span", "mc-status-line", describeStatus(agent.status, cb.serverNow));
+    status.dataset.live = "";
     status.dataset.sessionStatus = agent.status.status;
     if (agent.status.verifiedAt !== undefined) status.dataset.verifiedAt = String(agent.status.verifiedAt);
     line.appendChild(status);
@@ -579,27 +594,38 @@ export class WorkspaceView {
     head.appendChild(line);
     const where = cb.viewer ? "" : [ctx?.repo, ctx?.branch, ctx?.pr].filter(Boolean).join(" · ");
     const exec = executor ? `executor ${describeStatus(executorStatus(executor, executorLive), cb.serverNow)}` : "";
-    if (where || exec) head.appendChild(el("p", "mc-ws-context mc-muted", [where, exec].filter(Boolean).join(" · ")));
+    if (where || exec) {
+      const context = el("p", "mc-ws-context mc-muted", [where, exec].filter(Boolean).join(" · "));
+      context.dataset.keep = "ws-context";
+      context.dataset.live = "";
+      head.appendChild(context);
+    }
     pane.appendChild(head);
 
     if (blocker) pane.appendChild(this.renderRequest(agent, blocker, cb));
     pane.appendChild(this.renderTranscriptSource(store, agent, executor, executorLive, cb));
 
-    const thread = el("section", "mc-ws-thread mc-convo-main");
+    const thread = keepContainer(el("section", "mc-ws-thread mc-convo-main"), "ws-thread");
     thread.setAttribute("aria-label", "xmsg conversation");
     thread.dataset.source = "xmsg";
     thread.dataset.timelineFor = JSON.stringify(["agent", agent.node, agent.id]);
     const label = el("h3", "mc-ws-source", "xmsg conversation");
+    label.dataset.keep = "ws-thread-label";
     label.appendChild(el("span", "mc-ws-source-note", "messages to and from this session"));
     thread.appendChild(label);
     const allRows = store.channelRows.filter((r): r is ChannelMessageRow => r.rowKind === "message");
     const rows = allRows.filter((r) => r.from === agent.id || r.to === agent.id);
-    thread.appendChild(this.conversations.renderTimeline(store, rows, allRows, new Map(agents.map((a) => [a.id, a])), agent, cb, {
+    const timeline = this.conversations.renderTimeline(store, rows, allRows, new Map(agents.map((a) => [a.id, a])), agent, cb, {
       requests: false,
       emptyText: `No messages visible to you for ${agent.name}. New ones appear here as they arrive.`,
-    }));
+    });
+    timeline.dataset.keep = "ws-timeline";
+    thread.appendChild(timeline);
     const composer = this.conversations.composerFor(agent, allRows, cb, true, `Message ${agent.name}`);
-    if (composer) thread.appendChild(composer);
+    if (composer) {
+      composer.dataset.keep = "ws-composer";
+      thread.appendChild(composer);
+    }
     pane.appendChild(thread);
     return pane;
   }
@@ -610,6 +636,7 @@ export class WorkspaceView {
    */
   private renderRequest(agent: Agent, blocker: Blocker, cb: WorkspaceCallbacks): HTMLElement {
     const card = el("section", "mc-ws-request");
+    card.dataset.keep = "ws-request";
     card.dataset.requestCard = "";
     card.dataset.action = "request";
     card.tabIndex = -1;
@@ -619,12 +646,17 @@ export class WorkspaceView {
       blocker.since !== undefined ? `since ${formatWhen(blocker.since, cb.serverNow)} (${ago(cb.serverNow, blocker.since)})` : "",
       agent.status.verifiedAt !== undefined ? `verified ${ago(cb.serverNow, agent.status.verifiedAt)}` : "",
     ].filter(Boolean).join(" · ");
-    if (when) card.appendChild(el("p", "mc-ws-request-when", when));
+    if (when) {
+      const timing = el("p", "mc-ws-request-when", when);
+      timing.dataset.live = "";
+      card.appendChild(timing);
+    }
     if (blocker.decide) {
       const d = blocker.decide;
       const open = el("button", "mc-btn mc-btn-small", "Decide in Requests");
       open.type = "button";
       open.dataset.requestCta = "decide";
+      open.dataset.decide = JSON.stringify([d.session, d.generation]);
       open.addEventListener("click", () => cb.onOpenDecision(agent.node, d.session, d.generation));
       card.appendChild(open);
     } else {
@@ -645,6 +677,7 @@ export class WorkspaceView {
     store: RosterStore, agent: Agent, executor: ExecutorSessionRow | undefined, executorLive: boolean, cb: WorkspaceCallbacks,
   ): HTMLElement {
     const box = el("section", "mc-ws-attach");
+    box.dataset.keep = "ws-attach";
     box.dataset.source = "transcript";
     const atts = sessionAttachments(store, {
       viewer: cb.viewer, harness: agent.harness, registered: agent.entry.descriptor.state === "registered",
