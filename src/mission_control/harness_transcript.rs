@@ -8,12 +8,80 @@ const CURSOR_TTL: Duration = Duration::from_secs(60);
 const MAX_CURSORS: usize = 64;
 
 pub(super) fn entitled(record: &Record, node: &str) -> bool {
-    !record.revoked
-        && record.class == Class::Browser
-        && record.grants == Grants::Owner
-        && record.grants.has_permission(Permission::Transcript)
-        && record.grants.has_permission(Permission::ObserveFull)
-        && record.grants.allows_transcript_node(node)
+    use super::authority::Scope;
+    if record.revoked || record.class != Class::Browser {
+        return false;
+    }
+    match &record.grants {
+        Grants::Owner => true,
+        Grants::Granted { scope, .. } => {
+            record.grants.has_permission(Permission::Observe)
+                && record.grants.has_permission(Permission::ObserveFull)
+                && record.grants.has_permission(Permission::ObserveTranscript)
+                && scope.iter().any(|scope| {
+                    matches!(scope, Scope::Session { node: allowed, .. }
+                    if node.is_empty() || node == allowed)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn entitled_session(record: &Record, node: &str, session: &str) -> bool {
+    use super::authority::Scope;
+    entitled(record, node)
+        && match &record.grants {
+            Grants::Owner => true,
+            Grants::Granted { scope, .. } => {
+                let endpoint = format!("{session}@{node}");
+                scope.iter().any(|scope| matches!(scope,
+                Scope::Session { node: allowed, endpoint: target } if allowed == node && target == &endpoint))
+            }
+            _ => false,
+        }
+}
+
+fn authorize_read(
+    state: &super::authority::State,
+    record: &Record,
+    node: &str,
+    session: &str,
+    client: &crate::observe_collector_net::Client,
+    registration: &super::upstream::HarnessRegistration,
+) -> Result<
+    (
+        Record,
+        Option<crate::harness_transcript::ExpectedTranscript>,
+    ),
+    Code,
+> {
+    let current = state
+        .command_record(&record.record_id)
+        .map_err(|_| Code::NotFoundOrDenied)?;
+    if !entitled_session(&current, node, session)
+        || state.node_masked(node)
+        || current.policy_generation != record.policy_generation
+    {
+        return Err(Code::NotFoundOrDenied);
+    }
+    if current.grants == Grants::Owner {
+        return Ok((current, None));
+    }
+    let pin = state
+        .transcript_target(&current, node, &format!("{session}@{node}"))
+        .ok_or(Code::NotFoundOrDenied)?;
+    if client.harness_origin(node).as_deref() != Some(pin.origin.as_str())
+        || registration.activity.as_ref() != Some(&pin.activity)
+    {
+        return Err(Code::StaleCursor);
+    }
+    Ok((
+        current,
+        Some(crate::harness_transcript::ExpectedTranscript {
+            activity: pin.activity,
+            registration: pin.registration,
+        }),
+    ))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -263,7 +331,7 @@ pub(super) async fn capture(
     live_before: Option<crate::observe::harness_live::Checkpoint>,
 ) -> Result<Capture, Code> {
     use crate::observe_collector_net::Error;
-    if !entitled(record, &node) {
+    if !entitled_session(record, &node, &session) {
         return Err(Code::Forbidden);
     }
     let (client, route, registration) = hub
@@ -277,17 +345,10 @@ pub(super) async fn capture(
             })
         })
         .transpose()?;
-    let (mut continuation, in_flight) = {
+    let ((mut continuation, in_flight), expected) = {
         let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
-        let current = state
-            .command_record(&record.record_id)
-            .map_err(|_| Code::NotFoundOrDenied)?;
-        if state.node_masked(&node)
-            || !entitled(&current, &node)
-            || current.policy_generation != record.policy_generation
-        {
-            return Err(Code::NotFoundOrDenied);
-        }
+        let (current, expected) =
+            authorize_read(&state, record, &node, &session, &client, &registration)?;
         hub.budgets
             .take(
                 &current,
@@ -311,7 +372,7 @@ pub(super) async fn capture(
             "harness_transcript_intent",
             &format!("started:{}", page.0.page),
         )?;
-        page
+        (page, expected)
     };
     if continuation.page == 1 {
         continuation.newest_first = newest_first;
@@ -323,6 +384,7 @@ pub(super) async fn capture(
         page: continuation.page,
         newest_first: continuation.newest_first,
         live_before: fence,
+        expected,
         audience: crate::observe_export::Audience::Owner,
     };
     let result = client.harness_transcript(&node, &query).await;
@@ -423,6 +485,7 @@ pub(super) async fn capture_public(
         page: continuation.page,
         newest_first: continuation.newest_first,
         live_before: None,
+        expected: None,
         audience: crate::observe_export::Audience::Public,
     };
     let result = client.harness_transcript(&node, &query).await;
@@ -510,30 +573,35 @@ impl Capture {
         record: &Record,
         bytes: usize,
     ) -> bool {
-        state
-            .command_record(&record.record_id)
-            .is_ok_and(|current| {
-                entitled(&current, &self.node)
-                    && !state.node_masked(&self.node)
-                    && current.policy_generation == record.policy_generation
-                    && hub
-                        .harness_source(&self.node, &self.session, self.live_registration.is_some())
-                        .is_some_and(|(_, route, registration)| {
-                            route == self.route
-                                && self
-                                    .live_registration
-                                    .as_ref()
-                                    .is_none_or(|expected| registration == *expected)
-                        })
-                    && audit(
-                        state,
-                        &current,
-                        &self.node,
-                        &self.session,
-                        "harness_transcript_complete",
-                        &format!("ok:{}:{bytes}", self.index),
-                    )
-                    .is_ok()
+        hub.harness_source(&self.node, &self.session, self.live_registration.is_some())
+            .is_some_and(|(client, route, registration)| {
+                if route != self.route
+                    || self
+                        .live_registration
+                        .as_ref()
+                        .is_some_and(|expected| *expected != registration)
+                {
+                    return false;
+                }
+                let Ok((current, _)) = authorize_read(
+                    state,
+                    record,
+                    &self.node,
+                    &self.session,
+                    &client,
+                    &registration,
+                ) else {
+                    return false;
+                };
+                audit(
+                    state,
+                    &current,
+                    &self.node,
+                    &self.session,
+                    "harness_transcript_complete",
+                    &format!("ok:{}:{bytes}", self.index),
+                )
+                .is_ok()
             })
     }
 }
@@ -554,19 +622,27 @@ impl LiveBinding {
         state: &super::authority::State,
         record: &Record,
     ) -> bool {
-        state
-            .command_record(&record.record_id)
-            .is_ok_and(|current| {
-                entitled(&current, &self.node)
-                    && !state.node_masked(&self.node)
-                    && current.policy_generation == record.policy_generation
-                    && hub
-                        .harness_source(&self.node, &self.session, true)
-                        .is_some_and(|(client, route, registration)| {
-                            Arc::ptr_eq(&self.client, &client)
-                                && route == self.route
-                                && registration == self.registration
+        hub.harness_source(&self.node, &self.session, true)
+            .is_some_and(|(client, route, registration)| {
+                Arc::ptr_eq(&self.client, &client)
+                    && route == self.route
+                    && registration == self.registration
+                    && authorize_read(
+                        state,
+                        record,
+                        &self.node,
+                        &self.session,
+                        &client,
+                        &registration,
+                    )
+                    .is_ok_and(|(_, expected)| {
+                        expected.is_none_or(|pin| {
+                            crate::harness_transcript::registration_fingerprint(&format!(
+                                "codex:{}",
+                                pin.activity.incarnation
+                            )) == pin.registration
                         })
+                    })
             })
     }
 
@@ -603,7 +679,7 @@ pub(super) async fn open_live(
     ),
     Code,
 > {
-    if !entitled(record, &node) {
+    if !entitled_session(record, &node, &selection.session) {
         return Err(Code::Forbidden);
     }
     let (client, route, registration) = hub

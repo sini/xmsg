@@ -90,6 +90,24 @@ impl Config {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExpectedTranscript {
+    pub activity: crate::observe::harness_live::ActivityWitness,
+    pub registration: String,
+}
+
+pub(crate) fn valid_fingerprint(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn registration_fingerprint(identity: &str) -> String {
+    hex::encode(Sha256::digest(identity.as_bytes()))
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {
@@ -105,6 +123,8 @@ pub(crate) struct Query {
     pub newest_first: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_before: Option<crate::observe::harness_live::HistoryFence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected: Option<ExpectedTranscript>,
     #[serde(
         default,
         skip_serializing_if = "crate::observe_export::Audience::is_owner"
@@ -122,6 +142,11 @@ impl Query {
                 .is_some_and(|cursor| !transcript::valid_cursor(cursor))
             || self.page == 0
             || (self.page == 1) != self.cursor.is_none()
+            || self.expected.as_ref().is_some_and(|expected| {
+                !expected.activity.valid()
+                    || !valid_fingerprint(&expected.registration)
+                    || self.audience != crate::observe_export::Audience::Owner
+            })
             || self.live_before.as_ref().is_some_and(|fence| {
                 !self.newest_first
                     || self.audience != crate::observe_export::Audience::Owner
@@ -271,6 +296,58 @@ impl Node {
                 Ok(Binding::Claude(claim.clone(), project))
             }
             _ => Err(ReadError::Unavailable),
+        }
+    }
+
+    fn identity(binding: &Binding) -> String {
+        match binding {
+            Binding::Codex(generation) | Binding::EndedCodex { generation, .. } => {
+                format!("codex:{generation}")
+            }
+            Binding::Claude(claim, _) => claim.reg(),
+            Binding::Agy(reg)
+            | Binding::EndedAgy {
+                generation: reg, ..
+            } => {
+                format!("agy:{reg}")
+            }
+        }
+    }
+
+    fn matches_activity(
+        fs: &FedState,
+        session: &str,
+        binding: &Binding,
+        expected: &ExpectedTranscript,
+    ) -> bool {
+        use crate::observe::harness_live::ActivityWitness;
+        let Some((activity, owner)) = crate::activity::runtime_transcript_owner(&fs.db, session)
+        else {
+            return false;
+        };
+        if ActivityWitness::from_activity(&activity).as_ref() != Some(&expected.activity)
+            || registration_fingerprint(&Self::identity(binding)) != expected.registration
+        {
+            return false;
+        }
+        match binding {
+            Binding::Codex(generation) => *generation == expected.activity.incarnation,
+            Binding::Claude(claim, _) => {
+                claim.pid == owner.pid
+                    && crate::process::claude_start_token_matches(
+                        &fs.agy_config.proc_root,
+                        &owner.started_at.to_string(),
+                        &claim.proc_start,
+                    )
+            }
+            Binding::Agy(reg) => fs.agy_store.read().ok().is_some_and(|store| {
+                store.get(session).is_some_and(|entry| {
+                    entry.reg == *reg
+                        && entry.pid == owner.pid
+                        && entry.starttime.parse::<u64>().ok() == Some(owner.started_at)
+                })
+            }),
+            _ => false,
         }
     }
 
@@ -607,21 +684,15 @@ pub(crate) fn read_page(
         } else {
             (node.resolve(fs, &query.session)?, 0, None, None)
         };
-        if !fence_current() {
+        let pinned = |binding: &Binding| {
+            query.expected.as_ref().is_none_or(|expected| {
+                Node::matches_activity(fs, &query.session, binding, expected)
+            })
+        };
+        if !fence_current() || !pinned(&binding) {
             return Err(ReadError::Changed);
         }
-        let identity = match &binding {
-            Binding::Codex(generation) | Binding::EndedCodex { generation, .. } => {
-                format!("codex:{generation}")
-            }
-            Binding::Claude(claim, _) => claim.reg(),
-            Binding::Agy(reg)
-            | Binding::EndedAgy {
-                generation: reg, ..
-            } => {
-                format!("agy:{reg}")
-            }
-        };
+        let identity = Node::identity(&binding);
         let scope = hex::encode(Sha256::digest(
             serde_json::to_vec(&(
                 peer,
@@ -632,6 +703,7 @@ pub(crate) fn read_page(
                 cut,
                 end_cut,
                 &query.live_before,
+                &query.expected,
             ))
             .map_err(|_| ReadError::Unavailable)?,
         ));
@@ -652,7 +724,11 @@ pub(crate) fn read_page(
                 .ok()
                 .is_some_and(|b| b == binding)
         };
-        if body.len() > transcript::WIRE_PAGE_BYTES || !recheck_ok || !fence_current() || !current()
+        if body.len() > transcript::WIRE_PAGE_BYTES
+            || !recheck_ok
+            || !fence_current()
+            || !pinned(&binding)
+            || !current()
         {
             return Err(ReadError::Changed);
         }
@@ -674,7 +750,12 @@ pub(crate) fn read_page(
     match result {
         Ok(body) => {
             audit(fs, peer, query, "released", body.len())?;
-            if !fence_current() || !current() {
+            let still_pinned = query.expected.as_ref().is_none_or(|expected| {
+                node.resolve(fs, &query.session).is_ok_and(|binding| {
+                    Node::matches_activity(fs, &query.session, &binding, expected)
+                })
+            });
+            if !fence_current() || !still_pinned || !current() {
                 return Err(ReadError::Unavailable);
             }
             Ok(body)
@@ -712,6 +793,7 @@ mod tests {
             page: 1,
             newest_first: false,
             live_before: None,
+            expected: None,
             audience: crate::observe_export::Audience::Owner,
         };
         let wire = serde_json::to_string(&owner_q).unwrap();
@@ -721,6 +803,7 @@ mod tests {
         let pub_q = Query {
             newest_first: false,
             live_before: None,
+            expected: None,
             audience: crate::observe_export::Audience::Public,
             ..owner_q
         };
@@ -834,6 +917,7 @@ mod tests {
             page: 1,
             newest_first: false,
             live_before: None,
+            expected: None,
             audience: crate::observe_export::Audience::Public,
         };
         let res = read_page(&fed, "collector", "direct", &query, || true);

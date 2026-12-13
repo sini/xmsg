@@ -108,7 +108,7 @@ impl ActivityWitness {
         })
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.incarnation != 0
             && self.state_epoch.len() == 32
             && self
