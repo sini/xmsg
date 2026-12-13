@@ -412,6 +412,7 @@ async fn admitted_leaf_queues_pulls_acks_and_recovers_after_hub_restart() {
         created_at: storage::now_epoch_secs(),
         forwarded: None,
         attachments: vec![],
+        target_binding: None,
     };
     storage::set_peer_mailbox_limits(
         &hub.db,
@@ -593,6 +594,7 @@ async fn cross_bundle_restart_takeover_cannot_be_configured() {
             created_at: storage::now_epoch_secs(),
             forwarded: None,
             attachments: vec![],
+            target_binding: None,
         };
         xmsg::fed::send_federated_message(&hub, "sini.x", &envelope)
             .await
@@ -676,6 +678,7 @@ async fn queue_classifies_admitted_and_concrete_leaves_for_global_budget() {
         created_at: storage::now_epoch_secs(),
         forwarded: None,
         attachments: vec![],
+        target_binding: None,
     };
     assert!(
         xmsg::fed::send_federated_message(&hub, "carol.lap", &envelope)

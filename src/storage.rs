@@ -40,6 +40,7 @@ pub struct PiPendingMessage {
     pub text: String,
     pub envelope: String,
     pub delivered_at: Option<i64>,
+    pub expected_incarnation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub struct AgyPendingMessage {
     pub text: String,
     pub envelope: String,
     pub delivered_at: Option<i64>,
+    pub expected_incarnation: Option<u64>,
 }
 
 pub use crate::client::Origin;
@@ -236,7 +238,8 @@ pub(crate) const SCHEMA_N: &str = r#"
             bytes INTEGER NOT NULL,
             text TEXT NOT NULL,
             envelope TEXT NOT NULL,
-            delivered_at INTEGER
+            delivered_at INTEGER,
+            expected_incarnation INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS agy_pending_messages (
@@ -247,7 +250,8 @@ pub(crate) const SCHEMA_N: &str = r#"
             bytes INTEGER NOT NULL,
             text TEXT NOT NULL,
             envelope TEXT NOT NULL,
-            delivered_at INTEGER
+            delivered_at INTEGER,
+            expected_incarnation INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS svc_pending_messages (
@@ -498,6 +502,16 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         )?;
         if !svc_has_expiry {
             conn.execute_batch("ALTER TABLE svc_pending_messages ADD COLUMN expires_at INTEGER")?;
+        }
+        let agy_has_incarnation: bool = conn.query_row(
+            "SELECT COUNT(*)>0 FROM pragma_table_info('agy_pending_messages') WHERE name='expected_incarnation'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !agy_has_incarnation {
+            conn.execute_batch(
+                "ALTER TABLE agy_pending_messages ADD COLUMN expected_incarnation INTEGER",
+            )?;
         }
         let has_admitted: bool = conn.query_row(
             "SELECT COUNT(*)>0 FROM pragma_table_info('peer_mailbox') WHERE name='admitted'",
@@ -1150,6 +1164,7 @@ pub fn get_next_pending_pi_message(
             text: row.get(5)?,
             envelope: row.get(6)?,
             delivered_at: row.get(7)?,
+            expected_incarnation: None,
         }))
     } else {
         Ok(None)
@@ -1179,8 +1194,13 @@ pub fn purge_pi_messages(conn: &Connection, ttl_secs: u64) -> Result<usize> {
 }
 
 pub fn insert_agy_message(conn: &Connection, msg: &AgyPendingMessage) -> Result<bool> {
+    let expected_incarnation = msg
+        .expected_incarnation
+        .map(i64::try_from)
+        .transpose()
+        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(8, 0))?;
     conn.execute(
-        "INSERT INTO agy_pending_messages (id, session_id, created_at, from_name, bytes, text, envelope, delivered_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO agy_pending_messages (id, session_id, created_at, from_name, bytes, text, envelope, delivered_at, expected_incarnation) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             msg.id,
             msg.session_id,
@@ -1190,6 +1210,7 @@ pub fn insert_agy_message(conn: &Connection, msg: &AgyPendingMessage) -> Result<
             msg.text,
             msg.envelope,
             msg.delivered_at,
+            expected_incarnation,
         ],
     )?;
     Ok(true)
@@ -1204,7 +1225,7 @@ pub fn fetch_undelivered_agy_messages(
     }
     let placeholders: Vec<String> = (1..=session_keys.len()).map(|i| format!("?{i}")).collect();
     let query_str = format!(
-        "SELECT id, session_id, created_at, from_name, bytes, text, envelope, delivered_at FROM agy_pending_messages WHERE session_id IN ({}) AND delivered_at IS NULL ORDER BY created_at ASC, rowid ASC",
+        "SELECT id, session_id, created_at, from_name, bytes, text, envelope, delivered_at, expected_incarnation FROM agy_pending_messages WHERE session_id IN ({}) AND delivered_at IS NULL ORDER BY created_at ASC, rowid ASC",
         placeholders.join(", ")
     );
     let mut stmt = conn.prepare(&query_str)?;
@@ -1217,6 +1238,7 @@ pub fn fetch_undelivered_agy_messages(
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         let bytes_i64: i64 = row.get(4)?;
+        let expected_i64: Option<i64> = row.get(8)?;
         result.push(AgyPendingMessage {
             id: row.get(0)?,
             session_id: row.get(1)?,
@@ -1226,6 +1248,7 @@ pub fn fetch_undelivered_agy_messages(
             text: row.get(5)?,
             envelope: row.get(6)?,
             delivered_at: row.get(7)?,
+            expected_incarnation: expected_i64.and_then(|v| u64::try_from(v).ok()),
         });
     }
     Ok(result)
@@ -4025,6 +4048,7 @@ pub(crate) fn take_codex_subagent_queue_to_parent_in(
                 message.from_name, message.id, message.body
             ),
             delivered_at: None,
+            expected_incarnation: None,
         };
         if enqueue_codex_root_message_in(tx, parent_id, root_generation, &pi_msg)? {
             moved.push(pi_msg);
@@ -4190,6 +4214,7 @@ mod queue_tests {
             text: "t".into(),
             envelope: "e".into(),
             delivered_at: None,
+            expected_incarnation: None,
         };
         for id in ["L", "F"] {
             upsert_message(&c, &msg(id, "", KEY_PENDING, "")).unwrap();

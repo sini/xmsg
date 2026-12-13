@@ -394,6 +394,7 @@ async fn static_address_wins_over_an_actually_verified_discovered_presence_for_s
         created_at: crate::storage::now_epoch_secs(),
         forwarded: None,
         attachments: Vec::new(),
+        target_binding: None,
     };
     crate::fed::send_federated_message(&fixture.fs, N, &envelope)
         .await
@@ -1157,6 +1158,7 @@ async fn x6_prepared_send_rejects_a_reloaded_policy_before_request() {
         created_at: crate::storage::now_epoch_secs(),
         forwarded: None,
         attachments: Vec::new(),
+        target_binding: None,
     };
     let result = crate::fed::send_federated_message_prepared_with(
         &fixture.fs,

@@ -305,6 +305,7 @@ mod tests {
             created_at: 1000,
             forwarded: None,
             attachments: Vec::new(),
+            target_binding: None,
         };
         let mark = Mark::bind(
             Author {

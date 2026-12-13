@@ -3146,3 +3146,486 @@ async fn s9_codex_and_agy_mapping_and_refusals() {
         other => panic!("expected verified agy2 binding, got {other:?}"),
     }
 }
+
+/// S10: Codex end-to-end MC Send (`prepare` + `commit` -> `http.sock`) and destination
+/// `target_changed` refusal when `codex_roots` is replaced after collector validation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s10_codex_mc_send_e2e_and_target_changed() {
+    use std::sync::atomic::AtomicU64;
+
+    let mut send = Send::start().await;
+    let owner_pid = std::process::id();
+    let owner_start =
+        xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), owner_pid).unwrap();
+
+    // Stand up an in-process HTTP daemon at `send.daemon.http_sock` so we can initialize
+    // `codex::init_for_db` with our seeded `codex_roots` row and inspect `codex_handoff` / `pi_pending_messages`.
+    let sock_path = send.daemon.http_sock.clone();
+    let _ = send.daemon.child.kill();
+    let _ = send.daemon.child.wait();
+    let _ = fs::remove_file(&sock_path);
+
+    let codex_home = send.directory.path().join("codex-home");
+    let rollout_dir = codex_home.join("sessions/2026/11/04");
+    fs::create_dir_all(&rollout_dir).unwrap();
+    let lock_dir = codex_home.join("thread-writer-locks");
+    fs::create_dir_all(&lock_dir).unwrap();
+    let lock_path = lock_dir.join(format!("{Y}.lock"));
+    let _writer_lock = {
+        use std::os::unix::io::AsRawFd;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "flock failed: {}", std::io::Error::last_os_error());
+        f
+    };
+    let rollout_path = rollout_dir.join(format!("rollout-2026-11-04T12-00-00-{Y}.jsonl"));
+    fs::write(
+        &rollout_path,
+        format!(
+            "{}\n",
+            json!({
+                "timestamp": "2026-11-04T12:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": Y,
+                    "session_id": Y,
+                    "cwd": "/w",
+                }
+            })
+        ),
+    )
+    .unwrap();
+    let owner_exe = fs::canonicalize(format!("/proc/{owner_pid}/exe")).unwrap();
+    let codex_cfg = xmsg::codex::CodexConfig {
+        trusted_codex_exes: vec![owner_exe],
+        codex_homes: vec![fs::canonicalize(&codex_home).unwrap()],
+        proc_root: Path::new(xmsg::process::LIVE_PROC_ROOT).to_path_buf(),
+        ..Default::default()
+    };
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO session_activity_meta(singleton, state_epoch, revision)
+         VALUES (1, ?1, 1)",
+        rusqlite::params![EPOCH],
+    )
+    .unwrap();
+    // Seed a prior generation (`INCARNATION - 1`) so `register_fresh_root` assigns `INCARNATION`.
+    conn.execute(
+        "INSERT INTO codex_roots(root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, active, revoked)
+         VALUES ('5a1e0c2d-0000-4000-8000-0000000000ff', '/synthetic/prior', 1, '1', ?1, 'prior', '/w', 1, 0, 1)",
+        rusqlite::params![(INCARNATION - 1) as i64],
+    )
+    .unwrap();
+    let db = Arc::new(std::sync::Mutex::new(conn));
+    let rt = xmsg::codex::init_for_db(&db, codex_cfg.clone());
+    let snap = {
+        let mut guard = rt.lock().unwrap();
+        guard
+            .store
+            .register_fresh_root(
+                &codex_cfg,
+                xmsg::codex::FreshRootRegistration {
+                    owner_pid,
+                    owner_starttime: &owner_start,
+                    root_id: Y,
+                    cwd_hint: Some("/w"),
+                    label_override: Some("codex-e2e"),
+                    allow_candidate: true,
+                },
+            )
+            .unwrap()
+            .expect("fresh codex root registered")
+    };
+    {
+        let conn = db.lock().unwrap();
+        xmsg::storage::upsert_codex_root(&conn, &snap).unwrap();
+    }
+    let inc = snap.generation.max(1);
+
+    let (notify_tx, _) = tokio::sync::broadcast::channel(16);
+    let (pi_notify_tx, _) = tokio::sync::broadcast::channel(16);
+    let app_state = Arc::new(xmsg::http::AppState {
+        max_attachment_bytes: 8 * 1024 * 1024,
+        sessions_dirs: vec![send.directory.path().to_path_buf()],
+        agy_config: xmsg::agy::AgyConfig::default(),
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: send.export.node.clone(),
+        max_body: 64 * 1024,
+        request_counter: AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx,
+        reply_ttl: Duration::from_secs(604800),
+        idempotency_ttl: Duration::from_secs(86400),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+        fed_state: None,
+    });
+    let app = xmsg::http::build_router(app_state);
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    assert_eq!(inc, INCARNATION);
+
+    let mut codex_act = activity(inc);
+    codex_act.revision = 1;
+    send.export.activity_changed(Y, codex_act);
+    send.export.polled(1).await;
+
+    // 1. Positive end-to-end MC Send (`prepare` + `commit` -> `http.sock` -> `codex_roots`).
+    let req_ok = "3333333333333333333333333333aaaa";
+    let (status, prepared) = send
+        .prepare(&send.handle, req_ok, &send.target(Y, inc))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(prepared["type"], "prepared", "S10 prepare: {prepared}");
+    let settled = send.commit_and_wait(req_ok, &prepared).await;
+    assert_eq!(settled["outcome"], "admitted", "S10 positive: {settled}");
+
+    {
+        let db = db.lock().unwrap();
+        let handoff_gen: i64 = db
+            .query_row(
+                "SELECT root_generation FROM codex_handoff WHERE root_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                rusqlite::params![Y],
+                |r| r.get(0),
+            )
+            .expect("codex_handoff row must be recorded for positive MC Send");
+        assert_eq!(handoff_gen as u64, inc);
+    }
+
+    // 2. Replacement AFTER collector validation and BEFORE destination write:
+    // prepare succeeds against stale export (`inc`), then `codex_roots` generation is
+    // bumped at the daemon before commit writes to destination.
+    let req_stale = "3333333333333333333333333333bbbb";
+    let (status, prepared_stale) = send
+        .prepare(&send.handle, req_stale, &send.target(Y, inc))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(prepared_stale["type"], "prepared");
+
+    let count_before: i64 = {
+        let db = db.lock().unwrap();
+        db.execute(
+            "UPDATE codex_roots SET generation = ?1 WHERE root_id = ?2",
+            rusqlite::params![(inc + 1) as i64, Y],
+        )
+        .unwrap();
+        db.query_row("SELECT COUNT(*) FROM pi_pending_messages", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    let settled_stale = send.commit_and_wait(req_stale, &prepared_stale).await;
+    assert_eq!(
+        settled_stale["outcome"], "refused",
+        "S10 stale: {settled_stale}"
+    );
+    assert_eq!(
+        settled_stale["code"], "target_changed",
+        "S10 stale code: {settled_stale}"
+    );
+    let count_after: i64 = {
+        let db = db.lock().unwrap();
+        db.query_row("SELECT COUNT(*) FROM pi_pending_messages", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count_after, count_before,
+        "stale Codex target_binding must queue zero messages"
+    );
+    server.abort();
+}
+
+/// S11: Agy end-to-end destination binding verification, replacement refusal (`target_changed`),
+/// and pending-queue incarnation fence across owner process replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s11_agy_destination_binding_and_queue_incarnation_fence() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicU64;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("agy-delivered.log");
+    let fake_agy = dir.path().join("fake-agy");
+    fs::write(
+        &fake_agy,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let conv_id = "6b2f1d3e-0000-4000-8000-0000000000d1";
+    let owner1 = Sleeper::new();
+    let owner1_pid = owner1.0.id();
+    let owner1_start =
+        xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), owner1_pid).unwrap();
+    let inc1 = owner1_start.parse::<u64>().unwrap_or(1).max(1);
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO session_activity_meta(singleton, state_epoch, revision)
+         VALUES (1, ?1, 1)",
+        rusqlite::params![EPOCH],
+    )
+    .unwrap();
+    // Seed a prior generation (`INCARNATION - 1`) so `register_fresh_root` assigns `INCARNATION`.
+    conn.execute(
+        "INSERT INTO codex_roots(root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, active, revoked)
+         VALUES ('5a1e0c2d-0000-4000-8000-0000000000ff', '/synthetic/prior', 1, '1', ?1, 'prior', '/w', 1, 0, 1)",
+        rusqlite::params![(INCARNATION - 1) as i64],
+    )
+    .unwrap();
+    let db = Arc::new(std::sync::Mutex::new(conn));
+    let agy_store = xmsg::agy::new_agy_store();
+    {
+        let mut guard = agy_store.write().unwrap();
+        guard.insert(
+            conv_id.to_owned(),
+            xmsg::agy::AgySessionInfo::new(
+                conv_id.to_owned(),
+                owner1_pid,
+                owner1_start,
+                Some(xmsg::agy::AgyCredentials {
+                    ls_address: "127.0.0.1:1".to_owned(),
+                    csrf_token: "t".to_owned(),
+                    is_stale: false,
+                }),
+            )
+            .with_label(Some("agy-e2e")),
+        );
+    }
+
+    let agy_config = xmsg::agy::AgyConfig {
+        presence_dir: dir.path().join("presence"),
+        proc_locks_path: dir.path().join("proc_locks"),
+        proc_root: Path::new(xmsg::process::LIVE_PROC_ROOT).to_path_buf(),
+        agy_bin: fake_agy.to_string_lossy().into_owned(),
+        trusted_agy_exes: Vec::new(),
+        brain_dir: dir.path().join("brain"),
+        ..Default::default()
+    };
+    let (notify_tx, _) = tokio::sync::broadcast::channel(16);
+    let (pi_notify_tx, _) = tokio::sync::broadcast::channel(16);
+    let app_state = Arc::new(xmsg::http::AppState {
+        max_attachment_bytes: 8 * 1024 * 1024,
+        sessions_dirs: vec![dir.path().to_path_buf()],
+        agy_config: agy_config.clone(),
+        agy_store: agy_store.clone(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "n1".to_string(),
+        max_body: 64 * 1024,
+        request_counter: AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx,
+        reply_ttl: Duration::from_secs(604800),
+        idempotency_ttl: Duration::from_secs(86400),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+        fed_state: None,
+    });
+    let app = xmsg::http::build_router(app_state);
+    let sock_path = dir.path().join("http.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. Positive agy delivery with matching target_binding.
+    let binding1 = xmsg::surface::TargetBinding {
+        harness: "agy".to_owned(),
+        state_epoch: EPOCH.to_owned(),
+        incarnation: inc1,
+    };
+    let payload1 = json!({
+        "to": format!("{conv_id}@n1"),
+        "text": "hello agy positive",
+        "from": "mission-control",
+        "idempotency_key": "agy-k1",
+        "target_binding": binding1,
+    })
+    .to_string();
+    let sock_ok = sock_path.clone();
+    let (status, resp) = tokio::task::spawn_blocking(move || {
+        xmsg::http::http_request_unix_within(
+            &sock_ok,
+            "POST",
+            "/v1/messages",
+            Some(&payload1),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "expected 202 for matching agy binding: {resp}"
+    );
+    let log_after_ok = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log_after_ok.contains("hello agy positive"),
+        "fake agy must receive the message: {log_after_ok}"
+    );
+
+    // 2. Replace agy owner process before destination write -> 409 target_changed, zero queue rows.
+    let owner2 = Sleeper::new();
+    let owner2_pid = owner2.0.id();
+    let owner2_start =
+        xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), owner2_pid).unwrap();
+    let inc2 = owner2_start.parse::<u64>().unwrap_or(1).max(1);
+    assert_ne!(inc1, inc2);
+    {
+        let mut guard = agy_store.write().unwrap();
+        let entry = guard.get_mut(conv_id).unwrap();
+        entry.pid = owner2_pid;
+        entry.starttime = owner2_start;
+    }
+
+    let pending_before: i64 = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM agy_pending_messages WHERE delivered_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let payload_stale = json!({
+        "to": format!("{conv_id}@n1"),
+        "text": "must not reach owner2",
+        "from": "mission-control",
+        "idempotency_key": "agy-k2",
+        "target_binding": binding1,
+    })
+    .to_string();
+    let sock_stale = sock_path.clone();
+    let (status_stale, resp_stale) = tokio::task::spawn_blocking(move || {
+        xmsg::http::http_request_unix_within(
+            &sock_stale,
+            "POST",
+            "/v1/messages",
+            Some(&payload_stale),
+            Duration::from_secs(10),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(status_stale, StatusCode::CONFLICT, "{resp_stale}");
+    let body_stale: Value = serde_json::from_str(&resp_stale).unwrap();
+    assert_eq!(body_stale["error"], "target_changed", "{body_stale}");
+    let pending_after: i64 = db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM agy_pending_messages WHERE delivered_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending_after, pending_before);
+    let log_after_stale = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(!log_after_stale.contains("must not reach owner2"));
+
+    // 3. Pending queue cross-incarnation guard: a queued row pinned to inc1 must not flush to inc2.
+    {
+        let conn = db.lock().unwrap();
+        xmsg::storage::insert_agy_message(
+            &conn,
+            &xmsg::storage::AgyPendingMessage {
+                id: "agy-pending-inc1".to_owned(),
+                session_id: conv_id.to_owned(),
+                created_at: xmsg::storage::now_epoch_secs(),
+                from_name: "mission-control".to_owned(),
+                bytes: 19,
+                text: "stale queued payload".to_owned(),
+                envelope: "stale queued payload".to_owned(),
+                delivered_at: None,
+                expected_incarnation: Some(inc1),
+            },
+        )
+        .unwrap();
+    }
+    xmsg::agy::flush_agy_queue(
+        &agy_config,
+        &agy_store,
+        &db,
+        conv_id,
+        conv_id,
+        Duration::from_secs(60),
+    )
+    .await;
+    let log_after_flush = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        !log_after_flush.contains("stale queued payload"),
+        "pending agy message bound to inc1 must never deliver to inc2"
+    );
+
+    server.abort();
+}
+
+/// S12: Old-daemon fail-closed cells: a pre-binding HTTP daemon rejecting unknown `target_binding`
+/// (`400 Bad Request`) refuses with `"denied"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s12_old_daemon_target_binding_fails_closed() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut send = Send::start().await;
+    let mut codex_act = activity(INCARNATION);
+    codex_act.revision = 1;
+    send.export.activity_changed(Y, codex_act);
+    send.export.polled(1).await;
+
+    let req_old = "4444444444444444444444444444aaaa";
+    let (status, prepared) = send
+        .prepare(&send.handle, req_old, &send.target(Y, INCARNATION))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(prepared["type"], "prepared");
+
+    // Replace the daemon's http.sock with a mock pre-binding daemon returning 400 unknown field.
+    let sock_path = send.daemon.http_sock.clone();
+    let _ = send.daemon.child.kill();
+    let _ = send.daemon.child.wait();
+    let _ = fs::remove_file(&sock_path);
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let old_daemon = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = stream.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            req.contains("\"target_binding\""),
+            "collector must send target_binding to destination: {req}"
+        );
+        let body = r#"{"error":"bad_request","detail":"unknown field `target_binding`"}"#;
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let settled = send.commit_and_wait(req_old, &prepared).await;
+    assert_eq!(settled["outcome"], "refused", "S12 old daemon: {settled}");
+    assert_eq!(settled["code"], "denied", "S12 old daemon code: {settled}");
+    old_daemon.await.unwrap();
+}

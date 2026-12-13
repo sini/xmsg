@@ -115,6 +115,7 @@ impl Node {
                 created_at: storage::now_epoch_secs(),
                 forwarded: None,
                 attachments: vec![],
+                target_binding: None,
             },
             "source@hub",
         )
