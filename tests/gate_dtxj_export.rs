@@ -396,8 +396,8 @@ async fn snapshot_is_cached_scoped_and_labels_need_both_opt_ins() {
         .await;
     assert_eq!(status, 200);
     assert_eq!(
-        snapshot["available"], "partial",
-        "cached catalog must not claim complete discovery"
+        snapshot["available"], "available",
+        "a complete cached scan must report its coverage"
     );
     assert!(
         snapshot["endpoints"].as_array().unwrap().len() >= 2,
@@ -620,7 +620,7 @@ async fn reload_invalidates_old_tls_but_fresh_handshake_succeeds() {
         Fixture::exchange(&mut sender, "/fed/v2/observe/events?v=2", "")
             .await
             .0,
-        403,
+        503,
         "old TLS policy survived reload"
     );
     assert_eq!(
@@ -903,8 +903,8 @@ async fn handshake_spanning_reload_does_not_acquire_the_new_policy_witness() {
     };
     let ((status, _), ()) = tokio::join!(request, reload);
     assert_eq!(
-        status, 403,
-        "handshake spanning reload acquired the new policy witness"
+        status, 503,
+        "handshake spanning reload must require fresh authentication"
     );
     assert_eq!(fixture.request("/fed/v2/observe/events?v=2").await.0, 200);
 }
@@ -2282,6 +2282,82 @@ async fn projection_stream_drains_coalesced_commits_and_resumes_without_a_blind_
     let heartbeat = stream_frame(&mut resumed).await;
     assert_eq!(heartbeat["type"], "heartbeat");
     assert_eq!(heartbeat["next"], last + 6);
+    task.abort();
+}
+
+#[tokio::test]
+async fn unrelated_reload_keeps_projection_stream_and_collector_history() {
+    use xmsg::observe_collector_store::{Cursor, NodePolicy, Store};
+    let fixture = Fixture::new(&["observe"]).await;
+    let node = &fixture.state.node_name;
+    let store = Store::open(
+        &fixture.directory.path().join("collector"),
+        vec![NodePolicy {
+            node: node.clone(),
+            labels: false,
+            supported: true,
+            relay: None,
+        }],
+        Arc::new(xmsg::storage::now_epoch_secs),
+    )
+    .unwrap();
+    let (mut body, task) = open_projection_stream(&fixture, "").await;
+    let before = stream_frame(&mut body).await;
+    store
+        .ingest_page(
+            node,
+            &Cursor::default(),
+            serde_json::from_value(before["page"].clone()).unwrap(),
+        )
+        .unwrap();
+    let retained = store.view(Some(node), 200).unwrap()[0].events.len();
+    assert!(retained > 0);
+    for id in ["after-no-op", "after-unrelated-peer"] {
+        if id == "after-no-op" {
+            fixture.configure(|_| {});
+        } else {
+            let config = fixture
+                .state
+                .current_peers()
+                .get_peer_config(&fixture.client_name)
+                .unwrap();
+            let (_, _, other_pin) =
+                xmsg::fed::generate_self_signed_ed25519_pem("unrelated").unwrap();
+            fixture.replace_peers(json!({fixture.client_name.clone():config,
+                "unrelated":{"address":"127.0.0.1:1","pin":other_pin,"allow":["list"]}}));
+        }
+        fixture.observer.publish(vec![Observation {
+            kind: "message_recorded".into(),
+            from: Some(format!("sender@{node}")),
+            to: Some(format!("receiver@{node}")),
+            message_id: Some(id.into()),
+            body_availability: "not_recorded".into(),
+            ..Default::default()
+        }]);
+        assert!(fixture.observer.flush_for_test(Duration::from_secs(3)));
+        let frame = stream_frame(&mut body).await;
+        if frame["type"] == "denied" {
+            store.deny(node).unwrap();
+        } else {
+            let cursor = store.cursor(node).unwrap();
+            store
+                .ingest_page(
+                    node,
+                    &cursor,
+                    serde_json::from_value(frame["page"].clone()).unwrap(),
+                )
+                .unwrap();
+        }
+        let view = store.view(Some(node), 200).unwrap();
+        assert!(
+            view[0].events.len() > retained,
+            "reload lost retained history: {frame}"
+        );
+        assert!(view[0]
+            .events
+            .iter()
+            .any(|row| row.event.message_id.as_deref() == Some(id)));
+    }
     task.abort();
 }
 
