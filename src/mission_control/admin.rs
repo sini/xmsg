@@ -548,6 +548,26 @@ async fn execute(
     if matches!(operation, Operation::ApplyViewerPolicy {}) {
         return Ok((call_live(directory, &operation).await?, false));
     }
+    if matches!(operation, Operation::List {} | Operation::Audit {}) {
+        owner_directory(directory)?;
+        let result = super::authority::inspect_offline(directory, |conn| match operation {
+            Operation::List {} => Ok(Reply::Listed {
+                records: super::authority::read_records(conn)?
+                    .into_iter()
+                    .map(ListedRecord::from)
+                    .collect(),
+            }),
+            Operation::Audit {} => Ok(Reply::Audited {
+                records: super::authority::read_audit_records(conn)?,
+            }),
+            _ => unreachable!(),
+        });
+        return match result {
+            Ok(reply) => Ok((reply, true)),
+            Err(AuthorityError::Busy) => Ok((call_live(directory, &operation).await?, false)),
+            Err(_) => Err(AdminError::Configuration),
+        };
+    }
     match Authority::open_with_config(directory, load_config) {
         Ok(authority) => Ok((apply(&authority, operation), true)),
         Err(AuthorityError::Busy) => Ok((call_live(directory, &operation).await?, false)),
@@ -574,14 +594,15 @@ pub(crate) async fn run(
     load_config: impl FnOnce(&Path) -> Result<AuthorityConfig, AdminError>,
 ) -> Result<(), AdminError> {
     let operation = args.action.try_into()?;
+    let inspecting = matches!(operation, Operation::List {} | Operation::Audit {});
     let (reply, offline) = execute(&args.state_dir, operation, || {
         let config = args.config.as_deref().ok_or(AuthorityError::Invalid)?;
         load_config(config).map_err(|_| AuthorityError::Invalid)
     })
     .await?;
     print_reply(reply, io::stdout().lock())?;
-    if offline {
-        eprintln!("Administrative action ran offline. Changes take effect at the next start.");
+    if offline && !inspecting {
+        eprintln!("Administrative changes were committed to the offline authority store.");
     }
     Ok(())
 }
@@ -759,6 +780,66 @@ mod tests {
         assert!(matches!(result, Err(AdminError::Socket)));
         assert_eq!(fs::read(&sqlite).unwrap(), before);
         drop(authority);
+    }
+
+    #[tokio::test]
+    async fn offline_inspections_leave_the_authority_db_unchanged_under_stale_config() {
+        let directory = state_dir();
+        let config = AuthorityConfig {
+            allowlist: vec!["owner@example.test".into()],
+            nodes: vec!["laptop".into()],
+            ..AuthorityConfig::default()
+        };
+        let authority = Authority::open(directory.path(), config.clone()).unwrap();
+        let owner = authority
+            .login(
+                "owner@example.test",
+                "https://issuer.example.test",
+                "fixture-owner",
+                Some(b"fixture-refresh"),
+            )
+            .unwrap();
+        authority.issue_native(&owner.record.record_id).unwrap();
+        drop(authority);
+
+        let stale = AuthorityConfig {
+            allowlist: vec!["different@example.test".into()],
+            ..config.clone()
+        };
+        let db = directory.path().join("authority.sqlite");
+        let before = fs::read(&db).unwrap();
+        for settings in [stale, config.clone()] {
+            let (list, offline) =
+                execute(
+                    directory.path(),
+                    Operation::List {},
+                    || Ok(settings.clone()),
+                )
+                .await
+                .unwrap();
+            assert!(offline);
+            let Reply::Listed { records } = list else {
+                panic!("expected records")
+            };
+            assert_eq!(records.len(), 2);
+            assert!(
+                fs::read(&db).unwrap() == before,
+                "offline list changed authority.sqlite"
+            );
+
+            let (audit, offline) = execute(directory.path(), Operation::Audit {}, || Ok(settings))
+                .await
+                .unwrap();
+            assert!(offline);
+            let Reply::Audited { records } = audit else {
+                panic!("expected audit")
+            };
+            assert!(records.iter().any(|row| row.action == "issue"));
+            assert!(
+                fs::read(&db).unwrap() == before,
+                "offline audit changed authority.sqlite"
+            );
+        }
     }
 
     #[tokio::test]
