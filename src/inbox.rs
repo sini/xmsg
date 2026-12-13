@@ -185,24 +185,23 @@ pub fn assemble_envelope(from_name: &str, sanitized_body: &str) -> String {
 /// Serializes typed `InboxLine` into JSON with serde_json, appending a single `\n`.
 /// Never uses format! or string concatenation for the JSON structure.
 pub fn encode_transport_line(from_name: &str, raw_body: &str) -> Result<String, AppError> {
-    encode_transport_line_with_owner(from_name, raw_body, false)
+    encode_transport_line_with_owner(from_name, raw_body, None)
 }
 
 pub(crate) fn encode_transport_line_with_owner(
     from_name: &str,
     raw_body: &str,
-    owner: bool,
+    owner_label: Option<&str>,
 ) -> Result<String, AppError> {
     crate::fed::validate_no_control_chars("from_name", from_name)?;
     let sanitized_body = sanitize_body(raw_body);
-    let envelope = if owner {
+    let envelope = if let Some(label) = owner_label {
         let from = from_name
             .replace('&', "&amp;")
             .replace('"', "&quot;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
-        format!("<cross-session-message from-name=\"{from}\" authority=\"mc-attested-owner\">\n{}\n</cross-session-message>",
-            crate::owner_attested_send::presentation(&sanitized_body, true))
+        format!("<cross-session-message from-name=\"{from}\" authority=\"mc-attested-owner\">\n{label}\n\n{sanitized_body}\n</cross-session-message>")
     } else {
         assemble_envelope(from_name, &sanitized_body)
     };
