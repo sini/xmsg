@@ -292,6 +292,15 @@ fn stored_body(
         .map_err(|_| ReadError::Unavailable)
 }
 
+pub(crate) fn read_local_message_body(
+    conn: &Connection,
+    message_id: &str,
+    retention_secs: u64,
+) -> Result<Option<ExportMessageBody>, ReadError> {
+    let retention = i64::try_from(retention_secs).unwrap_or(i64::MAX);
+    stored_body(conn, message_id, retention)
+}
+
 /// Authenticated source reply; the collector releases only `body` to the browser.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

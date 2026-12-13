@@ -174,6 +174,7 @@ pub(crate) struct ReadHub {
     pub(super) budgets: std::sync::Arc<super::budgets::Budgets>,
     history_store: Mutex<Option<std::sync::Arc<crate::observe_collector_store::Store>>>,
     transcript_fetcher: Mutex<Option<std::sync::Arc<dyn TranscriptFetcher>>>,
+    local_leaf_node: Mutex<Option<String>>,
     harness_client: Mutex<Option<std::sync::Arc<crate::observe_collector_net::Client>>>,
     pub(super) harness_pages: super::harness_transcript::Pages,
     pub(crate) text_cache: super::text_batch::TextCache,
@@ -201,6 +202,7 @@ impl ReadHub {
             budgets: std::sync::Arc::default(),
             history_store: Mutex::new(None),
             transcript_fetcher: Mutex::new(None),
+            local_leaf_node: Mutex::new(None),
             harness_client: Mutex::new(None),
             harness_pages: Default::default(),
             text_cache: super::text_batch::TextCache::new(),
@@ -721,15 +723,24 @@ impl ReadHub {
         };
         {
             let state = self.state.lock().map_err(|_| Code::Internal)?;
-            let Some(nv) = state.hub.nodes_ref().get(node) else {
-                return Err(Code::NotFoundOrDenied);
-            };
-            if nv.status == Status::RemovedRetained
-                || nv.history_hidden
-                || masked.contains(node)
-                || !proj.node_allowed(node)
-            {
-                return Err(Code::NotFoundOrDenied);
+            if let Some(nv) = state.hub.nodes_ref().get(node) {
+                if nv.status == Status::RemovedRetained
+                    || nv.history_hidden
+                    || masked.contains(node)
+                    || !proj.node_allowed(node)
+                {
+                    return Err(Code::NotFoundOrDenied);
+                }
+            } else {
+                let is_local_leaf = self
+                    .local_leaf_node
+                    .lock()
+                    .map_err(|_| Code::Internal)?
+                    .as_deref()
+                    == Some(node);
+                if !is_local_leaf || masked(node) || !proj.node_allowed(node) {
+                    return Err(Code::NotFoundOrDenied);
+                }
             }
         }
         self.transcript_fetcher
@@ -737,6 +748,12 @@ impl ReadHub {
             .map_err(|_| Code::Internal)?
             .clone()
             .ok_or(Code::Unavailable)
+    }
+
+    pub(crate) fn set_local_leaf_node(&self, node: String) {
+        if let Ok(mut guard) = self.local_leaf_node.lock() {
+            *guard = Some(node);
+        }
     }
 
     #[cfg(test)]

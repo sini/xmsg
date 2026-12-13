@@ -304,10 +304,18 @@ pub struct Source {
     projection_cooldown: Mutex<Option<Instant>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct LocalLeafStore {
+    pub node: String,
+    pub db_path: PathBuf,
+    pub retention_secs: u64,
+}
+
 pub struct Client {
     pub sources: Vec<Source>,
     pub observe_poll_interval: Duration,
     pub(crate) snapshot_interval: Duration,
+    local_leaf: Mutex<Option<LocalLeafStore>>,
     #[cfg(test)]
     pub(crate) projection_clock: Option<Arc<Mutex<Instant>>>,
     slots: Arc<Semaphore>,
@@ -698,6 +706,7 @@ impl Client {
             event_stream_slots: Arc::new(Semaphore::new(config.sources.len())),
             observe_poll_interval: Duration::from_millis(config.observe_poll_ms),
             snapshot_interval: Duration::from_secs(30),
+            local_leaf: Mutex::new(None),
             #[cfg(test)]
             projection_clock: None,
         })
@@ -1012,6 +1021,24 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
 
+    pub(crate) fn set_local_leaf(&self, node: String, db_path: PathBuf, retention_secs: u64) {
+        if let Ok(mut guard) = self.local_leaf.lock() {
+            *guard = Some(LocalLeafStore {
+                node,
+                db_path,
+                retention_secs,
+            });
+        }
+    }
+
+    fn local_leaf_for(&self, node: &str) -> Option<LocalLeafStore> {
+        self.local_leaf
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|leaf| leaf.node == node)
+    }
+
     /// One message's captured body, fetched on demand and never stored here. Like
     /// `reply_text`, it bypasses the poller's start gate.
     pub async fn message_body(
@@ -1019,6 +1046,29 @@ impl Client {
         node: &str,
         message_id: &str,
     ) -> Result<crate::message_body::ExportMessageBodyResponse, Error> {
+        if let Some(leaf) = self.local_leaf_for(node) {
+            let mid = message_id.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                let conn = rusqlite::Connection::open_with_flags(
+                    &leaf.db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|_| Error::Unavailable)?;
+                let body =
+                    crate::message_body::read_local_message_body(&conn, &mid, leaf.retention_secs)
+                        .map_err(|_| Error::Unavailable)?;
+                Ok(crate::message_body::ExportMessageBodyResponse {
+                    v: 2,
+                    node: leaf.node,
+                    message_id: mid,
+                    body,
+                    endpoints: None,
+                })
+            })
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
         let bytes = self.message_body_bytes(node, message_id, false).await?;
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
@@ -1067,6 +1117,50 @@ impl Client {
         node: &str,
         items: &[crate::observe_texts::TextQuery],
     ) -> Result<crate::observe_texts::TextsResponse, Error> {
+        if let Some(leaf) = self.local_leaf_for(node) {
+            let queries = items.to_vec();
+            return tokio::task::spawn_blocking(move || {
+                let conn = rusqlite::Connection::open_with_flags(
+                    &leaf.db_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )
+                .map_err(|_| Error::Unavailable)?;
+                let mut out = Vec::with_capacity(queries.len());
+                for item in queries {
+                    if item.seq.is_some() {
+                        out.push(crate::observe_texts::TextResult {
+                            message_id: item.message_id,
+                            seq: item.seq,
+                            status: crate::observe_texts::TextStatus::Unavailable,
+                            body: None,
+                            reply: None,
+                        });
+                    } else {
+                        let body = crate::message_body::read_local_message_body(
+                            &conn,
+                            &item.message_id,
+                            leaf.retention_secs,
+                        )
+                        .map_err(|_| Error::Unavailable)?;
+                        out.push(crate::observe_texts::TextResult {
+                            message_id: item.message_id,
+                            seq: None,
+                            status: crate::observe_texts::TextStatus::Ok,
+                            body,
+                            reply: None,
+                        });
+                    }
+                }
+                Ok(crate::observe_texts::TextsResponse {
+                    v: 2,
+                    node: leaf.node,
+                    items: out,
+                })
+            })
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        }
         let index = self
             .sources
             .iter()

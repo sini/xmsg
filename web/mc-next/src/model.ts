@@ -199,7 +199,10 @@ export function rowText(store: RosterStore, row: ChannelMessageRow, access: Acce
     return { kind: "none", why: source.kind === "replaced" ? "the recipient’s session changed" : "the recipient copy is unavailable" };
   }
   const receipt = source?.kind === "recipient" ? source.receipt : undefined;
-  const node = source?.node ?? nodeOfAddress(store, row.from) ??
+  const mcLeafNode = row.from?.startsWith("mission-control@")
+    ? row.from.slice("mission-control@".length)
+    : "";
+  const node = source?.node ?? nodeOfAddress(store, row.from) ?? (mcLeafNode || undefined) ??
     row.stages.find((s) => s.kind === "message_recorded")?.node ?? row.stages[0]?.node;
   if (!node) return { kind: "none", why: "no node reported this message" };
   const b = store.messageBodies.get(bodyTextKey(node, row.message_id, receipt));

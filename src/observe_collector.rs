@@ -1565,6 +1565,16 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         let hub = crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits)
             .map_err(|_| Error::Storage)?;
         hub.set_history_store(store.clone());
+        if let Some((config, _)) = issuer.send_leaf() {
+            if let Ok(leaf_node) = leaf_node_name(&config.cert) {
+                client.set_local_leaf(
+                    leaf_node.clone(),
+                    config.state_dir.join("xmsg.db"),
+                    2_592_000,
+                );
+                hub.set_local_leaf_node(leaf_node);
+            }
+        }
         hub.set_transcript_fetcher(client.clone());
         hub.set_harness_transcript_client(client.clone());
         for view in store.view(None, 200)? {
@@ -1636,6 +1646,16 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
 /// Starts the embedded leaf without holding up the collector. Send is published only while the
 /// leaf is up: starting, failed and exited all leave the slot empty, so a send settles
 /// `executor_unreachable` and hello omits `send`. A leaf that fails never stops the collector.
+fn leaf_node_name(cert_path: &std::path::Path) -> Result<String, Error> {
+    use rustls::pki_types::pem::PemObject;
+    let pem = std::fs::read(cert_path).map_err(|_| Error::Configuration("leaf cert".into()))?;
+    let leaf = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+        .next()
+        .ok_or_else(|| Error::Configuration("empty leaf cert".into()))?
+        .map_err(|_| Error::Configuration("invalid leaf cert".into()))?;
+    crate::node::node_name_from_cert(&leaf).map_err(Error::Configuration)
+}
+
 fn start_leaf(
     config: crate::mission_control::LeafSendConfig,
     slot: crate::mission_control::LeafRouter,

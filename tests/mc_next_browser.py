@@ -572,7 +572,7 @@ class Fixture:
                 elif "audit" in mid or self.deny:
                     out["code"] = "not_found_or_denied"
                 elif seq is None:
-                    text = BODIES.get(mid)
+                    text = None if (mid == "m-mc-leaf-send" and item["node"] != "mission-control.collector") else BODIES.get(mid)
                     out["body"] = {"created_at": NOW - 600, "text": text, "truncated": False} if text else None
                 else:
                     out["reply"] = ({"seq": 1, "message_id": mid, "created_at": NOW - 500, "replier_session_id": "s-build",
@@ -2965,6 +2965,29 @@ def cell_send_attribution_history(run):
             BODIES.pop(mid, None)
 
 
+def cell_send_body_visible(run):
+    """An MC Send from the embedded leaf renders its captured body from the leaf node without falling back to the recipient."""
+    run.fx.batch = True
+    context, page = open_lead(run)
+    try:
+        mid = "m-mc-leaf-send"
+        text = "Synthetic MC send text from embedded leaf."
+        type_draft(page, text)
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
+        BODIES[mid] = text
+        run.fx.push({"kind": "exchange", "node": WS1,
+                     "event": event(961, NOW + 961, "message_recorded",
+                                    "mission-control@mission-control.collector", LEAD, mid, "not_recorded")})
+        expect(page.locator(f"[data-item='msg:{mid}:'] .mc-text")).to_have_text(text, timeout=8000)
+        assert any(
+            any(i["message_id"] == mid and i["node"] == "mission-control.collector" for i in f["items"])
+            for f in frames_of(run.fx, "text_batch")
+        )
+    finally:
+        context.close()
+
+
 def iso_at(sec):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(sec))
 
@@ -3985,6 +4008,7 @@ CELLS = {
     "a11y-keyboard-and-roles": cell_a11y_keyboard_and_roles,
     "phone-portrait": cell_phone_portrait,
     "phone-landscape": cell_phone_landscape,
+    "send-body-visible": cell_send_body_visible,
 }
 WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
@@ -4015,8 +4039,11 @@ MUTANTS = [
      "if (!this.ws && (res.status === 401 || res.status === 403))", "if (false)"),
     ("long-text-as-identifier", "batch-text-limits", "../../mc-roster/src/protocol.ts",
      "const parsed = parseBoundedJson(raw, longTextOwners);", "const parsed = parseStrictJson(raw);"),
+    ("send-body-skipped-leaf-node", "send-body-visible", "model.ts",
+     '  const mcLeafNode = row.from?.startsWith("mission-control@")\n    ? row.from.slice("mission-control@".length)\n    : "";',
+     '  const mcLeafNode = "";'),
     ("interrupt-ignore-terminal-backend", "interrupt-confirm", "../../mc-roster/src/commands.ts",
-     '  if (row.backend === "tmux") return "Terminal-backed session: interrupt is not supported.";\n', ""),
+ '  if (row.backend === "tmux") return "Terminal-backed session: interrupt is not supported.";\n', ""),
     ("interrupt-ignore-turn-review", "interrupt-turn-replaced", "../../mc-roster/src/commands.ts",
      '(request.verb !== "interrupt" || selector.turn_id === request.target.selector.turn_id)', "true"),
     ("phone-drawer-always-open", "phone-portrait", "mc-next.css",

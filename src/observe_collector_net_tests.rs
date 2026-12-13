@@ -2227,3 +2227,59 @@ async fn text_read_waits_for_a_held_slot_without_sending_twice() {
     assert_eq!(read.await.unwrap().items.len(), 1);
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
 }
+#[tokio::test]
+async fn local_leaf_reads_captured_body_without_network() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("xmsg.db");
+    let conn = crate::storage::open_db(&db_path).unwrap();
+    crate::message_body::init(&conn, Some(2_592_000)).unwrap();
+    crate::message_body::capture(
+        &conn,
+        "mc-send-1",
+        crate::message_body::unix_now(),
+        "Captured MC leaf send body",
+        false,
+    )
+    .unwrap();
+    drop(conn);
+
+    let client = Client::new(&Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        client_cert: dir.path().join("unused.crt"),
+        client_key: dir.path().join("unused.key"),
+        auth: None,
+        mission_control: None,
+        observe_poll_ms: 2_000,
+        retention_after_inactive_secs: 604_800,
+        sources: Vec::new(),
+    })
+    .unwrap();
+    client.set_local_leaf("mission-control.collector".to_owned(), db_path, 2_592_000);
+
+    let single = client
+        .message_body("mission-control.collector", "mc-send-1")
+        .await
+        .unwrap();
+    assert_eq!(
+        single.body.as_ref().map(|b| b.text.as_str()),
+        Some("Captured MC leaf send body")
+    );
+
+    let batch = client
+        .texts(
+            "mission-control.collector",
+            &[crate::observe_texts::TextQuery {
+                message_id: "mc-send-1".to_owned(),
+                seq: None,
+                receipt: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.items.len(), 1);
+    assert_eq!(batch.items[0].status, crate::observe_texts::TextStatus::Ok);
+    assert_eq!(
+        batch.items[0].body.as_ref().map(|b| b.text.as_str()),
+        Some("Captured MC leaf send body")
+    );
+}
