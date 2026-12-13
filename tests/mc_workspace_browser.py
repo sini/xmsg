@@ -126,10 +126,12 @@ def pane_for(node, eid):
     return json.dumps(["agent", node, eid], separators=(",", ":"))
 
 
-def open_page(browser, origin, hash_="#/workspace", unavailable=False, **ctx):
+def open_page(browser, origin, hash_="#/workspace", unavailable=False, init_script=None, **ctx):
     context = browser.new_context(**ctx)
     if unavailable:
         context.add_init_script(convo.SHOW_UNAVAILABLE)
+    if init_script:
+        context.add_init_script(init_script)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
@@ -434,9 +436,52 @@ def cell_keyboard(browser, origin, fx):
         context.close()
 
 
+PORTRAIT_TICK = """
+    const originalInterval = window.setInterval;
+    window.setInterval = function(callback, delay, ...args) {
+        if (delay === 1000) window.workspacePortraitTick = () => callback(...args);
+        return originalInterval.call(this, callback, delay, ...args);
+    };
+"""
+
+
+def portrait_geometry(page):
+    return page.wait_for_function(
+        """() => {
+            const buttons = [...document.querySelectorAll(
+                "[data-ws-picker], [role='tab'], .mc-ws-host, [data-needs-jump]"
+            )];
+            const pane = document.querySelector(".mc-ws-pane");
+            const heights = buttons.map(b => b.getBoundingClientRect().height);
+            const width = pane?.getBoundingClientRect().width ?? 0;
+            const previous = window.workspacePortraitSample;
+            if (!heights.length || heights.some(h => h <= 0) || width <= 0) {
+                delete window.workspacePortraitSample;
+                return false;
+            }
+            const nodes = [...buttons, pane];
+            window.workspacePortraitSample = { nodes, heights, width };
+            // Exercise the tick between samples once, without depending on the interval phase.
+            const tick = window.workspacePortraitTick;
+            if (tick) {
+                delete window.workspacePortraitTick;
+                tick();
+            }
+            if (!previous || previous.width !== width || previous.nodes.length !== nodes.length
+                || previous.nodes.some((node, i) => node !== nodes[i])
+                || previous.heights.some((height, i) => height !== heights[i])) return false;
+            delete window.workspacePortraitSample;
+            return { heights, width };
+        }""",
+        polling="raf",
+        timeout=8000,
+    ).json_value()
+
+
 def cell_portrait(browser, origin, fx):
     """Portrait tablet: no rail, a 44px picker, a full-width pane; the tab strip keeps the current tab whole."""
-    context, page = open_page(browser, origin, viewport={"width": 820, "height": 1180}, has_touch=True, unavailable=True)
+    context, page = open_page(browser, origin, viewport={"width": 820, "height": 1180},
+                              has_touch=True, unavailable=True, init_script=PORTRAIT_TICK)
     try:
         expect(page.locator(".mc-ws-rail")).to_be_hidden()
         picker = page.locator("[data-ws-picker]")
@@ -448,19 +493,10 @@ def cell_portrait(browser, origin, fx):
             pane_is(page, WS1, name)
             expect(page.locator(".mc-ws-rail")).to_be_hidden()
         expect(page.locator("[data-ws-back]")).to_be_hidden()
-        page.wait_for_function(
-            """() => {
-                const bs = [...document.querySelectorAll("[data-ws-picker], [role='tab'], .mc-ws-host, [data-needs-jump]")];
-                const p = document.querySelector(".mc-ws-pane");
-                return bs.length > 0 && bs.every(b => b.getBoundingClientRect().height > 0) && p && p.getBoundingClientRect().width > 0;
-            }""",
-            timeout=8000,
-        )
-        heights = page.locator("[data-ws-picker], [role='tab'], .mc-ws-host, [data-needs-jump]").evaluate_all(
-            "bs => bs.map(b => b.getBoundingClientRect().height)")
-        assert min(heights) >= 44, heights
-        pane = box(page, ".mc-ws-pane")
-        assert pane["width"] >= 820 - 2 * 24 - 2, pane
+        assert page.evaluate("typeof window.workspacePortraitTick") == "function"
+        geometry = portrait_geometry(page)
+        assert min(geometry["heights"]) >= 44, geometry
+        assert geometry["width"] >= 820 - 2 * 24 - 2, geometry
         page.wait_for_timeout(300)
         strip, cur = page.evaluate("""() => {
             const s = document.querySelector('.mc-ws-tabs').getBoundingClientRect();
@@ -478,6 +514,39 @@ def cell_portrait(browser, origin, fx):
         expect(page.locator("[data-others]")).to_be_visible()
         agent(page, WS1, REVIEW).tap()
         pane_is(page, WS1, REVIEW)
+    finally:
+        context.close()
+
+
+def cell_portrait_tick_identity(browser, origin, fx):
+    context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}",
+                              viewport={"width": 820, "height": 1180}, has_touch=True,
+                              init_script=PORTRAIT_TICK)
+    try:
+        pane_is(page, WS1, ORCH)
+        page.locator("[data-ws-picker]").tap()
+        row = agent(page, WS1, REVIEW)
+        expect(row).to_be_visible()
+        row.focus()
+        detached = page.evaluate("""() => {
+            const selectors = [
+                "[data-ws-picker]", ".mc-ws-host", "[data-needs-jump]",
+                ".mc-ws-rail [data-ws-agent]", "[role='tab']", ".mc-ws-pane",
+                ".mc-ws-title", ".mc-ws-thread", ".mc-ws-caps",
+            ];
+            const before = selectors.map(selector => {
+                const nodes = [...document.querySelectorAll(selector)];
+                if (!nodes.length) throw new Error(`missing portrait witness: ${selector}`);
+                return nodes;
+            });
+            for (let i = 0; i < 5; i++) window.workspacePortraitTick();
+            return selectors.filter((selector, i) => {
+                const after = [...document.querySelectorAll(selector)];
+                return after.length !== before[i].length || before[i].some((node, j) => node !== after[j]);
+            });
+        }""")
+        assert not detached, detached
+        expect(row).to_be_focused()
     finally:
         context.close()
 
@@ -765,6 +834,7 @@ CELLS = [
     ("composer: a viewer gets none, and no decision", cell_composer_viewer),
     ("keyboard: rail arrows, tab arrows switch sessions, Delete closes a tab", cell_keyboard),
     ("portrait: picker instead of the rail, full-width pane, whole current tab", cell_portrait),
+    ("portrait identity: unchanged picker, rows and pane survive five ticks", cell_portrait_tick_identity),
     ("phone: one pane with a way back to every session", cell_phone),
     ("phone back: keeps filters and selection, clear in one tap", cell_phone_back_keeps_filters),
     ("honest emptiness: no verified requests vs nobody waiting", cell_honest_emptiness),
