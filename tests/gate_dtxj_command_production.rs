@@ -3669,3 +3669,96 @@ async fn s12_old_daemon_target_binding_fails_closed() {
     assert_eq!(settled["code"], "denied", "S12 old daemon code: {settled}");
     old_daemon.await.unwrap();
 }
+
+/// S13: Direct helper test reaching `deliver_agy_with_binding` past the earlier destination check:
+/// a stale expected incarnation against the selected live owner snapshot must fail with
+/// `TargetChanged` and never invoke `agy_bin`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s13_deliver_agy_with_binding_final_snapshot_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let log_file = dir.path().join("agy-final-guard.log");
+    let fake_agy = dir.path().join("fake-agy");
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"$*\" >> \"%s\"\\nexit 0\\n' '{}' > '{}' && chmod 755 '{}'",
+            log_file.display(),
+            fake_agy.display(),
+            fake_agy.display(),
+        ))
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to create fake-agy script");
+
+    let conv_id = "6b2f1d3e-0000-4000-8000-0000000000d9";
+    let owner2 = Sleeper::new();
+    let owner2_pid = owner2.0.id();
+    let owner2_start =
+        xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), owner2_pid).unwrap();
+    let inc2 = owner2_start.parse::<u64>().unwrap_or(1).max(1);
+    let stale_inc = inc2 + 1;
+
+    let agy_store = xmsg::agy::new_agy_store();
+    {
+        let mut guard = agy_store.write().unwrap();
+        guard.insert(
+            conv_id.to_owned(),
+            xmsg::agy::AgySessionInfo::new(
+                conv_id.to_owned(),
+                owner2_pid,
+                owner2_start,
+                Some(xmsg::agy::AgyCredentials {
+                    ls_address: "127.0.0.1:1".to_owned(),
+                    csrf_token: "t".to_owned(),
+                    is_stale: false,
+                }),
+            )
+            .with_label(Some("agy-final-guard")),
+        );
+    }
+    let agy_config = xmsg::agy::AgyConfig {
+        presence_dir: dir.path().join("presence"),
+        proc_locks_path: dir.path().join("proc_locks"),
+        proc_root: Path::new(xmsg::process::LIVE_PROC_ROOT).to_path_buf(),
+        agy_bin: fake_agy.to_string_lossy().into_owned(),
+        trusted_agy_exes: Vec::new(),
+        brain_dir: dir.path().join("brain"),
+        agy_exe_strict: false,
+        exe_drift: xmsg::process::new_exe_drift_slot(),
+    };
+    let session = xmsg::registry::Session {
+        session_id: conv_id.to_owned(),
+        name: Some("agy-final-guard".to_owned()),
+        pid: owner2_pid,
+        cwd: "/".to_owned(),
+        status: "idle".to_owned(),
+        kind: "interactive".to_owned(),
+        entrypoint: None,
+        version: None,
+        started_at: 0,
+        updated_at: 0,
+        harness: "agy".to_owned(),
+        registered: Some(true),
+    };
+
+    let res = xmsg::agy::deliver_agy_with_binding(
+        &agy_config,
+        &agy_store,
+        &session,
+        "mission-control",
+        None,
+        "m-final-guard",
+        "must not reach owner2",
+        Some(stale_inc),
+    )
+    .await;
+    assert!(
+        matches!(res, Err(xmsg::error::AppError::TargetChanged(_))),
+        "expected TargetChanged from deliver_agy_with_binding, got {res:?}"
+    );
+    let logged = fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        !logged.contains("must not reach owner2"),
+        "final snapshot guard must prevent delivery: {logged}"
+    );
+}
