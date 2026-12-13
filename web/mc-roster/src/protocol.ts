@@ -679,7 +679,7 @@ export type CommandReceipt = {
   lookup?: boolean;
   executor?: unknown;
   /** An admitted send's message, as the daemon recorded it. */
-  message?: { id: string; address: string };
+  message?: { id: string; address: string; outcome?: string };
 };
 
 export interface LiveRow {

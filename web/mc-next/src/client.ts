@@ -94,6 +94,7 @@ export interface SendState {
   seenMessageKeys: Set<string>;
   code?: string;
   messageId?: string;
+  deliveryOutcome?: string;
   /** Set once the composer has handled a confirmed send's draft. */
   cleared?: boolean;
 }
@@ -1350,10 +1351,13 @@ export class Client {
           !(state.stage === "preparing" && msg.outcome === "refused")) return true;
       const [, endpoint] = JSON.parse(state.conversation) as [string, string, number];
       if (msg.outcome === "admitted" && msg.message?.id && msg.message.address === endpoint) {
-        this.setSend({ ...state, stage: "sent", messageId: msg.message.id });
+        this.setSend({ ...state, stage: "sent", messageId: msg.message.id, deliveryOutcome: msg.message.outcome });
       } else if (msg.outcome === "refused") {
         this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });
-      } else if (msg.code === "outcome_unknown") {
+      } else if (
+        msg.outcome === "effect_unknown" &&
+        (msg.re === undefined || msg.lookup === true || msg.code === "outcome_unknown")
+      ) {
         this.setSend({ ...state, stage: "unknown" });
       }
     } else if (state.stage === "preparing") {

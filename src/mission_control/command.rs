@@ -2487,10 +2487,14 @@ impl Issuer {
             return;
         };
         let (phase, code, message) = match outcome {
-            SendOutcome::Admitted { id, address } => (
+            SendOutcome::Admitted {
+                id,
+                address,
+                outcome: delivery_outcome,
+            } => (
                 Phase::Admitted,
                 None,
-                Some(json!({"id": id, "address": address})),
+                Some(json!({"id": id, "address": address, "outcome": delivery_outcome})),
             ),
             SendOutcome::Refused(code) => (Phase::Refused, Some(code), None),
             SendOutcome::EffectUnknown => (Phase::EffectUnknown, None, None),
