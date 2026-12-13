@@ -15,11 +15,31 @@ import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/s
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
 import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt } from "../../mc-roster/src/protocol.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
+import { reviewMatches } from "../../mc-roster/src/commands.ts";
+import type { ExecutorCommand } from "../../mc-roster/src/commands.ts";
+import type { PreparedCommand } from "../../mc-roster/src/protocol.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
 import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey, hasUsableAction } from "./model.ts";
 import type { Conversation } from "./model.ts";
 import type { ExecutorBinding, ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
+
+type StopCommand = Extract<ExecutorCommand, { verb: "stop" }>;
+
+interface StopTarget {
+  command: StopCommand;
+  binding: ExecutorBinding;
+}
+
+type StopState = {
+  target: StopTarget;
+  requestId: string;
+} & (
+  | { stage: "preparing" | "committing"; correlation: number }
+  | { stage: "review"; prepared: PreparedCommand }
+  | { stage: "admitted" | "unknown" }
+  | { stage: "refused"; code: string }
+);
 
 /** An executor-held approval, exactly as the executor reported it: what `decide` must name. */
 export interface DecideTarget {
@@ -173,6 +193,7 @@ export class Client {
   readonly sends = new Map<string, SendState>();
   private sendById = new Map<number, string>();
   private sendByRequest = new Map<string, string>();
+  readonly stops = new Map<string, StopState>();
   private maxClientMessageBytes = 16_384;
   /** The harness transcript page on screen (one at a time, read-only). */
   harness: HarnessView | null = null;
@@ -389,6 +410,7 @@ export class Client {
     this.harness = null;
     this.closeHarnessLive();
     this.forgetExecutors();
+    this.stops.clear();
     // In-flight and settled sends go too; the typed draft is the tab's (model.ts forgetPlaces).
     this.sends.clear();
     this.sendById.clear();
@@ -422,6 +444,7 @@ export class Client {
     this.inFlight = null;
     this.batch = null;
     this.bindings.clear();
+    this.stops.clear();
     this.harness = null;
     this.closeHarnessLive();
     this.decideById.clear();
@@ -505,12 +528,13 @@ export class Client {
         if (this.settleHarness(msg)) return;
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
         if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript" || msg.type === "harness_live" || msg.type === "harness_live_end" || msg.type === "text_item" || msg.type === "text_batch_done") return;
-        if (this.receiveSend(msg)) return;
+        if (this.receiveSend(msg) || this.receiveStop(msg)) return;
         if (this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
           if (this.harnessLivePrincipal !== msg.actor.principal || !msg.capabilities.includes("harness_live_lane")) {
             this.closeHarnessLive();
           }
+          if (this.harnessLivePrincipal !== msg.actor.principal) this.stops.clear();
           this.harnessLivePrincipal = msg.actor.principal;
           adoptPrincipal(msg.actor.principal);
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
@@ -579,6 +603,10 @@ export class Client {
     this.decideById.clear();
     this.decideByRequest.clear();
     this.lookupById.clear();
+    for (const [key, state] of this.stops) {
+      if (state.stage === "committing") this.stops.set(key, { ...state, stage: "unknown" });
+      if (state.stage === "preparing" || state.stage === "review") this.stops.delete(key);
+    }
   }
 
   /** How completely this connection read a node's executor. */
@@ -610,6 +638,102 @@ export class Client {
       this.pendingSubs.set(id, rec.sub);
       this.send({ v: 1, type: "subscribe", id, sub: rec.sub, scope: { kind: "executor", node } });
     }
+  }
+
+  private stopTarget(conv: Conversation): StopTarget | string {
+    if (this.viewer || !this.admitted || !this.store.wsOpen) return "Stop is unavailable on this connection.";
+    const node = this.store.nodes.get(conv.node);
+    if (node?.status !== "healthy" || node.history_hidden || this.executorRead(conv.node) !== "ok") {
+      return "Current executor status is unavailable.";
+    }
+    const view = this.store.executors.get(conv.node);
+    if (!this.has("commands") || !view?.commands?.includes("stop")) {
+      return "Stop is unavailable for this node or sign-in.";
+    }
+    if (view.delivery !== "live" || view.truncated) return "Current executor status is unavailable.";
+    const entry = node.endpoints.find((item) => item.descriptor.id === conv.id);
+    const rows = entry && entry.activity_stale !== true ? view.sessions.filter((row) => attestedGeneration(row, entry) === conv.generation) : [];
+    const row = rows[0];
+    if (rows.length !== 1 || !row.binding) return "No exact executor binding for this conversation.";
+    if (["stopped", "closed", "failed"].includes(row.state)) return "This execution has already ended.";
+    return {
+      binding: row.binding,
+      command: { verb: "stop", target: { node: conv.node, selector: {
+        kind: "execution", session_id: row.session_id, generation: row.generation,
+      } }, params: {} },
+    };
+  }
+
+  stopUnavailable(conv: Conversation): string | null {
+    const target = this.stopTarget(conv);
+    return typeof target === "string" ? target : null;
+  }
+
+  reviewStop(conv: Conversation): void {
+    const current = this.stops.get(conv.key);
+    if (current && current.stage !== "refused") return;
+    const target = this.stopTarget(conv);
+    if (typeof target === "string") return;
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
+      byte.toString(16).padStart(2, "0")).join("");
+    const id = this.nextId++;
+    this.stops.set(conv.key, { stage: "preparing", correlation: id, target, requestId });
+    this.send({ v: 1, type: "prepare", id, request_id: requestId,
+      requested_at: Math.floor(this.store.nowServerMs(Date.now())), ...target.command });
+    this.emit("data");
+  }
+
+  confirmStop(conv: Conversation): void {
+    const state = this.stops.get(conv.key);
+    if (state?.stage !== "review") return;
+    const target = this.stopTarget(conv);
+    if (typeof target === "string" || !sameBinding(target.binding, state.target.binding) ||
+        !reviewMatches(target.command, state.prepared) ||
+        state.prepared.expires_at <= this.store.nowServerMs(Date.now())) {
+      this.stops.set(conv.key, { ...state, stage: "refused", code: "target_changed" });
+    } else {
+      const id = this.nextId++;
+      this.stops.set(conv.key, { ...state, stage: "committing", correlation: id });
+      this.send({ v: 1, type: "commit", id, request_id: state.requestId,
+        intent: state.prepared.intent, digest: state.prepared.digest });
+    }
+    this.emit("data");
+  }
+
+  cancelStop(key: string): void {
+    if (this.stops.get(key)?.stage !== "review") return;
+    this.stops.delete(key);
+    this.emit("data");
+  }
+
+  private receiveStop(msg: ServerMessage): boolean {
+    if (msg.type !== "prepared" && msg.type !== "receipt" && msg.type !== "error") return false;
+    for (const [key, state] of this.stops) {
+      if (state.stage !== "preparing" && state.stage !== "committing") continue;
+      const correlated = msg.re === state.correlation;
+      if (msg.type === "prepared" && state.stage === "preparing" && correlated) {
+        if (msg.request_id !== state.requestId) return true;
+        this.stops.set(key, reviewMatches(state.target.command, msg)
+          ? { ...state, stage: "review", prepared: msg }
+          : { ...state, stage: "refused", code: "local_mismatch" });
+      } else if (msg.type === "error" && correlated) {
+        this.stops.set(key, { ...state, stage: "refused", code: msg.code });
+      } else if (msg.type === "receipt" && msg.request_id === state.requestId &&
+          (correlated || (msg.re === undefined && state.stage === "committing"))) {
+        if (msg.outcome === "refused") {
+          this.stops.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
+        } else if (state.stage === "committing" && msg.outcome === "admitted") {
+          this.stops.set(key, { ...state, stage: "admitted" });
+        } else if (state.stage === "committing" && msg.re === undefined && msg.outcome === "effect_unknown") {
+          this.stops.set(key, { ...state, stage: "unknown" });
+        }
+      } else {
+        continue;
+      }
+      this.emit("data");
+      return true;
+    }
+    return false;
   }
 
   canDecide(node: string): boolean {

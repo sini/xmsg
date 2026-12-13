@@ -583,6 +583,15 @@ class Fixture:
                         **empty, "newest_first": True}
             ws_send_text(conn, json.dumps({"v": 1, "type": "harness_transcript", "re": msg["id"], "node": msg["node"],
                                            "session": msg["session"], "page": page}))
+        elif t == "prepare" and msg.get("verb") == "stop":
+            selector = dict(msg["target"]["selector"])
+            if self.decide_mode == "wrong-stop-generation":
+                selector["generation"] += 1
+            prepared = {"v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
+                        "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "b" * 64,
+                        "expires_at": NOW_MS + 60000, "presentation": {
+                        "node": msg["target"]["node"], "verb": "stop", "selector": selector, "params": []}}
+            ws_send_text(conn, json.dumps(prepared))
         elif t == "prepare":
             mode = self.decide_mode
             if mode.startswith("prepare-error:"):
@@ -3023,8 +3032,90 @@ def cell_a11y_keyboard_and_roles(run):
     finally:
         context.close()
 
+def cell_stop_confirm(run):
+    run.fx.set_approval(WS1, "lead-session", 12, LEAD, None, push=False, binding=bound(LEAD))
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        stop = page.get_by_role("button", name="Review stop")
+        stop.focus()
+        page.keyboard.press("Tab")
+        page.keyboard.press("Shift+Tab")
+        expect(stop).to_be_focused()
+        assert stop.evaluate("el => getComputedStyle(el).outlineStyle") == "solid"
+        assert stop.evaluate("el => parseFloat(getComputedStyle(el).outlineWidth)") >= 2
+        expect(page.locator("[data-stop-session] [role='status']")).to_have_attribute("aria-live", "polite")
+        page.keyboard.press("Enter")
+        review = page.get_by_role("group", name="Confirm stop")
+        expect(review).to_contain_text("execution generation 12")
+        assert not frames_of(run.fx, "commit")
+        prepare = frames_of(run.fx, "prepare")[0]
+        assert prepare["target"] == {"node": WS1,
+            "selector": {"kind": "execution", "session_id": "lead-session", "generation": 12}}
+        review.get_by_role("button", name="Confirm stop").click()
+        outcome = page.locator("[data-stop-state='admitted']")
+        expect(outcome).to_be_visible()
+        expect(outcome).to_have_attribute("aria-live", "polite")
+        expect(outcome).to_have_attribute("aria-atomic", "true")
+        commits = frames_of(run.fx, "commit")
+        assert len(commits) == 1 and commits[0]["request_id"] == prepare["request_id"]
+    finally:
+        context.close()
+
+
+def cell_stop_unavailable(run):
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        button = page.get_by_role("button", name="Review stop")
+        expect(page.locator("[data-stop-session]")).to_contain_text("No exact executor binding")
+        expect(button).to_be_disabled()
+        run.fx.exec[WS1]["commands"] = ["decide"]
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, None, binding=bound(LEAD))
+        expect(page.locator("[data-stop-session]")).to_contain_text("unavailable for this node or sign-in")
+        expect(button).to_be_disabled()
+        assert not frames_of(run.fx, "prepare")
+        run.fx.decide_mode = "wrong-stop-generation"
+        run.fx.exec[WS1]["commands"] = ["stop"]
+        run.fx.push_exec(WS1)
+        button.click()
+        expect(page.locator("[data-stop-state='refused']")).to_contain_text("local_mismatch")
+        assert not frames_of(run.fx, "commit")
+    finally:
+        context.close()
+
+
+def cell_stop_replaced(run):
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, None, push=False, binding=bound(LEAD))
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        page.get_by_role("button", name="Review stop").click()
+        confirm = page.get_by_role("button", name="Confirm stop")
+        expect(confirm).to_be_visible()
+        region = page.locator("[data-stop-session]")
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(LEAD, WS1, "claude", "design-lead",
+                                {**act("working", NOW + 5, 2), "state_epoch": "e2"})})
+        expect(region).to_contain_text("No exact executor binding")
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, None, binding=bound(LEAD, state_epoch="e2"))
+        expect(region).not_to_contain_text("No exact executor binding")
+        confirm.click()
+        expect(page.locator("[data-stop-state='refused']")).to_contain_text("target_changed")
+        assert not frames_of(run.fx, "commit")
+        page.get_by_role("button", name="Review stop").click()
+        expect(confirm).to_be_visible()
+        run.fx.exec[WS1]["commands"] = ["decide"]
+        run.fx.push_exec(WS1)
+        expect(region).to_contain_text("unavailable for this node or sign-in")
+        confirm.click()
+        expect(page.locator("[data-stop-state='refused']")).to_contain_text("target_changed")
+        assert not frames_of(run.fx, "commit")
+    finally:
+        context.close()
+
 
 CELLS = {
+    "stop-confirm": cell_stop_confirm,
+    "stop-unavailable": cell_stop_unavailable,
+    "stop-replaced": cell_stop_replaced,
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
     "text-batch": cell_text_batch,
@@ -3129,8 +3220,15 @@ MUTANTS = [
      '          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;', "          return;"),
     ("a11y-stream-no-live", "a11y-keyboard-and-roles", "app.tsx",
      '        <ol class="mc-items" aria-live="polite" aria-relevant="additions">', '        <ol class="mc-items">'),
+
+    ("stop-without-binding-recheck", "stop-replaced", "client.ts",
+     ' || !sameBinding(target.binding, state.target.binding)', ""),
+    ("stop-without-grant", "stop-unavailable", "client.ts",
+     ' || !view?.commands?.includes("stop")', ""),
+    ("stop-with-wrong-review", "stop-unavailable", "client.ts",
+     "reviewMatches(state.target.command, msg)\n", "true\n"),
     ("claude-live-disabled", "claude-live", "model.ts",
-     '(d.harness === "claude" && client.has("harness_live_claude"))', "false"),
+ '(d.harness === "claude" && client.has("harness_live_claude"))', "false"),
 
     ("addr-live-skips-live-label", "addr-live-label", "../../mc-roster/src/projection.ts",
      "  if (live) return { text: live };", '  if (live) return { text: "outside your grant" };'),

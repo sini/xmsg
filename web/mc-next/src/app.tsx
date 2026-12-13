@@ -1124,6 +1124,37 @@ const FOLDS = new Map<string, Map<string, boolean>>();
 
 type SourceTab = "xmsg" | "transcript";
 
+function StopSession({ client, conv }: { client: Client; conv: Conversation }) {
+  if (client.viewer) return null;
+  const reason = client.stopUnavailable(conv);
+  const stop = client.stops.get(conv.key);
+  return (
+    <div data-stop-session>
+      {stop?.stage === "review" ? (
+        <div role="group" aria-label="Confirm stop" aria-describedby="mc-stop-review">
+          <p id="mc-stop-review">Stop {conv.name} on {conv.host} (execution generation {stop.target.command.target.selector.generation})?
+            This ends the executor session.</p>
+          <button type="button" class="mc-btn" onClick={() => client.confirmStop(conv)}>Confirm stop</button>
+          <button type="button" class="mc-btn" onClick={() => client.cancelStop(conv.key)}>Cancel</button>
+        </div>
+      ) : (
+        <>
+          <button type="button" class="mc-btn" disabled={reason !== null || (stop !== undefined && stop.stage !== "refused")}
+            onClick={() => client.reviewStop(conv)}>Review stop</button>
+        </>
+      )}
+      {reason ? <p class="mc-muted">{reason}</p> : null}
+      <div role="status" aria-live="polite" aria-atomic="true" data-stop-state={stop?.stage}>
+        {stop?.stage === "preparing" ? "Preparing stop for review."
+          : stop?.stage === "committing" ? "Waiting for the stop receipt."
+          : stop?.stage === "admitted" ? "The executor admitted the stop."
+          : stop?.stage === "unknown" ? "The stop may have run. Check executor status."
+          : stop?.stage === "refused" ? `Stop refused (${stop.code}).` : null}
+      </div>
+    </div>
+  );
+}
+
 function ConversationView({ client, conv, all, chosen, onChoose, filters, onToggleFilter }: {
   client: Client; conv: Conversation; all: Conversation[];
   chosen?: SourceTab; onChoose: (tab: SourceTab) => void;
@@ -1246,6 +1277,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
           <SessionStatus client={client} node={conv.node} id={conv.id} />
         </p>
+        <StopSession client={client} conv={conv} />
         <div class="mc-sources" role="tablist" aria-label="Sources" onKeyDown={(e) => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
           e.preventDefault();

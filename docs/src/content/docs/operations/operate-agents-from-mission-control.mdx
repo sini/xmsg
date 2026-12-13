@@ -146,6 +146,19 @@ stays pending with **Answer in the session**. Mission Control never builds a for
 includes stop. Otherwise it is disabled, with the reason beside it. Interrupt and restart are the
 gentler tools.
 
+### Planned Stop in the preview
+
+Open the conversation in `/next/`, select **Review stop**, and confirm the displayed
+execution generation. The preview needs an attested binding to that conversation,
+a current executor read and the existing Stop grant. It checks the binding and grant
+again when you confirm. If it cannot verify the binding or the node does not offer Stop,
+the control explains why it is unavailable. To operate another managed execution, use
+its exact session in the current view.
+
+An admitted receipt means the executor accepted the command. Check its status for
+the result. If the connection drops after confirmation, the preview reports that the
+stop may have run and does not send it again.
+
 ### Interrupt
 
 <Status id="mission-control.interrupt" />
