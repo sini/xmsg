@@ -3222,6 +3222,53 @@ def cell_merged_timeline(run):
         context.close()
 
 
+def cell_merged_follow_untimed_tail(run):
+    """Follow and jump reach dated text even with an untimed group below it."""
+    run.fx.harness_live = True
+    run.fx.harness_live_claude = True
+    run.fx.harness_live_timestamps = True
+    context, page = run.page(conv_hash(WS1, LEAD))
+    mid = "m-follow-dated"
+    BODIES[mid] = "Dated message from the other node"
+    try:
+        request = wait_live_open(run.fx, 1)
+        epoch = "01J00000000000000000000001"
+        rows = [(i, f"Untimed row {i}. " + "Long displayable text. " * 18) for i in range(1, 17)]
+        live_frame(run.fx, request, epoch, rows, 16, snapshot=True, node=WS1)
+        region = page.locator("[data-stream]")
+        expect(region.get_by_text("Untimed row 16.", exact=False)).to_be_in_viewport()
+
+        run.fx.seq += 1
+        ws_send_text(run.fx.conns[0], json.dumps({"v": 1, "type": "event", "sub": "fleet",
+            "seq": run.fx.seq, "cursor": f"c{run.fx.seq}", "at": NOW_MS + 10000,
+            "delta": {"kind": "exchange", "node": BOX,
+                "event": event(10, NOW + 10, "message_recorded", BUILD, LEAD, mid, "retained_at_capture")}}))
+        message = region.locator(f"[data-item='msg:{mid}:']")
+        expect(message).to_be_in_viewport()
+        expect(message.get_by_text(BODIES[mid], exact=True)).to_be_in_viewport()
+
+        region.evaluate("""el => {
+            el.dispatchEvent(new WheelEvent("wheel", {deltaY: -100}));
+            el.scrollTop = 0;
+            el.dispatchEvent(new Event("scroll"));
+        }""")
+        expect(message).not_to_be_in_viewport()
+        live_frame(run.fx, request, epoch, [(17, "Dated harness reply")], 17, node=WS1,
+                   times={17: iso_at(NOW + 20)})
+        reply = region.get_by_text("Dated harness reply", exact=True)
+        expect(reply).to_be_attached()
+        expect(reply).not_to_be_in_viewport()
+        assert region.evaluate("el => el.scrollTop") < 8
+        jump = page.get_by_role("button", name="New entries")
+        expect(jump).to_be_visible()
+        jump.click()
+        expect(reply).to_be_in_viewport()
+        expect(jump).to_have_count(0)
+    finally:
+        del BODIES[mid]
+        context.close()
+
+
 def cell_merged_pages(run):
     """One older action sends both independent cursors, preserving the current row's screen position."""
     run.fx.harness_live = True
@@ -3258,6 +3305,7 @@ CELLS = {
     "interrupt-turn-replaced": cell_interrupt_turn_replaced,
     "merged-timeline": cell_merged_timeline,
     "merged-pages": cell_merged_pages,
+    "merged-follow-untimed-tail": cell_merged_follow_untimed_tail,
     "stop-confirm": cell_stop_confirm,
     "stop-unavailable": cell_stop_unavailable,
     "stop-replaced": cell_stop_replaced,
@@ -3618,6 +3666,10 @@ MUTANTS = [
     ('filter-tx-ignored', 'stream-filter-kinds', 'app.tsx', 'showHarness && filters[transcriptFilterKey(ev)]', 'showHarness'),
     ("filter-xmsg-ignored", "stream-filter-kinds", "app.tsx",
      "    const want = row.reply_id !== undefined ? filters.xmsgReply : filters.xmsgSend;", "    const want = true;"),
+    ("timeline-follow-dom-bottom", "merged-follow-untimed-tail", "app.tsx",
+     'if (!row || row === row.parentElement?.lastElementChild) return limit;', 'return limit;'),
+    ("timeline-jump-dom-bottom", "merged-follow-untimed-tail", "app.tsx",
+     "this.followKey = this.state.newEntry;", "this.followKey = null;"),
     ('timeline-sort-by-lane', 'merged-timeline', 'app.tsx', 'compareDisplay(displayKey(a), displayKey(b)));', 'a.kind.localeCompare(b.kind) || compareDisplay(displayKey(a), displayKey(b)));'),
     ('filter-untimed-jumps-ahead', 'stream-filter-live-and-divider', 'app.tsx', 'Number.isFinite(ms) ? ms : Infinity', 'Number.isFinite(ms) ? ms : 0'),
     ('timeline-advance-past-pending-lane', 'merged-timeline', 'app.tsx', 'const provisional = xmsgUnresolved || harnessUnresolved;', 'const provisional = xmsgUnresolved;'),
