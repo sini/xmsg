@@ -372,8 +372,8 @@ preview sends only to Claude sessions.
 <Status id="mission-control.next-requests" />
 
 The preview shows a request in the conversation it belongs to. It reads the existing executor state and
-needs no new setting or grant. It does not decide requests itself yet: you decide in the current view's
-Requests, or answer in the session.
+uses the existing decision grants. Questions and approvals that cannot be verified inline open in
+Requests or ask you to answer in the session.
 
 - **A card in the conversation.** When the session's executor holds a tool approval or a question with
   choices, a card above the messages says what it is and when it expires. For an approval, the card
@@ -384,20 +384,13 @@ Requests, or answer in the session.
 - **"Request at this address" is not "needs you".** A request matched only by the session's address is
   marked **request at this address** in the list on the left, with its own count. It shows that a live
   request is waiting at that address, not that this conversation needs you.
-- **Why there is no Approve here yet.** Mission Control matches a request to a conversation by the
-  session's address. The executor does not yet say which generation of a session a request belongs to,
-  so a request can show under a replacement session at the same address. The card says so. Until the
-  executor provides that link, the preview hands every decision off, and no executor request marks a
-  session **needs you**.
-- <Status id="mission-control.approval-binding" /> **How a request will bind.** For a headless Claude
-  session with `claude_session_mcp` on, the executor attests which conversation a request belongs to
-  ([attested activity](/reference/executor-contracts/#attested-activity-on-harness_address)). A
-  request's card then belongs to a conversation only when that attestation names exactly its
-  endpoint, its `state_epoch` and its generation, never by address alone. A replacement at the same
-  address, or the same generation after the activity store was reset, gets no card to decide. An
-  attested request marks its conversation **needs you** and still opens in Requests: inline Approve
-  stays off in the preview for now. Every other session, Codex, agy and tmux-backed teammates
-  included, keeps the address-only card.
+- <Status id="mission-control.approval-binding" /> **Planned inline Approve and Deny.** For a headless
+  Claude session with `claude_session_mcp` on, the executor can attest the conversation
+  ([attested activity](/reference/executor-contracts/#attested-activity-on-harness_address)).
+  Inline controls require a current decision grant and a match on the endpoint, activity epoch and
+  incarnation. When you select **Approve** or **Deny**, Mission Control compares the prepared
+  approval reference, action and binding with the card. Any mismatch, expired approval or replacement
+  before commit stops the decision. The receipt reports whether the executor admitted it.
 - **Only live, verified requests count.** A request counts only when the executor reports it now,
   before it expires. A session that is waiting on background work, that Mission Control lost contact
   with, or that reports no activity never shows as needing you. An expired approval shows as expired.

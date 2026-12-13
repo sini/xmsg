@@ -596,6 +596,8 @@ class Fixture:
                     other_action={"subject": "rm -rf /tmp/synthetic", "more": 0} if mode == "tamper-action" else None,
                     binding=None if mode == "omit-binding" else
                     bound(LEAD, 2) if mode == "tamper-binding" else self.live_binding(msg))}
+            if mode == "tamper-ref":
+                next(p for p in prepared["presentation"]["params"] if p["name"] == "approval_ref")["value"] = "wrong-ref"
             if mode == "hold-prepared":
                 self.held_prepared.append(prepared)
             else:
@@ -1864,8 +1866,6 @@ def cell_availability_words_delayed_read(run):
 
 
 # ----- slice 2: requests in context ------------------------------------------------------------
-# Inline decide is off by default (INLINE_DECIDE in model.ts): the default build hands every request
-# off; every executor request hands off until the executor attests its binding (Unit B).
 
 def card(page, kind=None):
     sel = "[data-requests-pane] [data-request]" + (f"[data-request-kind='{kind}']" if kind else "")
@@ -2020,7 +2020,7 @@ def cell_request_not_counted(run):
 
 
 def cell_inline_unattested(run):
-    """Built with inline decide on, but no attested binding: every request still hands off. A live approval,
+    """Without an attested binding, every request still hands off. A live approval,
     a fresh tab's snapshot, and the same address re-registered as generation 2 (where the old approval
     still shows, matched by address only, and says so); a replacement at a new address shows none."""
     context, page = open_live_approval(run, kind="handoff")
@@ -2052,7 +2052,7 @@ def cell_inline_unattested(run):
 
 
 def cell_inline_attested(run):
-    """C6, built with inline decide on. A request is decided inline only in the conversation its row is
+    """C6. A request is decided inline only in the conversation its row is
     attested to, exactly: endpoint, state_epoch and incarnation. Attested to I1, the I1 conversation shows
     Decide with its action; once the address re-registers as I2, a fresh tab shows no Decide in I2; the
     same incarnation under another state_epoch shows none; an address-only row (no binding) shows none."""
@@ -2094,9 +2094,9 @@ def cell_inline_attested(run):
 
 
 def cell_request_attested_handoff(run):
-    """Default build: a request whose row is attested exactly to this conversation still hands off to
-    Requests (no inline Decide), carries no address-only note, and marks the conversation as needing you."""
+    """An exact binding still hands off when the executor grants no Decide permission."""
     run.fx.attest = True
+    run.fx.exec[WS1]["commands"] = ["stop"]
     context, page = open_live_approval(run, kind="handoff")
     try:
         c = card(page, "handoff")
@@ -2112,7 +2112,7 @@ def cell_request_attested_handoff(run):
 
 def cell_flag_binding_echo(run):
     """A prepared presentation whose binding is not the conversation's, or that names none, commits nothing."""
-    for mode in ("tamper-binding", "omit-binding"):
+    for mode in ("tamper-binding", "omit-binding", "tamper-ref", "tamper-action"):
         run.fx.reset()
         run.fx.attest = True
         run.fx.decide_mode = mode
@@ -2124,6 +2124,26 @@ def cell_flag_binding_echo(run):
             assert not frames_of(run.fx, "commit"), f"{mode}: committed under another binding"
         finally:
             context.close()
+
+
+def cell_flag_epoch_replaced(run):
+    """A new activity epoch cannot inherit a prepared decision, even with the same incarnation."""
+    run.fx.decide_mode = "hold-prepared"
+    context, page = open_live_approval(run)
+    try:
+        card(page, "decide").locator("[data-decide='approve']").click()
+        expect(status_of(page)).to_have_attribute("data-decide-status", "preparing", timeout=5000)
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(LEAD, WS1, "claude", "design-lead",
+                                {**act("working", NOW + 5, 2), "state_epoch": "e2"})})
+        expect(card(page, "handoff").locator("[data-unattested]")).to_be_visible(timeout=5000)
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), binding=bound(LEAD, state_epoch="e2"))
+        expect(card(page, "decide")).to_be_visible(timeout=5000)
+        run.fx.release_prepared()
+        expect(status_of(page)).to_have_attribute("data-decide-code", "local_changed", timeout=5000)
+        assert not frames_of(run.fx, "commit")
+    finally:
+        context.close()
 
 
 def cell_request_open_target(run):
@@ -2988,6 +3008,7 @@ CELLS = {
     "send-revoke": cell_send_revoke,
     "send-no-echo": cell_send_no_echo,
     "flag-binding-echo": cell_flag_binding_echo,
+    "flag-epoch-replaced": cell_flag_epoch_replaced,
     "stream-filter-defaults": cell_stream_filter_defaults,
     "stream-filter-kinds": cell_stream_filter_kinds,
     "stream-filter-anchor": cell_stream_filter_anchor,
@@ -3005,14 +3026,6 @@ CELLS = {
 WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives")
-# inline-* and flag-* cells build with INLINE_DECIDE on; flag-* cells' executor rows carry an exact
-# attested binding (Fixture.attest), to exercise the decision path. The default build hands every request off.
-INLINE_EDIT = ("model.ts", "export const INLINE_DECIDE = false;", "export const INLINE_DECIDE = true;")
-
-
-def build_edits(cell):
-    return [INLINE_EDIT] if cell.startswith(("inline-", "flag-")) else []
-
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
     ("addr-live-skips-live-label", "addr-live-label", "../../mc-roster/src/projection.ts",
@@ -3148,16 +3161,21 @@ MUTANTS = [
      '  internal: "Mission Control failed to read it",\n', ""),
     ("null-body-generic", "availability-words", "model.ts",
      '? "body:purged" : "body:not_recorded"', '? "body:not_recorded" : "body:not_recorded"'),
-    # slice 2: requests in context (flag-* cells build with INLINE_DECIDE on, then the mutant)
+    # slice 2: requests in context
     ("address-match-counts", "request-handoff", "model.ts",
      "  return requests.some((r) => r.kind !== \"expired\" && !r.unattested);", "  return requests.some((r) => r.kind !== \"expired\");"),
     ("open-retargets-by-session", "request-open-target", "../../mc-roster/src/render.ts",
      " &&\n              routed.generation === sess.generation) row.classList.add", ") row.classList.add"),
     ("no-gone-notice", "request-open-target", "../../mc-roster/src/render.ts",
      "        panel.appendChild(gone);\n", ""),
-    # No inline-on-by-default mutant: the hello asks for `commands` to send, so until the executor attests a
-    # request's generation, INLINE_DECIDE alone changes nothing a cell can observe (attest-by-address and
-    # the flag-* cells cover the decision path).
+    ("inline-disabled", "inline-attested", "model.ts",
+     "export const INLINE_DECIDE = true;", "export const INLINE_DECIDE = false;"),
+    ("decide-permission-unchecked", "request-attested-handoff", "client.ts",
+     'this.store.executors.get(node)?.commands?.includes("decide") === true', "true"),
+    ("approval-ref-echo-unchecked", "flag-binding-echo", "client.ts",
+     ' || param("approval_ref") !== d.target.approvalRef', ""),
+    ("prepared-binding-replaced", "flag-epoch-replaced", "client.ts",
+     "      sameBinding(row.binding, t.binding) && entry !== undefined &&", "      entry !== undefined &&"),
     ("no-needs-you-marker", "request-viewer", "app.tsx",
      "        {waiting.has(c.key)", "        {false && waiting.has(c.key)"),
     ("raw-action", "request-sanitized", "model.ts",
@@ -3381,7 +3399,7 @@ def main():
         if args.mutants:
             survived = []
             for name, cell, fname, find, replace in MUTANTS:
-                edits = build_edits(cell) + [(fname, find, replace)]
+                edits = [(fname, find, replace)]
                 with tempfile.TemporaryDirectory() as tmp:
                     assets = build_mutant(name, edits, Path(tmp))
                     failed = run_cells(p, args, assets, [cell], DESKTOP, roster_of(assets))
@@ -3396,16 +3414,7 @@ def main():
         names = args.cells.split(",") if args.cells else (
             list(CELLS) if args.engine == "chromium" else list(WEBKIT_CELLS))
         viewport = DESKTOP if args.engine == "chromium" else IPAD_PORTRAIT
-        failed = []
-        for edits in ([], [INLINE_EDIT]):
-            group = [n for n in names if build_edits(n) == edits]
-            if not group:
-                continue
-            if not edits:
-                failed += run_cells(p, args, args.assets_dir, group, viewport)
-                continue
-            with tempfile.TemporaryDirectory() as tmp:
-                failed += run_cells(p, args, build_mutant("+".join(e[2][:30] for e in edits), edits, Path(tmp)), group, viewport)
+        failed = run_cells(p, args, args.assets_dir, names, viewport)
         print(f"{len(names) - len(failed)}/{len(names)} cells passed [{args.engine}]", flush=True)
         sys.exit(1 if failed else 0)
 

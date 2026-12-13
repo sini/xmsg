@@ -856,7 +856,7 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		owner: 'sini',
 		plannedSince: '2026-12-11',
 		evidence: [{ path: 'web/mc-next/src/app.tsx', anchor: 'class RequestCards' }],
-		note: 'Reads executor state; decisions hand off to the current Requests view. Inline decide is built behind a flag that is off. Adds no verb or grant.',
+		note: 'Inline decisions require a current Decide grant, an exact attested binding and the matching prepare echo. Other requests hand off.',
 	},
 	'mission-control.next-send': {
 		id: 'mission-control.next-send',
