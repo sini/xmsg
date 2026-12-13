@@ -587,9 +587,11 @@ inline, when the sending node captures message bodies. Three consents are needed
   (`programs.xmsg.messageBodies.capture = true`). It is off by default.
 - That node sets `observe_transcript: true` on its collector peer or rule, as for
   reply text. A relayed leaf needs it on both the leaf's and the hub's rules.
-- The Mission Control credential holds the exact owner grant with the
-  `observe_full` and `transcript` permissions. Granted, machine, delegated and
-  viewer credentials are refused, even those that may read reply text.
+- The Mission Control credential holds the owner grant with the
+  `observe_full` and `transcript` permissions. A verified OIDC browser with a
+  named-node Owner grant can also read bodies on that one node. Other granted,
+  machine, delegated, viewer and public credentials cannot use this private
+  body read.
 
 **What is stored, where, and for how long.** The sending node keeps the text of
 each accepted send and locally pushed reply in its own database, at most 16 KiB per message. Longer

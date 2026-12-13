@@ -143,15 +143,56 @@ pub(crate) enum Class {
     Community,
 }
 
-/// The one authority decision for reading a captured message body: today the X7 transcript
-/// rule (not a viewer; `observe_full` and `transcript` over the node) held by the exact owner
-/// grant. `node: None` asks whether any node could be read (capability advertisement).
+/// The original exact-owner path for captured message bodies.
 pub(super) fn allows_message_body(record: &Record, node: Option<&str>) -> bool {
     record.class != Class::Viewer
         && record.grants == Grants::Owner
         && node.is_none_or(|node| record.grants.allows_transcript_node(node))
         && record.grants.has_permission(Permission::ObserveFull)
         && record.grants.has_permission(Permission::Transcript)
+}
+
+impl State {
+    pub(super) fn allows_message_body(&self, record: &Record, node: Option<&str>) -> bool {
+        if allows_message_body(record, node) {
+            return true;
+        }
+        let Grants::Granted {
+            preset: Some(GrantPreset::Owner),
+            scope,
+            ..
+        } = &record.grants
+        else {
+            return false;
+        };
+        let [Scope::Node { node: allowed }] = scope.as_slice() else {
+            return false;
+        };
+        record.class == Class::Browser
+            && record.on_behalf_of.is_none()
+            && record.parent_record.is_none()
+            && node.is_none_or(|node| node == allowed)
+            && record.grants.allows_transcript_node(allowed)
+            && self
+                .oidc_granted_identity(&record.principal)
+                .is_ok_and(|identity| identity.is_some())
+    }
+
+    pub(super) fn body_release_allowed(&self, record: &Record, node: &str) -> bool {
+        !self.node_masked(node)
+            && self.command_record(&record.record_id).is_ok_and(|current| {
+                current.policy_generation == record.policy_generation
+                    && current.grants == record.grants
+                    && self.allows_message_body(&current, Some(node))
+            })
+    }
+}
+
+impl Authority {
+    pub(super) fn allows_message_body(&self, record: &Record, node: Option<&str>) -> bool {
+        self.locked()
+            .is_ok_and(|state| state.allows_message_body(record, node))
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -785,7 +826,7 @@ impl State {
         Ok(record.clone())
     }
 
-    pub(super) fn oidc_approver_identity(
+    pub(super) fn oidc_granted_identity(
         &self,
         principal: &str,
     ) -> Result<Option<super::executor_wire::RemoteActorConfig>> {

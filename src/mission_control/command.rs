@@ -2605,7 +2605,7 @@ impl Issuer {
         {
             return None;
         }
-        let identity = state.oidc_approver_identity(&record.principal).ok()??;
+        let identity = state.oidc_granted_identity(&record.principal).ok()??;
         remote
             .approve_identities
             .contains(&identity)
