@@ -384,6 +384,48 @@ fn start_with_budget(
     Some(fixture)
 }
 
+#[test]
+fn retry_call_with_budget_handles_transient_and_fails_fast_on_fatal() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut attempts = 0usize;
+    let res = retry_call_with_budget("status", std::time::Duration::from_secs(5), || {
+        attempts += 1;
+        if attempts <= 12 {
+            std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"deadline_expired\n".to_vec(),
+            }
+        } else {
+            std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: br#"{"ok":true}"#.to_vec(),
+                stderr: Vec::new(),
+            }
+        }
+    });
+    assert_eq!(res["ok"], true);
+    assert_eq!(attempts, 13);
+
+    let mut fatal_attempts = 0usize;
+    let fatal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        retry_call_with_budget("status", std::time::Duration::from_secs(5), || {
+            fatal_attempts += 1;
+            std::process::Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"invalid_request\n".to_vec(),
+            }
+        })
+    }));
+    assert!(fatal.is_err());
+    assert_eq!(
+        fatal_attempts, 1,
+        "non-transient errors must fail immediately without retrying"
+    );
+}
+
 impl Fixture {
     /// Starts `serve` and waits until its lifecycle socket answers.
     fn serve(&mut self) {
@@ -424,6 +466,34 @@ impl Fixture {
     }
 }
 
+fn retry_call_with_budget(
+    verb: &str,
+    budget: std::time::Duration,
+    mut run: impl FnMut() -> std::process::Output,
+) -> Value {
+    let deadline = std::time::Instant::now() + budget;
+    let mut backoff = std::time::Duration::from_millis(25);
+    let mut attempts = 0usize;
+    loop {
+        attempts += 1;
+        let output = run();
+        if output.status.success() {
+            return serde_json::from_slice(&output.stdout).unwrap();
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let transient = stderr.contains("outcome_unknown")
+            || stderr.trim() == "journal_busy"
+            || (verb == "status" && stderr.trim() == "deadline_expired");
+        assert!(transient, "{verb}: {output:?}");
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            panic!("{verb}: no reply within {budget:?} ({attempts} attempts)");
+        }
+        std::thread::sleep(backoff.min(deadline.saturating_duration_since(now)));
+        backoff = (backoff * 2).min(std::time::Duration::from_millis(250));
+    }
+}
+
 impl Fixture {
     fn call_once(&self, request: &Value) -> std::process::Output {
         let mut child = Command::new(EXECUTOR)
@@ -443,23 +513,13 @@ impl Fixture {
         child.wait_with_output().unwrap()
     }
 
-    /// Retry a loaded host's uncertain reply or explicit journal contention with the same ID.
+    /// Retry a loaded host's uncertain reply or explicit journal contention with the same ID
+    /// within a bounded wall-clock budget and backoff, failing immediately on non-transient errors.
     fn call(&self, id: &str, verb: &str, target: Value, args: Value) -> Value {
         let request = json!({"request":{"version":1,"request_id":id,"verb":verb,"target":target,"args":args}});
-        for _ in 0..10 {
-            let output = self.call_once(&request);
-            if output.status.success() {
-                return serde_json::from_slice(&output.stdout).unwrap();
-            }
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                stderr.contains("outcome_unknown")
-                    || stderr.trim() == "journal_busy"
-                    || (verb == "status" && stderr.trim() == "deadline_expired"),
-                "{verb}: {output:?}"
-            );
-        }
-        panic!("{verb}: no reply after 10 attempts")
+        retry_call_with_budget(verb, std::time::Duration::from_secs(15), || {
+            self.call_once(&request)
+        })
     }
 
     /// A fresh Status read. Each call gets its own request id: a repeated id is answered with
