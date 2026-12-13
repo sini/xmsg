@@ -155,11 +155,20 @@ pub(super) fn projected_attribution(
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedTarget {
+    pub endpoint: String,
+    pub binding: Option<crate::surface::TargetBinding>,
+}
+
 /// Resolves a plane-A target against the collector's current record of its node. `Ok` is the
-/// descriptor id the message goes to; `denied` is every non-match (absent, ambiguous, excluded
-/// class, uncertain activity, other session); `target_changed` is an exact match whose activity
-/// pair moved.
-pub(super) fn resolve(node: Option<&Node>, target: &Target) -> Result<String, &'static str> {
+/// descriptor id and (for Codex/agy) exact target binding; `denied` is every non-match (absent,
+/// ambiguous, excluded class, uncertain activity, other session); `target_changed` is an exact
+/// match whose activity pair moved.
+pub(super) fn resolve(
+    node: Option<&Node>,
+    target: &Target,
+) -> Result<ResolvedTarget, &'static str> {
     // A restored or lagging view is `Stale`, never `Healthy`.
     let node = node
         .filter(|node| node.node == target.node && node.status == Status::Healthy)
@@ -225,7 +234,24 @@ pub(super) fn resolve(node: Option<&Node>, target: &Target) -> Result<String, &'
     {
         return Err("target_changed");
     }
-    Ok(descriptor.id.clone())
+    let binding = match descriptor.harness {
+        Harness::Claude => None,
+        Harness::Codex => Some(crate::surface::TargetBinding {
+            harness: "codex".to_owned(),
+            state_epoch: activity.state_epoch.clone(),
+            incarnation: activity.incarnation,
+        }),
+        Harness::Agy => Some(crate::surface::TargetBinding {
+            harness: "agy".to_owned(),
+            state_epoch: activity.state_epoch.clone(),
+            incarnation: activity.incarnation,
+        }),
+        _ => unreachable!(),
+    };
+    Ok(ResolvedTarget {
+        endpoint: descriptor.id.clone(),
+        binding,
+    })
 }
 
 /// The conversation an executor row is attested to (M4): emitted only for a resolved harness
@@ -251,9 +277,9 @@ pub(super) fn executor_binding(
         selector: None,
         state_epoch: state_epoch.clone(),
     };
-    let endpoint = resolve(nodes.get(view_node).map(|node| node.as_ref()), &target).ok()?;
+    let resolved = resolve(nodes.get(view_node).map(|node| node.as_ref()), &target).ok()?;
     Some(ExecutorBinding {
-        endpoint,
+        endpoint: resolved.endpoint,
         state_epoch,
         incarnation,
     })
@@ -268,9 +294,19 @@ pub(super) enum SendOutcome {
 
 /// One `POST /v1/messages`. Nothing written is `executor_unreachable`; anything after the first
 /// byte that is not a clear answer is `effect_unknown`, and is never sent again.
-pub(super) fn post(socket: &Path, to: &str, text: &str, key: &str) -> SendOutcome {
-    let body = serde_json::json!({"to": to, "text": text, "from": SENDER, "idempotency_key": key})
-        .to_string();
+pub(super) fn post(
+    socket: &Path,
+    to: &str,
+    text: &str,
+    key: &str,
+    target_binding: Option<&crate::surface::TargetBinding>,
+) -> SendOutcome {
+    let mut payload =
+        serde_json::json!({"to": to, "text": text, "from": SENDER, "idempotency_key": key});
+    if let Some(binding) = target_binding {
+        payload["target_binding"] = serde_json::json!(binding);
+    }
+    let body = payload.to_string();
     let request = format!(
         "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -320,10 +356,15 @@ pub(super) async fn post_leaf(
     text: &str,
     key: &str,
     author: Option<crate::owner_attested_send::Author>,
+    target_binding: Option<&crate::surface::TargetBinding>,
 ) -> SendOutcome {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    let body = serde_json::json!({"to": to, "text": text, "idempotency_key": key}).to_string();
+    let mut payload = serde_json::json!({"to": to, "text": text, "idempotency_key": key});
+    if let Some(binding) = target_binding {
+        payload["target_binding"] = serde_json::json!(binding);
+    }
+    let body = payload.to_string();
     let Ok(mut request) = axum::http::Request::post("/v1/messages")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(body))
@@ -397,6 +438,15 @@ fn answer(status: Option<u16>, body: &[u8]) -> SendOutcome {
                 address: sent.address,
             },
         ),
+        Some(409)
+            if serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+                .as_deref()
+                == Some("target_changed") =>
+        {
+            SendOutcome::Refused("target_changed")
+        }
         Some(400 | 403 | 404 | 409 | 410 | 429) => SendOutcome::Refused("denied"),
         _ => SendOutcome::EffectUnknown,
     }
@@ -656,7 +706,13 @@ mod tests {
     fn resolve_matches_exactly_and_fails_closed() {
         let x = format!("{ID}@n1");
         let current = node(vec![endpoint(&x, Harness::Claude)]);
-        assert_eq!(resolve(Some(&current), &target(&x)), Ok(x.clone()));
+        assert_eq!(
+            resolve(Some(&current), &target(&x)),
+            Ok(ResolvedTarget {
+                endpoint: x.clone(),
+                binding: None,
+            })
+        );
         assert_eq!(resolve(None, &target(&x)), Err("denied"));
         assert_eq!(
             resolve(Some(&current), &target(&x.to_uppercase())),
@@ -665,9 +721,19 @@ mod tests {
         let mut stale = node(vec![endpoint(&x, Harness::Claude)]);
         stale.status = Status::Stale;
         assert_eq!(resolve(Some(&stale), &target(&x)), Err("denied"));
-        for harness in [Harness::Codex, Harness::Agy] {
+        for (harness, expected_harness) in [(Harness::Codex, "codex"), (Harness::Agy, "agy")] {
             let allowed = node(vec![endpoint(&x, harness.clone())]);
-            assert_eq!(resolve(Some(&allowed), &target(&x)), Ok(x.clone()));
+            assert_eq!(
+                resolve(Some(&allowed), &target(&x)),
+                Ok(ResolvedTarget {
+                    endpoint: x.clone(),
+                    binding: Some(crate::surface::TargetBinding {
+                        harness: expected_harness.to_owned(),
+                        state_epoch: EPOCH.into(),
+                        incarnation: 3,
+                    }),
+                })
+            );
             let mut moved = target(&x);
             moved.incarnation = 4;
             assert_eq!(resolve(Some(&allowed), &moved), Err("target_changed"));
@@ -721,7 +787,13 @@ mod tests {
         same_session.selector =
             serde_json::from_value(json!({"kind":"execution","session_id":ID,"generation":3}))
                 .unwrap();
-        assert_eq!(resolve(Some(&current), &same_session), Ok(x));
+        assert_eq!(
+            resolve(Some(&current), &same_session),
+            Ok(ResolvedTarget {
+                endpoint: x,
+                binding: None,
+            })
+        );
     }
 
     #[test]
@@ -750,6 +822,20 @@ mod tests {
                 "{refused}"
             );
         }
+        assert_eq!(
+            answer(
+                Some(409),
+                br#"{"error":"target_changed","detail":"target moved"}"#
+            ),
+            SendOutcome::Refused("target_changed")
+        );
+        assert_eq!(
+            answer(
+                Some(400),
+                br#"{"error":"bad_request","detail":"unknown field `target_binding`"}"#
+            ),
+            SendOutcome::Refused("denied")
+        );
         // A 413 can follow a stored message (a lost response body), so no unlisted 4xx refuses.
         for unknown in [401, 405, 408, 411, 413, 415, 422, 499] {
             assert_eq!(
@@ -763,7 +849,7 @@ mod tests {
         assert!(!text_fits(&"\u{1}".repeat(MAX_TEXT_JSON_BYTES / 6 + 1)));
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            post(&dir.path().join("absent.sock"), "a@n", "t", "k"),
+            post(&dir.path().join("absent.sock"), "a@n", "t", "k", None),
             SendOutcome::Refused("executor_unreachable")
         );
     }
