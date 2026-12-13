@@ -822,9 +822,11 @@ same provider id is a different identity. See
 [community observers](/mission-control/#planned-community-observers).
 
 When the collector is serving, the CLI uses its owner-only `admin.sock` and
-waits for the authority writer to update the live table. For an offline action,
-also pass `--config collector.json` after `admin`. The CLI takes the exclusive
-authority lock and reports that changes apply at the next start. A held lock
+waits for the authority writer to update the live table. Offline `list` and
+`audit` read the existing store under a shared lock. They leave policy, grants
+and audit rows untouched and require no configuration file. For an offline
+mutation, pass `--config collector.json` after `admin`. The CLI takes the
+exclusive authority lock and commits the changes immediately. A held lock
 with the socket unavailable makes the command fail without changing the store.
 
 ### Discovery and explicit-node routing

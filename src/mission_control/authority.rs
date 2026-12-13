@@ -509,6 +509,11 @@ fn private_file(name: &Path, create: bool) -> Result<Option<File>> {
         Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(AuthorityError::Storage),
     };
+    check_private_file(&file)?;
+    Ok(Some(file))
+}
+
+fn check_private_file(file: &File) -> Result<()> {
     let metadata = file.metadata().map_err(|_| AuthorityError::Storage)?;
     if !metadata.is_file()
         || metadata.uid() != unsafe { libc::geteuid() }
@@ -517,7 +522,7 @@ fn private_file(name: &Path, create: bool) -> Result<Option<File>> {
     {
         return Err(AuthorityError::Storage);
     }
-    Ok(Some(file))
+    Ok(())
 }
 
 fn authority_lock(dir: &Path) -> Result<File> {
@@ -528,13 +533,121 @@ fn authority_lock(dir: &Path) -> Result<File> {
         return Err(AuthorityError::Storage);
     }
     let file = private_file(&dir.join("authority.lock"), true)?.ok_or(AuthorityError::Storage)?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    lock_authority(&file, libc::LOCK_EX)?;
+    Ok(file)
+}
+
+fn lock_authority(file: &File, mode: i32) -> Result<()> {
+    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } != 0 {
         return Err(match io::Error::last_os_error().kind() {
             io::ErrorKind::WouldBlock => AuthorityError::Busy,
             _ => AuthorityError::Storage,
         });
     }
+    Ok(())
+}
+
+fn inspect_private_file(path: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| AuthorityError::Storage)?;
+    check_private_file(&file)?;
     Ok(file)
+}
+
+pub(super) fn inspect_offline<T>(
+    directory: &Path,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    let lock = inspect_private_file(&directory.join("authority.lock"))?;
+    lock_authority(&lock, libc::LOCK_SH)?;
+    let path = directory.join("authority.sqlite");
+    let _file = inspect_private_file(&path)?;
+    let conn = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    read(&conn)
+}
+
+pub(super) fn read_audit_records(conn: &Connection) -> Result<Vec<Audit>> {
+    let mut stmt = conn.prepare(
+                "SELECT a.at, a.action, a.principal, a.record_id, a.actor, a.on_behalf_of,
+                        a.via, a.node, a.endpoint, a.verb, a.request_id, a.outcome, a.read_scope,
+                        a.grant_name, a.receipt_id, COALESCE(g.issuer, o.issuer, v.issuer),
+                        COALESCE(g.subject, o.subject, v.subject), COALESCE(g.email, o.email),
+                        a.executor_request_id, a.code, a.after_cursor
+                 FROM audit a
+                 LEFT JOIN general_principals g ON g.principal = COALESCE(a.on_behalf_of, a.principal)
+                 LEFT JOIN owners o ON o.principal = COALESCE(a.on_behalf_of, a.principal)
+                 LEFT JOIN viewers v ON v.principal = COALESCE(a.on_behalf_of, a.principal)
+                 ORDER BY a.sequence DESC LIMIT 1000",
+            )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(Audit {
+            at: row.get(0)?,
+            action: row.get(1)?,
+            principal: row.get(2)?,
+            record_id: row.get(3)?,
+            actor: row.get(4)?,
+            on_behalf_of: row.get(5)?,
+            via: row.get(6)?,
+            node: row.get(7)?,
+            endpoint: row.get(8)?,
+            verb: row.get(9)?,
+            request_id: row.get(10)?,
+            executor_request_id: row.get(18)?,
+            outcome: row.get(11)?,
+            code: row.get(19)?,
+            grant_name: row.get(13)?,
+            receipt_id: row.get(14)?,
+            after: row
+                .get::<_, Option<String>>(20)?
+                .and_then(|value| value.parse::<i64>().ok()),
+            identity: match (row.get(15)?, row.get(16)?) {
+                (Some(iss), Some(sub)) => Some(AuditIdentity {
+                    iss,
+                    sub,
+                    email: row.get(17)?,
+                }),
+                _ => None,
+            },
+            read_scope: row
+                .get::<_, Option<String>>(12)?
+                .map(|scope| serde_json::from_str(&scope))
+                .transpose()
+                .map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        12,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+fn sort_records(records: &mut [Record]) {
+    records.sort_unstable_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then(a.record_id.cmp(&b.record_id))
+    });
+}
+
+pub(super) fn read_records(conn: &Connection) -> Result<Vec<Record>> {
+    let mut stmt = conn.prepare("SELECT record FROM records")?;
+    let mut records = Vec::new();
+    for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+        records.push(decode(&row?)?);
+    }
+    sort_records(&mut records);
+    Ok(records)
 }
 
 const SCHEMA: &str = "
@@ -1537,11 +1650,7 @@ impl Authority {
             .values()
             .map(|entry| entry.record.clone())
             .collect();
-        records.sort_unstable_by(|a, b| {
-            a.created_at
-                .cmp(&b.created_at)
-                .then(a.record_id.cmp(&b.record_id))
-        });
+        sort_records(&mut records);
         let tx = state.conn.transaction()?;
         audit(&tx, now(), "list", None, None)?;
         tx.commit()?;
@@ -1552,63 +1661,7 @@ impl Authority {
         let mut state = self.locked()?;
         let tx = state.conn.transaction()?;
         audit(&tx, now(), "audit_list", None, None)?;
-        let rows = {
-            let mut stmt = tx.prepare(
-                "SELECT a.at, a.action, a.principal, a.record_id, a.actor, a.on_behalf_of,
-                        a.via, a.node, a.endpoint, a.verb, a.request_id, a.outcome, a.read_scope,
-                        a.grant_name, a.receipt_id, COALESCE(g.issuer, o.issuer, v.issuer),
-                        COALESCE(g.subject, o.subject, v.subject), COALESCE(g.email, o.email),
-                        a.executor_request_id, a.code, a.after_cursor
-                 FROM audit a
-                 LEFT JOIN general_principals g ON g.principal = COALESCE(a.on_behalf_of, a.principal)
-                 LEFT JOIN owners o ON o.principal = COALESCE(a.on_behalf_of, a.principal)
-                 LEFT JOIN viewers v ON v.principal = COALESCE(a.on_behalf_of, a.principal)
-                 ORDER BY a.sequence DESC LIMIT 1000",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(Audit {
-                    at: row.get(0)?,
-                    action: row.get(1)?,
-                    principal: row.get(2)?,
-                    record_id: row.get(3)?,
-                    actor: row.get(4)?,
-                    on_behalf_of: row.get(5)?,
-                    via: row.get(6)?,
-                    node: row.get(7)?,
-                    endpoint: row.get(8)?,
-                    verb: row.get(9)?,
-                    request_id: row.get(10)?,
-                    executor_request_id: row.get(18)?,
-                    outcome: row.get(11)?,
-                    code: row.get(19)?,
-                    grant_name: row.get(13)?,
-                    receipt_id: row.get(14)?,
-                    after: row
-                        .get::<_, Option<String>>(20)?
-                        .and_then(|value| value.parse::<i64>().ok()),
-                    identity: match (row.get(15)?, row.get(16)?) {
-                        (Some(iss), Some(sub)) => Some(AuditIdentity {
-                            iss,
-                            sub,
-                            email: row.get(17)?,
-                        }),
-                        _ => None,
-                    },
-                    read_scope: row
-                        .get::<_, Option<String>>(12)?
-                        .map(|scope| serde_json::from_str(&scope))
-                        .transpose()
-                        .map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                12,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })?,
-                })
-            })?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()?
-        };
+        let rows = read_audit_records(&tx)?;
         tx.commit()?;
         Ok(rows)
     }
