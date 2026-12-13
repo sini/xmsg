@@ -1426,9 +1426,11 @@ configured caller bridge) and `status` grants on the sessions to observe.
 
 A node can mark some of its sessions as public, for a community audience that sees the status
 and transcripts of selected work. The node that hosts a session decides, because only it can
-attest the session's process. This section covers that selection. Community sign-in and the
-public reads that consume it are separate, later units: today the selection is recorded and
-exposed to the CLI, and nothing is served publicly.
+attest the session's process. This section covers that selection and how public transcript
+reads use it. Public transcript reads require both the public-selection config and harness-transcript
+reads enabled on the node, a peer granted both `observe_transcript` and `observe_public` with
+the session in its targets, and a public verdict with an open activation interval; see
+[Harness transcript transport](/reference/http-and-sockets/#harness-transcript-transport).
 
 Selection is off by default. With no selection config every session is private, and owner and
 granted paths are unchanged.
@@ -1530,9 +1532,16 @@ force-private or by a `clear` that falls back to a private rule verdict. Startin
 without a selection config closes every open interval, so restoring the config later reopens
 nothing from before.
 
-The interval is meant to record the harness reader's position when it opens, so that forward
-transcripts start there. The node does not record that position yet: every interval's position
-is empty, and an empty position means no transcript is served forward.
+When an activation interval opens, the node records the harness reader's position at that moment
+(without emitting positions themselves). Public transcript reads (`audience: "public"`, requiring
+both the public-selection and harness-transcript configs, `observe_transcript` and
+`observe_public` on the peer with the session in its targets, and a public verdict with an open
+interval) then run **forward** from that recorded position; a missing position is refused.
+First-seen backfill applies to **Codex and agy only** (Claude backfill and ended Claude sessions
+remain disabled), and ended Codex and agy sessions are capped at their last live position.
+Revocation is checked live on every read and before release, with the interval closing within
+one 5 s tick; see
+[Harness transcript transport](/reference/http-and-sockets/#harness-transcript-transport).
 
 ### Overrides
 
