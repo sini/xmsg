@@ -2839,6 +2839,7 @@ def cell_stream_filter_live_and_divider(run):
 
 
 def live_msg(run, mid, frm, to, seq):
+    BODIES[mid] = f"Synthetic message {mid}."
     run.fx.push({"kind": "exchange", "node": WS1,
                  "event": event(seq, NOW + seq, "message_recorded", frm, to, mid, "retained_at_capture")})
 
