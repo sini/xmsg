@@ -359,13 +359,25 @@ preview sends only to Claude sessions.
   message id once the receipt admits it. **Refused** with the server's code, such as `target_changed`.
   **Outcome unknown** when the connection dropped after the send was committed: check the conversation
   before sending again. The preview never sends a message again by itself.
-- **The message appears when it is seen.** A sent message is not added to the conversation by the page.
-  It appears, once, when Mission Control observes it like any other message.
+- **The message appears immediately.** <Status id="mc.outgoing-send-attribution" />. The preview
+  puts your typed text on the timeline as **Sending** and reconciles it with the observed message
+  by request and message ID. Reloading clears unsent text held only in the tab. Observed messages
+  retain their authorized sender labels when you reload or page back.
+- **Recognize who sent it.** A distinct edge and a text label identify outgoing Mission Control
+  messages. Your own messages say **You**. For other senders, the collector can show an approved
+  alias, keyed by the verified OAuth issuer and subject. Older messages without attribution say
+  **via Mission Control**. These labels describe the sender and carry no permissions.
 - **The draft is cleared only by a receipt that admits it.** A refusal, an unknown outcome, a switch to
   another session or host, the back button and status updates all keep the draft. Text you type while a
   send is in flight is kept too.
 - When your access is revoked during a send, the send's status is cleared and a later receipt for it is
   ignored. Your draft stays, as described above.
+
+Configure approved aliases on the collector with `mission_control.send_display_aliases`.
+Each entry contains an exact `issuer`, `subject`, and display `name`. For example,
+`[{"issuer":"https://identity.example","subject":"owner-123","name":"Ada"}]`.
+Two identities may share a name and stay distinct. An unmapped identity has no name on other
+users' timelines. The collector records the display attribution in the send admission audit.
 
 ### Current owner-attributed send path
 

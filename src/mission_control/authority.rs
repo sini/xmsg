@@ -845,11 +845,13 @@ impl State {
             .map_err(Into::into)
     }
 
-    pub(super) fn owner_send_identity(&self, record: &Record) -> Result<Option<(String, String)>> {
+    pub(super) fn send_display_identity(
+        &self,
+        record: &Record,
+    ) -> Result<Option<(String, String)>> {
         if record.class != Class::Browser
-            || record.grants != Grants::Owner
-            || record.on_behalf_of.is_some()
             || record.parent_record.is_some()
+            || record.on_behalf_of.is_some()
             || self.reviewer_record(record)?
         {
             return Ok(None);
@@ -857,12 +859,19 @@ impl State {
         self.conn
             .query_row(
                 "SELECT issuer, subject FROM owners WHERE principal=?1 AND entitled=1
-                 UNION ALL SELECT issuer, subject FROM general_principals WHERE principal=?1",
+             UNION ALL SELECT issuer, subject FROM general_principals WHERE principal=?1",
                 [&record.principal],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(Into::into)
+    }
+
+    pub(super) fn owner_send_identity(&self, record: &Record) -> Result<Option<(String, String)>> {
+        if record.grants != Grants::Owner {
+            return Ok(None);
+        }
+        self.send_display_identity(record)
     }
 
     pub(super) fn approval_decision_carrier(
@@ -981,6 +990,7 @@ impl Authority {
                 "receipt_id",
                 "after_cursor",
                 "message_id",
+                "send_display",
             ] {
                 let present: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit') WHERE name = ?)",
@@ -993,6 +1003,11 @@ impl Authority {
             }
             tx.execute(
                 "CREATE INDEX IF NOT EXISTS audit_events_at ON audit(at) WHERE verb = 'events'",
+                [],
+            )?;
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS audit_send_lookup ON audit(message_id, node, endpoint)
+                 WHERE action='command_settle' AND verb='send' AND outcome='admitted'",
                 [],
             )?;
             tx.commit()?;
