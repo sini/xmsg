@@ -2393,7 +2393,7 @@ fn start_pane_capture_fixture_with(
     action: &str,
     configure: impl FnOnce(&mut RuntimeConfig),
 ) -> Option<Fixture> {
-    start_with(&[], |tmux, socket, config| {
+    start_with_budget(&[], Some(Duration::from_secs(5)), |tmux, socket, config| {
         let wrapper = socket.with_file_name("capture-tmux");
         std::fs::write(
             &wrapper,
