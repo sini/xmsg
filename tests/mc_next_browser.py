@@ -2975,6 +2975,7 @@ def cell_addr_masked_outside(run):
 
 def cell_a11y_keyboard_and_roles(run):
     """Interactive controls are keyboard reachable, show focus rings, have accessible names, and expose polite live regions."""
+    run.fx.attest = True
     context, page = open_live_approval(run)
     try:
         # Visible focus ring on keyboard Tab navigation.
