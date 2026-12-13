@@ -776,7 +776,8 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
   });
   const blocked = client.sendBlocked(conv);
   const busy = sendBusy(state?.stage);
-  const sameUnknownDraft = state?.stage === "unknown" && box()?.value.trim() === state.text;
+  const draft = box()?.value.trim();
+  const sameUnknownDraft = (state?.stage === "unknown" && draft === state.text) || client.sendDraftUnsettled(conv, draft);
   return (
     <div class="mc-send">
       <button type="submit" class="mc-btn mc-btn-go" data-send disabled={blocked !== null || busy || sameUnknownDraft}>
@@ -786,6 +787,7 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
         <p class={`mc-send-state mc-send-${state.stage}`} role="status" aria-live="polite" aria-atomic="true" data-send-state={state.stage}
           data-send-code={state.code ?? ""} data-message-id={state.messageId ?? ""}>{sendText(state)}</p>
       ) : null}
+      {!state && sameUnknownDraft ? <p role="status">The outcome of the previous send for this draft is unknown.</p> : null}
       {blocked !== null && !busy ? <p class="mc-muted mc-note" data-send-blocked={blocked}>{CANNOT_SEND[blocked]}</p> : null}
       <p class="mc-muted mc-note">Drafts stay in this tab and are never stored. Enter adds a new line; Send sends.</p>
     </div>
@@ -1108,8 +1110,10 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const live = client.harnessLive?.binding === binding ? client.harnessLive : null;
   const target = live?.state === "unsupported" ? harnessTarget(client, conv, false) : preferred;
   const read = client.harness;
-  const mine = typeof target !== "string" && read?.binding === binding && read.node === target.node && read.session === target.session
-    && (target.live ? !!read.liveBefore && read.liveBefore.incarnation === live?.checkpoint?.incarnation : !read.liveBefore)
+  const mine = read?.binding === binding && (typeof target === "string"
+    ? client.has("harness_transcript") && !!read.page
+    : read.node === target.node && read.session === target.session &&
+      (target.live ? !!read.liveBefore && read.liveBefore.incarnation === live?.checkpoint?.incarnation : !read.liveBefore))
     ? read : null;
   const filter = chosen ?? "both";
   const showXmsg = filter !== "transcript";
@@ -1122,7 +1126,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       return;
     }
     if (typeof target === "string") {
-      if (typeof preferred === "string" && client.has("harness_live_lane")) client.closeHarnessLive(conv.key);
+      if (!client.has("harness_live_lane")) client.closeHarnessLive(conv.key);
     } else if (target.live) {
       client.watchHarnessLive(conv.key, binding, target.node, target.session);
     } else if (!mine) {
@@ -1161,7 +1165,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       incarnation: mine.liveBefore?.incarnation ?? "archive",
     }));
   }
-  if (typeof target !== "string" && target.live && live && (live.state === "live" || live.state === "reconnecting")) {
+  if ((typeof target === "string" || target.live) && live && (live.state === "live" || live.state === "reconnecting")) {
     for (const row of live.rows) txSource.push({
       ev: row.display, timestamp: row.timestamp, offset: row.offset, incarnation: live.checkpoint?.incarnation ?? "live",
     });
@@ -1190,9 +1194,9 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const harnessUnresolved = showHarness && (typeof target === "string" || mine?.pending !== undefined ||
     !!mine?.error || !!mine?.page?.earlier_window_omitted ||
     (target.live ? live?.state !== "live" : !mine?.page?.newest_first));
-  const provisional = xmsgUnresolved || harnessUnresolved;
+  const provisional = store.reconnecting || xmsgUnresolved || harnessUnresolved;
   const earlierControl = canPageXmsg || canPageHarness ? (
-    <button type="button" class="mc-btn" disabled={paging} onClick={loadEarlier}
+    <button type="button" class="mc-btn" disabled={!wsOpen || paging} onClick={loadEarlier}
       data-harness-retry={mine?.error ? "" : undefined}>
       {mine?.error || client.historyError ? "Try again" : mine?.page && !mine.page.newest_first ? "Load more" : "Load earlier"}
     </button>
@@ -1221,7 +1225,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
 
   const laneStatus = <>
       <div role="status" aria-live="polite" data-timeline-coverage={provisional ? "provisional" : "ready"}>
-        {provisional ? "Timeline incomplete. Available entries are provisional." : null}
+        {store.reconnecting ? "Reconnecting. Showing retained entries."
+          : provisional ? "Timeline incomplete. Available entries are provisional." : null}
         {showXmsg && xmsgGaps ? <p>xmsg history has a gap on this node.</p> : null}
         {xmsgUnresolved && client.historyError
           ? <p>xmsg history unavailable. <button type="button" class="mc-btn" onClick={() => client.requestHistory(store.historyCursor)}>Retry xmsg history</button></p>
@@ -1295,9 +1300,9 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       <RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
-        <MessageList items={items} sig={signature(items, nameSig) + `/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
+        <MessageList items={items} sig={signature(items, nameSig) + `/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
-          onPlace={save} earlier={laneStatus} onEarlier={!mine?.error && !client.historyError ? loadEarlier : undefined}
+          onPlace={save} earlier={laneStatus} onEarlier={wsOpen && !mine?.error && !client.historyError ? loadEarlier : undefined}
           live={showHarness && !!live && typeof target !== "string" && target.live} />
       </div>
       {unknown
@@ -1355,7 +1360,7 @@ export function App({ client }: { client: Client }) {
   }, [client]);
 
   const store = client.store;
-  const synced = store.subs.get("fleet")?.synced === true;
+  const synced = store.subs.get("fleet")?.synced === true || (store.reconnecting && store.nodes.size > 0);
   const all = synced ? listConversations(store) : [];
   // A remembered conversation reopens only when the grant still shows that exact generation.
   if (synced && remembered.current) {
@@ -1378,7 +1383,11 @@ export function App({ client }: { client: Client }) {
   if (selected && selected.generation !== 0) rememberLast(selected.key);
 
   let main: ComponentChildren;
-  if (client.authorityLost && !synced) {
+  if (client.stopped === "incompatible") {
+    main = <p class="mc-state" data-state="incompatible" role="status">
+      This page and the server use incompatible protocol versions. Reload Mission Control.
+    </p>;
+  } else if (client.authorityLost && !synced) {
     const reason = client.authorityLost === "revoked" || client.authorityLost === "auth"
       ? "Your access was revoked"
       : "Your access changed";

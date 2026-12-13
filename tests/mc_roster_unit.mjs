@@ -410,7 +410,7 @@ test("SP13 connection-state erratum: non-delivering delayed + eligible live -> L
   );
 });
 
-test("SP defaults table and 2*tick / stale_after_ms / reconnectExhausted projection invariants", () => {
+test("SP defaults table and 2*tick / stale_after_ms projection invariants", () => {
   // Exact spec defaults table (xmsg-tmjs-session-protocol.md §2.9 / §2.12 / lines 903-922)
   assert.deepEqual(CLIENT_DEFAULTS, {
     tick_interval_ms: 15_000,
@@ -419,7 +419,6 @@ test("SP defaults table and 2*tick / stale_after_ms / reconnectExhausted project
     snapshot_max_bytes: 4 * 1024 * 1024,
     reconnect_base_ms: 1_000,
     reconnect_cap_ms: 30_000,
-    reconnect_max_attempts: 8,
   });
 
   const store = new RosterStore();
@@ -467,11 +466,6 @@ test("SP defaults table and 2*tick / stale_after_ms / reconnectExhausted project
   // Silent >= stale_after_ms (45,000 ms) -> Stale
   assert.equal(store.connectionBadge(55_000), "Stale");
 
-  // After reconnect_max_attempts exhausted -> Stale (not Unknown)
-  store.wsOpen = false;
-  store.reconnecting = false;
-  store.reconnectExhausted = true;
-  assert.equal(store.connectionBadge(15_000), "Stale");
 });
 
 function makeSyncedStore(nodes, t0 = 10_000) {
@@ -530,14 +524,15 @@ test("WR-5 connection-state precedence truth table and monotonic silence origin"
   assert.equal(row2.connectionBadge(t0 + 60_000), "Unknown");
   assert.equal(row2.lastServerMessageAtMs, t0);
 
-  // Row 3: Latched reconnect_max_attempts -> Stale; released by manual reconnect.
+  // Row 3: Transport can remain stale without ending its reconnect attempts.
   const row3 = new RosterStore();
   row3.noteDialAttempt(t0);
-  row3.reconnectExhausted = true;
-  assert.equal(row3.connectionBadge(t0), "Stale");
+  row3.reconnecting = true;
+  assert.equal(row3.connectionBadge(t0), "Reconnecting");
+  assert.equal(row3.connectionBadge(t0 + 45_000), "Stale");
   row3.resetForManualReconnect();
-  row3.noteDialAttempt(t0 + 1000);
-  assert.equal(row3.connectionBadge(t0 + 1000), "Unknown");
+  row3.noteDialAttempt(t0 + 46_000);
+  assert.equal(row3.connectionBadge(t0 + 46_000), "Unknown");
 
   // Row 4: silence >= stale_after_ms -> Stale across all non-latched transport states,
   // including before any server message arrives (origin = firstDialAtMs).

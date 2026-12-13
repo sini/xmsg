@@ -315,7 +315,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "read_continuity", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -866,6 +866,33 @@ function decodeHarnessPage(raw: unknown): HarnessPage {
   };
 }
 
+export type RetainedReadScope =
+  | { kind: "fleet" }
+  | { kind: "node"; node: string }
+  | { kind: "session"; node: string; endpoint: string };
+
+export interface ReadContinuity {
+  observe: RetainedReadScope[];
+  body: RetainedReadScope[];
+  reply: RetainedReadScope[];
+}
+
+function decodeReadContinuity(value: unknown): ReadContinuity {
+  const obj = asObject(value, "actor.read_scope", new Set(["observe", "body", "reply"]));
+  const scopes = (raw: unknown): RetainedReadScope[] => {
+    const list = asArray(raw, "read scope");
+    if (list.length > 256) throw new DecodeError("read scope exceeds 256 entries");
+    return list.map((value) => {
+      const scope = asObject(value, "read scope entry", new Set(["kind", "node", "endpoint"]));
+      if (scope.kind === "fleet" && scope.node === undefined && scope.endpoint === undefined) return { kind: "fleet" };
+      if (scope.kind === "node" && scope.endpoint === undefined) return { kind: "node", node: asString(scope.node, "read scope node") };
+      if (scope.kind === "session") return { kind: "session", node: asString(scope.node, "read scope node"), endpoint: asString(scope.endpoint, "read scope endpoint") };
+      throw new DecodeError("invalid read scope");
+    });
+  };
+  return { observe: scopes(obj.observe), body: scopes(obj.body), reply: scopes(obj.reply) };
+}
+
 export interface OutgoingAttribution {
   mine: boolean;
   actor?: { key: string; name: string };
@@ -905,7 +932,7 @@ export type ServerMessage =
       pane_view_node?: string;
       pane_view_nodes?: string[];
       connection: string;
-      actor: { principal: string; display: string; class: string; send_alias?: string; send_scope?: string };
+      actor: { principal: string; display: string; class: string; send_alias?: string; send_scope?: string; read_scope?: ReadContinuity };
       lease_expires_at: number;
       server_at: number;
       limits: {
@@ -1540,7 +1567,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
   switch (type) {
     case "hello": {
       asObject(o, "hello", new Set(["v", "type", "re", "protocol", "capabilities", "pane_view_node", "pane_view_nodes", "connection", "actor", "lease_expires_at", "server_at", "limits"]));
-      const actor = asObject(o.actor, "hello.actor", new Set(["principal", "display", "class", "send_alias", "send_scope"]));
+      const actor = asObject(o.actor, "hello.actor", new Set(["principal", "display", "class", "send_alias", "send_scope", "read_scope"]));
       const limits = asObject(
         o.limits,
         "hello.limits",
@@ -1564,6 +1591,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
           class: asString(actor.class, "actor.class"),
           send_alias: actor.send_alias === undefined ? undefined : asString(actor.send_alias, "actor.send_alias"),
           send_scope: actor.send_scope === undefined ? undefined : asString(actor.send_scope, "actor.send_scope"),
+          read_scope: actor.read_scope === undefined ? undefined : decodeReadContinuity(actor.read_scope),
         },
         lease_expires_at: asInt(o.lease_expires_at, "hello.lease_expires_at", 0),
         server_at: asInt(o.server_at, "hello.server_at", 0),

@@ -1129,6 +1129,12 @@ native or machine bearer.
 A WebSocket hello can offer up to 32 capabilities. Unknown optional names
 are ignored. An unsupported name in the required list still prevents admission.
 
+<Status id="mc.mobile-read-continuity" />. A browser offering `read_continuity`
+can receive `actor.read_scope` in its hello response. The collector reports the
+positive observation, body-read, and reply-read scopes for that sign-in.
+The browser uses them to discard cached content after a narrower readmission.
+The descriptor authorizes no new operations.
+
 The lease expires at the earliest of the credential's idle expiry, absolute
 expiry, and the connection lease cap. WebSocket close codes include 4401
 for an expired lease and 4403 for revocation or a policy change. The cutoff

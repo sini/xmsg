@@ -1794,7 +1794,7 @@ MUTANTS = [
     ("no-backoff", "text: a rate-limited read backs off and waits, never a failure", "main.ts",
      "const TEXT_BACKOFF_MS = 15_000;", "const TEXT_BACKOFF_MS = 0;"),
     ("revoke-refetches", "text: a grant change clears text and reads nothing until admitted", "main.ts",
-     "    this.clearSends();\n    this.textHalted = true;\n", "    this.clearSends();\n"),
+     "    if (!keepSends) this.clearSends();\n    this.textHalted = true;\n", "    if (!keepSends) this.clearSends();\n"),
     ("scope-keeps-late-read", "text: a grant change clears text and reads nothing until admitted", "main.ts",
      "          // The store dropped the text read under the old scope; reads in flight are abandoned with it.\n"
      "          this.pendingMessageBodies.clear();\n", ""),

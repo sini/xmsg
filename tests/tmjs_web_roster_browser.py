@@ -1631,15 +1631,16 @@ def main():
                     )
                     page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
 
-                    # WR-5(c): 4401 -> one immediate re-admit and cursor resume
-                    state.client_frames.clear()
-                    conns_before = len(state.ws_conns)
-                    ws_send_close(state.ws_conns[-1], 4401, "auth expired")
-                    state.wait_for_ws_conns(conns_before + 1)
-                    page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
-                    assert len(state.ws_conns) == conns_before + 1
-                    fleet_4401 = [f for f in state.client_frames if f.get("type") == "subscribe" and f.get("sub") == "fleet"]
-                    assert fleet_4401 and fleet_4401[-1].get("cursor") == "c_live", f"4401 must resume cursor, got {fleet_4401}"
+                    # WR-5(c): two rapid lease rotations each re-admit and resume the cursor.
+                    for _ in range(2):
+                        state.client_frames.clear()
+                        conns_before = len(state.ws_conns)
+                        ws_send_close(state.ws_conns[-1], 4401, "auth expired")
+                        state.wait_for_ws_conns(conns_before + 1)
+                        page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
+                        assert len(state.ws_conns) == conns_before + 1
+                        fleet_4401 = [f for f in state.client_frames if f.get("type") == "subscribe" and f.get("sub") == "fleet"]
+                        assert fleet_4401 and fleet_4401[-1].get("cursor") == "c_live", f"4401 must resume cursor, got {fleet_4401}"
 
                     # WR-5(d): 4403 -> state cleared, one re-admit (no cursor), then refused re-admit stops at re-authenticate
                     state.client_frames.clear()
@@ -1651,8 +1652,9 @@ def main():
                     subs_4403 = [f for f in state.client_frames if f.get("type") == "subscribe"]
                     assert len(subs_4403) >= 2 and all("cursor" not in f for f in subs_4403), f"4403 must clear all cursors, got {subs_4403}"
 
-                    # Second 4403 where re-admit upgrade fails -> stops at re-authenticate
+                    # A refused re-admission probe stops after a failed WebSocket upgrade.
                     state.ws_upgrade_status = 403
+                    state.probe_status = 403
                     attempts_before = state.ws_attempts
                     ws_send_close(state.ws_conns[-1], 4403, "policy revoked")
                     page.wait_for_selector("a[href='/login']", timeout=5000)
@@ -1661,6 +1663,7 @@ def main():
                     assert state.ws_attempts == attempts_before + 1
                     ctx.close()
                     state.ws_upgrade_status = 101
+                    state.probe_status = 200
 
                     # WR-5(e): 4409 -> client incompatible, 0 retries
                     ctx = browser.new_context()
@@ -1704,13 +1707,17 @@ def main():
                     page.clock.run_for(2500)
                     page.wait_for_timeout(200)
                     assert state.ws_attempts >= 2, f"503 probe must resume backoff, attempts={state.ws_attempts}"
-                    # Exhaust all 8 reconnect_max_attempts (1 initial + 8 retries = 9 total) -> Stale + manual Reconnect
-                    for _ in range(10):
+                    # The old eight-attempt budget must not strand a tab through a long outage.
+                    for _ in range(14):
                         page.clock.run_for(31000)
                         page.wait_for_timeout(80)
-                    page.wait_for_selector("[data-connection-badge='Stale']", timeout=5000)
-                    assert page.locator("button:has-text('Reconnect')").count() == 1, "exhausted reconnect must show manual Reconnect button"
-                    assert state.ws_attempts == 9, f"expected 1 initial + 8 reconnect_max_attempts = 9, got {state.ws_attempts}"
+                        if state.ws_attempts > 9:
+                            break
+                    assert state.ws_attempts > 9, f"reconnect stalled at {state.ws_attempts} attempts"
+                    state.ws_upgrade_status = 101
+                    state.probe_status = 200
+                    page.clock.run_for(31000)
+                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
                     ctx.close()
                     state.ws_upgrade_status = 101
                     state.probe_status = 200

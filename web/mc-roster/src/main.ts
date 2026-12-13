@@ -22,7 +22,6 @@ const TEXT_BATCH_ROWS = 100;
 const TEXT_BATCH_BYTES = 12 * 1024;
 const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
 const RECONNECT_CAP_MS = CLIENT_DEFAULTS.reconnect_cap_ms;
-const RECONNECT_MAX_ATTEMPTS = CLIENT_DEFAULTS.reconnect_max_attempts;
 
 /** `#live/<node>/<session_id>/<generation>` */
 function liveHash(): RegExpExecArray | null {
@@ -43,7 +42,6 @@ class MissionControlClient {
   private maxClientMessageBytes = 16_384;
   private backoffAttempt = 0;
   private reconnectTimer: number | null = null;
-  private syncResetTimer: number | null = null;
   private uiTickTimer: number | null = null;
   private pointerDown = false;
   private openedThisAttempt = false;
@@ -633,9 +631,9 @@ class MissionControlClient {
   }
 
   /** Forget grant-scoped content and abandon every in-flight read, so nothing read under the old grant renders. */
-  private dropGrantScoped(): void {
+  private dropGrantScoped(keepSends = false): void {
     this.store.clearGrantScoped();
-    this.clearSends();
+    if (!keepSends) this.clearSends();
     this.textHalted = true;
     this.pendingMessageBodies.clear();
     this.pendingLegacyText.clear();
@@ -1263,7 +1261,6 @@ class MissionControlClient {
       this.store.capabilities = [];
       this.store.wsOpen = true;
       this.store.reconnecting = false;
-      this.store.reconnectExhausted = false;
       this.store.defectMessage = null;
 
       this.sendJson({
@@ -1307,15 +1304,6 @@ class MissionControlClient {
           this.sendSubscribe(nodeSub.sub, { kind: "node", node: this.store.selectedNode }, nodeSub.cursor);
         }
       }
-
-      if (this.syncResetTimer !== null) clearTimeout(this.syncResetTimer);
-      this.syncResetTimer = window.setTimeout(() => {
-        if (this.store.wsOpen) {
-          this.backoffAttempt = 0;
-          this.readmit4401Active = false;
-          this.readmit4403Active = false;
-        }
-      }, 60_000);
 
       this.renderNow();
     });
@@ -1496,9 +1484,15 @@ class MissionControlClient {
           this.textReads.clear();
           this.clearSends();
         }
-        if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") this.reconcileSends();
+        if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") {
+          this.backoffAttempt = 0;
+          this.readmit4401Active = false;
+          this.readmit4403Active = false;
+          this.reconcileSends();
+        }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.applyPendingRoute();
+          this.backoffAttempt = 0;
           this.reconcileSends();
           this.readmit4401Active = false;
           this.readmit4403Active = false;
@@ -1563,10 +1557,6 @@ class MissionControlClient {
       } else if (this.command?.stage === "preparing" || this.command?.stage === "review") {
         this.command = null;
       }
-      if (this.syncResetTimer !== null) {
-        clearTimeout(this.syncResetTimer);
-        this.syncResetTimer = null;
-      }
 
       if (!this.openedThisAttempt) {
         void this.handleFailedUpgrade();
@@ -1586,10 +1576,6 @@ class MissionControlClient {
   }
 
   private async handleFailedUpgrade(): Promise<void> {
-    if (this.readmit4401Active || this.readmit4403Active) {
-      this.stopForReauth();
-      return;
-    }
     try {
       const res = await fetch("/v1/mission-control/snapshot/attention", { redirect: "manual" });
       if (res.type === "opaqueredirect" || res.status === 401 || res.status === 403) {
@@ -1605,7 +1591,7 @@ class MissionControlClient {
 
   private handleOpenClose(code: number): void {
     // 4403 clears the same content through invalidateOnPolicyOrScope below.
-    if (code === 4401) this.dropGrantScoped();
+    if (code === 4401) this.dropGrantScoped(true);
     if (code === 4409) {
       this.store.stoppedIncompatible = true;
       this.store.reconnecting = false;
@@ -1665,12 +1651,6 @@ class MissionControlClient {
   }
 
   private scheduleBackoff(extraMs: number): void {
-    if (this.backoffAttempt >= RECONNECT_MAX_ATTEMPTS) {
-      this.store.reconnecting = false;
-      this.store.reconnectExhausted = true;
-      this.renderNow();
-      return;
-    }
     this.store.reconnecting = true;
     const cap = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * Math.pow(2, this.backoffAttempt));
     const delay = Math.floor(Math.random() * cap) + extraMs;

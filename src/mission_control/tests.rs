@@ -3662,6 +3662,12 @@ async fn exercise_u6_collector(canary: &str) {
     let negotiated = all_hello["capabilities"].as_array().unwrap();
     assert!(negotiated.contains(&json!("observe")));
     assert!(!negotiated.contains(&json!("future_optional")));
+    assert_eq!(
+        all_hello["actor"]["read_scope"],
+        json!({
+            "observe": [{"kind": "fleet"}], "body": [{"kind": "fleet"}], "reply": [{"kind": "fleet"}]
+        })
+    );
     drop(all_socket);
     let (mut controls, hello) = connect(vec!["observe", "harness_live"]).await;
     let mixed = hello["capabilities"]
