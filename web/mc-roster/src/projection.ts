@@ -1,3 +1,4 @@
+import type { OutgoingAttribution } from "./protocol.ts";
 import { DecodeError, DEFAULT_SNAPSHOT_MAX_BYTES } from "./protocol.ts";
 import type {
   ActivityDescriptor,
@@ -179,6 +180,7 @@ export interface ChannelMessageRow {
   latest_at: number;
   available: string;
   recipientReceipt?: RecipientReceipt;
+  outgoing?: OutgoingAttribution;
 }
 
 export interface ChannelGapRow {
@@ -591,7 +593,7 @@ export class RosterStore {
         this.historyRetainedFrom = msg.retained_from;
         this.historyTruncated = msg.truncated;
         for (const item of msg.items) {
-          this.recordChannelExchange(item.node, item.event);
+          this.recordChannelExchange(item.node, item.event, item.outgoing);
         }
         this.channelRows.sort((a, b) => {
           const atA = a.rowKind === "message" ? a.first_at : a.at;
@@ -832,7 +834,7 @@ export class RosterStore {
             if (nv.exchanges.length > 200) nv.exchanges.shift();
           }
           if (!nv || (!nv.history_hidden && nv.status !== "removed_retained")) {
-            this.recordChannelExchange(nodeName, ev);
+            this.recordChannelExchange(nodeName, ev, d.outgoing as OutgoingAttribution | undefined);
           }
           return true;
         }
@@ -885,7 +887,7 @@ export class RosterStore {
     }
   }
 
-  private recordChannelExchange(nodeName: string, ev: ExportEvent): void {
+  private recordChannelExchange(nodeName: string, ev: ExportEvent, outgoing?: OutgoingAttribution): void {
     const at = ev.source_at ?? ev.observed_at;
     let key = ev.message_id ? `msg:${ev.message_id}:${ev.reply_id ?? ""}` : `ev:${nodeName}:${ev.sequence}`;
     const stage: ChannelStage = {
@@ -912,6 +914,9 @@ export class RosterStore {
     }
     const existing = this.channelByKey.get(key);
     if (existing) {
+      if (outgoing && !existing.outgoing && existing.to === ev.to && existing.from === ev.from) {
+        existing.outgoing = outgoing;
+      }
       if (
         existing.stages.some(
           (s) => s.node === nodeName && s.sequence === ev.sequence && s.kind === ev.kind,
@@ -937,6 +942,7 @@ export class RosterStore {
       key,
       message_id: ev.message_id,
       recipientReceipt: receipt,
+      outgoing,
       reply_id: ev.reply_id,
       thread_id: ev.thread_id,
       from: ev.from,

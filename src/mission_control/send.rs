@@ -53,6 +53,105 @@ pub(super) fn text_fits(text: &str) -> bool {
 /// The fixed sender label. It is display only: the audit row is the attribution of record.
 pub(super) const SENDER: &str = "mission-control";
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DisplayAlias {
+    pub issuer: String,
+    pub subject: String,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DisplayActor {
+    pub key: String,
+    pub name: String,
+}
+
+pub(super) fn display_actor(
+    config: &super::Config,
+    state: &super::authority::State,
+    record: &super::authority::Record,
+) -> Option<DisplayActor> {
+    use sha2::{Digest as _, Sha256};
+    let (issuer, subject) = state.send_display_identity(record).ok().flatten()?;
+    let alias = config
+        .send_display_aliases
+        .iter()
+        .find(|alias| alias.issuer == issuer && alias.subject == subject)?;
+    let identity = serde_json::to_vec(&(&record.principal, issuer, subject)).ok()?;
+    Some(DisplayActor {
+        key: hex::encode(&Sha256::digest(identity)[..16]),
+        name: alias.name.clone(),
+    })
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SendAttribution {
+    pub actor: Option<DisplayActor>,
+    pub state_epoch: String,
+    pub incarnation: u64,
+}
+
+pub(super) fn projected_attribution(
+    state: &super::authority::State,
+    viewer: &super::authority::Record,
+    node: &str,
+    event: &crate::observe_export::ExportEvent,
+) -> Option<serde_json::Value> {
+    use rusqlite::OptionalExtension as _;
+    let id = event.message_id.as_deref()?;
+    let endpoint = event.to.as_deref()?;
+    let (_, target_node) = endpoint.rsplit_once('@')?;
+    let (sender, sender_node) = event.from.as_deref()?.rsplit_once('@')?;
+    if event.reply_id.is_some()
+        || !matches!(sender, SENDER | LEAF_PRINCIPAL)
+        || (node != target_node && node != sender_node)
+    {
+        return None;
+    }
+    let current = state.command_record(&viewer.record_id).ok()?;
+    if current.class != super::authority::Class::Browser
+        || current.policy_generation != viewer.policy_generation
+        || state.node_masked(node)
+        || state.node_masked(target_node)
+    {
+        return None;
+    }
+    let (principal, request, snapshot): (String, String, Option<String>) = state
+        .conn
+        .query_row(
+            "SELECT principal, request_id, send_display FROM audit
+         WHERE action='command_settle' AND verb='send' AND outcome='admitted'
+               AND message_id=?1 AND node=?2 AND endpoint=?3
+         ORDER BY sequence DESC LIMIT 1",
+            rusqlite::params![id, target_node, endpoint],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    let mine = principal == viewer.principal;
+    if !mine && !super::authority::allows_message_body(&current, Some(node)) {
+        return None;
+    }
+    let mut value = serde_json::json!({"mine": mine});
+    if let Some(snapshot) =
+        snapshot.and_then(|raw| serde_json::from_str::<SendAttribution>(&raw).ok())
+    {
+        if let Some(actor) = snapshot.actor {
+            value["actor"] = serde_json::to_value(actor).ok()?;
+        }
+        if mine {
+            value["request_id"] = serde_json::json!(request);
+            value["state_epoch"] = serde_json::json!(snapshot.state_epoch);
+            value["incarnation"] = serde_json::json!(snapshot.incarnation);
+        }
+    }
+    Some(value)
+}
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -309,6 +408,85 @@ mod tests {
 
     const ID: &str = "0199cecf-0123-7000-8000-000000000123";
     const EPOCH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+
+    #[test]
+    fn observed_send_attribution_is_exact_scoped_and_presentation_only() {
+        let mut config = super::super::tests::config("https://issuer.example");
+        config.allowlist = Some(vec!["alice@example.org".into(), "other@example.org".into()]);
+        config.send_display_aliases = vec![
+            DisplayAlias {
+                issuer: config.issuer.clone(),
+                subject: "alice-sub".into(),
+                name: "Ada".into(),
+            },
+            DisplayAlias {
+                issuer: config.issuer.clone(),
+                subject: "other-sub".into(),
+                name: "Ada".into(),
+            },
+        ];
+        config.validate().unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let authority = super::super::authority::Authority::open(
+            dir.path(),
+            config.authority_config(vec!["n1".into()]).unwrap(),
+        )
+        .unwrap();
+        let alice = authority
+            .login("alice@example.org", &config.issuer, "alice-sub", None)
+            .unwrap();
+        let other = authority
+            .login("other@example.org", &config.issuer, "other-sub", None)
+            .unwrap();
+        let machine = authority
+            .mint_machine(
+                &alice.record.principal,
+                "fixture",
+                vec![super::super::authority::Scope::Fleet],
+                None,
+                1,
+            )
+            .unwrap();
+        let state = authority.locked().unwrap();
+        let actor = display_actor(&config, &state, &alice.record).unwrap();
+        assert_ne!(
+            actor.key,
+            display_actor(&config, &state, &other.record).unwrap().key
+        );
+        let key = actor.key.clone();
+        let snapshot = serde_json::to_string(&SendAttribution {
+            actor: Some(actor),
+            state_epoch: EPOCH.into(),
+            incarnation: 4,
+        })
+        .unwrap();
+        state.conn.execute(
+            "INSERT INTO audit(at, action, principal, node, endpoint, verb, request_id, outcome, message_id, send_display)
+             VALUES (1, 'command_settle', ?1, 'n1', 's@n1', 'send', 'req', 'admitted', 'msg', ?2)",
+            rusqlite::params![alice.record.principal, snapshot],
+        ).unwrap();
+        let mut event: crate::observe_export::ExportEvent = serde_json::from_value(json!({
+            "sequence": 1, "observed_at": 1, "persisted_at": 1, "kind": "message_recorded",
+            "from": "mission-control@collector", "to": "s@n1", "message_id": "msg", "available": "not_recorded",
+        })).unwrap();
+        let mine = projected_attribution(&state, &alice.record, "n1", &event).unwrap();
+        assert_eq!(
+            mine,
+            json!({"mine": true, "actor": {"key": key, "name": "Ada"},
+            "request_id": "req", "state_epoch": EPOCH, "incarnation": 4})
+        );
+        let theirs = projected_attribution(&state, &other.record, "n1", &event).unwrap();
+        assert_eq!(
+            theirs,
+            json!({"mine": false, "actor": {"key": key, "name": "Ada"}})
+        );
+        assert!(projected_attribution(&state, &machine.record, "n1", &event).is_none());
+        assert!(projected_attribution(&state, &alice.record, "n2", &event).is_none());
+        event.to = Some("sibling@n1".into());
+        assert!(projected_attribution(&state, &alice.record, "n1", &event).is_none());
+    }
 
     fn endpoint(id: &str, harness: Harness) -> super::super::protocol::Endpoint {
         super::super::protocol::Endpoint {

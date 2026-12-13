@@ -2301,8 +2301,24 @@ impl Issuer {
                                 incarnation: send.target.incarnation,
                             },
                         );
-                        Ok((to, author))
+                        Ok((
+                            to,
+                            author,
+                            plane_a::display_actor(&issuer.config, &state, &record),
+                        ))
                     })
+            };
+            let (to, display) = match to {
+                Ok((address, author, actor)) => {
+                    let display = serde_json::to_string(&plane_a::SendAttribution {
+                        actor,
+                        state_epoch: send.target.state_epoch.clone(),
+                        incarnation: send.target.incarnation,
+                    })
+                    .ok();
+                    (Ok((address, author)), display)
+                }
+                Err(code) => (Err(code), None),
             };
             let outcome = match (to, issuer.commands.send.as_ref()) {
                 (Err(code), _) => SendOutcome::Refused(code),
@@ -2324,7 +2340,7 @@ impl Issuer {
                     }
                 }
             };
-            issuer.settle_send(row, request, key, outcome);
+            issuer.settle_send(row, request, key, outcome, display);
         });
     }
 
@@ -2334,6 +2350,7 @@ impl Issuer {
         request: StoredCommandRequest,
         key: String,
         outcome: SendOutcome,
+        display: Option<String>,
     ) {
         let Ok(mut state) = self.authority.locked() else {
             return;
@@ -2374,8 +2391,8 @@ impl Issuer {
             })
             || tx
                 .execute(
-                    "INSERT INTO audit(at, action, principal, record_id, node, endpoint, verb, request_id, executor_request_id, receipt_id, outcome, code, grant_name, message_id)
-                     VALUES (?1, 'command_settle', ?2, ?3, ?4, ?5, 'send', ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    "INSERT INTO audit(at, action, principal, record_id, node, endpoint, verb, request_id, executor_request_id, receipt_id, outcome, code, grant_name, message_id, send_display)
+                     VALUES (?1, 'command_settle', ?2, ?3, ?4, ?5, 'send', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     rusqlite::params![
                         now / 1_000,
                         row.principal,
@@ -2393,6 +2410,7 @@ impl Issuer {
                         code,
                         grant_name,
                         message.as_ref().and_then(|message| message["id"].as_str()),
+                        display,
                     ],
                 )
                 .is_err()

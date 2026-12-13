@@ -85,6 +85,10 @@ export interface SendState {
   stage: "preparing" | "committing" | "sent" | "refused" | "unknown";
   text: string;
   requestId: string;
+  conversation: string;
+  stateEpoch: string;
+  at: number;
+  seenMessageKeys: Set<string>;
   code?: string;
   messageId?: string;
   lookups: number;
@@ -195,8 +199,10 @@ export class Client {
   private readonly reconciled = new Set<string>();
   /** Browser sends by conversation key; their frames by correlation id and by request id. */
   readonly sends = new Map<string, SendState>();
+  readonly outgoing = new Map<string, SendState>();
+  sendDisplay?: string;
+  private sendScope?: string;
   private sendById = new Map<number, string>();
-  private sendByRequest = new Map<string, string>();
   readonly sessionActions = new Map<string, SessionActionState>();
   private maxClientMessageBytes = 16_384;
   /** The harness transcript page on screen (one at a time, read-only). */
@@ -418,9 +424,7 @@ export class Client {
     this.forgetExecutors();
     this.sessionActions.clear();
     // In-flight and settled sends go too; the typed draft is the tab's (model.ts forgetPlaces).
-    this.sends.clear();
-    this.sendById.clear();
-    this.sendByRequest.clear();
+    this.clearSends();
     this.emit("data");
   }
 
@@ -450,6 +454,7 @@ export class Client {
     this.inFlight = null;
     this.batch = null;
     this.bindings.clear();
+    this.clearSends();
     this.sessionActions.clear();
     this.harness = null;
     this.closeHarnessLive();
@@ -497,7 +502,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -548,8 +553,14 @@ export class Client {
           if (this.harnessLivePrincipal !== msg.actor.principal || !msg.capabilities.includes("harness_live_lane")) {
             this.closeHarnessLive();
           }
-          if (this.harnessLivePrincipal !== msg.actor.principal) this.sessionActions.clear();
+          if (this.harnessLivePrincipal !== msg.actor.principal) {
+            this.sessionActions.clear();
+            this.clearSends();
+          }
           this.harnessLivePrincipal = msg.actor.principal;
+          this.sendDisplay = msg.actor.send_alias;
+          if (!msg.capabilities.includes("send") || this.sendScope !== msg.actor.send_scope) this.clearSends();
+          this.sendScope = msg.actor.send_scope;
           adoptPrincipal(msg.actor.principal);
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
           this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
@@ -566,7 +577,9 @@ export class Client {
           this.authorityLost = null;
           if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) this.requestHistory();
           this.reconcile();
+          this.reconcileSends();
         }
+        if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") this.reconcileSends();
         this.emit(changed || msg.type === "hello" || msg.type === "snapshot" ? "data" : "status");
       } catch (err) {
         this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
@@ -953,9 +966,15 @@ export class Client {
     return null;
   }
 
+  sendState(conv: Conversation): SendState | undefined {
+    const state = this.sends.get(conv.key);
+    const activity = conv.entry.activity ?? conv.entry.descriptor.activity;
+    return state && state.stateEpoch === activity?.state_epoch ? state : undefined;
+  }
+
   /** One send through the current client's path: prepare, then commit as soon as the server binds it. */
   sendMessage(conv: Conversation, text: string): void {
-    if (this.sendBlocked(conv) !== null || sendBusy(this.sends.get(conv.key)?.stage)) return;
+    if (this.sendBlocked(conv) !== null || sendBusy(this.sendState(conv)?.stage)) return;
     const activity = this.store.nodes.get(conv.node)?.endpoints.find((e) => e.descriptor.id === conv.id)?.activity;
     if (!activity) return;
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -966,91 +985,111 @@ export class Client {
       target: { node: conv.node, endpoint: conv.id, state_epoch: activity.state_epoch, incarnation: activity.incarnation },
       params: { text },
     };
+    const state: SendState = {
+      stage: "preparing", text, requestId, conversation: conv.key,
+      stateEpoch: activity.state_epoch, at: frame.requested_at, lookups: 0,
+      seenMessageKeys: new Set(this.store.channelRows.flatMap((row) =>
+        row.rowKind === "message" && row.to === conv.id ? [row.key] : [])),
+    };
+    this.sends.set(conv.key, state);
     if (utf8ByteLength(JSON.stringify(frame)) > this.maxClientMessageBytes) {
-      this.sends.set(conv.key, { stage: "refused", code: "local_too_large", text, requestId, lookups: 0 });
+      this.setSend({ ...state, stage: "refused", code: "local_too_large" });
     } else {
-      this.sendById.set(id, conv.key);
-      this.sendByRequest.set(requestId, conv.key);
-      this.sends.set(conv.key, { stage: "preparing", text, requestId, lookups: 0 });
+      this.sendById.set(id, requestId);
+      this.setSend(state);
       this.send(frame);
     }
     this.emit("data");
   }
 
-  /** Prepared, receipt and error frames for this connection's sends. True when the message was one. */
-  private receiveSend(msg: ServerMessage): boolean {
-    if (msg.type === "prepared" && msg.re !== undefined && this.sendById.has(msg.re)) {
-      const key = this.sendById.get(msg.re)!;
-      this.sendById.delete(msg.re);
-      const state = this.sends.get(key);
-      if (!state || state.requestId !== msg.request_id) return true;
-      const [node, endpoint, generation] = JSON.parse(key) as [string, string, number];
-      const p = msg.presentation;
-      if (p.verb !== "send" || p.node !== node || p.endpoint !== endpoint || p.incarnation !== generation ||
-          p.params[0]?.value !== state.text) {
-        this.sendByRequest.delete(state.requestId);
-        this.sends.set(key, { ...state, stage: "refused", code: "local_mismatch" });
-      } else {
-        const commit = this.nextId++;
-        this.sendById.set(commit, key);
-        this.sends.set(key, { ...state, stage: "committing" });
-        this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
-      }
-      this.emit("data");
-      return true;
+  private setSend(state: SendState): void {
+    this.outgoing.set(state.requestId, state);
+    if (this.sends.get(state.conversation)?.requestId === state.requestId) {
+      this.sends.set(state.conversation, state);
     }
-    if (msg.type === "receipt") {
-      const key = this.sendByRequest.get(msg.request_id);
-      const state = key ? this.sends.get(key) : undefined;
-      if (!key || !state || state.requestId !== msg.request_id) return false;
-      if (msg.re !== undefined) this.sendById.delete(msg.re);
-      if (msg.outcome === "admitted") {
-        this.sendByRequest.delete(msg.request_id);
-        this.sends.set(key, { ...state, stage: "sent", messageId: msg.message?.id });
-      } else if (msg.outcome === "refused") {
-        this.sendByRequest.delete(msg.request_id);
-        this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
-      } else if (state.lookups >= 10) {
-        this.sends.set(key, { ...state, stage: "unknown" });
-      } else {
-        // In flight (or held): the settled receipt is pushed; a lookup covers a push this connection missed.
-        this.sends.set(key, { ...state, lookups: state.lookups + 1 });
-        const ws = this.ws;
-        window.setTimeout(() => {
-          if (this.ws !== ws || this.sends.get(key)?.requestId !== msg.request_id || this.sends.get(key)?.stage !== "committing") return;
-          const lookup = this.nextId++;
-          this.sendById.set(lookup, key);
-          this.send({ v: 1, type: "lookup", id: lookup, request_id: msg.request_id });
-        }, 2000);
-      }
-      this.emit("data");
-      return true;
-    }
-    if (msg.type === "error" && msg.re !== undefined && this.sendById.has(msg.re)) {
-      const key = this.sendById.get(msg.re)!;
-      this.sendById.delete(msg.re);
-      const state = this.sends.get(key);
-      if (state && sendBusy(state.stage)) {
-        this.sendByRequest.delete(state.requestId);
-        this.sends.set(key, { ...state, stage: "refused", code: msg.code });
-      }
-      this.emit("data");
-      return true;
-    }
-    return false;
   }
 
-  /**
-   * The connection ended. A committed send with no receipt is unknown and is never resent; one still
-   * preparing was never committed, so it was not sent.
-   */
+  private clearSends(): void {
+    this.sends.clear();
+    this.outgoing.clear();
+    this.sendById.clear();
+  }
+
+  private sendTargetCurrent(state: SendState): boolean {
+    const [node, endpoint, generation] = JSON.parse(state.conversation) as [string, string, number];
+    const view = this.store.nodes.get(node);
+    const activity = view?.endpoints.find((e) => e.descriptor.id === endpoint)?.activity;
+    return !view?.history_hidden && activity?.incarnation === generation && activity.state_epoch === state.stateEpoch;
+  }
+
+  private lookUpSend(requestId: string): void {
+    const id = this.nextId++;
+    this.sendById.set(id, requestId);
+    this.send({ v: 1, type: "lookup", id, request_id: requestId });
+  }
+
+  private reconcileSends(): void {
+    for (const state of this.outgoing.values()) {
+      if (state.stage === "unknown" && this.sendTargetCurrent(state)) this.lookUpSend(state.requestId);
+    }
+  }
+
+  /** Settles only the exact request on the authorized conversation. */
+  private receiveSend(msg: ServerMessage): boolean {
+    const correlated = "re" in msg && msg.re !== undefined ? this.sendById.get(msg.re) : undefined;
+    const requestId = msg.type === "receipt" ? msg.request_id : correlated;
+    const state = requestId === undefined ? undefined : this.outgoing.get(requestId);
+    if (!state || (correlated !== undefined && correlated !== state.requestId)) return false;
+    if (msg.type !== "prepared" && msg.type !== "receipt" && msg.type !== "error") return false;
+    if (msg.re !== undefined) this.sendById.delete(msg.re);
+    if (!this.sendTargetCurrent(state)) return true;
+
+    if (msg.type === "prepared") {
+      if (state.stage !== "preparing" || state.requestId !== msg.request_id) return true;
+      const [node, endpoint, generation] = JSON.parse(state.conversation) as [string, string, number];
+      const p = msg.presentation;
+      if (p.verb !== "send" || p.node !== node || p.endpoint !== endpoint || p.incarnation !== generation || p.state_epoch !== state.stateEpoch ||
+          p.params[0]?.value !== state.text) {
+        this.setSend({ ...state, stage: "refused", code: "local_mismatch" });
+      } else {
+        const commit = this.nextId++;
+        this.sendById.set(commit, state.requestId);
+        this.setSend({ ...state, stage: "committing" });
+        this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
+      }
+    } else if (msg.type === "receipt") {
+      if (state.stage !== "committing" && state.stage !== "unknown") return true;
+      const [, endpoint] = JSON.parse(state.conversation) as [string, string, number];
+      if (msg.outcome === "admitted" && msg.message?.id && msg.message.address === endpoint) {
+        this.setSend({ ...state, stage: "sent", messageId: msg.message.id });
+      } else if (msg.outcome === "refused") {
+        this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });
+      } else if (state.lookups >= 10) {
+        this.setSend({ ...state, stage: "unknown" });
+      } else {
+        this.setSend({ ...state, lookups: state.lookups + 1 });
+        const ws = this.ws;
+        window.setTimeout(() => {
+          const current = this.outgoing.get(state.requestId);
+          if (this.ws === ws && current && this.sendTargetCurrent(current) &&
+              (current.stage === "committing" || current.stage === "unknown")) this.lookUpSend(state.requestId);
+        }, 2000);
+      }
+    } else if (state.stage === "preparing") {
+      this.setSend({ ...state, stage: "refused", code: msg.code });
+    } else if (state.stage === "committing") {
+      this.setSend({ ...state, stage: "unknown" });
+    }
+    this.emit("data");
+    return true;
+  }
+
   private closeSends(): void {
-    for (const [key, s] of this.sends) {
-      if (s.stage === "committing") this.sends.set(key, { ...s, stage: "unknown" });
-      else if (s.stage === "preparing") this.sends.set(key, { ...s, stage: "refused", code: "local_connection_lost" });
+    for (const state of this.outgoing.values()) {
+      if (state.stage === "committing") this.setSend({ ...state, stage: "unknown" });
+      else if (state.stage === "preparing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });
     }
     this.sendById.clear();
-    this.sendByRequest.clear();
   }
 
   /** One fresh admission attempt after a lost grant; a second loss stops for a new sign-in. */

@@ -1391,6 +1391,16 @@ returning the current durable receipt. A WebSocket receipt-lane overflow
 closes with 4408, after which lookup can recover the durable receipt.
 
 
+## Mission Control outgoing attribution
+
+<Status id="mc.outgoing-send-attribution" />. Mission Control clients offering
+`send_attribution` can receive an optional `outgoing` field on an already
+authorized exchange or history item. The collector joins admitted sends by
+message ID and recipient. An approved display alias and opaque actor key come
+from the send admission audit. Only the sending principal receives the
+request ID and activity binding used to reconcile a local pending row.
+The field carries presentation metadata and confers no read or send grant.
+
 ## Planned direct owner-attested send
 
 The embedded Mission Control leaf can use `POST /fed/v2/messages/owner-attestation` on a

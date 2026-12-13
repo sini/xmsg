@@ -152,3 +152,7 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
 [data-transcript-pane] { overflow-anchor: none; }
 
 .mc-new-entries { position: sticky; top: 0; height: 0; z-index: 1; }
+
+.mc-outgoing { border-inline-start: 3px solid var(--accent); margin-inline-start: min(2rem, 6%); }
+.mc-outgoing[data-outgoing-actor] { border-inline-start-color: hsl(var(--mc-actor-hue) 50% 50%); }
+.mc-outgoing > strong { font-size: 0.88rem; }

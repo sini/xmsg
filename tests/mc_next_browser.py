@@ -260,6 +260,9 @@ class Fixture:
         # Browser send: whether the hello grants `send`, and how a send is answered: admit, hold (the
         # settled receipt waits for release()), refuse:<code>, prepare-error:<code>, tamper.
         self.send_cap = True
+        self.send_attribution = False
+        self.send_scope = "1" * 32
+        self.send_lookup_admitted = False
         self.send_mode = "admit"
         self.send_requests = set()
         self.transcript_events = None
@@ -388,11 +391,12 @@ class Fixture:
         self.push({"kind": "node_status", "node": WS1, "status": "healthy", "delivery": "live",
                    "history_hidden": False, "last_source_at": NOW_MS + self.rev * 1000})
 
-    def observe_send(self, mid, text, seq=960):
+    def observe_send(self, mid, text, seq=960, outgoing=None):
         """The sent message as Mission Control observes it: an exchange on the lead's node."""
         BODIES[mid] = text
         self.push({"kind": "exchange", "node": WS1,
-                   "event": event(seq, NOW + seq, "message_recorded", SENDER, LEAD, mid, "not_recorded")})
+                   "event": event(seq, NOW + seq, "message_recorded", SENDER, LEAD, mid, "retained_at_capture"),
+                   **({"outgoing": outgoing} if outgoing is not None else {})})
 
     def reply_send(self, conn, msg):
         """A browser send, answered as the server answers it: prepared, then the commit's in-flight
@@ -433,9 +437,12 @@ class Fixture:
             caps = (["harness_live"] if self.harness_live else []) if offered == ["harness_live"] else self.caps()
             if "harness_live_timestamps" not in (offered or []):
                 caps = [cap for cap in caps if cap != "harness_live_timestamps"]
+            if self.send_attribution and "send_attribution" in (offered or []):
+                caps.append("send_attribution")
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": caps,
-                "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser"},
+                "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser",
+                    **({"send_alias": "Ada", "send_scope": self.send_scope} if self.send_attribution else {})},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
                            "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": 15000}}))
@@ -645,7 +652,12 @@ class Fixture:
             else:
                 ws_send_text(conn, json.dumps({**receipt, "outcome": "admitted"}))
         elif t == "lookup":
-            if self.lookup_outcome == "error":
+            if self.send_lookup_admitted and msg["request_id"] in self.send_requests:
+                rid = msg["request_id"]
+                ws_send_text(conn, json.dumps({"v": 1, "type": "receipt", "re": msg["id"], "request_id": rid,
+                    "receipt_id": "receipt_" + rid, "at": NOW_MS + 500, "lookup": True,
+                    "outcome": "admitted", "message": {"id": SENT_MID, "address": LEAD}}))
+            elif self.lookup_outcome == "error":
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": "not_found", "fatal": False}))
             else:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "receipt", "re": msg["id"], "request_id": msg["request_id"],
@@ -2551,6 +2563,7 @@ def cell_send_receipt(run):
         expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
         expect(send_state(page)).to_have_attribute("data-message-id", SENT_MID)
         expect(send_state(page)).to_contain_text(f"Sent: receipt for message {SENT_MID}")
+        expect(page.locator("[data-outgoing-send=sent]")).to_contain_text(text)
         expect(draft).to_have_value("")
         assert not page.errors, page.errors
     finally:
@@ -2605,6 +2618,7 @@ def cell_send_drop_unknown(run):
         ws_send_close(run.fx.conns[-1], 1011, "server restart")
         expect(send_state(page)).to_have_attribute("data-send-state", "unknown", timeout=5000)
         expect(send_state(page)).to_contain_text("Outcome unknown")
+        expect(page.locator("[data-outgoing-send=unknown]")).to_contain_text("Synthetic send lost with its connection.")
         page.wait_for_function("() => document.querySelectorAll('.mc-session').length > 0", timeout=8000)
         page.wait_for_timeout(2500)
         assert len(frames_of(run.fx, "hello")) == 2, "the client did not reconnect"
@@ -2705,6 +2719,7 @@ def cell_send_revoke(run):
         page.evaluate("h => { window.location.hash = h; }", conv_hash(WS1, LEAD))
         expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible(timeout=8000)
         expect(send_state(page)).to_have_count(0)
+        expect(page.locator("[data-outgoing-send]")).to_have_count(0)
         expect(page.locator("[data-draft]")).to_have_value("Synthetic draft sent as the grant is revoked.")
         run.fx.release()
         page.wait_for_timeout(600)
@@ -2716,24 +2731,100 @@ def cell_send_revoke(run):
         context.close()
 
 
-def cell_send_no_echo(run):
-    """A sent message is not shown in the conversation until Mission Control observes it; then it appears once."""
-    context, page = open_lead(run)
+def cell_send_timeline(run):
+    """A phone displays pending text, then reconciles an early observation on the exact receipt."""
+    run.fx.send_mode = "hold"
+    run.fx.send_attribution = True
+    context = run.browser.new_context(viewport={"width": 390, "height": 844})
+    page = context.new_page()
+    page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
     try:
-        text = "Synthetic sent message, shown only once observed."
+        text = "Synthetic message shown while sending."
         type_draft(page, text)
         page.locator("[data-send]").click()
-        expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
-        page.wait_for_timeout(800)
-        assert text not in stream_text(page), "the sent message was echoed before it was observed"
-        expect(page.locator(f"[data-item='msg:{SENT_MID}:']")).to_have_count(0)
-        assert "elivered" not in send_state(page).inner_text()
-        run.fx.observe_send(SENT_MID, text)
-        expect(page.locator(".mc-text").filter(has_text=text)).to_have_count(1, timeout=8000)
-        expect(page.locator(f"[data-item='msg:{SENT_MID}:']")).to_have_count(1)
-        assert stream_text(page).count(text) == 1
+        outgoing = page.locator("[data-outgoing-send]")
+        expect(outgoing).to_contain_text("Sending")
+        expect(outgoing).to_contain_text("You · Ada")
+        expect(outgoing.get_by_text(text, exact=True)).to_be_in_viewport()
+        request = frames_of(run.fx, "prepare")[-1]["request_id"]
+        actor = {"mine": True, "actor": {"key": "1" * 32, "name": "Ada"},
+                 "request_id": request, "state_epoch": "e1", "incarnation": 1}
+        run.fx.observe_send(SENT_MID, text, outgoing=actor)
+        run.fx.append_message("m-mc-order-marker", "Synthetic wire ordering marker")
+        expect(page.locator("[data-item='msg:m-mc-order-marker:']")).to_be_attached()
+        observed = page.locator(f"[data-item='msg:{SENT_MID}:']")
+        expect(outgoing).to_contain_text("Sending")
+        expect(observed).to_have_count(0)
+        run.fx.release()
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent")
+        expect(page.locator("[data-stream]").get_by_text(text, exact=True)).to_have_count(1)
+        expect(observed).to_contain_text("You · Ada")
+        expect(observed).to_have_count(1)
+        expect(outgoing).to_have_count(0)
+        _assert_no_horizontal_scroll(page)
     finally:
         context.close()
+
+
+def cell_send_reconnect_lookup(run):
+    """A dropped receipt is looked up without resending or trusting a later unknown result."""
+    run.fx.send_mode = "hold"
+    run.fx.send_attribution = True
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        text = "Synthetic send with a dropped receipt"
+        type_draft(page, text)
+        page.locator("[data-send]").click()
+        pending = page.locator("[data-outgoing-send]")
+        expect(pending).to_contain_text("Sending")
+        expect(send_state(page)).to_have_attribute("data-send-state", "committing")
+        rid = frames_of(run.fx, "prepare")[-1]["request_id"]
+        run.fx.held = []
+        run.fx.send_lookup_admitted = True
+        ws_send_close(run.fx.conns[-1], 1011, "server restart")
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=8000)
+        assert any(f["request_id"] == rid for f in frames_of(run.fx, "lookup"))
+        assert len(frames_of(run.fx, "prepare")) == len(frames_of(run.fx, "commit")) == 1
+        run.fx.send({"v": 1, "type": "receipt", "request_id": rid, "receipt_id": "receipt_" + rid,
+                     "at": NOW_MS + 600, "outcome": "effect_unknown"})
+        run.fx.observe_send(SENT_MID, text)
+        expect(page.locator("[data-stream]").get_by_text(text, exact=True)).to_have_count(1)
+        expect(pending).to_have_count(0)
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent")
+    finally:
+        context.close()
+
+
+def cell_send_attribution_history(run):
+    """Approved names survive a reload and two authors with the same name stay distinct."""
+    run.fx.send_attribution = True
+    for index, (mid, actor) in enumerate((
+        ("m-mc-own", {"mine": True, "actor": {"key": "1" * 32, "name": "Ada"}}),
+        ("m-mc-other", {"mine": False, "actor": {"key": "2" * 32, "name": "Ada"}}),
+        ("m-mc-legacy", None),
+    )):
+        BODIES[mid] = f"Synthetic historical MC send {index}"
+        run.fx.extra_history.append({"kind": "exchange", "node": WS1,
+            "event": event(960 + index, NOW + index, "message_recorded", SENDER, LEAD, mid, "retained_at_capture"),
+            **({"outgoing": actor} if actor else {})})
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        labels = {
+            "m-mc-own": ("You · Ada", "1" * 32),
+            "m-mc-other": ("Ada", "2" * 32),
+            "m-mc-legacy": ("via Mission Control", None),
+        }
+        for reload in (False, True):
+            if reload:
+                page.reload(wait_until="domcontentloaded")
+            for mid, (name, actor) in labels.items():
+                row = page.locator(f"[data-item='msg:{mid}:']")
+                expect(row.get_by_text(name, exact=True)).to_have_count(1)
+                assert row.get_attribute("data-outgoing-actor") == actor
+    finally:
+        context.close()
+        for mid in ("m-mc-own", "m-mc-other", "m-mc-legacy"):
+            BODIES.pop(mid, None)
 
 
 def iso_at(sec):
@@ -3456,7 +3547,9 @@ CELLS = {
     "send-no-capability": cell_send_no_capability,
     "send-unavailable": cell_send_unavailable,
     "send-revoke": cell_send_revoke,
-    "send-no-echo": cell_send_no_echo,
+    "send-timeline": cell_send_timeline,
+    "send-attribution-history": cell_send_attribution_history,
+    "send-reconnect-lookup": cell_send_reconnect_lookup,
     "flag-binding-echo": cell_flag_binding_echo,
     "flag-epoch-replaced": cell_flag_epoch_replaced,
     "flag-no-summary": cell_flag_no_summary,
@@ -3708,24 +3801,24 @@ MUTANTS = [
     ("unknown-allows-retry", "flag-drop-unknown", "client.ts",
      ' || state === "admitted" || state === "effect_unknown";', ' || state === "admitted";'),
     ("no-reconcile", "flag-drop-unknown", "client.ts",
-     "          this.reconcile();\n        }", "        }"),
+     "          this.reconcile();\n          this.reconcileSends();", "          this.reconcileSends();"),
     ("refused-as-unknown", "flag-outcomes", "client.ts",
      '      } else if (msg.outcome === "refused") {\n        this.decideByRequest.delete(msg.request_id);',
      '      } else if (msg.outcome === "refused_never") {\n        this.decideByRequest.delete(msg.request_id);'),
     # slice 3: send from the conversation
     ("send-prepared-as-sent", "send-receipt", "client.ts",
-     '        this.sends.set(key, { ...state, stage: "committing" });\n'
+     '        this.setSend({ ...state, stage: "committing" });\n'
      '        this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
-     '        this.sends.set(key, { ...state, stage: "sent" });\n'),
+     '        this.setSend({ ...state, stage: "sent" });\n'),
     ("send-refused-as-unknown", "send-refused", "client.ts",
-     '      } else if (msg.outcome === "refused") {\n        this.sendByRequest.delete(msg.request_id);',
-     '      } else if (msg.outcome === "refused_never") {\n        this.sendByRequest.delete(msg.request_id);'),
+     '      } else if (msg.outcome === "refused") {\n        this.setSend({ ...state, stage: "refused"',
+     '      } else if (msg.outcome === "refused_never") {\n        this.setSend({ ...state, stage: "refused"'),
     ("send-clear-on-submit", "send-refused-keeps-draft", "app.tsx",
      "    if (text) this.props.client.sendMessage(this.props.conv, text);",
      '    if (text) { this.props.client.sendMessage(this.props.conv, text); this.box!.value = ""; this.props.place.draft = ""; }'),
     ("send-drop-as-not-sent", "send-drop-unknown", "client.ts",
-     '      if (s.stage === "committing") this.sends.set(key, { ...s, stage: "unknown" });',
-     '      if (s.stage === "committing") this.sends.set(key, { ...s, stage: "refused", code: "local_connection_lost" });'),
+     '      if (state.stage === "committing") this.setSend({ ...state, stage: "unknown" });',
+     '      if (state.stage === "committing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });'),
     ("send-clear-any-draft", "send-draft-survives", "app.tsx",
      '    if (state?.stage !== "sent" || state.cleared) return;\n    state.cleared = true;\n'
      '    // Cleared only when the draft is still exactly what was sent; anything typed since stays.\n'
@@ -3737,18 +3830,29 @@ MUTANTS = [
     ("send-unavailable-generic", "send-unavailable", "app.tsx",
      "  unavailable: `${UNAVAILABLE} right now; try again shortly`,\n", ""),
     ("send-revoke-keeps-send", "send-revoke", "client.ts",
-     '    this.sends.clear();\n    this.sendById.clear();\n    this.sendByRequest.clear();\n    this.emit("data");',
+     '    this.clearSends();\n    this.emit("data");',
      '    this.emit("data");'),
     ("send-revoke-drops-draft", "send-revoke", "app.tsx",
      "        forgetPlaces(true);", "        forgetPlaces();"),
-    ('send-optimistic-echo', 'send-no-echo', 'app.tsx', '  const untimed = items.findIndex(', '  const echo = client.sends.get(conv.key);\n  if (echo?.stage === "sent") items.push({ kind: "section", scope: "bound", key: "echo", label: echo.text });\n  const untimed = items.findIndex('),
+    ("send-outgoing-hidden", "send-timeline", "app.tsx",
+     "outgoing.filter((send) => !observed.has(send))", "outgoing.filter((send) => false)"),
+    ("send-outgoing-duplicate", "send-timeline", "app.tsx",
+     "outgoing.filter((send) => !observed.has(send))", "outgoing"),
+    ("send-early-observation-duplicates", "send-timeline", "app.tsx",
+     "if (pending && !pending.messageId && sendBusy(pending.stage)) return [];",
+     "if (false) return [];"),
+    ("send-actor-key-by-name", "send-attribution-history", "app.tsx",
+     "data-outgoing-actor={actor?.key}", "data-outgoing-actor={actor?.name}"),
+    ("send-skip-reconnect-lookup", "send-reconnect-lookup", "client.ts",
+     'if (state.stage === "unknown" && this.sendTargetCurrent(state)) this.lookUpSend(state.requestId);',
+     'if (false) this.lookUpSend(state.requestId);'),
     ("filter-meta-on-by-default", "stream-filter-defaults", "model.ts",
      "  xmsgMeta: false,", "  xmsgMeta: true,"),
     ('filter-tx-ignored', 'stream-filter-kinds', 'app.tsx', 'showHarness && filters[transcriptFilterKey(ev)]', 'showHarness'),
     ("filter-xmsg-ignored", "stream-filter-kinds", "app.tsx",
      "    const want = row.reply_id !== undefined ? filters.xmsgReply : filters.xmsgSend;", "    const want = true;"),
     ("timeline-follow-dom-bottom", "merged-follow-untimed-tail", "app.tsx",
-     'if (!row || row === row.parentElement?.lastElementChild) return limit;', 'return limit;'),
+     'if (!row || !outgoingText && row === row.parentElement?.lastElementChild) return limit;', 'return limit;'),
     ("timeline-jump-dom-bottom", "merged-follow-untimed-tail", "app.tsx",
      "this.followKey = this.state.newEntry;", "this.followKey = null;"),
     ('timeline-sort-by-lane', 'merged-timeline', 'app.tsx', 'compareDisplay(displayKey(a), displayKey(b)));', 'a.kind.localeCompare(b.kind) || compareDisplay(displayKey(a), displayKey(b)));'),

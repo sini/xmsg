@@ -304,7 +304,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -844,6 +844,35 @@ function decodeHarnessPage(raw: unknown): HarnessPage {
   };
 }
 
+export interface OutgoingAttribution {
+  mine: boolean;
+  actor?: { key: string; name: string };
+  request_id?: string;
+  state_epoch?: string;
+  incarnation?: number;
+}
+
+function decodeOutgoing(value: unknown): OutgoingAttribution | undefined {
+  if (value === undefined) return undefined;
+  const raw = asObject(value, "outgoing", new Set(["mine", "actor", "request_id", "state_epoch", "incarnation"]));
+  const mine = asBool(raw.mine, "outgoing.mine");
+  const outgoing: OutgoingAttribution = { mine };
+  if (raw.actor !== undefined) {
+    const actor = asObject(raw.actor, "outgoing.actor", new Set(["key", "name"]));
+    const key = asString(actor.key, "outgoing.actor.key");
+    const name = asString(actor.name, "outgoing.actor.name");
+    if (!/^[0-9a-f]{32}$/.test(key) || !name || utf8ByteLength(name) > 128) throw new DecodeError("invalid outgoing actor");
+    outgoing.actor = { key, name };
+  }
+  if (raw.request_id !== undefined || raw.state_epoch !== undefined || raw.incarnation !== undefined) {
+    if (!mine) throw new DecodeError("outgoing request binding is private");
+    outgoing.request_id = asString(raw.request_id, "outgoing.request_id");
+    outgoing.state_epoch = asString(raw.state_epoch, "outgoing.state_epoch");
+    outgoing.incarnation = asInt(raw.incarnation, "outgoing.incarnation", 1);
+  }
+  return outgoing;
+}
+
 export type ServerMessage =
   | {
       v: 1;
@@ -854,7 +883,7 @@ export type ServerMessage =
       pane_view_node?: string;
       pane_view_nodes?: string[];
       connection: string;
-      actor: { principal: string; display: string; class: string };
+      actor: { principal: string; display: string; class: string; send_alias?: string; send_scope?: string };
       lease_expires_at: number;
       server_at: number;
       limits: {
@@ -916,7 +945,7 @@ export type ServerMessage =
       v: 1;
       type: "history_page";
       re: number;
-      items: { kind: "exchange"; node: string; event: ExportEvent }[];
+      items: { kind: "exchange"; node: string; event: ExportEvent; outgoing?: OutgoingAttribution }[];
       before?: string;
       retained_from?: number;
       truncated: boolean;
@@ -1150,10 +1179,10 @@ function decodeDelta(v: unknown): Record<string, unknown> {
     }
     case "exchange":
     case "activity_changed": {
-      asObject(d, `delta.${kind}`, new Set(["kind", "node", "event"]));
+      asObject(d, `delta.${kind}`, new Set(kind === "exchange" ? ["kind", "node", "event", "outgoing"] : ["kind", "node", "event"]));
       asString(d.node, "delta.node");
       decodeExportEvent(d.event);
-      return d;
+      return { ...d, outgoing: decodeOutgoing(d.outgoing) };
     }
     case "source_gap": {
       asObject(d, "delta.source_gap", new Set(["kind", "node", "gap"]));
@@ -1477,7 +1506,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
   switch (type) {
     case "hello": {
       asObject(o, "hello", new Set(["v", "type", "re", "protocol", "capabilities", "pane_view_node", "pane_view_nodes", "connection", "actor", "lease_expires_at", "server_at", "limits"]));
-      const actor = asObject(o.actor, "hello.actor", new Set(["principal", "display", "class"]));
+      const actor = asObject(o.actor, "hello.actor", new Set(["principal", "display", "class", "send_alias", "send_scope"]));
       const limits = asObject(
         o.limits,
         "hello.limits",
@@ -1499,6 +1528,8 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
           principal: asString(actor.principal, "actor.principal"),
           display: asString(actor.display, "actor.display"),
           class: asString(actor.class, "actor.class"),
+          send_alias: actor.send_alias === undefined ? undefined : asString(actor.send_alias, "actor.send_alias"),
+          send_scope: actor.send_scope === undefined ? undefined : asString(actor.send_scope, "actor.send_scope"),
         },
         lease_expires_at: asInt(o.lease_expires_at, "hello.lease_expires_at", 0),
         server_at: asInt(o.server_at, "hello.server_at", 0),
@@ -1766,12 +1797,13 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
     case "history_page": {
       asObject(o, "history_page", new Set(["v", "type", "re", "items", "before", "retained_from", "truncated"]));
       const items = asArray(o.items, "history_page.items").map((raw) => {
-        const item = asObject(raw, "history_page.items[]", new Set(["kind", "node", "event"]));
+        const item = asObject(raw, "history_page.items[]", new Set(["kind", "node", "event", "outgoing"]));
         if (item.kind !== "exchange") throw new DecodeError(`history_page.items[].kind invalid: ${String(item.kind)}`);
         return {
           kind: "exchange" as const,
           node: asString(item.node, "history_page.items[].node"),
           event: decodeExportEvent(item.event),
+          outgoing: decodeOutgoing(item.outgoing),
         };
       });
       return {

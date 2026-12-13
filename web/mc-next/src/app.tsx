@@ -228,6 +228,7 @@ type FoldRowEntry = { row: ChannelMessageRow; text: Extract<RowText, { kind: "no
 
 type Item =
   | { kind: "msg"; scope: Scope; row: ChannelMessageRow; text: RowText }
+  | { kind: "outgoing"; scope: "bound"; key: string; order: DisplayKey; send: SendState; alias?: string }
   | { kind: "fold"; scope: Scope; key: string; rows: FoldRowEntry[] }
   | { kind: "section"; scope: Scope; key: string; label: string }
   | { kind: "tx"; scope: "bound"; key: string; ev: HarnessEvent | HarnessLiveDisplay; order: DisplayKey };
@@ -244,7 +245,7 @@ function compareDisplay(a: DisplayKey, b: DisplayKey): number {
 }
 
 function displayKey(item: Exclude<Item, { kind: "section" }>): DisplayKey {
-  if (item.kind === "tx") return item.order;
+  if (item.kind === "tx" || item.kind === "outgoing") return item.order;
   const row = item.kind === "msg" ? item.row : item.rows[0].row;
   let earliest: DisplayKey | undefined;
   for (const stage of row.stages) {
@@ -296,8 +297,9 @@ function signature(items: Item[], names: string): string {
   return names + "\n" + items.map((it) => it.kind === "fold"
     ? `${it.key}:${it.rows.map((r) => (r.text.kind === "none" ? r.text.why : "pending")).join(",")}`
     : it.kind === "section" ? `${it.key}:${it.label}`
+    : it.kind === "outgoing" ? `${it.key}:${it.send.stage}:${it.send.code ?? ""}`
     : it.kind === "tx" ? `${it.key}:${it.ev.kind}`
-    : `${it.row.key}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
+    : `${it.row.key}:${it.row.outgoing?.actor?.key ?? ""}:${it.row.outgoing?.actor?.name ?? ""}:${it.row.outgoing?.mine ?? ""}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
 }
 
 interface ListProps {
@@ -407,16 +409,25 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
   componentDidUpdate(previous: ListProps, _s: unknown, anchor: { row: string; offset: number; fallbacks: string[] } | null): void {
     const key = (item: Item) => item.kind === "msg" ? item.row.key : item.key;
     let arrival: string | null = null;
+    let submitted: string | null = null;
     if (previous.sig !== this.props.sig) {
       const oldKeys = new Set(previous.items.map(key));
       for (const item of this.props.items) {
-        if (!oldKeys.has(key(item)) && (
+        if (oldKeys.has(key(item))) continue;
+        if (item.kind === "outgoing") submitted = item.key;
+        if (
+          item.kind === "outgoing" ||
           item.kind === "tx" && item.order[3] > 0 && this.props.live ||
           item.kind === "msg" && item.scope === "bound"
-        )) arrival = key(item);
+        ) arrival = key(item);
       }
     }
-    if (this.restoring) this.restore();
+    if (submitted) {
+      this.restoring = false;
+      this.pinAnchor = false;
+      this.followKey = submitted;
+      this.scrollToAnchor(null);
+    } else if (this.restoring) this.restore();
     else if (anchor) {
       if (this.box && !this.box.querySelector(`[data-item="${CSS.escape(anchor.row)}"]`)) {
         const fb = anchor.fallbacks.find((row) => this.box!.querySelector(`[data-item="${CSS.escape(row)}"]`));
@@ -428,7 +439,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
       if (arrival) this.followKey = arrival;
       this.scrollToAnchor(null);
     }
-    if (arrival && anchor && arrival !== this.state.newEntry) this.setState({ newEntry: arrival });
+    if (!submitted && arrival && anchor && arrival !== this.state.newEntry) this.setState({ newEntry: arrival });
     this.previousTop = this.box?.scrollTop ?? 0;
     this.observePending();
   }
@@ -436,8 +447,10 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
   private followTop(box: HTMLElement): number {
     const limit = box.scrollHeight - box.clientHeight;
     const row = this.followKey && box.querySelector<HTMLElement>(`[data-item="${CSS.escape(this.followKey)}"]`);
-    if (!row || row === row.parentElement?.lastElementChild) return limit;
-    return Math.max(0, Math.min(limit, box.scrollTop + row.getBoundingClientRect().bottom - box.getBoundingClientRect().bottom));
+    const outgoingText = row && row.hasAttribute("data-outgoing-send") ? row.querySelector(".mc-text") : null;
+    if (!row || !outgoingText && row === row.parentElement?.lastElementChild) return limit;
+    const bottom = (outgoingText ?? row).getBoundingClientRect().bottom;
+    return Math.max(0, Math.min(limit, box.scrollTop + bottom - box.getBoundingClientRect().bottom));
   }
 
   /** The first row whose bottom is in view, or null when the reader is at the bottom. */
@@ -567,11 +580,24 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
               ? <li key={it.key} class={`mc-section mc-section-${it.scope}`} data-item={it.key} data-section={it.scope}>{it.label}</li>
               : it.kind === "tx"
                 ? transcriptEvent(it.ev, it.order[3], it.key)
-                : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
+                : it.kind === "outgoing"
+                  ? <li key={it.key} data-item={it.key} data-outgoing-send={it.send.stage} data-lane="xmsg" class="mc-msg mc-outgoing">
+                      <strong>{it.alias ? `You · ${it.alias}` : "You · Mission Control"}</strong>
+                      <p class="mc-text">{it.send.text}</p>
+                      <p role="status">{sendBusy(it.send.stage) ? "Sending"
+                        : it.send.stage === "sent" ? "Sent"
+                        : it.send.stage === "unknown" ? "Outcome unknown"
+                        : `Refused · ${sendText(it.send)}`}</p>
+                    </li>
+                  : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
         </ol>
       </div>
     );
   }
+}
+
+function missionControlSender(row: ChannelMessageRow): boolean {
+  return row.reply_id === undefined && /^(?:svc:)?mission-control@/.test(row.from ?? "");
 }
 
 function MessageRow({ scope, row, text, names, serverNow, onWant }: {
@@ -581,13 +607,20 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
   const at = row.first_at * 1000;
   const from = names(row.from);
   const to = names(row.to);
+  const actor = row.outgoing?.actor;
+  const isOutgoing = !!row.outgoing || missionControlSender(row);
+  const label = row.outgoing?.mine
+    ? (actor ? `You · ${actor.name}` : "You · Mission Control")
+    : actor?.name ?? "via Mission Control";
+  const hue = actor ? Number.parseInt(actor.key.slice(0, 8), 16) % 360 : undefined;
   return (
-    <li class={`mc-msg${row.reply_id !== undefined ? " mc-reply" : ""}${text.kind === "pending" ? " mc-pending" : ""}`}
+    <li class={`mc-msg${isOutgoing ? " mc-outgoing" : ""}${row.reply_id !== undefined ? " mc-reply" : ""}${text.kind === "pending" ? " mc-pending" : ""}`}
+      data-outgoing-actor={actor?.key} style={hue === undefined ? undefined : { "--mc-actor-hue": hue }}
       data-item={row.key} data-lane="xmsg" data-scope={scope} data-pending={text.kind === "pending" ? "" : undefined}
       aria-busy={text.kind === "pending" ? "true" : undefined}>
       <div class="mc-msg-head">
         <span class="mc-tag">{scope === "history" ? "xmsg · address history" : "xmsg"}</span>
-        <span class="mc-who" title={from.title}>{from.text}</span>
+        <span class="mc-who" title={from.title}>{isOutgoing ? label : from.text}</span>
         <span class="mc-arrow" aria-hidden="true">→</span>
         <span class="mc-who" title={to.title}>{to.text}</span>
         {row.reply_id !== undefined ? <span class="mc-tag">reply</span> : null}
@@ -714,7 +747,7 @@ function sendText(s: SendState): string {
   switch (s.stage) {
     case "preparing": return "Sending: preparing; nothing is committed yet.";
     case "committing": return "Sending: committed, waiting for the receipt. Not settled.";
-    case "sent": return `Sent: receipt for message ${s.messageId ?? "(no id reported)"}. It appears in this conversation when Mission Control observes it.`;
+    case "sent": return `Sent: receipt for message ${s.messageId ?? "(no id reported)"}.`;
     case "refused": return s.code && SEND_NOT_SENT[s.code]
       ? `Not sent: ${SEND_NOT_SENT[s.code]}. The draft is kept.`
       : `Not sent: ${SEND_REFUSALS[s.code ?? ""] ?? "Mission Control refused this send; try again or send from a terminal"}. The draft is kept.`;
@@ -726,7 +759,7 @@ function sendText(s: SendState): string {
 function SendBar({ client, conv, place, box }: { client: Client; conv: Conversation; place: Place; box: () => HTMLTextAreaElement | null }) {
   const [, setV] = useState(0);
   useEffect(() => client.on((c) => { if (c === "data") setV((v) => v + 1); }), [client]);
-  const state = client.sends.get(conv.key);
+  const state = client.sendState(conv);
   useEffect(() => {
     if (state?.stage !== "sent" || state.cleared) return;
     state.cleared = true;
@@ -1033,13 +1066,37 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   if (!folds) FOLDS.set(conv.key, folds = new Map());
 
   const access: Access = { viewer: client.viewer, body: client.has("message_body"), transcript: client.has("transcript") };
-  const rows = rowsFor(store, conv.id);
-  const texts = rows.map((r) => rowText(store, r, access, conv.id));
+  const activity = conv.entry.activity ?? conv.entry.descriptor.activity;
+  const visible = !client.authorityLost && !store.nodes.get(conv.node)?.history_hidden && client.has("send");
+  const outgoing = visible ? [...client.outgoing.values()].filter((send) =>
+    send.conversation === conv.key && send.stateEpoch === activity?.state_epoch) : [];
+  const activeSend = outgoing.find((send) => sendBusy(send.stage));
+  const admitted = new Map(outgoing.flatMap((send) => send.messageId ? [[send.messageId, send] as const] : []));
+  const observed = new Set<SendState>();
+  const localTexts = new Map<string, string>();
+  const rows = rowsFor(store, conv.id).flatMap((row) => {
+    if (row.reply_id !== undefined || row.to !== conv.id || !missionControlSender(row)) return [row];
+    const attribution = row.outgoing;
+    const pending = attribution?.mine && attribution.state_epoch === activity?.state_epoch &&
+      attribution.incarnation === conv.generation && outgoing.find((send) => send.requestId === attribution.request_id);
+    if (pending && !pending.messageId && sendBusy(pending.stage)) return [];
+    // Before the receipt, a new unlabelled service row may be the same send.
+    if (!attribution && activeSend && !activeSend.seenMessageKeys.has(row.key) &&
+        client.bindings.get(row.key)?.get(conv.id) === conv.generation) return [];
+    const send = row.message_id ? admitted.get(row.message_id) : undefined;
+    if (!send) return [row];
+    observed.add(send);
+    localTexts.set(row.key, send.text);
+    return [{ ...row, outgoing: { ...attribution, mine: true } }];
+  });
+  const texts = rows.map((row): RowText => {
+    const text = localTexts.get(row.key);
+    return text !== undefined ? { kind: "text", text, truncated: false } : rowText(store, row, access, conv.id);
+  });
   const { bound, history } = partition(rows, conv, client.bindings);
   const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
 
   const preferred = harnessTarget(client, conv);
-  const activity = conv.entry.activity ?? conv.entry.descriptor.activity;
   const binding = JSON.stringify([conv.key, activity?.state_epoch]);
   const live = client.harnessLive?.binding === binding ? client.harnessLive : null;
   const target = live?.state === "unsupported" ? harnessTarget(client, conv, false) : preferred;
@@ -1104,7 +1161,10 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   }
   const hasThinking = txSource.some(({ ev }) => transcriptFilterKey(ev) === "txThinking");
   const items: Item[] = [
-    ...(showXmsg ? readingItems(history, history.map((r) => textOf.get(r.key)!), "history", filters) : []),
+    ...(showXmsg && filters.xmsgSend ? outgoing.filter((send) => !observed.has(send)).map((send): Item => {
+      const key = `send:${send.requestId}`;
+      return { kind: "outgoing", scope: "bound", key, send, alias: client.sendDisplay, order: [send.at, conv.node, "xmsg", 0, key] };
+    }) : []),    ...(showXmsg ? readingItems(history, history.map((r) => textOf.get(r.key)!), "history", filters) : []),
     ...(showXmsg ? readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters) : []),
     ...txSource.filter(({ ev }) => showHarness && filters[transcriptFilterKey(ev)]).map(({ ev, timestamp, offset, incarnation }): Item => {
       const ms = timestamp ? Date.parse(timestamp) : NaN;
