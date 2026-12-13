@@ -2584,3 +2584,36 @@ fn choose_replies_match_real_wire_vectors() {
         include_str!("../../../tests/vectors/executor-lifecycle/v1/choose_withdrawn_reply.json"),
     );
 }
+
+#[test]
+fn f3_submit_choice_tx2_busy_retries_and_writes_once() {
+    let mut f = choice_fixture(true, true);
+    let record = park(&mut f, 101, case(CLAUDE, "one_question"));
+    let pick = answers(&[("question_0", &["Alpha 1"])]);
+    assert_eq!(
+        choose(&f, choose_request("f3-choice-busy", &record, pick), 104),
+        None
+    );
+
+    let journal_path = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .path()
+        .unwrap()
+        .to_owned();
+    let blocker = rusqlite::Connection::open(&journal_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        blocker.execute_batch("ROLLBACK").unwrap();
+    });
+
+    let (res, wire) = write_choice(&mut f, &record.choice_id, 105);
+    releaser.join().unwrap();
+    res.unwrap();
+    assert_eq!(frames(&wire).len(), 1);
+    assert_eq!(state(&f, &record.choice_id), "response_submitted");
+}

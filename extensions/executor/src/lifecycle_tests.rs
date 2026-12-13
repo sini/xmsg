@@ -7771,3 +7771,349 @@ fn c3_harness_address_migration_keeps_every_row() {
     crate::execution::initialize(&db).unwrap();
     assert_eq!(rows(&db), want, "the migration is idempotent");
 }
+
+#[test]
+fn f1_f2_pre_write_busy_recovers_and_settled_op_is_never_clobbered() {
+    let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    let n_id = queue(&f);
+    let sub_n = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_native(n_id, &f.driver, EPOCH, &|| Ok(101))
+        .unwrap()
+        .unwrap();
+    let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
+
+    let journal_path = {
+        let j = f.service.journal.lock().unwrap();
+        j.db.busy_timeout(std::time::Duration::from_millis(500))
+            .unwrap();
+        j.db.path().unwrap().to_owned()
+    };
+    let blocker = rusqlite::Connection::open(&journal_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let busy_res = {
+        let mut writer = crate::supervisor::DeadlineIo::new(
+            &mut w_end,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service.journal.lock().unwrap().write_reserved_native(
+            &sub_n,
+            frame_n.clone(),
+            &|| Ok(102),
+            &mut writer,
+        )
+    };
+    assert_eq!(busy_res.unwrap_err(), ErrorCode::JournalBusy);
+    assert!(read_wire(w_end, r_end).is_empty());
+
+    let (op_state, sess_state): (String, String) = {
+        let j = f.service.journal.lock().unwrap();
+        (
+            j.db.query_row(
+                "SELECT state FROM native_operations WHERE admission_id=?1",
+                [n_id],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            j.db.query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap(),
+        )
+    };
+    assert_eq!(op_state, "submitting");
+    assert_ne!(sess_state, "unknown");
+
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+
+    // Retry after lock release succeeds.
+    let (mut w_end2, r_end2) = std::os::unix::net::UnixStream::pair().unwrap();
+    let ok_res = {
+        let mut writer = crate::supervisor::DeadlineIo::new(
+            &mut w_end2,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service.journal.lock().unwrap().write_reserved_native(
+            &sub_n,
+            frame_n.clone(),
+            &|| Ok(103),
+            &mut writer,
+        )
+    };
+    assert!(ok_res.unwrap());
+    assert!(!read_wire(w_end2, r_end2).is_empty());
+
+    // Re-running on the already-submitted op returns RequestConflict and preserves 'submitted'
+    // without poisoning sessions.
+    let (mut w_end3, r_end3) = std::os::unix::net::UnixStream::pair().unwrap();
+    let dup_res = {
+        let mut writer = crate::supervisor::DeadlineIo::new(
+            &mut w_end3,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service.journal.lock().unwrap().write_reserved_native(
+            &sub_n,
+            frame_n,
+            &|| Ok(104),
+            &mut writer,
+        )
+    };
+    assert_eq!(dup_res.unwrap_err(), ErrorCode::RequestConflict);
+    assert!(read_wire(w_end3, r_end3).is_empty());
+
+    let (op_state2, sess_state2): (String, String) = {
+        let j = f.service.journal.lock().unwrap();
+        (
+            j.db.query_row(
+                "SELECT state FROM native_operations WHERE admission_id=?1",
+                [n_id],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            j.db.query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap(),
+        )
+    };
+    assert_eq!(op_state2, "submitted");
+    assert_ne!(sess_state2, "unknown");
+}
+
+#[test]
+fn f2_post_write_failure_marks_submitting_op_unknown_and_preserves_error() {
+    let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    let n_id = queue(&f);
+    let sub_n = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_native(n_id, &f.driver, EPOCH, &|| Ok(101))
+        .unwrap()
+        .unwrap();
+    let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
+
+    // Drop read end so write_frame fails with EPIPE (ErrorCode::Storage).
+    let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(r_end);
+    let err = {
+        let mut writer = crate::supervisor::DeadlineIo::new(
+            &mut w_end,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .write_reserved_native(&sub_n, frame_n, &|| Ok(102), &mut writer)
+            .unwrap_err()
+    };
+    assert_eq!(err, ErrorCode::Storage);
+
+    let (op_state, sess_state): (String, String) = {
+        let j = f.service.journal.lock().unwrap();
+        (
+            j.db.query_row(
+                "SELECT state FROM native_operations WHERE admission_id=?1",
+                [n_id],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            j.db.query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap(),
+        )
+    };
+    assert_eq!(op_state, "unknown");
+    assert_eq!(sess_state, "unknown");
+}
+
+#[test]
+fn f1_f2_commit_contention_marks_unknown_without_resending() {
+    let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    let n_id = queue(&f);
+    let sub_n = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_native(n_id, &f.driver, EPOCH, &|| Ok(101))
+        .unwrap()
+        .unwrap();
+    let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
+
+    // A rollback-journal reader blocks COMMIT (EXCLUSIVE lock) without blocking BEGIN IMMEDIATE.
+    // Holding the shared lock past the 500ms busy_timeout causes tx.commit() AFTER write_frame
+    // to fail with JournalBusy; releasing at 700ms lets native_write_unknown record 'unknown'.
+    let journal_path = {
+        let j = f.service.journal.lock().unwrap();
+        j.db.busy_timeout(std::time::Duration::from_millis(500))
+            .unwrap();
+        j.db.path().unwrap().to_owned()
+    };
+    let reader = rusqlite::Connection::open(&journal_path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
+        .unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        reader.execute_batch("ROLLBACK").unwrap();
+    });
+
+    let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let err = {
+        let mut writer = crate::supervisor::DeadlineIo::new(
+            &mut w_end,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .write_reserved_native(&sub_n, frame_n, &|| Ok(102), &mut writer)
+            .unwrap_err()
+    };
+    releaser.join().unwrap();
+    assert_eq!(err, ErrorCode::JournalBusy);
+    let wire = read_wire(w_end, r_end);
+    assert_eq!(
+        String::from_utf8_lossy(&wire).lines().count(),
+        1,
+        "commit ambiguity must not resend the frame: {wire:?}"
+    );
+
+    let (op_state, sess_state): (String, String) = {
+        let j = f.service.journal.lock().unwrap();
+        (
+            j.db.query_row(
+                "SELECT state FROM native_operations WHERE admission_id=?1",
+                [n_id],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            j.db.query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap(),
+        )
+    };
+    assert_eq!(op_state, "unknown");
+    assert_eq!(sess_state, "unknown");
+}
+
+#[test]
+fn f3_submit_native_decision_tx2_busy_retries_and_writes_once() {
+    let mut f = fixture();
+    let call = pending_decision(&mut f);
+    let approval_id = call.confirmation.approval_id.clone();
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call)
+        .unwrap();
+
+    // Hold BEGIN IMMEDIATE on a separate connection for 150ms, then release so Tx 2 retries
+    // after answer_permission has already prepared the frame.
+    let journal_path = {
+        let j = f.service.journal.lock().unwrap();
+        j.db.busy_timeout(std::time::Duration::from_millis(500))
+            .unwrap();
+        j.db.path().unwrap().to_owned()
+    };
+    let blocker = rusqlite::Connection::open(&journal_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        blocker.execute_batch("ROLLBACK").unwrap();
+    });
+
+    let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    {
+        let mut writer = crate::supervisor::DeadlineIo::new(
+            &mut w_end,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .submit_native_decision(&approval_id, &mut f.driver, EPOCH, &|| Ok(105), &mut writer)
+            .unwrap();
+    }
+    releaser.join().unwrap();
+
+    let wire = read_wire(w_end, r_end);
+    assert_eq!(
+        String::from_utf8_lossy(&wire).lines().count(),
+        1,
+        "frame must be written once: {wire:?}"
+    );
+    let state: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT state FROM native_pending WHERE approval_id=?1",
+            [&approval_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "response_submitted");
+}
+
+#[test]
+fn f4_expire_native_pending_reports_busy_and_recovers_without_reviving() {
+    let mut f = fixture();
+    let call = pending_decision(&mut f);
+    let approval_id = call.confirmation.approval_id.clone();
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+
+    let journal_path = {
+        let j = f.service.journal.lock().unwrap();
+        j.db.busy_timeout(std::time::Duration::from_millis(500))
+            .unwrap();
+        j.db.path().unwrap().to_owned()
+    };
+    let blocker = rusqlite::Connection::open(&journal_path).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    // While a writer holds the lock past the 500ms busy timeout, expire_native_pending
+    // returns JournalBusy (never Storage).
+    let busy = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .expire_native_pending(&native, 10_000)
+        .unwrap_err();
+    assert_eq!(busy, ErrorCode::JournalBusy);
+
+    blocker.execute_batch("ROLLBACK").unwrap();
+    drop(blocker);
+
+    // Once released, the expired request is still eligible and expires cleanly.
+    let expired = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .expire_native_pending(&native, 10_000)
+        .unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].approval_id, approval_id);
+}

@@ -696,7 +696,7 @@ fn run_session(
             .is_none_or(|close| close.stage == CloseStage::Turn)
         {
             session.schedule(authority_deadline)?;
-            session.expire_permissions()?;
+            session.expire_permissions(authority_deadline)?;
         }
         session.start_content(authority_deadline)?;
         session.refresh_harness_address(authority_deadline)?;
@@ -1614,11 +1614,18 @@ impl Session {
         })
     }
     /// An expired parked request is answered with Cancel and recorded, never left waiting.
-    fn expire_permissions(&mut self) -> Result<(), SupervisorError> {
-        for pending in self
+    /// On a busy journal before any expiration commits, defer to the next pass without blocking
+    /// the runtime loop or reviving the expired request.
+    fn expire_permissions(&mut self, deadline: Instant) -> Result<(), SupervisorError> {
+        let expired_pending = match self
             .journal
-            .expire_native_pending(&self.binding, unix_now()?)?
+            .expire_native_pending(&self.binding, unix_now()?)
         {
+            Ok(list) => list,
+            Err(ErrorCode::JournalBusy) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for pending in expired_pending {
             if let Ok(frame) = self.driver.answer_permission(
                 pending.request_id.clone(),
                 crate::acp::PermissionDecision::Cancel,
@@ -1629,16 +1636,31 @@ impl Session {
                     self.expires,
                 )?;
             }
-            self.refuse_permission(
-                Some(&pending.turn_id),
-                Some(&pending.tool_call_id),
-                "expired",
-            )?;
+            let binding = self.binding.clone();
+            let turn_id = pending.turn_id.clone();
+            let tool_call_id = pending.tool_call_id.clone();
+            retry_metadata(&mut self.journal, deadline, |journal| {
+                crate::approval::record_permission_refusal(
+                    &journal.db,
+                    &binding,
+                    &crate::protocol::RefusedPermission {
+                        turn_id: Some(turn_id.clone()),
+                        tool_call_id: Some(tool_call_id.clone()),
+                        reason: "expired".into(),
+                        observed_at: unix_now().map_err(|_| ErrorCode::Storage)?,
+                    },
+                )
+            })?;
         }
-        for choice in self
+        let expired_choices = match self
             .journal
-            .expire_native_choices(&self.binding, unix_now()?)?
+            .expire_native_choices(&self.binding, unix_now()?)
         {
+            Ok(list) => list,
+            Err(ErrorCode::JournalBusy) => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        for choice in expired_choices {
             if let Ok(frame) = self.driver.cancel_choice(&choice.request_id) {
                 write_native(
                     self.input.as_mut().ok_or(SupervisorError::Protocol)?,
@@ -1868,7 +1890,7 @@ impl Session {
                 [id],
                 |r| r.get(0),
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let pending: crate::approval::NativePending =
             serde_json::from_str(&raw).map_err(|_| ErrorCode::Storage)?;
         if pending.binding != self.binding {

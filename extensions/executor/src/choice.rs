@@ -585,7 +585,7 @@ impl Journal {
             let tx = self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage)?;
+                .map_err(crate::journal::metadata_error)?;
             let (raw, state): (String, String) = tx
                 .query_row(
                     "SELECT record,state FROM native_choices WHERE choice_id=?1",
@@ -593,7 +593,7 @@ impl Journal {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(storage)?
+                .map_err(crate::journal::metadata_error)?
                 .ok_or(ErrorCode::PendingMismatch)?;
             if state != "decision_recorded" {
                 return Err(ErrorCode::AlreadyConsumed);
@@ -617,8 +617,8 @@ impl Journal {
             if Some(form::answer_digest(&args.answers)) != record.answer_digest {
                 return Err(ErrorCode::PendingMismatch);
             }
-            tx.execute("UPDATE native_choices SET state='response_submitting' WHERE choice_id=?1 AND state='decision_recorded'",[choice_id]).map_err(storage)?;
-            tx.commit().map_err(storage)?;
+            tx.execute("UPDATE native_choices SET state='response_submitting' WHERE choice_id=?1 AND state='decision_recorded'",[choice_id]).map_err(crate::journal::metadata_error)?;
+            tx.commit().map_err(crate::journal::metadata_error)?;
             Ok((record, args.answers))
         })();
         let (record, answers) = match prepared {
@@ -636,30 +636,56 @@ impl Journal {
                 return Err(ErrorCode::PendingMismatch);
             }
         };
-        let result = (|| {
-            let tx = self
-                .db
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage)?;
-            let current: String = tx
-                .query_row(
-                    "SELECT state FROM native_choices WHERE choice_id=?1",
+        let tx2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut write_attempted;
+        let result = loop {
+            write_attempted = false;
+            let attempt = (|| {
+                let tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(crate::journal::metadata_error)?;
+                let current: String = tx
+                    .query_row(
+                        "SELECT state FROM native_choices WHERE choice_id=?1",
+                        [choice_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(crate::journal::metadata_error)?;
+                if current != "response_submitting" {
+                    return Err(ErrorCode::AlreadyConsumed);
+                }
+                require_current_choice(&tx, &record, policy.as_deref(), clock)?;
+                write_attempted = true;
+                crate::framing::write_frame(writer, &frame).map_err(storage)?;
+                tx.execute(
+                    "UPDATE native_choices SET state='response_submitted' WHERE choice_id=?1 AND state='response_submitting'",
                     [choice_id],
-                    |r| r.get(0),
                 )
-                .map_err(storage)?;
-            if current != "response_submitting" {
-                return Err(ErrorCode::AlreadyConsumed);
+                .map_err(crate::journal::metadata_error)?;
+                tx.commit().map_err(crate::journal::metadata_error)
+            })();
+            match attempt {
+                Err(ErrorCode::JournalBusy)
+                    if !write_attempted && std::time::Instant::now() < tx2_deadline =>
+                {
+                    std::thread::sleep(
+                        tx2_deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .min(std::time::Duration::from_millis(10)),
+                    );
+                }
+                other => break other,
             }
-            require_current_choice(&tx, &record, policy.as_deref(), clock)?;
-            crate::framing::write_frame(writer, &frame).map_err(storage)?;
-            tx.execute("UPDATE native_choices SET state='response_submitted' WHERE choice_id=?1 AND state='response_submitting'",[choice_id]).map_err(storage)?;
-            tx.commit().map_err(storage)
-        })();
+        };
         if let Err(error) = result {
-            driver.transport_lost();
-            refuse(&self.db)?;
-            self.native_transport_unknown(&record.binding)?;
+            if write_attempted {
+                driver.transport_lost();
+            }
+            let _ = refuse(&self.db);
+            if write_attempted {
+                let _ = self.native_transport_unknown(&record.binding);
+            }
             return Err(error);
         }
         Ok(())
@@ -683,7 +709,7 @@ impl Journal {
     ) -> Result<Vec<ChoiceRecord>, ErrorCode> {
         let generation = i64::try_from(native.identity.generation).map_err(storage)?;
         let records: Vec<(String, String)> = {
-            let mut statement = self.db.prepare("SELECT choice_id,record FROM native_choices WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')").map_err(storage)?;
+            let mut statement = self.db.prepare("SELECT choice_id,record FROM native_choices WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')").map_err(crate::journal::metadata_error)?;
             let rows = statement
                 .query_map(
                     params![
@@ -693,9 +719,9 @@ impl Journal {
                     ],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
-                .map_err(storage)?
+                .map_err(crate::journal::metadata_error)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(storage)?;
+                .map_err(crate::journal::metadata_error)?;
             rows
         };
         let mut expired = Vec::new();
@@ -704,7 +730,7 @@ impl Journal {
             if record.expires_at > now {
                 continue;
             }
-            self.db.execute("UPDATE native_choices SET state='expired' WHERE choice_id=?1 AND state IN('pending','decision_recorded')",[choice_id]).map_err(storage)?;
+            self.db.execute("UPDATE native_choices SET state='expired' WHERE choice_id=?1 AND state IN('pending','decision_recorded')",[choice_id]).map_err(crate::journal::metadata_error)?;
             expired.push(record);
         }
         Ok(expired)

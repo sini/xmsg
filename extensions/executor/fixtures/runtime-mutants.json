@@ -502,8 +502,8 @@
   {
     "id": "pilot-budget-ambiguous-refund",
     "file": "extensions/executor/src/lifecycle.rs",
-    "needle": "    fn native_write_unknown(&self, submission: &NativeSubmission) -> Result<(), ErrorCode> {\n        self.db",
-    "replacement": "    fn native_write_unknown(&self, submission: &NativeSubmission) -> Result<(), ErrorCode> {\n        self.db.execute(\"UPDATE native_bindings SET turn_sequence=MAX(0,turn_sequence-1) WHERE session_id=?1 AND generation=?2\", params![submission.binding.identity.session_id, integer(submission.binding.identity.generation)?]).map_err(storage)?;\n        self.db",
+    "needle": "    fn native_write_unknown(&mut self, submission: &NativeSubmission) -> Result<(), ErrorCode> {\n        let tx = self\n            .db",
+    "replacement": "    fn native_write_unknown(&mut self, submission: &NativeSubmission) -> Result<(), ErrorCode> {\n        self.db.execute(\"UPDATE native_bindings SET turn_sequence=MAX(0,turn_sequence-1) WHERE session_id=?1 AND generation=?2\", params![submission.binding.identity.session_id, integer(submission.binding.identity.generation)?]).map_err(storage)?;\n        let tx = self\n            .db",
     "test": "ambiguous_write_keeps_charge",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
