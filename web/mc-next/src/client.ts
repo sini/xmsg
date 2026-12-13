@@ -685,7 +685,7 @@ export class Client {
             this.unsettledDrafts.clear();
           }
           this.helloReadScope = msg.actor.read_scope;
-          if (samePrincipal && this.store.nodes.size > 0) {
+          if (samePrincipal) {
             if (this.helloReadScope && this.confirmedReadScope?.epoch === this.helloReadScope.epoch) {
               this.pruneForReadmission(this.helloReadScope, msg.capabilities);
             } else {
