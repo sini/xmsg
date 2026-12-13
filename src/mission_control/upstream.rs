@@ -10,7 +10,7 @@ use super::protocol::{
 };
 use crate::activity::{reconcile::CollectorActivityReconciler, ActivityStatus};
 use crate::observe_collector_store::{NodeStatus, NodeView, UnavailableKind};
-use crate::observe_export::{EventKind, ExportGap};
+use crate::observe_export::{EventKind, ExportGap, SnapshotAvailability, MAX_EVENTS};
 
 use base64::Engine as _;
 
@@ -949,11 +949,13 @@ impl Update {
 #[derive(Default)]
 pub(super) struct PollSource {
     seen_scope: Option<String>,
+    seen_origin_hub: Option<String>,
     snapshot_at: Option<i64>,
     journal_epoch: Option<String>,
     sequence: i64,
     gaps: Vec<ExportGap>,
     reconciler: CollectorActivityReconciler,
+    inventory: BTreeMap<String, Endpoint>,
 }
 
 impl PollSource {
@@ -998,7 +1000,9 @@ impl PollSource {
         };
         if node.history_hidden || matches!(status, Status::Denied | Status::RemovedRetained) {
             self.reconciler.revoke_node(&node.node);
+            self.inventory.clear();
             self.seen_scope = None;
+            self.seen_origin_hub = None;
             self.snapshot_at = None;
             self.gaps.clear();
             return Update {
@@ -1011,9 +1015,11 @@ impl PollSource {
             .cursor
             .as_ref()
             .and_then(|cursor| cursor.scope.as_deref());
-        if self.seen_scope.as_deref() != scope {
+        if self.seen_scope.as_deref() != scope || self.seen_origin_hub != node.via_hub {
             self.seen_scope = scope.map(str::to_owned);
+            self.seen_origin_hub.clone_from(&node.via_hub);
             self.reconciler.revoke_node(&node.node);
+            self.inventory.clear();
             self.snapshot_at = None;
             self.journal_epoch = None;
             self.sequence = 0;
@@ -1028,11 +1034,14 @@ impl PollSource {
             self.sequence = 0;
         }
         if let Some(cached) = view.latest_snapshot {
-            let snapshot = cached.snapshot;
+            let mut snapshot = cached.snapshot;
             node.last_source_at = Some(milliseconds(snapshot.observed_at));
+            let complete =
+                snapshot.available == SnapshotAvailability::Available && !snapshot.truncated;
+            snapshot.activity.complete &= complete;
             node.activity_authority = Some(match snapshot.activity.status {
                 ActivityStatus::Disabled => ActivityAuthority::Disabled,
-                ActivityStatus::Enabled if snapshot.activity.complete && !snapshot.truncated => {
+                ActivityStatus::Enabled if snapshot.activity.complete && complete => {
                     ActivityAuthority::Complete
                 }
                 ActivityStatus::Enabled => ActivityAuthority::Incomplete,
@@ -1043,15 +1052,31 @@ impl PollSource {
                 self.snapshot_at = Some(cached.received_at);
             }
             node.endpoints_truncated = snapshot.truncated;
-            node.endpoints = snapshot
-                .endpoints
-                .into_iter()
-                .map(|descriptor| Endpoint {
-                    descriptor,
-                    activity: None,
-                    activity_stale: None,
-                })
-                .collect();
+            if complete {
+                self.inventory.clear();
+            } else {
+                for endpoint in self.inventory.values_mut() {
+                    endpoint.activity_stale = Some(true);
+                }
+            }
+            for descriptor in snapshot.endpoints {
+                // Retain earlier rows at the cap until a complete source reports absence.
+                if self.inventory.len() >= 2 * MAX_EVENTS
+                    && !self.inventory.contains_key(&descriptor.id)
+                {
+                    node.endpoints_truncated = true;
+                    continue;
+                }
+                self.inventory.insert(
+                    descriptor.id.clone(),
+                    Endpoint {
+                        descriptor,
+                        activity: None,
+                        activity_stale: None,
+                    },
+                );
+            }
+            node.endpoints = self.inventory.values().cloned().collect();
         }
         let mut deltas = Vec::new();
         for cached in view.events.into_iter().rev() {
@@ -1097,7 +1122,8 @@ impl PollSource {
             for endpoint in &mut node.endpoints {
                 if let Some(value) = activity.endpoints.get(&endpoint.descriptor.id) {
                     endpoint.activity = Some(value.descriptor.clone());
-                    endpoint.activity_stale = Some(value.stale);
+                    endpoint.activity_stale =
+                        Some(value.stale || endpoint.activity_stale == Some(true));
                 }
             }
         }
@@ -1417,6 +1443,7 @@ mod tests {
     }
 
     const LOCK_PROBE_MODE: &str = "XMSG_READ_LOCK_PROBE";
+
     const LOCK_PROBE_MARKER: &str = "XMSG_READ_LOCK_MARKER";
 
     fn run_lock_probe(name: &str, mode: &str) {
@@ -1572,5 +1599,88 @@ mod tests {
                 .iter()
                 .any(|row| row.action == "harness_live_open"));
         });
+    }
+
+    #[test]
+    fn partial_inventory_keeps_only_previous_same_scope_rows_stale_until_complete() {
+        use crate::observe_collector_store::{CachedSnapshot, Cursor};
+        let view = |scope: &str, at: i64, complete: bool, names: &[&str]| {
+            let endpoints: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    serde_json::json!({
+                        "id":format!("{name}@laptop"),"node":"laptop","kind":"instance",
+                        "harness":"codex","state":"registered"
+                    })
+                })
+                .collect();
+            NodeView {
+                node: "laptop".into(),
+                status: NodeStatus::Healthy,
+                failure: None,
+                origin_hub: None,
+                history_hidden: false,
+                has_stored_history: true,
+                events: vec![],
+                latest_snapshot: Some(CachedSnapshot {
+                    origin_hub: None,
+                    received_at: at,
+                    source_age_seconds: 0,
+                    receipt_age_seconds: 0,
+                    snapshot: serde_json::from_value(serde_json::json!({
+                        "v":2,"node":"laptop","scope":scope,"observed_at":at,
+                        "endpoints":endpoints,"truncated":false,
+                        "activity":{"status":"disabled","complete":false},
+                        "available":if complete {"available"} else {"partial"},
+                    }))
+                    .unwrap(),
+                }),
+                cursor: Some(Cursor {
+                    epoch: None,
+                    scope: Some(scope.into()),
+                    next: 0,
+                }),
+                gaps: vec![],
+                truncated: false,
+                backfill: false,
+                last_activity: None,
+            }
+        };
+        let rows = |update: Update| {
+            update
+                .node
+                .endpoints
+                .into_iter()
+                .map(|ep| (ep.descriptor.id, ep.activity_stale.unwrap_or(false)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut source = PollSource::default();
+        let first = rows(source.update(view("first", 1000, true, &["a", "b"]), Some(1000), false));
+        assert_eq!(
+            first,
+            BTreeMap::from([("a@laptop".into(), false), ("b@laptop".into(), false)])
+        );
+        let partial =
+            rows(source.update(view("first", 1001, false, &["b", "c"]), Some(1001), false));
+        assert_eq!(
+            partial,
+            BTreeMap::from([
+                ("a@laptop".into(), true),
+                ("b@laptop".into(), false),
+                ("c@laptop".into(), false)
+            ])
+        );
+        let recovered = rows(source.update(
+            view("first", 1002, true, &["a", "b", "c"]),
+            Some(1002),
+            false,
+        ));
+        assert_eq!(recovered.get("a@laptop"), Some(&false));
+        let removed =
+            rows(source.update(view("first", 1003, true, &["b", "c"]), Some(1003), false));
+        assert!(!removed.contains_key("a@laptop"));
+        let narrowed =
+            rows(source.update(view("narrowed", 1004, false, &["c"]), Some(1004), false));
+        assert_eq!(narrowed, BTreeMap::from([("c@laptop".into(), false)]));
     }
 }
