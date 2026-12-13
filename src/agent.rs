@@ -3007,15 +3007,27 @@ pub async fn handle_subagent_frame(
     }
 }
 
+/// Target socket mode for `xmsg register claude --hook`.
+#[derive(Clone, Copy, Debug)]
+pub enum ClaudeHookSocket<'a> {
+    /// Implicit default socket lookup (`default_agent_sock_path()`).
+    Default,
+    /// Explicit socket path (from `--sock` or resolved `--db-path`).
+    Explicit(&'a Path),
+    /// Explicit endpoint resolution failed (e.g. legacy migration guard); skip socket I/O without
+    /// falling back to the default endpoint.
+    Disabled,
+}
+
 /// Runs `xmsg register claude --hook`: processes a Claude Code hook JSON payload from
 /// `input` (`PreToolUse`, `SubagentStart`, `PostToolUse`, `SubagentStop`, `Stop`, `StopFailure`,
 /// `UserPromptSubmit`).
 /// Returns `Ok(stdout_json)` on success, or `Err((exit_code, reason))` where `exit_code == 2` is
-/// reserved strictly for deliberate `PreToolUse` identity-check refusals and `exit_code == 1` is a
-/// non-blocking diagnostic for observational hooks and internal/payload errors.
-pub fn run_claude_hook_exit(
+/// reserved for `PreToolUse` identity-check failures and `exit_code == 1` is a non-blocking
+/// diagnostic for observational hooks and internal/payload errors.
+pub fn run_claude_hook_with_socket(
     input: &str,
-    agent_sock: Option<&Path>,
+    socket: ClaudeHookSocket<'_>,
 ) -> Result<String, (i32, String)> {
     use serde_json::Value;
     let val: Value = serde_json::from_str(input)
@@ -3033,17 +3045,24 @@ pub fn run_claude_hook_exit(
             )
         })?;
 
-    let resolve_sock = || -> Result<PathBuf, String> {
-        match agent_sock {
-            Some(p) => Ok(p.to_path_buf()),
-            None => default_agent_sock_path().map_err(|e| e.to_string()),
+    let resolve_sock = || -> Result<Option<PathBuf>, String> {
+        match socket {
+            ClaudeHookSocket::Default => default_agent_sock_path()
+                .map(Some)
+                .map_err(|e| e.to_string()),
+            ClaudeHookSocket::Explicit(p) => Ok(Some(p.to_path_buf())),
+            ClaudeHookSocket::Disabled => Ok(None),
         }
     };
 
-    let send_lifecycle_frame = |frame: &Value| {
-        if let Err(e) = resolve_sock().and_then(|sock| crate::mcp::call_agent_sock(&sock, frame)) {
-            eprintln!("xmsg: {e}");
+    let send_lifecycle_frame = |frame: &Value| match resolve_sock() {
+        Ok(Some(sock)) => {
+            if let Err(e) = crate::mcp::call_agent_sock(&sock, frame) {
+                eprintln!("xmsg: {e}");
+            }
         }
+        Ok(None) => {}
+        Err(e) => eprintln!("xmsg: {e}"),
     };
 
     match event_name {
@@ -3246,7 +3265,7 @@ pub fn run_claude_hook_exit(
                 false,
                 None,
             ) {
-                if let Ok(sock) = resolve_sock() {
+                if let Ok(Some(sock)) = resolve_sock() {
                     let _ = crate::activity::hook::send_frame_with_deadline(
                         &sock,
                         &frame,
@@ -3256,8 +3275,19 @@ pub fn run_claude_hook_exit(
             }
             Ok("{}".to_string())
         }
-        other => Err((1, format!("unsupported hook_event_name '{other}'"))),
+        _ => Err((1, "unsupported hook_event_name".to_string())),
     }
+}
+
+pub fn run_claude_hook_exit(
+    input: &str,
+    agent_sock: Option<&Path>,
+) -> Result<String, (i32, String)> {
+    let socket = match agent_sock {
+        Some(p) => ClaudeHookSocket::Explicit(p),
+        None => ClaudeHookSocket::Default,
+    };
+    run_claude_hook_with_socket(input, socket)
 }
 
 pub fn run_claude_hook(input: &str, agent_sock: Option<&Path>) -> Result<String, String> {

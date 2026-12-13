@@ -682,8 +682,9 @@ fn test_claude_hook_non_blocking_exits_for_all_installed_events() {
     let mig_tmp = tempfile::tempdir().unwrap();
     let legacy_dir = mig_tmp.path().join(".xmsg");
     std::fs::create_dir_all(&legacy_dir).unwrap();
-    let _legacy_listener =
+    let legacy_listener =
         std::os::unix::net::UnixListener::bind(legacy_dir.join("agent.sock")).unwrap();
+    legacy_listener.set_nonblocking(true).unwrap();
     let new_db = mig_tmp.path().join("migrated").join("xmsg.db");
     let new_db_str = new_db.to_str().unwrap().to_owned();
     for payload in [
@@ -731,6 +732,10 @@ fn test_claude_hook_non_blocking_exits_for_all_installed_events() {
             "expected concise endpoint_resolution stderr during migration guard: {stderr:?}"
         );
     }
+    assert!(
+        matches!(legacy_listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "legacy/default endpoint must receive ZERO connections when explicit --db-path resolution fails"
+    );
 
     // 2. Real internal/payload errors on observational events must exit 1 (never 2), emit empty
     //    stdout (no misleading decision), and never leak sensitive payload values in stderr.
