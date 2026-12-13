@@ -1329,7 +1329,7 @@ pub(crate) async fn deliver_until(
         body,
         origin,
         (None, expires_at, true, false),
-        || false,
+        || None,
     )
     .await
 }
@@ -1377,7 +1377,7 @@ pub(crate) async fn deliver_with_in_reply_to_until(
         body,
         origin,
         (in_reply_to, expires_at, false, false),
-        || false,
+        || None,
     )
     .await
 }
@@ -1398,7 +1398,7 @@ pub(crate) async fn deliver_awaited_notice(
         body,
         Origin::anonymous("xmsg", node),
         (Some(message_id), None, false, true),
-        || false,
+        || None,
     )
     .await
 }
@@ -1412,7 +1412,7 @@ pub(crate) async fn deliver_federated_until(
     body: &str,
     origin: Origin,
     expires_at: Option<i64>,
-    check_owner: impl FnOnce() -> bool,
+    check_owner: impl FnOnce() -> Option<String>,
 ) -> Result<(String, String, &'static str), AppError> {
     deliver_impl(
         local,
@@ -1441,7 +1441,7 @@ async fn deliver_impl(
         bool,
         bool,
     ),
-    check_owner: impl FnOnce() -> bool,
+    check_owner: impl FnOnce() -> Option<String>,
 ) -> Result<(String, String, &'static str), AppError> {
     crate::fed::check_origin(&origin)?;
     crate::fed::validate_no_control_chars("from_name", from_name)?;
@@ -1500,8 +1500,12 @@ async fn deliver_impl(
                 ),
             };
             inbox::deliver_to_socket_checked(socket_path, || {
-                inbox::encode_transport_line_with_owner(from_name, &body_with_footer, check_owner())
-                    .map(std::borrow::Cow::Owned)
+                inbox::encode_transport_line_with_owner(
+                    from_name,
+                    &body_with_footer,
+                    check_owner().as_deref(),
+                )
+                .map(std::borrow::Cow::Owned)
             })
             .await?;
             Ok((

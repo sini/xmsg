@@ -4672,10 +4672,10 @@ async fn fed_send_message(
         None
     };
 
-    let marked_for = || {
-        let Some(Ok(mark)) = &mark else { return false };
+    let checked_owner_label = || {
+        let Some(Ok(mark)) = &mark else { return None };
         let crate::http::ResolvedTarget::Claude(session, _) = &target else {
-            return false;
+            return None;
         };
         let endpoint = format!("{}@{}", session.session_id, fed_state.node_name);
         let activity = fed_state.db.lock().ok().and_then(|db| {
@@ -4688,16 +4688,19 @@ async fn fed_send_message(
             .ok()
             .flatten()
         });
+        let peers = fed_state.current_peers();
+        let policy = peers.owner_attested_send.accept.as_ref()?;
         mark.permits_handoff(
-            &fed_state.current_peers(),
+            &peers,
             &peer,
             &envelope,
             &endpoint,
             activity.as_ref(),
             storage::now_epoch_secs(),
         )
+        .then(|| crate::owner_attested_send::delivery_label(policy))
     };
-    let marked_at_admission = marked_for();
+    let marked_at_admission = checked_owner_label().is_some();
 
     // 6. Idempotent delivery (X1): an ID recorded as delivered, queued or being delivered
     // is answered from its record, never delivered again. An ID recorded as a failure was
@@ -4772,7 +4775,7 @@ async fn fed_send_message(
         &envelope.body,
         origin,
         envelope.to.expires_at,
-        || marked && marked_for(),
+        || if marked { checked_owner_label() } else { None },
     )
     .await;
 

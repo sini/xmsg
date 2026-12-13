@@ -1033,7 +1033,7 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
             "mc-leaf":{"address":"127.0.0.1:1","pin":leaf.2,"leaf":true,"allow":["send","relayed"]},
             "other-peer":{"address":"127.0.0.1:1","pin":other.2,"leaf":true,"allow":["send"]},
         },
-        "owner_attested_send":{"accept":{"leaf":leaf.2,"issuer":"https://owner-issuer.test","subject":"owner-sub"}},
+        "owner_attested_send":{"accept":{"leaf":leaf.2,"issuer":"https://owner-issuer.test","subject":"owner-sub","display_name":"sini & <team>"}},
     }).to_string()).unwrap();
     let node = create_fed_test_node_with_map("owner-target", peers, host, vec![], None, None).await;
     let (_socket, inbox) =
@@ -1090,6 +1090,7 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
         ("valid", true),
         ("replay", false),
         ("forged-peer", false),
+        ("wrong-subject", false),
         ("stripped", false),
         ("relay", false),
         ("replacement", false),
@@ -1111,7 +1112,7 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
             });
         }
         let mark = serde_json::json!({
-            "version":1,"issuer":"https://owner-issuer.test","subject":"owner-sub",
+            "version":1,"issuer":"https://owner-issuer.test","subject":if arm == "wrong-subject" { "sini & <team>" } else { "owner-sub" },
             "node":node.name,"endpoint":format!("{ENDPOINT}@{}",node.name),"state_epoch":"epoch-fixture",
             "incarnation":1,"message_id":id,"body_sha256":hex::encode(Sha256::digest(text.as_bytes())),
             "issued_at":now,"expires_at":now+300,
@@ -1165,7 +1166,7 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
             "{arm}"
         );
         assert_eq!(
-            content.contains("Owner via Mission Control"),
+            content.contains("sini &amp; &lt;team&gt; via Mission Control (MC-attested)"),
             marked,
             "{arm}"
         );

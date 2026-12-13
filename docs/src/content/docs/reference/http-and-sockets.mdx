@@ -1414,7 +1414,8 @@ accepted leaf identity and the local owner's verified OIDC issuer and subject.
     "accept": {
       "leaf": "spiffe://example.test/host/collector/user/owner",
       "issuer": "https://identity.example.test",
-      "subject": "owner-subject-at-this-issuer"
+      "subject": "owner-subject-at-this-issuer",
+      "display_name": "sini"
     }
   }
 }
@@ -1424,3 +1425,12 @@ Add the authenticated leaf to `peers` with the ordinary `send` right. The exampl
 attribution settings separately. The same setting also accepts an exact SPKI SHA-256 pin.
 Omit `accept` to disable attribution at the recipient. Omit `send_to` to keep the legacy route
 at the sender. No hub may vouch for the mark, and the feature grants no send or approval right.
+
+The optional receiver-local `accept.display_name` is an alias for the exact
+issuer and subject in that acceptance entry. After the direct owner mark passes
+the final handoff check, the recipient sees the escaped alias, for example
+**sini via Mission Control (MC-attested)**. Missing or invalid names use
+**Owner via Mission Control (MC-attested)**. Names are bounded to 128 bytes
+after trimming and may not contain embedded controls or line breaks. The
+recipient does not see the raw OAuth claims. The alias supplies no sender proof
+and does not affect grants, warnings, or the opt-in.
