@@ -2838,11 +2838,16 @@ def cell_stream_filter_live_and_divider(run):
         context.close()
 
 
+def live_msg(run, mid, frm, to, seq):
+    run.fx.push({"kind": "exchange", "node": WS1,
+                 "event": event(seq, NOW + seq, "message_recorded", frm, to, mid, "retained_at_capture")})
+
+
 def cell_addr_live_label(run):
     """Live endpoint labels render in message headers instead of 'outside your grant'."""
     context, page = open_lead(run)
     try:
-        head = page.locator("[data-item='msg:m-0:'] .mc-row-head")
+        head = page.locator("[data-item='msg:m-0:1'] .mc-msg-head")
         expect(head).to_contain_text("nix-builder", timeout=8000)
         assert "outside your grant" not in head.inner_text()
     finally:
@@ -2853,10 +2858,10 @@ def cell_addr_historical_label(run):
     """Removed endpoints keep their retained descriptor label for messages in the thread."""
     context, page = open_lead(run)
     try:
-        expect(page.locator("[data-item='msg:m-0:'] .mc-row-head")).to_contain_text("nix-builder", timeout=8000)
+        expect(page.locator("[data-item='msg:m-0:1'] .mc-msg-head")).to_contain_text("nix-builder", timeout=8000)
         run.fx.push({"kind": "endpoint_removed", "node": BOX, "endpoint_id": BUILD})
-        live(run, "m-after-remove", BUILD, LEAD, 951)
-        head = page.locator("[data-item='msg:m-after-remove:'] .mc-row-head")
+        live_msg(run, "m-after-remove", BUILD, LEAD, 951)
+        head = page.locator("[data-item='msg:m-after-remove:'] .mc-msg-head")
         expect(head).to_contain_text("nix-builder", timeout=8000)
         assert "9e41b7d2" not in head.inner_text()
         assert "outside your grant" not in head.inner_text()
@@ -2869,8 +2874,8 @@ def cell_addr_service_name(run):
     svc = f"xmsg-gateway@{BOX}"
     context, page = open_lead(run)
     try:
-        live(run, "m-svc", svc, LEAD, 952)
-        head = page.locator("[data-item='msg:m-svc:'] .mc-row-head")
+        live_msg(run, "m-svc", svc, LEAD, 952)
+        head = page.locator("[data-item='msg:m-svc:'] .mc-msg-head")
         expect(head).to_contain_text("xmsg-gateway", timeout=8000)
         assert "outside your grant" not in head.inner_text()
         expect(head.locator(f"[title='{svc}']")).to_have_count(1)
@@ -2883,8 +2888,8 @@ def cell_addr_unknown_short(run):
     unk = f"deadbeef-1111-2222-3333-444455556666@{BOX}"
     context, page = open_lead(run)
     try:
-        live(run, "m-unk", unk, LEAD, 953)
-        head = page.locator("[data-item='msg:m-unk:'] .mc-row-head")
+        live_msg(run, "m-unk", unk, LEAD, 953)
+        head = page.locator("[data-item='msg:m-unk:'] .mc-msg-head")
         expect(head).to_contain_text(f"deadbeef…@{BOX}", timeout=8000)
         assert "outside your grant" not in head.inner_text()
         expect(head.locator(f"[title='{unk}']")).to_have_count(1)
@@ -2899,8 +2904,8 @@ def cell_addr_masked_outside(run):
     try:
         run.fx.push({"kind": "node_status", "node": BOX, "status": "healthy", "delivery": "live",
                      "history_hidden": True, "last_source_at": NOW_MS + 1000})
-        live(run, "m-masked", masked, LEAD, 954)
-        head = page.locator("[data-item='msg:m-masked:'] .mc-row-head")
+        live_msg(run, "m-masked", masked, LEAD, 954)
+        head = page.locator("[data-item='msg:m-masked:'] .mc-msg-head")
         expect(head).to_contain_text("outside your grant", timeout=8000)
     finally:
         context.close()
