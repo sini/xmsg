@@ -336,8 +336,8 @@ In this first version you can:
   on the transcript instead. The transcript is read-only, a page at a time, with the same read and grant
   as the current view's transcript. It is available for registered Codex, Claude and agy sessions on a
   host Mission Control can reach. <Status id="mc.harness-transcript-tail" /> <Status id="mc.harness-live-history" />. The paged view opens at the newest
-  recorded entries and scrolls to the bottom, and live Codex streams load earlier history pages
-  without moving your place. Scroll up or choose **Load
+  recorded entries and scrolls to the bottom. Live streams with earlier-page support load those
+  pages without moving your place. Scroll up or choose **Load
   earlier** to see older entries without moving your place. The view labels
   nodes that still page oldest-first.
 - **See status.** The session's status line says when Mission Control lost contact with its node.
@@ -373,18 +373,19 @@ preview sends only to Claude sessions.
 - When your access is revoked during a send, the send's status is cleared and a later receipt for it is
   ignored. Your draft stays, as described above.
 
-### Planned owner attribution on direct sends
+### Current owner-attributed send path
 
-With an embedded leaf, a direct send from the authenticated browser owner can be displayed to
-the exact live Claude session as **Owner via Mission Control (MC-attested)**. The collector
-attests who authored the message. The normal send grant, reply route and harness approvals
-still apply. The recipient checks the configured collector identity, owner issuer and subject,
-target incarnation and message expiry before handoff. Ordinary, relayed and parked deliveries
-keep their existing presentation.
+The current rollout can display **Owner via Mission Control (MC-attested)**
+on a direct send from the signed-in owner through the embedded leaf to an
+exact live Claude session. Those are the supported adapter and transport
+paths today. The recipient checks the configured collector identity, the
+owner's issuer and subject, the target incarnation, and expiry. Existing
+send grants, reply routing, and harness approvals still apply.
 
-Both peers must opt in. Leave the settings absent to keep ordinary sends. See
-[direct owner-attested send](/reference/http-and-sockets/#planned-direct-owner-attested-send)
-for the receiving policy and the explicit rollout setting.
+Ordinary, relayed, and parked deliveries keep their existing presentation.
+The current relayed path cannot carry this owner proof. Both peers must opt
+in to the direct path. See [direct owner-attested send](/reference/http-and-sockets/#planned-direct-owner-attested-send)
+for the receiving configuration.
 
 ### Requests in the preview
 
@@ -616,28 +617,38 @@ the sender and the recipient are in scope. Neither end logs the text.
 **Turning it off.** Restart the node without `--capture-message-bodies`. Startup
 deletes every stored body, and later requests are refused.
 
-### Planned harness transcripts
+### Current harness transcript paths
 
-Open **Transcript** on a registered Codex, Claude Code or Antigravity session
-to fetch a bounded page from its node. The action requires the browser
-credential with the exact owner grant and the `transcript` and `observe_full`
-permissions. A fleet owner preset resolves to the same owner grant. A
-node-scoped owner preset and native, machine, delegated and viewer credentials
-cannot use it. The source must configure its transcript store and
-opt in with `observe_transcript: true`. A relayed source requires the same
-opt-in at both the hub and the leaf.
+Open **Transcript** to read the source session's recorded prompts, answers,
+and tool calls. The source must configure its transcript store and opt in
+with `observe_transcript: true`. A non-owner needs an explicit scoped grant.
+The current custom reviewer grant combines `observe`, `observe_full`, and
+`observe_transcript` with the exact session and pinned source registration
+and incarnation. Each release checks current authority, including revocation.
 
-Mission Control shows user and assistant text and collapses tool calls and
-results. The projection drops system instructions, environment fields, path
-metadata and Codex-injected environment and instruction blocks. Secrets embedded in message or tool text remain visible to the
-owner. Each page is authorized and audited on both sides. The browser clears
-the page on close, selection changes and disconnect. The collector keeps no
-transcript content in its store or replay history.
+The paths available depend on the source and collector versions:
+
+| Path | Current availability |
+| --- | --- |
+| Archived pages | The owner can read registered Codex, Claude Code, and Antigravity sessions on supported sources. The owner pager can use an older source's oldest-first page where available. The older pager can also traverse a relay when both hub and leaf opt in. |
+| Scoped reviewer pages | A direct source must support the exact configured origin, registration, and incarnation checks. The legacy pager cannot check those pins. The current relay path supplies no scoped origin binding. |
+| Live and replay | Supported direct Codex and Claude adapters can stream for the owner. A scoped reviewer can use the pinned Codex live and replay path. Scoped Claude live and before-live paging, Antigravity live, and relayed live streams are unavailable in the current adapters. |
+
+These describe the current paths. Source opt-in, explicit non-owner
+scope, and revocation govern access as the adapters and transports expand.
+
+The current projection shows user and assistant text and collapses tool
+calls and results. It drops system instructions, environment fields,
+path metadata and Codex-injected environment and instruction blocks.
+Secrets embedded in message or tool text remain visible to authorized
+readers. Each page is authorized and audited on both sides. The browser
+clears the page on close, selection changes, and disconnect. The collector
+keeps no transcript content in its store or replay history.
 
 A page holds at most 64 events and 32 KiB of encoded source data. Each
-continuation is single-use. The paging window expires within 60 seconds of the
-first read and cannot outlast the browser lease.
-Start over if the session, route or file changes.
+continuation is single-use. The paging window expires within 60 seconds of
+the first read and cannot outlast the browser lease. Start over if the
+session, route, or file changes.
 
 ### Demo review sessions
 
