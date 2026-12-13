@@ -3087,7 +3087,7 @@ async fn s9_codex_and_agy_mapping_and_refusals() {
     .unwrap();
     assert!(matches!(
         resolver.resolve(&conn, &frame),
-        xmsg::activity::BindingOutcome::StaleOwner { .. }
+        xmsg::activity::BindingOutcome::StaleOwner
     ));
     // Replaced root (active=1, generation=2) -> incarnation 2 (rejects incarnation 1).
     conn.execute(
