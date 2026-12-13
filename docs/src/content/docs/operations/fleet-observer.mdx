@@ -787,9 +787,10 @@ keep their current permissions.
 
 Scoped transcript origins require a direct collector source. Pinned peers use
 the existing SPKI fingerprint. A CA source requires one trusted anchor and
-one exact SPIFFE URI. The collector verifies the chain and that URI SAN when
-it opens the source. Its versioned origin binds the node and direct route to
-the SHA-256 of the loaded CA certificate and the verified URI. Renewing the
+one exact SPIFFE URI. Reads use the authenticated TLS connector, whose
+verification policy requires a chain to that anchor and the exact URI SAN.
+Its versioned origin binds the node and direct route to the SHA-256 of the
+loaded CA certificate and that URI. Renewing the
 leaf under that same CA and URI preserves the binding. A CA or URI change
 requires a new grant and invite.
 
