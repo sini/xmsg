@@ -805,8 +805,8 @@ The same HTTP response streams subsequent typed records as newline-delimited
 JSON. It omits tool arguments and output. Replay takes an incarnation and the
 last offset the consumer applied. A checkpoint outside retention returns a gap.
 
-The Claude route uses the live claim and configured transcript project from the archived
-reader. Its checkpoint also fences the owned JSONL file identity. Rotation, truncation or
+Claude live is owner-only in Mission Control. The node route uses the live claim and configured
+transcript project from the archived reader. Its checkpoint also fences the owned JSONL file identity. Rotation, truncation or
 a replaced transcript cannot replay against the old file's offsets. The preview negotiates
 `harness_live_claude` and uses archived pages when the node lacks the Claude route.
 

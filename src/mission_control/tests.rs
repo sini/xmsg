@@ -4634,7 +4634,7 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
     };
     socket.send(frame(json!({
         "v":1,"type":"hello","protocol":1,"id":1,
-        "capabilities":["observe","harness_transcript","harness_live_lane","commands","send","message_body","recipient_body","text_batch"]
+        "capabilities":["observe","harness_transcript","harness_live_lane","harness_live_claude","commands","send","message_body","recipient_body","text_batch"]
     }))).await.unwrap();
     let hello = parse(socket.next().await.unwrap().unwrap());
     let caps = hello["capabilities"].as_array().unwrap();
@@ -4642,6 +4642,7 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
         assert!(caps.contains(&json!(name)), "{hello}");
     }
     for name in [
+        "harness_live_claude",
         "commands",
         "send",
         "message_body",
@@ -4767,6 +4768,91 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
         record.record_id,
     );
     hub.set_harness_transcript_client(client);
+
+    let mut claude_view = view("a".repeat(32));
+    claude_view
+        .latest_snapshot
+        .as_mut()
+        .unwrap()
+        .snapshot
+        .endpoints[0]
+        .harness = Harness::Claude;
+    hub.accept_poll(claude_view, Some(now), false, now).unwrap();
+    let claude_incarnation = ulid::Ulid::new().to_string();
+    let claude_page = json!({
+        "v":1, "node":node, "session":SESSION,"snapshot":true,
+        "page":{"incarnation":claude_incarnation,"watermark":1,"gap":false,
+          "rows":[{"offset":1,"display":{"kind":"message","role":"assistant",
+                   "content":{"text":canary,"truncated":false}}}]}
+    });
+    source.set_response(
+        "200 OK",
+        "Content-Type: application/x-ndjson\r\n",
+        format!("{claude_page}\n").as_bytes(),
+    );
+    let selection = Selection {
+        session: SESSION.into(),
+        checkpoint: None,
+    };
+    let requests = source.ledger.lock().unwrap().len();
+    assert!(
+        matches!(
+            open_live(&issuer, &hub, record, node.clone(), selection.clone()).await,
+            Err(request::Code::NotFoundOrDenied)
+        ),
+        "a scoped Codex registration proof authorized Claude live"
+    );
+    assert_eq!(source.ledger.lock().unwrap().len(), requests);
+    assert!(
+        matches!(
+            capture(
+                &issuer,
+                &hub,
+                record,
+                lease,
+                node.clone(),
+                SESSION.into(),
+                None,
+                true,
+                Some(Checkpoint {
+                    incarnation: claude_incarnation,
+                    offset: 1
+                })
+            )
+            .await,
+            Err(request::Code::NotFoundOrDenied)
+        ),
+        "a scoped reviewer opened Claude live history"
+    );
+    assert_eq!(source.ledger.lock().unwrap().len(), requests);
+
+    let current_owner = issuer
+        .authority
+        .locked()
+        .unwrap()
+        .command_record(&owner.record.record_id)
+        .unwrap();
+    let (binding, mut connection) =
+        open_live(&issuer, &hub, &current_owner, node.clone(), selection)
+            .await
+            .unwrap();
+    assert!(connection.next().await.unwrap().is_some());
+    assert!(binding.complete(
+        &hub,
+        &issuer.authority.locked().unwrap(),
+        &current_owner,
+        10
+    ));
+    assert!(source
+        .ledger
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .starts_with("POST /fed/v2/observe/harness-live/claude "));
+    drop(connection);
+    hub.accept_poll(view("a".repeat(32)), Some(now), false, now)
+        .unwrap();
 
     let incarnation = ulid::Ulid::new().to_string();
     for (offset, checkpoint) in [

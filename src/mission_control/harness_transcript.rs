@@ -349,6 +349,12 @@ pub(super) async fn capture(
         let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
         let (current, expected) =
             authorize_read(&state, record, &node, &session, &client, &registration)?;
+        if fence.is_some()
+            && registration.harness == crate::observe_export::Harness::Claude
+            && expected.is_some()
+        {
+            return Err(Code::NotFoundOrDenied);
+        }
         hub.budgets
             .take(
                 &current,
@@ -583,7 +589,7 @@ impl Capture {
                 {
                     return false;
                 }
-                let Ok((current, _)) = authorize_read(
+                let Ok((current, expected)) = authorize_read(
                     state,
                     record,
                     &self.node,
@@ -593,6 +599,12 @@ impl Capture {
                 ) else {
                     return false;
                 };
+                if self.live_registration.is_some()
+                    && registration.harness == crate::observe_export::Harness::Claude
+                    && expected.is_some()
+                {
+                    return false;
+                }
                 audit(
                     state,
                     &current,
@@ -637,10 +649,11 @@ impl LiveBinding {
                     )
                     .is_ok_and(|(_, expected)| {
                         expected.is_none_or(|pin| {
-                            crate::harness_transcript::registration_fingerprint(&format!(
-                                "codex:{}",
-                                pin.activity.incarnation
-                            )) == pin.registration
+                            registration.harness == crate::observe_export::Harness::Codex
+                                && crate::harness_transcript::registration_fingerprint(&format!(
+                                    "codex:{}",
+                                    pin.activity.incarnation
+                                )) == pin.registration
                         })
                     })
             })

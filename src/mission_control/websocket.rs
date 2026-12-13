@@ -303,7 +303,10 @@ async fn session(
         "harness_live" => {
             transcript_lane && !community && super::harness_transcript::entitled(&record, "")
         }
-        "harness_live_lane" | "harness_live_history" | "harness_live_claude" => {
+        "harness_live_claude" => {
+            !transcript_lane && record.grants == super::authority::Grants::Owner
+        }
+        "harness_live_lane" | "harness_live_history" => {
             !transcript_lane && !community && super::harness_transcript::entitled(&record, "")
         }
         _ => !transcript_lane,

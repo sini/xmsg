@@ -714,6 +714,12 @@ pub(crate) fn read_page(
         } else {
             (node.resolve(fs, &query.session)?, 0, None, None)
         };
+        if matches!(binding, Binding::Claude(..))
+            && query.live_before.is_some()
+            && query.expected.is_some()
+        {
+            return Err(ReadError::Changed);
+        }
         let pinned = |binding: &Binding| {
             query.expected.as_ref().is_none_or(|expected| {
                 Node::matches_activity(fs, &query.session, binding, expected)
