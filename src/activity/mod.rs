@@ -243,3 +243,63 @@ pub fn runtime_snapshot_activity(db: &Arc<Mutex<Connection>>) -> SnapshotActivit
             complete: false,
         })
 }
+
+pub const UNVERIFIED_ACTIVITY_HINT_TEXT: &str = "activity received, status unverified";
+pub const UNVERIFIED_ACTIVITY_HINT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Default)]
+struct UnverifiedHookStatus {
+    hints: HashMap<String, std::time::Instant>,
+    drops: u64,
+}
+
+static UNVERIFIED_HOOK_STATUS: LazyLock<Mutex<HashMap<usize, UnverifiedHookStatus>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub fn record_unverified_hook_hint(
+    db: &Arc<Mutex<Connection>>,
+    session_id: &str,
+    now: std::time::Instant,
+) {
+    let key = Arc::as_ptr(db) as usize;
+    if let Ok(mut map) = UNVERIFIED_HOOK_STATUS.lock() {
+        let entry = map.entry(key).or_default();
+        entry.hints.retain(|_, exp| *exp > now);
+        entry
+            .hints
+            .insert(session_id.to_owned(), now + UNVERIFIED_ACTIVITY_HINT_TTL);
+    }
+}
+
+pub fn unverified_hook_hint(
+    db: &Arc<Mutex<Connection>>,
+    session_id: &str,
+    now: std::time::Instant,
+) -> Option<&'static str> {
+    let key = Arc::as_ptr(db) as usize;
+    let mut map = UNVERIFIED_HOOK_STATUS.lock().ok()?;
+    let entry = map.get_mut(&key)?;
+    entry.hints.retain(|_, exp| *exp > now);
+    entry
+        .hints
+        .get(session_id)
+        .filter(|exp| **exp > now)
+        .map(|_| UNVERIFIED_ACTIVITY_HINT_TEXT)
+}
+
+pub fn record_unverified_hook_drop(db: &Arc<Mutex<Connection>>) {
+    let key = Arc::as_ptr(db) as usize;
+    if let Ok(mut map) = UNVERIFIED_HOOK_STATUS.lock() {
+        let entry = map.entry(key).or_default();
+        entry.drops = entry.drops.saturating_add(1);
+    }
+}
+
+pub fn unverified_hook_drops(db: &Arc<Mutex<Connection>>) -> u64 {
+    let key = Arc::as_ptr(db) as usize;
+    UNVERIFIED_HOOK_STATUS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).map(|e| e.drops))
+        .unwrap_or(0)
+}

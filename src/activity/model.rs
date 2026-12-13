@@ -8,7 +8,11 @@ pub const ACTIVITY_ENDED_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
 pub const ACTIVITY_INGEST_QUEUE_CAP: usize = 256;
 pub const ACTIVITY_MAX_CORRELATIONS: usize = 8;
 pub const ACTIVITY_HOOK_ACK_CAP_MS: u64 = 50;
-pub const ACTIVITY_HOOK_DEADLINE_MS: u64 = ACTIVITY_HOOK_ACK_CAP_MS + 100;
+pub const ACTIVITY_HOOK_DEADLINE_MS: u64 = if cfg!(target_os = "linux") {
+    450
+} else {
+    ACTIVITY_HOOK_ACK_CAP_MS + 100
+};
 pub const ACTIVITY_HOOK_MAX_STDIN_BYTES: usize = 1024 * 1024;
 pub const ACTIVITY_HOOK_MAX_JSON_DEPTH: usize = 32;
 pub const ACTIVITY_HOOK_MAX_FRAME_BYTES: usize = 1024;

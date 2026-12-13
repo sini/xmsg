@@ -335,6 +335,8 @@ service client's `AgentClient` use it:
 | `{"action":"mcp_start","schema_version"?,"label"?,…}` | Sent once by `xmsg mcp` at startup to register its session; not for other clients |
 | `{"action":"executor_launch_lookup","schema_version","nonce","pane_pid"}` | `{"status":"ok","address","node","activity"?}`; the executor's launch lookup, not for other clients. <Status id="mission-control.approval-binding" /> `activity` is `{ state_epoch, incarnation }` only for one live bare-id Claude tag whose activity row the pane's own live process owns ([attested activity](/reference/executor-contracts/#attested-activity-on-harness_address)) |
 
+On Linux, `agent.sock` captures the peer's ancestry snapshot at `accept()` time and bounds Claude hook delivery at `450 ms` while keeping the step-0 early ack. If a hook exits past the cap before attestation completes, only an existing, unambiguous live Claude registration matching the session receives a short-lived `"activity received, status unverified"` hint (never entering authority, control or approval readiness, attention, durable history, or overwriting verified `idle`, `working`, or `blocked` states); ambiguous or mismatched hooks increment `claude_hook_unverified_drops` on `GET /healthz`.
+
 ---
 
 ## `register.sock` frames

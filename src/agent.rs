@@ -812,14 +812,22 @@ pub async fn run_agent_server_with_listener(
         }
 
         // In leaf mode the caller's identity is the leaf principal plus the uid check above, without /proc.
-        let initial_starttime = if state.is_leaf() || (peer.is_unmapped() && peer.is_pin_alive()) {
-            "0".to_string()
+        let (initial_starttime, accept_dead_peer, accept_ancestry) = if state.is_leaf()
+            || (peer.is_unmapped() && peer.is_pin_alive())
+        {
+            ("0".to_string(), false, Vec::new())
         } else {
             match peer.starttime(&state.agy_config.proc_root) {
-                Ok(st) => st,
+                Ok(st) => {
+                    let ancestry: Vec<(u32, String)> =
+                        process::Ancestry::from_peer(&state.agy_config.proc_root, &peer)
+                            .take(32)
+                            .collect();
+                    (st, false, ancestry)
+                }
                 Err(e) => {
-                    tracing::warn!("failed to get starttime for peer PID {peer_pid}: {e}");
-                    continue;
+                    tracing::debug!("peer PID {peer_pid} exited before accept starttime read: {e}");
+                    (String::new(), true, Vec::new())
                 }
             }
         };
@@ -926,13 +934,9 @@ pub async fn run_agent_server_with_listener(
                     break;
                 }
 
-                // Verify peer PID is still live and starttime has not changed
-                if !state_clone.is_leaf()
-                    && !peer.is_alive(&state_clone.agy_config.proc_root, &initial_starttime)
-                {
-                    tracing::warn!("peer PID {peer_pid} died or starttime changed");
-                    break;
-                }
+                let peer_dead = !state_clone.is_leaf()
+                    && (accept_dead_peer
+                        || !peer.is_alive(&state_clone.agy_config.proc_root, &initial_starttime));
 
                 let line = match std::str::from_utf8(&byte_buf) {
                     Ok(s) => s.to_string(),
@@ -960,47 +964,81 @@ pub async fn run_agent_server_with_listener(
                         if act_frame.harness == crate::activity::ActivityHarness::Claude {
                             let proc_root = &state_clone.agy_config.proc_root;
                             let mut walk = crate::process::Ancestry::from_peer(proc_root, &peer);
-                            // On Linux, step 0 pins peer.pid (SO_PEERPIDFD) and reads
-                            // /proc/<peer_pid>/stat; ack right after step 0 so the hook exits
-                            // while its parent stays alive. On Darwin there is no SO_PEERPIDFD
-                            // and proc_pid_rusage fails once a non-exec parent shell exits to
-                            // zombie, so complete the ancestry walk before acking.
-                            let step0 = if cfg!(target_os = "linux") {
-                                let s0 = walk.next();
+                            let step0 = if accept_dead_peer {
+                                None
+                            } else if cfg!(target_os = "linux") {
+                                let s0 = accept_ancestry.first().cloned().or_else(|| walk.next());
                                 let _ = writer.write_all(b"{\"ok\":true}\n").await;
                                 let _ = writer.flush().await;
                                 #[cfg(test)]
                                 tests::run_after_activity_ack_hook();
                                 s0
                             } else {
-                                walk.next()
+                                accept_ancestry.first().cloned().or_else(|| walk.next())
                             };
 
+                            let sessions =
+                                crate::registry::read_session_entries(&state_clone.sessions_dirs);
                             let attested = step0.and_then(|s0| {
-                                let sessions = crate::registry::read_session_entries(
-                                    &state_clone.sessions_dirs,
-                                );
-                                std::iter::once(s0).chain(walk.take(31)).find_map(|(pid, st)| {
+                                let match_entry = |(pid, st): &(u32, String)| {
                                     sessions.iter().find_map(|entry| {
                                         (entry.session_id == act_frame.session
-                                            && entry.pid == pid
+                                            && entry.pid == *pid
                                             && crate::process::claude_start_token_matches(
                                                 proc_root,
-                                                &st,
+                                                st,
                                                 &entry.proc_start,
                                             ))
                                         .then_some(crate::activity::OwnerProof {
-                                            pid,
+                                            pid: *pid,
                                             started_at: st.parse::<u64>().unwrap_or(0),
                                         })
                                     })
-                                })
+                                };
+                                if !accept_ancestry.is_empty() {
+                                    accept_ancestry.iter().find_map(match_entry)
+                                } else {
+                                    std::iter::once(s0)
+                                        .chain(walk.take(31))
+                                        .find_map(|pair| match_entry(&pair))
+                                }
                             });
-                            if !cfg!(target_os = "linux") {
+                            if !cfg!(target_os = "linux") && !accept_dead_peer {
                                 let _ = writer.write_all(b"{\"ok\":true}\n").await;
                                 let _ = writer.flush().await;
                             }
                             let Some(attested) = attested else {
+                                // Over-the-cap or unattested hook: only an existing, unambiguous
+                                // live Claude registration matching the session may receive an
+                                // ephemeral hint; otherwise record an unattributed drop.
+                                let live_claude: Vec<_> = sessions
+                                    .iter()
+                                    .filter(|entry| {
+                                        crate::process::starttime(proc_root, entry.pid)
+                                            .ok()
+                                            .is_some_and(|st| {
+                                                crate::process::claude_start_token_matches(
+                                                    proc_root,
+                                                    &st,
+                                                    &entry.proc_start,
+                                                )
+                                            })
+                                    })
+                                    .collect();
+                                if live_claude.len() == 1
+                                    && live_claude[0].session_id == act_frame.session
+                                {
+                                    crate::activity::record_unverified_hook_hint(
+                                        &state_clone.db,
+                                        &live_claude[0].session_id,
+                                        std::time::Instant::now(),
+                                    );
+                                } else {
+                                    crate::activity::record_unverified_hook_drop(&state_clone.db);
+                                }
+                                if accept_dead_peer {
+                                    break;
+                                }
                                 continue;
                             };
                             act_frame.owner = Some(attested);
@@ -1015,6 +1053,10 @@ pub async fn run_agent_server_with_listener(
                             }
                             continue;
                         }
+                        if peer_dead {
+                            tracing::warn!("peer PID {peer_pid} died or starttime changed");
+                            break;
+                        }
                         let _ = writer.write_all(b"{\"ok\":true}\n").await;
                         let _ = writer.flush().await;
                         if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
@@ -1022,6 +1064,11 @@ pub async fn run_agent_server_with_listener(
                         }
                         continue;
                     }
+                }
+
+                if peer_dead {
+                    tracing::warn!("peer PID {peer_pid} died or starttime changed");
+                    break;
                 }
 
                 let frame: AgentFrame = match parse_agent_frame(trimmed) {
@@ -5518,12 +5565,22 @@ mod tests {
 
     #[test]
     fn hook_deadline_respects_measured_budget() {
-        assert_eq!(
-            crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
-            crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS + 100
-        );
-        const {
-            assert!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS <= 200);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS, 450);
+            const {
+                assert!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS <= 500);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
+                crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS + 100
+            );
+            const {
+                assert!(crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS <= 200);
+            }
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -5531,7 +5588,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
         let accept_thread = std::thread::spawn(move || {
             let (_stream, _) = listener.accept().unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            std::thread::sleep(std::time::Duration::from_millis(600));
         });
 
         let frame = crate::activity::hook::normalize_hook_payload(
@@ -5552,14 +5609,16 @@ mod tests {
         );
         let elapsed = t0.elapsed();
         assert!(!ok, "wedged server without ack must fail-open via timeout");
+        let bound_ms = if cfg!(target_os = "linux") {
+            500
+        } else {
+            crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS + 150
+        };
         assert!(
-            elapsed
-                < std::time::Duration::from_millis(
-                    crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS + 150
-                ),
-            "hook took {:?}, expected bounded by ack cap ({} ms)",
+            elapsed < std::time::Duration::from_millis(bound_ms),
+            "hook took {:?}, expected bounded by {} ms",
             elapsed,
-            crate::activity::model::ACTIVITY_HOOK_ACK_CAP_MS
+            bound_ms
         );
         let _ = accept_thread.join();
     }
