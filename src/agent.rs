@@ -948,6 +948,10 @@ pub async fn run_agent_server_with_listener(
                 let peer_dead = !state_clone.is_leaf()
                     && (accept_dead_peer
                         || !peer.is_alive(&state_clone.agy_config.proc_root, &initial_starttime));
+                if !cfg!(target_os = "linux") && peer_dead {
+                    tracing::warn!("agent.sock: peer PID {peer_pid} is no longer alive; closing");
+                    break;
+                }
 
                 let line = match std::str::from_utf8(&byte_buf) {
                     Ok(s) => s.to_string(),
