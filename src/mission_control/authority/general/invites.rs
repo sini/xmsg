@@ -523,6 +523,14 @@ mod tests {
         let token = authority.mint_invite(id, "review-owner", 900, 16).unwrap();
         let reviewer = authority.redeem_invite(&token).unwrap();
         assert_eq!(reviewer.record.grants, Grants::Owner);
+        assert_eq!(
+            authority
+                .locked()
+                .unwrap()
+                .owner_send_identity(&reviewer.record)
+                .unwrap(),
+            None,
+        );
         let reviewer_id = &reviewer.record.record_id;
         assert!(authority
             .mint_invite(reviewer_id, "review-owner", 900, 16)

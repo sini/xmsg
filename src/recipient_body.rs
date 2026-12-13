@@ -72,7 +72,7 @@ pub(crate) fn purge(db: &Connection) -> rusqlite::Result<usize> {
     }
 }
 
-fn current_incarnation(
+pub(crate) fn current_incarnation(
     db: &Connection,
     proc_root: &Path,
     recipient: &str,

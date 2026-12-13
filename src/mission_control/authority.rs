@@ -800,6 +800,26 @@ impl State {
             .map_err(Into::into)
     }
 
+    pub(super) fn owner_send_identity(&self, record: &Record) -> Result<Option<(String, String)>> {
+        if record.class != Class::Browser
+            || record.grants != Grants::Owner
+            || record.on_behalf_of.is_some()
+            || record.parent_record.is_some()
+            || self.reviewer_record(record)?
+        {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT issuer, subject FROM owners WHERE principal=?1 AND entitled=1
+                 UNION ALL SELECT issuer, subject FROM general_principals WHERE principal=?1",
+                [&record.principal],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub(super) fn approval_decision_carrier(
         &self,
         record_id: &str,
@@ -2611,6 +2631,12 @@ mod tests {
             .unwrap();
         {
             let state = authority.locked().unwrap();
+            assert_eq!(
+                state.owner_send_identity(&owner.record).unwrap(),
+                Some((ISSUER.into(), "actor-subject".into()))
+            );
+            assert_eq!(state.owner_send_identity(&native.record).unwrap(), None);
+            assert_eq!(state.owner_send_identity(&grantee.record).unwrap(), None);
             assert_eq!(
                 state
                     .approval_decision_carrier(&owner.record.record_id)

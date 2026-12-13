@@ -70,6 +70,26 @@ async fn create_fed_test_node(
     listener_opt: Option<TcpListener>,
     rate_limiter_opt: Option<Arc<RateLimiter>>,
 ) -> FedTestNode {
+    let peers = PeersMap::new(peers.into_iter().map(|p| (p.name.clone(), p)).collect());
+    create_fed_test_node_with_map(
+        name,
+        peers,
+        creds,
+        trusted_svc_exes,
+        listener_opt,
+        rate_limiter_opt,
+    )
+    .await
+}
+
+async fn create_fed_test_node_with_map(
+    name: &str,
+    peers: PeersMap,
+    creds: (Vec<u8>, Vec<u8>, String),
+    trusted_svc_exes: Vec<String>,
+    listener_opt: Option<TcpListener>,
+    rate_limiter_opt: Option<Arc<RateLimiter>>,
+) -> FedTestNode {
     let temp = tempdir().unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -135,11 +155,7 @@ async fn create_fed_test_node(
     storage::init_db(&db_conn).unwrap();
     let db = Arc::new(Mutex::new(db_conn));
 
-    let mut peers_map = HashMap::new();
-    for p in peers {
-        peers_map.insert(p.name.clone(), p);
-    }
-    let peers_arc = Arc::new(PeersMap::new(peers_map));
+    let peers_arc = Arc::new(peers);
 
     let (notify_tx, _) = tokio::sync::broadcast::channel(32);
     let (pi_notify_tx, _) = tokio::sync::broadcast::channel(32);
@@ -1002,4 +1018,163 @@ async fn test_oracle_4_refused_target_does_not_consume_rate_limit_or_create_stor
 
     // And refused message is STILL not in store
     assert!(storage::get_message(&db, refused_id).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    const ENDPOINT: &str = "643f5b12-3fe0-46de-a06b-400203fab33f";
+    let leaf = generate_self_signed_ed25519("mc-leaf").unwrap();
+    let other = generate_self_signed_ed25519("other-peer").unwrap();
+    let host = generate_self_signed_ed25519("owner-target").unwrap();
+    let peers = PeersMap::load_from_json(&serde_json::json!({
+        "peers":{
+            "mc-leaf":{"address":"127.0.0.1:1","pin":leaf.2,"leaf":true,"allow":["send","relayed"]},
+            "other-peer":{"address":"127.0.0.1:1","pin":other.2,"leaf":true,"allow":["send"]},
+        },
+        "owner_attested_send":{"accept":{"leaf":leaf.2,"issuer":"https://owner-issuer.test","subject":"owner-sub"}},
+    }).to_string()).unwrap();
+    let node = create_fed_test_node_with_map("owner-target", peers, host, vec![], None, None).await;
+    let (_socket, inbox) =
+        create_claude_session_fixture(&node.sessions_dir, ENDPOINT, "attestation-target");
+
+    let proc_root = &node.fed_state.agy_config.proc_root;
+    std::fs::create_dir_all(proc_root.join("sys/kernel/random")).unwrap();
+    std::fs::write(
+        proc_root.join("sys/kernel/random/boot_id"),
+        "fixture-boot\n",
+    )
+    .unwrap();
+    let pid = std::process::id();
+    let started: i64 = xmsg::process::starttime(proc_root, pid)
+        .unwrap()
+        .parse()
+        .unwrap();
+    {
+        let db = node.db.lock().unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO session_activity_meta VALUES (1, ?1, 1)",
+            ["epoch-fixture"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_activity
+          (address,harness,incarnation,owner_pid,owner_started_at,owner_boot_id,
+           state,open_correlations,changed_at,fresh_at)
+          VALUES (?1,'claude',1,?2,?3,'fixture-boot','working','[]',1,1)",
+            rusqlite::params![ENDPOINT, pid, started],
+        )
+        .unwrap();
+    }
+    let client = |cert: &(Vec<u8>, Vec<u8>, String)| {
+        let engine = base64::engine::general_purpose::STANDARD;
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            engine.encode(&cert.0), engine.encode(&cert.1),
+        );
+        reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .identity(reqwest::Identity::from_pem(pem.as_bytes()).unwrap())
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    };
+    let mc = client(&leaf);
+    let impostor = client(&other);
+    let root = format!("https://{}", node.fed_addr);
+    let mut deliveries = 0;
+    let first = ulid::Ulid::new().to_string();
+    for (arm, marked) in [
+        ("valid", true),
+        ("replay", false),
+        ("forged-peer", false),
+        ("stripped", false),
+        ("relay", false),
+        ("replacement", false),
+    ] {
+        let id = if matches!(arm, "valid" | "replay") {
+            first.clone()
+        } else {
+            ulid::Ulid::new().to_string()
+        };
+        let text = "synthetic direct-hop instruction";
+        let now = storage::now_epoch_secs();
+        let mut msg = serde_json::json!({
+            "v":xmsg::fed::WIRE_VERSION,"id":id,"origin":{"service":"mission-control","node":"mc-leaf"},
+            "to":{"ref":ENDPOINT},"body":text,"thread_id":id,"created_at":now,
+        });
+        if arm == "relay" {
+            msg["forwarded"] = serde_json::json!({
+                "forwarder":xmsg::node::node_name_from_pin(&leaf.2).unwrap(),
+            });
+        }
+        let mark = serde_json::json!({
+            "version":1,"issuer":"https://owner-issuer.test","subject":"owner-sub",
+            "node":node.name,"endpoint":format!("{ENDPOINT}@{}",node.name),"state_epoch":"epoch-fixture",
+            "incarnation":1,"message_id":id,"body_sha256":hex::encode(Sha256::digest(text.as_bytes())),
+            "issued_at":now,"expires_at":now+300,
+        });
+        if arm == "replacement" {
+            node.db
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE session_activity SET incarnation=2 WHERE address=?1",
+                    [ENDPOINT],
+                )
+                .unwrap();
+        }
+        let sender = if arm == "forged-peer" { &impostor } else { &mc };
+        let (path, body) = if arm == "stripped" {
+            ("/fed/v2/messages", msg)
+        } else {
+            (
+                "/fed/v2/messages/owner-attestation",
+                serde_json::json!({"message":msg,"attestation":mark}),
+            )
+        };
+        let response = sender
+            .post(format!("{root}{path}"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let reply = response.text().await.unwrap();
+        assert!(status.is_success(), "{arm}: {status} {reply}");
+        if arm == "replay" {
+            assert_eq!(inbox.lock().unwrap().len(), deliveries);
+            continue;
+        }
+        deliveries += 1;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while inbox.lock().unwrap().len() < deliveries {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let line: Value = serde_json::from_str(&inbox.lock().unwrap()[deliveries - 1]).unwrap();
+        let content = line["message"]["content"].as_str().unwrap();
+        assert_eq!(
+            content.contains("authority=\"mc-attested-owner\""),
+            marked,
+            "{arm}"
+        );
+        assert_eq!(
+            content.contains("Owner via Mission Control"),
+            marked,
+            "{arm}"
+        );
+        assert_eq!(line["message"]["role"], "user");
+        assert!(
+            content.contains(text)
+                && content.contains(&id)
+                && content.contains("reply with the xmsg reply tool"),
+            "{arm}"
+        );
+    }
 }

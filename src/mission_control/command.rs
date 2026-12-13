@@ -2289,12 +2289,25 @@ impl Issuer {
                 issuer
                     .command_entitled_stored(&state, &row.record_id, &request)
                     .map_err(|_| "denied")
-                    .and_then(|_| issuer.commands.binding(&send.target))
+                    .and_then(|record| {
+                        let to = issuer.commands.binding(&send.target)?;
+                        let author = state.owner_send_identity(&record).ok().flatten().map(
+                            |(issuer, subject)| crate::owner_attested_send::Author {
+                                issuer,
+                                subject,
+                                node: send.target.node.clone(),
+                                endpoint: to.clone(),
+                                state_epoch: send.target.state_epoch.clone(),
+                                incarnation: send.target.incarnation,
+                            },
+                        );
+                        Ok((to, author))
+                    })
             };
             let outcome = match (to, issuer.commands.send.as_ref()) {
                 (Err(code), _) => SendOutcome::Refused(code),
                 (Ok(_), None) => SendOutcome::Refused("unattested"),
-                (Ok(to), Some(plane_a::SendConfig::HttpSocket(socket))) => {
+                (Ok((to, _)), Some(plane_a::SendConfig::HttpSocket(socket))) => {
                     let socket = socket.clone();
                     let (text, key) = (send.params.text.clone(), key.clone());
                     tokio::task::spawn_blocking(move || plane_a::post(&socket, &to, &text, &key))
@@ -2302,11 +2315,14 @@ impl Issuer {
                         .unwrap_or(SendOutcome::EffectUnknown)
                 }
                 // Starting, failed or exited: nothing is called.
-                (Ok(to), Some(plane_a::SendConfig::Leaf(_))) => match issuer.commands.leaf_router()
-                {
-                    None => SendOutcome::Refused("executor_unreachable"),
-                    Some(router) => plane_a::post_leaf(router, &to, &send.params.text, &key).await,
-                },
+                (Ok((to, author)), Some(plane_a::SendConfig::Leaf(_))) => {
+                    match issuer.commands.leaf_router() {
+                        None => SendOutcome::Refused("executor_unreachable"),
+                        Some(router) => {
+                            plane_a::post_leaf(router, &to, &send.params.text, &key, author).await
+                        }
+                    }
+                }
             };
             issuer.settle_send(row, request, key, outcome);
         });

@@ -185,9 +185,27 @@ pub fn assemble_envelope(from_name: &str, sanitized_body: &str) -> String {
 /// Serializes typed `InboxLine` into JSON with serde_json, appending a single `\n`.
 /// Never uses format! or string concatenation for the JSON structure.
 pub fn encode_transport_line(from_name: &str, raw_body: &str) -> Result<String, AppError> {
+    encode_transport_line_with_owner(from_name, raw_body, false)
+}
+
+pub(crate) fn encode_transport_line_with_owner(
+    from_name: &str,
+    raw_body: &str,
+    owner: bool,
+) -> Result<String, AppError> {
     crate::fed::validate_no_control_chars("from_name", from_name)?;
     let sanitized_body = sanitize_body(raw_body);
-    let envelope = assemble_envelope(from_name, &sanitized_body);
+    let envelope = if owner {
+        let from = from_name
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!("<cross-session-message from-name=\"{from}\" authority=\"mc-attested-owner\">\n{}\n</cross-session-message>",
+            crate::owner_attested_send::presentation(&sanitized_body, true))
+    } else {
+        assemble_envelope(from_name, &sanitized_body)
+    };
 
     let line_struct = InboxLine {
         r#type: "user".to_string(),
@@ -205,6 +223,13 @@ pub fn encode_transport_line(from_name: &str, raw_body: &str) -> Result<String, 
 
 /// Delivers a single newline-delimited JSON line to the target Unix domain socket.
 pub async fn deliver_to_socket(socket_path: &Path, line: &str) -> Result<(), AppError> {
+    deliver_to_socket_checked(socket_path, || Ok(std::borrow::Cow::Borrowed(line))).await
+}
+
+pub(crate) async fn deliver_to_socket_checked<'a>(
+    socket_path: &Path,
+    prepare_line: impl FnOnce() -> Result<std::borrow::Cow<'a, str>, AppError>,
+) -> Result<(), AppError> {
     crate::registry::validate_messaging_socket_path(socket_path)
         .map_err(|e| AppError::InboxUnavailable(format!("invalid messaging socket path: {e}")))?;
 
@@ -219,6 +244,7 @@ pub async fn deliver_to_socket(socket_path: &Path, line: &str) -> Result<(), App
         Err(_) => return Err(AppError::InboxTimeout),
     };
 
+    let line = prepare_line()?;
     let write_fut = async {
         stream.write_all(line.as_bytes()).await?;
         stream.flush().await?;

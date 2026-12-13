@@ -597,6 +597,7 @@ pub struct PeersMap {
     /// Transparent routing as a hub: the entries this node relays between (`routed`).
     pub routed: std::collections::HashSet<String>,
     pub reverse_observe: crate::observe_relay::Config,
+    pub(crate) owner_attested_send: crate::owner_attested_send::Policy,
     pub discovery: crate::discovery::Config,
     /// The pairing store revision this generation's authority was merged from.
     pub authority_revision: u64,
@@ -1583,6 +1584,7 @@ impl PeersMap {
         };
         let mut hub_config: Option<HubConfig> = None;
         let mut reverse_observe = crate::observe_relay::Config::default();
+        let mut owner_attested_send = crate::owner_attested_send::Policy::default();
         let mut deny = DenyPolicy::default();
         let mut discovery = crate::discovery::Config::default();
         let mut discovery_roots = HashMap::new();
@@ -1594,7 +1596,12 @@ impl PeersMap {
                 if is_wrapped {
                     for k in map.keys() {
                         match k.as_str() {
-                            "peers" | "hub" | "reverse_observe" | "deny" | "discovery" => {}
+                            "peers"
+                            | "hub"
+                            | "reverse_observe"
+                            | "deny"
+                            | "discovery"
+                            | "owner_attested_send" => {}
                             other => {
                                 return Err(format!("unknown field '{other}' in peers config"));
                             }
@@ -1613,11 +1620,15 @@ impl PeersMap {
                         #[serde(default)]
                         reverse_observe: crate::observe_relay::Config,
                         #[serde(default)]
+                        owner_attested_send: crate::owner_attested_send::Policy,
+                        #[serde(default)]
                         discovery: serde_json::Value,
                     }
                     let w: Wrapped = serde_json::from_str(json_str)
                         .map_err(|_| "'peers' field must be an object".to_string())?;
                     w.reverse_observe.validate()?;
+                    w.owner_attested_send.validate()?;
+                    owner_attested_send = w.owner_attested_send;
                     w.deny.validate()?;
                     deny = w.deny;
                     reverse_observe = w.reverse_observe;
@@ -2096,6 +2107,7 @@ impl PeersMap {
         map.route = route;
         map.routed = routed;
         map.reverse_observe = reverse_observe;
+        map.owner_attested_send = owner_attested_send;
         map.deny = deny;
         map.discovery = discovery;
         map.discovery_roots = discovery_roots;
@@ -4190,6 +4202,10 @@ pub fn build_fed_router(fed_state: Arc<FedState>) -> Router {
             post(fed_attachment_answer_handler),
         )
         .route("/fed/v2/messages", post(fed_send_message_handler))
+        .route(
+            crate::owner_attested_send::ROUTE,
+            post(fed_owner_message_handler),
+        )
         .route("/fed/v2/replies", post(fed_reply_handler))
         .route(
             "/fed/v2/messages/{id}/replies",
@@ -4213,6 +4229,26 @@ async fn fed_send_message_handler(
     Extension(peer): Extension<Arc<AuthenticatedPeer>>,
     headers: axum::http::HeaderMap,
     Json(envelope): Json<FedEnvelope>,
+) -> Result<Response, AppError> {
+    fed_send_message(fed_state, peer, headers, envelope, None).await
+}
+
+async fn fed_owner_message_handler(
+    State(fed_state): State<Arc<FedState>>,
+    Extension(peer): Extension<Arc<AuthenticatedPeer>>,
+    headers: axum::http::HeaderMap,
+    Json(packet): Json<crate::owner_attested_send::Inbound>,
+) -> Result<Response, AppError> {
+    let mark = packet.attestation.map(serde_json::from_value);
+    fed_send_message(fed_state, peer, headers, packet.message, mark).await
+}
+
+async fn fed_send_message(
+    fed_state: Arc<FedState>,
+    peer: Arc<AuthenticatedPeer>,
+    headers: axum::http::HeaderMap,
+    envelope: FedEnvelope,
+    mark: Option<Result<crate::owner_attested_send::Mark, serde_json::Error>>,
 ) -> Result<Response, AppError> {
     let live_only = headers.contains_key(LIVE_ONLY_HEADER);
     let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
@@ -4636,6 +4672,33 @@ async fn fed_send_message_handler(
         None
     };
 
+    let marked_for = || {
+        let Some(Ok(mark)) = &mark else { return false };
+        let crate::http::ResolvedTarget::Claude(session, _) = &target else {
+            return false;
+        };
+        let endpoint = format!("{}@{}", session.session_id, fed_state.node_name);
+        let activity = fed_state.db.lock().ok().and_then(|db| {
+            crate::recipient_body::current_incarnation(
+                &db,
+                &fed_state.agy_config.proc_root,
+                &endpoint,
+                Some(session.pid),
+            )
+            .ok()
+            .flatten()
+        });
+        mark.permits_handoff(
+            &fed_state.current_peers(),
+            &peer,
+            &envelope,
+            &endpoint,
+            activity.as_ref(),
+            storage::now_epoch_secs(),
+        )
+    };
+    let marked_at_admission = marked_for();
+
     // 6. Idempotent delivery (X1): an ID recorded as delivered, queued or being delivered
     // is answered from its record, never delivered again. An ID recorded as a failure was
     // not delivered, so it is delivered again (a keyed retry keeps its message ID).
@@ -4654,15 +4717,15 @@ async fn fed_send_message_handler(
         return_host: Some(peer.name.clone()),
         thread_id: envelope.thread_id.clone(),
     };
-    {
+    let marked = {
         let db = fed_state
             .db
             .lock()
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        if let Some(existing) = storage::get_message(&db, &envelope.id)
-            .map_err(|e| AppError::Internal(e.to_string()))?
-            .filter(|m| storage::outcome_reached(&m.outcome))
-        {
+        let existing = storage::get_message(&db, &envelope.id)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let first_admission = existing.is_none();
+        if let Some(existing) = existing.filter(|m| storage::outcome_reached(&m.outcome)) {
             return Ok((
                 StatusCode::ACCEPTED,
                 Json(DeliveryResponse {
@@ -4687,15 +4750,21 @@ async fn fed_send_message_handler(
             envelope.created_at,
         )?;
         storage::upsert_message(&tx, &pre_record).map_err(|e| AppError::Internal(e.to_string()))?;
+        let marked = marked_at_admission && first_admission;
+        if mark.is_some() {
+            crate::owner_attested_send::audit(&tx, &envelope.id, marked, storage::now_epoch_secs())
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+        }
         if envelope.forwarded.is_some() {
             storage::insert_forwarded_message(&tx, &envelope.id, &peer.name, envelope.created_at)
                 .map_err(|e| AppError::Internal(e.to_string()))?;
         }
         tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
-    }
+        marked
+    };
 
     // 8. Deliver to local target session
-    let deliver_res = crate::surface::deliver_until(
+    let deliver_res = crate::surface::deliver_federated_until(
         &fed_state.local(),
         &target,
         &from_name,
@@ -4703,6 +4772,7 @@ async fn fed_send_message_handler(
         &envelope.body,
         origin,
         envelope.to.expires_at,
+        || marked && marked_for(),
     )
     .await;
 
@@ -6852,6 +6922,16 @@ pub async fn send_federated_message_with(
     envelope: &FedEnvelope,
     live_only: bool,
 ) -> Result<DeliveryResponse, AppError> {
+    send_federated_message_with_mark(fed_state, peer_name, envelope, live_only, None).await
+}
+
+pub(crate) async fn send_federated_message_with_mark(
+    fed_state: &FedState,
+    peer_name: &str,
+    envelope: &FedEnvelope,
+    live_only: bool,
+    mark: Option<&crate::owner_attested_send::Mark>,
+) -> Result<DeliveryResponse, AppError> {
     let current_peers = fed_state.current_peers();
     let peer = current_peers
         .get_peer_config(peer_name)
@@ -6918,7 +6998,10 @@ pub async fn send_federated_message_with(
         }
     }
     let sender = sender.expect("connect loop either assigned sender or returned Err");
-    send_federated_message_request(fed_state, peer_name, envelope, live_only, sender, None).await
+    send_federated_message_request(
+        fed_state, peer_name, envelope, live_only, sender, None, mark,
+    )
+    .await
 }
 
 pub(crate) async fn send_federated_message_prepared_with(
@@ -6927,6 +7010,7 @@ pub(crate) async fn send_federated_message_prepared_with(
     envelope: &FedEnvelope,
     live_only: bool,
     dial: crate::discovery::dial::Dial,
+    mark: Option<&crate::owner_attested_send::Mark>,
 ) -> Result<DeliveryResponse, AppError> {
     let policy = dial.current_policy(fed_state)?;
     let peer = policy
@@ -6957,6 +7041,7 @@ pub(crate) async fn send_federated_message_prepared_with(
         live_only,
         authority.sender(sender),
         Some(policy.clone()),
+        mark,
     )
     .await
 }
@@ -6968,13 +7053,31 @@ async fn send_federated_message_request(
     live_only: bool,
     mut sender: CheckedSender<http_body_util::Full<bytes::Bytes>>,
     expected_policy: Option<Arc<PeersMap>>,
+    mark: Option<&crate::owner_attested_send::Mark>,
 ) -> Result<DeliveryResponse, AppError> {
     let req_fut = async move {
-        let body_bytes =
-            serde_json::to_vec(envelope).map_err(|e| AppError::Internal(e.to_string()))?;
+        let peers = fed_state.current_peers();
+        let mark = mark.filter(|_| {
+            peers
+                .owner_attested_send
+                .send_to
+                .iter()
+                .any(|entry| entry == peers.canonical_name(peer_name).unwrap_or(peer_name))
+        });
+        let (path, body_bytes) = match mark {
+            Some(attestation) => (
+                crate::owner_attested_send::ROUTE,
+                serde_json::to_vec(&crate::owner_attested_send::Outbound {
+                    message: envelope,
+                    attestation,
+                }),
+            ),
+            None => ("/fed/v2/messages", serde_json::to_vec(envelope)),
+        };
+        let body_bytes = body_bytes.map_err(|e| AppError::Internal(e.to_string()))?;
         let mut req = hyper::Request::builder()
             .method("POST")
-            .uri("/fed/v2/messages")
+            .uri(path)
             .header("content-type", "application/json")
             .header("host", peer_name);
         if live_only {

@@ -485,6 +485,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
         conn.execute_batch(crate::message_body::SCHEMA)?;
         conn.execute_batch(crate::recipient_body::SCHEMA)?;
+        conn.execute_batch(crate::owner_attested_send::SCHEMA)?;
         conn.execute_batch(crate::executor_forward::SCHEMA)?;
         conn.execute_batch(crate::public_selection::SCHEMA)?;
         conn.execute_batch(crate::activity::SCHEMA)?;
@@ -671,6 +672,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     tx.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
     tx.execute_batch(crate::message_body::SCHEMA)?;
     tx.execute_batch(crate::recipient_body::SCHEMA)?;
+    tx.execute_batch(crate::owner_attested_send::SCHEMA)?;
     tx.execute_batch(crate::executor_forward::SCHEMA)?;
     tx.execute_batch(crate::public_selection::SCHEMA)?;
     tx.execute_batch(crate::activity::SCHEMA)?;
@@ -1560,6 +1562,33 @@ pub fn reserve_idempotency_key_with_refs(
     fresh_id: &str,
     ttl_secs: u64,
 ) -> Result<Reservation<IdempotencyRecord>> {
+    reserve_idempotency_key_for_send(
+        conn,
+        principal,
+        key,
+        body,
+        refs_digest,
+        to,
+        from_name,
+        fresh_id,
+        ttl_secs,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_idempotency_key_for_send(
+    conn: &Connection,
+    principal: &str,
+    key: &str,
+    body: &str,
+    refs_digest: Option<&str>,
+    to: &str,
+    from_name: &str,
+    fresh_id: &str,
+    ttl_secs: u64,
+    owner: Option<&crate::owner_attested_send::Author>,
+) -> Result<Reservation<IdempotencyRecord>> {
     let now = now_epoch_secs();
     let cutoff = now.saturating_sub(ttl_secs as i64);
     let tx = conn.unchecked_transaction()?;
@@ -1585,6 +1614,9 @@ pub fn reserve_idempotency_key_with_refs(
             refs_digest
         ],
     )?;
+    if let Some(author) = owner.filter(|_| inserted == 1) {
+        crate::owner_attested_send::reserve_mark(&tx, author, fresh_id, body, now)?;
+    }
     let taken_over = inserted == 0
         && tx.execute(
             "UPDATE idempotency_keys SET outcome = ?4, created_at = ?5

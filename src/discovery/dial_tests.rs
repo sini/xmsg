@@ -1164,6 +1164,7 @@ async fn x6_prepared_send_rejects_a_reloaded_policy_before_request() {
         &envelope,
         false,
         prepared,
+        None,
     )
     .await;
     assert!(

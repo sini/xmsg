@@ -1329,6 +1329,7 @@ pub(crate) async fn deliver_until(
         body,
         origin,
         (None, expires_at, true, false),
+        || false,
     )
     .await
 }
@@ -1376,6 +1377,7 @@ pub(crate) async fn deliver_with_in_reply_to_until(
         body,
         origin,
         (in_reply_to, expires_at, false, false),
+        || false,
     )
     .await
 }
@@ -1396,10 +1398,36 @@ pub(crate) async fn deliver_awaited_notice(
         body,
         Origin::anonymous("xmsg", node),
         (Some(message_id), None, false, true),
+        || false,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn deliver_federated_until(
+    local: &Local<'_>,
+    target: &ResolvedTarget,
+    from_name: &str,
+    message_id: &str,
+    body: &str,
+    origin: Origin,
+    expires_at: Option<i64>,
+    check_owner: impl FnOnce() -> bool,
+) -> Result<(String, String, &'static str), AppError> {
+    deliver_impl(
+        local,
+        target,
+        from_name,
+        message_id,
+        body,
+        origin,
+        (None, expires_at, true, false),
+        check_owner,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn deliver_impl(
     local: &Local<'_>,
     target: &ResolvedTarget,
@@ -1413,6 +1441,7 @@ async fn deliver_impl(
         bool,
         bool,
     ),
+    check_owner: impl FnOnce() -> bool,
 ) -> Result<(String, String, &'static str), AppError> {
     crate::fed::check_origin(&origin)?;
     crate::fed::validate_no_control_chars("from_name", from_name)?;
@@ -1470,8 +1499,11 @@ async fn deliver_impl(
                     "{body}\n\n[xmsg]{ref_part} message_id={message_id} — reply with the xmsg reply tool (tools: send, reply, list, replies){attachment_summary}"
                 ),
             };
-            let line = inbox::encode_transport_line(from_name, &body_with_footer)?;
-            inbox::deliver_to_socket(socket_path, &line).await?;
+            inbox::deliver_to_socket_checked(socket_path, || {
+                inbox::encode_transport_line_with_owner(from_name, &body_with_footer, check_owner())
+                    .map(std::borrow::Cow::Owned)
+            })
+            .await?;
             Ok((
                 session.session_id.clone(),
                 "claude".to_string(),
@@ -2765,17 +2797,37 @@ pub(crate) async fn send_service(
     .await
 }
 
-#[derive(Clone, Copy)]
+pub(crate) async fn send_owner_attested(
+    state: &Arc<AppState>,
+    sender: &Sender,
+    to: &str,
+    text: &str,
+    idempotency_key: Option<&str>,
+    author: crate::owner_attested_send::Author,
+) -> Result<SendResult, AppError> {
+    send_impl(
+        state,
+        sender,
+        to,
+        text,
+        idempotency_key,
+        &[],
+        SendMode::OwnerAttested(author),
+    )
+    .await
+}
+
 enum SendMode {
     Ordinary { awaits_reply: bool },
     Service(Option<i64>),
+    OwnerAttested(crate::owner_attested_send::Author),
 }
 
 impl SendMode {
-    fn expires_at(self) -> Option<i64> {
+    fn expires_at(&self) -> Option<i64> {
         match self {
-            Self::Ordinary { .. } => None,
-            Self::Service(expires_at) => expires_at,
+            Self::Ordinary { .. } | Self::OwnerAttested(_) => None,
+            Self::Service(expires_at) => *expires_at,
         }
     }
 }
@@ -2864,8 +2916,8 @@ async fn send_impl(
         });
     }
     let (target_ref, node) = parse_to(to)?;
-    if let SendMode::Service(expires_at) = mode {
-        validate_service_expiry(expires_at)?;
+    if let SendMode::Service(expires_at) = &mode {
+        validate_service_expiry(*expires_at)?;
         crate::client::validate_service_name(target_ref).map_err(AppError::BadRequest)?;
         if node.is_none() {
             return Err(AppError::BadRequest(
@@ -2884,10 +2936,11 @@ async fn send_impl(
     let principal = sender.idempotency_principal();
     let refs = attachments::normalize_refs(refs, state.max_attachment_bytes)?;
     let digest = attachment_digest(&refs)?;
-    let refs_digest = match mode {
+    let refs_digest = match &mode {
         SendMode::Ordinary {
             awaits_reply: false,
-        } => digest,
+        }
+        | SendMode::OwnerAttested(_) => digest,
         SendMode::Ordinary { awaits_reply: true } => Some(format!(
             "awaits-reply:{}",
             digest.as_deref().unwrap_or_default()
@@ -2906,6 +2959,19 @@ async fn send_impl(
         }
     };
 
+    let owner = match &mode {
+        SendMode::OwnerAttested(author)
+            if state.fed_state.as_ref().is_some_and(|fed| {
+                fed.current_peers()
+                    .owner_attested_send
+                    .send_to
+                    .contains(&author.node)
+            }) =>
+        {
+            Some(author)
+        }
+        _ => None,
+    };
     let message_id = match idempotency_key {
         None => ulid::Ulid::new().to_string(),
         Some(key) => {
@@ -2915,7 +2981,7 @@ async fn send_impl(
             let held = reserve_or_wait(
                 || {
                     let db = state.db.lock().map_err(db_err)?;
-                    storage::reserve_idempotency_key_with_refs(
+                    storage::reserve_idempotency_key_for_send(
                         &db,
                         &principal,
                         key,
@@ -2925,6 +2991,7 @@ async fn send_impl(
                         &from_name,
                         &fresh,
                         ttl,
+                        owner,
                     )
                     .map_err(db_err)
                 },
@@ -3294,12 +3361,22 @@ async fn deliver_send(
                 forwarded: None,
                 attachments: refs.to_vec(),
             };
+            let wire_peer = peers.canonical_name(&peer_key).unwrap_or(&peer_key);
+            let mark = match &mode {
+                SendMode::OwnerAttested(author)
+                    if !leaf && author.endpoint == format!("{key}@{wire_peer}") && author.node == wire_peer
+                        && envelope.origin.service.as_deref() == Some("mission-control") =>
+                    state.db.lock().ok().and_then(|db| {
+                        crate::owner_attested_send::reserved_mark(&db, author, &envelope, now)
+                    }),
+                _ => None,
+            };
             let sent = match prepared {
                 Ok(Some(dial)) => crate::fed::send_federated_message_prepared_with(
-                    &fed_state, &peer_key, &envelope, cached, dial,
+                    &fed_state, &peer_key, &envelope, cached, dial, mark.as_ref(),
                 ).await,
-                Ok(None) => crate::fed::send_federated_message_with(
-                    &fed_state, &peer_key, &envelope, cached,
+                Ok(None) => crate::fed::send_federated_message_with_mark(
+                    &fed_state, &peer_key, &envelope, cached, mark.as_ref(),
                 ).await,
                 Err(error) => Err(error),
             };

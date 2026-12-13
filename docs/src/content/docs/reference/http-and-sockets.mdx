@@ -1377,3 +1377,35 @@ initial work slot and retains its hold charge. Lookup and receipt delivery
 remain independent of submission capacity. HTTP releases admission after
 returning the current durable receipt. A WebSocket receipt-lane overflow
 closes with 4408, after which lookup can recover the durable receipt.
+
+
+## Planned direct owner-attested send
+
+The embedded Mission Control leaf can use `POST /fed/v2/messages/owner-attestation` on a
+direct, authenticated peer connection. Ordinary sends still use `POST /fed/v2/messages`.
+The extension carries a version-1 mark for the exact owner issuer and subject, message ID,
+body digest and live endpoint incarnation. The mark expires five minutes after issuance.
+A receiver allows up to 30 seconds of future clock skew at admission and checks the same
+expiry again before handoff. This timing does not change history retention.
+
+In the embedded leaf's wrapped peers file, set `owner_attested_send.send_to` to the canonical
+node names of upgraded direct receivers. In each receiver's peers file, configure the exact
+accepted leaf identity and the local owner's verified OIDC issuer and subject.
+
+```json
+{
+  "peers": {},
+  "owner_attested_send": {
+    "accept": {
+      "leaf": "spiffe://example.test/host/collector/user/owner",
+      "issuer": "https://identity.example.test",
+      "subject": "owner-subject-at-this-issuer"
+    }
+  }
+}
+```
+
+Add the authenticated leaf to `peers` with the ordinary `send` right. The example shows the
+attribution settings separately. The same setting also accepts an exact SPKI SHA-256 pin.
+Omit `accept` to disable attribution at the recipient. Omit `send_to` to keep the legacy route
+at the sender. No hub may vouch for the mark, and the feature grants no send or approval right.

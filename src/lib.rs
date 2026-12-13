@@ -98,6 +98,8 @@ pub mod observe_relay;
 mod observe_snapshot;
 #[cfg(feature = "daemon")]
 pub mod observe_texts;
+#[cfg(feature = "daemon")]
+pub(crate) mod owner_attested_send;
 #[cfg(all(feature = "daemon", feature = "test-hooks"))]
 pub mod pairing;
 #[cfg(all(feature = "daemon", not(feature = "test-hooks")))]

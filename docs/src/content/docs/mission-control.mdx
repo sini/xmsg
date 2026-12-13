@@ -367,6 +367,19 @@ preview sends only to Claude sessions.
 - When your access is revoked during a send, the send's status is cleared and a later receipt for it is
   ignored. Your draft stays, as described above.
 
+### Planned owner attribution on direct sends
+
+With an embedded leaf, a direct send from the authenticated browser owner can be displayed to
+the exact live Claude session as **Owner via Mission Control (MC-attested)**. The collector
+attests who authored the message. The normal send grant, reply route and harness approvals
+still apply. The recipient checks the configured collector identity, owner issuer and subject,
+target incarnation and message expiry before handoff. Ordinary, relayed and parked deliveries
+keep their existing presentation.
+
+Both peers must opt in. Leave the settings absent to keep ordinary sends. See
+[direct owner-attested send](/reference/http-and-sockets/#planned-direct-owner-attested-send)
+for the receiving policy and the explicit rollout setting.
+
 ### Requests in the preview
 
 <Status id="mission-control.next-requests" />

@@ -217,16 +217,20 @@ pub(super) async fn post_leaf(
     to: &str,
     text: &str,
     key: &str,
+    author: Option<crate::owner_attested_send::Author>,
 ) -> SendOutcome {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
     let body = serde_json::json!({"to": to, "text": text, "idempotency_key": key}).to_string();
-    let Ok(request) = axum::http::Request::post("/v1/messages")
+    let Ok(mut request) = axum::http::Request::post("/v1/messages")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(body))
     else {
         return SendOutcome::Refused("executor_unreachable");
     };
+    if let Some(author) = author {
+        request.extensions_mut().insert(author);
+    }
     // The router runs the leaf's handler; a panic in it is an unknown effect, never a refusal.
     let answered = tokio::spawn(async move {
         let Ok(response) = router.oneshot(request).await;

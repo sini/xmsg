@@ -1272,6 +1272,7 @@ async fn list_recipients_handler(
 async fn send_handler(
     State(state): State<Arc<AppState>>,
     peer: PeerInfo,
+    author: Option<Extension<crate::owner_attested_send::Author>>,
     body: Bytes,
 ) -> Result<Response, AppError> {
     let raw: serde_json::Value = parse_json(&state, &body)?;
@@ -1290,16 +1291,30 @@ async fn send_handler(
         ));
     }
     let sender = http_sender(&state, &peer, req.from.as_deref()).await;
-    let res = surface::send_with_awaited_reply(
-        &state,
-        &sender,
-        &req.to,
-        &req.text,
-        req.idempotency_key.as_deref(),
-        &req.attachments,
-        req.awaits_reply,
-    )
-    .await?;
+    let res = if let Some(Extension(author)) =
+        author.filter(|_| !req.awaits_reply && req.attachments.is_empty())
+    {
+        surface::send_owner_attested(
+            &state,
+            &sender,
+            &req.to,
+            &req.text,
+            req.idempotency_key.as_deref(),
+            author,
+        )
+        .await?
+    } else {
+        surface::send_with_awaited_reply(
+            &state,
+            &sender,
+            &req.to,
+            &req.text,
+            req.idempotency_key.as_deref(),
+            &req.attachments,
+            req.awaits_reply,
+        )
+        .await?
+    };
     Ok((StatusCode::ACCEPTED, Json(res)).into_response())
 }
 
