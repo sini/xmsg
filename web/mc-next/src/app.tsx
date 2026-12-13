@@ -9,7 +9,7 @@ import { Component, Fragment, h } from "preact";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
-import { type ChannelMessageRow, formatAgeMs } from "../../mc-roster/src/projection.ts";
+import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, type HarnessLiveView, type SendState, decisionBusy, sendBusy } from "./client.ts";
@@ -280,7 +280,7 @@ interface ListProps {
   items: Item[];
   sig: string;
   place: Place;
-  names: (address: string | undefined) => string;
+  names: (address: string | undefined) => ResolvedAddressName;
   serverNow: number;
   folds: Map<string, boolean>;
   onWant: (job: FetchJob) => void;
@@ -511,18 +511,20 @@ export class MessageList extends Component<ListProps> {
 }
 
 function MessageRow({ scope, row, text, names, serverNow, onWant }: {
-  scope: Scope; row: ChannelMessageRow; text: RowText; names: (a: string | undefined) => string; serverNow: number;
+  scope: Scope; row: ChannelMessageRow; text: RowText; names: (a: string | undefined) => ResolvedAddressName; serverNow: number;
   onWant: (job: FetchJob) => void;
 }) {
   const at = row.first_at * 1000;
+  const from = names(row.from);
+  const to = names(row.to);
   return (
     <li class={`mc-msg${row.reply_id !== undefined ? " mc-reply" : ""}${text.kind === "pending" ? " mc-pending" : ""}`}
       data-item={row.key} data-scope={scope} data-pending={text.kind === "pending" ? "" : undefined}
       aria-busy={text.kind === "pending" ? "true" : undefined}>
       <div class="mc-msg-head">
-        <span class="mc-who">{names(row.from)}</span>
+        <span class="mc-who" title={from.title}>{from.text}</span>
         <span class="mc-arrow" aria-hidden="true">→</span>
-        <span class="mc-who">{names(row.to)}</span>
+        <span class="mc-who" title={to.title}>{to.text}</span>
         {row.reply_id !== undefined ? <span class="mc-tag">reply</span> : null}
         <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
       </div>
@@ -537,7 +539,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
 }
 
 function FoldRow({ item, names, serverNow, folds }: {
-  item: Extract<Item, { kind: "fold" }>; names: (a: string | undefined) => string; serverNow: number;
+  item: Extract<Item, { kind: "fold" }>; names: (a: string | undefined) => ResolvedAddressName; serverNow: number;
   folds: Map<string, boolean>;
 }) {
   const noneRows = item.rows.flatMap((r) => (r.text.kind === "none" ? [{ row: r.row, why: r.text.why }] : []));
@@ -558,10 +560,14 @@ function FoldRow({ item, names, serverNow, folds }: {
           {n} message{n === 1 ? "" : "s"} without text: {reason}{pending > 0 ? ` (loading ${pending})` : ""} · {first === last ? first : `${first}–${last}`}
         </summary>
         <ul class="mc-fold-rows">
-          {item.rows.map(({ row, text }) => (
-            <li key={row.key}>{names(row.from)} → {names(row.to)} · {formatWhen(row.first_at * 1000, serverNow)}
-              {row.reply_id !== undefined ? " · reply" : ""}{text.kind === "none" ? (whys.size > 1 ? ` · ${plainWhy(text.why)}` : "") : " · loading"}</li>
-          ))}
+          {item.rows.map(({ row, text }) => {
+            const from = names(row.from);
+            const to = names(row.to);
+            return (
+              <li key={row.key}><span title={from.title}>{from.text}</span> → <span title={to.title}>{to.text}</span> · {formatWhen(row.first_at * 1000, serverNow)}
+                {row.reply_id !== undefined ? " · reply" : ""}{text.kind === "none" ? (whys.size > 1 ? ` · ${plainWhy(text.why)}` : "") : " · loading"}</li>
+            );
+          })}
         </ul>
       </details>
     </li>
@@ -1198,8 +1204,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     items.push(...txItemsUntimed);
   }
   const byId = new Map(all.map((c) => [c.id, c.name]));
-  const names = (a: string | undefined) => (a ? byId.get(a) ?? "outside your grant" : "unknown");
-  const nameSig = [...new Set(rows.flatMap((r) => [r.from, r.to]))].map(names).join(",");
+  const names = (a: string | undefined) => resolveAddressName(store, a, byId);
+  const nameSig = [...new Set(rows.flatMap((r) => [r.from, r.to]))].map((a) => names(a).text).join(",");
   const withText = texts.filter((t) => t.kind === "text").length;
   const without = texts.filter((t) => t.kind === "none").length;
   const pending = texts.length - withText - without;

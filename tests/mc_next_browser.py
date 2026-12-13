@@ -2838,6 +2838,74 @@ def cell_stream_filter_live_and_divider(run):
         context.close()
 
 
+def cell_addr_live_label(run):
+    """Live endpoint labels render in message headers instead of 'outside your grant'."""
+    context, page = open_lead(run)
+    try:
+        head = page.locator("[data-item='msg:m-0:'] .mc-row-head")
+        expect(head).to_contain_text("nix-builder", timeout=8000)
+        assert "outside your grant" not in head.inner_text()
+    finally:
+        context.close()
+
+
+def cell_addr_historical_label(run):
+    """Removed endpoints keep their retained descriptor label for messages in the thread."""
+    context, page = open_lead(run)
+    try:
+        expect(page.locator("[data-item='msg:m-0:'] .mc-row-head")).to_contain_text("nix-builder", timeout=8000)
+        run.fx.push({"kind": "endpoint_removed", "node": BOX, "endpoint_id": BUILD})
+        live(run, "m-after-remove", BUILD, LEAD, 951)
+        head = page.locator("[data-item='msg:m-after-remove:'] .mc-row-head")
+        expect(head).to_contain_text("nix-builder", timeout=8000)
+        assert "9e41b7d2" not in head.inner_text()
+        assert "outside your grant" not in head.inner_text()
+    finally:
+        context.close()
+
+
+def cell_addr_service_name(run):
+    """Service addresses show their service name with the full address as tooltip."""
+    svc = f"xmsg-gateway@{BOX}"
+    context, page = open_lead(run)
+    try:
+        live(run, "m-svc", svc, LEAD, 952)
+        head = page.locator("[data-item='msg:m-svc:'] .mc-row-head")
+        expect(head).to_contain_text("xmsg-gateway", timeout=8000)
+        assert "outside your grant" not in head.inner_text()
+        expect(head.locator(f"[title='{svc}']")).to_have_count(1)
+    finally:
+        context.close()
+
+
+def cell_addr_unknown_short(run):
+    """Unknown UUID addresses show <8-char id>…@<node> with the full address as tooltip."""
+    unk = f"deadbeef-1111-2222-3333-444455556666@{BOX}"
+    context, page = open_lead(run)
+    try:
+        live(run, "m-unk", unk, LEAD, 953)
+        head = page.locator("[data-item='msg:m-unk:'] .mc-row-head")
+        expect(head).to_contain_text(f"deadbeef…@{BOX}", timeout=8000)
+        assert "outside your grant" not in head.inner_text()
+        expect(head.locator(f"[title='{unk}']")).to_have_count(1)
+    finally:
+        context.close()
+
+
+def cell_addr_masked_outside(run):
+    """Addresses on a projection-masked node (history_hidden=true) show 'outside your grant'."""
+    masked = f"cafebabe-1111-2222-3333-444455556666@{BOX}"
+    context, page = open_lead(run)
+    try:
+        run.fx.push({"kind": "node_status", "node": BOX, "status": "healthy", "delivery": "live",
+                     "history_hidden": True, "last_source_at": NOW_MS + 1000})
+        live(run, "m-masked", masked, LEAD, 954)
+        head = page.locator("[data-item='msg:m-masked:'] .mc-row-head")
+        expect(head).to_contain_text("outside your grant", timeout=8000)
+    finally:
+        context.close()
+
+
 CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
@@ -2922,6 +2990,11 @@ CELLS = {
     "dot-tooltip": cell_dot_tooltip,
     "status-legend-toggles": cell_status_legend_toggles,
     "idle-vs-unknown-dot": cell_idle_vs_unknown_dot,
+    "addr-live-label": cell_addr_live_label,
+    "addr-historical-label": cell_addr_historical_label,
+    "addr-service-name": cell_addr_service_name,
+    "addr-unknown-short": cell_addr_unknown_short,
+    "addr-masked-outside": cell_addr_masked_outside,
 }
 WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
@@ -2936,6 +3009,18 @@ def build_edits(cell):
 
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("addr-live-skips-live-label", "addr-live-label", "../../mc-roster/src/projection.ts",
+     "  if (live) return { text: live };", '  if (live) return { text: "outside your grant" };'),
+    ("addr-historical-skips-retained", "addr-historical-label", "../../mc-roster/src/projection.ts",
+     "  if (retained?.label?.trim()) {", "  if (false && retained?.label?.trim()) {"),
+    ("addr-service-falls-back-short", "addr-service-name", "../../mc-roster/src/projection.ts",
+     '  if (retained?.kind === "service" || (at >= 0 && local && !UUID_ADDR_PREFIX.test(local))) {',
+     "  if (false) {"),
+    ("addr-unknown-shows-outside", "addr-unknown-short", "../../mc-roster/src/projection.ts",
+     "  return { text: at >= 0 ? `${shortLocal}@${node}` : shortLocal, title: address };",
+     '  return { text: "outside your grant", title: address };'),
+    ("addr-masked-ignores-hidden", "addr-masked-outside", "../../mc-roster/src/projection.ts",
+     "  if (node && store.nodes.get(node)?.history_hidden === true) {", "  if (false) {"),
     ("older-retry-discards-rows", "transcript-tail-retry", "client.ts",
      "page: retryableHarnessPageError(msg.code) ? h.page : undefined", "page: undefined"),
     ("live-history-uses-tail-offset", "transcript-live-history", "app.tsx",
