@@ -433,8 +433,8 @@ stream and retained history. When the source needs a new handshake, the
 collector reconnects from its last committed cursor. A definitive denial
 masks the source and clears its stored projection.
 
-<Status id="mc.shared-inventory-reconciliation" />. Exporters with an
-inventory scanner share reconciliation across snapshot requests.
+<Status id="mc.shared-inventory-reconciliation" />. Direct exporters share
+inventory reconciliation across snapshot requests.
 Registry and activity changes can wake the scanner without writing journal
 events. A bounded periodic scan covers missed signals and file-backed
 changes. A partial catalog can update rows it saw. Previously observed rows
