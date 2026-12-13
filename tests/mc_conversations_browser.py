@@ -1552,6 +1552,21 @@ def cell_fleet_stable_focus_scroll(browser, origin, fx):
         page.wait_for_timeout(3500)
         assert page.evaluate("document.activeElement.mcMark === true"), "focus moved to another node"
         assert page.evaluate("scrollY") == y, (y, page.evaluate("scrollY"))
+
+        # Insert a sibling into the open WS1 branch, arrow to it before the next tick, and verify it is the only tabindex=0.
+        new_ep = f"8a9b0c10-9999-4c2d-8a41-0b5d2e7f9c99@{WS1}"
+        new_key = json.dumps(["endpoint", WS1, new_ep], separators=(",", ":"))
+        quiet_key = json.dumps(["endpoint", WS1, QUIET], separators=(",", ":"))
+        quiet_row = page.locator(f".mc-tree-item[data-tree-key='{quiet_key}']")
+        quiet_row.focus()
+        push_endpoint(fx, WS1, new_ep, "claude", "new-sibling-e3", act("idle", NOW - 10))
+        new_row = page.locator(f".mc-tree-item[data-tree-key='{new_key}']")
+        new_row.wait_for(timeout=5000)
+        page.keyboard.press("ArrowDown")
+        assert new_row.evaluate("e => e === document.activeElement"), "ArrowDown did not focus newly inserted sibling"
+        tabstops = page.locator("[role='tree'][aria-label='Fleet'] [data-tree-key][tabindex='0']")
+        expect(tabstops).to_have_count(1)
+        expect(tabstops.first).to_have_attribute("data-tree-key", new_key)
     finally:
         context.close()
 

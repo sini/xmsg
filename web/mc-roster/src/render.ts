@@ -554,9 +554,13 @@ export class RosterRenderer {
       });
       parent.appendChild(item);
       rows.push({ key, parent: parentKey, label, item, expanded, toggle, activate });
-      item.addEventListener("focus", () => {
+      item.addEventListener("focus", (event) => {
         this.treeFocus = key;
-        for (const el of tree.querySelectorAll<HTMLElement>("[data-tree-key]")) {
+        const liveTree = event.currentTarget instanceof HTMLElement
+          ? event.currentTarget.closest("[role='tree']")
+          : null;
+        if (!liveTree) return;
+        for (const el of liveTree.querySelectorAll<HTMLElement>("[data-tree-key]")) {
           el.tabIndex = el.dataset.treeKey === key ? 0 : -1;
         }
       });
