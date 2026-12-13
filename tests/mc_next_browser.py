@@ -2976,6 +2976,54 @@ def cell_addr_masked_outside(run):
         context.close()
 
 
+def cell_a11y_keyboard_and_roles(run):
+    """Interactive controls are keyboard reachable, show focus rings, have accessible names, and expose polite live regions."""
+    run.fx.attest = True
+    context, page = open_live_approval(run)
+    try:
+        # Visible focus ring on keyboard Tab navigation.
+        page.locator("[data-legend-toggle]").focus()
+        page.keyboard.press("Tab")
+        focus_info = page.evaluate("""() => {
+            const el = document.activeElement;
+            if (!el) return null;
+            const cs = getComputedStyle(el);
+            return { tag: el.tagName, outlineStyle: cs.outlineStyle, outlineWidth: parseFloat(cs.outlineWidth) };
+        }""")
+        assert focus_info and focus_info["outlineStyle"] != "none" and focus_info["outlineWidth"] >= 2, focus_info
+
+        # Accessible names and roles across roster, filters, tabs, composer, and approval controls.
+        expect(page.get_by_role("button", name="Status dot key")).to_be_visible()
+        expect(page.get_by_role("combobox", name="Host")).to_be_visible()
+        expect(page.get_by_role("toolbar", name="Stream filters")).to_be_visible()
+        expect(page.get_by_role("button", name="User", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Sends", exact=True)).to_be_visible()
+        expect(page.get_by_role("tab", name="xmsg conversation")).to_have_attribute("aria-selected", "true")
+        expect(page.get_by_role("tab", name="Harness transcript (separate source, read-only)")).to_be_visible()
+        expect(page.get_by_role("textbox", name="Message to design-lead")).to_be_visible()
+        expect(page.get_by_role("button", name="Send", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Approve")).to_be_visible()
+        expect(page.get_by_role("button", name="Deny")).to_be_visible()
+
+        # Tablist keyboard navigation (ArrowRight switches to Harness transcript, ArrowLeft returns to xmsg).
+        xmsg_tab = page.get_by_role("tab", name="xmsg conversation")
+        tx_tab = page.get_by_role("tab", name="Harness transcript (separate source, read-only)")
+        xmsg_tab.focus()
+        page.keyboard.press("ArrowRight")
+        expect(tx_tab).to_have_attribute("aria-selected", "true")
+        page.keyboard.press("ArrowLeft")
+        expect(xmsg_tab).to_have_attribute("aria-selected", "true")
+
+        # Live regions announce new messages and refusals politely.
+        expect(page.locator("ol.mc-items")).to_have_attribute("aria-live", "polite")
+        run.fx.decide_mode = "refuse:target_changed"
+        page.get_by_role("button", name="Approve").click()
+        expect(status_of(page)).to_have_attribute("aria-live", "polite", timeout=5000)
+        expect(status_of(page)).to_have_attribute("role", "status")
+    finally:
+        context.close()
+
+
 CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
@@ -3068,12 +3116,19 @@ CELLS = {
     "addr-service-name": cell_addr_service_name,
     "addr-unknown-short": cell_addr_unknown_short,
     "addr-masked-outside": cell_addr_masked_outside,
+    "a11y-keyboard-and-roles": cell_a11y_keyboard_and_roles,
 }
 WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("a11y-no-focus-ring", "a11y-keyboard-and-roles", "mc-next.css",
+     "  outline: 2px solid var(--accent);", "  outline: none;"),
+    ("a11y-tablist-no-arrows", "a11y-keyboard-and-roles", "app.tsx",
+     '          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;', "          return;"),
+    ("a11y-stream-no-live", "a11y-keyboard-and-roles", "app.tsx",
+     '        <ol class="mc-items" aria-live="polite" aria-relevant="additions">', '        <ol class="mc-items">'),
     ("claude-live-disabled", "claude-live", "model.ts",
      '(d.harness === "claude" && client.has("harness_live_claude"))', "false"),
 

@@ -505,7 +505,7 @@ export class MessageList extends Component<ListProps> {
     return (
       <div class="mc-stream" ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
         aria-label="Messages" data-stream>
-        <ol class="mc-items">
+        <ol class="mc-items" aria-live="polite" aria-relevant="additions">
           {items.map((it, idx) => it.kind === "msg"
             ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
             : it.kind === "section"
@@ -686,7 +686,7 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
         {busy ? "Sending…" : "Send"}
       </button>
       {state ? (
-        <p class={`mc-send-state mc-send-${state.stage}`} role="status" data-send-state={state.stage}
+        <p class={`mc-send-state mc-send-${state.stage}`} role="status" aria-live="polite" aria-atomic="true" data-send-state={state.stage}
           data-send-code={state.code ?? ""} data-message-id={state.messageId ?? ""}>{sendText(state)}</p>
       ) : null}
       {blocked !== null && !busy ? <p class="mc-muted mc-note" data-send-blocked={blocked}>{CANNOT_SEND[blocked]}</p> : null}
@@ -789,7 +789,7 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
             onClick={() => client.decide(d, "deny")}>Deny</button>
         </div>
       ) : null}
-      {state ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status">
+      {state ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status" aria-live="polite" aria-atomic="true">
         {decisionText(state.state, state.choice, state.code, client.wasReconciled(state.requestId))}</p> : null}
       {state?.code === "local_unverifiable" && d ? (
         <p class="mc-req-note" data-handoff>
@@ -971,7 +971,7 @@ function LiveTranscript({ client, view, filters, restart }: {
   }
   if (view.state === "gap" || view.state === "error") {
     return (
-      <p class="mc-state" data-live-transcript-state={view.state}>
+      <p class="mc-state" data-live-transcript-state={view.state} role="status" aria-live="polite">
         {view.state === "gap"
           ? "Some live transcript entries were missed because the stream fell behind or reconnected. Select Load latest transcript to catch up."
           : `Live transcript unavailable: ${plainWhy(`transcript:${view.error}`)}. Select Load latest transcript to try again.`}
@@ -1004,7 +1004,7 @@ function LiveTranscript({ client, view, filters, restart }: {
         {archive?.liveBefore && first !== undefined && first > archive.liveBefore.offset
           ? <p class="mc-muted">Some earlier live entries left this view because the in-memory window is bounded. Use Load earlier to read them from the archive.</p> : null}
         {view.rows.length === 0 ? <p class="mc-state">No transcript entries yet.</p> : null}
-        <ol class="mc-tx-events" data-transcript-events>
+        <ol class="mc-tx-events" data-transcript-events aria-live="polite" aria-relevant="additions">
           {archived?.map((event, index) => transcriptEvent(event, index - archived.length))}
           {view.rows.filter((row) => filters[transcriptFilterKey(row.display)]).map((row) => transcriptEvent(row.display, row.offset))}
         </ol>
@@ -1067,12 +1067,12 @@ function TranscriptPane({ client, conv, filters }: { client: Client; conv: Conve
   else if (!mine || mine.pending !== undefined && !mine.page) body = <p class="mc-state" data-transcript-state="loading">Loading the harness transcript… Reading from the host; wait a moment.</p>;
   else if (mine.error === "stale_cursor") {
     body = (
-      <p class="mc-state" data-transcript-state="error">The transcript changed since its last page.{" "}
+      <p class="mc-state" data-transcript-state="error" role="status" aria-live="polite">The transcript changed since its last page.{" "}
         <button type="button" class="mc-btn" onClick={() => client.readHarness(target.node, target.session)}>Start over</button></p>
     );
   } else if (mine.error && !mine.page) {
     body = (
-      <p class="mc-state" data-transcript-state="error">Harness transcript unavailable: {plainWhy(`transcript:${mine.error}`)}.{" "}
+      <p class="mc-state" data-transcript-state="error" role="status" aria-live="polite">Harness transcript unavailable: {plainWhy(`transcript:${mine.error}`)}.{" "}
         <button type="button" class="mc-btn" onClick={() => client.readHarness(target.node, target.session)}>Try again</button></p>
     );
   } else {
@@ -1090,7 +1090,7 @@ function TranscriptPane({ client, conv, filters }: { client: Client; conv: Conve
         {page.earlier_window_omitted ? <p class="mc-muted">Earlier transcript omitted.</p> : null}
         {omitted ? <p class="mc-muted">{omitted} record{omitted === 1 ? "" : "s"} omitted.</p> : null}
         {page.events.length === 0 ? <p class="mc-state" data-transcript-state="empty">No transcript events in this page.</p> : null}
-        <ol class="mc-tx-events" data-transcript-events>
+        <ol class="mc-tx-events" data-transcript-events aria-live="polite" aria-relevant="additions">
           {page.events.filter((ev) => filters[transcriptFilterKey(ev)]).map((event, index) => transcriptEvent(event, index - page.events.length))}
         </ol>
         {page.incomplete_tail ? <p class="mc-muted">Incomplete final record omitted.</p> : null}
@@ -1246,7 +1246,14 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
           <SessionStatus client={client} node={conv.node} id={conv.id} />
         </p>
-        <div class="mc-sources" role="tablist" aria-label="Sources">
+        <div class="mc-sources" role="tablist" aria-label="Sources" onKeyDown={(e) => {
+          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+          e.preventDefault();
+          const nextTab: SourceTab = e.key === "Home" ? "xmsg" : e.key === "End" ? "transcript" : tab === "xmsg" ? "transcript" : "xmsg";
+          if (nextTab === "xmsg" && !wantsTranscript) client.closeHarnessLive(conv.key);
+          onChoose(nextTab);
+          (e.currentTarget.querySelector(`[data-source-tab="${nextTab}"]`) as HTMLElement | null)?.focus();
+        }}>
           <button type="button" role="tab" class="mc-source" data-source-tab="xmsg" aria-selected={tab === "xmsg"}
             onClick={() => { if (!wantsTranscript) client.closeHarnessLive(conv.key); onChoose("xmsg"); }}>xmsg conversation</button>
           <button type="button" role="tab" class="mc-source" data-source-tab="transcript" aria-selected={tab === "transcript"}
@@ -1355,7 +1362,7 @@ export function App({ client }: { client: Client }) {
       ? "Your access was revoked"
       : "Your access changed";
     main = (
-      <p class="mc-state" data-state="revoked">
+      <p class="mc-state" data-state="revoked" role="status" aria-live="polite">
         {reason}, so protected content was cleared.
         {client.stopped ? " Sign in again to continue." : " Checking what this sign-in can still see; wait a moment for the list to update."}
       </p>
