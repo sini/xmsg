@@ -597,8 +597,11 @@ async fn session(
                                 });
                             }
                             Ok(ClientMessage::History { id, scope, before, limit, .. }) => {
-                                let masked = |node: &str| {
-                                    issuer.authority.masked_nodes().is_ok_and(|mask| mask.contains(node))
+                                let Ok(masked) = issuer.authority.masked_nodes() else {
+                                    if send_error(&mut socket, Some(id), Code::Internal, false).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
                                 };
                                 match hub.history_page(
                                     grants(&record),
@@ -812,13 +815,13 @@ async fn session(
                                     }
                                     continue;
                                 }
-                                let masked = |n: &str| {
-                                    issuer
-                                        .authority
-                                        .masked_nodes()
-                                        .is_ok_and(|mask| mask.contains(n))
+                                let Ok(masked) = issuer.authority.masked_nodes() else {
+                                    if send_error(&mut socket, Some(id), Code::Internal, false).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
                                 };
-                                if masked(&node) {
+                                if masked.contains(&node) {
                                     let _ = audit(0, "not_found_or_denied");
                                     if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() {
                                         break;
@@ -859,7 +862,7 @@ async fn session(
                                             .contains(&super::authority::CommunityCapability::PublicMessages)
                                         && issuer.config.community.private_counterparty == fetched_mode
                                         && has_public_source
-                                        && !masked(&node);
+                                        && issuer.authority.masked_nodes().is_ok_and(|mask| !mask.contains(&node));
                                     if !still_entitled {
                                         Err(Code::NotFoundOrDenied)
                                     } else {
