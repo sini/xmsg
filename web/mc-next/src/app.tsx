@@ -1350,7 +1350,7 @@ export function App({ client }: { client: Client }) {
       </header>
       <div class="mc-body">
         <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} pinned={pinned}
-          selected={selected?.key ?? null} host={host} onHost={setHost} drawerOpen={!selected || drawerOpen} />
+          selected={selected?.key ?? null} drawerOpen={!selected || drawerOpen} host={host} onHost={setHost} />
         <main class="mc-main">{main}</main>
       </div>
     </div>
