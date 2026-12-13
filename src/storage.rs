@@ -503,6 +503,16 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         if !svc_has_expiry {
             conn.execute_batch("ALTER TABLE svc_pending_messages ADD COLUMN expires_at INTEGER")?;
         }
+        let pi_has_incarnation: bool = conn.query_row(
+            "SELECT COUNT(*)>0 FROM pragma_table_info('pi_pending_messages') WHERE name='expected_incarnation'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !pi_has_incarnation {
+            conn.execute_batch(
+                "ALTER TABLE pi_pending_messages ADD COLUMN expected_incarnation INTEGER",
+            )?;
+        }
         let agy_has_incarnation: bool = conn.query_row(
             "SELECT COUNT(*)>0 FROM pragma_table_info('agy_pending_messages') WHERE name='expected_incarnation'",
             [],
