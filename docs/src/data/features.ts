@@ -121,6 +121,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-13',
 		evidence: [{ path: 'tests/mc_next_browser.py', anchor: 'def cell_send_timeline' }],
 	},
+	'mc.mobile-read-continuity': {
+		id: 'mc.mobile-read-continuity',
+		title: 'Mission Control read continuity during reconnect',
+		owner: 'sini',
+		plannedSince: '2026-12-13',
+		evidence: [{ path: 'tests/mc_next_browser.py', anchor: 'def cell_mobile_continuity' }],
+	},
 	'mc.session-timeline': {
 		id: 'mc.session-timeline',
 		title: 'Interleaved Mission Control session timeline',

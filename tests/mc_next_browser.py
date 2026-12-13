@@ -219,6 +219,9 @@ class Fixture:
         self.drop_text_batch_once = False
         self.replaced = False       # the lead session was replaced by LEAD2 (same label)
         self.refuse_upgrade = False
+        self.probe_status = 200
+        self.probe_count = 0
+        self.hold_hello = False
         self.box_stale = False
         self.reachable_laptop = False
         self.delay = {}             # message_id -> seconds before its body answer
@@ -263,6 +266,8 @@ class Fixture:
         self.send_cap = True
         self.send_attribution = False
         self.send_scope = "1" * 32
+        self.read_scope = None
+        self.visible_nodes = None
         self.send_lookup_admitted = False
         self.send_lookup_denied = False
         self.send_mode = "admit"
@@ -440,23 +445,32 @@ class Fixture:
     def reply(self, conn, msg):
         t = msg.get("type")
         if t == "hello":
+            if self.hold_hello:
+                return
             offered = msg.get("capabilities")
             caps = (["harness_live"] if self.harness_live else []) if offered == ["harness_live"] else self.caps()
             if "harness_live_timestamps" not in (offered or []):
                 caps = [cap for cap in caps if cap != "harness_live_timestamps"]
-            if self.send_attribution and "send_attribution" in (offered or []):
+            if not self.viewer and "send_attribution" in (offered or []):
                 caps.append("send_attribution")
+            if self.read_scope is not None and "read_continuity" in (offered or []):
+                caps.append("read_continuity")
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": caps,
                 "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser",
-                    **({"send_alias": "Ada", "send_scope": self.send_scope} if self.send_attribution else {})},
+                    **({"send_scope": self.send_scope} if "send_attribution" in caps else {}),
+                    **({"send_alias": "Ada"} if self.send_attribution else {}),
+                    **({"read_scope": self.read_scope} if "read_continuity" in caps else {})},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
                            "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": 15000}}))
         elif t == "history":
+            items = history() + self.extra_history + (self.earlier_history if "before" in msg else [])
+            if self.visible_nodes is not None:
+                items = [item for item in items if item["node"] in self.visible_nodes]
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000,
-                "truncated": False, "items": history() + self.extra_history + (self.earlier_history if "before" in msg else []),
+                "truncated": False, "items": items,
                 **({"before": self.history_before} if self.history_before and "before" not in msg else {})}))
         elif t == "message_body":
             mid = msg["message_id"]
@@ -691,7 +705,7 @@ class Fixture:
             snap = {"v": 1, "type": "snapshot", "sub": msg["sub"], "part": 0, "final": True, "stream_epoch": "e1",
                     "cursor": f"{msg['sub']}_c1", "server_at": NOW_MS + 100, "truncated": False, "nodes": []}
             if kind == "fleet":
-                snap["nodes"] = self.nodes()
+                snap["nodes"] = [node for node in self.nodes() if self.visible_nodes is None or node["node"] in self.visible_nodes]
             elif kind == "attention":
                 snap["attention"] = self.attention
             ws_send_text(conn, json.dumps(snap))
@@ -699,6 +713,17 @@ class Fixture:
 
 def make_handler(fx: Fixture):
     class Handler(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            if self.path == "/v1/mission-control/snapshot/fleet":
+                with fx.cond:
+                    fx.probe_count += 1
+                    fx.cond.notify_all()
+                self.send_response(fx.probe_status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                self.send_error(404)
+
         def do_GET(self):
             path = self.path.split("?")[0]
             if self.headers.get("Upgrade", "").lower() == "websocket":
@@ -2864,7 +2889,7 @@ def cell_send_reconnect_lookup(run):
         rid = frames_of(run.fx, "prepare")[-1]["request_id"]
         run.fx.held = []
         run.fx.send_lookup_admitted = True
-        ws_send_close(run.fx.conns[-1], 1011, "server restart")
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
         expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=8000)
         assert any(f["request_id"] == rid for f in frames_of(run.fx, "lookup"))
         assert len(frames_of(run.fx, "prepare")) == len(frames_of(run.fx, "commit")) == 1
@@ -3443,6 +3468,138 @@ def cell_merged_follow_untimed_tail(run):
         context.close()
 
 
+def cell_mobile_continuity(run):
+    """An archive plus conversation stays anchored across network loss and lease rotation."""
+    run.fx.harness_tail = True
+    run.fx.send_attribution = True
+    run.fx.history_before = "older"
+    context = run.browser.new_context(viewport={"width": 390, "height": 844})
+    page = context.new_page()
+    page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
+    try:
+        region = page.locator("[data-stream]")
+        tx = region.locator("[data-lane='harness'][data-item]")
+        xmsg = region.locator("[data-lane='xmsg'][data-item]")
+        expect(tx).to_have_count(42)
+        expect(xmsg.nth(12)).to_be_attached()
+        anchor = region.locator('[data-harness-row="-20"]')
+        anchor.evaluate("el => el.scrollIntoView({block:'start'})")
+        measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
+        before = anchor.evaluate(measure)
+        page.evaluate("""() => {
+            window.continuityLostRows = false;
+            const check = () => {
+                if (!document.querySelector('[data-harness-row="-20"]')) window.continuityLostRows = true;
+            };
+            new MutationObserver(check).observe(document.body, {childList:true, subtree:true});
+        }""")
+        for attempt, code in enumerate((1006, 4401, 4401), 2):
+            run.fx.hold_hello = True
+            start = len(run.fx.frames)
+            if code == 1006:
+                run.fx.conns[-1].shutdown(2)
+            else:
+                ws_send_close(run.fx.conns[-1], code, "lease_expired")
+            with run.fx.cond:
+                assert run.fx.cond.wait_for(lambda: len(frames_of(run.fx, "hello")) >= attempt, timeout=8)
+            expect(region.get_by_text("Reconnecting. Showing retained entries.")).to_be_attached()
+            expect(page.locator("[data-send]")).to_be_disabled()
+            pending = [f for f in run.fx.frames[start:] if f["type"] == "hello"]
+            assert len(pending) == 1
+            assert run.fx.frames[start:] == pending
+            run.fx.hold_hello = False
+            run.fx.reply(run.fx.conns[-1], pending[0])
+            expect(page.locator("[data-send]")).to_be_enabled()
+            expect(anchor).to_be_attached()
+            expect(tx).to_have_count(42)
+            assert not page.evaluate("window.continuityLostRows")
+            assert abs(anchor.evaluate(measure) - before) <= 2
+        assert len(frames_of(run.fx, "harness_transcript")) == 1
+        assert len(frames_of(run.fx, "history")) == 1
+        region.get_by_role("button", name="Load earlier").evaluate("button => button.click()")
+        expect(tx).to_have_count(43)
+        keys = region.locator("[data-item]").evaluate_all("rows => rows.map(row => row.dataset.item)")
+        assert len(keys) == len(set(keys))
+        assert abs(anchor.evaluate(measure) - before) <= 2
+    finally:
+        context.close()
+
+
+def cell_mobile_admission_refusal(run):
+    run.fx.refuse_upgrade = True
+    run.fx.probe_status = 503
+    context = run.browser.new_context(viewport={"width": 390, "height": 844})
+    page = context.new_page()
+    page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
+    try:
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: run.fx.probe_count >= 1, timeout=5)
+        expect(page.get_by_role("link", name="Sign in again")).to_have_count(0)
+        run.fx.probe_status = 401
+        expect(page.get_by_role("link", name="Sign in again")).to_be_visible(timeout=8000)
+        expect(page.locator("[data-conversation]")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_mobile_live_lane_continuity(run):
+    run.fx.harness_live = True
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        stream = wait_live_open(run.fx, 1)
+        epoch = "01J00000000000000000000001"
+        live_frame(run.fx, stream, epoch, [(1, "Before temporary stream loss")], 1, snapshot=True, node=BOX)
+        text = page.get_by_text("Before temporary stream loss", exact=True)
+        expect(text).to_be_visible()
+        ws_send_close(run.fx.conns[-1], 1000, "idle")
+        resumed = wait_live_open(run.fx, 2)
+        assert resumed["query"]["checkpoint"] == {"incarnation":epoch, "offset":1}
+        expect(text).to_have_count(1)
+        ws_send_text(run.fx.conns[-1], json.dumps({"v":1, "type":"error", "re":resumed["id"],
+            "code":"not_found_or_denied", "fatal":False}))
+        again = wait_live_open(run.fx, 3)
+        assert again["query"]["checkpoint"] == {"incarnation":epoch, "offset":1}
+        expect(text).to_have_count(1)
+        live_frame(run.fx, again, epoch, [(1, "Before temporary stream loss"), (2, "After inventory recovery")], 2, node=BOX)
+        expect(page.get_by_text("After inventory recovery", exact=True)).to_be_visible()
+        expect(text).to_have_count(1)
+    finally:
+        context.close()
+
+
+def cell_mobile_scope_narrows(run):
+    run.fx.harness_tail = True
+    run.fx.send_attribution = True
+    run.fx.read_scope = {kind: [{"kind": "fleet"}] for kind in ("observe", "body", "reply")}
+    keep_mid, drop_mid = "m-scope-keep", "m-scope-drop"
+    BODIES[keep_mid], BODIES[drop_mid] = "Still authorized", "Newly outside scope"
+    run.fx.extra_history = [
+        {"kind":"exchange","node":WS1,"event":event(971,NOW,"message_recorded",QUIET,LEAD,keep_mid,"retained_at_capture")},
+        {"kind":"exchange","node":BOX,"event":event(972,NOW,"message_recorded",BUILD,LEAD,drop_mid,"retained_at_capture")},
+    ]
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        region = page.locator("[data-stream]")
+        keep = region.locator(f"[data-item='msg:{keep_mid}:']")
+        drop = region.locator(f"[data-item='msg:{drop_mid}:']")
+        expect(keep).to_be_attached()
+        keep.evaluate("el => el.scrollIntoView({block:'center'})")
+        expect(keep).to_contain_text(BODIES[keep_mid], timeout=8000)
+        expect(drop).to_be_attached()
+        run.fx.visible_nodes = {WS1}
+        run.fx.send_scope = "2" * 32
+        run.fx.read_scope = {kind: [{"kind": "node", "node": WS1}] for kind in ("observe", "body", "reply")}
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        expect(drop).to_have_count(0)
+        expect(keep).to_contain_text(BODIES[keep_mid])
+        expect(region.locator("[data-lane='harness']")).to_have_count(42)
+        assert len([f for f in frames_of(run.fx, "message_body") if f["message_id"] == keep_mid]) == 1
+    finally:
+        BODIES.pop(keep_mid, None)
+        BODIES.pop(drop_mid, None)
+        context.close()
+
+
 def cell_merged_pages(run):
     """One older action sends both independent cursors, preserving the current row's screen position."""
     run.fx.harness_live = True
@@ -3553,6 +3710,10 @@ CELLS = {
     "interrupt-turn-replaced": cell_interrupt_turn_replaced,
     "merged-timeline": cell_merged_timeline,
     "merged-pages": cell_merged_pages,
+    "mobile-continuity": cell_mobile_continuity,
+    "mobile-scope-narrows": cell_mobile_scope_narrows,
+    "mobile-admission-refusal": cell_mobile_admission_refusal,
+    "mobile-live-lane-continuity": cell_mobile_live_lane_continuity,
     "merged-follow-untimed-tail": cell_merged_follow_untimed_tail,
     "stop-confirm": cell_stop_confirm,
     "stop-unavailable": cell_stop_unavailable,
@@ -3662,6 +3823,17 @@ WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-e
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
+     "      this.suspendReads();", "      this.suspendReads();\n      this.harness = null;"),
+    ("mobile-clear-on-lease-rotation", "mobile-continuity", "client.ts",
+     "        if (hadAdmission) {\n          if (this.readmit()) return;",
+     '        if (hadAdmission) {\n          this.dropProtected("lease_expired");\n          if (this.readmit()) return;'),
+    ("mobile-ignore-narrowed-scope", "mobile-scope-narrows", "client.ts",
+     "    this.store.restrictRetainedReads(proof, visible, caps.includes(\"recipient_body\"));", ""),
+    ("mobile-treat-partial-inventory-as-terminal", "mobile-live-lane-continuity", "client.ts",
+     'const canRetryBinding = msg.code === "not_found_or_denied" && view.checkpoint !== undefined;', "const canRetryBinding = false;"),
+    ("mobile-ignore-admission-denial", "mobile-admission-refusal", "client.ts",
+     "if (!this.ws && (res.status === 401 || res.status === 403))", "if (false)"),
     ("long-text-as-identifier", "batch-text-limits", "../../mc-roster/src/protocol.ts",
      "const parsed = parseBoundedJson(raw, longTextOwners);", "const parsed = parseStrictJson(raw);"),
     ("interrupt-ignore-terminal-backend", "interrupt-confirm", "../../mc-roster/src/commands.ts",
@@ -3705,7 +3877,9 @@ MUTANTS = [
     ('live-history-uses-tail-offset', 'transcript-live-history', 'app.tsx', 'offset: live.rows[0].offset', 'offset: live.checkpoint.offset'),
     ('tail-drop-scroll-anchor', 'transcript-tail-anchor', 'app.tsx', 'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(null);'),
     ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> {legacyTranscriptNotice}</span>', 'null'),
-    ('live-only-revoke', 'transcript-live-revoked', 'client.ts', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          this.loseAuthority(msg.code);\n          return;', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          ws.close(1000, "transcript revoked");\n          return;'),
+    ("live-only-revoke", "transcript-live-revoked", "client.ts",
+     'if (msg.code === "lease_expired") ws.close(4401, "lease_expired");\n          else this.loseAuthority(msg.code);',
+     'if (msg.code === "lease_expired") ws.close(4401, "lease_expired");\n          else ws.close(1000, "transcript revoked");'),
     ('live-omit-checkpoint', 'transcript-live', 'client.ts', 'query: { session, checkpoint: view.checkpoint ?? null,', 'query: { session, checkpoint: null,'),
     ('live-ignore-source', 'transcript-live', 'client.ts', '    if (f.node !== view.node || f.session !== view.session) return;', '    if (false) return;'),
     ('live-reapply-replay', 'transcript-live', 'client.ts', 'const fresh = previous ? p.rows.filter((row) => row.offset > previous.offset) : p.rows;', 'const fresh = p.rows;'),
@@ -3741,7 +3915,7 @@ MUTANTS = [
      "      } else {\n        this.scrollToAnchor(anchor);\n      }",
      "      } else {\n        this.scrollToAnchor(null);\n      }"),
     ("revoke-as-reconnect", "revoke", "client.ts",
-     "      } else if (ev.code === 4401 || ev.code === 4403) {", "      } else if (ev.code === 4401) {"),
+     "      } else if (ev.code === 4403) {", "      } else if (false) {"),
     ("revoke-keeps-bodies", "replacement", "../../mc-roster/src/projection.ts",
      "    this.clearGrantScoped();\n    this.nodes.clear();\n", "    this.nodes.clear();\n"),
     ("restore-unchecked", "replacement", "app.tsx",
@@ -3949,7 +4123,7 @@ MUTANTS = [
      "this.followKey = this.state.newEntry;", "this.followKey = null;"),
     ('timeline-sort-by-lane', 'merged-timeline', 'app.tsx', 'compareDisplay(displayKey(a), displayKey(b)));', 'a.kind.localeCompare(b.kind) || compareDisplay(displayKey(a), displayKey(b)));'),
     ('filter-untimed-jumps-ahead', 'stream-filter-live-and-divider', 'app.tsx', 'Number.isFinite(ms) ? ms : Infinity', 'Number.isFinite(ms) ? ms : 0'),
-    ('timeline-advance-past-pending-lane', 'merged-timeline', 'app.tsx', 'const provisional = xmsgUnresolved || harnessUnresolved;', 'const provisional = xmsgUnresolved;'),
+    ('timeline-advance-past-pending-lane', 'merged-timeline', 'app.tsx', 'const provisional = store.reconnecting || xmsgUnresolved || harnessUnresolved;', 'const provisional = xmsgUnresolved;'),
     ("filter-no-persist", "stream-filter-persist", "model.ts",
      "    localStorage.setItem(FILTER_KEY, JSON.stringify(filters));", ""),
     ("filter-anchor-no-fallback", "stream-filter-anchor", "app.tsx",

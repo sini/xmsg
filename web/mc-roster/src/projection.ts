@@ -1,4 +1,4 @@
-import type { OutgoingAttribution } from "./protocol.ts";
+import type { OutgoingAttribution, ReadContinuity, RetainedReadScope } from "./protocol.ts";
 import { DecodeError, DEFAULT_SNAPSHOT_MAX_BYTES } from "./protocol.ts";
 import type {
   ActivityDescriptor,
@@ -76,7 +76,6 @@ export const CLIENT_DEFAULTS = {
   snapshot_max_bytes: DEFAULT_SNAPSHOT_MAX_BYTES,
   reconnect_base_ms: 1_000,
   reconnect_cap_ms: 30_000,
-  reconnect_max_attempts: 8,
 } as const;
 
 const NON_ELIGIBLE_STATUS = new Set([
@@ -301,6 +300,11 @@ export function resolveAddressName(
   return { text: at >= 0 ? `${shortLocal}@${node}` : shortLocal, title: address };
 }
 
+export function readScopeAllows(scopes: RetainedReadScope[], node: string, endpoint?: string): boolean {
+  return scopes.some((scope) => scope.kind === "fleet" || (scope.node === node &&
+    (scope.kind === "node" || endpoint === undefined || scope.endpoint === endpoint)));
+}
+
 export class RosterStore {
   readonly subs = new Map<string, SubRecord>();
   readonly retainedDescriptors = new Map<string, { node: string; kind: string; label?: string }>();
@@ -330,7 +334,6 @@ export class RosterStore {
 
   wsOpen = false;
   reconnecting = false;
-  reconnectExhausted = false;
   stoppedAuth = false;
   stoppedIncompatible = false;
   defectMessage: string | null = null;
@@ -467,6 +470,60 @@ export class RosterStore {
     }
   }
 
+  restrictRetainedReads(proof: ReadContinuity, visible: (node: string) => boolean, recipientBody: boolean): void {
+    const nodeAllowed = (node: string) => visible(node) && readScopeAllows(proof.observe, node);
+    const endpointAllowed = (address?: string) => {
+      if (!address || address === "other node") return true;
+      const at = address.lastIndexOf("@");
+      if (at < 0) return false;
+      const node = address.slice(at + 1);
+      return nodeAllowed(node) && readScopeAllows(proof.observe, node, address);
+    };
+    for (const [node, view] of this.nodes) {
+      if (!nodeAllowed(node)) this.nodes.delete(node);
+      else {
+        view.endpoints = view.endpoints.filter((entry) => endpointAllowed(entry.descriptor.id));
+        view.exchanges = view.exchanges.filter(({ event }) => endpointAllowed(event.from) && endpointAllowed(event.to));
+      }
+    }
+    this.nodeOrder = this.nodeOrder.filter(nodeAllowed);
+    for (const [id, desc] of this.retainedDescriptors) {
+      if (!nodeAllowed(desc.node) || !endpointAllowed(id)) this.retainedDescriptors.delete(id);
+    }
+    this.channelRows = this.channelRows.filter((row) => row.rowKind === "gap"
+      ? nodeAllowed(row.node)
+      : row.stages.every(({ node }) => nodeAllowed(node)) && endpointAllowed(row.from) && endpointAllowed(row.to));
+    this.channelByKey.clear();
+    const retainedMessages = new Set<string>();
+    for (const row of this.channelRows) {
+      if (row.rowKind === "message") {
+        if (row.outgoing && !row.outgoing.mine &&
+            !row.stages.some(({ node }) => visible(node) && readScopeAllows(proof.body, node))) {
+          delete row.outgoing;
+        }
+        this.channelByKey.set(row.key, row);
+        if (row.message_id) retainedMessages.add(row.message_id);
+      }
+    }
+    for (const [key, cached] of this.messageBodies) {
+      if (cached.receipt) {
+        if (!recipientBody || !endpointAllowed(cached.receipt.recipient) || !endpointAllowed(cached.receipt.sender) ||
+            receiptState(this, cached.receipt) !== "current") this.messageBodies.delete(key);
+        continue;
+      }
+      const [node, id] = key.split("\0");
+      if (!retainedMessages.has(id) || !visible(node) || !readScopeAllows(proof.body, node)) this.messageBodies.delete(key);
+    }
+    for (const rows of [this.transcripts, this.exactReplies]) {
+      for (const key of rows.keys()) {
+        const [node, id] = key.split("\0");
+        if (!retainedMessages.has(id) || !visible(node) || !readScopeAllows(proof.reply, node)) rows.delete(key);
+      }
+    }
+    this.attention.clear();
+    this.pendingAnnouncements = [];
+  }
+
   invalidateOnPolicyOrScope(): void {
     this.clearAllForReauth();
   }
@@ -506,7 +563,6 @@ export class RosterStore {
   }
 
   resetForManualReconnect(): void {
-    this.reconnectExhausted = false;
     this.reconnecting = false;
     this.firstDialAtMs = 0;
     this.lastServerMessageAtMs = 0;
@@ -526,7 +582,6 @@ export class RosterStore {
   connectionBadge(nowClientMs: number): ConnectionBadge {
     if (this.stoppedIncompatible) return "Unknown";
     if (this.stoppedAuth) return "Unknown";
-    if (this.reconnectExhausted) return "Stale";
 
     const silence = this.silenceMs(nowClientMs);
     if (silence >= this.staleAfterMs) return "Stale";

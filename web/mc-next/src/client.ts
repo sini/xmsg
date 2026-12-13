@@ -13,9 +13,9 @@ import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/s
  * `rate_limited` answer backs off and retries. It is never shown as "unavailable".
  */
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roster/src/protocol.ts";
-import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt } from "../../mc-roster/src/protocol.ts";
+import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt, ReadContinuity } from "../../mc-roster/src/protocol.ts";
 import { TextReadRetry } from "../../mc-roster/src/text-read.ts";
-import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "../../mc-roster/src/projection.ts";
+import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey, readScopeAllows } from "../../mc-roster/src/projection.ts";
 import { interruptReason, reviewMatches } from "../../mc-roster/src/commands.ts";
 import type { ExecutorCommand } from "../../mc-roster/src/commands.ts";
 import type { PreparedCommand } from "../../mc-roster/src/protocol.ts";
@@ -166,7 +166,7 @@ export class Client {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private listeners = new Set<Listener>();
-  private opened = false;
+  private probingAdmission = false;
   private readmitting = false;
   private attempt = 0;
   private timer: number | null = null;
@@ -199,8 +199,10 @@ export class Client {
   /** Browser sends by conversation key; their frames by correlation id and by request id. */
   readonly sends = new Map<string, SendState>();
   readonly outgoing = new Map<string, SendState>();
+  private unsettledDrafts = new Map<string, string>();
   sendDisplay?: string;
   private sendScope?: string;
+  private narrowing?: ReadContinuity;
   private sendById = new Map<number, string>();
   private sendPolls = new Map<string, number>();
   readonly sessionActions = new Map<string, SessionActionState>();
@@ -230,6 +232,13 @@ export class Client {
 
   start(): void {
     this.connect();
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible" || this.stopped) return;
+      if (!this.ws) this.connect();
+      else if (this.admitted && Date.now() - this.store.lastServerMessageAtMs > 2 * this.store.tickIntervalMs) {
+        this.ws.close(4000, "revalidate after sleep");
+      }
+    });
   }
 
   /** Ask for a row's text. Newest asks go first: they are what the reader is looking at. */
@@ -415,11 +424,95 @@ export class Client {
     this.readmit();
   }
 
+  private suspendReads(): void {
+    if (this.timer !== null) window.clearTimeout(this.timer);
+    this.timer = null;
+    const pending = [...(this.batch?.jobs.values() ?? [])];
+    if (this.inFlight) pending.push(this.inFlight.job);
+    for (const job of pending) {
+      if (job.legacy) {
+        const key = job.seq === undefined ? transcriptKey(job.node, job.messageId) : exactReplyKey(job.node, job.messageId, job.seq);
+        if (job.seq === undefined) this.store.messageBodies.set(key, { loading: false, error: "unsupported" });
+        else this.store.exactReplies.set(key, { loading: false, error: "unsupported" });
+      }
+    }
+    const interrupted = new Set(pending.map(jobKey));
+    this.queue = [...pending, ...this.queue.filter((job) => !interrupted.has(jobKey(job)))];
+    this.inFlight = null;
+    this.batch = null;
+    this.textReads.clear();
+    this.historyRequest = undefined;
+    this.store.historyLoading = false;
+    if (this.harness?.pending !== undefined) this.harness = { ...this.harness, pending: undefined };
+    this.pauseHarnessLive();
+  }
+
+  private pruneForReadmission(proof: ReadContinuity, caps: string[], afterSnapshot: boolean): void {
+    const visible = (node: string) => {
+      const view = this.store.nodes.get(node);
+      return !view?.history_hidden && (!afterSnapshot || !!view);
+    };
+    this.store.restrictRetainedReads(proof, visible, caps.includes("recipient_body"));
+    const keep = (view: HarnessView | HarnessLiveView) => visible(view.node) &&
+      readScopeAllows(proof.observe, view.node, `${view.session}@${view.node}`);
+    if (this.harnessLive && (!caps.includes("harness_live_lane") || !keep(this.harnessLive))) this.closeHarnessLive();
+    if (this.harness && (!caps.includes("harness_transcript") || !keep(this.harness))) this.harness = null;
+    if (afterSnapshot) return;
+    this.queue = [];
+    this.historyError = undefined;
+    this.store.historyLoaded = false;
+    this.store.historyCursor = undefined;
+    for (const sub of this.store.subs.values()) sub.cursor = undefined;
+    this.sessionActions.clear();
+  }
+
+  private pauseHarnessLive(): void {
+    if (this.harnessLiveTimer !== undefined) window.clearTimeout(this.harnessLiveTimer);
+    this.harnessLiveTimer = undefined;
+    const ws = this.harnessLiveSocket;
+    this.harnessLiveSocket = null;
+    const view = this.harnessLive;
+    if (view) {
+      view.request = undefined;
+      if (view.state === "live" || view.state === "opening") view.state = "reconnecting";
+    }
+    ws?.close(1000, "control reconnecting");
+  }
+
+  private reconnectSoon(): void {
+    this.store.reconnecting = true;
+    const cap = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** this.attempt++);
+    this.timer = window.setTimeout(() => { this.timer = null; this.connect(); }, Math.floor(cap / 2 + Math.random() * cap / 2));
+  }
+
+  private async confirmUpgradeFailure(): Promise<void> {
+    if (this.probingAdmission) return;
+    this.probingAdmission = true;
+    try {
+      const res = await fetch("/v1/mission-control/snapshot/fleet", {
+        method: "HEAD", redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(5_000),
+      });
+      void res.body?.cancel();
+      if (!this.ws && (res.status === 401 || res.status === 403)) {
+        this.dropProtected("unauthenticated");
+        this.stopped = "auth";
+        this.store.reconnecting = false;
+        this.emit("data");
+      }
+    } catch {
+      // A failed probe is still a network failure.
+    } finally {
+      this.probingAdmission = false;
+      if (!this.ws && !this.stopped) this.reconnectSoon();
+    }
+  }
+
   /** Clears everything the grant protected: rows, names, bodies and replies, and pending fetches. */
   private dropProtected(reason: string): void {
     this.halted = true;
     this.epoch++;
     this.authorityLost = reason;
+    this.narrowing = undefined;
     this.queue = [];
     this.inFlight = null;
     this.batch = null;
@@ -490,7 +583,7 @@ export class Client {
   }
 
   private connect(): void {
-    if (this.stopped) return;
+    if (this.stopped || this.probingAdmission) return;
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -498,31 +591,21 @@ export class Client {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${window.location.host}/v1/mission-control/session`, "xmsg.mission-control.v1");
     this.ws = ws;
-    this.opened = false;
     this.store.noteDialAttempt(Date.now());
 
     ws.addEventListener("open", () => {
       if (this.ws !== ws) return;
-      this.opened = true;
       this.admitted = false;
-      this.store.capabilities = [];
       this.closeExecutors();
-      this.store.wsOpen = true;
-      this.store.reconnecting = false;
+      this.store.wsOpen = false;
       this.send({
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution", "read_continuity"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
-      const fleet = this.store.allocSub("fleet");
-      this.send({ v: 1, type: "subscribe", id: this.nextId++, sub: fleet.sub, scope: { kind: "fleet" },
-        ...(fleet.cursor ? { cursor: fleet.cursor } : {}) });
-      const att = this.store.allocSub("attention");
-      this.send({ v: 1, type: "subscribe", id: this.nextId++, sub: att.sub, scope: { kind: "attention" },
-        ...(att.cursor ? { cursor: att.cursor } : {}) });
       this.emit("status");
     });
 
@@ -537,10 +620,33 @@ export class Client {
         const msg = decodeServerMessage(ev.data, this.store.maxServerMessageBytes, !this.viewer && this.has("commands"));
         // Authority first: a lost grant answering an in-flight read is not a row error.
         if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
-          this.loseAuthority(msg.code);
+          if (msg.code === "lease_expired" && this.admitted) {
+            ws.close(4401, "lease_expired");
+          } else if (!this.admitted || msg.code === "unauthenticated") {
+            this.dropProtected(msg.code);
+            this.stopped = msg.code === "version_mismatch" || msg.code === "capability_unavailable" ? "incompatible" : "auth";
+            this.store.reconnecting = false;
+            ws.close(1000, "admission refused");
+            this.emit("data");
+          } else {
+            this.loseAuthority(msg.code);
+          }
           return;
         }
         if (msg.type === "hello") {
+          const samePrincipal = this.harnessLivePrincipal === msg.actor.principal;
+          if (this.harnessLivePrincipal !== undefined && !samePrincipal) {
+            this.dropProtected("policy_changed");
+            this.unsettledDrafts.clear();
+          }
+          if (samePrincipal && (this.sendScope === undefined || this.sendScope !== msg.actor.send_scope)) {
+            if (msg.actor.read_scope) {
+              this.narrowing = msg.actor.read_scope;
+              this.pruneForReadmission(this.narrowing, msg.capabilities, false);
+            } else {
+              this.dropProtected("scope_changed");
+            }
+          }
           this.admitted = true;
           this.halted = false;
         } else if (!this.admitted) {
@@ -575,6 +681,12 @@ export class Client {
           adoptPrincipal(msg.actor.principal);
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
           this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
+          const fleet = this.store.allocSub("fleet");
+          this.send({ v: 1, type: "subscribe", id: this.nextId++, sub: fleet.sub, scope: { kind: "fleet" },
+            ...(fleet.cursor ? { cursor: fleet.cursor } : {}) });
+          const att = this.store.allocSub("attention");
+          this.send({ v: 1, type: "subscribe", id: this.nextId++, sub: att.sub, scope: { kind: "attention" },
+            ...(att.cursor ? { cursor: att.cursor } : {}) });
         }
         if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") this.resetScope();
         this.bind(msg);
@@ -582,16 +694,25 @@ export class Client {
         if (changed) {
           this.syncExecutors();
         }
-        if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
+        const complete = (msg.type === "snapshot" && msg.final && msg.sub === "fleet") ||
+          (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume");
+        if (complete) {
+          if (this.narrowing) {
+            this.pruneForReadmission(this.narrowing, this.store.capabilities, true);
+            this.narrowing = undefined;
+          }
           this.attempt = 0;
           this.readmitting = false;
           this.authorityLost = null;
+          this.store.wsOpen = true;
+          this.store.reconnecting = false;
           if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) this.requestHistory();
+          this.syncExecutors();
           this.reconcile();
           this.reconcileSends();
+          this.pump();
         }
-        if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") this.reconcileSends();
-        this.emit(changed || msg.type === "hello" || msg.type === "snapshot" ? "data" : "status");
+        this.emit(changed || complete || msg.type === "hello" || msg.type === "snapshot" ? "data" : "status");
       } catch (err) {
         this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
         ws.close(4400, "decode error");
@@ -601,27 +722,37 @@ export class Client {
     ws.addEventListener("close", (ev) => {
       if (this.ws !== ws) return;
       this.ws = null;
-      this.historyRequest = undefined;
-      this.store.historyLoading = false;
+      const hadAdmission = this.admitted;
+      this.admitted = false;
       this.store.wsOpen = false;
-      this.inFlight = null;
-      this.harness = null;
-      this.batch = null;
-      this.textReads.clear();
+      this.suspendReads();
       this.closeExecutors();
       this.closeSends();
-      if (ev.code === 4409) {
+      if (this.stopped) {
+        this.emit("data");
+        return;
+      }
+      if (ev.code === 4409 || ev.code === 4400) {
+        this.dropProtected("incompatible");
         this.stopped = "incompatible";
-      } else if (ev.code === 4401 || ev.code === 4403) {
-        // The grant changed or ended: nothing it protected stays on screen while we find out which.
-        this.dropProtected(ev.reason || (ev.code === 4401 ? "lease_expired" : "revoked"));
+        this.store.reconnecting = false;
+      } else if (ev.code === 4403) {
+        this.dropProtected(ev.reason || "revoked");
         if (this.readmit()) return;
-      } else if (!this.opened && this.readmitting) {
-        this.stopped = "auth";
+      } else if (ev.code === 4401) {
+        if (hadAdmission) {
+          if (this.readmit()) return;
+        } else {
+          this.dropProtected("unauthenticated");
+          this.stopped = "auth";
+          this.store.reconnecting = false;
+        }
       } else if (ev.code !== 1000) {
-        this.store.reconnecting = true;
-        const cap = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** this.attempt++);
-        this.timer = window.setTimeout(() => { this.timer = null; this.connect(); }, Math.floor(cap / 2 + Math.random() * cap / 2));
+        if (hadAdmission) this.reconnectSoon();
+        else {
+          this.store.reconnecting = true;
+          void this.confirmUpgradeFailure();
+        }
       }
       this.emit("data");
     });
@@ -984,11 +1115,15 @@ export class Client {
     return state && state.stateEpoch === activity?.state_epoch ? state : undefined;
   }
 
+  sendDraftUnsettled(conv: Conversation, text: string | undefined): boolean {
+    return !!text && this.unsettledDrafts.get(conv.key) === text;
+  }
+
   /** One send through the current client's path: prepare, then commit as soon as the server binds it. */
   sendMessage(conv: Conversation, text: string): void {
     const previous = this.sendState(conv);
     if (this.sendBlocked(conv) !== null || sendBusy(previous?.stage) ||
-        (previous?.stage === "unknown" && previous.text === text)) return;
+        (previous?.stage === "unknown" && previous.text === text) || this.sendDraftUnsettled(conv, text)) return;
     const activity = this.store.nodes.get(conv.node)?.endpoints.find((e) => e.descriptor.id === conv.id)?.activity;
     if (!activity) return;
     const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -1024,6 +1159,11 @@ export class Client {
   }
 
   private clearSends(): void {
+    for (const state of this.outgoing.values()) {
+      if (state.stage === "committing" || state.stage === "unknown") {
+        this.unsettledDrafts.set(state.conversation, state.text);
+      }
+    }
     this.sends.clear();
     this.outgoing.clear();
     this.stopSendPolls();
@@ -1128,6 +1268,7 @@ export class Client {
   /** One fresh admission attempt after a lost grant; a second loss stops for a new sign-in. */
   private readmit(): boolean {
     if (this.readmitting) {
+      this.dropProtected("unauthenticated");
       this.stopped = "auth";
       this.store.reconnecting = false;
       this.emit("data");
@@ -1135,6 +1276,7 @@ export class Client {
     }
     this.readmitting = true;
     this.store.reconnecting = true;
+    this.emit("data");
     this.connect();
     return true;
   }
@@ -1196,7 +1338,8 @@ export class Client {
       try {
         const msg = decodeServerMessage(event.data, this.store.maxServerMessageBytes);
         if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {
-          this.loseAuthority(msg.code);
+          if (msg.code === "lease_expired") ws.close(4401, "lease_expired");
+          else this.loseAuthority(msg.code);
           return;
         }
         if (msg.type === "hello") {
@@ -1223,8 +1366,8 @@ export class Client {
       if (this.harnessLiveSocket !== ws) return;
       this.harnessLiveSocket = null;
       view.request = undefined;
-      if (event.code === 4401 || event.code === 4403) {
-        this.loseAuthority(event.code === 4401 ? "lease_expired" : "revoked");
+      if (event.code === 4403) {
+        this.loseAuthority("revoked");
         return;
       }
       if (event.code === 4409) view.state = "unsupported";
@@ -1269,7 +1412,8 @@ export class Client {
       return;
     }
     if (msg.type === "error" && request && msg.re === request.id) {
-      if (msg.code !== "rate_limited") {
+      const canRetryBinding = msg.code === "not_found_or_denied" && view.checkpoint !== undefined;
+      if (msg.code !== "rate_limited" && !canRetryBinding) {
         view.rows = [];
         view.checkpoint = undefined;
         view.state = msg.code === "unsupported" ? "unsupported" : "error";

@@ -337,6 +337,21 @@ In this first version you can:
 - **See status.** The session's status line says when Mission Control lost contact with its node.
   **Coverage** shows how many messages have text and how far back history goes.
 
+### Reconnecting while reading
+
+<Status id="mc.mobile-read-continuity" />. A network interruption, app sleep, or
+connection lease renewal keeps your already loaded conversation and transcript
+in memory, marked stale while Mission Control reconnects. The preview keeps your
+place and resumes from the source checkpoints where they are still valid. It
+does not make new protected reads, send messages, or run controls while it
+checks your sign-in and scope. A send already committed continues to settle
+under its original request ID.
+
+If the same sign-in returns with a narrower grant, the preview drops rows and
+text outside that grant. Revocation, sign-out, a different sign-in, or a
+refused readmission clears protected content. No transcript cache is written
+to browser storage.
+
 When your access is revoked or changes, the page clears every conversation, message text, selection
 and kept position at once, and removes the conversation from the address bar. Draft text you typed
 stays in the tab's memory only: it comes back only when the same sign-in is admitted again and opens

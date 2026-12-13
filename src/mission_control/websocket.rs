@@ -52,6 +52,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "commands",
     "send",
     "send_attribution",
+    "read_continuity",
     "live_view",
     "pane_view",
     "transcript",
@@ -296,7 +297,8 @@ async fn session(
         .filter(|name| *name != "commands" || commands)
         .filter(|name| *name != "send" || sends)
         .filter(|name| {
-            *name != "send_attribution" || record.class == super::authority::Class::Browser
+            !matches!(*name, "send_attribution" | "read_continuity")
+                || record.class == super::authority::Class::Browser
         })
         .filter(|name| *name != "live_view" || live_view.is_some() || remote_live)
         .filter(|name| {
@@ -389,12 +391,51 @@ async fn session(
             hello["actor"]["send_alias"] = json!(actor.name);
         }
     }
+    if capabilities.contains(&"read_continuity") {
+        let projected: Vec<_> = grants(&record)
+            .iter()
+            .filter(|scope| {
+                !viewer
+                    && matches!(
+                        scope,
+                        Scope::Fleet | Scope::Node { .. } | Scope::Session { .. }
+                    )
+            })
+            .collect();
+        if let Ok(authority) = issuer.authority.locked() {
+            let body: Vec<_> = projected
+                .iter()
+                .filter(|scope| match scope {
+                    Scope::Fleet => record.grants == super::authority::Grants::Owner,
+                    Scope::Node { node } => authority.allows_message_body(&record, Some(node)),
+                    _ => false,
+                })
+                .collect();
+            let reply: Vec<_> = projected
+                .iter()
+                .filter(|scope| match scope {
+                    Scope::Fleet => record.grants == super::authority::Grants::Owner,
+                    Scope::Node { node } => record.grants.allows_transcript_node(node),
+                    _ => false,
+                })
+                .collect();
+            hello["actor"]["read_scope"] =
+                json!({"observe": projected, "body": body, "reply": reply});
+        }
+    }
     let pane_view = capabilities.contains(&"pane_view");
     if let Some(exec) = pane_config.filter(|_| pane_view) {
         hello["pane_view_node"] = json!(exec.node);
     }
     if pane_view && !remote_pane_nodes.is_empty() {
         hello["pane_view_nodes"] = json!(remote_pane_nodes);
+    }
+    if hello["actor"].get("read_scope").is_some()
+        && hello.to_string().len() > limits.max_server_message_bytes
+    {
+        if let Some(actor) = hello["actor"].as_object_mut() {
+            actor.remove("read_scope");
+        }
     }
     if send(&mut socket, &writer, &[], None, hello.to_string())
         .await
