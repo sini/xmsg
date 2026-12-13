@@ -1388,6 +1388,15 @@ body digest and live endpoint incarnation. The mark expires five minutes after i
 A receiver allows up to 30 seconds of future clock skew at admission and checks the same
 expiry again before handoff. This timing does not change history retention.
 
+The receiver's local audit field `owner_attested_sends.accepted` records the initial mark
+admission decision. The final handoff check can still downgrade an admitted mark to ordinary
+delivery. The audit field provides no confirmation that the harness received the label.
+
+Upgrade the receiver and verify that it serves the new route before adding its canonical
+node name to the leaf's `owner_attested_send.send_to`. A legacy receiver lacks this route and
+rejects requests sent to it. An upgraded receiver with `accept` omitted serves the route and
+delivers the message without attribution.
+
 In the embedded leaf's wrapped peers file, set `owner_attested_send.send_to` to the canonical
 node names of upgraded direct receivers. In each receiver's peers file, configure the exact
 accepted leaf identity and the local owner's verified OIDC issuer and subject.

@@ -222,15 +222,16 @@ pub(crate) fn reserved_mark(
     .then_some(mark)
 }
 
+// Record mark admission before the final handoff check.
 pub(crate) fn audit(
     db: &Connection,
     message_id: &str,
-    accepted: bool,
+    admitted: bool,
     now: i64,
 ) -> rusqlite::Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO owner_attested_sends VALUES (?1, ?2, ?3)",
-        (message_id, accepted, now),
+        (message_id, admitted, now),
     )?;
     Ok(())
 }
