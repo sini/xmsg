@@ -2388,6 +2388,37 @@ async fn projection_stream_rechecks_authority_before_release() {
     let (denied, ()) = tokio::join!(stream_frame(&mut body), revoke);
     assert_eq!(denied, json!({"type":"denied"}));
     task.abort();
+
+    let (mut widened, widened_task) = open_projection_stream(&fixture, "").await;
+    assert_eq!(stream_frame(&mut widened).await["type"], "page");
+    fixture.controls.before_emit.arm(1);
+    fixture.observer.publish(vec![Observation {
+        kind: "message_recorded".into(),
+        from: Some(format!("sender@{}", fixture.state.node_name)),
+        to: Some(format!("receiver@{}", fixture.state.node_name)),
+        message_id: Some("after-widening".into()),
+        body_availability: "not_recorded".into(),
+        ..Default::default()
+    }]);
+    assert!(fixture.observer.flush_for_test(Duration::from_secs(3)));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.controls.before_emit.wait_for(1),
+    )
+    .await
+    .unwrap();
+    fixture.configure(|peer| {
+        peer.as_object_mut().unwrap().remove("targets");
+    });
+    fixture.controls.before_emit.release();
+    let frame = tokio::time::timeout(Duration::from_secs(8), widened.body.frame())
+        .await
+        .expect("widening must ask for a new connection");
+    assert!(
+        frame.as_ref().is_none_or(|frame| frame.as_ref().is_err()),
+        "widening must reconnect without a denial: {frame:?}"
+    );
+    widened_task.abort();
 }
 
 #[tokio::test]
