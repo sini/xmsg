@@ -57,6 +57,7 @@ export interface SendView {
   text: string;
   code?: string;
   messageId?: string;
+  deliveryOutcome?: string;
 }
 
 const PLAIN_UUID = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/;
@@ -429,9 +430,13 @@ export class ConversationsView {
       const replied = state.messageId !== undefined && allRows.some((row) => row.message_id === state.messageId &&
         (row.reply_id !== undefined || row.stages.some((s) => s.kind === "reply_recorded")));
       const shown = replied ? "replied" : state.stage;
+      const admittedText =
+        state.deliveryOutcome === "queued" || state.deliveryOutcome === "accepted"
+          ? "Queued: the daemon queued the message for delivery. A reply appears in this conversation when it arrives."
+          : "Sent: the daemon accepted the message. A reply appears in this conversation when it arrives.";
       const status = el("p", `mc-composer-status mc-composer-${shown}`, {
         sending: "Sending…",
-        admitted: "Sent: the daemon accepted the message. A reply appears in this conversation when it arrives.",
+        admitted: admittedText,
         replied: "Sent, and the conversation replied.",
         refused: `Not sent: ${(state.code ?? "refused").replaceAll("_", " ")}.`,
         unknown: "Outcome unknown: Mission Control cannot confirm the effect. Check the conversation or the recipient before sending the same text again.",

@@ -1029,10 +1029,18 @@ class MissionControlClient {
       }
     } else if (msg.type === "receipt") {
       if (msg.outcome === "admitted" && state.committed && msg.message?.id && msg.message.address === endpoint) {
-        this.sends.set(key, { ...state, stage: "admitted", messageId: msg.message.id });
+        this.sends.set(key, {
+          ...state,
+          stage: "admitted",
+          messageId: msg.message.id,
+          deliveryOutcome: msg.message?.outcome,
+        });
       } else if (msg.outcome === "refused") {
         this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
-      } else if (state.committed && msg.code === "outcome_unknown") {
+      } else if (
+        (msg.outcome === "effect_unknown" && msg.code !== "pending" && msg.code !== "outcome_unknown") ||
+        state.committed && msg.code === "outcome_unknown"
+      ) {
         this.sends.set(key, { ...state, stage: "unknown" });
       }
     } else if (!state.committed) {
