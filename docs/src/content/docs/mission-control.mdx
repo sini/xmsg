@@ -357,8 +357,10 @@ preview sends only to Claude sessions.
 - **Enter adds a new line; Send sends**, as in the current view.
 - **What the status line says.** **Sending** until the server's receipt arrives. **Sent** with the
   message id once the receipt admits it. **Refused** with the server's code, such as `target_changed`.
-  **Outcome unknown** when the connection dropped after the send was committed: check the conversation
-  before sending again. The preview never sends a message again by itself.
+  A committed send stays **Sending** during reconnect and receipt lookup. The original request ID
+  is reused for lookup, and the message is never automatically resent. **Outcome unknown** means
+  Mission Control cannot confirm the effect. Check the conversation or recipient before sending the
+  same text again.
 - **The message appears immediately.** <Status id="mc.outgoing-send-attribution" />. The preview
   puts your typed text on the timeline as **Sending** and reconciles it with the observed message
   by request and message ID. Reloading clears unsent text held only in the tab. Observed messages

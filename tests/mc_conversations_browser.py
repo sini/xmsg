@@ -284,7 +284,10 @@ class Fixture:
         elif t == "commit" and msg["request_id"] in self.prepared:
             endpoint = self.prepared[msg["request_id"]]
             receipt = {"v": 1, "type": "receipt", "request_id": msg["request_id"], "receipt_id": "r_send", "at": NOW_MS}
-            ws_send_text(conn, json.dumps({**receipt, "re": msg["id"], "outcome": "effect_unknown"}))
+            ws_send_text(conn, json.dumps({**receipt, "re": msg["id"], "outcome": "effect_unknown", "code": "pending"}))
+            if self.send_mode == "slow":
+                for _ in range(12):
+                    ws_send_text(conn, json.dumps({**receipt, "outcome": "effect_unknown", "code": "pending"}))
 
             def settle():
                 if self.send_mode == "refuse":
@@ -933,7 +936,7 @@ def screenshots(browser, origin, fx, out: Path):
 
 def cell_send_owner(browser, origin, fx):
     """An owner sends; the composer shows sending, then the receipt, then the reply."""
-    fx.send_mode = "admit"
+    fx.send_mode = "slow"
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "xmsg-design-2a").click()
@@ -941,12 +944,19 @@ def cell_send_owner(browser, origin, fx):
         composer = page.locator("form[data-composer='send']")
         expect(composer).to_contain_text("Message to this conversation")
         page.get_by_label("Message to this conversation").fill("Status of the conversations preview?")
+        page.evaluate("""() => {
+            document.body.dataset.sawUnknown = "false";
+            new MutationObserver(() => {
+                if (document.querySelector('[data-send-state="unknown"]')) document.body.dataset.sawUnknown = "true";
+            }).observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ["data-send-state"]});
+        }""")
         before = len(fx.frames)
         page.locator("[data-action='Send message']").click()
         status = composer.locator("[data-send-state]")
         expect(status).to_have_attribute("data-send-state", "sending")
         expect(status).to_have_attribute("data-send-state", "admitted", timeout=4000)
         expect(status).to_have_attribute("data-message-id", "m-mc")
+        assert page.locator("body").get_attribute("data-saw-unknown") == "false"
         expect(status).to_have_attribute("data-send-state", "replied", timeout=4000)
         expect(page.locator(".mc-bubble .mc-kind")).to_have_count(replies_before + 1)
         sent = [f for f in fx.frames[before:] if f.get("type") in ("prepare", "commit")]

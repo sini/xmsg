@@ -1411,6 +1411,11 @@ from the send admission audit. Only the sending principal receives the
 request ID and activity binding used to reconcile a local pending row.
 The field carries presentation metadata and confers no read or send grant.
 
+A send receipt with `outcome: "effect_unknown"` and `code: "pending"` represents
+an unsettled durable request. Keep the original request ID and look it up
+after reconnect, without resubmitting the send. The terminal
+`code: "outcome_unknown"` means the collector cannot establish the effect.
+
 ## Planned direct owner-attested send
 
 The embedded Mission Control leaf can use `POST /fed/v2/messages/owner-attestation` on a
