@@ -548,12 +548,17 @@ export class RosterRenderer {
       line.appendChild(el("span", "mc-tree-label", label));
       for (const badge of badges) line.appendChild(el("span", "mc-tag", badge));
       item.appendChild(line);
-      line.addEventListener("click", () => { item.focus(); activate(); });
+      line.addEventListener("click", () => {
+        if (line.parentElement instanceof HTMLElement) line.parentElement.focus();
+        activate();
+      });
       parent.appendChild(item);
       rows.push({ key, parent: parentKey, label, item, expanded, toggle, activate });
       item.addEventListener("focus", () => {
         this.treeFocus = key;
-        for (const row of this.treeRows) row.item.tabIndex = row.key === key ? 0 : -1;
+        for (const el of tree.querySelectorAll<HTMLElement>("[data-tree-key]")) {
+          el.tabIndex = el.dataset.treeKey === key ? 0 : -1;
+        }
       });
       return item;
     };
@@ -612,7 +617,8 @@ export class RosterRenderer {
     for (const row of rows) row.item.tabIndex = row === tabStop ? 0 : -1;
     tree.addEventListener("keydown", (event) => {
       const rows = this.treeRows;
-      const index = rows.findIndex((row) => row.item === event.target);
+      const targetKey = event.target instanceof HTMLElement ? event.target.dataset.treeKey : undefined;
+      const index = targetKey ? rows.findIndex((row) => row.key === targetKey) : -1;
       if (index < 0) return;
       const row = rows[index];
       let next: typeof row | undefined;
@@ -640,7 +646,11 @@ export class RosterRenderer {
             .find((candidate) => candidate.label.toLocaleLowerCase().startsWith(this.typeahead));
       }
       event.preventDefault();
-      next?.item.focus();
+      if (next) {
+        const el = Array.from(tree.querySelectorAll<HTMLElement>("[data-tree-key]"))
+          .find((candidate) => candidate.dataset.treeKey === next.key);
+        el?.focus();
+      }
     });
     return rail;
   }
