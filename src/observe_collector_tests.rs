@@ -4440,7 +4440,8 @@ async fn projection_stream_liveness_does_not_refresh_lagging_or_half_open_source
     tokio::time::timeout(Duration::from_secs(18), exporter.wait_for_requests(4))
         .await
         .unwrap();
-    eventually(|| state.denied.lock().unwrap().contains(node)).await;
+    eventually(|| store.view(Some(node), 200).unwrap()[0].status == NodeStatus::Denied).await;
+    assert!(state.denied.lock().unwrap().contains(node));
     assert_eq!(
         state.failures.lock().unwrap().get(node),
         Some(&UnavailableKind::Timeout)
