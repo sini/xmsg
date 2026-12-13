@@ -1848,13 +1848,17 @@ pub fn sweep_agy_subagent_queues(
                     message.from_name, message.id, message.body
                 ),
                 delivered_at: None,
-                expected_incarnation: None,
             };
             crate::storage::insert_agy_message(conn, &agy_msg)
                 .map_err(|e| AppError::Internal(e.to_string()))?;
         }
     }
     Ok(())
+}
+
+struct PreparedAgyQueue {
+    ordinary: Vec<crate::storage::AgyPendingMessage>,
+    bound: Vec<crate::storage::AgyBoundPendingMessage>,
 }
 
 fn prepare_agy_queue(
@@ -1864,9 +1868,12 @@ fn prepare_agy_queue(
     session_key: &str,
     conv_id: &str,
     reply_ttl: Duration,
-) -> Result<Vec<crate::storage::AgyPendingMessage>, AppError> {
+) -> Result<PreparedAgyQueue, AppError> {
     if !crate::claim::is_uuid_shaped(conv_id) {
-        return Ok(Vec::new());
+        return Ok(PreparedAgyQueue {
+            ordinary: Vec::new(),
+            bound: Vec::new(),
+        });
     }
     let db_lock = db.lock().map_err(|e| {
         AppError::Internal(format!("failed to lock db for agy queue preparation: {e}"))
@@ -1882,8 +1889,15 @@ fn prepare_agy_queue(
     sweep_agy_subagent_queues(&db_lock, &config.proc_root, store)?;
     crate::storage::purge_agy_messages(&db_lock, reply_ttl.as_secs())
         .map_err(|e| AppError::Internal(e.to_string()))?;
-    crate::storage::fetch_undelivered_agy_messages(&db_lock, &[session_key, conv_id])
-        .map_err(|e| AppError::Internal(e.to_string()))
+    crate::storage::purge_agy_bound_messages(&db_lock, reply_ttl.as_secs())
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let ordinary =
+        crate::storage::fetch_undelivered_agy_messages(&db_lock, &[session_key, conv_id])
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+    let bound =
+        crate::storage::fetch_undelivered_agy_bound_messages(&db_lock, &[session_key, conv_id])
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(PreparedAgyQueue { ordinary, bound })
 }
 
 /// Delivers what is queued for a conversation that has just registered. A message older
@@ -1906,29 +1920,63 @@ pub async fn flush_agy_queue(
     deliver_prepared_agy_queue(config, store, db, session_key, conv_id, pending_msgs).await;
 }
 
-pub(crate) fn live_owner_incarnation(
+pub(crate) struct AgyOwnerSnapshot {
+    pub is_alive: bool,
+    pub conv_target: String,
+    pub creds: Option<AgyCredentials>,
+    pub holder_pid: u32,
+    pub incarnation: Option<u64>,
+}
+
+pub(crate) fn select_agy_owner_snapshot(
     config: &AgyConfig,
     store: &AgyStore,
     session: &Session,
-) -> Option<u64> {
-    if let Ok(guard) = store.read() {
-        for (key, info) in guard.iter() {
-            if (key == &session.session_id
-                || info.conversation_id == session.session_id
-                || session.name.as_deref() == Some(info.conversation_id.as_str()))
-                && is_agy_session_alive(&config.proc_root, info)
-            {
-                return info.starttime.parse::<u64>().ok().map(|s| s.max(1));
+) -> AgyOwnerSnapshot {
+    let store_lock = store.read().unwrap();
+    let maybe_info = store_lock.get(&session.session_id).cloned().or_else(|| {
+        store_lock
+            .values()
+            .find(|info| {
+                info.conversation_id == session.session_id
+                    || session.name.as_deref() == Some(&info.conversation_id)
+            })
+            .cloned()
+    });
+    match maybe_info {
+        Some(info) => {
+            let is_alive = is_agy_session_alive(&config.proc_root, &info);
+            let conv_target = if !info.conversation_id.is_empty() {
+                info.conversation_id.clone()
+            } else {
+                session.session_id.clone()
+            };
+            let incarnation = info.starttime.parse::<u64>().ok().map(|s| s.max(1));
+            AgyOwnerSnapshot {
+                is_alive,
+                conv_target,
+                creds: info.credentials.clone(),
+                holder_pid: info.pid,
+                incarnation,
+            }
+        }
+        None => {
+            let st = if session.pid > 0 {
+                crate::process::starttime(&config.proc_root, session.pid).ok()
+            } else {
+                None
+            };
+            let is_alive = st.is_some();
+            let incarnation = st.and_then(|s| s.parse::<u64>().ok()).map(|s| s.max(1));
+            AgyOwnerSnapshot {
+                is_alive,
+                conv_target: session.session_id.clone(),
+                creds: None,
+                holder_pid: session.pid,
+                incarnation,
             }
         }
     }
-    if session.pid > 0 {
-        return crate::process::starttime(&config.proc_root, session.pid)
-            .ok()
-            .and_then(|st| st.parse::<u64>().ok())
-            .map(|s| s.max(1));
-    }
-    None
 }
 
 async fn deliver_prepared_agy_queue(
@@ -1937,9 +1985,9 @@ async fn deliver_prepared_agy_queue(
     db: &Arc<Mutex<rusqlite::Connection>>,
     session_key: &str,
     conv_id: &str,
-    pending_msgs: Vec<crate::storage::AgyPendingMessage>,
+    pending_msgs: PreparedAgyQueue,
 ) {
-    if pending_msgs.is_empty() {
+    if pending_msgs.ordinary.is_empty() && pending_msgs.bound.is_empty() {
         return;
     }
 
@@ -1958,18 +2006,7 @@ async fn deliver_prepared_agy_queue(
         registered: Some(true),
     };
 
-    for msg in pending_msgs {
-        if let Some(expected) = msg.expected_incarnation {
-            if live_owner_incarnation(config, store, &session) != Some(expected) {
-                let now = crate::storage::now_epoch_secs();
-                if let Ok(db_lock) = db.lock() {
-                    let _ = crate::storage::mark_agy_message_delivered(&db_lock, &msg.id, now);
-                    let _ =
-                        crate::storage::update_message_outcome(&db_lock, &msg.id, "target_changed");
-                }
-                continue;
-            }
-        }
+    for msg in pending_msgs.ordinary {
         match deliver_agy_envelope(config, store, &session, &msg.from_name, &msg.envelope).await {
             Ok(()) => {
                 let now = crate::storage::now_epoch_secs();
@@ -1980,6 +2017,62 @@ async fn deliver_prepared_agy_queue(
             }
             Err(e) => {
                 tracing::error!("failed to deliver queued agy message {}: {e}", msg.id);
+                break;
+            }
+        }
+    }
+
+    for msg in pending_msgs.bound {
+        let epoch_matches = db
+            .lock()
+            .ok()
+            .and_then(|db_lock| {
+                db_lock
+                    .query_row(
+                        "SELECT state_epoch FROM session_activity_meta WHERE singleton = 1",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok()
+            })
+            .is_some_and(|epoch| epoch == msg.expected_state_epoch);
+        if !epoch_matches {
+            let now = crate::storage::now_epoch_secs();
+            if let Ok(db_lock) = db.lock() {
+                let _ = crate::storage::mark_agy_bound_message_delivered(&db_lock, &msg.id, now);
+                let _ = crate::storage::update_message_outcome(&db_lock, &msg.id, "target_changed");
+            }
+            continue;
+        }
+        match deliver_agy_envelope_with_binding(
+            config,
+            store,
+            &session,
+            &msg.from_name,
+            &msg.envelope,
+            Some(msg.expected_incarnation),
+        )
+        .await
+        {
+            Ok(()) => {
+                let now = crate::storage::now_epoch_secs();
+                if let Ok(db_lock) = db.lock() {
+                    let _ =
+                        crate::storage::mark_agy_bound_message_delivered(&db_lock, &msg.id, now);
+                    let _ = crate::storage::update_message_outcome(&db_lock, &msg.id, "delivered");
+                }
+            }
+            Err(AppError::TargetChanged(_)) => {
+                let now = crate::storage::now_epoch_secs();
+                if let Ok(db_lock) = db.lock() {
+                    let _ =
+                        crate::storage::mark_agy_bound_message_delivered(&db_lock, &msg.id, now);
+                    let _ =
+                        crate::storage::update_message_outcome(&db_lock, &msg.id, "target_changed");
+                }
+            }
+            Err(e) => {
+                tracing::error!("failed to deliver bound queued agy message {}: {e}", msg.id);
                 break;
             }
         }
@@ -1996,6 +2089,32 @@ pub async fn deliver_agy(
     message_id: &str,
     body_text: &str,
 ) -> Result<DeliveryResponse, AppError> {
+    deliver_agy_with_binding(
+        config,
+        store,
+        session,
+        from_name,
+        ref_address,
+        message_id,
+        body_text,
+        None,
+    )
+    .await
+}
+
+/// Delivers a message to an Antigravity session, verifying `expected_incarnation` against the
+/// exact owner snapshot selected for delivery.
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_agy_with_binding(
+    config: &AgyConfig,
+    store: &AgyStore,
+    session: &Session,
+    from_name: &str,
+    ref_address: Option<&str>,
+    message_id: &str,
+    body_text: &str,
+    expected_incarnation: Option<u64>,
+) -> Result<DeliveryResponse, AppError> {
     let ref_part = match ref_address {
         Some(r) => format!(" ref={r}"),
         None => String::new(),
@@ -2004,7 +2123,15 @@ pub async fn deliver_agy(
     let envelope = format!(
         "[xmsg] from={from_name}{ref_part} message_id={message_id} — reply with the xmsg reply tool (tools: send, reply, list, replies)\n\n{body_text}"
     );
-    deliver_agy_envelope(config, store, session, from_name, &envelope).await?;
+    deliver_agy_envelope_with_binding(
+        config,
+        store,
+        session,
+        from_name,
+        &envelope,
+        expected_incarnation,
+    )
+    .await?;
 
     Ok(DeliveryResponse {
         session_id: session.session_id.clone(),
@@ -2023,38 +2150,30 @@ pub async fn deliver_agy_envelope(
     title: &str,
     envelope: &str,
 ) -> Result<(), AppError> {
-    // 1. Liveness check via pid + starttime (no per-message lock check)
-    let (is_alive, conv_target, creds, holder_pid) = {
-        let store_lock = store.read().unwrap();
-        let maybe_info = store_lock.get(&session.session_id).cloned().or_else(|| {
-            store_lock
-                .values()
-                .find(|info| {
-                    info.conversation_id == session.session_id
-                        || session.name.as_deref() == Some(&info.conversation_id)
-                })
-                .cloned()
-        });
-        match maybe_info {
-            Some(info) => {
-                let alive = is_agy_session_alive(&config.proc_root, &info);
-                let target = if !info.conversation_id.is_empty() {
-                    info.conversation_id.clone()
-                } else {
-                    session.session_id.clone()
-                };
-                (alive, target, info.credentials.clone(), info.pid)
-            }
-            None => {
-                let alive = if session.pid > 0 {
-                    crate::process::starttime(&config.proc_root, session.pid).is_ok()
-                } else {
-                    false
-                };
-                (alive, session.session_id.clone(), None, session.pid)
-            }
+    deliver_agy_envelope_with_binding(config, store, session, title, envelope, None).await
+}
+
+async fn deliver_agy_envelope_with_binding(
+    config: &AgyConfig,
+    store: &AgyStore,
+    session: &Session,
+    title: &str,
+    envelope: &str,
+    expected_incarnation: Option<u64>,
+) -> Result<(), AppError> {
+    // 1. Select one owner snapshot (pid + starttime + credentials) and verify binding on it.
+    let snap = select_agy_owner_snapshot(config, store, session);
+    if let Some(expected) = expected_incarnation {
+        if !snap.is_alive || snap.incarnation != Some(expected) {
+            return Err(AppError::TargetChanged(
+                "agy owner incarnation changed".into(),
+            ));
         }
-    };
+    }
+    let is_alive = snap.is_alive;
+    let conv_target = snap.conv_target;
+    let creds = snap.creds;
+    let holder_pid = snap.holder_pid;
 
     if !is_alive {
         {

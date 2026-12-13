@@ -207,9 +207,14 @@ pub(super) fn post(
     if let Some(binding) = target_binding {
         payload["target_binding"] = serde_json::json!(binding);
     }
+    let path = if target_binding.is_some() {
+        "/v1/messages/bound"
+    } else {
+        "/v1/messages"
+    };
     let body = payload.to_string();
     let request = format!(
-        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let Ok(mut stream) = UnixStream::connect(socket) else {

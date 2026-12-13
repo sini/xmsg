@@ -94,8 +94,19 @@ pub struct SendRequest {
     pub from: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+}
+
+/// `POST /v1/messages/bound` for Mission Control target-bound sends (`codex` / `agy`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoundSendRequest {
+    pub to: String,
+    pub text: String,
     #[serde(default)]
-    pub target_binding: Option<crate::surface::TargetBinding>,
+    pub from: Option<String>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    pub target_binding: crate::surface::TargetBinding,
 }
 
 /// `POST /v1/messages/{id}/replies` (A13).
@@ -109,8 +120,6 @@ pub struct ReplyRequest {
     pub attachments: Vec<crate::client::AttachmentRef>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
-    #[serde(default)]
-    pub target_binding: Option<crate::surface::TargetBinding>,
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
@@ -122,6 +131,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/recipients", get(list_recipients_handler))
         .route("/v1/sessions", get(retired_sessions_handler))
         .route("/v1/messages", post(send_handler))
+        .route("/v1/messages/bound", post(bound_send_handler))
         .route(
             "/v1/attachments",
             post(attach_handler).layer(DefaultBodyLimit::max(state.max_attachment_bytes)),
@@ -1295,23 +1305,7 @@ async fn send_handler(
         ));
     }
     let sender = http_sender(&state, &peer, req.from.as_deref()).await;
-    let res = if let Some(binding) = req.target_binding {
-        binding.validate()?;
-        if req.awaits_reply || !req.attachments.is_empty() {
-            return Err(AppError::BadRequest(
-                "target_binding cannot be combined with awaits_reply or attachments".into(),
-            ));
-        }
-        surface::send_with_target_binding(
-            &state,
-            &sender,
-            &req.to,
-            &req.text,
-            req.idempotency_key.as_deref(),
-            binding,
-        )
-        .await?
-    } else if let Some(Extension(author)) =
+    let res = if let Some(Extension(author)) =
         author.filter(|_| !req.awaits_reply && req.attachments.is_empty())
     {
         surface::send_owner_attested(
@@ -1335,6 +1329,26 @@ async fn send_handler(
         )
         .await?
     };
+    Ok((StatusCode::ACCEPTED, Json(res)).into_response())
+}
+
+async fn bound_send_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    body: Bytes,
+) -> Result<Response, AppError> {
+    let req: BoundSendRequest = parse_json(&state, &body)?;
+    req.target_binding.validate()?;
+    let sender = http_sender(&state, &peer, req.from.as_deref()).await;
+    let res = surface::send_with_target_binding(
+        &state,
+        &sender,
+        &req.to,
+        &req.text,
+        req.idempotency_key.as_deref(),
+        req.target_binding,
+    )
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(res)).into_response())
 }
 
