@@ -4515,7 +4515,8 @@ async fn scoped_browser_stop_reaches_the_real_executor_grant() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
-    tokio::time::timeout(LIMIT, async {
+    // Opening the standalone fixture also hashes its debug executable.
+    tokio::time::timeout(Duration::from_secs(30), async {
         while !socket_directory.path().join("ready").exists() {
             assert!(
                 executor.try_wait().unwrap().is_none(),
