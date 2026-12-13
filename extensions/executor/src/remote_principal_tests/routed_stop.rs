@@ -1,5 +1,5 @@
 //! In-process federation topology. The Stop wire image is a 64-byte P-256 signature
-//! followed by the exact signed UTF-8 JSON. Only the destination opens it.
+//! followed by the exact signed UTF-8 JSON. The fixture hub forwards it without parsing.
 use super::*;
 use crate::protocol::{Action, ControlRequest};
 use ring::{
