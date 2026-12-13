@@ -470,7 +470,8 @@ export class RosterStore {
     }
   }
 
-  restrictRetainedReads(proof: ReadContinuity, visible: (node: string) => boolean, recipientBody: boolean): void {
+  restrictRetainedReads(proof: ReadContinuity, visible: (node: string) => boolean,
+    textSourceCurrent: (node: string) => boolean, recipientCurrent: (receipt: RecipientReceipt) => boolean): void {
     const nodeAllowed = (node: string) => visible(node) && readScopeAllows(proof.observe, node);
     const endpointAllowed = (address?: string) => {
       if (!address || address === "other node") return true;
@@ -501,27 +502,26 @@ export class RosterStore {
             !row.stages.some(({ node }) => visible(node) && readScopeAllows(proof.body, node))) {
           delete row.outgoing;
         }
+        if (row.recipientReceipt && !recipientCurrent(row.recipientReceipt)) delete row.recipientReceipt;
         this.channelByKey.set(row.key, row);
         if (row.message_id) retainedMessages.add(row.message_id);
       }
     }
     for (const [key, cached] of this.messageBodies) {
       if (cached.receipt) {
-        if (!recipientBody || !endpointAllowed(cached.receipt.recipient) || !endpointAllowed(cached.receipt.sender) ||
+        if (!recipientCurrent(cached.receipt) || !endpointAllowed(cached.receipt.recipient) || !endpointAllowed(cached.receipt.sender) ||
             receiptState(this, cached.receipt) !== "current") this.messageBodies.delete(key);
         continue;
       }
       const [node, id] = key.split("\0");
-      if (!retainedMessages.has(id) || !visible(node) || !readScopeAllows(proof.body, node)) this.messageBodies.delete(key);
+      if (!retainedMessages.has(id) || !textSourceCurrent(node) || !readScopeAllows(proof.body, node)) this.messageBodies.delete(key);
     }
     for (const rows of [this.transcripts, this.exactReplies]) {
       for (const key of rows.keys()) {
         const [node, id] = key.split("\0");
-        if (!retainedMessages.has(id) || !visible(node) || !readScopeAllows(proof.reply, node)) rows.delete(key);
+        if (!retainedMessages.has(id) || !textSourceCurrent(node) || !readScopeAllows(proof.reply, node)) rows.delete(key);
       }
     }
-    this.attention.clear();
-    this.pendingAnnouncements = [];
   }
 
   invalidateOnPolicyOrScope(): void {

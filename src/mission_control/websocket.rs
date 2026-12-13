@@ -391,36 +391,10 @@ async fn session(
             hello["actor"]["send_alias"] = json!(actor.name);
         }
     }
-    if capabilities.contains(&"read_continuity") {
-        let projected: Vec<_> = grants(&record)
-            .iter()
-            .filter(|scope| {
-                !viewer
-                    && matches!(
-                        scope,
-                        Scope::Fleet | Scope::Node { .. } | Scope::Session { .. }
-                    )
-            })
-            .collect();
-        if let Ok(authority) = issuer.authority.locked() {
-            let body: Vec<_> = projected
-                .iter()
-                .filter(|scope| match scope {
-                    Scope::Fleet => record.grants == super::authority::Grants::Owner,
-                    Scope::Node { node } => authority.allows_message_body(&record, Some(node)),
-                    _ => false,
-                })
-                .collect();
-            let reply: Vec<_> = projected
-                .iter()
-                .filter(|scope| match scope {
-                    Scope::Fleet => record.grants == super::authority::Grants::Owner,
-                    Scope::Node { node } => record.grants.allows_transcript_node(node),
-                    _ => false,
-                })
-                .collect();
-            hello["actor"]["read_scope"] =
-                json!({"observe": projected, "body": body, "reply": reply});
+    let read_continuity = capabilities.contains(&"read_continuity");
+    if read_continuity {
+        if let Some((proof, _)) = read_scope(&issuer, &hub, &record, observe_activity) {
+            hello["actor"]["read_scope"] = proof;
         }
     }
     let pane_view = capabilities.contains(&"pane_view");
@@ -1098,7 +1072,7 @@ async fn session(
                                     live.insert(sub, state);
                                     continue;
                                 }
-                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor,send_attribution).await {
+                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor,send_attribution,read_continuity).await {
                                     Ok(Some(state)) => { subscriptions.insert(sub,state); }
                                     Ok(None) => {}
                                     Err(()) => break,
@@ -2009,6 +1983,96 @@ async fn send_checked(
     .map_err(|_| WriteFailure::Ended)?
 }
 
+fn read_scope(
+    issuer: &Issuer,
+    hub: &ReadHub,
+    record: &Record,
+    activity: bool,
+) -> Option<(Value, Vec<String>)> {
+    let viewer = record.grants.is_coarse_projection(record.class);
+    let mask = issuer.authority.masked_nodes().ok()?;
+    let projection = Projection {
+        viewer,
+        scope: &Scope::Fleet,
+        grants: grants(record),
+        masked: &|node| mask.contains(node),
+        activity,
+    };
+    let (snapshot, epoch) = hub.frozen(&projection, false).ok()??;
+    let peer = hub.peer_client();
+    let mut sources = Vec::new();
+    let mut witnesses = Vec::new();
+    let mut nodes = Vec::new();
+    for node in snapshot.nodes.into_iter().take(256) {
+        if node.history_hidden
+            || mask.contains(&node.node)
+            || node.status == super::protocol::Status::RemovedRetained
+        {
+            continue;
+        }
+        let origin = peer
+            .as_ref()
+            .and_then(|client| client.harness_origin(&node.node));
+        if !viewer && node.status == super::protocol::Status::Healthy && origin.is_some() {
+            for entry in &node.endpoints {
+                if witnesses.len() == 256 {
+                    break;
+                }
+                if entry.activity_stale != Some(false)
+                    || entry.descriptor.state
+                        != crate::observe_export::RegistrationState::Registered
+                    || !projection.endpoint_allowed(&node.node, &entry.descriptor.id)
+                {
+                    continue;
+                }
+                if let Some(activity) = &entry.activity {
+                    witnesses.push(json!({
+                        "endpoint": entry.descriptor.id,
+                        "state_epoch": activity.state_epoch,
+                        "incarnation": activity.incarnation,
+                    }));
+                }
+            }
+        }
+        sources.push(json!({"node": node.node, "via_hub": node.via_hub, "origin": origin}));
+        nodes.push(node.node.clone());
+    }
+    let observe: Vec<_> = grants(record)
+        .iter()
+        .filter(|scope| {
+            !viewer
+                && matches!(
+                    scope,
+                    Scope::Fleet | Scope::Node { .. } | Scope::Session { .. }
+                )
+        })
+        .collect();
+    let authority = issuer.authority.locked().ok()?;
+    let body: Vec<_> = observe
+        .iter()
+        .filter(|scope| match scope {
+            Scope::Fleet => record.grants == super::authority::Grants::Owner,
+            Scope::Node { node } => authority.allows_message_body(record, Some(node)),
+            _ => false,
+        })
+        .collect();
+    let reply: Vec<_> = observe
+        .iter()
+        .filter(|scope| match scope {
+            Scope::Fleet => record.grants == super::authority::Grants::Owner,
+            Scope::Node { node } => record.grants.allows_transcript_node(node),
+            _ => false,
+        })
+        .collect();
+    Some((
+        json!({
+            "epoch": epoch, "sources": sources, "witnesses": witnesses,
+            "observe": observe, "body": body, "reply": reply
+        }),
+        nodes,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn begin_subscription(
     socket: &mut Socket,
@@ -2023,6 +2087,7 @@ async fn begin_subscription(
     activity: bool,
     observe_executor: bool,
     send_attribution: bool,
+    read_continuity: bool,
 ) -> Result<Option<Subscription>, ()> {
     if matches!(scope, Scope::Executor { .. }) && !observe_executor {
         send_error(socket, Some(id), Code::CapabilityUnavailable, false)
@@ -2143,6 +2208,17 @@ async fn begin_subscription(
         activity,
     )
     .await?;
+    if read_continuity && subscription.scope == Scope::Fleet {
+        let (proof, nodes) = read_scope(issuer, hub, record, activity).unwrap_or_default();
+        let mut ready = json!({"v":1, "type":"continuity_ready", "sub":sub, "read_scope":proof});
+        if ready.to_string().len() > writer.limits.max_server_message_bytes {
+            ready["read_scope"] = Value::Null;
+        }
+        let release: Vec<_> = nodes.iter().map(String::as_str).collect();
+        send(socket, writer, &release, None, ready.to_string())
+            .await
+            .map_err(|_| ())?;
+    }
     Ok(Some(subscription))
 }
 

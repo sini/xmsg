@@ -202,7 +202,9 @@ export class Client {
   private unsettledDrafts = new Map<string, string>();
   sendDisplay?: string;
   private sendScope?: string;
-  private narrowing?: ReadContinuity;
+  hideUnprovenOutgoing = false;
+  private confirmedReadScope?: ReadContinuity;
+  private helloReadScope?: ReadContinuity;
   private sendById = new Map<number, string>();
   private sendPolls = new Map<string, number>();
   readonly sessionActions = new Map<string, SessionActionState>();
@@ -447,23 +449,66 @@ export class Client {
     this.pauseHarnessLive();
   }
 
-  private pruneForReadmission(proof: ReadContinuity, caps: string[], afterSnapshot: boolean): void {
-    const visible = (node: string) => {
-      const view = this.store.nodes.get(node);
-      return !view?.history_hidden && (!afterSnapshot || !!view);
-    };
-    this.store.restrictRetainedReads(proof, visible, caps.includes("recipient_body"));
-    const keep = (view: HarnessView | HarnessLiveView) => visible(view.node) &&
-      readScopeAllows(proof.observe, view.node, `${view.session}@${view.node}`);
-    if (this.harnessLive && (!caps.includes("harness_live_lane") || !keep(this.harnessLive))) this.closeHarnessLive();
-    if (this.harness && (!caps.includes("harness_transcript") || !keep(this.harness))) this.harness = null;
-    if (afterSnapshot) return;
+  private hideUnprovenReads(): void {
+    this.hideUnprovenOutgoing = true;
+    this.store.clearGrantScoped();
+    this.store.clearChannel();
+    this.harness = null;
+    this.closeHarnessLive();
     this.queue = [];
-    this.historyError = undefined;
-    this.store.historyLoaded = false;
-    this.store.historyCursor = undefined;
-    for (const sub of this.store.subs.values()) sub.cursor = undefined;
-    this.sessionActions.clear();
+  }
+
+  private pruneForReadmission(proof: ReadContinuity, caps: string[], previous = this.confirmedReadScope): void {
+    proof = {
+      ...proof,
+      body: caps.includes("message_body") ? proof.body : [],
+      reply: caps.includes("transcript") ? proof.reply : [],
+    };
+    const oldSources = new Map(previous?.sources.map((source) => [source.node, source]));
+    const sources = new Map(proof.sources.map((source) => [source.node, source]));
+    const witnesses = new Map(proof.witnesses.map((witness) => [witness.endpoint, witness]));
+    const visible = (node: string) => {
+      const source = sources.get(node);
+      const old = oldSources.get(node);
+      return !!source && !!old && previous?.epoch === proof.epoch &&
+        source.via_hub === old.via_hub && source.origin === old.origin &&
+        !this.store.nodes.get(node)?.history_hidden;
+    };
+    const textSourceCurrent = (node: string) => visible(node) && !!sources.get(node)?.origin;
+    const witnessed = (node: string, endpoint: string, stateEpoch: string | undefined, incarnation: number) => {
+      const witness = witnesses.get(endpoint);
+      return textSourceCurrent(node) &&
+        witness?.state_epoch === stateEpoch && witness?.incarnation === incarnation;
+    };
+    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, (receipt) =>
+      caps.includes("recipient_body") && witnessed(
+        receipt.recipient.split("@").at(-1)!, receipt.recipient, receipt.state_epoch, receipt.incarnation));
+    const retained = new Set(this.store.channelRows.flatMap((row) =>
+      row.rowKind === "message" ? [row.message_id] : []));
+    this.queue = this.queue.filter((job) => {
+      if (!visible(job.node) || !retained.has(job.messageId)) return false;
+      if (job.receipt) {
+        const r = job.receipt;
+        return caps.includes("recipient_body") && witnessed(job.node, r.recipient, r.state_epoch, r.incarnation);
+      }
+      return readScopeAllows(job.kind === "body" ? proof.body : proof.reply, job.node);
+    });
+    const keep = (view: HarnessView | HarnessLiveView) => {
+      const [key, epoch] = JSON.parse(view.binding) as [string, string | undefined];
+      const [node, endpoint, incarnation] = JSON.parse(key) as [string, string, number];
+      return node === view.node && readScopeAllows(proof.observe, node, endpoint) &&
+        witnessed(node, endpoint, epoch, incarnation);
+    };
+    if (this.harnessLive && (!caps.includes("harness_live_lane") ||
+        !caps.includes("harness_transcript") || !keep(this.harnessLive))) this.closeHarnessLive();
+    if (this.harness && (!caps.includes("harness_transcript") || !keep(this.harness))) this.harness = null;
+    for (const [id, state] of this.outgoing) {
+      const [node, endpoint, incarnation] = JSON.parse(state.conversation) as [string, string, number];
+      if (caps.includes("send") && witnessed(node, endpoint, state.stateEpoch, incarnation)) continue;
+      if (state.stage === "committing" || state.stage === "unknown") this.unsettledDrafts.set(state.conversation, state.text);
+      this.outgoing.delete(id);
+      if (this.sends.get(state.conversation)?.requestId === id) this.sends.delete(state.conversation);
+    }
   }
 
   private pauseHarnessLive(): void {
@@ -512,7 +557,9 @@ export class Client {
     this.halted = true;
     this.epoch++;
     this.authorityLost = reason;
-    this.narrowing = undefined;
+    this.confirmedReadScope = undefined;
+    this.helloReadScope = undefined;
+    this.hideUnprovenOutgoing = false;
     this.queue = [];
     this.inFlight = null;
     this.batch = null;
@@ -639,12 +686,13 @@ export class Client {
             this.dropProtected("policy_changed");
             this.unsettledDrafts.clear();
           }
-          if (samePrincipal && (this.sendScope === undefined || this.sendScope !== msg.actor.send_scope)) {
-            if (msg.actor.read_scope) {
-              this.narrowing = msg.actor.read_scope;
-              this.pruneForReadmission(this.narrowing, msg.capabilities, false);
+          this.helloReadScope = msg.actor.read_scope;
+          if (samePrincipal && this.store.nodes.size > 0) {
+            if (this.helloReadScope && this.confirmedReadScope?.epoch === this.helloReadScope.epoch) {
+              this.pruneForReadmission(this.helloReadScope, msg.capabilities);
             } else {
-              this.dropProtected("scope_changed");
+              this.hideUnprovenReads();
+              for (const sub of this.store.subs.values()) sub.cursor = undefined;
             }
           }
           this.admitted = true;
@@ -694,13 +742,27 @@ export class Client {
         if (changed) {
           this.syncExecutors();
         }
-        const complete = (msg.type === "snapshot" && msg.final && msg.sub === "fleet") ||
-          (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume");
+        const fleet = this.store.subs.get("fleet");
+        const confirmed = msg.type === "continuity_ready" && msg.sub === "fleet" && fleet?.synced;
+        const legacySnapshot = !this.has("read_continuity") &&
+          msg.type === "snapshot" && msg.final && msg.sub === "fleet";
+        const complete = confirmed || legacySnapshot;
         if (complete) {
-          if (this.narrowing) {
-            this.pruneForReadmission(this.narrowing, this.store.capabilities, true);
-            this.narrowing = undefined;
+          if (msg.type === "continuity_ready") {
+            const proof = msg.read_scope;
+            if (proof && proof.epoch === fleet?.streamEpoch) {
+              if (this.confirmedReadScope) {
+                this.pruneForReadmission(proof, this.store.capabilities, this.helloReadScope ?? proof);
+              }
+              this.confirmedReadScope = proof;
+            } else {
+              this.hideUnprovenReads();
+              this.confirmedReadScope = undefined;
+            }
+          } else {
+            this.confirmedReadScope = undefined;
           }
+          this.hideUnprovenOutgoing = false;
           this.attempt = 0;
           this.readmitting = false;
           this.authorityLost = null;
@@ -740,7 +802,7 @@ export class Client {
         this.dropProtected(ev.reason || "revoked");
         if (this.readmit()) return;
       } else if (ev.code === 4401) {
-        if (hadAdmission) {
+        if (hadAdmission && ev.reason === "lease_expired") {
           if (this.readmit()) return;
         } else {
           this.dropProtected("unauthenticated");
@@ -1366,8 +1428,8 @@ export class Client {
       if (this.harnessLiveSocket !== ws) return;
       this.harnessLiveSocket = null;
       view.request = undefined;
-      if (event.code === 4403) {
-        this.loseAuthority("revoked");
+      if (event.code === 4403 || (event.code === 4401 && event.reason !== "lease_expired")) {
+        this.loseAuthority(event.code === 4403 ? "revoked" : "unauthenticated");
         return;
       }
       if (event.code === 4409) view.state = "unsupported";
