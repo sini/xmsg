@@ -48,7 +48,7 @@ export function plainWhy(why: string): string {
   if (specific) return specific;
   const m = /^(?:body|reply|transcript):([a-z_]+)$/.exec(why);
   if (!m) return why;
-  return CODE_WORDS[m[1]] ?? `the server answered "${m[1].replace(/_/g, " ")}"`;
+  return CODE_WORDS[m[1]] ?? "Mission Control could not read it; try again shortly";
 }
 
 /** Ticks once a second inside the component that shows a clock; nothing else re-renders. */
@@ -197,8 +197,17 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
       </label>
       <ul class="mc-sessions" data-active-sessions>
         {active.map((c) => row(c, false))}
-        {shown.length === 0 ? <li class="mc-muted">No sessions on this host that your grant shows.</li>
-          : active.length === 0 ? <li class="mc-muted" data-no-active>No active sessions{host ? " on this host" : ""}.</li> : null}
+        {shown.length === 0 ? (
+          <li class="mc-muted">
+            {host
+              ? "No sessions on this host are visible to your sign-in. Choose All hosts or check your grant."
+              : "No sessions are visible yet. Wait for a node to report or check your sign-in's grant."}
+          </li>
+        ) : active.length === 0 ? (
+          <li class="mc-muted" data-no-active>
+            No active sessions{host ? " on this host" : ""} right now. Check inactive sessions below or switch hosts.
+          </li>
+        ) : null}
       </ul>
       {inactive.length > 0 ? (
         <button type="button" class="mc-inactive-toggle" data-inactive-toggle aria-expanded={showInactive}
@@ -624,23 +633,23 @@ const CANNOT_SEND: Record<string, string> = {
   generation: "This session's generation changed; open its current conversation to send.",
 };
 
-/** Server refusal codes in plain words. */
+/** Server refusal codes in plain words (what happened, why, and what the owner can do). */
 const SEND_REFUSALS: Record<string, string> = {
-  unavailable: `${UNAVAILABLE} right now`,
-  executor_unreachable: `${UNAVAILABLE} right now: its sender could not be reached`,
-  unattested: `${UNAVAILABLE}: it has no sender to attest the message`,
-  target_changed: "the session changed since this conversation was shown",
-  not_found_or_denied: "not found, or not allowed by this grant",
-  forbidden: "this sign-in may not send here",
-  rate_limited: "too many commands; wait a minute",
-  bad_message: "the server could not accept this message",
+  unavailable: `${UNAVAILABLE} right now; try again shortly`,
+  executor_unreachable: `${UNAVAILABLE} right now because its sender could not be reached; wait for the host to reconnect or send from a terminal`,
+  unattested: `${UNAVAILABLE} because it has no sender to attest the message; send from a terminal instead`,
+  target_changed: "the session changed since this conversation was shown; open the current conversation and send again",
+  not_found_or_denied: "this session was not found, or your sign-in's grant does not allow sending here; reopen the session or check your grant",
+  forbidden: "this sign-in's grant may not send here; check your grant or send from a terminal",
+  rate_limited: "too many commands were sent in a short time; wait a minute and try again",
+  bad_message: "the server could not accept this message as formatted; edit your draft and try again",
 };
 
 /** Checks made here; nothing was committed when one fails. */
 const SEND_NOT_SENT: Record<string, string> = {
-  local_mismatch: "the server prepared something other than what you wrote",
-  local_too_large: "the message is larger than this connection accepts",
-  local_connection_lost: "the connection closed before the send was committed",
+  local_mismatch: "the server prepared something other than what you wrote; review your draft and try again",
+  local_too_large: "the message is larger than this connection accepts; shorten your draft and try again",
+  local_connection_lost: "the connection closed before the send was committed; wait for reconnection and try again",
 };
 
 /** Exactly where a send stands: committed is not settled, and only a receipt settles it. */
@@ -651,7 +660,7 @@ function sendText(s: SendState): string {
     case "sent": return `Sent: receipt for message ${s.messageId ?? "(no id reported)"}. It appears in this conversation when Mission Control observes it.`;
     case "refused": return s.code && SEND_NOT_SENT[s.code]
       ? `Not sent: ${SEND_NOT_SENT[s.code]}. The draft is kept.`
-      : `Refused (${s.code ?? "denied"}): ${SEND_REFUSALS[s.code ?? ""] ?? (s.code ?? "denied").replace(/_/g, " ")}. The draft is kept.`;
+      : `Not sent: ${SEND_REFUSALS[s.code ?? ""] ?? "Mission Control refused this send; try again or send from a terminal"}. The draft is kept.`;
     default: return "Outcome unknown: the send was committed but no receipt settled it. Check this conversation before sending again; nothing is resent automatically.";
   }
 }
@@ -687,20 +696,20 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
 }
 
 const REFUSALS: Record<string, string> = {
-  target_changed: "the session changed since this request was shown",
-  expired: "the approval expired",
-  already_decided: "it was already decided",
-  stale_approval: "the approval was replaced",
-  not_pending: "it is no longer pending",
-  executor_unreachable: "the executor could not be reached",
-  forbidden: "this sign-in may not decide it",
+  target_changed: "the session changed since this request was shown; reopen the current session or answer in the session",
+  expired: "the approval expired before it could run; if the session still waits, answer in the session",
+  already_decided: "it was already decided; wait for the card to clear or check the session",
+  stale_approval: "the approval was replaced by a newer one; wait for the updated card or open Requests",
+  not_pending: "it is no longer pending; refresh or check the session",
+  executor_unreachable: "the executor could not be reached; wait for the host to reconnect or answer in the session",
+  forbidden: "this sign-in may not decide it; sign in with an approver grant or answer in the session",
 };
 
 /** Checks made here before commit; nothing was committed when one fails. */
 const NOT_SENT: Record<string, string> = {
-  local_unverifiable: "the server's prepared decision does not name the approval, so Mission Control cannot tie it to this one",
-  local_mismatch: "the server prepared something other than what you chose (session, approval, tool or expiry)",
-  local_changed: "the request changed before your decision was committed (replaced, answered, changed or expired)",
+  local_unverifiable: "the server's prepared decision does not name the approval, so Mission Control cannot tie it to this one; open Requests or answer in the session",
+  local_mismatch: "the server prepared something other than what you chose (session, approval, tool or expiry); wait for the card to refresh or open Requests",
+  local_changed: "the request changed before your decision was committed (replaced, answered, changed or expired); check the updated card or the session",
 };
 
 /** Exactly where a decision stands: prepared is not settled, and only a receipt settles it. */
@@ -711,7 +720,7 @@ function decisionText(state: string, choice: string, code: string | undefined, r
     case "admitted": return `Receipt: the executor admitted your ${choice}. The card clears when the executor reports the request answered.`;
     case "refused": return code && NOT_SENT[code]
       ? `Not sent: ${NOT_SENT[code]}.`
-      : `Refused (${code ?? "denied"}): ${REFUSALS[code ?? ""] ?? (code ?? "denied").replace(/_/g, " ")}.`;
+      : `Not applied: ${REFUSALS[code ?? ""] ?? "the executor refused this request; open Requests or answer in the session"}.`;
     default:
       if (code === "held") return `Held: the server holds your ${choice}; its outcome is not settled. Do not decide again here.`;
       return reconciled
@@ -958,12 +967,14 @@ function LiveTranscript({ client, view, filters, restart }: {
   }, [archived]);
 
   if (!view || view.state === "opening") {
-    return <p class="mc-state" data-live-transcript-state="opening">Loading the live transcript…</p>;
+    return <p class="mc-state" data-live-transcript-state="opening">Loading the live transcript… Reading from the host; wait a moment.</p>;
   }
   if (view.state === "gap" || view.state === "error") {
     return (
       <p class="mc-state" data-live-transcript-state={view.state}>
-        {view.state === "gap" ? "There is a gap in the live transcript." : `Live transcript unavailable: ${plainWhy(`transcript:${view.error}`)}.`}
+        {view.state === "gap"
+          ? "Some live transcript entries were missed because the stream fell behind or reconnected. Select Load latest transcript to catch up."
+          : `Live transcript unavailable: ${plainWhy(`transcript:${view.error}`)}. Select Load latest transcript to try again.`}
         {" "}<button type="button" class="mc-btn" onClick={restart}>Load latest transcript</button>
       </p>
     );
@@ -972,7 +983,7 @@ function LiveTranscript({ client, view, filters, restart }: {
     <>
       <div class="mc-tx-status">
         <span class="mc-muted" data-live-transcript-state={view.state}>
-          {view.state === "reconnecting" ? "Live unavailable, resuming…" : "Live"}
+          {view.state === "reconnecting" ? "Live stream disconnected; reconnecting automatically…" : "Live"}
         </span>
         {latest > seen ? <button type="button" class="mc-btn" onClick={jump}>New transcript entries</button> : null}
       </div>
@@ -989,9 +1000,9 @@ function LiveTranscript({ client, view, filters, restart }: {
       }}>
         {canPage ? <button type="button" class="mc-btn" onClick={loadEarlier} disabled={archive?.pending !== undefined}>
           {archive?.error ? "Try again" : "Load earlier"}
-        </button> : archive?.error ? <p class="mc-muted">Earlier transcript unavailable.</p> : null}
+        </button> : archive?.error ? <p class="mc-muted">Earlier transcript could not be loaded from this node. Scroll up again or reload once the host is reachable.</p> : null}
         {archive?.liveBefore && first !== undefined && first > archive.liveBefore.offset
-          ? <p class="mc-muted">Some live entries are no longer in this view.</p> : null}
+          ? <p class="mc-muted">Some earlier live entries left this view because the in-memory window is bounded. Use Load earlier to read them from the archive.</p> : null}
         {view.rows.length === 0 ? <p class="mc-state">No transcript entries yet.</p> : null}
         <ol class="mc-tx-events" data-transcript-events>
           {archived?.map((event, index) => transcriptEvent(event, index - archived.length))}
@@ -1053,7 +1064,7 @@ function TranscriptPane({ client, conv, filters }: { client: Client; conv: Conve
   if (typeof target !== "string" && target.live) {
     body = <LiveTranscript client={client} view={live} filters={filters} restart={() => client.restartHarnessLive(conv.key, target.node, target.session)} />;
   } else if (typeof target === "string") body = <p class="mc-state" data-transcript-state="none">{target}</p>;
-  else if (!mine || mine.pending !== undefined && !mine.page) body = <p class="mc-state" data-transcript-state="loading">Loading the harness transcript…</p>;
+  else if (!mine || mine.pending !== undefined && !mine.page) body = <p class="mc-state" data-transcript-state="loading">Loading the harness transcript… Reading from the host; wait a moment.</p>;
   else if (mine.error === "stale_cursor") {
     body = (
       <p class="mc-state" data-transcript-state="error">The transcript changed since its last page.{" "}
@@ -1215,15 +1226,15 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
 
   let state: ComponentChildren = null;
   if (client.viewer) state = <p class="mc-state" data-state="hidden">Observers do not receive message traffic.</p>;
-  else if (rows.length === 0 && !store.historyLoaded) state = <p class="mc-state" data-state="loading">Loading message history…</p>;
+  else if (rows.length === 0 && !store.historyLoaded) state = <p class="mc-state" data-state="loading">Loading message history… Reading retained messages from Mission Control; wait a moment.</p>;
   else if (rows.length === 0) state = (
     <p class="mc-state" data-state="no-messages">
-      No xmsg messages with this session yet.{store.historyCursor ? " Older history is not loaded; load it under Coverage." : ""}
+      No xmsg messages with this session yet. Send a message below or open the Harness transcript tab to read harness activity.{store.historyCursor ? " Older history is not loaded; load it under Coverage." : ""}
     </p>
   );
   else if (withText === 0 && pending === 0) {
     const whys = [...new Set(texts.map((t) => (t.kind === "none" ? plainWhy(t.why) : "")))].join("; ");
-    state = <p class="mc-state" data-state="bodies-unavailable">Message text unavailable for all {rows.length} messages: {whys}.</p>;
+    state = <p class="mc-state" data-state="bodies-unavailable">Message text unavailable for all {rows.length} messages: {whys}. Check node capture settings or your sign-in's grant.</p>;
   }
 
   return (
@@ -1248,8 +1259,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           <p class="mc-muted">
             {store.historyRetainedFrom !== undefined
               ? `Mission Control keeps history from ${formatWhen(store.historyRetainedFrom, serverNow)}; each node keeps its own window.`
-              : "History window not reported yet."}
-            {store.channelTruncated ? " Older rows beyond this tab's limit were dropped." : ""}
+              : "History window not reported yet; Mission Control has not finished loading the retention boundary. Wait a moment."}
+            {store.channelTruncated ? " Older rows beyond this tab's limit were dropped to keep the view responsive; load older history on the node if needed." : ""}
           </p>
           {store.historyCursor
             ? <button type="button" class="mc-btn" onClick={() => client.requestHistory(store.historyCursor)}>Load older history</button>
@@ -1340,9 +1351,17 @@ export function App({ client }: { client: Client }) {
 
   let main: ComponentChildren;
   if (client.authorityLost && !synced) {
-    main = <p class="mc-state" data-state="revoked">Access changed ({client.authorityLost.replace(/_/g, " ")}). Protected content was cleared{client.stopped ? "." : "; checking what this sign-in can still see…"}</p>;
+    const reason = client.authorityLost === "revoked" || client.authorityLost === "auth"
+      ? "Your access was revoked"
+      : "Your access changed";
+    main = (
+      <p class="mc-state" data-state="revoked">
+        {reason}, so protected content was cleared.
+        {client.stopped ? " Sign in again to continue." : " Checking what this sign-in can still see; wait a moment for the list to update."}
+      </p>
+    );
   } else if (!synced) {
-    main = <p class="mc-state" data-state="connecting">Connecting to Mission Control…</p>;
+    main = <p class="mc-state" data-state="connecting">Connecting to Mission Control… Waiting for the first fleet snapshot; wait a moment or reload if it does not appear.</p>;
   } else if (selected) {
     main = <ConversationView key={selected.key} client={client} conv={selected} all={all}
       chosen={sourceChoice?.key === selected.key ? sourceChoice.tab : undefined}
@@ -1353,9 +1372,9 @@ export function App({ client }: { client: Client }) {
     const newer = all.find((c) => c.node === node && c.id === id);
     main = newer
       ? <p class="mc-state" data-state="generation-changed">That generation of the session is no longer current. <a href={formatHash(newer)}>Open generation {newer.generation}</a>.</p>
-      : <p class="mc-state" data-state="not-available">This conversation was not found, or is not available to this sign-in.</p>;
+      : <p class="mc-state" data-state="not-available">This conversation was not found, or is not available to this sign-in. Choose another session from the list or check your grant.</p>;
   } else {
-    main = <p class="mc-state" data-state="none-selected">Choose a session to open its conversation.</p>;
+    main = <p class="mc-state" data-state="none-selected">No conversation selected. Choose a session from the list on the left to open its messages and transcript.</p>;
   }
 
   return (

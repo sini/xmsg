@@ -1515,7 +1515,8 @@ def cell_empty_opens_transcript(run):
     """An empty xmsg conversation says so plainly and opens the harness transcript; a busy one opens on xmsg."""
     context, page = run.page(conv_hash(WS1, QUIET))
     try:
-        expect(page.locator("[data-state='no-messages']")).to_have_text("No xmsg messages with this session yet.")
+        expect(page.locator("[data-state='no-messages']")).to_contain_text("No xmsg messages with this session yet.")
+        expect(page.locator("[data-state='no-messages']")).to_contain_text("open the Harness transcript tab")
         expect(page.locator("[data-source-tab='transcript']")).to_have_attribute("aria-selected", "true")
         expect(page.locator("[data-transcript-pane]")).to_contain_text(TX_USER, timeout=8000)
         reads = frames_of(run.fx, "harness_transcript")
@@ -2433,14 +2434,15 @@ def cell_flag_outcomes(run):
     try:
         c = card(page, "decide")
         for mode, button, code, words in (
-            ("refuse:target_changed", "approve", "target_changed", "Refused (target_changed): the session changed"),
-            ("prepare-error:forbidden", "deny", "forbidden", "Refused (forbidden)"),
+            ("refuse:target_changed", "approve", "target_changed", "Not applied: the session changed since this request was shown"),
+            ("prepare-error:forbidden", "deny", "forbidden", "Not applied: this sign-in may not decide it"),
         ):
             run.fx.decide_mode = mode
             c.locator(f"[data-decide='{button}']").click()
             expect(status_of(page)).to_have_attribute("data-decide-code", code, timeout=5000)
             expect(status_of(page)).to_have_attribute("data-decide-status", "refused")
             expect(status_of(page)).to_contain_text(words)
+            assert code not in status_of(page).inner_text()
         run.fx.decide_mode = "unknown"
         c.locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "effect_unknown", timeout=5000)
@@ -2541,13 +2543,14 @@ def cell_send_refused(run):
     context, page = open_lead(run)
     try:
         type_draft(page, "Synthetic send that the server refuses.")
-        for mode, code, words in (("refuse:target_changed", "target_changed", "Refused (target_changed): the session changed"),
-                                  ("prepare-error:forbidden", "forbidden", "Refused (forbidden): this sign-in may not send here")):
+        for mode, code, words in (("refuse:target_changed", "target_changed", "Not sent: the session changed since this conversation was shown"),
+                                  ("prepare-error:forbidden", "forbidden", "Not sent: this sign-in's grant may not send here")):
             run.fx.send_mode = mode
             page.locator("[data-send]").click()
             expect(send_state(page)).to_have_attribute("data-send-code", code, timeout=5000)
             expect(send_state(page)).to_have_attribute("data-send-state", "refused")
             expect(send_state(page)).to_contain_text(words)
+            assert code not in send_state(page).inner_text()
         assert len(frames_of(run.fx, "prepare")) == 2 and len(frames_of(run.fx, "commit")) == 1
     finally:
         context.close()
@@ -3310,7 +3313,7 @@ MUTANTS = [
     ("send-ignore-capability", "send-no-capability", "client.ts",
      '    if (!this.has("send") || !this.has("commands")) return "unavailable";\n', ""),
     ("send-unavailable-generic", "send-unavailable", "app.tsx",
-     "  unavailable: `${UNAVAILABLE} right now`,\n", ""),
+     "  unavailable: `${UNAVAILABLE} right now; try again shortly`,\n", ""),
     ("send-revoke-keeps-send", "send-revoke", "client.ts",
      '    this.sends.clear();\n    this.sendById.clear();\n    this.sendByRequest.clear();\n    this.emit("data");',
      '    this.emit("data");'),
