@@ -2332,15 +2332,14 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
 
     for f in recorded_frames.lock().unwrap().iter() {
         let action = f["action"].as_str().unwrap_or("");
-        if action == "send" || action == "reply" {
-            if f.get("text").and_then(|v| v.as_str()) == Some("from claude parent")
-                || f.get("text").and_then(|v| v.as_str()) == Some("reply from claude parent")
-            {
-                assert!(
-                    f.get("as_agent").is_none(),
-                    "F8: parent frame via {deploy_sidecar} must not carry as_agent, got: {f}"
-                );
-            }
+        if (action == "send" || action == "reply")
+            && (f.get("text").and_then(|v| v.as_str()) == Some("from claude parent")
+                || f.get("text").and_then(|v| v.as_str()) == Some("reply from claude parent"))
+        {
+            assert!(
+                f.get("as_agent").is_none(),
+                "F8: parent frame via {deploy_sidecar} must not carry as_agent, got: {f}"
+            );
         }
     }
 
