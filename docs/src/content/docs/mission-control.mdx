@@ -398,7 +398,7 @@ The preview sends a message from the conversation through the same browser send 
 ([browser send](#planned-browser-send)). It needs the same setting and grant: when this
 Mission Control has no `mission_control.send`, or your sign-in has no send grant, the composer says
 **Sending isn't available on this Mission Control** and keeps your draft. Like the current view, the
-preview sends only to Claude sessions.
+preview sends to Claude, Codex and Antigravity sessions.
 
 - **Send** or **Enter** sends the message. **Shift+Enter** adds a new line. Enter confirms text composition without sending.
 - **What the status line says.** **Sending** until the server's receipt arrives. **Sent** with the
@@ -947,9 +947,10 @@ must both allow the read. [Configure remote pane access](/operations/fleet-obser
 <Status id="mission-control.browser-send" />
 
 With `mission_control.send` set ([configure it](/operations/fleet-observer/#planned-browser-send)),
-the Conversations view shows **Message to this conversation** under the timeline of a selected Claude
-session. Live updates keep the focused text field and its selection. Type the text and select **Send** or press **Enter**. Press **Shift+Enter** for a new
-line. The composer shows **Sending…**, then the
+the Conversations view shows **Message to this conversation** under the timeline of a selected
+Claude, Codex or Antigravity session. Live updates keep the focused text field and its selection.
+Type the text and select **Send** or press **Enter**. Press **Shift+Enter** for a new line. The
+composer shows **Sending…**, then the
 collector's receipt, then **replied** when the conversation's reply arrives on the exchange stream.
 
 - **Who can send.** An owner, and a record whose grant includes `send` for the target: a scoped
@@ -958,11 +959,10 @@ collector's receipt, then **replied** when the conversation's reply arrives on t
   appears only when the collector offers `send`. That offer is a display hint: the collector checks
   the grant again when it prepares, commits and posts the message. Delegated records stay disabled.
 - **What a send reaches.** The message goes to the conversation, not to a turn. Its address is the
-  Claude session id that the collector currently observes on that node, with
+  Claude, Codex or Antigravity session id that the collector currently observes on that node, with
   a current activity reading. Mission Control matches the address exactly and sends to the address the
-  node reported, never to the text the browser sent. Antigravity, pi, opencode and Hermes sessions,
-  subagents, services and forked addresses (`<id>~2`) are not reachable from the composer. Codex
-  threads are not reachable yet either.
+  node reported, never to the text the browser sent. pi, opencode and Hermes sessions,
+  subagents, services and forked addresses (`<id>~2`) are not reachable from the composer.
 - **How it is sent.** The collector sends one `POST /v1/messages`, through one of two transports:
   - **The embedded leaf** (`send.leaf`, planned). The collector
     runs an xmsg leaf inside its own process, as the fixed service `mission-control` on its own

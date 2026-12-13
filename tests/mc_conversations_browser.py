@@ -1284,7 +1284,7 @@ def cell_send_viewer(browser, origin, fx):
 
 
 def cell_send_not_offered(browser, origin, fx):
-    """Without the server's `send`, an owner keeps the read-only note; agy and Codex are never targets."""
+    """Without the server's `send`, an owner keeps the read-only note; pi/opencode are never targets."""
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "xmsg-design-2a").click()
@@ -1292,12 +1292,74 @@ def cell_send_not_offered(browser, origin, fx):
     finally:
         context.close()
     fx.send_mode = "admit"
+    pi_id = f"7a8b9c0d-1111-4000-8000-0000000000p1@{WS1}"
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
-        page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
+        push_endpoint(fx, WS1, pi_id, "pi", "pi-session", act("idle", NOW - 60))
+        agent_button(page, "pi-session").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
-        agent_button(page, "docs-review-c1").click()
         expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
+    finally:
+        fx.send_mode = None
+        context.close()
+
+
+def cell_send_codex_and_agy(browser, origin, fx):
+    """Owner can send to Codex and agy sessions; replaced/parked roots and agy re-registration update or refuse."""
+    fx.send_mode = "admit"
+    context, page = open_page(browser, origin, fx, unavailable=True)
+    try:
+        # Live Codex target
+        agent_button(page, "docs-review-c1").click()
+        expect(page.locator("form[data-composer='send']")).to_be_visible()
+        before = len(fx.frames)
+        page.get_by_label("Message to this conversation").fill("Ping codex.")
+        page.locator("[data-action='Send message']").click()
+        expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
+            "data-send-state", "admitted", timeout=4000
+        )
+        sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
+        assert sent and sent[0]["target"]["endpoint"] == REVIEW and sent[0]["target"]["incarnation"] == 1, sent
+
+        # Live agy target
+        page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
+        expect(page.locator("form[data-composer='send']")).to_be_visible()
+        before = len(fx.frames)
+        page.get_by_label("Message to this conversation").fill("Ping agy.")
+        page.locator("[data-action='Send message']").click()
+        expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
+            "data-send-state", "admitted", timeout=4000
+        )
+        sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
+        assert sent and sent[0]["target"]["endpoint"] == NOLABEL and sent[0]["target"]["incarnation"] == 1, sent
+
+        # Replaced Codex root (incarnation=2) updates target incarnation; refused on stale target
+        push_endpoint(fx, WS1, REVIEW, "codex", "docs-review-c1",
+                      {"state": "working", "state_epoch": "e1", "incarnation": 2, "revision": 2,
+                       "changed_at": NOW - 10, "fresh_at": NOW - 10})
+        agent_button(page, "docs-review-c1").click()
+        before = len(fx.frames)
+        page.get_by_label("Message to this conversation").fill("Ping replaced codex.")
+        page.locator("[data-action='Send message']").click()
+        expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
+            "data-send-state", "admitted", timeout=4000
+        )
+        sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
+        assert sent and sent[0]["target"]["incarnation"] == 2, sent
+
+        # Agy re-registration with new process incarnation (incarnation=2)
+        push_endpoint(fx, LAP, NOLABEL, "agy", None,
+                      {"state": "working", "state_epoch": "e1", "incarnation": 2, "revision": 2,
+                       "changed_at": NOW - 5, "fresh_at": NOW - 5})
+        page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
+        before = len(fx.frames)
+        page.get_by_label("Message to this conversation").fill("Ping re-registered agy.")
+        page.locator("[data-action='Send message']").click()
+        expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
+            "data-send-state", "admitted", timeout=4000
+        )
+        sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
+        assert sent and sent[0]["target"]["incarnation"] == 2, sent
     finally:
         fx.send_mode = None
         context.close()
@@ -2110,6 +2172,7 @@ CELLS = [
     ("send: a viewer gets no composer", cell_send_viewer),
     ("send: no server capability, or not a conversation, keeps it read-only", cell_send_not_offered),
     ("text: safe message links", cell_message_links),
+    ("send: owner can send to Codex and agy sessions", cell_send_codex_and_agy),
     ("text: an owner sees a send's text and a reply's text without a click", cell_text_owner),
     ("text: a send's text comes from the recording node", cell_text_sender_node),
     ("text: at most three reads in flight, newest on screen first", cell_text_concurrency),
@@ -2154,6 +2217,9 @@ MUTANTS = [
      "    this.pendingCommands.clear();"),
     ("replace-composer-on-tick", "send: live textarea survives a tick", "conversations.ts",
      '    keepContainer(main, `convo-main:${selKey}`);', ''),
+    ("claude-only-sendable", "send: owner can send to Codex and agy sessions", "conversations.ts",
+     "return (agent.harness === \"claude\" || agent.harness === \"codex\" || agent.harness === \"agy\") &&",
+     "return agent.harness === \"claude\" &&"),
     ('legacy-auto-fallback', 'text: legacy reads require a click on the exact row', 'conversations.ts', '      line.append(" ", btn);', '      line.append(" ", btn);\n      if (st?.error === "unsupported") queueMicrotask(retry);'),
     ('legacy-retry-denied', 'text: legacy reads require a click on the exact row', 'projection.ts', '    if (msg.type === "error") item.code = msg.code;', '    if (msg.type === "error") item.code = "unsupported";'),
     ('legacy-wrong-reply', 'text: legacy reads require a click on the exact row', 'projection.ts', 'item.reply = msg.replies.find((reply) => reply.message_id === messageId && reply.seq === seq);', 'item.reply = msg.replies.length ? { ...msg.replies[0], seq } : undefined;'),

@@ -1632,10 +1632,6 @@ async fn s4b_non_matches_are_not_found() {
             "excluded harness (pi, verified activity)",
             send.target(PI, INCARNATION),
         ),
-        (
-            "Codex thread (excluded in this slice)",
-            send.target(Y, INCARNATION),
-        ),
         ("fork address", send.target(&format!("{X}~2"), INCARNATION)),
         ("case-only difference", upper),
     ]
@@ -2987,5 +2983,166 @@ async fn l12_hub_list_does_not_wait_on_absent_leaves() {
             .unwrap_or_else(|| panic!("L12: {leaf} not reported: {body}"));
         assert_eq!(absent["status"], "unreachable", "L12: {absent}");
         assert_eq!(absent["detail"], "not connected", "L12: {absent}");
+    }
+}
+
+/// S9: Codex and agy browser send mapping across projection (`state_epoch`/`incarnation`) and
+/// bus resolver (`codex_roots` reuse/park/replace, `agy` re-registration).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s9_codex_and_agy_mapping_and_refusals() {
+    let send = Send::start().await;
+    let node = send.export.node.clone();
+    let mut codex_act = activity(INCARNATION);
+    codex_act.revision = 1;
+    send.export.activity_changed(Y, codex_act);
+    send.export.polled(1).await;
+
+    // 1. Live Codex target: prepare succeeds for Y@node.
+    let request_id = "2222222222222222222222222222aaaa";
+    let (_, prepared) = send
+        .prepare(&send.handle, request_id, &send.target(Y, INCARNATION))
+        .await;
+    assert_eq!(prepared["type"], "prepared", "S9 codex prepare: {prepared}");
+    assert_eq!(prepared["presentation"]["endpoint"], format!("{Y}@{node}"));
+    assert_eq!(prepared["presentation"]["incarnation"], INCARNATION);
+
+    // Replacing the Codex root bumps generation -> old incarnation is refused with target_changed
+    // and never retargeted.
+    let mut replaced = activity(INCARNATION + 1);
+    replaced.revision = 2;
+    send.export.activity_changed(Y, replaced);
+    send.export.polled(2).await;
+    let (status, refused) = send
+        .prepare(
+            &send.handle,
+            "2222222222222222222222222222bbbb",
+            &send.target(Y, INCARNATION),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        refused["code"], "target_changed",
+        "S9 codex replaced: {refused}"
+    );
+    assert!(refused.get("intent").is_none());
+
+    // Parked / ended Codex root (ActivityState::Unknown + IncarnationEnded) is refused.
+    let mut parked = activity(INCARNATION + 1);
+    parked.revision = 3;
+    parked.state = xmsg::activity::ActivityState::Unknown;
+    parked.reason = Some(xmsg::activity::ActivityReason::IncarnationEnded);
+    send.export.activity_changed(Y, parked);
+    send.export.polled(3).await;
+    let (status, refused) = send
+        .prepare(
+            &send.handle,
+            "2222222222222222222222222222cccc",
+            &send.target(Y, INCARNATION + 1),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        refused["code"], "not_found_or_denied",
+        "S9 codex parked: {refused}"
+    );
+
+    // 2. Prove DbOwnerResolver binds Codex root reuse vs park vs replace to the exact generation,
+    // and binds agy to owner.started_at across re-registration.
+    use xmsg::activity::OwnerResolver as _;
+    let db_dir = tempfile::tempdir().unwrap();
+    let conn = rusqlite::Connection::open(db_dir.path().join("xmsg.db")).unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let owner = Sleeper::new();
+    let owner_pid = owner.0.id();
+    let owner_start =
+        xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), owner_pid).unwrap();
+    let root_id = Y;
+
+    conn.execute(
+        "INSERT INTO codex_roots(root_id,codex_home,owner_pid,owner_starttime,generation,label,registered_at,active,revoked)
+         VALUES(?1,'/synthetic/codex',?2,?3,1,'codex-probe',1,1,0)",
+        rusqlite::params![root_id, owner_pid, owner_start],
+    )
+    .unwrap();
+    let frame = xmsg::agent::codex_activity_frame(
+        "UserPromptSubmit",
+        root_id,
+        &(owner_pid, owner_start.clone()),
+        xmsg::activity::BackgroundPresence::None,
+    )
+    .unwrap();
+    let resolver = xmsg::activity::DbOwnerResolver {
+        sessions_dirs: Vec::new(),
+    };
+    // Initial + reused root (same owner_pid, owner_starttime, generation=1) -> incarnation 1.
+    assert!(matches!(
+        resolver.resolve(&conn, &frame),
+        xmsg::activity::BindingOutcome::Verified { incarnation: 1, .. }
+    ));
+    // Parked root (active=0) -> StaleOwner (refused, never retargeted).
+    conn.execute(
+        "UPDATE codex_roots SET active=0 WHERE root_id=?1",
+        rusqlite::params![root_id],
+    )
+    .unwrap();
+    assert!(matches!(
+        resolver.resolve(&conn, &frame),
+        xmsg::activity::BindingOutcome::StaleOwner { .. }
+    ));
+    // Replaced root (active=1, generation=2) -> incarnation 2 (rejects incarnation 1).
+    conn.execute(
+        "UPDATE codex_roots SET active=1, generation=2 WHERE root_id=?1",
+        rusqlite::params![root_id],
+    )
+    .unwrap();
+    assert!(matches!(
+        resolver.resolve(&conn, &frame),
+        xmsg::activity::BindingOutcome::Verified { incarnation: 2, .. }
+    ));
+
+    // Agy: binds to owner.started_at.max(1); re-registration on same process keeps incarnation,
+    // while a new process shifts incarnation.
+    let z = "6b2f1d3e-0000-4000-8000-0000000000c3";
+    let agy_started = owner_start.parse::<u64>().unwrap_or(1).max(1);
+    let agy_frame = xmsg::activity::hook::normalize_hook_payload(
+        xmsg::activity::ActivityHarness::Agy,
+        format!(r#"{{"hook_event_name":"PreInvocation","trajectory_id":"{z}"}}"#).as_bytes(),
+        false,
+        Some(xmsg::activity::OwnerProof {
+            pid: owner_pid,
+            started_at: agy_started,
+        }),
+    )
+    .unwrap();
+    match resolver.resolve(&conn, &agy_frame) {
+        xmsg::activity::BindingOutcome::Verified { incarnation, .. } => {
+            assert_eq!(incarnation, agy_started);
+        }
+        other => panic!("expected verified agy binding, got {other:?}"),
+    }
+    let owner2 = Sleeper::new();
+    let owner2_pid = owner2.0.id();
+    let owner2_start =
+        xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), owner2_pid)
+            .unwrap()
+            .parse::<u64>()
+            .unwrap_or(1)
+            .max(1);
+    let agy_frame2 = xmsg::activity::hook::normalize_hook_payload(
+        xmsg::activity::ActivityHarness::Agy,
+        format!(r#"{{"hook_event_name":"PreInvocation","trajectory_id":"{z}"}}"#).as_bytes(),
+        false,
+        Some(xmsg::activity::OwnerProof {
+            pid: owner2_pid,
+            started_at: owner2_start,
+        }),
+    )
+    .unwrap();
+    match resolver.resolve(&conn, &agy_frame2) {
+        xmsg::activity::BindingOutcome::Verified { incarnation, .. } => {
+            assert_eq!(incarnation, owner2_start);
+            assert_ne!(incarnation, agy_started);
+        }
+        other => panic!("expected verified agy2 binding, got {other:?}"),
     }
 }
