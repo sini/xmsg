@@ -1820,6 +1820,16 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
     let slot = reservation.map_err(|_| AppError::RateLimited("observation export busy".into()))?;
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.before_read.pause().await;
+    let inventory = match crate::observe::for_db(&state.fed.db) {
+        Some(observer) => Some(
+            observer
+                .inventory(&state.fed)
+                .read()
+                .await
+                .ok_or_else(unavailable)?,
+        ),
+        None => None,
+    };
     let reader = state.fed.clone();
     #[cfg(any(test, feature = "test-hooks"))]
     let controls = state.controls.clone();
@@ -1829,13 +1839,32 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
         let _slot = slot;
         #[cfg(any(test, feature = "test-hooks"))]
         controls.before_io.pause_blocking();
-        let (records, partial) = crate::observe_snapshot::collect(&reader);
-        let snap_activity = crate::activity::runtime_snapshot_activity(&reader.db);
+        let (records, observed_at, snap_activity) = if let Some(inventory) = inventory {
+            let mut records = inventory.records.clone();
+            let mut activity = inventory.activity;
+            activity.complete &= !inventory.partial;
+            if crate::storage::now_epoch_secs().saturating_sub(inventory.observed_at)
+                >= crate::observe_snapshot::INVENTORY_FRESHNESS.as_secs() as i64
+            {
+                for record in &mut records {
+                    record.activity = None;
+                }
+                activity.complete = false;
+            }
+            (records, inventory.observed_at, activity)
+        } else {
+            let (records, _) = crate::observe_snapshot::collect(&reader);
+            (
+                records,
+                crate::storage::now_epoch_secs(),
+                crate::activity::runtime_snapshot_activity(&reader.db),
+            )
+        };
         crate::observe_export::project_snapshot_with_activity(
             &scope,
             records,
-            crate::storage::now_epoch_secs(),
-            partial,
+            observed_at,
+            true,
             snap_activity,
         )
         .map_err(|_| unavailable())
@@ -1994,6 +2023,8 @@ pub mod test_hooks {
         pub before_handshake: Gate,
         pub before_read: Gate,
         pub before_io: Gate,
+        pub before_inventory_scan: Gate,
+        pub inventory_scans: std::sync::atomic::AtomicUsize,
         pub before_emit: Gate,
         pub before_forward: Gate,
         pub listener_ready: Signal,

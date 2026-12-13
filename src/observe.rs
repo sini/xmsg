@@ -352,6 +352,8 @@ impl Shared {
 
 pub struct Observer {
     shared: Arc<Shared>,
+    inventory_dirty: tokio::sync::watch::Sender<u64>,
+    inventory: std::sync::OnceLock<crate::observe_snapshot::Inventory>,
     path: PathBuf,
     config: Config,
     node: String,
@@ -387,6 +389,12 @@ pub fn for_connection(connection: &Connection) -> Option<Arc<Observer>> {
     })
 }
 
+pub(crate) fn inventory_changed(connection: &Connection) {
+    if let Some(observer) = for_connection(connection) {
+        observer.signal_inventory();
+    }
+}
+
 impl Observer {
     pub fn start(
         primary: &Arc<Mutex<Connection>>,
@@ -420,6 +428,8 @@ impl Observer {
         });
         let observer = Arc::new(Self {
             shared: shared.clone(),
+            inventory_dirty: tokio::sync::watch::channel(0).0,
+            inventory: std::sync::OnceLock::new(),
             path: sidecar.to_path_buf(),
             config: config.clone(),
             node: node.to_owned(),
@@ -517,6 +527,28 @@ impl Observer {
 
     pub fn node(&self) -> &str {
         &self.node
+    }
+
+    pub(crate) fn signal_inventory(&self) {
+        self.inventory_dirty
+            .send_modify(|revision| *revision = revision.saturating_add(1));
+    }
+
+    pub(crate) fn inventory_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.inventory_dirty.subscribe()
+    }
+
+    pub(crate) fn inventory(
+        &self,
+        fed: &Arc<crate::fed::FedState>,
+    ) -> &crate::observe_snapshot::Inventory {
+        self.inventory.get_or_init(|| {
+            crate::observe_snapshot::Inventory::start(
+                fed,
+                self.inventory_changes(),
+                crate::observe_snapshot::INVENTORY_RECONCILE_INTERVAL,
+            )
+        })
     }
 
     pub(crate) fn subscribe_commits(&self) -> tokio::sync::watch::Receiver<()> {

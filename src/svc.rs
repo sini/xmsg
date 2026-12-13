@@ -127,6 +127,7 @@ impl SvcPeerSnapshot {
 
 struct SvcRegistrationGuard {
     store: SvcStore,
+    observer: Option<Arc<crate::observe::Observer>>,
     session_id: String,
     token: u64,
     liveness: Arc<SvcLiveness>,
@@ -141,6 +142,9 @@ impl Drop for SvcRegistrationGuard {
                 .is_some_and(|info| info.token == self.token)
             {
                 store.remove(&self.session_id);
+                if let Some(observer) = &self.observer {
+                    observer.signal_inventory();
+                }
             }
         }
     }
@@ -667,7 +671,12 @@ async fn handle_svc_connection_captured<
         return Err(e.into());
     }
 
+    let observer = crate::observe::for_db(&state.db);
+    if let Some(observer) = &observer {
+        observer.signal_inventory();
+    }
     let _registration = SvcRegistrationGuard {
+        observer,
         store: store.clone(),
         session_id: session_id.clone(),
         token: my_token,

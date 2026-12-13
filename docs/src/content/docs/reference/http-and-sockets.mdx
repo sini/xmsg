@@ -429,6 +429,14 @@ collector probes streaming again only after accepting a fresh authenticated
 snapshot that advertises support.
 A denied stream masks the source until it can be revalidated.
 
+<Status id="mc.shared-inventory-reconciliation" />. Direct exporters share
+inventory reconciliation across snapshot requests.
+Registry and activity changes can wake the scanner without writing journal
+events. A bounded periodic scan covers missed signals and file-backed
+changes. A partial catalog does not establish endpoint removals, and a
+snapshot whose activity coverage is incomplete cannot establish freshness.
+The collector still requests snapshots independently of event replay.
+
 The planned conversation history response sets `end_of_available_history` at
 the end of an authorized source page when there is no continuation or replay
 gap. That marks exhaustion of the available observation index for this source

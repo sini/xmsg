@@ -310,6 +310,9 @@ pub async fn handle_pi_connection_peer<
             reg: format!("mint:{}", crate::claim::mint_uuid_v4()),
         };
         store.write().unwrap().insert(session_id.clone(), info);
+        if let Some(observer) = crate::observe::for_db(&db) {
+            observer.signal_inventory();
+        }
     }
 
     // Stamps `last_live` and detaches from `store` when the connection ends, however it ends.

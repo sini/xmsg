@@ -719,6 +719,7 @@ where
                         params![address, conn_id, &harness, session, now, peer_pid, reg],
                     )
                     .map_err(db_err)?;
+                    crate::observe::inventory_changed(&c);
                     crate::locator::record(&c, &address, &harness, &session, env.as_ref())
                         .map_err(db_err)?;
                     // HA9-A.oc §2.2, C6, C7: a register of P (fresh or reclaimed) clears the turn
@@ -882,6 +883,7 @@ where
                         params![to, s.session_id],
                     )
                     .map_err(db_err)?;
+                    crate::observe::inventory_changed(&c);
                     Ok(json!({ "status": "ok", "address": address_of(&s.session_id) }))
                 })();
                 let _ = tx.send(answer(res, &request_id));

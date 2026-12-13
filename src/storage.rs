@@ -2390,6 +2390,7 @@ pub fn mark_live(conn: &Connection, id: &str, harness: &str, now: i64) -> Result
         "INSERT INTO instance_seen (id, harness, last_live) VALUES (?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET harness = excluded.harness, last_live = MAX(last_live, excluded.last_live)",
         params![id, harness, now],
     )?;
+    crate::observe::inventory_changed(conn);
     Ok(())
 }
 
@@ -2667,6 +2668,9 @@ pub fn purge_instance_seen(conn: &Connection, now: i64, ttl_secs: i64) -> Result
             "DELETE FROM instance_queue WHERE instance_id LIKE ?1 || '/%' OR instance_id LIKE ?1 || '~%/%'",
             params![id],
         )?;
+    }
+    if !purged_ids.is_empty() {
+        crate::observe::inventory_changed(conn);
     }
     Ok(purged_ids.len())
 }
@@ -3321,7 +3325,9 @@ pub fn upsert_codex_root(conn: &Connection, snap: &crate::codex::CodexRootSnapsh
     )?;
     mark_live(&tx, &snap.root_id, "codex", now)?;
     rebind_pending_codex_handoffs(&tx, snap, now)?;
-    tx.commit()
+    tx.commit()?;
+    crate::observe::inventory_changed(conn);
+    Ok(())
 }
 
 fn rebind_pending_codex_handoffs(
@@ -3344,7 +3350,9 @@ fn rebind_pending_codex_handoffs(
 pub fn rebind_codex_root(conn: &Connection, snap: &crate::codex::CodexRootSnapshot) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     rebind_codex_root_in(&tx, snap)?;
-    tx.commit()
+    tx.commit()?;
+    crate::observe::inventory_changed(conn);
+    Ok(())
 }
 
 fn rebind_codex_root_in(

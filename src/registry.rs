@@ -357,6 +357,85 @@ pub fn read_session_entries(sessions_dirs: &(impl SessionDirs + ?Sized)) -> Vec<
     entries
 }
 
+pub(crate) fn read_session_entries_for_inventory(
+    sessions_dirs: &(impl SessionDirs + ?Sized),
+) -> (Vec<SessionFileEntry>, bool) {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    const MAX_DIRS: usize = 32;
+    const MAX_ENTRIES: usize = 4096;
+    const MAX_FILE_BYTES: usize = 64 * 1024;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    let mut entries = Vec::new();
+    let mut attempted = 0;
+    let mut bytes_read = 0;
+    let dirs = sessions_dirs.to_dirs();
+    let mut partial = dirs.len() > MAX_DIRS;
+    for dir in dirs.into_iter().take(MAX_DIRS) {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() && meta.uid() == crate::agent::current_uid() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {
+                partial = true;
+                continue;
+            }
+        }
+        let files = match std::fs::read_dir(dir) {
+            Ok(files) => files,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                partial = true;
+                continue;
+            }
+        };
+        for file in files {
+            if attempted == MAX_ENTRIES || bytes_read >= MAX_BYTES {
+                return (entries, true);
+            }
+            attempted += 1;
+            let Ok(file) = file else {
+                partial = true;
+                continue;
+            };
+            if file.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let read = || -> Option<Vec<u8>> {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                    .open(file.path())
+                    .ok()?;
+                let meta = file.metadata().ok()?;
+                if !meta.is_file() || meta.uid() != crate::agent::current_uid() {
+                    return None;
+                }
+                let mut bytes = Vec::new();
+                file.take((MAX_FILE_BYTES.min(MAX_BYTES - bytes_read) + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                Some(bytes)
+            };
+            let Some(bytes) = read() else {
+                partial = true;
+                continue;
+            };
+            bytes_read += bytes.len();
+            if bytes.len() > MAX_FILE_BYTES || bytes_read > MAX_BYTES {
+                partial = true;
+                continue;
+            }
+            match serde_json::from_slice::<SessionFileEntry>(&bytes) {
+                Ok(entry) if validate_session_file_entry(&entry) => entries.push(entry),
+                _ => partial = true,
+            }
+        }
+    }
+    (entries, partial)
+}
+
 /// Lists all active (live) sessions matching optional query filters across all configured session directories.
 pub fn list_sessions(
     sessions_dirs: &(impl SessionDirs + ?Sized),
