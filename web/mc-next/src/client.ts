@@ -1002,7 +1002,10 @@ export class Client {
         this.sendByRequest.delete(msg.request_id);
         this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
       } else if (
-        (msg.outcome === "effect_unknown" && msg.code !== "pending" && msg.code !== "outcome_unknown") ||
+        ((msg.re === undefined || msg.lookup === true) &&
+          msg.outcome === "effect_unknown" &&
+          msg.code !== "pending" &&
+          msg.code !== "outcome_unknown") ||
         state.lookups >= 10
       ) {
         this.sendByRequest.delete(msg.request_id);
