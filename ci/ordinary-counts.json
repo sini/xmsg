@@ -172,6 +172,7 @@
       {"tests": 1, "desc": "hook deadline respects measured connect-to-ack budget"},
       {"tests": 4, "desc": "Claude early-ack activity attestation, post-ack reap survival, and forged-owner rejection tests", "platforms": ["linux"]},
       {"tests": 5, "desc": "source inventory reconciliation and control isolation tests"},
+      {"tests": 1, "desc": "scoped reviewer harness transcript authority test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

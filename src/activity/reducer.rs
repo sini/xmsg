@@ -237,6 +237,14 @@ impl ActivityEngine {
             .map(|r| r.to_descriptor(&self.state_epoch))
     }
 
+    pub(crate) fn transcript_owner(
+        &self,
+        address: &str,
+    ) -> Option<(ActivityDescriptor, OwnerProof)> {
+        let row = self.rows.get(address)?;
+        Some((self.descriptor_for(address)?, row.owner?))
+    }
+
     pub fn is_stop_failure(&self, address: &str) -> bool {
         self.enabled && self.rows.get(address).is_some_and(|r| r.stop_failed)
     }
