@@ -1039,7 +1039,7 @@ class MissionControlClient {
       }
     } else if (!state.committed) {
       this.sends.set(key, { ...state, stage: "refused", code: msg.code });
-    } else if (msg.code === "not_found") {
+    } else if (msg.code === "not_found_or_denied") {
       this.sends.set(key, { ...state, stage: "unknown" });
     }
     this.renderNow();

@@ -1110,7 +1110,7 @@ export class Client {
       }
     } else if (state.stage === "preparing") {
       this.setSend({ ...state, stage: "refused", code: msg.code });
-    } else if (state.stage === "committing" && msg.code === "not_found") {
+    } else if (state.stage === "committing" && msg.code === "not_found_or_denied") {
       this.setSend({ ...state, stage: "unknown" });
     }
     this.emit("data");
