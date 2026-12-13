@@ -144,6 +144,7 @@ class Fixture:
         self.body_caps = True
         # True: the hello offers `text_batch`, and a page of rows is read in one request.
         self.batch_caps = False
+        self.drop_text_batch_once = False
         self.reachable_laptop = False
         self.prepared = {}
         # Text reads: extra history rows, held answers, a code to answer instead, and one rate limit per id.
@@ -195,6 +196,9 @@ class Fixture:
 
     def answer_batch(self, conn, msg):
         """One text_item per row, then text_batch_done: bodies by id, replies by exact seq."""
+        if self.drop_text_batch_once:
+            self.drop_text_batch_once = False
+            return
         for item in msg["items"]:
             mid, seq = item["message_id"], item.get("seq")
             out = {"v": 1, "type": "text_item", "re": msg["id"], "node": item["node"], "message_id": mid}
@@ -1284,6 +1288,28 @@ def cell_text_batch(browser, origin, fx):
         context.close()
 
 
+def cell_text_watchdog(browser, origin, fx):
+    """A lost batch response retries the visible rows exactly once."""
+    fx.batch_caps = True
+    fx.drop_text_batch_once = True
+    before = len(fx.frames)
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed")
+    try:
+        expect(page.locator(".mc-bubble[data-message='msg:m-fed:1'] .mc-body")).to_have_text(
+            "Federation tests pass on this branch.", timeout=22000)
+        batches = [f for f in fx.frames[before:] if f.get("type") == "text_batch"]
+        assert len(batches) == 2, batches
+        assert batches[0]["id"] != batches[1]["id"]
+        assert batches[0]["items"] == batches[1]["items"]
+        assert not page.errors, page.errors
+    finally:
+        fx.batch_caps = False
+        fx.drop_text_batch_once = False
+        fx.reset_text()
+        context.close()
+
+
+
 def assert_mixed_version_rows(page, fx, before, row, direct_mid):
     expect(row("relay")).to_contain_text("Selected reply")
     expect(row("old")).to_contain_text("does not support batched text")
@@ -1694,6 +1720,7 @@ CELLS = [
     ("text: a reply row shows only its own reply", cell_text_reply_exact),
     ("text: loaded text keeps its place and the selection across re-renders", cell_text_selection),
     ("text: text_batch reads a page in one request, each reply by its seq", cell_text_batch),
+    ("text: a lost batch reply retries once", cell_text_watchdog),
     ("text: mixed reply results leave a later sequence readable", cell_text_mixed_sequences),
     ("text: legacy reads require a click on the exact row", cell_text_mixed_versions),
     ("text: without the capabilities, none is offered", cell_text_withheld),

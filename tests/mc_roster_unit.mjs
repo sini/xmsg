@@ -1735,3 +1735,27 @@ test("recipient copies merge with the verified sender and stop at a new incarnat
     else delete globalThis.document;
   }
 });
+
+test("text reads back off once per key and cancel old watchdogs", async (t) => {
+  const { TextReadRetry } = await import("../web/mc-roster/src/text-read.ts");
+  const reads = new TextReadRetry();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const expired = [];
+  reads.watch(1, () => expired.push(1));
+  reads.finish(1);
+  reads.watch(2, () => expired.push(2));
+  t.mock.timers.tick(14_999);
+  assert.deepEqual(expired, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(expired, [2]);
+  assert.equal(reads.retry("old-receipt", "deferred"), true);
+  assert.ok(reads.backoffUntil > Date.now());
+  assert.equal(reads.retry("old-receipt", "rate_limited"), false);
+  assert.equal(reads.retry("new-receipt", "not_found_or_denied"), false);
+  assert.equal(reads.retry("new-receipt", "deferred"), true);
+  reads.watch(3, () => expired.push(3));
+  reads.clear();
+  t.mock.timers.tick(15_000);
+  assert.deepEqual(expired, [2]);
+  assert.equal(reads.backoffUntil, 0);
+});

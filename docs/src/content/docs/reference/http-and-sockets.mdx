@@ -874,10 +874,12 @@ origin answers:
 A `text_item` carries exactly one of `body` (a message), `reply` (a reply, with
 `seq`) or `code`. `body` or `reply` is `null` when the node retains no text. The
 codes include the single-read refusals plus `unsupported` for an older origin
-and `deferred` when the reader can explicitly ask for the remaining text.
-An unreachable origin
-answers its own rows `unavailable` when its request times out, without
-delaying other rows, and is not retried. A third batch while two are in flight
+and `deferred` when local admission or the batch read deadline postpones that
+row. Local contention waits for a slot before the collector makes one request
+to the origin. The browser delays and retries a deferred row once. Its
+watchdog also clears a read whose response is lost, so later reads can proceed.
+An unreachable origin answers its own rows `unavailable` when its request
+times out, without delaying other rows. A third batch while two are in flight
 is refused with `rate_limited` for the whole frame.
 
 For relayed batches the collector posts to `/fed/v2/observe/texts/relay/{leaf}`.

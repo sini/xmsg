@@ -1061,8 +1061,7 @@ impl Client {
     }
 
     /// One origin's bodies and exact replies in one request (direct or relayed).
-    /// Local contention for the node's fetch slot (the poller holds it) waits up to a second; no
-    /// wire request is repeated.
+    /// Wait for local admission before making a single wire request.
     pub(crate) async fn texts(
         &self,
         node: &str,
@@ -1086,28 +1085,22 @@ impl Client {
             items: items.to_vec(),
         })
         .map_err(|_| Error::Configuration)?;
-        let waited = Instant::now();
-        let bytes = loop {
-            match self
-                .request_bounded(
-                    index,
-                    "/fed/v2/observe/texts".into(),
-                    false,
-                    Some(body.clone()),
-                    crate::observe_texts::RESPONSE_BYTES + 4096,
-                    None,
-                )
-                .await
-            {
-                Err(Error::Pending) if waited.elapsed() < Duration::from_secs(1) => {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error @ (Error::EndpointNotFound | Error::Unsupported)) => {
-                    *unsupported.lock().map_err(|_| Error::Unavailable)? = Some(Instant::now());
-                    return Err(error);
-                }
-                other => break other?,
+        let bytes = match self
+            .request_bounded(
+                index,
+                "/fed/v2/observe/texts".into(),
+                false,
+                Some(body),
+                crate::observe_texts::RESPONSE_BYTES + 4096,
+                None,
+            )
+            .await
+        {
+            Err(error @ (Error::EndpointNotFound | Error::Unsupported)) => {
+                *unsupported.lock().map_err(|_| Error::Unavailable)? = Some(Instant::now());
+                return Err(error);
             }
+            other => other?,
         };
         let response: crate::observe_texts::TextsResponse =
             serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)?;
@@ -1544,16 +1537,38 @@ impl Client {
         } else {
             &source.slot
         };
-        let leases = Leases {
-            _node: source_slot
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::Pending)?,
-            _global: self
-                .slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::Pending)?,
+        let leases = if text_batch {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let node = source_slot
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                let global = self
+                    .slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Unavailable)?;
+                Ok(Leases {
+                    _node: node,
+                    _global: global,
+                })
+            })
+            .await
+            .map_err(|_| Error::Pending)??
+        } else {
+            Leases {
+                _node: source_slot
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Error::Pending)?,
+                _global: self
+                    .slots
+                    .clone()
+                    .try_acquire_owned()
+                    .map_err(|_| Error::Pending)?,
+            }
         };
         if projection_poll
             && source
