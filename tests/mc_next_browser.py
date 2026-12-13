@@ -1099,12 +1099,14 @@ def cell_revoke(run):
         page.locator("[data-draft]").fill("Synthetic draft quoting module 11")
         wait_quiet(page, 400)
         run.fx.refuse_upgrade = True
+        run.fx.probe_status = 503
         ws_send_close(run.fx.conns[-1], 4403, "revoked")
         expect(page.locator("[data-state='revoked']")).to_be_visible(timeout=5000)
-        expect(page.locator("[data-connection='Signed out']")).to_be_visible(timeout=5000)
         whole = page.locator("body").inner_text()
         for secret in (send_text(PAIRS - 1), reply_text(PAIRS - 1), "design-lead", "nix-builder", "module 11"):
             assert secret not in whole, f"protected content {secret!r} still shown after revoke"
+        run.fx.probe_status = 403
+        expect(page.locator("[data-connection='Signed out']")).to_be_visible(timeout=5000)
         kept = page.evaluate("Object.keys(localStorage).filter(k => k.startsWith('mc.next.'))")
         assert kept == [], f"places kept after revoke: {kept}"
         # inner_text skips textarea values: the draft is checked on its own.
@@ -4093,7 +4095,7 @@ MUTANTS = [
      "      } else {\n        this.scrollToAnchor(null);\n      }"),
     ("revoke-as-reconnect", "revoke", "client.ts",
      "      } else if (ev.code === 4403) {", "      } else if (false) {"),
-    ("revoke-keeps-bodies", "replacement", "../../mc-roster/src/projection.ts",
+    ("revoke-keeps-bodies", "scope-reset", "../../mc-roster/src/projection.ts",
      "    this.clearGrantScoped();\n    this.nodes.clear();\n", "    this.nodes.clear();\n"),
     ("restore-unchecked", "replacement", "app.tsx",
      "    if (hit && route !== r) setRoute(r);", "    if (route !== r) setRoute(r);"),
