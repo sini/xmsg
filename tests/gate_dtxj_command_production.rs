@@ -3135,21 +3135,20 @@ async fn s10_codex_mc_send_e2e_and_target_changed() {
 /// and pending-queue incarnation fence across owner process replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s11_agy_destination_binding_and_queue_incarnation_fence() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::AtomicU64;
-
     let dir = tempfile::tempdir().unwrap();
     let log_file = dir.path().join("agy-delivered.log");
     let fake_agy = dir.path().join("fake-agy");
-    fs::write(
-        &fake_agy,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nexit 0\n",
-            log_file.display()
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "printf '#!/bin/sh\\nprintf \"%%s\\\\n\" \"$*\" >> \"%s\"\\nexit 0\\n' '{}' > '{}' && chmod 755 '{}'",
+            log_file.display(),
+            fake_agy.display(),
+            fake_agy.display(),
+        ))
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to create fake-agy script");
 
     let conv_id = "6b2f1d3e-0000-4000-8000-0000000000d1";
     let owner1 = Sleeper::new();
@@ -3215,7 +3214,7 @@ async fn s11_agy_destination_binding_and_queue_incarnation_fence() {
         svc_notify_tx: tokio::sync::broadcast::channel(16).0,
         node_name: "n1".to_string(),
         max_body: 64 * 1024,
-        request_counter: AtomicU64::new(1),
+        request_counter: std::sync::atomic::AtomicU64::new(1),
         db: db.clone(),
         notify_tx,
         reply_ttl: Duration::from_secs(604800),
