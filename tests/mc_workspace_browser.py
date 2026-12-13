@@ -367,7 +367,7 @@ def cell_empty_thread(browser, origin, fx):
 
 
 def cell_composer_owner_claude(browser, origin, fx):
-    """The #597 composer, same gate: an owner at a Claude session with the server's `send`."""
+    """The #597 composer, same gate: an owner at a Claude, Codex, or agy session with the server's `send`."""
     fx.send_mode = "admit"
     context, page = open_page(browser, origin, f"#/workspace/agent/{WS1}/{ORCH}", unavailable=True)
     try:
@@ -385,11 +385,16 @@ def cell_composer_owner_claude(browser, origin, fx):
         assert [f["type"] for f in sent] == ["prepare", "commit"], sent
         assert sent[0]["verb"] == "send" and sent[0]["target"]["endpoint"] == ORCH, sent[0]
         assert sent[0]["target"]["incarnation"] == 2, sent[0]
+        pi_id = f"7a8b9c0d-1111-4000-8000-0000000000a1@{WS1}"
+        convo.push_endpoint(fx, WS1, pi_id, "pi", "pi-session", act("idle", NOW - 60))
+        expect(agent(page, WS1, pi_id)).to_be_visible()
+        agent(page, WS1, pi_id).click()
+        expect(page.locator(".mc-ws-pane form[data-composer='send'], .mc-ws-pane textarea")).to_have_count(0)
+        expect(page.locator(".mc-ws-pane [data-composer]")).to_have_text(
+            "Read-only: sending from Mission Control is not available yet.")
         for node, eid in ((WS1, REVIEW), (LAP, NOLABEL)):
             agent(page, node, eid).click()
-            expect(page.locator(".mc-ws-pane form[data-composer='send'], .mc-ws-pane textarea")).to_have_count(0)
-            expect(page.locator(".mc-ws-pane [data-composer]")).to_have_text(
-                "Read-only: sending from Mission Control is not available yet.")
+            expect(page.locator(".mc-ws-pane form[data-composer='send']")).to_have_count(1)
         assert not page.errors, page.errors
     finally:
         fx.send_mode = None
@@ -835,7 +840,7 @@ CELLS = [
     ("no decision surface: answer in the session, still open", cell_answer_in_session),
     ("live transcript and xmsg conversation are labelled sources", cell_sources),
     ("empty thread: no messages visible to you", cell_empty_thread),
-    ("composer: owner at a Claude session only, labelled with the session", cell_composer_owner_claude),
+    ("composer: owner at a sendable session (Claude/Codex/agy), labelled with the session", cell_composer_owner_claude),
     ("composer: a viewer gets none, and no decision", cell_composer_viewer),
     ("keyboard: rail arrows, tab arrows switch sessions, Delete closes a tab", cell_keyboard),
     ("portrait: picker instead of the rail, full-width pane, whole current tab", cell_portrait),
