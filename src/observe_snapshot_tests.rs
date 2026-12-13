@@ -594,3 +594,240 @@ async fn live_plugin_unregistered_disappears_on_next_good_read() {
         "unregistered plugin session reappeared from stale cache on contention"
     );
 }
+
+#[tokio::test]
+async fn inventory_dirty_and_lost_hint_both_refresh_without_journal_traffic() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = live_plugin_fixture(&temp, false, true);
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let observer = crate::observe::Observer::start(
+        &fixture.state.db,
+        &temp.path().join("journal.sqlite"),
+        &fixture.state.node_name,
+        Default::default(),
+    );
+    assert!(observer.flush_for_test(Duration::from_secs(3)));
+    let head = observer.page(Default::default()).unwrap().head;
+    let inventory = crate::observe_snapshot::Inventory::start(
+        &fixture.state,
+        observer.inventory_changes(),
+        Duration::from_millis(1200),
+    );
+    let first = inventory.read().await.unwrap();
+    assert!(first.records.iter().any(|row| row.id == LIVE_PLUGIN));
+    fixture.state.db.lock().unwrap().execute(
+        "UPDATE plugin_sessions SET session='changed without a journal commit' WHERE address=?1",
+        [LIVE_PLUGIN],
+    ).unwrap();
+    crate::storage::mark_live(
+        &fixture.state.db.lock().unwrap(),
+        LIVE_PLUGIN,
+        "hermes",
+        crate::storage::now_epoch_secs(),
+    )
+    .unwrap();
+    let changed = tokio::time::timeout(
+        Duration::from_millis(750),
+        inventory.wait_after(first.revision),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(changed
+        .records
+        .iter()
+        .any(|row| row.label.as_deref() == Some("changed without a journal commit")));
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM plugin_sessions WHERE address=?1",
+            [LIVE_PLUGIN],
+        )
+        .unwrap();
+    fixture
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM instance_seen WHERE id=?1", [LIVE_PLUGIN])
+        .unwrap();
+    let reconciled = tokio::time::timeout(
+        Duration::from_secs(2),
+        inventory.wait_after(changed.revision),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!reconciled.records.iter().any(|row| row.id == LIVE_PLUGIN));
+    assert!(!reconciled.partial);
+    assert_eq!(observer.page(Default::default()).unwrap().head, head);
+}
+
+#[tokio::test]
+async fn inventory_bounds_its_file_walk_and_keeps_partial_coverage() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("sessions");
+    std::fs::create_dir(&dir).unwrap();
+    for index in 0..4097 {
+        std::fs::write(dir.join(format!("{index}.key")), []).unwrap();
+    }
+    let fixture = PostAuthFixture::with_options(
+        rusqlite::Connection::open(temp.path().join("primary.sqlite")).unwrap(),
+        vec![dir],
+        false,
+    );
+    let (_dirty, changes) = tokio::sync::watch::channel(0_u64);
+    let inventory =
+        crate::observe_snapshot::Inventory::start(&fixture.state, changes, Duration::from_secs(1));
+    let page = inventory.read().await.unwrap();
+    assert!(page.partial);
+    assert!(page.records.is_empty());
+}
+
+#[tokio::test]
+async fn partial_inventory_omission_does_not_certify_removal() {
+    let temp = tempfile::tempdir().unwrap();
+    let fixture = PostAuthFixture::with_options(
+        rusqlite::Connection::open(temp.path().join("primary.sqlite")).unwrap(),
+        Vec::new(),
+        false,
+    );
+    let last = "zz-last-service";
+    fixture.state.svc_store.write().unwrap().insert(
+        last.into(),
+        crate::svc::SvcSessionInfo {
+            session_id: last.into(),
+            name: last.into(),
+            pid: 0,
+            starttime: "fixture".into(),
+            cwd: String::new(),
+            registered_at: crate::storage::now_epoch_secs(),
+            token: 0,
+            liveness: None,
+        },
+    );
+    let (dirty, changes) = tokio::sync::watch::channel(0_u64);
+    let inventory =
+        crate::observe_snapshot::Inventory::start(&fixture.state, changes, Duration::from_secs(1));
+    let complete = inventory.read().await.unwrap();
+    assert!(complete.records.iter().any(|row| row.id == last));
+    assert!(!complete.partial);
+
+    fixture.populate(Cache::Svc);
+    dirty.send_modify(|rev| *rev += 1);
+    let partial = inventory.wait_after(complete.revision).await.unwrap();
+    let scope =
+        crate::observe_export::Scope::new(&fixture.state.node_name, "collector", None, false)
+            .unwrap();
+    let projected = crate::observe_export::project_snapshot_with_activity(
+        &scope,
+        partial.records.clone(),
+        partial.observed_at,
+        partial.partial,
+        partial.activity,
+    )
+    .unwrap();
+    assert!(!projected
+        .endpoints
+        .iter()
+        .any(|row| row.id.starts_with(last)));
+    assert!(partial.partial && projected.truncated);
+
+    fixture.state.svc_store.write().unwrap().clear();
+    dirty.send_modify(|rev| *rev += 1);
+    let removal = inventory.wait_after(partial.revision).await.unwrap();
+    assert!(removal.records.is_empty() && !removal.partial);
+}
+
+#[tokio::test]
+async fn activity_inventory_hints_cover_same_state_reincarnation_and_incomplete_coverage() {
+    use crate::activity::{
+        ActivityEngine, ActivityFrame, ActivityHarness, BindingOutcome, OwnerProof, OwnerResolver,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Resolver;
+    impl OwnerResolver for Resolver {
+        fn resolve(&self, _: &rusqlite::Connection, frame: &ActivityFrame) -> BindingOutcome {
+            let owner = frame.owner.unwrap();
+            BindingOutcome::Verified {
+                address: frame.session.clone(),
+                incarnation: owner.started_at,
+                owner,
+                has_pending_wake: false,
+            }
+        }
+        fn is_owner_live(&self, _: OwnerProof) -> bool {
+            true
+        }
+    }
+
+    let f = PostAuthFixture::new();
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let observer = crate::observe::Observer::start(
+        &f.state.db,
+        &temp.path().join("journal.sqlite"),
+        &f.state.node_name,
+        Default::default(),
+    );
+    assert!(observer.flush_for_test(Duration::from_secs(3)));
+    let head = observer.page(Default::default()).unwrap().head;
+    let mut dirty = observer.inventory_changes();
+    let now = crate::storage::now_epoch_secs();
+    let mono = tokio::time::Instant::now();
+    let mut db = f.state.db.lock().unwrap();
+    let (mut engine, _, _) =
+        ActivityEngine::load_or_init(&mut db, true, Default::default(), &Resolver, now, mono)
+            .unwrap();
+    let frame = |id, started_at| {
+        crate::activity::hook::normalize_hook_payload(
+        ActivityHarness::Claude,
+        json!({"hook_event_name":"UserPromptSubmit","session_id":format!("{id:08x}-aaaa-4111-8111-111111111111")}).to_string().as_bytes(),
+        false,
+        Some(OwnerProof { pid: 1001, started_at }),
+    ).unwrap()
+    };
+    assert!(engine
+        .ingest(&mut db, &frame(0, 50), &Resolver, now, mono)
+        .unwrap()
+        .is_some());
+    dirty.borrow_and_update();
+    assert!(engine
+        .ingest(&mut db, &frame(0, 51), &Resolver, now, mono)
+        .unwrap()
+        .is_none());
+    assert!(
+        dirty.has_changed().unwrap(),
+        "same-state reincarnation missed inventory invalidation"
+    );
+
+    for id in 1..crate::activity::model::ACTIVITY_MAX_ENDPOINTS {
+        assert!(engine
+            .ingest(&mut db, &frame(id, 50), &Resolver, now, mono)
+            .unwrap()
+            .is_some());
+    }
+    dirty.borrow_and_update();
+    assert!(engine.snapshot_activity().complete);
+    assert!(engine
+        .ingest(
+            &mut db,
+            &frame(crate::activity::model::ACTIVITY_MAX_ENDPOINTS, 50),
+            &Resolver,
+            now,
+            mono
+        )
+        .unwrap()
+        .is_none());
+    assert!(!engine.snapshot_activity().complete);
+    assert!(
+        dirty.has_changed().unwrap(),
+        "completeness loss missed inventory invalidation"
+    );
+    assert_eq!(observer.page(Default::default()).unwrap().head, head);
+}

@@ -354,6 +354,7 @@ pub fn sync_claims_entries(
                 params![claim.id, claim.pid, claim.proc_start],
             )
             .map_err(|e| AppError::Internal(e.to_string()))?;
+            crate::observe::inventory_changed(conn);
             let claim_addr = claim.address();
             crate::session_context::end(conn, &claim_addr, "claude")
                 .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -436,6 +437,7 @@ pub fn sync_claims_entries(
                 params![id, entry.pid, entry.proc_start, suffix, now],
             )
             .map_err(|e| AppError::Internal(e.to_string()))?;
+            crate::observe::inventory_changed(conn);
             let address = InstanceClaim {
                 id: id.clone(),
                 pid: entry.pid,

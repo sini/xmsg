@@ -121,6 +121,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-12',
 		evidence: [{ path: 'src/observe_collector.rs', anchor: 'async fn stream_source' }],
 	},
+	'mc.shared-inventory-reconciliation': {
+		id: 'mc.shared-inventory-reconciliation',
+		title: 'Shared source inventory reconciliation',
+		owner: 'sini',
+		plannedSince: '2026-12-12',
+		evidence: [{ path: 'src/observe_snapshot.rs', anchor: 'pub(crate) struct Inventory(' }],
+	},
 	'service.hello-capabilities': {
 		id: 'service.hello-capabilities',
 		title: 'Registered service capability advertisement',

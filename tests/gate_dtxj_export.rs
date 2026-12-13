@@ -2397,3 +2397,39 @@ async fn projection_stream_regrants_from_a_purged_cursor_over_retained_pages() {
     task.abort();
     assert!(store.cursor(node).unwrap().next > 200);
 }
+
+#[tokio::test]
+async fn inventory_scan_is_shared_and_keeps_controls_responsive() {
+    let fixture = Fixture::new(&["observe"]).await;
+    fixture.configure(|peer| peer["leaf"] = json!(true));
+    let control = "/fed/v2/inbox?control=true&wait=0";
+    assert_eq!(fixture.request(control).await.0, 200);
+    fixture.controls.before_inventory_scan.arm(1);
+    let snapshots = async {
+        tokio::join!(
+            fixture.request("/fed/v2/observe/snapshot?v=2"),
+            fixture.request("/fed/v2/observe/snapshot?v=2&labels=true"),
+        )
+    };
+    let control_during_scan = async {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            fixture.controls.before_inventory_scan.wait_for(1),
+        )
+        .await
+        .expect("shared scanner did not reach its gate");
+        let control_result =
+            tokio::time::timeout(Duration::from_secs(2), fixture.request(control)).await;
+        fixture.controls.before_inventory_scan.release();
+        assert_eq!(control_result.expect("control waited for inventory").0, 200);
+    };
+    let ((first, second), ()) = tokio::join!(snapshots, control_during_scan);
+    assert_eq!((first.0, second.0), (200, 200));
+    assert_eq!(
+        fixture
+            .controls
+            .inventory_scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}

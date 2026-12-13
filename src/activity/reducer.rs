@@ -249,6 +249,7 @@ impl ActivityEngine {
         self.rows.clear();
         self.fresh_mono.clear();
         self.last_fresh_persist.clear();
+        crate::observe::inventory_changed(conn);
         Ok(())
     }
 
@@ -419,7 +420,8 @@ impl ActivityEngine {
         });
 
         let is_new_row = !self.rows.contains_key(&address);
-        if row.incarnation != incarnation {
+        let reincarnated = row.incarnation != incarnation;
+        if reincarnated {
             row.incarnation = incarnation;
             row.open_correlations.clear();
             row.last_native_seq = None;
@@ -442,6 +444,9 @@ impl ActivityEngine {
         let Some((new_state, new_block, new_reason)) = reduced else {
             // Unmapped/no-op event that didn't change state; update digest/seq if needed.
             self.rows.insert(address, row);
+            if reincarnated {
+                crate::observe::inventory_changed(conn);
+            }
             return Ok(None);
         };
 
@@ -459,6 +464,9 @@ impl ActivityEngine {
                 self.last_fresh_persist.insert(address.clone(), now_secs);
             }
             self.rows.insert(address, row);
+            if reincarnated {
+                crate::observe::inventory_changed(conn);
+            }
             return Ok(None);
         }
 
@@ -526,7 +534,10 @@ impl ActivityEngine {
         now_mono: Instant,
     ) -> rusqlite::Result<Option<ActivityTransition>> {
         let Some((epoch, rev)) = commit_row(conn, &mut row, true)? else {
-            self.complete = false;
+            if self.complete {
+                self.complete = false;
+                crate::observe::inventory_changed(conn);
+            }
             return Ok(None);
         };
         self.state_epoch = epoch.clone();
@@ -535,6 +546,7 @@ impl ActivityEngine {
         let desc = row.to_descriptor(&epoch);
         self.fresh_mono.insert(addr.clone(), now_mono);
         self.rows.insert(addr.clone(), row);
+        crate::observe::inventory_changed(conn);
         Ok(Some(ActivityTransition {
             address: addr,
             descriptor: desc,

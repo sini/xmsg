@@ -3,6 +3,9 @@ use crate::observe_export::{EndpointKind, Harness, RegistrationState, SnapshotRe
 use crate::session_context::{project, Surface};
 
 const SOURCE_ROWS: usize = 201;
+pub(crate) const INVENTORY_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const INVENTORY_RECONCILE_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(10);
 /// Maximum age of cached `plugin_sessions` rows reused when `state.db.try_lock()` contends
 /// (2x the ~30s remote collector snapshot pull cadence; any good read replaces it).
 pub(crate) const PLUGIN_CACHE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -68,9 +71,10 @@ fn label(value: &str) -> String {
 fn claude_labels(
     connection: &rusqlite::Connection,
     sessions_dirs: &[std::path::PathBuf],
-) -> std::collections::HashMap<String, String> {
+) -> (std::collections::HashMap<String, String>, bool) {
     let mut labels = std::collections::HashMap::new();
-    for entry in crate::registry::read_session_entries(sessions_dirs) {
+    let (entries, partial) = crate::registry::read_session_entries_for_inventory(sessions_dirs);
+    for entry in entries {
         let Some(name) = entry.name.as_deref() else {
             continue;
         };
@@ -85,7 +89,7 @@ fn claude_labels(
             }
         }
     }
-    labels
+    (labels, partial)
 }
 
 pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>, bool) {
@@ -96,10 +100,18 @@ pub(crate) fn collect_at(
     state: &std::sync::Arc<FedState>,
     now: std::time::Instant,
 ) -> (Vec<SnapshotRecord>, bool) {
+    let (records, _) = scan_at(state, now);
+    // The legacy catalog cannot enumerate registrations outside its known sources.
+    (records, true)
+}
+
+fn scan_at(
+    state: &std::sync::Arc<FedState>,
+    now: std::time::Instant,
+) -> (Vec<SnapshotRecord>, bool) {
     let harnesses = crate::harnesses::for_db(&state.db);
     let mut records = Vec::new();
-    // A cached catalog cannot enumerate filesystem-only registrations.
-    let mut partial = true;
+    let mut partial = false;
     let database = state.db.try_lock().ok().and_then(|connection| {
         connection
             .path()
@@ -153,7 +165,8 @@ pub(crate) fn collect_at(
         Some(connection)
     });
     if let Some(connection) = connection.as_ref() {
-        let claude_labels = claude_labels(connection, &state.sessions_dirs);
+        let (claude_labels, labels_partial) = claude_labels(connection, &state.sessions_dirs);
+        partial |= labels_partial;
         for (sql, kind, registration) in [
             (
                 "SELECT substr(id,1,513),substr(harness,1,33),last_live,NULL FROM instance_seen ORDER BY id LIMIT 201",
@@ -200,6 +213,8 @@ pub(crate) fn collect_at(
             })();
             partial |= result.is_err();
         }
+    } else {
+        partial = true;
     }
     for PluginSessionRow {
         id,
@@ -236,6 +251,8 @@ pub(crate) fn collect_at(
                 activity: None,
             });
         }
+    } else {
+        partial = true;
     }
     if let Ok(store) = state.agy_store.try_read() {
         for value in store.values().take(SOURCE_ROWS) {
@@ -255,6 +272,8 @@ pub(crate) fn collect_at(
                 ),
             });
         }
+    } else {
+        partial = true;
     }
     if let Ok(store) = state.pi_store.try_read() {
         for value in store.values().take(SOURCE_ROWS) {
@@ -271,10 +290,104 @@ pub(crate) fn collect_at(
                 activity: crate::activity::runtime_snapshot_state(&state.db, &value.session_id),
             });
         }
+    } else {
+        partial = true;
     }
+    partial |= records.len() > crate::observe_export::MAX_EVENTS;
     #[cfg(any(test, feature = "test-hooks"))]
     crate::observe_fed::test_hooks::controls(state)
         .snapshot_candidates
         .store(records.len(), std::sync::atomic::Ordering::SeqCst);
     (records, partial)
+}
+
+pub(crate) struct InventoryPage {
+    pub records: Vec<SnapshotRecord>,
+    pub partial: bool,
+    pub activity: crate::activity::SnapshotActivity,
+    pub observed_at: i64,
+    pub revision: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct Inventory(tokio::sync::watch::Receiver<Option<std::sync::Arc<InventoryPage>>>);
+
+impl Inventory {
+    pub(crate) fn start(
+        fed: &std::sync::Arc<FedState>,
+        mut dirty: tokio::sync::watch::Receiver<u64>,
+        interval: std::time::Duration,
+    ) -> Self {
+        let (published, latest) = tokio::sync::watch::channel(None);
+        let min_spacing = (interval / 4).min(std::time::Duration::from_secs(1));
+        let fed = std::sync::Arc::downgrade(fed);
+        tokio::spawn(async move {
+            let mut periodic = tokio::time::interval(interval);
+            periodic.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut previous: Option<std::sync::Arc<InventoryPage>> = None;
+            let mut next_scan = tokio::time::Instant::now();
+            loop {
+                tokio::select! {
+                    () = published.closed() => break,
+                    _ = periodic.tick() => {},
+                    result = dirty.changed() => if result.is_err() { break; },
+                }
+                tokio::time::sleep_until(next_scan).await;
+                dirty.borrow_and_update();
+                next_scan = tokio::time::Instant::now() + min_spacing;
+                let Some(fed) = fed.upgrade() else { break };
+                let Ok((mut records, partial, activity, observed_at)) =
+                    tokio::task::spawn_blocking(move || {
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        {
+                            let controls = crate::observe_fed::test_hooks::controls(&fed);
+                            controls
+                                .inventory_scans
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            controls.before_inventory_scan.pause_blocking();
+                        }
+                        let observed_at = crate::storage::now_epoch_secs();
+                        let (records, partial) = scan_at(&fed, std::time::Instant::now());
+                        let activity = crate::activity::runtime_snapshot_activity(&fed.db);
+                        (records, partial, activity, observed_at)
+                    })
+                    .await
+                else {
+                    continue;
+                };
+                records.sort_by(|a, b| (&a.id, &a.harness).cmp(&(&b.id, &b.harness)));
+                let revision = previous.as_ref().map_or(1, |old| {
+                    old.revision.saturating_add(u64::from(
+                        old.records != records
+                            || old.partial != partial
+                            || old.activity != activity,
+                    ))
+                });
+                let page = std::sync::Arc::new(InventoryPage {
+                    records,
+                    partial,
+                    activity,
+                    revision,
+                    observed_at,
+                });
+                published.send_replace(Some(page.clone()));
+                previous = Some(page);
+            }
+        });
+        Self(latest)
+    }
+
+    pub(crate) async fn read(&self) -> Option<std::sync::Arc<InventoryPage>> {
+        self.0.clone().wait_for(Option::is_some).await.ok()?.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_after(&self, revision: u64) -> Option<std::sync::Arc<InventoryPage>> {
+        self.0
+            .clone()
+            .wait_for(|page| page.as_ref().is_some_and(|page| page.revision > revision))
+            .await
+            .ok()?
+            .clone()
+    }
 }

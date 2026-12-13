@@ -703,7 +703,7 @@ pub struct ExportPage {
     pub gaps: Vec<ExportGap>,
     pub available: bool,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRecord {
     pub id: String,
     pub kind: EndpointKind,

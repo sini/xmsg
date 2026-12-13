@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-const FRESH: Duration = Duration::from_secs(15);
+const FRESH: Duration = crate::observe_snapshot::INVENTORY_FRESHNESS;
 
 #[derive(clap::Parser, Debug)]
 #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
