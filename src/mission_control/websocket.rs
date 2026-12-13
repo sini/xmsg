@@ -44,6 +44,30 @@ use super::{response, Issuer, WebResponse};
 const PATH: &str = "/v1/mission-control/session";
 const PROTOCOL: &str = "xmsg.mission-control.v1";
 
+pub(super) const SERVER_CAPABILITIES: &[&str] = &[
+    "public_roster",
+    "observe",
+    "activity",
+    "executor",
+    "commands",
+    "send",
+    "send_attribution",
+    "live_view",
+    "pane_view",
+    "transcript",
+    "harness_transcript",
+    "harness_transcript_tail",
+    "harness_live_history",
+    "harness_live",
+    "harness_live_lane",
+    "harness_live_claude",
+    "harness_live_timestamps",
+    "message_body",
+    "text_batch",
+    "body_capture_reasons",
+    "recipient_body",
+];
+
 type Socket = WebSocketStream<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>;
 
 struct Subscription {
@@ -249,74 +273,65 @@ async fn session(
             .has_permission(super::authority::Permission::Transcript);
     let pane_config = super::pane_view::configured(&issuer, &record);
     let remote_pane_nodes = super::pane_view::configured_remote_nodes(&issuer, &record);
-    let transcript_lane = offered.len() == 1 && offered[0] == "harness_live";
-    let capabilities: Vec<_> = [
-        "public_roster",
-        "observe",
-        "activity",
-        "executor",
-        "commands",
-        "send",
-        "send_attribution",
-        "live_view",
-        "pane_view",
-        "transcript",
-        "harness_transcript",
-        "harness_transcript_tail",
-        "harness_live_history",
-        "harness_live",
-        "harness_live_lane",
-        "harness_live_claude",
-        "harness_live_timestamps",
-        "message_body",
-        "text_batch",
-        "body_capture_reasons",
-        "recipient_body",
-    ]
-    .into_iter()
-    .filter(|name| {
-        if community {
-            (*name == "public_roster" && public_roster)
-                || (matches!(*name, "transcript" | "message_body") && public_messages)
-                || (*name == "harness_transcript" && public_transcripts)
-        } else {
-            *name != "public_roster"
-        }
-    })
-    .filter(|name| *name != "executor" || observe_executor)
-    .filter(|name| *name != "commands" || commands)
-    .filter(|name| *name != "send" || sends)
-    .filter(|name| *name != "send_attribution" || record.class == super::authority::Class::Browser)
-    .filter(|name| *name != "live_view" || live_view.is_some() || remote_live)
-    .filter(|name| *name != "pane_view" || pane_config.is_some() || !remote_pane_nodes.is_empty())
-    .filter(|name| *name != "transcript" || transcript)
-    .filter(|name| {
-        !matches!(*name, "message_body" | "recipient_body")
-            || (*name == "message_body" && community && public_messages)
-            || issuer.authority.allows_message_body(&record, None)
-    })
-    .filter(|name| {
-        *name != "text_batch" || transcript || issuer.authority.allows_message_body(&record, None)
-    })
-    .filter(|name| {
-        !matches!(*name, "harness_transcript" | "harness_transcript_tail")
-            || (community && public_transcripts)
-            || (!community && super::harness_transcript::entitled(&record, ""))
-    })
-    .filter(|name| match *name {
-        "harness_live" => {
-            transcript_lane && !community && super::harness_transcript::entitled(&record, "")
-        }
-        "harness_live_claude" => {
-            !transcript_lane && record.grants == super::authority::Grants::Owner
-        }
-        "harness_live_lane" | "harness_live_history" | "harness_live_timestamps" => {
-            !transcript_lane && !community && super::harness_transcript::entitled(&record, "")
-        }
-        _ => !transcript_lane,
-    })
-    .filter(|name| offered.iter().any(|item| item == name))
-    .collect();
+    let mut known_offers = offered
+        .iter()
+        .filter(|name| SERVER_CAPABILITIES.contains(&name.as_str()));
+    let transcript_lane = known_offers
+        .next()
+        .is_some_and(|name| name == "harness_live")
+        && known_offers.next().is_none();
+    let capabilities: Vec<_> = SERVER_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|name| {
+            if community {
+                (*name == "public_roster" && public_roster)
+                    || (matches!(*name, "transcript" | "message_body") && public_messages)
+                    || (*name == "harness_transcript" && public_transcripts)
+            } else {
+                *name != "public_roster"
+            }
+        })
+        .filter(|name| *name != "executor" || observe_executor)
+        .filter(|name| *name != "commands" || commands)
+        .filter(|name| *name != "send" || sends)
+        .filter(|name| {
+            *name != "send_attribution" || record.class == super::authority::Class::Browser
+        })
+        .filter(|name| *name != "live_view" || live_view.is_some() || remote_live)
+        .filter(|name| {
+            *name != "pane_view" || pane_config.is_some() || !remote_pane_nodes.is_empty()
+        })
+        .filter(|name| *name != "transcript" || transcript)
+        .filter(|name| {
+            !matches!(*name, "message_body" | "recipient_body")
+                || (*name == "message_body" && community && public_messages)
+                || issuer.authority.allows_message_body(&record, None)
+        })
+        .filter(|name| {
+            *name != "text_batch"
+                || transcript
+                || issuer.authority.allows_message_body(&record, None)
+        })
+        .filter(|name| {
+            !matches!(*name, "harness_transcript" | "harness_transcript_tail")
+                || (community && public_transcripts)
+                || (!community && super::harness_transcript::entitled(&record, ""))
+        })
+        .filter(|name| match *name {
+            "harness_live" => {
+                transcript_lane && !community && super::harness_transcript::entitled(&record, "")
+            }
+            "harness_live_claude" => {
+                !transcript_lane && record.grants == super::authority::Grants::Owner
+            }
+            "harness_live_lane" | "harness_live_history" | "harness_live_timestamps" => {
+                !transcript_lane && !community && super::harness_transcript::entitled(&record, "")
+            }
+            _ => !transcript_lane,
+        })
+        .filter(|name| offered.iter().any(|item| item == name))
+        .collect();
     if !required
         .iter()
         .all(|item| capabilities.contains(&item.as_str()))

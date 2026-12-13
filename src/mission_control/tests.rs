@@ -3650,6 +3650,19 @@ async fn exercise_u6_collector(canary: &str) {
             (socket, hello)
         }
     };
+    let (all_socket, all_hello) = connect(
+        super::websocket::SERVER_CAPABILITIES
+            .iter()
+            .copied()
+            .chain(["future_optional"])
+            .collect(),
+    )
+    .await;
+    assert_eq!(all_hello["type"], "hello", "{all_hello}");
+    let negotiated = all_hello["capabilities"].as_array().unwrap();
+    assert!(negotiated.contains(&json!("observe")));
+    assert!(!negotiated.contains(&json!("future_optional")));
+    drop(all_socket);
     let (mut controls, hello) = connect(vec!["observe", "harness_live"]).await;
     let mixed = hello["capabilities"]
         .as_array()
@@ -3658,7 +3671,7 @@ async fn exercise_u6_collector(canary: &str) {
     let mut data = if mixed {
         None
     } else {
-        let (socket, hello) = connect(vec!["harness_live"]).await;
+        let (socket, hello) = connect(vec!["harness_live", "future_optional"]).await;
         assert_eq!(hello["capabilities"], serde_json::json!(["harness_live"]));
         Some(socket)
     };

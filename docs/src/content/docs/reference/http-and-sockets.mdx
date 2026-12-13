@@ -1126,6 +1126,9 @@ and the stream carries subsequent events, gaps, and heartbeats.
 Snapshot uses a browser cookie or a suitably scoped bearer. Stream uses a
 native or machine bearer.
 
+A WebSocket hello can offer up to 32 capabilities. Unknown optional names
+are ignored. An unsupported name in the required list still prevents admission.
+
 The lease expires at the earliest of the credential's idle expiry, absolute
 expiry, and the connection lease cap. WebSocket close codes include 4401
 for an expired lease and 4403 for revocation or a policy change. The cutoff
