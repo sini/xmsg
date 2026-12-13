@@ -2564,6 +2564,14 @@ def cell_send_receipt(run):
         cm = frames_of(run.fx, "commit")
         assert len(cm) == 1 and cm[0]["request_id"] == pr[0]["request_id"] and \
             cm[0]["intent"] == "intent_" + pr[0]["request_id"], cm
+        for _ in range(12):
+            run.fx.send({"v": 1, "type": "receipt", "request_id": pr[0]["request_id"],
+                         "receipt_id": "receipt_" + pr[0]["request_id"], "at": NOW_MS + 500,
+                         "outcome": "effect_unknown", "code": "pending"})
+        run.fx.append_message("m-send-pending-marker", "Synthetic pending-order marker")
+        expect(page.locator("[data-item='msg:m-send-pending-marker:']")).to_be_attached()
+        expect(send_state(page)).to_have_attribute("data-send-state", "committing")
+        expect(page.locator("[data-send]")).to_be_disabled()
         run.fx.release()
         expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
         expect(send_state(page)).to_have_attribute("data-message-id", SENT_MID)
@@ -2613,24 +2621,30 @@ def cell_send_refused_keeps_draft(run):
 
 
 def cell_send_drop_unknown(run):
-    """Committed, then the connection drops: "Outcome unknown", never resent, and the draft stays."""
+    """A disconnect keeps a committed send pending until a durable ambiguous result arrives."""
     run.fx.send_mode = "hold"
     context, page = open_lead(run)
     try:
-        type_draft(page, "Synthetic send lost with its connection.")
+        text = "Synthetic send lost with its connection."
+        type_draft(page, text)
         page.locator("[data-send]").click()
         expect(send_state(page)).to_have_attribute("data-send-state", "committing", timeout=5000)
+        rid = frames_of(run.fx, "prepare")[-1]["request_id"]
         run.fx.held = []
         ws_send_close(run.fx.conns[-1], 1011, "server restart")
+        expect(send_state(page)).to_have_attribute("data-send-state", "committing")
+        expect(page.locator("[data-send]")).to_be_disabled()
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: any(f["request_id"] == rid for f in frames_of(run.fx, "lookup")), timeout=8)
+        run.fx.send({"v": 1, "type": "receipt", "request_id": rid, "receipt_id": "receipt_" + rid,
+                     "at": NOW_MS + 600, "outcome": "effect_unknown", "code": "outcome_unknown"})
         expect(send_state(page)).to_have_attribute("data-send-state", "unknown", timeout=5000)
-        expect(send_state(page)).to_contain_text("Outcome unknown")
-        expect(page.locator("[data-outgoing-send=unknown]")).to_contain_text("Synthetic send lost with its connection.")
-        page.wait_for_function("() => document.querySelectorAll('.mc-session').length > 0", timeout=8000)
-        page.wait_for_timeout(2500)
-        assert len(frames_of(run.fx, "hello")) == 2, "the client did not reconnect"
-        assert len(frames_of(run.fx, "prepare")) == 1 and len(frames_of(run.fx, "commit")) == 1, "the send was resent"
-        expect(send_state(page)).to_have_attribute("data-send-state", "unknown")
-        expect(page.locator("[data-draft]")).to_have_value("Synthetic send lost with its connection.")
+        expect(page.locator("[data-outgoing-send=unknown]")).to_contain_text(text)
+        assert len(frames_of(run.fx, "prepare")) == 1 and len(frames_of(run.fx, "commit")) == 1
+        expect(page.locator("[data-draft]")).to_have_value(text)
+        expect(page.locator("[data-send]")).to_be_disabled()
+        type_draft(page, "A distinct message")
+        expect(page.locator("[data-send]")).to_be_enabled()
     finally:
         context.close()
 
@@ -3823,8 +3837,8 @@ MUTANTS = [
      "    if (text) this.props.client.sendMessage(this.props.conv, text);",
      '    if (text) { this.props.client.sendMessage(this.props.conv, text); this.box!.value = ""; this.props.place.draft = ""; }'),
     ("send-drop-as-not-sent", "send-drop-unknown", "client.ts",
-     '      if (state.stage === "committing") this.setSend({ ...state, stage: "unknown" });',
-     '      if (state.stage === "committing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });'),
+     'if (state.stage === "preparing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });',
+     'if (state.stage === "preparing" || state.stage === "committing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });'),
     ("send-clear-any-draft", "send-draft-survives", "app.tsx",
      '    if (state?.stage !== "sent" || state.cleared) return;\n    state.cleared = true;\n'
      '    // Cleared only when the draft is still exactly what was sent; anything typed since stays.\n'
@@ -3850,8 +3864,10 @@ MUTANTS = [
     ("send-actor-key-by-name", "send-attribution-history", "app.tsx",
      "data-outgoing-actor={actor?.key}", "data-outgoing-actor={actor?.name}"),
     ("send-skip-reconnect-lookup", "send-reconnect-lookup", "client.ts",
-     'if (state.stage === "unknown" && this.sendTargetCurrent(state)) this.lookUpSend(state.requestId);',
-     'if (false) this.lookUpSend(state.requestId);'),
+     'if (state.stage === "committing" && this.sendTargetCurrent(state)) {\n        this.lookUpSend(state.requestId);',
+     'if (false) {\n        this.lookUpSend(state.requestId);'),
+    ("send-pending-as-unknown", "send-receipt", "client.ts",
+     'msg.code === "outcome_unknown"', 'msg.code === "outcome_unknown" || msg.code === "pending"'),
     ("filter-meta-on-by-default", "stream-filter-defaults", "model.ts",
      "  xmsgMeta: false,", "  xmsgMeta: true,"),
     ('filter-tx-ignored', 'stream-filter-kinds', 'app.tsx', 'showHarness && filters[transcriptFilterKey(ev)]', 'showHarness'),

@@ -406,15 +406,20 @@ export class ConversationsView {
     input.id = "mc-composer-text";
     label.htmlFor = input.id;
     input.value = this.drafts.get(key) ?? "";
-    input.addEventListener("input", () => this.drafts.set(key, input.value));
     const send = el("button", "mc-btn", state?.stage === "sending" ? "Sending…" : "Send");
     send.type = "submit";
     send.dataset.action = "Send message";
-    send.disabled = state?.stage === "sending";
+    const blocked = () => state?.stage === "sending" ||
+      (state?.stage === "unknown" && input.value.trim() === state.text);
+    send.disabled = blocked();
+    input.addEventListener("input", () => {
+      this.drafts.set(key, input.value);
+      send.disabled = blocked();
+    });
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const text = input.value.trim();
-      if (!text || state?.stage === "sending") return;
+      if (!text || blocked()) return;
       this.drafts.delete(key);
       cb.onSend?.(agent, text);
     });
@@ -428,7 +433,7 @@ export class ConversationsView {
         admitted: "Sent: the daemon accepted the message. A reply appears in this conversation when it arrives.",
         replied: "Sent, and the conversation replied.",
         refused: `Not sent: ${(state.code ?? "refused").replaceAll("_", " ")}.`,
-        unknown: "Delivery unknown: check this conversation before sending again.",
+        unknown: "Outcome unknown: Mission Control cannot confirm the effect. Check the conversation or the recipient before sending the same text again.",
       }[shown]);
       status.setAttribute("role", "status");
       status.dataset.sendState = shown;
