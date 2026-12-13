@@ -1563,10 +1563,12 @@ def cell_fleet_stable_focus_scroll(browser, origin, fx):
         new_row = page.locator(f".mc-tree-item[data-tree-key='{new_key}']")
         new_row.wait_for(timeout=5000)
         page.keyboard.press("ArrowDown")
-        assert new_row.evaluate("e => e === document.activeElement"), "ArrowDown did not focus newly inserted sibling"
-        tabstops = page.locator("[role='tree'][aria-label='Fleet'] [data-tree-key][tabindex='0']")
-        expect(tabstops).to_have_count(1)
-        expect(tabstops.first).to_have_attribute("data-tree-key", new_key)
+        snap = page.evaluate("""() => {
+            const tree = document.querySelector("[role='tree'][aria-label='Fleet']");
+            const tabs = [...tree.querySelectorAll("[data-tree-key][tabindex='0']")].map(e => e.dataset.treeKey);
+            return [document.activeElement?.dataset?.treeKey ?? null, tabs];
+        }""")
+        assert snap == [new_key, [new_key]], snap
     finally:
         context.close()
 
