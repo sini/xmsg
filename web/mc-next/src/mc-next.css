@@ -14,6 +14,10 @@
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink); }
 #mc-next { height: 100%; }
 a { color: var(--accent); }
+a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 .mc-app { display: flex; flex-direction: column; height: 100%; }
 .mc-bar { display: flex; align-items: center; gap: 0.75rem; padding: 0.5rem 1rem; border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
 .mc-bar h1 { font-size: 1.05rem; margin: 0; margin-right: auto; }
