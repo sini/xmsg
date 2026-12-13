@@ -3918,8 +3918,11 @@ def cell_perf_150_sessions(run):
 
         r0 = int(page.locator("[data-mc-next]").get_attribute("data-renders") or "0")
         t2 = time.monotonic()
-        for host, ep in extra_eps:
-            run.fx.push({"kind": "endpoint_upserted", "node": host, **ep})
+        for i, (host, ep) in enumerate(extra_eps):
+            label = "worker-burst-final" if i == len(extra_eps) - 1 else f"worker-burst-{i:02d}"
+            ep_delta = {**ep, "descriptor": {**ep["descriptor"], "label": label}}
+            run.fx.push({"kind": "endpoint_upserted", "node": host, **ep_delta})
+        expect(page.locator("[data-active-sessions]")).to_contain_text("worker-burst-final", timeout=5000)
         page.wait_for_timeout(150)
         t_burst_ms = (time.monotonic() - t2) * 1000.0
         r1 = int(page.locator("[data-mc-next]").get_attribute("data-renders") or "0")
