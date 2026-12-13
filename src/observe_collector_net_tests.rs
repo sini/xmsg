@@ -1689,6 +1689,7 @@ async fn ca_relay_source_yields_leaf_descriptor() {
 #[tokio::test]
 async fn gate431_reply_text_exempt_from_poll_gate() {
     let client = Client {
+        local_leaf: Mutex::new(None),
         projection_clock: None,
         observe_poll_interval: Duration::from_secs(2),
         snapshot_interval: Duration::from_secs(30),
@@ -2230,9 +2231,10 @@ async fn text_read_waits_for_a_held_slot_without_sending_twice() {
 #[tokio::test]
 async fn local_leaf_reads_captured_body_without_network() {
     let fixture = Fixture::new().await;
-    let dir = tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("xmsg.db");
-    let conn = crate::storage::open_db(&db_path).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(crate::message_body::SCHEMA).unwrap();
     crate::message_body::install(&conn, Some(2_592_000)).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
