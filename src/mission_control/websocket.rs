@@ -893,16 +893,48 @@ async fn session(
                                     continue;
                                 }
                                 let fetched = if body_fetch {
-                                    hub.fetch_message_body(grants(&record), &node, &message_id, &masked)
-                                        .await
-                                        .map(|resp| json!({
-                                            "v": 1,
-                                            "type": "message_body",
-                                            "re": id,
-                                            "node": resp.node,
-                                            "message_id": resp.message_id,
-                                            "body": resp.body,
-                                        }))
+                                    if hub.is_local_leaf(&node) {
+                                        let sender = issuer
+                                            .authority
+                                            .locked()
+                                            .ok()
+                                            .and_then(|s| s.owner_send_identity(&record).ok().flatten());
+                                        match sender {
+                                            Some((sender_issuer, sender_subject)) => hub
+                                                .fetch_local_mc_message_body(
+                                                    &record.principal,
+                                                    &sender_issuer,
+                                                    &sender_subject,
+                                                    grants(&record),
+                                                    &node,
+                                                    &message_id,
+                                                    &masked,
+                                                    "mc_local",
+                                                    None,
+                                                )
+                                                .await
+                                                .map(|resp| json!({
+                                                    "v": 1,
+                                                    "type": "message_body",
+                                                    "re": id,
+                                                    "node": resp.node,
+                                                    "message_id": resp.message_id,
+                                                    "body": resp.body,
+                                                })),
+                                            None => Err(Code::NotFoundOrDenied),
+                                        }
+                                    } else {
+                                        hub.fetch_message_body(grants(&record), &node, &message_id, &masked)
+                                            .await
+                                            .map(|resp| json!({
+                                                "v": 1,
+                                                "type": "message_body",
+                                                "re": id,
+                                                "node": resp.node,
+                                                "message_id": resp.message_id,
+                                                "body": resp.body,
+                                            }))
+                                    }
                                 } else if community {
                                     let fetched_mode = issuer.config.community.private_counterparty;
                                     let resp = hub

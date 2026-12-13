@@ -345,8 +345,10 @@ pub(super) async fn run(
     };
 
     let mut now = Vec::new();
+    let mut local_misses = Vec::new();
     let mut misses = Vec::new();
     for item in items {
+        let is_local_body = item.seq.is_none() && hub.is_local_leaf(&item.node);
         let allowed = if item.seq.is_none() {
             issuer
                 .authority
@@ -357,11 +359,14 @@ pub(super) async fn run(
         if !allowed {
             now.push((item, Err(Code::Forbidden)));
         } else if masked(&item.node)
-            || item.receipt.as_ref().is_some_and(|receipt| {
-                mask.is_err() || !recipient_current(&hub, &item.node, &item.message_id, receipt)
-            })
+            || (!is_local_body
+                && item.receipt.as_ref().is_some_and(|receipt| {
+                    mask.is_err() || !recipient_current(&hub, &item.node, &item.message_id, receipt)
+                }))
         {
             now.push((item, Err(Code::NotFoundOrDenied)));
+        } else if is_local_body {
+            local_misses.push(item);
         } else if let Some(text) = epoch.and_then(|epoch| hub.text_cache.get(&key(&item, epoch))) {
             now.push((item, Ok(text)));
         } else {
@@ -369,13 +374,50 @@ pub(super) async fn run(
         }
     }
     // Cache hits are free: the batch is charged once, and only when something is read.
-    if !misses.is_empty()
+    if (!misses.is_empty() || !local_misses.is_empty())
         && hub
             .budgets
             .take(&record, super::budgets::Mode::Transcript, &limits)
             .is_err()
     {
         now.extend(misses.drain(..).map(|item| (item, Err(Code::RateLimited))));
+        now.extend(
+            local_misses
+                .drain(..)
+                .map(|item| (item, Err(Code::RateLimited))),
+        );
+    }
+    if !local_misses.is_empty() {
+        let sender = issuer
+            .authority
+            .locked()
+            .ok()
+            .and_then(|s| s.owner_send_identity(&record).ok().flatten());
+        for item in local_misses {
+            let outcome = match &sender {
+                Some((sender_issuer, sender_subject)) => {
+                    match hub
+                        .fetch_local_mc_message_body(
+                            &record.principal,
+                            sender_issuer,
+                            sender_subject,
+                            super::transport::grants(&record),
+                            &item.node,
+                            &item.message_id,
+                            &masked,
+                            "mc_local_batch",
+                            item.receipt.as_ref().map(|r| r.recipient.as_str()),
+                        )
+                        .await
+                    {
+                        Ok(resp) => Ok(json!(resp.body)),
+                        Err(code) => Err(code),
+                    }
+                }
+                None => Err(Code::NotFoundOrDenied),
+            };
+            now.push((item, outcome));
+        }
     }
     let mut origins = BTreeMap::<String, Vec<TextItem>>::new();
     for item in misses {

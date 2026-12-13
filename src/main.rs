@@ -1835,9 +1835,6 @@ fn embedded_leaf(
             "--leaf".into(),
             "--leaf-principal".into(),
             xmsg::mission_control::LEAF_PRINCIPAL.into(),
-            "--capture-message-bodies".into(),
-            "--message-body-retention-secs".into(),
-            "2592000".into(),
         ];
         for (flag, value) in [
             ("--fed-cert", config.cert),

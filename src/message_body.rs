@@ -42,7 +42,25 @@ CREATE TABLE IF NOT EXISTS message_body_audit (
     sequence INTEGER PRIMARY KEY, at INTEGER NOT NULL, peer TEXT NOT NULL,
     route TEXT NOT NULL, message_id TEXT NOT NULL, disposition TEXT NOT NULL,
     response_bytes INTEGER NOT NULL
-);";
+);
+CREATE TABLE IF NOT EXISTS mc_body_policy (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    retention_secs INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mc_sent_message_bodies (
+    message_id TEXT PRIMARY KEY,
+    sender_issuer TEXT NOT NULL,
+    sender_subject TEXT NOT NULL,
+    target_node TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    state_epoch TEXT,
+    incarnation INTEGER,
+    created_at INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    truncated INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mc_sent_message_bodies_created_at
+    ON mc_sent_message_bodies(created_at);";
 
 /// Applies the daemon's capture policy at startup. `None` turns capture off and deletes
 /// every stored body; `Some(retention)` turns it on and purges bodies older than that.
@@ -292,13 +310,134 @@ fn stored_body(
         .map_err(|_| ReadError::Unavailable)
 }
 
-pub(crate) fn read_local_message_body(
+pub(crate) struct McSentBodyRecord {
+    pub(crate) body: ExportMessageBody,
+    pub(crate) target_node: String,
+    pub(crate) recipient: String,
+    pub(crate) state_epoch: Option<String>,
+    pub(crate) incarnation: Option<u64>,
+}
+
+fn mc_retention(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT retention_secs FROM mc_body_policy WHERE singleton = 1",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub(crate) fn install_mc_policy(
+    conn: &Connection,
+    retention_secs: Option<u64>,
+) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    let tx = conn.unchecked_transaction()?;
+    match retention_secs {
+        None => {
+            tx.execute("DELETE FROM mc_body_policy", [])?;
+            tx.execute("DELETE FROM mc_sent_message_bodies", [])?;
+        }
+        Some(retention) => {
+            let retention_i64 = i64::try_from(retention).unwrap_or(i64::MAX);
+            tx.execute(
+                "INSERT OR REPLACE INTO mc_body_policy(singleton, retention_secs) VALUES (1, ?1)",
+                [retention_i64],
+            )?;
+            tx.execute(
+                "DELETE FROM mc_sent_message_bodies WHERE created_at < ?1",
+                [cutoff(retention_i64)],
+            )?;
+        }
+    }
+    tx.commit()
+}
+
+pub(crate) fn store_mc_sent_body(
     conn: &Connection,
     message_id: &str,
-    retention_secs: u64,
-) -> Result<Option<ExportMessageBody>, ReadError> {
-    let retention = i64::try_from(retention_secs).unwrap_or(i64::MAX);
-    stored_body(conn, message_id, retention)
+    sender_issuer: &str,
+    sender_subject: &str,
+    target_node: &str,
+    recipient: &str,
+    state_epoch: Option<&str>,
+    incarnation: Option<u64>,
+    text: &str,
+    created_at: i64,
+) -> rusqlite::Result<bool> {
+    conn.execute_batch(SCHEMA)?;
+    let Some(retention) = mc_retention(conn)? else {
+        return Ok(false);
+    };
+    if created_at < cutoff(retention) {
+        return Ok(false);
+    }
+    let (body, truncated) = truncate(text);
+    let inc = incarnation.and_then(|v| i64::try_from(v).ok());
+    let inserted = conn.execute(
+        "INSERT INTO mc_sent_message_bodies(
+            message_id, sender_issuer, sender_subject, target_node, recipient,
+            state_epoch, incarnation, created_at, text, truncated
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(message_id) DO NOTHING",
+        params![
+            message_id,
+            sender_issuer,
+            sender_subject,
+            target_node,
+            recipient,
+            state_epoch,
+            inc,
+            created_at,
+            body,
+            truncated,
+        ],
+    )?;
+    Ok(inserted > 0)
+}
+
+pub(crate) fn read_local_mc_message_body(
+    conn: &Connection,
+    message_id: &str,
+    sender_issuer: &str,
+    sender_subject: &str,
+) -> Result<Option<McSentBodyRecord>, ReadError> {
+    let Some(retention) = mc_retention(conn).map_err(|_| ReadError::Unavailable)? else {
+        return Err(ReadError::Disabled);
+    };
+    conn.query_row(
+        "SELECT created_at, text, truncated, target_node, recipient, state_epoch, incarnation
+         FROM mc_sent_message_bodies
+         WHERE message_id = ?1 AND sender_issuer = ?2 AND sender_subject = ?3 AND created_at >= ?4",
+        params![message_id, sender_issuer, sender_subject, cutoff(retention)],
+        |r| {
+            let inc: Option<i64> = r.get(6)?;
+            Ok(McSentBodyRecord {
+                body: ExportMessageBody {
+                    created_at: r.get(0)?,
+                    text: r.get(1)?,
+                    truncated: r.get(2)?,
+                },
+                target_node: r.get(3)?,
+                recipient: r.get(4)?,
+                state_epoch: r.get(5)?,
+                incarnation: inc.and_then(|v| u64::try_from(v).ok()),
+            })
+        },
+    )
+    .optional()
+    .map_err(|_| ReadError::Unavailable)
+}
+
+pub(crate) fn audit_local_mc_read(
+    conn: &Connection,
+    peer: &str,
+    route: &str,
+    message_id: &str,
+    disposition: &str,
+    response_bytes: usize,
+) -> rusqlite::Result<()> {
+    audit(conn, peer, route, message_id, disposition, response_bytes)
 }
 
 /// Authenticated source reply; the collector releases only `body` to the browser.

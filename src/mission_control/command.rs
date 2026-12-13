@@ -2326,6 +2326,7 @@ impl Issuer {
                 }
                 Err(code) => (Err(code), None),
             };
+            let captured_author = to.as_ref().ok().and_then(|(_, author)| author.clone());
             let outcome = match (to, issuer.commands.send.as_ref()) {
                 (Err(code), _) => SendOutcome::Refused(code),
                 (Ok(_), None) => SendOutcome::Refused("unattested"),
@@ -2346,7 +2347,7 @@ impl Issuer {
                     }
                 }
             };
-            issuer.settle_send(row, request, key, outcome, display);
+            issuer.settle_send(row, request, key, outcome, display, captured_author);
         });
     }
 
@@ -2357,18 +2358,20 @@ impl Issuer {
         key: String,
         outcome: SendOutcome,
         display: Option<String>,
+        author: Option<crate::owner_attested_send::Author>,
     ) {
         let Ok(mut state) = self.authority.locked() else {
             return;
         };
-        let (phase, code, message) = match outcome {
+        let (admitted_body, phase, code, message) = match outcome {
             SendOutcome::Admitted { id, address } => (
+                Some((id.clone(), address.clone())),
                 Phase::Admitted,
                 None,
                 Some(json!({"id": id, "address": address})),
             ),
-            SendOutcome::Refused(code) => (Phase::Refused, Some(code), None),
-            SendOutcome::EffectUnknown => (Phase::EffectUnknown, None, None),
+            SendOutcome::Refused(code) => (None, Phase::Refused, Some(code), None),
+            SendOutcome::EffectUnknown => (None, Phase::EffectUnknown, None, None),
         };
         let now = self.commands.now();
         let grant_name = state.grant_name(&row.record_id).ok().flatten();
@@ -2423,6 +2426,32 @@ impl Issuer {
             || tx.commit().is_err()
         {
             return;
+        }
+        if let (
+            Some((msg_id, recipient_addr)),
+            Some(author),
+            Some(plane_a::SendConfig::Leaf(leaf_cfg)),
+            StoredCommandRequest::Send(send),
+        ) = (admitted_body, author, self.commands.send.as_ref(), &request)
+        {
+            if leaf_cfg.effective_body_retention_secs().is_some() {
+                let db_path = leaf_cfg.state_dir.join("xmsg.db");
+                if let Ok(conn) = rusqlite::Connection::open(&db_path) {
+                    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+                    let _ = crate::message_body::store_mc_sent_body(
+                        &conn,
+                        &msg_id,
+                        &author.issuer,
+                        &author.subject,
+                        &author.node,
+                        &recipient_addr,
+                        Some(author.state_epoch.as_str()),
+                        Some(author.incarnation),
+                        &send.params.text,
+                        now / 1_000,
+                    );
+                }
+            }
         }
         if let Ok(Some(settled)) = store::reservation(&state.conn, &row.principal, &row.request_id)
         {

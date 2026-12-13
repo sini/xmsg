@@ -34,6 +34,26 @@ pub struct LeafSendConfig {
     pub peers_file: PathBuf,
     pub state_dir: PathBuf,
     pub runtime_dir: PathBuf,
+    /// Opt-in retention of bodies for successful outbound Mission Control sends (default off).
+    #[serde(default)]
+    pub capture_message_bodies: bool,
+    /// Retention window in seconds when `capture_message_bodies` is enabled.
+    #[serde(default)]
+    pub message_body_retention_secs: Option<u64>,
+}
+
+impl LeafSendConfig {
+    /// Effective retention window in seconds, or `None` when body capture is off.
+    pub fn effective_body_retention_secs(&self) -> Option<u64> {
+        if !self.capture_message_bodies {
+            return None;
+        }
+        match self.message_body_retention_secs {
+            Some(0) => None,
+            Some(secs) => Some(secs),
+            None => Some(crate::message_body::DEFAULT_RETENTION_SECS),
+        }
+    }
 }
 
 /// The embedded leaf's router while it runs; `None` while it starts, or after it failed or exited.

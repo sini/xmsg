@@ -1689,7 +1689,6 @@ async fn ca_relay_source_yields_leaf_descriptor() {
 #[tokio::test]
 async fn gate431_reply_text_exempt_from_poll_gate() {
     let client = Client {
-        local_leaf: Mutex::new(None),
         projection_clock: None,
         observe_poll_interval: Duration::from_secs(2),
         snapshot_interval: Duration::from_secs(30),
@@ -2227,51 +2226,4 @@ async fn text_read_waits_for_a_held_slot_without_sending_twice() {
     drop(permit);
     assert_eq!(read.await.unwrap().items.len(), 1);
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
-}
-#[tokio::test]
-async fn local_leaf_reads_captured_body_without_network() {
-    let fixture = Fixture::new().await;
-    let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("xmsg.db");
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
-    crate::storage::init_db(&conn).unwrap();
-    crate::message_body::install(&conn, Some(2_592_000)).unwrap();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    crate::message_body::capture(&conn, "mc-send-1", "Captured MC leaf send body", now).unwrap();
-    drop(conn);
-
-    let config = fixture.load().unwrap();
-    let client = Client::new(&config).unwrap();
-    client.set_local_leaf("mission-control.collector".to_owned(), db_path, 2_592_000);
-
-    let single = client
-        .message_body("mission-control.collector", "mc-send-1")
-        .await
-        .unwrap();
-    assert_eq!(
-        single.body.as_ref().map(|b| b.text.as_str()),
-        Some("Captured MC leaf send body")
-    );
-
-    let batch = client
-        .texts(
-            "mission-control.collector",
-            &[crate::observe_texts::TextQuery {
-                message_id: "mc-send-1".to_owned(),
-                seq: None,
-                receipt: None,
-            }],
-        )
-        .await
-        .unwrap();
-    assert_eq!(batch.items.len(), 1);
-    assert_eq!(batch.items[0].status, crate::observe_texts::TextStatus::Ok);
-    assert_eq!(
-        batch.items[0].body.as_ref().map(|b| b.text.as_str()),
-        Some("Captured MC leaf send body")
-    );
-    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
 }

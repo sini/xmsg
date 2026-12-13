@@ -1567,12 +1567,13 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         hub.set_history_store(store.clone());
         if let Some((config, _)) = issuer.send_leaf() {
             if let Ok(leaf_node) = leaf_node_name(&config.cert) {
-                client.set_local_leaf(
-                    leaf_node.clone(),
-                    config.state_dir.join("xmsg.db"),
-                    2_592_000,
-                );
-                hub.set_local_leaf_node(leaf_node);
+                let db_path = config.state_dir.join("xmsg.db");
+                let retention = config.effective_body_retention_secs();
+                if let Ok(conn) = rusqlite::Connection::open(&db_path) {
+                    let _ = conn.busy_timeout(Duration::from_secs(5));
+                    let _ = crate::message_body::install_mc_policy(&conn, retention);
+                }
+                hub.set_local_leaf(leaf_node, db_path);
             }
         }
         hub.set_transcript_fetcher(client.clone());
