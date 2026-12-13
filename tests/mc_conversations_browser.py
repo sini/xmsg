@@ -1055,7 +1055,7 @@ def cell_send_codex_and_agy(browser, origin, fx):
         page.get_by_label("Message to this conversation").fill("Ping codex.")
         page.locator("[data-action='Send message']").click()
         expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
-            "data-send-state", "admitted", timeout=4000
+            "data-send-state", "replied", timeout=4000
         )
         sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
         assert sent and sent[0]["target"]["endpoint"] == REVIEW and sent[0]["target"]["incarnation"] == 1, sent
@@ -1067,7 +1067,7 @@ def cell_send_codex_and_agy(browser, origin, fx):
         page.get_by_label("Message to this conversation").fill("Ping agy.")
         page.locator("[data-action='Send message']").click()
         expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
-            "data-send-state", "admitted", timeout=4000
+            "data-send-state", "replied", timeout=4000
         )
         sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
         assert sent and sent[0]["target"]["endpoint"] == NOLABEL and sent[0]["target"]["incarnation"] == 1, sent
@@ -1081,7 +1081,7 @@ def cell_send_codex_and_agy(browser, origin, fx):
         page.get_by_label("Message to this conversation").fill("Ping replaced codex.")
         page.locator("[data-action='Send message']").click()
         expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
-            "data-send-state", "admitted", timeout=4000
+            "data-send-state", "replied", timeout=4000
         )
         sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
         assert sent and sent[0]["target"]["incarnation"] == 2, sent
@@ -1095,7 +1095,7 @@ def cell_send_codex_and_agy(browser, origin, fx):
         page.get_by_label("Message to this conversation").fill("Ping re-registered agy.")
         page.locator("[data-action='Send message']").click()
         expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
-            "data-send-state", "admitted", timeout=4000
+            "data-send-state", "replied", timeout=4000
         )
         sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
         assert sent and sent[0]["target"]["incarnation"] == 2, sent
