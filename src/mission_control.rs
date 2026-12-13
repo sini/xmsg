@@ -373,6 +373,17 @@ impl Config {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub fn initialize_authority_fixture(
+        &self,
+        state_dir: &Path,
+        nodes: Vec<String>,
+    ) -> Result<(), Error> {
+        let config = self.authority_config(nodes)?;
+        Authority::open(state_dir, config).map_err(|_| Error::Unavailable)?;
+        Ok(())
+    }
+
     pub(crate) fn authority_config(&self, nodes: Vec<String>) -> Result<AuthorityConfig, Error> {
         let allowlist = match (&self.allowlist, &self.allowlist_file) {
             (Some(inline), None) => inline.clone(),

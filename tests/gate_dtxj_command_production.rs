@@ -128,19 +128,18 @@ impl Drop for Collector {
 }
 
 fn seed_native_session(config: &Path, state: &Path, issuer: &str) -> String {
-    let output = spawn::command(BIN)
-        .args(["observe-collector", "admin", "--config"])
-        .arg(config)
-        .arg("--state-dir")
-        .arg(state)
-        .arg("list")
-        .output()
+    let config: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    let authority: xmsg::mission_control::Config =
+        serde_json::from_value(config["mission_control"].clone()).unwrap();
+    let nodes = config["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|source| source["node"].as_str().unwrap().to_owned())
+        .collect();
+    authority
+        .initialize_authority_fixture(state, nodes)
         .unwrap();
-    assert!(
-        output.status.success(),
-        "authority schema setup failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let db = rusqlite::Connection::open(state.join("authority.sqlite")).unwrap();
     let at = xmsg::storage::now_epoch_secs();
     let handle = URL_SAFE_NO_PAD.encode([19; 32]);
