@@ -1828,11 +1828,11 @@ def cell_availability_words(run):
     try:
         page.locator("[data-filter='xmsgMeta']").click()
         summary = page.locator("[data-fold] summary")
-        expect(summary).to_contain_text(f"{3 + len(CODE_SENTENCES)} messages without text:", timeout=8000)
         expect(summary).to_contain_text("not found or denied for this sign-in (3)")
         for mid, words in CODE_SENTENCES.items():
             expect(summary).to_contain_text(f"{words} (1)")
         text = summary.inner_text()
+        assert text.startswith(f"{3 + len(CODE_SENTENCES)} messages without text:"), text
         assert "_" not in text and "server answered" not in text, text
     finally:
         context.close()
