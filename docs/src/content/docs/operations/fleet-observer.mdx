@@ -785,6 +785,14 @@ canonical `endpoint`, authenticated `origin` fingerprint, source
 registration or origin requires a new grant and invite. Existing presets
 keep their current permissions.
 
+Scoped transcript origins require a direct collector source. Pinned peers use
+the existing SPKI fingerprint. A CA source requires one trusted anchor and
+one exact SPIFFE URI. The collector verifies the chain and that URI SAN when
+it opens the source. Its versioned origin binds the node and direct route to
+the SHA-256 of the loaded CA certificate and the verified URI. Renewing the
+leaf under that same CA and URI preserves the binding. A CA or URI change
+requires a new grant and invite.
+
 The `mission_control.reviewer` object has two optional fields.
 `invite_ttl_secs` defaults to 900 seconds and accepts 1–3,600 seconds.
 `pending_invites` defaults to 16 and caps the number of unspent,

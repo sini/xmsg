@@ -10,6 +10,8 @@ pub(crate) struct Fixture {
     config_file: PathBuf,
     pub(crate) config: serde_json::Value,
     task: tokio::task::JoinHandle<()>,
+    acceptor: Arc<Mutex<tokio_rustls::TlsAcceptor>>,
+    auth_peers: Arc<PeersMap>,
     pub(crate) requests: Arc<AtomicUsize>,
     reply: Arc<Mutex<VecDeque<Vec<u8>>>>,
     old_relay_routes: Arc<AtomicBool>,
@@ -65,9 +67,11 @@ impl Fixture {
         let acceptor = crate::fed::make_tls_acceptor(
             &[server.cert.der().clone()],
             &server.signing_key.serialize_der(),
-            peers,
+            peers.clone(),
         )
         .unwrap();
+        let acceptor = Arc::new(Mutex::new(acceptor));
+        let active_acceptor = acceptor.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
@@ -103,7 +107,7 @@ impl Fixture {
         let task = tokio::spawn(async move {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
-                let acceptor = acceptor.clone();
+                let acceptor = active_acceptor.lock().unwrap().clone();
                 let relay_routes = relay_routes.clone();
                 let observed = observed.clone();
                 let starts = request_starts.clone();
@@ -189,6 +193,8 @@ impl Fixture {
             _directory: directory,
             config,
             task,
+            acceptor,
+            auth_peers: peers,
             requests,
             reply,
             old_relay_routes,
@@ -201,6 +207,15 @@ impl Fixture {
             pre_start_delay_ms,
         }
     }
+    fn replace_server(&self, server: rcgen::CertifiedKey<rcgen::KeyPair>) {
+        *self.acceptor.lock().unwrap() = crate::fed::make_tls_acceptor(
+            &[server.cert.der().clone()],
+            &server.signing_key.serialize_der(),
+            self.auth_peers.clone(),
+        )
+        .unwrap();
+    }
+
     pub(crate) fn use_old_relay_routes(&mut self) {
         use_relay(self);
         self.old_relay_routes.store(true, Ordering::SeqCst);
@@ -408,6 +423,7 @@ async fn node_and_global_reservations_survive_forced_races() {
             supported: source.supported,
             peer: source.peer.clone(),
             connector: source.connector.clone(),
+            ca_anchor_sha256: source.ca_anchor_sha256,
             slot: Arc::new(Semaphore::new(1)),
             effect_slot: Arc::new(Semaphore::new(1)),
             harness_live_slot: Arc::new(Semaphore::new(1)),
@@ -704,6 +720,8 @@ struct CaFixture {
     net: Fixture,
     ca_file: PathBuf,
     wrong_ca_file: PathBuf,
+    ca: rcgen::CertificateParams,
+    ca_key: rcgen::KeyPair,
 }
 impl CaFixture {
     async fn new(uris: &[&str], kind: &str) -> Self {
@@ -726,6 +744,26 @@ impl CaFixture {
             .self_signed(&rcgen::KeyPair::generate().unwrap())
             .unwrap()
             .pem();
+        let leaf = Self::leaf(&ca, &ca_key, uris, kind);
+        let net = Fixture::with_server_key(leaf, client_key).await;
+        let ca_file = net._directory.path().join("ca.pem");
+        let wrong_ca_file = net._directory.path().join("wrong-ca.pem");
+        std::fs::write(&ca_file, ca_pem).unwrap();
+        std::fs::write(&wrong_ca_file, wrong_pem).unwrap();
+        Self {
+            net,
+            ca_file,
+            wrong_ca_file,
+            ca,
+            ca_key,
+        }
+    }
+    fn leaf(
+        ca: &rcgen::CertificateParams,
+        ca_key: &rcgen::KeyPair,
+        uris: &[&str],
+        kind: &str,
+    ) -> rcgen::CertifiedKey<rcgen::KeyPair> {
         let mut leaf = rcgen::CertificateParams::default();
         leaf.subject_alt_names = uris
             .iter()
@@ -750,19 +788,9 @@ impl CaFixture {
         }
         let signing_key = rcgen::KeyPair::generate().unwrap();
         let cert = leaf
-            .signed_by(&signing_key, &rcgen::Issuer::from_params(&ca, &ca_key))
+            .signed_by(&signing_key, &rcgen::Issuer::from_params(ca, ca_key))
             .unwrap();
-        let net =
-            Fixture::with_server_key(rcgen::CertifiedKey { cert, signing_key }, client_key).await;
-        let ca_file = net._directory.path().join("ca.pem");
-        let wrong_ca_file = net._directory.path().join("wrong-ca.pem");
-        std::fs::write(&ca_file, ca_pem).unwrap();
-        std::fs::write(&wrong_ca_file, wrong_pem).unwrap();
-        Self {
-            net,
-            ca_file,
-            wrong_ca_file,
-        }
+        rcgen::CertifiedKey { cert, signing_key }
     }
     fn source(&self, identity: &str, foreign_ca: bool) -> serde_json::Value {
         json!({"node":crate::node::node_name_from_uri(identity).unwrap(),"address":self.net.config["sources"][0]["address"],"ca":if foreign_ca {&self.wrong_ca_file} else {&self.ca_file},"identity":identity})
@@ -783,6 +811,123 @@ async fn trusted_ca_positive() {
         .await
         .unwrap();
 }
+#[tokio::test]
+async fn scoped_origin_binds_direct_mtls_to_one_anchor_and_exact_uri() {
+    let fixture = CaFixture::new(&[SERVER_IDENTITY], "valid").await;
+    let wrong_uri = "spiffe://different/host/node/user/owner";
+    let node = crate::node::node_name_from_uri(SERVER_IDENTITY).unwrap();
+    let client = fixture.ca_client(SERVER_IDENTITY, false);
+    let origin = client
+        .harness_origin(&node)
+        .expect("single direct CA origin");
+    let endpoint = "/fed/v2/observe/snapshot";
+    client
+        .get_with_gate(0, endpoint.into(), false, None)
+        .await
+        .unwrap();
+
+    let rotated = CaFixture::leaf(&fixture.ca, &fixture.ca_key, &[SERVER_IDENTITY], "valid");
+    let rotated_pin = crate::fed::spki_sha256_from_der(rotated.cert.der()).unwrap();
+    assert_ne!(json!(rotated_pin), fixture.net.config["sources"][0]["pin"]);
+    fixture.net.replace_server(rotated);
+    let renewed = fixture.ca_client(SERVER_IDENTITY, false);
+    assert_eq!(
+        renewed.harness_origin(&node).as_deref(),
+        Some(origin.as_str())
+    );
+    renewed
+        .get_with_gate(0, endpoint.into(), false, None)
+        .await
+        .unwrap();
+
+    fixture.net.replace_server(CaFixture::leaf(
+        &fixture.ca,
+        &fixture.ca_key,
+        &[wrong_uri],
+        "valid",
+    ));
+    assert!(matches!(
+        client.get_with_gate(0, endpoint.into(), false, None).await,
+        Err(Error::Unavailable)
+    ));
+    let matching_wrong_uri = fixture.ca_client(wrong_uri, false);
+    matching_wrong_uri
+        .get_with_gate(0, endpoint.into(), false, None)
+        .await
+        .unwrap();
+    assert_ne!(
+        matching_wrong_uri.harness_origin(&node).as_deref(),
+        Some(origin.as_str())
+    );
+
+    // An otherwise valid leaf with the same URI must authenticate under the pinned CA.
+    let other_key = rcgen::KeyPair::generate().unwrap();
+    fixture.net.replace_server(CaFixture::leaf(
+        &fixture.ca,
+        &other_key,
+        &[SERVER_IDENTITY],
+        "valid",
+    ));
+    assert!(matches!(
+        client.get_with_gate(0, endpoint.into(), false, None).await,
+        Err(Error::Unavailable)
+    ));
+    let foreign = fixture.ca_client(SERVER_IDENTITY, true);
+    assert_ne!(
+        foreign.harness_origin(&node).as_deref(),
+        Some(origin.as_str())
+    );
+
+    let mut anchors = std::fs::read(&fixture.ca_file).unwrap();
+    anchors.extend(std::fs::read(&fixture.wrong_ca_file).unwrap());
+    std::fs::write(&fixture.ca_file, anchors).unwrap();
+    let ambiguous = fixture.ca_client(SERVER_IDENTITY, false);
+    fixture.net.replace_server(CaFixture::leaf(
+        &fixture.ca,
+        &fixture.ca_key,
+        &[SERVER_IDENTITY],
+        "valid",
+    ));
+    ambiguous
+        .get_with_gate(0, endpoint.into(), false, None)
+        .await
+        .unwrap();
+    assert!(ambiguous.harness_origin(&node).is_none());
+    assert_eq!(
+        client.harness_origin(&node).as_deref(),
+        Some(origin.as_str())
+    );
+
+    let mut pinned = Fixture::new().await;
+    let config = pinned.load().unwrap();
+    let node = &config.sources[0].node;
+    let direct = Client::new(&config).unwrap();
+    let route = direct.harness_route(node).unwrap();
+    let pin = crate::fed::normalize_pin(config.sources[0].pin.as_deref().unwrap());
+    use sha2::Digest;
+    let expected = hex::encode(sha2::Sha256::digest(
+        serde_json::to_vec(&(node, route, pin)).unwrap(),
+    ));
+    assert_eq!(
+        direct.harness_origin(node).as_deref(),
+        Some(expected.as_str())
+    );
+    direct
+        .get_with_gate(0, endpoint.into(), false, None)
+        .await
+        .unwrap();
+
+    use_relay(&mut pinned);
+    let config = pinned.load().unwrap();
+    let relay = Client::new(&config).unwrap();
+    let relay_node = &config.sources[0].node;
+    assert!(relay
+        .harness_route(relay_node)
+        .unwrap()
+        .starts_with("relay:"));
+    assert!(relay.harness_origin(relay_node).is_none());
+}
+
 #[tokio::test]
 async fn wrong_pin_refuses_after_valid_pin_control() {
     let mut fixture = Fixture::new().await;
@@ -1163,6 +1308,7 @@ async fn mixed_direct_and_relay_share_global_admission() {
             supported: true,
             peer: source.peer.clone(),
             connector: source.connector.clone(),
+            ca_anchor_sha256: source.ca_anchor_sha256,
             slot: Arc::new(Semaphore::new(1)),
             effect_slot: Arc::new(Semaphore::new(1)),
             harness_live_slot: Arc::new(Semaphore::new(1)),
@@ -1553,6 +1699,7 @@ async fn gate431_reply_text_exempt_from_poll_gate() {
             relay: None,
             peer: None,
             connector: None,
+            ca_anchor_sha256: None,
             slot: Arc::new(Semaphore::new(1)),
             effect_slot: Arc::new(Semaphore::new(1)),
             harness_live_slot: Arc::new(Semaphore::new(1)),
