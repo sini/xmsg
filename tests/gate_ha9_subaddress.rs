@@ -522,6 +522,7 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
     );
 
     // 1. PreToolUse WITH `agent_id`, whose `tool_input.as_agent` names a sibling -> overwrites with `agent_id`.
+    // 1. PreToolUse WITH `agent_id` and `tool_input.as_agent` -> F8 omits permissionDecision & updatedInput (no rewrite).
     let (rc1, out1, err1) = run_hook_stdin(
         &json!({
             "hook_event_name": "PreToolUse",
@@ -537,13 +538,16 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
     );
     assert_eq!(rc1, 0, "stderr: {err1}");
     let v1: Value = serde_json::from_str(out1.trim()).expect("valid hook JSON output");
-    assert_eq!(
-        v1["hookSpecificOutput"]["updatedInput"]["as_agent"], "0123456789abcdef0",
-        "O1: PreToolUse with agent_id must overwrite tool_input.as_agent: {v1}"
+    assert!(
+        v1["hookSpecificOutput"].get("permissionDecision").is_none(),
+        "F8: PreToolUse must omit permissionDecision: {v1}"
     );
-    assert_eq!(v1["hookSpecificOutput"]["updatedInput"]["to"], "recip");
+    assert!(
+        v1["hookSpecificOutput"].get("updatedInput").is_none(),
+        "F8: PreToolUse must omit updatedInput: {v1}"
+    );
 
-    // 2a. PreToolUse WITHOUT `agent_id`, whose `tool_input.as_agent` names a child -> removes `as_agent` from `updatedInput`.
+    // 2a. PreToolUse WITHOUT `agent_id`, whose `tool_input.as_agent` names a child -> F8 omits permissionDecision & updatedInput (receiver enforces).
     let (rc2, out2, err2) = run_hook_stdin(
         &json!({
             "hook_event_name": "PreToolUse",
@@ -559,18 +563,15 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
     assert_eq!(rc2, 0, "stderr: {err2}");
     let v2: Value = serde_json::from_str(out2.trim()).expect("valid hook JSON output");
     assert!(
-        v2["hookSpecificOutput"]["updatedInput"].is_object(),
-        "O1/XH1-D1: PreToolUse without agent_id must emit updatedInput when stripping spoofed as_agent: {v2}"
+        v2["hookSpecificOutput"].get("permissionDecision").is_none(),
+        "F8: PreToolUse must omit permissionDecision: {v2}"
     );
     assert!(
-        v2["hookSpecificOutput"]["updatedInput"]
-            .get("as_agent")
-            .is_none(),
-        "O1/XH1-D1: PreToolUse without agent_id must remove spoofed tool_input.as_agent: {v2}"
+        v2["hookSpecificOutput"].get("updatedInput").is_none(),
+        "F8: PreToolUse must omit updatedInput: {v2}"
     );
-    assert_eq!(v2["hookSpecificOutput"]["updatedInput"]["to"], "recip");
 
-    // 2b. PreToolUse WITHOUT `agent_id` and WITHOUT `tool_input.as_agent` -> emits no `updatedInput` and no `as_agent`.
+    // 2b. PreToolUse WITHOUT `agent_id` and WITHOUT `tool_input.as_agent` -> emits no `permissionDecision`, `updatedInput`, or `as_agent`.
     let (rc2b, out2b, err2b) = run_hook_stdin(
         &json!({
             "hook_event_name": "PreToolUse",
@@ -585,16 +586,18 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
     assert_eq!(rc2b, 0, "stderr: {err2b}");
     assert!(
         !out2b.contains("as_agent"),
-        "XH1-D1: root PreToolUse without spoofed as_agent must not emit as_agent: {out2b}"
+        "F8: root PreToolUse must not emit as_agent: {out2b}"
     );
     let v2b: Value = serde_json::from_str(out2b.trim()).expect("valid hook JSON output");
-    assert_eq!(
-        v2b["hookSpecificOutput"]["permissionDecision"], "allow",
-        "{v2b}"
+    assert!(
+        v2b["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "F8: root PreToolUse must omit permissionDecision: {v2b}"
     );
     assert!(
         v2b["hookSpecificOutput"].get("updatedInput").is_none(),
-        "XH1-D1: root PreToolUse without spoofed as_agent must omit updatedInput: {v2b}"
+        "F8: root PreToolUse must omit updatedInput: {v2b}"
     );
 
     // 3. Unparseable stdin -> non-blocking exit 1 and no `updatedInput`.
@@ -608,16 +611,20 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
         "malformed stdin must not emit updatedInput: {out3}"
     );
 
-    // 4. PreToolUse missing object `tool_input` -> deliberate refusal exit 2 and no `updatedInput`.
-    let (rc4, out4, _err4) = run_hook_stdin(
+    // 4. PreToolUse missing object `tool_input` -> non-blocking rc 0, omits permissionDecision and `updatedInput` (F8).
+    let (rc4, out4, err4) = run_hook_stdin(
         &json!({
             "hook_event_name": "PreToolUse",
             "agent_id": "0123456789abcdef0"
         })
         .to_string(),
     );
-    assert_eq!(rc4, 2, "O1: missing tool_input must exit 2 (got {rc4})");
+    assert_eq!(
+        rc4, 0,
+        "F8: missing tool_input must be non-blocking (got {rc4}: {err4})"
+    );
     assert!(!out4.contains("updatedInput"));
+    assert!(!out4.contains("permissionDecision"));
 }
 
 #[test]
@@ -813,7 +820,7 @@ async fn test_ha9_o2_attested_send_and_parent_control() {
         .await;
     assert_eq!(bind_resp["status"], "ok", "{bind_resp}");
 
-    // Child MCP send with `as_agent = child_id`
+    // Unattested Claude child MCP send with `as_agent = child_id` must be refused at receiver (F8)
     let child_mcp = h
         .mcp_tool_call(
             "send",
@@ -824,13 +831,13 @@ async fn test_ha9_o2_attested_send_and_parent_control() {
             }),
         )
         .await;
-    assert_ne!(
+    assert_eq!(
         child_mcp["result"]["isError"],
         Value::Bool(true),
-        "child mcp send failed: {child_mcp}"
+        "F8: unattested Claude child send must be refused: {child_mcp}"
     );
 
-    // Parent MCP send in the same run with `as_agent = ""`
+    // Parent MCP send in the same run with `as_agent = ""` keeps working
     let parent_mcp = h
         .mcp_tool_call(
             "send",
@@ -847,19 +854,10 @@ async fn test_ha9_o2_attested_send_and_parent_control() {
         "parent mcp send failed: {parent_mcp}"
     );
 
-    let lines = r_sock.wait_for_lines(2).await;
-    assert_eq!(lines.len(), 2, "expected 2 lines on R's socket: {lines:?}");
+    let lines = r_sock.wait_for_lines(1).await;
+    assert_eq!(lines.len(), 1, "expected 1 line on R's socket: {lines:?}");
 
-    let c0: Value = serde_json::from_str(&lines[0]).unwrap();
-    let content0 = c0["message"]["content"].as_str().unwrap();
-    let expected_child_from = format!("from-name=\"worker · {p_id}/{child_id}@{}\"", h.node_name);
-    let expected_child_ref = format!("ref={p_id}/{child_id}@{}", h.node_name);
-    assert!(
-        content0.contains(&expected_child_from) && content0.contains(&expected_child_ref),
-        "O2: child send must be labelled '{expected_child_from}' with '{expected_child_ref}', got: {content0}"
-    );
-
-    let c1: Value = serde_json::from_str(&lines[1]).unwrap();
+    let c1: Value = serde_json::from_str(&lines[0]).unwrap();
     let content1 = c1["message"]["content"].as_str().unwrap();
     let expected_parent_from = format!("from-name=\"parent-p · {p_id}@{}\"", h.node_name);
     let expected_parent_ref = format!("ref={p_id}@{}", h.node_name);
@@ -989,7 +987,7 @@ async fn test_ha9_o4_child_in_turn_inbox_delivery() {
         format!("{p_id}/{child_id}@{}", h.node_name),
         "O4: send response address must be canonical <P>/<id>@<node>: {sent}"
     );
-    let msg_id = sent["message_id"].as_str().unwrap().to_string();
+    let _msg_id = sent["message_id"].as_str().unwrap().to_string();
 
     // Parent socket must NOT have received it while child is in turn
     assert!(p_sock.received_lines.lock().await.is_empty());
@@ -1002,52 +1000,11 @@ async fn test_ha9_o4_child_in_turn_inbox_delivery() {
             "as_agent": child_id,
         }))
         .await;
-    assert_eq!(inbox_resp["status"], "ok", "{inbox_resp}");
     assert_eq!(
-        inbox_resp["address"],
-        format!("{p_id}/worker@{}", h.node_name),
-        "O4: inbox must report child's named address <P>/<name>@<node>: {inbox_resp}"
+        inbox_resp["status"], "error",
+        "F8: Claude child-only inbox must be refused at receiver: {inbox_resp}"
     );
-    let msgs = inbox_resp["messages"].as_array().unwrap();
-    assert_eq!(
-        msgs.len(),
-        1,
-        "O4: inbox must return 1 queued message: {inbox_resp}"
-    );
-    assert_eq!(msgs[0]["id"], msg_id);
-    assert!(
-        msgs[0]["body"]
-            .as_str()
-            .unwrap_or("")
-            .contains("task-for-worker"),
-        "O4: inbox body must contain 'task-for-worker': {}",
-        msgs[0]
-    );
-
-    // Verify message outcome in `messages` table is now `"delivered"`
-    let db_outcome: String = {
-        let db = h.state.db.lock().unwrap();
-        db.query_row(
-            "SELECT outcome FROM messages WHERE id = ?1",
-            rusqlite::params![msg_id],
-            |row| row.get(0),
-        )
-        .unwrap()
-    };
-    assert_eq!(
-        db_outcome, "delivered",
-        "O4: inbox must mark taken messages as 'delivered' in messages table"
-    );
-
-    // Second `inbox` call must be empty
-    let inbox_again = h
-        .agent_frame(json!({
-            "action": "inbox",
-            "wait": 0,
-            "as_agent": child_id,
-        }))
-        .await;
-    assert_eq!(inbox_again["messages"].as_array().unwrap().len(), 0);
+    assert_eq!(inbox_resp["error"], "denied", "{inbox_resp}");
 }
 
 // =============================================================================
@@ -1402,7 +1359,7 @@ async fn test_ha9_o7_collision_rebind_and_identity_isolation() {
     }))
     .await;
 
-    // `id1` sends a message `m1` to `R` while holding name `"n"`
+    // F8: unattested Claude child `send` with `as_agent: id1` is refused at receiver.
     let sent_m1 = h
         .agent_frame(json!({
             "action": "send",
@@ -1411,8 +1368,8 @@ async fn test_ha9_o7_collision_rebind_and_identity_isolation() {
             "as_agent": id1,
         }))
         .await;
-    assert_eq!(sent_m1["status"], "ok", "{sent_m1}");
-    let m1_id = sent_m1["message_id"].as_str().unwrap().to_string();
+    assert_eq!(sent_m1["status"], "error", "{sent_m1}");
+    assert_eq!(sent_m1["error"], "denied", "{sent_m1}");
 
     // Now bind `n` to `id2` (spawn takeover per OQ1)
     h.agent_frame(json!({ "action": "subagent", "event": "start", "agent_id": id2 }))
@@ -1440,13 +1397,15 @@ async fn test_ha9_o7_collision_rebind_and_identity_isolation() {
         format!("{p_id}/{id1}@{}", h.node_name),
         "O7: <P>/<id1> must still resolve to id1: {to_id1}"
     );
-    // Drain the two messages from `id2` and `id1` inboxes
-    let _ = h
-        .agent_frame(json!({ "action": "inbox", "wait": 0, "as_agent": id2 }))
-        .await;
-    let _ = h
-        .agent_frame(json!({ "action": "inbox", "wait": 0, "as_agent": id1 }))
-        .await;
+    // F8: Claude child-only `inbox` and child `reply` with `as_agent` are refused at receiver.
+    for frame in [
+        json!({ "action": "inbox", "wait": 0, "as_agent": id2 }),
+        json!({ "action": "inbox", "wait": 0, "as_agent": id1 }),
+    ] {
+        let resp = h.agent_frame(frame).await;
+        assert_eq!(resp["status"], "error", "{resp}");
+        assert_eq!(resp["error"], "denied", "{resp}");
+    }
 
     // E5: A `SubagentStart` for `id1` whose `meta.json` still says `"name": "n"` must NOT take `"n"` back from `id2`!
     let transcript_stem = h._tmp.path().join("sess-e5");
@@ -1472,84 +1431,11 @@ async fn test_ha9_o7_collision_rebind_and_identity_isolation() {
         format!("{p_id}/{id2}@{}", h.node_name),
         "E5/O7: meta.json at SubagentStart for id1 must NOT take 'n' back from id2: {to_n_after_meta}"
     );
-    let _ = h
+    let id2_inbox = h
         .agent_frame(json!({ "action": "inbox", "wait": 0, "as_agent": id2 }))
         .await;
-
-    // E1/O7: After `"n"` moved to `id2`, R replies to `m1` (sent by `id1`).
-    // The reply must route to `id1` (its inbox), NEVER to `id2`!
-    h.set_caller_parent(5000); // caller = R
-    let r_reply = h
-        .agent_frame(json!({
-            "action": "reply",
-            "message_id": m1_id,
-            "text": "reply-for-id1-only",
-        }))
-        .await;
-    assert_eq!(r_reply["status"], "ok", "{r_reply}");
-    let r_reply_pushed_id = r_reply["reply"]["pushedMessageId"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    h.set_caller_parent(4000); // caller = P
-    let inbox_id2 = h
-        .agent_frame(json!({ "action": "inbox", "wait": 0, "as_agent": id2 }))
-        .await;
-    assert_eq!(
-        inbox_id2["messages"].as_array().unwrap().len(),
-        0,
-        "O7/E1: reply to id1's message must NEVER land in id2's inbox: {inbox_id2}"
-    );
-
-    let inbox_id1 = h
-        .agent_frame(json!({ "action": "inbox", "wait": 0, "as_agent": id1 }))
-        .await;
-    let id1_msgs = inbox_id1["messages"].as_array().unwrap();
-    assert_eq!(
-        id1_msgs.len(),
-        1,
-        "O7/E1: reply to id1's message must land in id1's inbox: {inbox_id1}"
-    );
-    assert!(
-        id1_msgs[0]["body"]
-            .as_str()
-            .unwrap_or("")
-            .contains("reply-for-id1-only"),
-        "O7/E1: inbox body must contain 'reply-for-id1-only': {}",
-        id1_msgs[0]
-    );
-
-    // E1/O7: `id2` attempting to `reply` to `m1` (or `r_reply_pushed_id`) is refused `denied` (`AppError::NotRecipient`),
-    // while `id1` replying succeeds!
-    for target_msg in [&m1_id, &r_reply_pushed_id] {
-        let id2_attempt = h
-            .agent_frame(json!({
-                "action": "reply",
-                "message_id": target_msg,
-                "text": "hijack-by-id2",
-                "as_agent": id2,
-            }))
-            .await;
-        assert_eq!(id2_attempt["status"], "error", "{id2_attempt}");
-        assert_eq!(
-            id2_attempt["error"], "denied",
-            "O7/E1: id2 must be refused 'denied' when replying to id1's thread: {id2_attempt}"
-        );
-    }
-
-    let id1_followup = h
-        .agent_frame(json!({
-            "action": "reply",
-            "message_id": m1_id,
-            "text": "followup-from-id1",
-            "as_agent": id1,
-        }))
-        .await;
-    assert_eq!(
-        id1_followup["status"], "ok",
-        "O7/E1: id1 must be allowed to reply on its own thread: {id1_followup}"
-    );
+    assert_eq!(id2_inbox["status"], "error", "{id2_inbox}");
+    assert_eq!(id2_inbox["error"], "denied", "{id2_inbox}");
 }
 
 // =============================================================================
@@ -1740,7 +1626,7 @@ async fn test_ha9_o11_and_d4_reply_to_child_claude_and_plugin() {
     let p_sock = SocketListener::start("p_inbox").await;
     let r_sock = SocketListener::start("r_inbox").await;
 
-    let p_id = h
+    let _p_id = h
         .register_claude(4000, "claude-p", "parent-p", &p_sock.sock_path)
         .await;
     let r_id = h
@@ -1758,6 +1644,7 @@ async fn test_ha9_o11_and_d4_reply_to_child_claude_and_plugin() {
     }))
     .await;
 
+    // F8: unattested Claude child send & inbox are refused at receiver; authenticated parent send+reply still work.
     let sent_c = h
         .agent_frame(json!({
             "action": "send",
@@ -1766,45 +1653,16 @@ async fn test_ha9_o11_and_d4_reply_to_child_claude_and_plugin() {
             "as_agent": child_id,
         }))
         .await;
-    assert_eq!(sent_c["status"], "ok", "{sent_c}");
-    let msg_c_id = sent_c["message_id"].as_str().unwrap().to_string();
+    assert_eq!(sent_c["status"], "error", "{sent_c}");
+    assert_eq!(sent_c["error"], "denied", "{sent_c}");
 
-    // R replies while Claude child is in a turn -> reaches child's `inbox`
-    h.set_caller_parent(5000);
-    let rep1 = h
-        .agent_frame(json!({
-            "action": "reply",
-            "message_id": msg_c_id,
-            "text": "answer-in-turn",
-        }))
-        .await;
-    assert_eq!(rep1["status"], "ok", "{rep1}");
-    assert_eq!(rep1["reply"]["pushOutcome"], "pushed");
-    assert!(
-        p_sock.received_lines.lock().await.is_empty(),
-        "O11: reply while child is in turn must not hit parent socket"
-    );
-
-    h.set_caller_parent(4000);
     let inbox_c = h
         .agent_frame(json!({ "action": "inbox", "wait": 0, "as_agent": child_id }))
         .await;
-    let msgs_c = inbox_c["messages"].as_array().unwrap();
-    assert_eq!(
-        msgs_c.len(),
-        1,
-        "O11: reply while child in turn must reach child's inbox: {inbox_c}"
-    );
-    assert!(
-        msgs_c[0]["body"]
-            .as_str()
-            .unwrap_or("")
-            .contains("answer-in-turn"),
-        "O11: child inbox body must contain 'answer-in-turn': {}",
-        msgs_c[0]
-    );
+    assert_eq!(inbox_c["status"], "error", "{inbox_c}");
+    assert_eq!(inbox_c["error"], "denied", "{inbox_c}");
 
-    // Stop Claude child's turn; R replies again -> reaches P's socket with `to=<P>/worker agent_id=<id>`
+    // Stop Claude child's turn; parent send + R reply still reach P's socket.
     h.agent_frame(json!({
         "action": "subagent",
         "event": "stop",
@@ -1813,23 +1671,32 @@ async fn test_ha9_o11_and_d4_reply_to_child_claude_and_plugin() {
     .await;
     p_sock.clear().await;
 
+    let sent_p = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": r_id,
+            "text": "question-from-claude-parent",
+        }))
+        .await;
+    assert_eq!(sent_p["status"], "ok", "{sent_p}");
+    let msg_p_id = sent_p["message_id"].as_str().unwrap().to_string();
+
     h.set_caller_parent(5000);
     let rep2 = h
         .agent_frame(json!({
             "action": "reply",
-            "message_id": msg_c_id,
-            "text": "answer-after-stop",
+            "message_id": msg_p_id,
+            "text": "answer-to-parent",
         }))
         .await;
     assert_eq!(rep2["status"], "ok", "{rep2}");
     assert_eq!(rep2["reply"]["pushOutcome"], "pushed");
 
-    let expected_claude_hdr = format!("to={p_id}/worker agent_id={child_id}");
     let lines_p = p_sock.wait_for_lines(1).await;
     assert_eq!(lines_p.len(), 1);
     assert!(
-        lines_p[0].contains(&expected_claude_hdr) && lines_p[0].contains("answer-after-stop"),
-        "O11: reply after SubagentStop must reach P's socket with '{expected_claude_hdr}', got: {}",
+        lines_p[0].contains("answer-to-parent"),
+        "O11: reply to parent must reach P's socket, got: {}",
         lines_p[0]
     );
 
@@ -2301,10 +2168,17 @@ async fn test_xh1_d1_d2_mcp_strips_empty_as_agent_and_unregistered_child_never_a
     );
     assert_eq!(rc_pre, 0, "stderr: {err_pre}");
     let pre_val: Value = serde_json::from_str(out_pre.trim()).unwrap();
-    let stamped_as_agent = pre_val["hookSpecificOutput"]["updatedInput"]["as_agent"]
-        .as_str()
-        .unwrap();
-    assert_eq!(stamped_as_agent, "unregistered_child_1");
+    assert!(
+        pre_val["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "F8: PreToolUse must omit permissionDecision: {pre_val}"
+    );
+    assert!(
+        pre_val["hookSpecificOutput"].get("updatedInput").is_none(),
+        "F8: PreToolUse must omit updatedInput: {pre_val}"
+    );
+    let stamped_as_agent = "unregistered_child_1";
 
     for frame in [
         json!({
@@ -2338,8 +2212,8 @@ async fn test_xh1_d1_d2_mcp_strips_empty_as_agent_and_unregistered_child_never_a
             resp["detail"]
                 .as_str()
                 .unwrap_or("")
-                .contains("subagent 'unregistered_child_1' is not bound under"),
-            "XH1-D2 security: expected unbound subagent error detail, got: {resp}"
+                .contains("unattested Claude child attribution 'as_agent' ('unregistered_child_1') is refused"),
+            "XH1-D2 security: expected unattested Claude child error detail, got: {resp}"
         );
     }
 }

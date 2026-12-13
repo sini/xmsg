@@ -857,6 +857,33 @@ mod tests {
             request.state_root.exists(),
             "uninstall removed retained daemon state"
         );
+        // F8 control: existing user deny/ask rules in ~/.claude/settings.json are untouched and no allow rules are added.
+        let settings_path = home.join(".claude/settings.json");
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings_path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "permissions": {
+                    "deny": ["mcp__xmsg__send"],
+                    "ask": ["mcp__xmsg__reply"]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let report2 = plan(&request, Action::Install).unwrap().apply().unwrap();
+        assert_eq!(report2.status, "applied");
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            after["permissions"]["deny"],
+            serde_json::json!(["mcp__xmsg__send"])
+        );
+        assert_eq!(
+            after["permissions"]["ask"],
+            serde_json::json!(["mcp__xmsg__reply"])
+        );
+        assert!(after["permissions"].get("allow").is_none());
     }
     fn fixture() -> (tempfile::TempDir, Request) {
         let root = tempfile::tempdir().unwrap();

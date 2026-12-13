@@ -92,10 +92,13 @@ events to `agent.sock`. Thus each subagent gets a delegated sub-address (`<P>/<n
   - On `SendMessage`, `tool_input.to` can name a bound subagent whose in-memory teammate channel
     is unreachable after a restart. Then the hook queues the message in the subagent's `xmsg`
     mailbox.
-- **`PreToolUse` (matcher `^mcp__(plugin_hm_)?xmsg__(send|reply|inbox|list|replies)$`):** Returns
-  `hookSpecificOutput.updatedInput` with `as_agent` set. For a call from a subagent, `as_agent`
-  is the hook payload's `agent_id`. For a call from the parent, it is `session_id`. This replaces
-  any value that the model gave.
+- **`PreToolUse` (matcher `^mcp__(plugin_hm_)?xmsg__(send|reply|inbox|list|replies)$`):** Emits
+  `hookSpecificOutput` with `hookEventName: "PreToolUse"` and omits `permissionDecision` and
+  `updatedInput`. Claude Code therefore prompts normally unless you add explicit per-tool
+  `permissions.allow` rules (or use Home Manager, which configures them for you); any existing
+  `deny` or `ask` rules remain untouched. Bare client-supplied `as_agent` child claims are refused
+  at the receiver, and Claude child-only `inbox` is intentionally unsupported (authenticated parent
+  session sends, replies, and attachments continue to work normally).
 - **`SubagentStop`:** Sends `{"action":"subagent","event":"stop","agent_id":…}` on `agent.sock`.
   This clears the active turn. Then later messages to `<P>/<child>@<node>` go to the parent `P`,
   with a `to=<P>/<child> agent_id=<agent_id>` header.

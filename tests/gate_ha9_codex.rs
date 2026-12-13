@@ -729,7 +729,7 @@ async fn c1_xh1_and_metadata_boundary_sidecar_before_server() {
 
     server_task.abort();
 
-    // 4. Control: Claude PreToolUse renderer remains unchanged (XH1).
+    // 4. Control: Claude PreToolUse omits permissionDecision and updatedInput (F8).
     let claude_root_str = run_claude_hook(
         &json!({
             "hook_event_name": "PreToolUse",
@@ -742,10 +742,16 @@ async fn c1_xh1_and_metadata_boundary_sidecar_before_server() {
     .unwrap();
     let claude_root_out: Value = serde_json::from_str(&claude_root_str).unwrap();
     assert!(
-        claude_root_out["hookSpecificOutput"]["updatedInput"]
-            .get("as_agent")
+        claude_root_out["hookSpecificOutput"]
+            .get("permissionDecision")
             .is_none(),
-        "Claude root PreToolUse must strip forged as_agent: {claude_root_out}"
+        "Claude root PreToolUse must omit permissionDecision: {claude_root_out}"
+    );
+    assert!(
+        claude_root_out["hookSpecificOutput"]
+            .get("updatedInput")
+            .is_none(),
+        "Claude root PreToolUse must omit updatedInput: {claude_root_out}"
     );
     let claude_child_str = run_claude_hook(
         &json!({
@@ -759,9 +765,17 @@ async fn c1_xh1_and_metadata_boundary_sidecar_before_server() {
     )
     .unwrap();
     let claude_child_out: Value = serde_json::from_str(&claude_child_str).unwrap();
-    assert_eq!(
-        claude_child_out["hookSpecificOutput"]["updatedInput"]["as_agent"],
-        json!("agent-child-1")
+    assert!(
+        claude_child_out["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "Claude child PreToolUse must omit permissionDecision: {claude_child_out}"
+    );
+    assert!(
+        claude_child_out["hookSpecificOutput"]
+            .get("updatedInput")
+            .is_none(),
+        "Claude child PreToolUse must omit updatedInput: {claude_child_out}"
     );
 }
 

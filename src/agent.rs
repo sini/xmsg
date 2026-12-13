@@ -2644,6 +2644,11 @@ pub fn resolve_as_agent(
         }
         return Ok(parent);
     }
+    if parent.harness == "claude" {
+        return Err(AppError::NotRecipient(format!(
+            "unattested Claude child attribution 'as_agent' ('{agent_id}') is refused; Claude child-only 'inbox' is unsupported"
+        )));
+    }
     let db = state
         .db
         .lock()
@@ -3129,58 +3134,14 @@ pub fn run_claude_hook_with_socket(
 
     match event_name {
         "PreToolUse" => {
-            // E6: PreToolUse does no socket I/O; it only reads stdin and writes stdout.
-            // Deliberate fail-closed identity-check refusals exit 2 to block spoofed `as_agent`.
-            let tool_input = obj
-                .get("tool_input")
-                .and_then(Value::as_object)
-                .ok_or_else(|| {
-                    (
-                        2,
-                        "PreToolUse hook input missing 'tool_input' object".to_string(),
-                    )
-                })?;
-            let agent_id = match obj.get("agent_id") {
-                None | Some(Value::Null) => "",
-                Some(Value::String(s)) => s.trim(),
-                Some(_) => {
-                    return Err((
-                        2,
-                        "'agent_id' in PreToolUse hook input must be a string".to_string(),
-                    ))
+            // F8: parent-only default omits permissionDecision and updatedInput (no rewrite/strip);
+            // receiver-side resolve_as_agent refuses bare Claude child claims.
+            let out = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
                 }
-            };
-            if !agent_id.is_empty() {
-                let mut updated_input = tool_input.clone();
-                updated_input.insert("as_agent".to_string(), Value::String(agent_id.to_string()));
-                let out = serde_json::json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "allow",
-                        "updatedInput": updated_input,
-                    }
-                });
-                Ok(out.to_string())
-            } else if tool_input.contains_key("as_agent") {
-                let mut updated_input = tool_input.clone();
-                updated_input.remove("as_agent");
-                let out = serde_json::json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "allow",
-                        "updatedInput": updated_input,
-                    }
-                });
-                Ok(out.to_string())
-            } else {
-                let out = serde_json::json!({
-                    "hookSpecificOutput": {
-                        "hookEventName": "PreToolUse",
-                        "permissionDecision": "allow",
-                    }
-                });
-                Ok(out.to_string())
-            }
+            });
+            Ok(out.to_string())
         }
         "SubagentStart" => {
             let agent_id = obj

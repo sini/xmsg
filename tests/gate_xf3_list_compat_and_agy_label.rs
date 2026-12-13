@@ -1908,15 +1908,17 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
             let out = child.wait_with_output().unwrap();
             assert_cmd_ok("claude PreToolUse hook", &out);
             let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(
-                parsed["hookSpecificOutput"]["permissionDecision"], "allow",
-                "claude PreToolUse must allow: {parsed}"
+            assert!(
+                parsed["hookSpecificOutput"]
+                    .get("permissionDecision")
+                    .is_none(),
+                "claude PreToolUse must omit permissionDecision: {parsed}"
             );
-            if let Some(updated) = parsed["hookSpecificOutput"].get("updatedInput") {
-                updated.clone()
-            } else {
-                tool_input
-            }
+            assert!(
+                parsed["hookSpecificOutput"].get("updatedInput").is_none(),
+                "claude PreToolUse must omit updatedInput: {parsed}"
+            );
+            tool_input
         };
 
     let agy_pre_tool_use_call_mcp = |conv_id: &str, tool_name: &str, arguments: Value| -> Value {
@@ -2040,7 +2042,7 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
         merged
     };
 
-    let call_mcp_sidecar = |mcp_bin: &str, tool_name: &str, arguments: Value| -> Value {
+    let call_mcp_sidecar_raw = |mcp_bin: &str, tool_name: &str, arguments: Value| -> Value {
         let mut child = spawn::command(mcp_bin)
             .args([
                 "mcp",
@@ -2107,13 +2109,16 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
                     String::from_utf8_lossy(&out.stderr)
                 )
             });
-        let result = &resp_line["result"];
+        resp_line["result"].clone()
+    };
+    let call_mcp_sidecar = |mcp_bin: &str, tool_name: &str, arguments: Value| -> Value {
+        let result = call_mcp_sidecar_raw(mcp_bin, tool_name, arguments.clone());
         assert_eq!(
             result["isError"],
             json!(false),
-            "XC1: {mcp_bin} mcp failed on tool '{tool_name}' with args {arguments}: {resp_line}"
+            "XC1: {mcp_bin} mcp failed on tool '{tool_name}' with args {arguments}: {result}"
         );
-        result.clone()
+        result
     };
 
     let pre_deploy_bin = std::env::var("XMSG_PRE_DEPLOY_BIN")
@@ -2145,8 +2150,7 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
         &in_claude.sock,
     );
 
-    // 1A. Claude root (clean + spoofed `as_agent`) -> drives `9d1f5fa` (`deploy_sidecar`)
-    //     and `9096199` (`pre_ha9_sidecar`).
+    // 1A. Claude root (clean succeeds; spoofed `as_agent` refused at receiver under F8).
     for (label, extra) in [
         ("clean", None),
         ("spoofed", Some(("as_agent", json!("forged-sub")))),
@@ -2164,6 +2168,15 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
         for sidecar in [pre_ha9_sidecar, deploy_sidecar] {
             recorded_frames.lock().unwrap().clear();
             call_mcp_sidecar(sidecar, "list", list_args.clone());
+            if label == "spoofed" {
+                let send_res = call_mcp_sidecar_raw(sidecar, "send", send_args.clone());
+                assert_eq!(
+                    send_res["isError"],
+                    Value::Bool(true),
+                    "F8: spoofed Claude root send must be refused at receiver: {send_res}"
+                );
+                continue;
+            }
             let send_res = call_mcp_sidecar(sidecar, "send", send_args.clone());
             let send_payload: Value =
                 serde_json::from_str(send_res["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -2276,37 +2289,58 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
 
     recorded_frames.lock().unwrap().clear();
     call_mcp_sidecar(deploy_sidecar, "list", sub_list_args);
-    let sub_send_res = call_mcp_sidecar(deploy_sidecar, "send", sub_send_args);
-    let sub_send_payload: Value =
-        serde_json::from_str(sub_send_res["content"][0]["text"].as_str().unwrap()).unwrap();
-    let msg_id_for_claude_sub = sub_send_payload["messageId"]
+    let sub_send_res = call_mcp_sidecar_raw(deploy_sidecar, "send", sub_send_args);
+    assert_eq!(
+        sub_send_res["isError"],
+        Value::Bool(true),
+        "F8: unattested Claude child as_agent must be refused at receiver: {sub_send_res}"
+    );
+    let sub_inbox_res = call_mcp_sidecar_raw(deploy_sidecar, "inbox", sub_inbox_args);
+    assert_eq!(
+        sub_inbox_res["isError"],
+        Value::Bool(true),
+        "F8: Claude child-only inbox must be refused at receiver: {sub_inbox_res}"
+    );
+    let parent_send_args = claude_pre_tool_use(
+        id_claude,
+        None,
+        "send",
+        json!({ "to": "peer-target", "text": "from claude parent" }),
+    );
+    let parent_send_res = call_mcp_sidecar(deploy_sidecar, "send", parent_send_args);
+    let parent_send_payload: Value =
+        serde_json::from_str(parent_send_res["content"][0]["text"].as_str().unwrap()).unwrap();
+    let msg_id_for_claude_sub = parent_send_payload["messageId"]
         .as_str()
-        .or_else(|| sub_send_payload["message_id"].as_str())
+        .or_else(|| parent_send_payload["message_id"].as_str())
         .unwrap()
         .to_string();
     let sub_reply_args = claude_pre_tool_use(
         id_claude,
-        Some(child_claude),
+        None,
         "reply",
-        json!({ "message_id": msg_id_for_claude_sub, "text": "reply from claude sub" }),
+        json!({ "message_id": msg_id_for_claude_sub, "text": "reply from claude parent" }),
     );
     let sub_replies_args = claude_pre_tool_use(
         id_claude,
-        Some(child_claude),
+        None,
         "replies",
         json!({ "message_id": msg_id_for_claude_sub, "wait": 0 }),
     );
     call_mcp_sidecar(deploy_sidecar, "reply", sub_reply_args);
     call_mcp_sidecar(deploy_sidecar, "replies", sub_replies_args);
-    call_mcp_sidecar(deploy_sidecar, "inbox", sub_inbox_args);
 
     for f in recorded_frames.lock().unwrap().iter() {
         let action = f["action"].as_str().unwrap_or("");
-        if action == "send" || action == "reply" || action == "inbox" {
-            assert_eq!(
-                f["as_agent"], child_claude,
-                "XC1: claude subagent frame via {deploy_sidecar} must carry as_agent={child_claude}, got: {f}"
-            );
+        if action == "send" || action == "reply" {
+            if f.get("text").and_then(|v| v.as_str()) == Some("from claude parent")
+                || f.get("text").and_then(|v| v.as_str()) == Some("reply from claude parent")
+            {
+                assert!(
+                    f.get("as_agent").is_none(),
+                    "F8: parent frame via {deploy_sidecar} must not carry as_agent, got: {f}"
+                );
+            }
         }
     }
 
