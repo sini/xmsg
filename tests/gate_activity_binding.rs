@@ -602,15 +602,16 @@ async fn over_cap_claude_hook_records_unverified_hint_without_overwriting_verifi
     let mut hint = None;
     for _ in 0..40 {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        hint = xmsg::activity::unverified_hook_hint(&db, SESSION, std::time::Instant::now());
+        hint =
+            xmsg::activity::internal_unverified_hook_hint(&db, SESSION, std::time::Instant::now());
         if hint.is_some() {
             break;
         }
     }
     assert_eq!(
         hint,
-        Some(xmsg::activity::UNVERIFIED_ACTIVITY_HINT_TEXT),
-        "unambiguous existing registration must receive short-lived unverified hint"
+        Some(xmsg::activity::INTERNAL_UNVERIFIED_ACTIVITY_HINT_TEXT),
+        "unambiguous existing registration must receive short-lived internal-only unverified hint"
     );
     assert!(
         rx.try_recv().is_err(),
@@ -723,13 +724,119 @@ async fn untrusted_or_mismatched_over_cap_hook_counts_drop_without_hint() {
     }
     assert_eq!(xmsg::activity::unverified_hook_drops(&db), 1);
     assert_eq!(
-        xmsg::activity::unverified_hook_hint(&db, SESSION, std::time::Instant::now()),
+        xmsg::activity::internal_unverified_hook_hint(&db, SESSION, std::time::Instant::now()),
         None
     );
     assert_eq!(
-        xmsg::activity::unverified_hook_hint(&db, bogus, std::time::Instant::now()),
+        xmsg::activity::internal_unverified_hook_hint(&db, bogus, std::time::Instant::now()),
         None
     );
     assert!(rx.try_recv().is_err());
+    srv.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_common_path_timing_sanity_check() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let tmp = TempDir::new().unwrap();
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let me = std::process::id();
+    let start = live_start(me);
+    write_claude_session(&sessions, me, &start);
+    let sock_dir = tmp.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = sock_dir.join("agent.sock");
+
+    let (_db_dir, conn) = setup_db();
+    let db = Arc::new(Mutex::new(conn));
+    let agy_config = xmsg::agy::AgyConfig {
+        presence_dir: tmp.path().join("agy-presence"),
+        brain_dir: tmp.path().join("agy-brain"),
+        proc_locks_path: tmp.path().join("agy-locks"),
+        proc_root: PathBuf::from(xmsg::process::LIVE_PROC_ROOT),
+        ..Default::default()
+    };
+    let state = Arc::new(xmsg::http::AppState {
+        sessions_dirs: vec![sessions.clone()],
+        agy_config,
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "hook-timing-sanity-test".into(),
+        max_body: 65536,
+        max_attachment_bytes: 65536,
+        request_counter: std::sync::atomic::AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        reply_ttl: Duration::from_secs(60),
+        idempotency_ttl: Duration::from_secs(60),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        fed_state: None,
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let engine = Arc::new(Mutex::new(ActivityEngine::disabled()));
+    xmsg::activity::register_runtime(&db, xmsg::activity::ActivityRuntime { engine, tx });
+    let my_uid = unsafe { libc::getuid() };
+    let listener = xmsg::agent::bind_agent_listener(&sock, my_uid)
+        .await
+        .unwrap();
+    let srv_state = state.clone();
+    let srv = tokio::spawn(async move {
+        let _ = xmsg::agent::run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+
+    const N: usize = 20;
+    let hook_frame = format!(
+        r#"{{"action":"activity","schema_version":1,"harness":"claude","event":"stop","session":"{SESSION}","background":"none","wake":"none"}}"#
+    );
+    let t0 = std::time::Instant::now();
+    for _ in 0..N {
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        w.write_all(format!("{hook_frame}\n").as_bytes())
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(r).read_line(&mut line).await.unwrap();
+        assert!(line.contains(r#""ok":true"#), "unexpected hook ack: {line}");
+    }
+    let hooks_elapsed = t0.elapsed();
+
+    let rpc_frame = r#"{"action":"list","schema_version":2}"#;
+    let t1 = std::time::Instant::now();
+    for _ in 0..N {
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        w.write_all(format!("{rpc_frame}\n").as_bytes())
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        let mut line = String::new();
+        BufReader::new(r).read_line(&mut line).await.unwrap();
+        assert!(
+            line.contains(r#""status":"ok""#),
+            "unexpected rpc resp: {line}"
+        );
+    }
+    let rpcs_elapsed = t1.elapsed();
+
+    eprintln!(
+        "linux_common_path_timing_sanity: {N}_hooks={hooks_elapsed:?} ({:.3} ms/op), {N}_rpcs={rpcs_elapsed:?} ({:.3} ms/op)",
+        hooks_elapsed.as_secs_f64() * 1000.0 / N as f64,
+        rpcs_elapsed.as_secs_f64() * 1000.0 / N as f64,
+    );
+    assert!(hooks_elapsed < Duration::from_secs(2));
+    assert!(rpcs_elapsed < Duration::from_secs(2));
+    while rx.try_recv().is_ok() {}
     srv.abort();
 }

@@ -816,7 +816,7 @@ pub async fn run_agent_server_with_listener(
             || (peer.is_unmapped() && peer.is_pin_alive())
         {
             ("0".to_string(), false, Vec::new())
-        } else {
+        } else if cfg!(target_os = "linux") {
             match peer.starttime(&state.agy_config.proc_root) {
                 Ok(st) => {
                     let ancestry: Vec<(u32, String)> =
@@ -830,6 +830,17 @@ pub async fn run_agent_server_with_listener(
                     (String::new(), true, Vec::new())
                 }
             }
+        } else {
+            let st = match peer.starttime(&state.agy_config.proc_root) {
+                Ok(st) => st,
+                Err(e) => {
+                    tracing::warn!(
+                        "agent.sock: peer PID {peer_pid} disappeared before starttime read: {e}"
+                    );
+                    continue;
+                }
+            };
+            (st, false, Vec::new())
         };
 
         let state_clone = state.clone();
@@ -964,7 +975,7 @@ pub async fn run_agent_server_with_listener(
                         if act_frame.harness == crate::activity::ActivityHarness::Claude {
                             let proc_root = &state_clone.agy_config.proc_root;
                             let mut walk = crate::process::Ancestry::from_peer(proc_root, &peer);
-                            let step0 = if accept_dead_peer {
+                            let step0 = if cfg!(target_os = "linux") && accept_dead_peer {
                                 None
                             } else if cfg!(target_os = "linux") {
                                 let s0 = accept_ancestry.first().cloned().or_else(|| walk.next());
@@ -974,7 +985,7 @@ pub async fn run_agent_server_with_listener(
                                 tests::run_after_activity_ack_hook();
                                 s0
                             } else {
-                                accept_ancestry.first().cloned().or_else(|| walk.next())
+                                walk.next()
                             };
 
                             let sessions =
@@ -1028,7 +1039,7 @@ pub async fn run_agent_server_with_listener(
                                 if live_claude.len() == 1
                                     && live_claude[0].session_id == act_frame.session
                                 {
-                                    crate::activity::record_unverified_hook_hint(
+                                    crate::activity::record_internal_unverified_hook_hint(
                                         &state_clone.db,
                                         &live_claude[0].session_id,
                                         std::time::Instant::now(),
