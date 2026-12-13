@@ -126,6 +126,7 @@ struct Admission {
     peers: Arc<PeersMap>,
     peer: String,
     config: PeerConfig,
+    requester: Arc<AuthenticatedPeer>,
 }
 
 fn denied() -> AppError {
@@ -151,16 +152,35 @@ fn admit_peer(state: &ExportState, request: &Request) -> Result<Admission, AppEr
         .ok_or_else(denied)?;
     let peers = state.fed.current_peers();
     if !Arc::ptr_eq(&tls.peers, &peers) {
-        return Err(denied());
+        let config = peers
+            .get_authenticated_peer_config(peer)
+            .map_err(|_| denied())?;
+        verify_projection_peer(state, &peers, peer, &config)?;
+        return Err(unavailable());
     }
     let config = tls.config.clone();
     if config.name != peer.name {
         return Err(denied());
     }
+    verify_projection_peer(state, &peers, peer, &config)?;
+    Ok(Admission {
+        peers,
+        peer: peer.name.clone(),
+        config,
+        requester: peer.clone(),
+    })
+}
+
+fn verify_projection_peer(
+    state: &ExportState,
+    peers: &PeersMap,
+    peer: &AuthenticatedPeer,
+    config: &PeerConfig,
+) -> Result<(), AppError> {
     state
         .fed
         .authorize_peer_op(
-            &peers,
+            peers,
             peer,
             crate::pairing::auth::Operation::Observe,
             &crate::pairing::auth::Resource::default(),
@@ -169,12 +189,7 @@ fn admit_peer(state: &ExportState, request: &Request) -> Result<Admission, AppEr
     if !config.allow.iter().any(|right| right == "observe") {
         return Err(denied());
     }
-    crate::fed::check_peer_source(&config, &peer.remote_ip).map_err(|_| denied())?;
-    Ok(Admission {
-        peers,
-        peer: peer.name.clone(),
-        config,
-    })
+    crate::fed::check_peer_source(config, &peer.remote_ip).map_err(|_| denied())
 }
 
 pub(crate) enum ReadBudget {
@@ -230,6 +245,46 @@ fn query_shape(request: &Request) -> Result<(), AppError> {
 fn current(state: &ExportState, admission: &Admission) -> Result<(), AppError> {
     if !Arc::ptr_eq(&state.fed.current_peers(), &admission.peers) {
         return Err(denied());
+    }
+    Ok(())
+}
+
+// Recheck the exact grant behind a projection before handing it to the transport.
+fn current_projection(
+    state: &ExportState,
+    admission: &Admission,
+    scope: &Scope,
+    labels: bool,
+) -> Result<(), AppError> {
+    let peers = state.fed.current_peers();
+    let peer = &admission.requester;
+    let config = peers
+        .get_authenticated_peer_config(peer)
+        .map_err(|_| denied())?;
+    verify_projection_peer(state, &peers, peer, &config)?;
+    let projection = Scope::new(
+        &state.fed.node_name,
+        &admission.peer,
+        config.targets.as_deref(),
+        labels && config.observe_labels,
+    )
+    .map_err(|_| denied())?;
+    if projection.fingerprint() != scope.fingerprint()
+        || (scope.recipient_receipts && !config.observe_transcript)
+    {
+        return Err(denied());
+    }
+    if !Arc::ptr_eq(&peers, &admission.peers)
+        && peer.leaf_authority.mode == crate::fed::AdmissionMode::Ca
+    {
+        let old_roots = admission.peers.discovery_roots(&admission.peer);
+        if old_roots.is_empty() || old_roots != peers.discovery_roots(&admission.peer) {
+            // Only a new TLS handshake can identify the anchor after a trust change.
+            return Err(unavailable());
+        }
+    }
+    if !Arc::ptr_eq(&peers, &state.fed.current_peers()) {
+        return Err(unavailable());
     }
     Ok(())
 }
@@ -944,26 +999,16 @@ async fn harness_transcript_inner(
 struct EventStream {
     state: Arc<ExportState>,
     admission: Admission,
-    requester: Arc<AuthenticatedPeer>,
-    observer: Arc<crate::observe::Observer>,
     scope: Scope,
+    labels: bool,
+    observer: Arc<crate::observe::Observer>,
     deadline: std::time::Instant,
     _slot: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl EventStream {
-    fn current(&self) -> bool {
-        current(&self.state, &self.admission).is_ok()
-            && self
-                .state
-                .fed
-                .authorize_peer_op(
-                    &self.admission.peers,
-                    &self.requester,
-                    crate::pairing::auth::Operation::Observe,
-                    &crate::pairing::auth::Resource::default(),
-                )
-                .is_ok()
+    fn current(&self) -> Result<(), AppError> {
+        current_projection(&self.state, &self.admission, &self.scope, self.labels)
     }
 
     async fn page(
@@ -1029,11 +1074,6 @@ async fn event_stream(
     request: Request,
 ) -> Result<Response, AppError> {
     use crate::observe_event_stream::{Frame, FRAME_BYTES};
-    let requester = request
-        .extensions()
-        .get::<Arc<AuthenticatedPeer>>()
-        .cloned()
-        .ok_or_else(denied)?;
     let admission = admit(&state, &request)?;
     query_shape(&request)?;
     let Query(query) =
@@ -1056,9 +1096,9 @@ async fn event_stream(
     let stream = Arc::new(EventStream {
         state,
         admission,
-        requester,
         observer,
         scope,
+        labels: query.labels,
         deadline: std::time::Instant::now() + Duration::from_secs(300),
         _slot: slot,
     });
@@ -1071,7 +1111,10 @@ async fn event_stream(
             if !first && !draining {
                 let _ = tokio::time::timeout(Duration::from_secs(5), commits.changed()).await;
             }
-            if !stream.current() {
+            if let Err(error) = stream.current() {
+                if !matches!(error, AppError::Denied(_)) {
+                    return None;
+                }
                 let denied = Ok::<_, std::convert::Infallible>(b"{\"type\":\"denied\"}\n".to_vec());
                 return Some((
                     denied,
@@ -1119,7 +1162,11 @@ async fn event_stream(
             };
             #[cfg(any(test, feature = "test-hooks"))]
             stream.state.controls.before_emit.pause().await;
-            let ended = !stream.current();
+            let ended = match stream.current() {
+                Ok(()) => false,
+                Err(AppError::Denied(_)) => true,
+                Err(_) => return None,
+            };
             let mut bytes = serde_json::to_vec(&if ended { Frame::Denied } else { frame }).ok()?;
             bytes.push(b'\n');
             if bytes.len() > FRAME_BYTES {
@@ -1181,6 +1228,8 @@ async fn events_inner(state: Arc<ExportState>, request: Request) -> Result<Respo
     let observer = crate::observe::for_db(&state.fed.db).ok_or_else(unavailable)?;
     #[cfg(any(test, feature = "test-hooks"))]
     let controls = state.controls.clone();
+    let release_scope = scope.clone();
+    let labels = query.labels;
     let page = tokio::task::spawn_blocking(move || {
         #[cfg(any(test, feature = "test-hooks"))]
         let _completion = test_hooks::Completion(controls.clone());
@@ -1201,7 +1250,7 @@ async fn events_inner(state: Arc<ExportState>, request: Request) -> Result<Respo
     let response = Json(page).into_response();
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.before_emit.pause().await;
-    current(&state, &admission)?;
+    current_projection(&state, &admission, &release_scope, labels)?;
     Ok(response)
 }
 
@@ -1895,39 +1944,24 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
     let reader = state.fed.clone();
     #[cfg(any(test, feature = "test-hooks"))]
     let controls = state.controls.clone();
+    let release_scope = scope.clone();
+    let labels = query.labels;
     let page = tokio::task::spawn_blocking(move || {
         #[cfg(any(test, feature = "test-hooks"))]
         let _completion = test_hooks::Completion(controls.clone());
         let _slot = slot;
         #[cfg(any(test, feature = "test-hooks"))]
         controls.before_io.pause_blocking();
-        let (records, observed_at, snap_activity) = if let Some(inventory) = inventory {
-            let mut records = inventory.records.clone();
-            let mut activity = inventory.activity;
-            activity.complete &= !inventory.partial;
-            if crate::storage::now_epoch_secs().saturating_sub(inventory.observed_at)
-                >= crate::observe_snapshot::INVENTORY_FRESHNESS.as_secs() as i64
-            {
-                for record in &mut records {
-                    record.activity = None;
-                }
-                activity.complete = false;
-            }
-            (records, inventory.observed_at, activity)
-        } else {
-            let (records, _) = crate::observe_snapshot::collect(&reader);
-            (
-                records,
-                crate::storage::now_epoch_secs(),
-                crate::activity::runtime_snapshot_activity(&reader.db),
-            )
-        };
+        if let Some(inventory) = inventory {
+            return inventory.project(&scope).map_err(|_| unavailable());
+        }
+        let (records, partial) = crate::observe_snapshot::collect(&reader);
         crate::observe_export::project_snapshot_with_activity(
             &scope,
             records,
-            observed_at,
-            true,
-            snap_activity,
+            crate::storage::now_epoch_secs(),
+            partial,
+            crate::activity::runtime_snapshot_activity(&reader.db),
         )
         .map_err(|_| unavailable())
     })
@@ -1940,7 +1974,7 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
         .into_response();
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.before_emit.pause().await;
-    current(&state, &admission)?;
+    current_projection(&state, &admission, &release_scope, labels)?;
     Ok(response)
 }
 

@@ -2630,6 +2630,20 @@ async fn leaf_read(
     controls.before_read.pause().await;
     leaf_current(&fs, &admission, control)?;
     let read = control.read;
+    let inventory = if read == Kind::Snapshot {
+        match crate::observe::for_db(&fs.db) {
+            Some(observer) => Some(
+                observer
+                    .inventory(&fs)
+                    .read()
+                    .await
+                    .ok_or(Failure::Unreachable)?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
     let hub_identity = control.hub.clone();
     let source = fs.clone();
     let leaf_admission = admission.clone();
@@ -2680,6 +2694,14 @@ async fn leaf_read(
                 .map_err(|_| Failure::Invalid)
             }
             Kind::Snapshot => {
+                if let Some(inventory) = inventory {
+                    return serde_json::to_vec(
+                        &inventory
+                            .project(&scope)
+                            .map_err(|_| Failure::Unreachable)?,
+                    )
+                    .map_err(|_| Failure::Invalid);
+                }
                 let (records, partial) = crate::observe_snapshot::collect(&source);
                 serde_json::to_vec(
                     &crate::observe_export::project_snapshot_with_activity(

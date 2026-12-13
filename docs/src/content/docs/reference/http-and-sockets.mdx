@@ -430,14 +430,19 @@ relays keep paced event polling. After an explicit unsupported response, a
 direct node stays on paced polling for at least one inventory interval. The
 collector probes streaming again only after accepting a fresh authenticated
 snapshot that advertises support.
-A denied stream masks the source until it can be revalidated.
+A peer reload that preserves the same verified observation grant keeps the
+stream and retained history. When the source needs a new handshake, the
+collector reconnects from its last committed cursor. A definitive denial
+masks the source and clears its stored projection.
 
-<Status id="mc.shared-inventory-reconciliation" />. Direct exporters share
-inventory reconciliation across snapshot requests.
+<Status id="mc.shared-inventory-reconciliation" />. Exporters with an
+inventory scanner share reconciliation across snapshot requests.
 Registry and activity changes can wake the scanner without writing journal
 events. A bounded periodic scan covers missed signals and file-backed
-changes. A partial catalog does not establish endpoint removals, and a
-snapshot whose activity coverage is incomplete cannot establish freshness.
+changes. A partial catalog can update rows it saw. Previously observed rows
+in the same source and scope stay visible as stale until a complete catalog
+can establish whether they were removed. A snapshot with incomplete activity
+coverage cannot establish freshness.
 The collector still requests snapshots independently of event replay.
 
 The planned conversation history response sets `end_of_available_history` at

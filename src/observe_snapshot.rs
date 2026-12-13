@@ -309,6 +309,32 @@ pub(crate) struct InventoryPage {
     pub revision: u64,
 }
 
+impl InventoryPage {
+    pub(crate) fn project(
+        &self,
+        scope: &crate::observe_export::Scope,
+    ) -> Result<crate::observe_export::ExportSnapshot, crate::observe_export::Error> {
+        let mut records = self.records.clone();
+        let mut activity = self.activity;
+        let stale = crate::storage::now_epoch_secs().saturating_sub(self.observed_at)
+            >= INVENTORY_FRESHNESS.as_secs() as i64;
+        let partial = self.partial || stale;
+        activity.complete &= !partial;
+        if stale {
+            for record in &mut records {
+                record.activity = None;
+            }
+        }
+        crate::observe_export::project_snapshot_with_activity(
+            scope,
+            records,
+            self.observed_at,
+            partial,
+            activity,
+        )
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Inventory(tokio::sync::watch::Receiver<Option<std::sync::Arc<InventoryPage>>>);
 
