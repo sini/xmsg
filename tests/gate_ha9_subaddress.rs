@@ -647,7 +647,8 @@ fn test_claude_hook_non_blocking_exits_for_all_installed_events() {
         )
     };
 
-    // 1. Missing --db-path / endpoint_resolution failure must never block any installed event.
+    // 1a. After a state move (missing --db-path / endpoint_resolution failure), must never block
+    //     any installed event and emits a concise stderr diagnostic.
     let db_args = ["--db-path", "/tmp/xmsg-nonexistent-db-dir/xmsg.db"];
     for payload in [
         json!({
@@ -663,11 +664,71 @@ fn test_claude_hook_non_blocking_exits_for_all_installed_events() {
         json!({"hook_event_name": "StopFailure", "session_id": "sess-1"}),
         json!({"hook_event_name": "UserPromptSubmit", "session_id": "sess-1"}),
     ] {
-        let (rc, out, _err) = run_with_args(&db_args, &payload.to_string());
+        let (rc, out, err) = run_with_args(&db_args, &payload.to_string());
         assert_eq!(
             rc, 0,
-            "missing socket/endpoint must degrade harmlessly for {}: rc={rc}, out={out}",
+            "moved state / missing endpoint must degrade harmlessly for {}: rc={rc}, out={out}",
             payload["hook_event_name"]
+        );
+        assert!(
+            err.contains("endpoint_resolution"),
+            "expected concise endpoint_resolution stderr for {}: {err:?}",
+            payload["hook_event_name"]
+        );
+    }
+
+    // 1b. During the legacy-state migration guard (legacy $HOME/.xmsg/agent.sock still listening
+    //     while --db-path points at a migrated state dir), must never block any installed event.
+    let mig_tmp = tempfile::tempdir().unwrap();
+    let legacy_dir = mig_tmp.path().join(".xmsg");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let _legacy_listener =
+        std::os::unix::net::UnixListener::bind(legacy_dir.join("agent.sock")).unwrap();
+    let new_db = mig_tmp.path().join("migrated").join("xmsg.db");
+    let new_db_str = new_db.to_str().unwrap().to_owned();
+    for payload in [
+        json!({
+            "hook_event_name": "PreToolUse",
+            "agent_id": "0123456789abcdef0",
+            "tool_name": "mcp__xmsg__send",
+            "tool_input": {"to": "recip", "text": "secret-body"}
+        }),
+        json!({"hook_event_name": "UserPromptSubmit", "session_id": "sess-1"}),
+        json!({"hook_event_name": "Stop", "session_id": "sess-1"}),
+        json!({"hook_event_name": "StopFailure", "session_id": "sess-1"}),
+        json!({"hook_event_name": "SubagentStart", "agent_id": "sub-1"}),
+        json!({"hook_event_name": "SubagentStop", "agent_id": "sub-1"}),
+        json!({"hook_event_name": "PostToolUse", "tool_name": "Agent", "tool_response": {}}),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_xmsg"))
+            .args(["register", "claude", "--hook", "--db-path", &new_db_str])
+            .env("HOME", mig_tmp.path())
+            .env("XDG_RUNTIME_DIR", mig_tmp.path().join("rt"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        let rc = out.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            rc, 0,
+            "legacy-state migration guard must not block {}: rc={rc}, stderr={stderr}",
+            payload["hook_event_name"]
+        );
+        assert!(
+            stderr.contains("endpoint_resolution"),
+            "expected concise endpoint_resolution stderr during migration guard: {stderr:?}"
         );
     }
 
