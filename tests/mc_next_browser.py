@@ -264,6 +264,7 @@ class Fixture:
         self.send_attribution = False
         self.send_scope = "1" * 32
         self.send_lookup_admitted = False
+        self.send_lookup_denied = False
         self.send_mode = "admit"
         self.send_requests = set()
         self.transcript_events = None
@@ -661,7 +662,10 @@ class Fixture:
             else:
                 ws_send_text(conn, json.dumps({**receipt, "outcome": "admitted"}))
         elif t == "lookup":
-            if self.send_lookup_admitted and msg["request_id"] in self.send_requests:
+            if self.send_lookup_denied and msg["request_id"] in self.send_requests:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                                               "code": "not_found_or_denied", "fatal": False}))
+            elif self.send_lookup_admitted and msg["request_id"] in self.send_requests:
                 rid = msg["request_id"]
                 ws_send_text(conn, json.dumps({"v": 1, "type": "receipt", "re": msg["id"], "request_id": rid,
                     "receipt_id": "receipt_" + rid, "at": NOW_MS + 500, "lookup": True,
@@ -2690,6 +2694,24 @@ def cell_send_drop_unknown(run):
         context.close()
 
 
+def cell_send_lookup_denied(run):
+    run.fx.send_mode = "hold"
+    run.fx.send_lookup_denied = True
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        text = "Synthetic send with an unavailable receipt"
+        type_draft(page, text)
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "unknown")
+        rid = frames_of(run.fx, "prepare")[-1]["request_id"]
+        assert [f["request_id"] for f in frames_of(run.fx, "lookup")] == [rid]
+        assert len(frames_of(run.fx, "commit")) == 1
+        expect(page.locator("[data-draft]")).to_have_value(text)
+        expect(page.locator("[data-send]")).to_be_disabled()
+    finally:
+        context.close()
+
+
 def cell_send_draft_survives(run):
     """After a confirmed send, a new draft survives heartbeats, a host and session switch, and the back button."""
     context, page = open_lead(run)
@@ -3607,6 +3629,7 @@ CELLS = {
     "send-refused": cell_send_refused,
     "send-refused-keeps-draft": cell_send_refused_keeps_draft,
     "send-drop-unknown": cell_send_drop_unknown,
+    "send-lookup-denied": cell_send_lookup_denied,
     "send-draft-survives": cell_send_draft_survives,
     "send-no-capability": cell_send_no_capability,
     "send-unavailable": cell_send_unavailable,
