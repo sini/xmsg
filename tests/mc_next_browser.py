@@ -3392,7 +3392,6 @@ MUTANTS = [
     ("older-retry-discards-rows", "transcript-tail-retry", "client.ts",
      "page: retryableHarnessPageError(msg.code) ? h.page : undefined", "page: undefined"),
     ('live-history-uses-tail-offset', 'transcript-live-history', 'app.tsx', 'offset: live.rows[0].offset', 'offset: live.checkpoint.offset'),
-    ('timeline-unanchored-prepend', 'merged-pages', 'app.tsx', 'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(null);'),
     ('tail-drop-scroll-anchor', 'transcript-tail-anchor', 'app.tsx', 'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(null);'),
     ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> {legacyTranscriptNotice}</span>', 'null'),
     ('live-only-revoke', 'transcript-live-revoked', 'client.ts', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          this.loseAuthority(msg.code);\n          return;', 'if (msg.type === "error" && AUTHORITY_CODES.has(msg.code)) {\n          ws.close(1000, "transcript revoked");\n          return;'),
