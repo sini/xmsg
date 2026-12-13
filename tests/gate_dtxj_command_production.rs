@@ -3248,7 +3248,7 @@ async fn s11_agy_destination_binding_and_queue_incarnation_fence() {
         xmsg::http::http_request_unix_within(
             &sock_ok,
             "POST",
-            "/v1/messages",
+            "/v1/messages/bound",
             Some(&payload1),
             Duration::from_secs(10),
         )
@@ -3285,7 +3285,7 @@ async fn s11_agy_destination_binding_and_queue_incarnation_fence() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT COUNT(*) FROM agy_pending_messages WHERE delivered_at IS NULL",
+            "SELECT COUNT(*) FROM agy_bound_pending_messages WHERE delivered_at IS NULL",
             [],
             |r| r.get(0),
         )
@@ -3303,7 +3303,7 @@ async fn s11_agy_destination_binding_and_queue_incarnation_fence() {
         xmsg::http::http_request_unix_within(
             &sock_stale,
             "POST",
-            "/v1/messages",
+            "/v1/messages/bound",
             Some(&payload_stale),
             Duration::from_secs(10),
         )
@@ -3318,7 +3318,7 @@ async fn s11_agy_destination_binding_and_queue_incarnation_fence() {
         .lock()
         .unwrap()
         .query_row(
-            "SELECT COUNT(*) FROM agy_pending_messages WHERE delivered_at IS NULL",
+            "SELECT COUNT(*) FROM agy_bound_pending_messages WHERE delivered_at IS NULL",
             [],
             |r| r.get(0),
         )
@@ -3327,24 +3327,52 @@ async fn s11_agy_destination_binding_and_queue_incarnation_fence() {
     let log_after_stale = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(!log_after_stale.contains("must not reach owner2"));
 
-    // 3. Pending queue cross-incarnation guard: a queued row pinned to inc1 must not flush to inc2.
+    // 3. Separate storage across rollback + draining path fence:
+    // - Ordinary `agy_pending_messages` rows are preserved across `init_db` and readable by
+    //   `fetch_undelivered_agy_messages`.
+    // - Bound deferred rows live in `agy_bound_pending_messages`, so an old/ordinary reader
+    //   (`fetch_undelivered_agy_messages`) cannot see or drain them.
+    // - Draining `flush_agy_queue` refuses to deliver a bound row pinned to `inc1` (or stale epoch)
+    //   to `owner2` (`inc2`), with zero deliveries to `owner2`.
     {
         let conn = db.lock().unwrap();
         xmsg::storage::insert_agy_message(
             &conn,
             &xmsg::storage::AgyPendingMessage {
-                id: "agy-pending-inc1".to_owned(),
+                id: "agy-ordinary-pre".to_owned(),
                 session_id: conv_id.to_owned(),
                 created_at: xmsg::storage::now_epoch_secs(),
-                from_name: "mission-control".to_owned(),
-                bytes: 19,
-                text: "stale queued payload".to_owned(),
-                envelope: "stale queued payload".to_owned(),
+                from_name: "peer".to_owned(),
+                bytes: 16,
+                text: "ordinary pending".to_owned(),
+                envelope: "ordinary pending".to_owned(),
                 delivered_at: None,
-                expected_incarnation: Some(inc1),
             },
         )
         .unwrap();
+        xmsg::storage::insert_agy_bound_message(
+            &conn,
+            &xmsg::storage::AgyBoundPendingMessage {
+                id: "agy-bound-inc1".to_owned(),
+                session_id: conv_id.to_owned(),
+                created_at: xmsg::storage::now_epoch_secs(),
+                from_name: "mission-control".to_owned(),
+                bytes: 20,
+                text: "stale queued payload".to_owned(),
+                envelope: "stale queued payload".to_owned(),
+                delivered_at: None,
+                expected_state_epoch: EPOCH.to_owned(),
+                expected_incarnation: inc1,
+            },
+        )
+        .unwrap();
+        let ordinary = xmsg::storage::fetch_undelivered_agy_messages(&conn, &[conv_id]).unwrap();
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].id, "agy-ordinary-pre");
+        assert!(
+            !ordinary.iter().any(|m| m.id == "agy-bound-inc1"),
+            "ordinary agy reader must never see bound pending rows"
+        );
     }
     xmsg::agy::flush_agy_queue(
         &agy_config,
@@ -3357,15 +3385,19 @@ async fn s11_agy_destination_binding_and_queue_incarnation_fence() {
     .await;
     let log_after_flush = fs::read_to_string(&log_file).unwrap_or_default();
     assert!(
+        log_after_flush.contains("ordinary pending"),
+        "ordinary pending row must still be delivered: {log_after_flush}"
+    );
+    assert!(
         !log_after_flush.contains("stale queued payload"),
-        "pending agy message bound to inc1 must never deliver to inc2"
+        "pending bound agy message pinned to inc1 must never deliver to inc2"
     );
 
     server.abort();
 }
 
-/// S12: Old-daemon fail-closed cells: a pre-binding HTTP daemon rejecting unknown `target_binding`
-/// (`400 Bad Request`) refuses with `"denied"`.
+/// S12: Old-daemon fail-closed cell: a pre-binding HTTP daemon rejecting `POST /v1/messages/bound`
+/// with `404 Not Found` refuses with `"denied"` and never falls back to `/v1/messages`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s12_old_daemon_target_binding_fails_closed() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3383,7 +3415,7 @@ async fn s12_old_daemon_target_binding_fails_closed() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(prepared["type"], "prepared");
 
-    // Replace the daemon's http.sock with a mock pre-binding daemon returning 400 unknown field.
+    // Replace the daemon's http.sock with a mock pre-binding daemon returning 404 on /v1/messages/bound.
     let sock_path = send.daemon.http_sock.clone();
     let _ = send.daemon.child.kill();
     let _ = send.daemon.child.wait();
@@ -3395,14 +3427,14 @@ async fn s12_old_daemon_target_binding_fails_closed() {
         let n = stream.read(&mut buf).await.unwrap();
         let req = String::from_utf8_lossy(&buf[..n]);
         assert!(
+            req.starts_with("POST /v1/messages/bound "),
+            "collector must target /v1/messages/bound: {req}"
+        );
+        assert!(
             req.contains("\"target_binding\""),
             "collector must send target_binding to destination: {req}"
         );
-        let body = r#"{"error":"bad_request","detail":"unknown field `target_binding`"}"#;
-        let resp = format!(
-            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
+        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         stream.write_all(resp.as_bytes()).await.unwrap();
     });
 

@@ -727,7 +727,6 @@ pub fn take_queued_for(
                             message.from_name, message.id, message.body
                         ),
                         delivered_at: None,
-                        expected_incarnation: None,
                     };
                     if !storage::insert_pi_message(conn, &pi_msg)
                         .map_err(|e| AppError::Internal(e.to_string()))?
