@@ -2235,6 +2235,7 @@ async fn local_leaf_reads_captured_body_without_network() {
     let db_path = dir.path().join("xmsg.db");
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     conn.execute_batch(crate::message_body::SCHEMA).unwrap();
+    conn.execute_batch(crate::recipient_body::SCHEMA).unwrap();
     crate::message_body::install(&conn, Some(2_592_000)).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
