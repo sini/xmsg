@@ -470,7 +470,7 @@ agent endpoint override. The standalone [Claude adapter](/reference/claude-insta
 pins these commands to the selected installation without invoking Claude. If the endpoint cannot be resolved from the selected database path, it prints `xmsg register claude error: endpoint_resolution` and exits with status 2.
 For `Stop`, `StopFailure` and `UserPromptSubmit`, the hook waits up to 500 ms for the daemon's
 `{"ok":true}` reply to its `activity` frame (see [`agent.sock` frames](/reference/http-and-sockets/#agentsock-frames)).
-The `xmsg activity hook` helper waits for the same reply within its 100 ms deadline.
+The `xmsg activity hook` helper waits for the same reply within its 150 ms deadline (50 ms ack cap plus 100 ms margin); the daemon replies as soon as caller-identity pinning and any ancestry walk complete.
 
 ```rust file=<rootDir>/src/main.rs#L255-L313
 ```

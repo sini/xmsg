@@ -298,6 +298,11 @@ In this first version you can:
   draft. A session that was replaced, or that your sign-in can no longer see, is not reopened. Kept
   positions belong to one sign-in: when someone else signs in on the same browser, they are deleted
   before anything opens.
+- **Resolve participant names before masking.** Message rows and conversation lists resolve each
+  participant address in order: live endpoint label, retained descriptor label (kept across endpoint
+  removal while the node remains visible), service name for service addresses (such as
+  `xmsg-gateway`), and short `<8-char id>…@<node>` with the full address in its tooltip.
+  **outside your grant** appears only when the projection explicitly marks that node masked.
 - **Read history and live messages apart.** Retained messages to and from the session are readable
   as soon as you open it. They sit under a **History at this address** divider, read-only, because
   the server does not say which generation of the session they belong to. They include those of a
@@ -330,8 +335,9 @@ In this first version you can:
   messages, so their conversation says **No xmsg messages with this session yet**, and the page opens
   on the transcript instead. The transcript is read-only, a page at a time, with the same read and grant
   as the current view's transcript. It is available for registered Codex, Claude and agy sessions on a
-  host Mission Control can reach. <Status id="mc.harness-transcript-tail" />. The paged view opens at the newest
-  recorded entries and scrolls to the bottom. Scroll up or choose **Load
+  host Mission Control can reach. <Status id="mc.harness-transcript-tail" /> <Status id="mc.harness-live-history" />. The paged view opens at the newest
+  recorded entries and scrolls to the bottom, and live Codex streams load earlier history pages
+  without moving your place. Scroll up or choose **Load
   earlier** to see older entries without moving your place. The view labels
   nodes that still page oldest-first.
 - **See status.** The session's status line says when Mission Control lost contact with its node.
