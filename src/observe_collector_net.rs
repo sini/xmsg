@@ -1135,6 +1135,7 @@ impl Client {
                             status: crate::observe_texts::TextStatus::Unavailable,
                             body: None,
                             reply: None,
+                            endpoints: None,
                         });
                     } else {
                         let body = crate::message_body::read_local_message_body(
@@ -1149,6 +1150,7 @@ impl Client {
                             status: crate::observe_texts::TextStatus::Ok,
                             body,
                             reply: None,
+                            endpoints: None,
                         });
                     }
                 }
