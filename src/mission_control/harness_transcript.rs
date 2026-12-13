@@ -23,7 +23,7 @@ pub(super) fn entitled(record: &Record, node: &str) -> bool {
                     if node.is_empty() || node == allowed)
                 })
         }
-        _ => false,
+        Grants::Machine { .. } | Grants::Delegated { .. } | Grants::Community => false,
     }
 }
 
@@ -37,7 +37,7 @@ fn entitled_session(record: &Record, node: &str, session: &str) -> bool {
                 scope.iter().any(|scope| matches!(scope,
                 Scope::Session { node: allowed, endpoint: target } if allowed == node && target == &endpoint))
             }
-            _ => false,
+            Grants::Machine { .. } | Grants::Delegated { .. } | Grants::Community => false,
         }
 }
 
