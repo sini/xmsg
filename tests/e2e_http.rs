@@ -627,7 +627,6 @@ async fn test_e2e_post_message_pi_queue_full_503() {
                 text: "fill".to_string(),
                 envelope: "env".to_string(),
                 delivered_at: None,
-                expected_incarnation: None,
             };
             xmsg::storage::insert_pi_message(&db, &msg).unwrap();
         }
