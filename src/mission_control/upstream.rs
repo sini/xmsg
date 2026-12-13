@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -179,6 +179,8 @@ pub(crate) struct ReadHub {
     pub(crate) text_cache: super::text_batch::TextCache,
     #[cfg(test)]
     snapshot_hold: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    history_lock_probe: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 struct ReadState {
@@ -201,6 +203,8 @@ impl ReadHub {
             text_cache: super::text_batch::TextCache::new(),
             #[cfg(test)]
             snapshot_hold: Mutex::new(None),
+            #[cfg(test)]
+            history_lock_probe: Mutex::new(None),
             state: Mutex::new(ReadState {
                 hub: Hub::new(ReplayLimits {
                     events: limits.replay_events,
@@ -428,7 +432,7 @@ impl ReadHub {
         scope: &super::authority::Scope,
         before: Option<&str>,
         limit: usize,
-        masked: &(dyn Fn(&str) -> bool + Sync),
+        masked: &HashSet<String>,
     ) -> Result<HistoryPageOutput, super::request::Code> {
         use super::authority::Scope;
         use super::request::Code;
@@ -443,7 +447,7 @@ impl ReadHub {
             viewer: false,
             scope,
             grants,
-            masked,
+            masked: &|node| masked.contains(node),
             activity: false,
         };
         let parsed_before = match before {
@@ -459,6 +463,13 @@ impl ReadHub {
         };
         let allowed_nodes = {
             let state = self.state.lock().map_err(|_| Code::Internal)?;
+            #[cfg(test)]
+            {
+                let probe = self.history_lock_probe.lock().unwrap().take();
+                if let Some(probe) = probe {
+                    probe();
+                }
+            }
             let nodes = state.hub.nodes_ref();
             if let Scope::Node { node } | Scope::Session { node, .. } = scope {
                 let Some(nv) = nodes.get(node) else {
@@ -466,7 +477,7 @@ impl ReadHub {
                 };
                 if nv.status == Status::RemovedRetained
                     || nv.history_hidden
-                    || masked(node)
+                    || masked.contains(node)
                     || !proj.node_allowed(node)
                 {
                     return Err(Code::NotFoundOrDenied);
@@ -476,7 +487,7 @@ impl ReadHub {
             for (name, nv) in nodes {
                 if nv.status != Status::RemovedRetained
                     && !nv.history_hidden
-                    && !masked(name)
+                    && !masked.contains(name)
                     && proj.node_allowed(name)
                 {
                     allowed.insert(name.clone());
@@ -618,7 +629,7 @@ impl ReadHub {
         node: &str,
         message_id: &str,
         after: Option<i64>,
-        masked: &(dyn Fn(&str) -> bool + Sync),
+        masked: &HashSet<String>,
     ) -> Result<crate::observe_export::ExportRepliesResponse, super::request::Code> {
         self.transcript_fetcher_for(grants, node, masked)?
             .fetch_replies(node, message_id, after)
@@ -632,7 +643,7 @@ impl ReadHub {
         message_id: &str,
         after: Option<i64>,
         private_counterparty: super::public_projection::PrivateCounterparty,
-        masked: &(dyn Fn(&str) -> bool + Sync),
+        masked: &HashSet<String>,
     ) -> Result<crate::observe_export::PublicRepliesResponse, super::request::Code> {
         use super::request::Code;
         let has_public = self
@@ -641,7 +652,7 @@ impl ReadHub {
             .nodes
             .iter()
             .any(|s| s.node == node && s.endpoints.iter().any(|e| e.verdict.is_public()));
-        if masked(node) || !has_public {
+        if masked.contains(node) || !has_public {
             return Err(Code::NotFoundOrDenied);
         }
         let fetcher = self
@@ -678,7 +689,7 @@ impl ReadHub {
         grants: &[super::authority::Scope],
         node: &str,
         message_id: &str,
-        masked: &(dyn Fn(&str) -> bool + Sync),
+        masked: &HashSet<String>,
     ) -> Result<crate::message_body::ExportMessageBodyResponse, super::request::Code> {
         self.transcript_fetcher_for(grants, node, masked)?
             .fetch_message_body(node, message_id)
@@ -690,7 +701,7 @@ impl ReadHub {
         &self,
         grants: &[super::authority::Scope],
         node: &str,
-        masked: &(dyn Fn(&str) -> bool + Sync),
+        masked: &HashSet<String>,
     ) -> Result<std::sync::Arc<dyn TranscriptFetcher>, super::request::Code> {
         use super::request::Code;
         let scope = super::authority::Scope::Node {
@@ -700,7 +711,7 @@ impl ReadHub {
             viewer: false,
             scope: &scope,
             grants,
-            masked,
+            masked: &|node| masked.contains(node),
             activity: false,
         };
         {
@@ -710,7 +721,7 @@ impl ReadHub {
             };
             if nv.status == Status::RemovedRetained
                 || nv.history_hidden
-                || masked(node)
+                || masked.contains(node)
                 || !proj.node_allowed(node)
             {
                 return Err(Code::NotFoundOrDenied);
@@ -1262,5 +1273,181 @@ mod tests {
             ..projection
         });
         assert!(attention.attention.unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_and_live_release_finish_without_reverse_authority_locking() {
+        use super::super::authority::{Authority, AuthorityConfig, Scope};
+        use super::super::protocol::NodeStatus as WireStatus;
+        use std::{
+            net::{TcpListener, TcpStream},
+            process::Command,
+            sync::{Arc, Barrier},
+        };
+
+        const PROBE: &str = "XMSG_READ_LOCK_PROBE";
+        const MARKER: &str = "XMSG_READ_LOCK_MARKER";
+        if let Some(mode) = std::env::var_os(PROBE) {
+            use std::os::unix::fs::PermissionsExt;
+            let directory = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            let authority = Authority::open(
+                directory.path(),
+                AuthorityConfig {
+                    allowlist: vec!["owner@example.test".into()],
+                    nodes: vec!["here".into()],
+                    ..AuthorityConfig::default()
+                },
+            )
+            .unwrap();
+            let owner = authority
+                .login(
+                    "owner@example.test",
+                    "https://issuer.example.test",
+                    "owner",
+                    None,
+                )
+                .unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _runtime = runtime.enter();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (socket, _) = listener.accept().unwrap();
+            let live = Arc::new(
+                authority
+                    .register(
+                        &owner.record,
+                        Instant::now() + Duration::from_secs(30),
+                        socket,
+                    )
+                    .unwrap(),
+            );
+            let hub = Arc::new(ReadHub::new(&super::super::limits::ReadLimits::default()).unwrap());
+            hub.seed_nodes_for_test(
+                (0..200)
+                    .map(|i| Node {
+                        node: format!("worker-{i}.fixture"),
+                        status: Status::Healthy,
+                        delivery: Delivery::Live,
+                        last_success_at: Some(1000),
+                        last_source_at: Some(1000),
+                        via_hub: None,
+                        history_hidden: false,
+                        last_activity_at: None,
+                        activity_authority: None,
+                        endpoints: vec![],
+                        endpoints_truncated: false,
+                        exchanges: vec![],
+                        source_gaps: vec![],
+                    })
+                    .collect(),
+            );
+            let hub_locked = Arc::new(Barrier::new(2));
+            let authority_locked = Arc::new(Barrier::new(2));
+            let marker = std::env::var_os(MARKER).unwrap();
+            *hub.history_lock_probe.lock().unwrap() = Some(Box::new({
+                let hub_locked = hub_locked.clone();
+                let authority_locked = authority_locked.clone();
+                let authority = authority.clone();
+                move || {
+                    hub_locked.wait();
+                    authority_locked.wait();
+                    std::fs::write(&marker, b"both locks held").unwrap();
+                    if mode == "reverse" {
+                        let _ = authority.masked_nodes().unwrap();
+                    }
+                }
+            }));
+            std::thread::scope(|scope| {
+                let history = scope.spawn(|| {
+                    for _ in 0..64 {
+                        let masked = authority.masked_nodes().unwrap();
+                        hub.history_page(&[Scope::Fleet], &Scope::Fleet, None, 1, &masked)
+                            .unwrap();
+                    }
+                });
+                let writer = scope.spawn(|| {
+                    hub_locked.wait();
+                    let sequence = Sequenced {
+                        seq: 1,
+                        at: 1000,
+                        delta: Delta::NodeStatus(WireStatus {
+                            node: "here".into(),
+                            status: Status::Healthy,
+                            delivery: Delivery::Live,
+                            last_success_at: Some(1000),
+                            last_source_at: Some(1000),
+                            via_hub: None,
+                            history_hidden: false,
+                        }),
+                    };
+                    for i in 0..64 {
+                        live.authorize_payload(
+                            ["here"],
+                            || {
+                                if i == 0 {
+                                    authority_locked.wait();
+                                }
+                                hub.current(&sequence)
+                            },
+                            || (),
+                        )
+                        .unwrap();
+                    }
+                });
+                history.join().unwrap();
+                writer.join().unwrap();
+            });
+            authority.set_node_masked("here", true).unwrap();
+            assert!(live
+                .authorize_send(Some("here"), || panic!("masked release"))
+                .is_err());
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let this_test = "mission_control::upstream::tests::history_and_live_release_finish_without_reverse_authority_locking";
+        for mode in ["normal", "reverse"] {
+            let marker = directory.path().join(mode);
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", this_test])
+                .env(PROBE, mode)
+                .env(MARKER, &marker)
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut both_locked = None;
+            loop {
+                if marker.exists() && both_locked.is_none() {
+                    both_locked = Some(Instant::now());
+                }
+                if let Some(status) = child.try_wait().unwrap() {
+                    assert!(
+                        status.success() && mode == "normal" && both_locked.is_some(),
+                        "{mode} probe exited: {status}"
+                    );
+                    break;
+                }
+                if mode == "reverse"
+                    && both_locked.is_some_and(|at| at.elapsed() >= Duration::from_millis(250))
+                {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!(
+                        "{mode} lock-order probe did not complete or reach the arranged lock order"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
     }
 }

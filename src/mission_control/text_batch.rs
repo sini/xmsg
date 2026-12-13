@@ -363,7 +363,10 @@ pub(super) async fn run(
     }
     let mut reads = Vec::new();
     for (node, items) in origins {
-        match hub.transcript_fetcher_for(super::transport::grants(&record), &node, &masked) {
+        let fetcher = mask.as_ref().map_err(|_| Code::Internal).and_then(|mask| {
+            hub.transcript_fetcher_for(super::transport::grants(&record), &node, mask)
+        });
+        match fetcher {
             Ok(fetcher) => reads.push(read_origin(fetcher, node, items)),
             Err(code) => now.extend(items.into_iter().map(|item| (item, Err(code)))),
         }

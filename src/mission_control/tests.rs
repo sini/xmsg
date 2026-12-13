@@ -2420,7 +2420,7 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
             &authority::Scope::Node { node: "n2".into() },
             None,
             10,
-            &|_| false,
+            &std::collections::HashSet::new(),
         )
         .unwrap_err();
     assert_eq!(removed_err, request::Code::NotFoundOrDenied);
@@ -2432,7 +2432,7 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
             &authority::Scope::Node { node: "n1".into() },
             None,
             2,
-            &|_| false,
+            &std::collections::HashSet::new(),
         )
         .unwrap();
     assert!(page1.truncated);
@@ -2450,7 +2450,7 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
             &authority::Scope::Fleet,
             page1.before.as_deref(),
             2,
-            &|_| false,
+            &std::collections::HashSet::new(),
         )
         .unwrap();
     assert!(!page2.truncated);
