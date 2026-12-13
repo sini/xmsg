@@ -80,7 +80,6 @@ fn test_pi_pending_messages_fifo_and_ack() {
         text: "hello 1".to_string(),
         envelope: "env 1".to_string(),
         delivered_at: None,
-        expected_incarnation: None,
     };
 
     let msg2 = PiPendingMessage {
@@ -92,7 +91,6 @@ fn test_pi_pending_messages_fifo_and_ack() {
         text: "hello 2".to_string(),
         envelope: "env 2".to_string(),
         delivered_at: None,
-        expected_incarnation: None,
     };
 
     insert_pi_message(&conn, &msg1).unwrap();
@@ -136,7 +134,6 @@ fn test_pi_pending_messages_session_isolation() {
         text: "for a".to_string(),
         envelope: "env a".to_string(),
         delivered_at: None,
-        expected_incarnation: None,
     };
 
     let msg_b = PiPendingMessage {
@@ -148,7 +145,6 @@ fn test_pi_pending_messages_session_isolation() {
         text: "for b".to_string(),
         envelope: "env b".to_string(),
         delivered_at: None,
-        expected_incarnation: None,
     };
 
     insert_pi_message(&conn, &msg_a).unwrap();
@@ -179,7 +175,6 @@ fn test_pi_queue_ttl_purge() {
         text: "old".to_string(),
         envelope: "old".to_string(),
         delivered_at: None,
-        expected_incarnation: None,
     };
 
     let fresh_msg = PiPendingMessage {
@@ -191,7 +186,6 @@ fn test_pi_queue_ttl_purge() {
         text: "fresh".to_string(),
         envelope: "fresh".to_string(),
         delivered_at: None,
-        expected_incarnation: None,
     };
 
     insert_pi_message(&conn, &old_msg).unwrap();

@@ -2768,7 +2768,6 @@ async fn c15_delivery_races_unknown_state_and_batch_limits() {
                 text: body.to_string(),
                 envelope: format!("[xmsg] {body}"),
                 delivered_at: None,
-                expected_incarnation: None,
             };
         storage::insert_message(
             &db,
@@ -2920,7 +2919,6 @@ async fn c15_delivery_races_unknown_state_and_batch_limits() {
                 text: "dropped reply".to_string(),
                 envelope: "[xmsg] dropped reply".to_string(),
                 delivered_at: None,
-                expected_incarnation: None,
             },
         )
         .unwrap();
@@ -3003,7 +3001,6 @@ async fn c15_delivery_races_unknown_state_and_batch_limits() {
                 text: "FRESH_OK".to_string(),
                 envelope: "[xmsg] FRESH_OK".to_string(),
                 delivered_at: None,
-                expected_incarnation: None,
             },
         )
         .unwrap();

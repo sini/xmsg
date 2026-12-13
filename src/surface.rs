@@ -1386,9 +1386,9 @@ fn verify_target_binding_with_db(
             Ok(())
         }
         ("agy", ResolvedTarget::Agy(session)) => {
-            let live =
-                crate::agy::live_owner_incarnation(local.agy_config, local.agy_store, session);
-            if live != Some(binding.incarnation) {
+            let snap =
+                crate::agy::select_agy_owner_snapshot(local.agy_config, local.agy_store, session);
+            if !snap.is_alive || snap.incarnation != Some(binding.incarnation) {
                 return Err(AppError::TargetChanged(
                     "agy owner incarnation changed".into(),
                 ));
@@ -1792,7 +1792,6 @@ async fn deliver_impl(
                         envelope: subagent_envelope(),
                         text: body_with_header,
                         delivered_at: None,
-                        expected_incarnation: None,
                     };
                     let inserted = {
                         let db = local.db.lock().map_err(db_err)?;
@@ -1828,7 +1827,6 @@ async fn deliver_impl(
                         envelope: subagent_envelope(),
                         text: body_with_header,
                         delivered_at: None,
-                        expected_incarnation: None,
                     };
                     let inserted = {
                         let db = local.db.lock().map_err(db_err)?;
@@ -1857,6 +1855,64 @@ async fn deliver_impl(
             }
         }
         ResolvedTarget::Agy(session) => {
+            if let Some(binding) = target_binding {
+                let snap = crate::agy::select_agy_owner_snapshot(
+                    local.agy_config,
+                    local.agy_store,
+                    session,
+                );
+                if !snap.is_alive || snap.incarnation != Some(binding.incarnation) {
+                    return Err(AppError::TargetChanged(
+                        "agy owner incarnation changed".into(),
+                    ));
+                }
+                if snap.creds.as_ref().is_some_and(|c| !c.is_stale) {
+                    let res = crate::agy::deliver_agy_with_binding(
+                        local.agy_config,
+                        local.agy_store,
+                        session,
+                        from_name,
+                        origin.machine_ref().as_deref(),
+                        message_id,
+                        body,
+                        Some(binding.incarnation),
+                    )
+                    .await
+                    .map(|_| ());
+                    match res {
+                        Ok(_) => {
+                            return Ok((
+                                session.session_id.clone(),
+                                "agy".to_string(),
+                                "delivered",
+                            ));
+                        }
+                        Err(AppError::CredentialsStale(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                let agy_msg = storage::AgyBoundPendingMessage {
+                    id: message_id.to_string(),
+                    session_id: session.session_id.clone(),
+                    created_at: storage::now_epoch_secs(),
+                    from_name: from_name.to_string(),
+                    bytes: body.len(),
+                    text: body.to_string(),
+                    envelope: match in_reply_to {
+                        Some(_) => envelope_text(),
+                        None => format!(
+                            "[xmsg] from={from_name}{ref_part} message_id={message_id} sent={sent} — reply with the xmsg reply tool (tools: send, reply, list, replies){attachment_summary}\n\n{body}"
+                        ),
+                    },
+                    delivered_at: None,
+                    expected_state_epoch: binding.state_epoch.clone(),
+                    expected_incarnation: binding.incarnation,
+                };
+                let db = local.db.lock().map_err(db_err)?;
+                verify_target_binding_with_db(&db, local, target, binding)?;
+                storage::insert_agy_bound_message(&db, &agy_msg).map_err(db_err)?;
+                return Ok((session.session_id.clone(), "agy".to_string(), "queued"));
+            }
             if agy_has_creds(local.agy_store, session) {
                 let res = crate::agy::deliver_agy_envelope(
                     local.agy_config,
@@ -1883,7 +1939,6 @@ async fn deliver_impl(
                 text: body.to_string(),
                 envelope: envelope_text(),
                 delivered_at: None,
-                expected_incarnation: target_binding.map(|b| b.incarnation),
             };
             let db = local.db.lock().map_err(db_err)?;
             storage::insert_agy_message(&db, &agy_msg).map_err(db_err)?;
@@ -1902,7 +1957,6 @@ async fn deliver_impl(
                 text: body.to_string(),
                 envelope: envelope_text(),
                 delivered_at: None,
-                expected_incarnation: None,
             };
             {
                 let db = local.db.lock().map_err(db_err)?;
@@ -1945,7 +1999,6 @@ async fn deliver_impl(
                 text: body.to_string(),
                 envelope: envelope_text(),
                 delivered_at: None,
-                expected_incarnation: None,
             };
             {
                 let db = local.db.lock().map_err(db_err)?;
@@ -1980,7 +2033,6 @@ async fn deliver_impl(
                 text: body.to_string(),
                 envelope: envelope_text(),
                 delivered_at: None,
-                expected_incarnation: None,
             };
             {
                 let db = local.db.lock().map_err(db_err)?;
@@ -2353,7 +2405,6 @@ pub(crate) async fn push_reply_presented(
                         text: text.to_string(),
                         envelope,
                         delivered_at: None,
-                        expected_incarnation: None,
                     };
                     match local.db.lock() {
                         Ok(db) if storage::insert_agy_message(&db, &agy_msg).is_ok() => {
@@ -2385,7 +2436,6 @@ pub(crate) async fn push_reply_presented(
                 text: text.to_string(),
                 envelope,
                 delivered_at: None,
-                expected_incarnation: None,
             };
             let inserted = match local.db.lock() {
                 Ok(db) => storage::enqueue_codex_root_message(
@@ -2445,7 +2495,6 @@ pub(crate) async fn push_reply_presented(
                         text: text.to_string(),
                         envelope,
                         delivered_at: None,
-                        expected_incarnation: None,
                     };
                     let inserted = match local.db.lock() {
                         Ok(db) => storage::insert_pi_message(&db, &pi_msg).unwrap_or(false),
@@ -2483,7 +2532,6 @@ pub(crate) async fn push_reply_presented(
                             text: text.to_string(),
                             envelope,
                             delivered_at: None,
-                            expected_incarnation: None,
                         };
                         let inserted = match local.db.lock() {
                             Ok(db) => storage::insert_pi_message(&db, &pi_msg).unwrap_or(false),
@@ -4192,7 +4240,6 @@ pub(crate) async fn stage_codex_reply(
             text: text.to_string(),
             envelope,
             delivered_at: None,
-            expected_incarnation: None,
         };
         let (mut record, held_for_parked) = {
             let db = local.db.lock().map_err(db_err)?;
