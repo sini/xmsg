@@ -1022,6 +1022,10 @@ and rechecks current authorization before submitting the launch.
 Identical winning grants use the earliest expiry. Conflicting winning grants
 refuse login. The audit log shows which grants matched.
 
+The collector needs a valid wall clock to admit credentials and create
+connection leases. A lease already issued continues to use its monotonic
+deadline.
+
 Any executor effect authorized through Mission Control runs with the executor
 authority of the collector's host user. The collector records the verified
 Mission Control actor and the selected grant for that effect.

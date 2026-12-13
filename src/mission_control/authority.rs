@@ -423,10 +423,31 @@ pub(crate) struct Refresh {
     pub checked_at: i64,
 }
 
-fn now() -> i64 {
+#[cfg(test)]
+thread_local! {
+    static TEST_WALL_CLOCK: std::cell::Cell<Option<SystemTime>> = const { std::cell::Cell::new(None) };
+}
+
+fn wall_sample() -> SystemTime {
+    #[cfg(test)]
+    if let Some(time) = TEST_WALL_CLOCK.with(std::cell::Cell::get) {
+        return time;
+    }
     SystemTime::now()
+}
+
+fn checked_wall_time() -> Result<Duration> {
+    let since_epoch = wall_sample()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |value| value.as_secs().min(i64::MAX as u64) as i64)
+        .map_err(|_| AuthorityError::Denied)?;
+    if !(1..=i64::MAX as u64).contains(&since_epoch.as_secs()) {
+        return Err(AuthorityError::Denied);
+    }
+    Ok(since_epoch)
+}
+
+fn now() -> i64 {
+    checked_wall_time().map_or(0, |value| value.as_secs() as i64)
 }
 
 fn bounded(value: &str, max: usize) -> bool {
@@ -740,14 +761,19 @@ impl State {
     }
 
     pub(super) fn command_record(&self, id: &str) -> Result<Record> {
+        self.command_record_with_time(id).map(|(record, _)| record)
+    }
+
+    pub(super) fn command_record_with_time(&self, id: &str) -> Result<(Record, i64)> {
         let record = &self.records.get(id).ok_or(AuthorityError::Denied)?.record;
+        let at = now();
         if matches!(record.class, Class::Viewer | Class::Community)
-            || !fresh(record, now())
-            || !self.record_entitled(record, now())?
+            || !fresh(record, at)
+            || !self.record_entitled(record, at)?
         {
             return Err(AuthorityError::Denied);
         }
-        Ok(record.clone())
+        Ok((record.clone(), at))
     }
 
     pub(super) fn audit_community_read(
@@ -775,10 +801,11 @@ impl State {
 
     pub(super) fn community_record(&self, id: &str) -> Result<Record> {
         let record = &self.records.get(id).ok_or(AuthorityError::Denied)?.record;
+        let at = now();
         if record.class != Class::Community
             || record.grants != Grants::Community
-            || !fresh(record, now())
-            || !self.record_entitled(record, now())?
+            || !fresh(record, at)
+            || !self.record_entitled(record, at)?
         {
             return Err(AuthorityError::Denied);
         }
@@ -1105,6 +1132,9 @@ fn issue(
     at: i64,
     new: NewRecord,
 ) -> Result<(Issued, [u8; 32])> {
+    if at <= 0 {
+        return Err(AuthorityError::Denied);
+    }
     let attributed = matches!(new.class, Class::Machine | Class::Delegated);
     let record = Record {
         record_id: opaque()?,
@@ -2120,7 +2150,7 @@ enum RevokeOwner<'a> {
 }
 
 fn fresh(record: &Record, at: i64) -> bool {
-    !record.revoked && at < record.idle_expires_at && at < record.absolute_expires_at
+    at > 0 && !record.revoked && at < record.idle_expires_at && at < record.absolute_expires_at
 }
 
 fn save_refresh(tx: &Transaction<'_>, owner: &str, ciphertext: &[u8], at: i64) -> Result<()> {
@@ -2298,13 +2328,12 @@ impl Authority {
             .records
             .get(&record.record_id)
             .ok_or(AuthorityError::Denied)?;
-        let wall_since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| AuthorityError::Denied)?;
+        let wall_since_epoch = checked_wall_time()?;
+        let wall_at = wall_since_epoch.as_secs() as i64;
         let monotonic = Instant::now();
         if record.policy_generation != state.record_generation(&current.record)
-            || !fresh(&current.record, wall_since_epoch.as_secs() as i64)
-            || !state.record_entitled(&current.record, wall_since_epoch.as_secs() as i64)?
+            || !fresh(&current.record, wall_at)
+            || !state.record_entitled(&current.record, wall_at)?
             || lease <= monotonic
         {
             return Err(AuthorityError::Denied);
@@ -2325,7 +2354,6 @@ impl Authority {
                 wall_expiry = wall_expiry.min(parent.record.absolute_expires_at);
             }
         }
-        let wall_at = wall_since_epoch.as_secs() as i64;
         match current.record.class {
             Class::Browser | Class::Native
                 if state.general_grant(&current.record.record_id)?.is_none() =>
@@ -2711,6 +2739,58 @@ mod tests {
             .unwrap()
             .iter()
             .any(|row| row.action == "login_refused"));
+    }
+
+    #[tokio::test]
+    async fn invalid_wall_time_denies_admission_and_new_leases() {
+        struct RestoreClock;
+        impl Drop for RestoreClock {
+            fn drop(&mut self) {
+                TEST_WALL_CLOCK.with(|clock| clock.set(None));
+            }
+        }
+
+        let directory = state_dir();
+        let authority = Authority::open(directory.path(), configured()).unwrap();
+        let expired = authority
+            .login_at(EMAIL, ISSUER, "subject", None, 1)
+            .unwrap();
+        let healthy = authority.login(EMAIL, ISSUER, "subject", None).unwrap();
+        assert!(authority.admit(&expired.handle, Carrier::Cookie).is_err());
+        let (writer, _reader) = stalled_socket();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let live = authority
+            .register(&healthy.record, deadline, writer.try_clone().unwrap())
+            .unwrap();
+
+        TEST_WALL_CLOCK.with(|clock| clock.set(Some(UNIX_EPOCH - Duration::from_secs(1))));
+        let restore = RestoreClock;
+        assert!(
+            matches!(
+                authority.admit(&expired.handle, Carrier::Cookie),
+                Err(AuthorityError::Denied)
+            ),
+            "invalid time resurrected an expired credential"
+        );
+        assert!(authority
+            .locked()
+            .unwrap()
+            .command_record(&healthy.record.record_id)
+            .is_err());
+        assert!(authority.login(EMAIL, ISSUER, "subject", None).is_err());
+        assert!(authority
+            .register(&healthy.record, deadline, writer)
+            .is_err());
+        assert_eq!(live.authorize_send(Some("here"), || 1).unwrap(), 1);
+
+        drop(restore);
+        assert!(authority.admit(&healthy.handle, Carrier::Cookie).is_ok());
+        assert!(authority
+            .locked()
+            .unwrap()
+            .command_record(&healthy.record.record_id)
+            .is_ok());
+        assert_eq!(live.authorize_send(Some("here"), || 2).unwrap(), 2);
     }
 
     #[test]
