@@ -2605,6 +2605,7 @@ async fn test_leaf_reply_oracle_2_idempotent_redelivered_or_retried_reply() {
         thread_id: sent.message_id.clone(),
         created_at: xmsg::storage::now_epoch_secs(),
         forwarded: None,
+        target_binding: None,
     };
     xmsg::fed::queue_leaf_mailbox_reply(
         &hub.fed_state,
@@ -2829,6 +2830,7 @@ async fn test_leaf_reply_oracle_4_targets_ceiling_applies_to_queued_replies() {
         thread_id: "01M72555555555555555555500".to_string(),
         created_at: xmsg::storage::now_epoch_secs(),
         forwarded: None,
+        target_binding: None,
     };
     let disallowed_res = xmsg::fed::queue_leaf_mailbox_reply(
         &hub.fed_state,
@@ -2864,6 +2866,7 @@ async fn test_leaf_reply_oracle_4_targets_ceiling_applies_to_queued_replies() {
         thread_id: "01M72555555555555555555500".to_string(),
         created_at: xmsg::storage::now_epoch_secs(),
         forwarded: None,
+        target_binding: None,
     };
     let allowed_res = xmsg::fed::queue_leaf_mailbox_reply(
         &hub.fed_state,

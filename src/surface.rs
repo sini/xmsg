@@ -1309,7 +1309,105 @@ pub async fn deliver(
     body: &str,
     origin: Origin,
 ) -> Result<(String, String, &'static str), AppError> {
-    deliver_until(local, target, from_name, message_id, body, origin, None).await
+    deliver_until(
+        local, target, from_name, message_id, body, origin, None, None,
+    )
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetBinding {
+    pub harness: String,
+    pub state_epoch: String,
+    pub incarnation: u64,
+}
+
+impl TargetBinding {
+    pub fn validate(&self) -> Result<(), AppError> {
+        if !matches!(self.harness.as_str(), "codex" | "agy") {
+            return Err(AppError::BadRequest(format!(
+                "invalid target_binding.harness '{}'",
+                self.harness
+            )));
+        }
+        if self.state_epoch.is_empty() || self.incarnation == 0 {
+            return Err(AppError::BadRequest(
+                "invalid target_binding state_epoch or incarnation".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn verify_target_binding_with_db(
+    db: &rusqlite::Connection,
+    local: &Local<'_>,
+    target: &ResolvedTarget,
+    binding: &TargetBinding,
+) -> Result<(), AppError> {
+    use rusqlite::OptionalExtension;
+    let epoch: Option<String> = db
+        .query_row(
+            "SELECT state_epoch FROM session_activity_meta WHERE singleton = 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if epoch.as_deref() != Some(binding.state_epoch.as_str()) {
+        return Err(AppError::TargetChanged(
+            "activity state_epoch changed".into(),
+        ));
+    }
+    match (binding.harness.as_str(), target) {
+        ("codex", ResolvedTarget::Codex(root_snap, _)) => {
+            if root_snap.generation.max(1) != binding.incarnation {
+                return Err(AppError::TargetChanged(
+                    "codex root generation changed".into(),
+                ));
+            }
+            let row: Option<(i64, i64, i64)> = db
+                .query_row(
+                    "SELECT active, revoked, generation FROM codex_roots WHERE root_id = ?1",
+                    rusqlite::params![root_snap.root_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some((active, revoked, gen)) = row else {
+                return Err(AppError::TargetChanged("codex root missing".into()));
+            };
+            if active == 0 || revoked != 0 || gen.max(1) as u64 != binding.incarnation {
+                return Err(AppError::TargetChanged(
+                    "codex root parked or replaced".into(),
+                ));
+            }
+            Ok(())
+        }
+        ("agy", ResolvedTarget::Agy(session)) => {
+            let live =
+                crate::agy::live_owner_incarnation(local.agy_config, local.agy_store, session);
+            if live != Some(binding.incarnation) {
+                return Err(AppError::TargetChanged(
+                    "agy owner incarnation changed".into(),
+                ));
+            }
+            Ok(())
+        }
+        _ => Err(AppError::TargetChanged(
+            "target harness or live incarnation mismatch".into(),
+        )),
+    }
+}
+
+fn verify_target_binding(
+    local: &Local<'_>,
+    target: &ResolvedTarget,
+    binding: &TargetBinding,
+) -> Result<(), AppError> {
+    let db = local.db.lock().map_err(db_err)?;
+    verify_target_binding_with_db(&db, local, target, binding)
 }
 
 pub(crate) async fn deliver_until(
@@ -1320,6 +1418,7 @@ pub(crate) async fn deliver_until(
     body: &str,
     origin: Origin,
     expires_at: Option<i64>,
+    target_binding: Option<&TargetBinding>,
 ) -> Result<(String, String, &'static str), AppError> {
     deliver_impl(
         local,
@@ -1329,6 +1428,7 @@ pub(crate) async fn deliver_until(
         body,
         origin,
         (None, expires_at, true, false),
+        target_binding,
         || false,
     )
     .await
@@ -1377,6 +1477,7 @@ pub(crate) async fn deliver_with_in_reply_to_until(
         body,
         origin,
         (in_reply_to, expires_at, false, false),
+        None,
         || false,
     )
     .await
@@ -1398,6 +1499,7 @@ pub(crate) async fn deliver_awaited_notice(
         body,
         Origin::anonymous("xmsg", node),
         (Some(message_id), None, false, true),
+        None,
         || false,
     )
     .await
@@ -1412,6 +1514,7 @@ pub(crate) async fn deliver_federated_until(
     body: &str,
     origin: Origin,
     expires_at: Option<i64>,
+    target_binding: Option<&TargetBinding>,
     check_owner: impl FnOnce() -> bool,
 ) -> Result<(String, String, &'static str), AppError> {
     deliver_impl(
@@ -1422,6 +1525,7 @@ pub(crate) async fn deliver_federated_until(
         body,
         origin,
         (None, expires_at, true, false),
+        target_binding,
         check_owner,
     )
     .await
@@ -1441,11 +1545,16 @@ async fn deliver_impl(
         bool,
         bool,
     ),
+    target_binding: Option<&TargetBinding>,
     check_owner: impl FnOnce() -> bool,
 ) -> Result<(String, String, &'static str), AppError> {
     crate::fed::check_origin(&origin)?;
     crate::fed::validate_no_control_chars("from_name", from_name)?;
     crate::fed::validate_no_control_chars("message_id", message_id)?;
+    if let Some(binding) = target_binding {
+        binding.validate()?;
+        verify_target_binding(local, target, binding)?;
+    }
     let ref_part = match origin.machine_ref() {
         Some(r) => format!(" ref={r}"),
         None => String::new(),
@@ -1608,6 +1717,7 @@ async fn deliver_impl(
                         text: body_with_header,
                         envelope: subagent_envelope(),
                         delivered_at: None,
+                        expected_incarnation: None,
                     };
                     let inserted = {
                         let db = local.db.lock().map_err(db_err)?;
@@ -1643,6 +1753,7 @@ async fn deliver_impl(
                         text: body_with_header,
                         envelope: subagent_envelope(),
                         delivered_at: None,
+                        expected_incarnation: None,
                     };
                     let inserted = {
                         let db = local.db.lock().map_err(db_err)?;
@@ -1718,6 +1829,7 @@ async fn deliver_impl(
                     ),
                 },
                 delivered_at: None,
+                expected_incarnation: target_binding.map(|b| b.incarnation),
             };
             let db = local.db.lock().map_err(db_err)?;
             storage::insert_agy_message(&db, &agy_msg).map_err(db_err)?;
@@ -1736,6 +1848,7 @@ async fn deliver_impl(
                 text: body.to_string(),
                 envelope: envelope_text(),
                 delivered_at: None,
+                expected_incarnation: None,
             };
             {
                 let db = local.db.lock().map_err(db_err)?;
@@ -1778,9 +1891,13 @@ async fn deliver_impl(
                 text: body.to_string(),
                 envelope: envelope_text(),
                 delivered_at: None,
+                expected_incarnation: None,
             };
             {
                 let db = local.db.lock().map_err(db_err)?;
+                if let Some(binding) = target_binding {
+                    verify_target_binding_with_db(&db, local, target, binding)?;
+                }
                 if !storage::enqueue_codex_root_message(
                     &db,
                     &root_snap.root_id,
@@ -1809,6 +1926,7 @@ async fn deliver_impl(
                 text: body.to_string(),
                 envelope: envelope_text(),
                 delivered_at: None,
+                expected_incarnation: None,
             };
             {
                 let db = local.db.lock().map_err(db_err)?;
@@ -2146,6 +2264,7 @@ pub async fn push_reply_with_error(
                         text: text.to_string(),
                         envelope,
                         delivered_at: None,
+                        expected_incarnation: None,
                     };
                     match local.db.lock() {
                         Ok(db) if storage::insert_agy_message(&db, &agy_msg).is_ok() => {
@@ -2177,6 +2296,7 @@ pub async fn push_reply_with_error(
                 text: text.to_string(),
                 envelope,
                 delivered_at: None,
+                expected_incarnation: None,
             };
             let inserted = match local.db.lock() {
                 Ok(db) => storage::enqueue_codex_root_message(
@@ -2236,6 +2356,7 @@ pub async fn push_reply_with_error(
                         text: text.to_string(),
                         envelope,
                         delivered_at: None,
+                        expected_incarnation: None,
                     };
                     let inserted = match local.db.lock() {
                         Ok(db) => storage::insert_pi_message(&db, &pi_msg).unwrap_or(false),
@@ -2273,6 +2394,7 @@ pub async fn push_reply_with_error(
                             text: text.to_string(),
                             envelope,
                             delivered_at: None,
+                            expected_incarnation: None,
                         };
                         let inserted = match local.db.lock() {
                             Ok(db) => storage::insert_pi_message(&db, &pi_msg).unwrap_or(false),
@@ -2817,17 +2939,45 @@ pub(crate) async fn send_owner_attested(
     .await
 }
 
+pub(crate) async fn send_with_target_binding(
+    state: &Arc<AppState>,
+    sender: &Sender,
+    to: &str,
+    text: &str,
+    idempotency_key: Option<&str>,
+    binding: TargetBinding,
+) -> Result<SendResult, AppError> {
+    send_impl(
+        state,
+        sender,
+        to,
+        text,
+        idempotency_key,
+        &[],
+        SendMode::TargetBound(binding),
+    )
+    .await
+}
+
 enum SendMode {
     Ordinary { awaits_reply: bool },
     Service(Option<i64>),
     OwnerAttested(crate::owner_attested_send::Author),
+    TargetBound(TargetBinding),
 }
 
 impl SendMode {
     fn expires_at(&self) -> Option<i64> {
         match self {
-            Self::Ordinary { .. } | Self::OwnerAttested(_) => None,
+            Self::Ordinary { .. } | Self::OwnerAttested(_) | Self::TargetBound(_) => None,
             Self::Service(expires_at) => *expires_at,
+        }
+    }
+
+    fn target_binding(&self) -> Option<&TargetBinding> {
+        match self {
+            Self::TargetBound(binding) => Some(binding),
+            _ => None,
         }
     }
 }
@@ -2940,7 +3090,8 @@ async fn send_impl(
         SendMode::Ordinary {
             awaits_reply: false,
         }
-        | SendMode::OwnerAttested(_) => digest,
+        | SendMode::OwnerAttested(_)
+        | SendMode::TargetBound(_) => digest,
         SendMode::Ordinary { awaits_reply: true } => Some(format!(
             "awaits-reply:{}",
             digest.as_deref().unwrap_or_default()
@@ -3251,6 +3402,9 @@ async fn deliver_send(
                 } else {
                     crate::http::resolve_target_session(state, target_ref).await?
                 };
+                if let Some(binding) = mode.target_binding() {
+                    verify_target_binding(&state.local(), &target, binding)?;
+                }
                 {
                     let db = state.db.lock().map_err(db_err)?;
                     let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
@@ -3279,6 +3433,7 @@ async fn deliver_send(
                     text,
                     sender.origin(&state.node_name),
                     expires_at,
+                    mode.target_binding(),
                 )
                 .await?;
                 run_post_deliver_pause(&state.node_name, &message_id).await;
@@ -3348,6 +3503,8 @@ async fn deliver_send(
             let envelope = crate::fed::FedEnvelope {
                 v: if service_only {
                     crate::fed::SERVICE_ONLY_WIRE_VERSION
+                } else if mode.target_binding().is_some() {
+                    crate::fed::TARGET_BOUND_WIRE_VERSION
                 } else {
                     crate::fed::WIRE_VERSION
                 },
@@ -3360,6 +3517,7 @@ async fn deliver_send(
                 created_at: now,
                 forwarded: None,
                 attachments: refs.to_vec(),
+                target_binding: mode.target_binding().cloned(),
             };
             let wire_peer = peers.canonical_name(&peer_key).unwrap_or(&peer_key);
             let mark = match &mode {
@@ -3918,6 +4076,7 @@ pub(crate) async fn stage_codex_reply(
             text: text.to_string(),
             envelope,
             delivered_at: None,
+            expected_incarnation: None,
         };
         let (mut record, held_for_parked) = {
             let db = local.db.lock().map_err(db_err)?;
@@ -4334,6 +4493,7 @@ async fn deliver_reply(
                             created_at: storage::now_epoch_secs(),
                             forwarded: None,
                             attachments: refs.clone(),
+                            target_binding: None,
                         };
                         crate::fed::queue_leaf_mailbox_reply_in(
                             fed_state,

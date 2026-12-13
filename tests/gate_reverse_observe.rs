@@ -2761,6 +2761,7 @@ async fn refusal_budget_survives_worker_restart_and_full_lane_keeps_controls_pro
             created_at: xmsg::storage::now_epoch_secs(),
             forwarded: None,
             attachments: vec![],
+            target_binding: None,
         },
         &format!("source@{}", f.hub.node),
     )

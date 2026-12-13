@@ -39,6 +39,9 @@ pub enum AppError {
     #[error("not live here: {0}")]
     NotLive(String),
 
+    #[error("target changed: {0}")]
+    TargetChanged(String),
+
     /// A reclaim token was presented for an instance ID that is currently live on another
     /// connection (HA8).
     #[error("live elsewhere: {0}")]
@@ -124,6 +127,7 @@ impl AppError {
             AppError::Ambiguous(_) => (StatusCode::CONFLICT, "ambiguous"),
             AppError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             AppError::NotLive(_) => (StatusCode::CONFLICT, "not_live"),
+            AppError::TargetChanged(_) => (StatusCode::CONFLICT, "target_changed"),
             AppError::LiveElsewhere(_) => (StatusCode::CONFLICT, "live_elsewhere"),
             AppError::ProcessAlreadyRegistered(_) => {
                 (StatusCode::CONFLICT, "process_already_registered")
@@ -197,7 +201,8 @@ impl AppError {
             | AppError::InsecureSocketDir(d)
             | AppError::PeerUnreachable(d)
             | AppError::PeerMailboxFull(d)
-            | AppError::RateLimited(d) => d.clone(),
+            | AppError::RateLimited(d)
+            | AppError::TargetChanged(d) => d.clone(),
         }
     }
 
