@@ -1,4 +1,4 @@
-import { harnessRowTop, legacyTranscriptNotice } from "../../mc-roster/src/harness-pages.ts";
+import { legacyTranscriptNotice } from "../../mc-roster/src/harness-pages.ts";
 /**
  * The preview's views. Nothing here is rebuilt on a timer: the message list re-renders only when
  * its own rows or texts change, the clocks and status lines tick in their own small components,
@@ -12,7 +12,7 @@ import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/proto
 import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
-import { type Client, type FetchJob, type HarnessLiveView, type SendState, decisionBusy, sendBusy } from "./client.ts";
+import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
   type Access, type Conversation, DEFAULT_FILTERS, type PendingRequest, type Place, type RowText, type StreamFilters,
   decisionKey, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, listConversations,
@@ -230,13 +230,28 @@ type Item =
   | { kind: "msg"; scope: Scope; row: ChannelMessageRow; text: RowText }
   | { kind: "fold"; scope: Scope; key: string; rows: FoldRowEntry[] }
   | { kind: "section"; scope: Scope; key: string; label: string }
-  | { kind: "tx"; scope: "bound"; key: string; ev: HarnessEvent | HarnessLiveDisplay; sortAt: number };
+  | { kind: "tx"; scope: "bound"; key: string; ev: HarnessEvent | HarnessLiveDisplay; order: DisplayKey };
 
-function itemSortAt(it: Item): number {
-  if (it.kind === "msg") return it.row.first_at * 1000;
-  if (it.kind === "fold") return it.rows[0].row.first_at * 1000;
-  if (it.kind === "tx") return it.sortAt;
-  return 0;
+type DisplayKey = [at: number, origin: string, stream: string, offset: number, key: string];
+
+function stableText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function compareDisplay(a: DisplayKey, b: DisplayKey): number {
+  return (a[0] === b[0] ? 0 : a[0] < b[0] ? -1 : 1) ||
+    stableText(a[1], b[1]) || stableText(a[2], b[2]) || a[3] - b[3] || stableText(a[4], b[4]);
+}
+
+function displayKey(item: Exclude<Item, { kind: "section" }>): DisplayKey {
+  if (item.kind === "tx") return item.order;
+  const row = item.kind === "msg" ? item.row : item.rows[0].row;
+  let earliest: DisplayKey | undefined;
+  for (const stage of row.stages) {
+    const key: DisplayKey = [stage.persisted_at * 1000, stage.node, "xmsg", stage.sequence, row.key];
+    if (!earliest || compareDisplay(key, earliest) < 0) earliest = key;
+  }
+  return earliest ?? [row.first_at * 1000, "", "xmsg", 0, row.key];
 }
 
 /** Rows with text stay in the reading stream; each non-text run with at least one settled reason
@@ -294,6 +309,9 @@ interface ListProps {
   folds: Map<string, boolean>;
   onWant: (job: FetchJob) => void;
   onPlace: () => void;
+  onEarlier?: () => void;
+  earlier?: ComponentChildren;
+  live?: boolean;
 }
 
 function textOffset(container: Element, node: Node, offset: number): number {
@@ -320,7 +338,9 @@ function pointAt(container: Element, offset: number): [Node, number] {
  * The reading stream. A class component for getSnapshotBeforeUpdate: before any update it notes
  * the first row in view, and after it puts that row back where it was (or keeps the bottom pinned).
  */
-export class MessageList extends Component<ListProps> {
+export class MessageList extends Component<ListProps, { newEntries: boolean }> {
+  state = { newEntries: false };
+  private previousTop = 0;
   private box: HTMLElement | null = null;
   private observer: IntersectionObserver | null = null;
   private resizeObserver: ResizeObserver | null = null;
@@ -334,8 +354,8 @@ export class MessageList extends Component<ListProps> {
   private onScroll = () => this.recordAnchor();
   private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; };
 
-  shouldComponentUpdate(next: ListProps): boolean {
-    return next.sig !== this.props.sig;
+  shouldComponentUpdate(next: ListProps, state: { newEntries: boolean }): boolean {
+    return next.sig !== this.props.sig || state.newEntries !== this.state.newEntries;
   }
 
   componentDidMount(): void {
@@ -345,9 +365,10 @@ export class MessageList extends Component<ListProps> {
         if (jobs) for (const job of jobs) this.props.onWant(job);
       }
     }, { root: this.box, rootMargin: "400px 0px" });
-    if (typeof ResizeObserver !== "undefined" && this.box?.firstElementChild) {
+    const items = this.box?.querySelector(".mc-items");
+    if (typeof ResizeObserver !== "undefined" && items) {
       this.resizeObserver = new ResizeObserver(() => this.repinAnchor());
-      this.resizeObserver.observe(this.box.firstElementChild);
+      this.resizeObserver.observe(items);
     }
     document.fonts?.ready.then(() => { if (!this.unmounted) this.repinAnchor(); });
     document.addEventListener("selectionchange", this.onSelection);
@@ -382,7 +403,7 @@ export class MessageList extends Component<ListProps> {
     return { ...anchor, fallbacks };
   }
 
-  componentDidUpdate(_p: ListProps, _s: unknown, anchor: { row: string; offset: number; fallbacks: string[] } | null): void {
+  componentDidUpdate(previous: ListProps, _s: unknown, anchor: { row: string; offset: number; fallbacks: string[] } | null): void {
     if (this.restoring) this.restore();
     else if (anchor) {
       if (this.box && !this.box.querySelector(`[data-item="${CSS.escape(anchor.row)}"]`)) {
@@ -394,6 +415,16 @@ export class MessageList extends Component<ListProps> {
     } else {
       this.scrollToAnchor(null);
     }
+    if (anchor && previous.sig !== this.props.sig && !this.state.newEntries) {
+      const key = (item: Item) => item.kind === "msg" ? item.row.key : item.key;
+      const oldKeys = new Set(previous.items.map(key));
+      const arrived = this.props.items.some((item) => !oldKeys.has(key(item)) && (
+        item.kind === "tx" && item.order[3] > 0 && this.props.live ||
+        item.kind === "msg" && item.scope === "bound"
+      ));
+      if (arrived) this.setState({ newEntries: true });
+    }
+    this.previousTop = this.box?.scrollTop ?? 0;
     this.observePending();
   }
 
@@ -403,7 +434,7 @@ export class MessageList extends Component<ListProps> {
     if (!box) return null;
     if (box.scrollHeight - box.scrollTop - box.clientHeight < 4) return null;
     const top = box.getBoundingClientRect().top;
-    for (const el of box.querySelectorAll<HTMLElement>("[data-item]")) {
+    for (const el of box.querySelectorAll<HTMLElement>("[data-item]:not([data-section])")) {
       const r = el.getBoundingClientRect();
       if (r.bottom > top) return { row: el.dataset.item!, offset: r.top - top };
     }
@@ -459,7 +490,12 @@ export class MessageList extends Component<ListProps> {
 
   private recordAnchor(): void {
     if (this.restoring || this.adjusting) return;
+    const top = this.box?.scrollTop ?? 0;
+    const up = top < this.previousTop;
+    this.previousTop = top;
     this.props.place.anchor = this.anchorNow();
+    if (!this.props.place.anchor && this.state.newEntries) this.setState({ newEntries: false });
+    if (up && top <= 32) this.props.onEarlier?.();
     this.props.onPlace();
   }
 
@@ -501,17 +537,22 @@ export class MessageList extends Component<ListProps> {
     }
   }
 
-  render({ items, names, serverNow, folds, onWant }: ListProps) {
+  render({ items, names, serverNow, folds, onWant, earlier, live }: ListProps) {
     return (
-      <div class="mc-stream" ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
-        aria-label="Messages" data-stream>
-        <ol class="mc-items" aria-live="polite" aria-relevant="additions">
-          {items.map((it, idx) => it.kind === "msg"
+      <div class={`mc-stream${live ? " mc-live-transcript" : ""}`} ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
+        aria-label="Session timeline" data-stream>
+        {earlier}
+        {this.state.newEntries ? <div class="mc-new-entries"><button type="button" class="mc-btn" onClick={() => {
+          this.scrollToAnchor(null);
+          this.setState({ newEntries: false });
+        }}>{"New entries"}</button></div> : null}
+        <ol class="mc-items" aria-live="polite" aria-relevant="additions" data-transcript-events={items.some((item) => item.kind === "tx") ? "" : undefined}>
+          {items.map((it) => it.kind === "msg"
             ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
             : it.kind === "section"
               ? <li key={it.key} class={`mc-section mc-section-${it.scope}`} data-item={it.key} data-section={it.scope}>{it.label}</li>
               : it.kind === "tx"
-                ? transcriptEvent(it.ev, idx, it.key)
+                ? transcriptEvent(it.ev, it.order[3], it.key)
                 : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
         </ol>
       </div>
@@ -528,9 +569,10 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
   const to = names(row.to);
   return (
     <li class={`mc-msg${row.reply_id !== undefined ? " mc-reply" : ""}${text.kind === "pending" ? " mc-pending" : ""}`}
-      data-item={row.key} data-scope={scope} data-pending={text.kind === "pending" ? "" : undefined}
+      data-item={row.key} data-lane="xmsg" data-scope={scope} data-pending={text.kind === "pending" ? "" : undefined}
       aria-busy={text.kind === "pending" ? "true" : undefined}>
       <div class="mc-msg-head">
+        <span class="mc-tag">{scope === "history" ? "xmsg · address history" : "xmsg"}</span>
         <span class="mc-who" title={from.title}>{from.text}</span>
         <span class="mc-arrow" aria-hidden="true">→</span>
         <span class="mc-who" title={to.title}>{to.text}</span>
@@ -562,7 +604,7 @@ function FoldRow({ item, names, serverNow, folds }: {
   const reason = whys.size === 1 ? plainWhy(noneRows[0].why)
     : [...whys].map(([why, count]) => `${plainWhy(why)} (${count})`).join("; ");
   return (
-    <li class="mc-fold" data-item={item.key} data-fold={item.key} data-scope={item.scope}>
+    <li class="mc-fold" data-item={item.key} data-lane="xmsg" data-fold={item.key} data-scope={item.scope}>
       <details open={folds.get(item.key) ?? false}
         onToggle={(e) => folds.set(item.key, (e.currentTarget as HTMLDetailsElement).open)}>
         <summary data-fold-reason>
@@ -832,8 +874,8 @@ function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number | st
   const txKind = transcriptFilterKey(ev);
   if (ev.kind === "message") {
     return (
-      <li key={key} data-harness-row={key} data-item={dataItem} data-tx-kind={txKind} class={`mc-tx mc-tx-${ev.role}`}>
-        <strong>{ev.role === "user" ? "User" : "Assistant"}</strong>
+      <li key={dataItem ?? key} data-lane="harness" data-harness-row={key} data-item={dataItem} data-tx-kind={txKind} class={`mc-tx mc-tx-${ev.role}`}>
+        <strong>Harness · {ev.role === "user" ? "User" : "Assistant"}</strong>
         <p class="mc-tx-text">{ev.content.text}{ev.content.truncated ? <em class="mc-muted"> (truncated)</em> : null}</p>
       </li>
     );
@@ -841,9 +883,9 @@ function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number | st
   if (ev.kind === "tool_call" || ev.kind === "tool_result") {
     const field = ev.kind === "tool_call" ? ev.arguments : ev.output;
     return (
-      <li key={key} data-harness-row={key} data-item={dataItem} data-tx-kind={txKind} class="mc-tx mc-tx-tool">
+      <li key={dataItem ?? key} data-lane="harness" data-harness-row={key} data-item={dataItem} data-tx-kind={txKind} class="mc-tx mc-tx-tool">
         <details>
-          <summary>{ev.kind === "tool_call" ? `Tool call: ${sanitize(ev.name)}` : "Tool result"}</summary>
+          <summary>Harness · {ev.kind === "tool_call" ? `Tool call: ${sanitize(ev.name)}` : "Tool result"}</summary>
           <pre class="mc-tx-pre">{field.text}{field.truncated ? "\n(truncated)" : ""}</pre>
         </details>
       </li>
@@ -853,15 +895,15 @@ function transcriptEvent(ev: HarnessEvent | HarnessLiveDisplay, key: number | st
   if (anyEv.kind === "thinking" || anyEv.kind === "reasoning") {
     const text = anyEv.content?.text ?? anyEv.text ?? "";
     return (
-      <li key={key} data-item={dataItem} data-tx-kind={txKind} class="mc-tx mc-tx-thinking">
+      <li key={dataItem ?? key} data-lane="harness" data-item={dataItem} data-tx-kind={txKind} class="mc-tx mc-tx-thinking">
         <details>
-          <summary>Thinking</summary>
+          <summary>Harness · Thinking</summary>
           <pre class="mc-tx-pre">{text}{anyEv.content?.truncated ? "\n(truncated)" : ""}</pre>
         </details>
       </li>
     );
   }
-  return <li key={key} data-harness-row={key} data-item={dataItem} data-tx-kind={txKind} class="mc-tx mc-muted">{"error" in ev && ev.error ? "turn ended with an error" : ev.kind.replace(/_/g, " ")}</li>;
+  return <li key={dataItem ?? key} data-lane="harness" data-harness-row={key} data-item={dataItem} data-tx-kind={txKind} class="mc-tx mc-muted">Harness · {"error" in ev && ev.error ? "turn ended with an error" : ev.kind.replace(/_/g, " ")}</li>;
 }
 
 const TX_FILTER_DEFS: ReadonlyArray<{ key: keyof StreamFilters; label: string }> = [
@@ -905,224 +947,9 @@ function FilterBar({ filters, hasThinking, onToggle }: {
   );
 }
 
-function LiveTranscript({ client, view, filters, restart }: {
-  client: Client; view: HarnessLiveView | null; filters: StreamFilters; restart: () => void;
-}) {
-  const latest = view?.checkpoint?.offset ?? 0;
-  const box = useRef<HTMLDivElement>(null);
-  const previousBox = useRef<HTMLDivElement | null>(null);
-  const following = useRef(view?.place?.following ?? true);
-  const incarnation = useRef(view?.checkpoint?.incarnation);
-  const [seen, setSeen] = useState(view?.place?.seen ?? 0);
-  const read = client.harness;
-  const archive = view && read?.node === view.node && read.session === view.session
-    && read.liveBefore?.incarnation === view.checkpoint?.incarnation && read.liveBefore ? read : null;
-  const first = view?.rows[0]?.offset;
-  const before = archive?.liveBefore ?? (view?.checkpoint && first !== undefined
-    ? { incarnation: view.checkpoint.incarnation, offset: first } : undefined);
-  const canPage = !!(before && client.has("harness_transcript_tail") && client.has("harness_live_history")
-    && (!archive?.page || archive.page.next_cursor)
-    && (!archive?.error || archive.error === "unavailable" || archive.error === "rate_limited"));
-  const archived = archive?.page?.events;
-  const anchor = useRef<{ row: number; top: number }>();
-  const previousTop = useRef(0);
-  const rememberArchiveAnchor = () => {
-    if (!box.current || first === undefined) return;
-    const row = archived?.length ? -archived.length : first;
-    const top = harnessRowTop(box.current, row);
-    if (top !== undefined) anchor.current = { row, top };
-  };
-  const loadEarlier = () => {
-    if (!view || !before || !canPage || archive?.pending !== undefined) return;
-    rememberArchiveAnchor();
-    client.readHarness(view.node, view.session, archive?.page?.next_cursor, before);
-  };
-  const jump = () => {
-    following.current = true;
-    if (box.current) {
-      box.current.scrollTop = box.current.scrollHeight;
-      previousTop.current = box.current.scrollTop;
-      if (view) view.place = { top: box.current.scrollTop, following: true, seen: latest };
-    }
-    setSeen(latest);
-  };
-  useLayoutEffect(() => {
-    const next = view?.checkpoint?.incarnation;
-    if (next !== incarnation.current) following.current = true;
-    incarnation.current = next;
-    if (following.current) jump();
-    else if (box.current && box.current !== previousBox.current && view?.place) box.current.scrollTop = view.place.top;
-    previousBox.current = box.current;
-  }, [latest, view?.checkpoint?.incarnation]);
-
-  useLayoutEffect(() => {
-    const element = box.current;
-    const saved = anchor.current;
-    const top = element && saved && harnessRowTop(element, saved.row);
-    if (element && saved && typeof top === "number") {
-      element.scrollTop += top - saved.top;
-      previousTop.current = element.scrollTop;
-    }
-    anchor.current = undefined;
-  }, [archived]);
-
-  if (!view || view.state === "opening") {
-    return <p class="mc-state" data-live-transcript-state="opening">Loading the live transcript… Reading from the host; wait a moment.</p>;
-  }
-  if (view.state === "gap" || view.state === "error") {
-    return (
-      <p class="mc-state" data-live-transcript-state={view.state} role="status" aria-live="polite">
-        {view.state === "gap"
-          ? "Some live transcript entries were missed because the stream fell behind or reconnected. Select Load latest transcript to catch up."
-          : `Live transcript unavailable: ${plainWhy(`transcript:${view.error}`)}. Select Load latest transcript to try again.`}
-        {" "}<button type="button" class="mc-btn" onClick={restart}>Load latest transcript</button>
-      </p>
-    );
-  }
-  return (
-    <>
-      <div class="mc-tx-status">
-        <span class="mc-muted" data-live-transcript-state={view.state}>
-          {view.state === "reconnecting" ? "Live stream disconnected; reconnecting automatically…" : "Live"}
-        </span>
-        {latest > seen ? <button type="button" class="mc-btn" onClick={jump}>New transcript entries</button> : null}
-      </div>
-      <div class="mc-live-transcript" ref={box} onScroll={(event) => {
-        const el = event.currentTarget;
-        following.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 8;
-        const appliedSeen = following.current ? latest : seen;
-        view.place = { top: el.scrollTop, following: following.current, seen: appliedSeen };
-        if (following.current) setSeen(appliedSeen);
-        const up = el.scrollTop < previousTop.current;
-        previousTop.current = el.scrollTop;
-        if (archive?.pending !== undefined) rememberArchiveAnchor();
-        else if (up && el.scrollTop <= 32 && !archive?.error) loadEarlier();
-      }}>
-        {canPage ? <button type="button" class="mc-btn" onClick={loadEarlier} disabled={archive?.pending !== undefined}>
-          {archive?.error ? "Try again" : "Load earlier"}
-        </button> : archive?.error ? <p class="mc-muted">Earlier transcript could not be loaded from this node. Scroll up again or reload once the host is reachable.</p> : null}
-        {archive?.liveBefore && first !== undefined && first > archive.liveBefore.offset
-          ? <p class="mc-muted">Some earlier live entries left this view because the in-memory window is bounded. Use Load earlier to read them from the archive.</p> : null}
-        {view.rows.length === 0 ? <p class="mc-state">No transcript entries yet.</p> : null}
-        <ol class="mc-tx-events" data-transcript-events aria-live="polite" aria-relevant="additions">
-          {archived?.map((event, index) => transcriptEvent(event, index - archived.length))}
-          {view.rows.filter((row) => filters[transcriptFilterKey(row.display)]).map((row) => transcriptEvent(row.display, row.offset))}
-        </ol>
-      </div>
-    </>
-  );
-}
-
-/**
- * The session's harness transcript: a separate source from xmsg, read with the existing
- * `harness_transcript` read under the same grant as the current view. Read-only: nothing here writes.
- */
-function TranscriptPane({ client, conv, filters }: { client: Client; conv: Conversation; filters: StreamFilters }) {
-  const preferred = harnessTarget(client, conv);
-  const live = client.harnessLive?.key === conv.key ? client.harnessLive : null;
-  const target = live?.state === "unsupported" ? harnessTarget(client, conv, false) : preferred;
-  const read = client.harness;
-  const mine = typeof target !== "string" && !read?.liveBefore && read?.node === target.node && read.session === target.session ? read : null;
-  const wsOpen = client.store.wsOpen;
-  const box = useRef<HTMLElement>(null);
-  const anchor = useRef<{ row: number; top: number }>();
-  const scrollTop = useRef(0);
-  const pageLength = mine?.page?.events.length ?? 0;
-  const newestFirst = mine?.page?.newest_first;
-  useLayoutEffect(() => {
-    const viewport = box.current;
-    if (!viewport || !newestFirst) return;
-    const saved = anchor.current;
-    const top = saved && harnessRowTop(viewport, saved.row);
-    viewport.scrollTop = saved && top !== undefined
-      ? viewport.scrollTop + top - saved.top : viewport.scrollHeight;
-    scrollTop.current = viewport.scrollTop;
-    anchor.current = undefined;
-  }, [conv.key, mine?.page]);
-  const rememberAnchor = () => {
-    if (!box.current || !pageLength) return;
-    const row = -pageLength;
-    const top = harnessRowTop(box.current, row);
-    if (top !== undefined) anchor.current = { row, top };
-  };
-  const loadEarlier = () => {
-    if (typeof target === "string" || mine?.pending !== undefined || !mine?.page?.next_cursor) return;
-    rememberAnchor();
-    client.readHarness(target.node, target.session, mine.page.next_cursor);
-  };
-  useEffect(() => {
-    if (!wsOpen) return;
-    if (typeof target === "string") {
-      if (typeof preferred === "string" && client.has("harness_live_lane")) client.closeHarnessLive(conv.key);
-    } else if (target.live) {
-      client.watchHarnessLive(conv.key, target.node, target.session);
-    } else if (!mine) {
-      client.readHarness(target.node, target.session);
-    }
-  });
-  let body: ComponentChildren;
-  if (typeof target !== "string" && target.live) {
-    body = <LiveTranscript client={client} view={live} filters={filters} restart={() => client.restartHarnessLive(conv.key, target.node, target.session)} />;
-  } else if (typeof target === "string") body = <p class="mc-state" data-transcript-state="none">{target}</p>;
-  else if (!mine || mine.pending !== undefined && !mine.page) body = <p class="mc-state" data-transcript-state="loading">Loading the harness transcript… Reading from the host; wait a moment.</p>;
-  else if (mine.error === "stale_cursor") {
-    body = (
-      <p class="mc-state" data-transcript-state="error" role="status" aria-live="polite">The transcript changed since its last page.{" "}
-        <button type="button" class="mc-btn" onClick={() => client.readHarness(target.node, target.session)}>Start over</button></p>
-    );
-  } else if (mine.error && !mine.page) {
-    body = (
-      <p class="mc-state" data-transcript-state="error" role="status" aria-live="polite">Harness transcript unavailable: {plainWhy(`transcript:${mine.error}`)}.{" "}
-        <button type="button" class="mc-btn" onClick={() => client.readHarness(target.node, target.session)}>Try again</button></p>
-    );
-  } else {
-    const page = mine.page!;
-    const omitted = page.ignored_records + page.oversized_records + page.malformed_records;
-    body = (
-      <>
-        {!page.newest_first ? <p class="mc-muted">{legacyTranscriptNotice}</p> : null}
-        {page.newest_first && page.next_cursor ? (
-          <button type="button" class="mc-btn" disabled={mine.pending !== undefined} onClick={loadEarlier}
-            data-harness-retry={mine.error ? "" : undefined} title={mine.error ? plainWhy(`transcript:${mine.error}`) : undefined}>
-            {mine.error ? "Try again" : "Load earlier"}
-          </button>
-        ) : null}
-        {page.earlier_window_omitted ? <p class="mc-muted">Earlier transcript omitted.</p> : null}
-        {omitted ? <p class="mc-muted">{omitted} record{omitted === 1 ? "" : "s"} omitted.</p> : null}
-        {page.events.length === 0 ? <p class="mc-state" data-transcript-state="empty">No transcript events in this page.</p> : null}
-        <ol class="mc-tx-events" data-transcript-events aria-live="polite" aria-relevant="additions">
-          {page.events.filter((ev) => filters[transcriptFilterKey(ev)]).map((event, index) => transcriptEvent(event, index - page.events.length))}
-        </ol>
-        {page.incomplete_tail ? <p class="mc-muted">Incomplete final record omitted.</p> : null}
-        {!page.newest_first && page.next_cursor ? (
-          <button type="button" class="mc-btn" disabled={mine.pending !== undefined}
-            onClick={loadEarlier}>Load more</button>
-        ) : null}
-      </>
-    );
-  }
-  return (
-    <section ref={box} class="mc-transcript" data-transcript-pane aria-label="Harness transcript, read-only"
-      onScroll={(event) => {
-        const top = event.currentTarget.scrollTop;
-        const up = top < scrollTop.current;
-        scrollTop.current = top;
-        if (!newestFirst) return;
-        if (mine?.pending !== undefined) rememberAnchor();
-        else if (up && top <= 32 && !mine?.error) loadEarlier();
-      }}>
-      <p class="mc-source-note" data-transcript-label>
-        Harness transcript · a separate source from the xmsg conversation, read-only. It shows what this session's
-        harness recorded; nothing here sends to the session.
-      </p>
-      {body}
-    </section>
-  );
-}
-
 const FOLDS = new Map<string, Map<string, boolean>>();
 
-type SourceTab = "xmsg" | "transcript";
+type SourceFilter = "both" | "xmsg" | "transcript";
 
 function SessionActions({ client, conv }: { client: Client; conv: Conversation }) {
   if (client.viewer) return null;
@@ -1171,7 +998,7 @@ function SessionActions({ client, conv }: { client: Client; conv: Conversation }
 
 function ConversationView({ client, conv, all, chosen, onChoose, filters, onToggleFilter }: {
   client: Client; conv: Conversation; all: Conversation[];
-  chosen?: SourceTab; onChoose: (tab: SourceTab) => void;
+  chosen?: SourceFilter; onChoose: (tab: SourceFilter) => void;
   filters: StreamFilters; onToggleFilter: (key: keyof StreamFilters) => void;
 }) {
   const store = client.store;
@@ -1195,70 +1022,99 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const texts = rows.map((r) => rowText(store, r, access, conv.id));
   const { bound, history } = partition(rows, conv, client.bindings);
   const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
-  const earlier = [...new Set(history.map((r) => client.bindings.get(r.key)?.get(conv.id))
-    .filter((g): g is number => g !== undefined && g !== conv.generation))].sort((a, b) => a - b);
 
   const preferred = harnessTarget(client, conv);
-  const live = client.harnessLive?.key === conv.key ? client.harnessLive : null;
+  const activity = conv.entry.activity ?? conv.entry.descriptor.activity;
+  const binding = JSON.stringify([conv.key, activity?.state_epoch]);
+  const live = client.harnessLive?.binding === binding ? client.harnessLive : null;
   const target = live?.state === "unsupported" ? harnessTarget(client, conv, false) : preferred;
   const read = client.harness;
-  const mine = typeof target !== "string" && read?.node === target.node && read.session === target.session ? read : null;
-  const wsOpen = client.store.wsOpen;
-  const txSource: Array<{ ev: HarnessEvent | HarnessLiveDisplay; key: string }> = [];
-  if (typeof target !== "string" && target.live && live && (live.state === "live" || live.state === "reconnecting")) {
-    for (const row of live.rows) txSource.push({ ev: row.display, key: `tx:live:${row.offset}` });
-  } else if (mine?.page) {
-    mine.page.events.forEach((ev, idx) => txSource.push({ ev, key: `tx:page:${idx}` }));
-  }
-  const hasThinking = txSource.some(({ ev }) => transcriptFilterKey(ev) === "txThinking");
-  const wantsTranscript = hasAnyTranscriptFilter(filters, hasThinking);
-  const xmsgEmpty = !client.viewer && rows.length === 0 && store.historyLoaded;
-  const tab = chosen ?? (xmsgEmpty ? "transcript" : "xmsg");
+  const mine = typeof target !== "string" && read?.binding === binding && read.node === target.node && read.session === target.session
+    && (target.live ? !!read.liveBefore && read.liveBefore.incarnation === live?.checkpoint?.incarnation : !read.liveBefore)
+    ? read : null;
+  const filter = chosen ?? "both";
+  const showXmsg = filter !== "transcript";
+  const showHarness = filter !== "xmsg" && hasAnyTranscriptFilter(filters);
+  const wsOpen = store.wsOpen;
   useEffect(() => {
     if (!wsOpen) return;
-    if (tab === "xmsg" && !wantsTranscript) {
-      if (client.has("harness_live_lane")) client.closeHarnessLive(conv.key);
+    if (!showHarness) {
+      client.closeHarnessLive(conv.key);
       return;
     }
     if (typeof target === "string") {
       if (typeof preferred === "string" && client.has("harness_live_lane")) client.closeHarnessLive(conv.key);
     } else if (target.live) {
-      client.watchHarnessLive(conv.key, target.node, target.session);
+      client.watchHarnessLive(conv.key, binding, target.node, target.session);
     } else if (!mine) {
-      client.readHarness(target.node, target.session);
+      client.readHarness(binding, target.node, target.session);
     }
   });
-  const txItemsTimed: Item[] = [];
-  const txItemsUntimed: Item[] = [];
-  for (const { ev, key } of txSource) {
-    if (!filters[transcriptFilterKey(ev)]) continue;
-    const ts = "timestamp" in ev ? ev.timestamp : "at" in ev ? ev.at : undefined;
-    const ms = ts ? Date.parse(ts) : NaN;
-    if (Number.isFinite(ms)) {
-      txItemsTimed.push({ kind: "tx", scope: "bound", key, ev, sortAt: ms });
-    } else {
-      txItemsUntimed.push({ kind: "tx", scope: "bound", key, ev, sortAt: 0 });
-    }
-  }
 
-  const historyItems = readingItems(history, history.map((r) => textOf.get(r.key)!), "history", filters);
-  const boundItems = readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters);
-  const combinedBound = [...boundItems, ...txItemsTimed].sort((a, b) => itemSortAt(a) - itemSortAt(b));
-  const items: Item[] = [];
-  if (historyItems.length) {
-    items.push({ kind: "section", scope: "history", key: "section:history", label:
-      `History at this address · read-only. ${earlier.length ? `Includes earlier generation ${earlier.join(", ")}. ` : ""}` +
-      "Retained messages to and from this address; the server does not say which session generation they belong to." });
-    items.push(...historyItems);
+  const liveAnchor = live?.checkpoint && live.rows[0] !== undefined
+    ? { incarnation: live.checkpoint.incarnation, offset: live.rows[0].offset } : undefined;
+  const liveBefore = mine?.liveBefore ?? liveAnchor;
+  const canPageHarness = showHarness && typeof target !== "string" && (target.live
+    ? !!(liveBefore && client.has("harness_transcript_tail") && client.has("harness_live_history") &&
+      (!mine?.page || mine.page.next_cursor) &&
+      (!mine?.error || mine.error === "unavailable" || mine.error === "rate_limited"))
+    : !!mine?.page?.next_cursor);
+  const canPageXmsg = showXmsg && !!store.historyCursor;
+  const paging = (canPageXmsg && store.historyLoading) || (canPageHarness && mine?.pending !== undefined);
+  const loadEarlier = () => {
+    if (paging) return;
+    if (canPageXmsg) client.requestHistory(store.historyCursor);
+    if (canPageHarness && typeof target !== "string") {
+      client.readHarness(binding, target.node, target.session, mine?.page?.next_cursor, target.live ? liveBefore : undefined);
+    }
+  };
+  const restartHarness = () => {
+    if (typeof target === "string") return;
+    if (target.live) client.restartHarnessLive(conv.key, binding, target.node, target.session);
+    else client.readHarness(binding, target.node, target.session);
+  };
+
+  const txSource: Array<{ ev: HarnessEvent | HarnessLiveDisplay; timestamp?: string; offset: number; incarnation: string }> = [];
+  if (mine?.page) {
+    const page = mine.page;
+    page.events.forEach((ev, index) => txSource.push({
+      ev, timestamp: ev.timestamp, offset: page.newest_first ? index - page.events.length : index,
+      incarnation: mine.liveBefore?.incarnation ?? "archive",
+    }));
   }
-  if (history.length && !unknown) {
-    items.push({ kind: "section", scope: "bound", key: "section:bound", label: "Live since you opened this session" });
+  if (typeof target !== "string" && target.live && live && (live.state === "live" || live.state === "reconnecting")) {
+    for (const row of live.rows) txSource.push({
+      ev: row.display, timestamp: row.timestamp, offset: row.offset, incarnation: live.checkpoint?.incarnation ?? "live",
+    });
   }
-  items.push(...combinedBound);
-  if (txItemsUntimed.length) {
-    items.push({ kind: "section", scope: "bound", key: "section:tx-untimed", label: "Harness transcript · untimed (in offset order)" });
-    items.push(...txItemsUntimed);
-  }
+  const hasThinking = txSource.some(({ ev }) => transcriptFilterKey(ev) === "txThinking");
+  const items: Item[] = [
+    ...(showXmsg ? readingItems(history, history.map((r) => textOf.get(r.key)!), "history", filters) : []),
+    ...(showXmsg ? readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters) : []),
+    ...txSource.filter(({ ev }) => showHarness && filters[transcriptFilterKey(ev)]).map(({ ev, timestamp, offset, incarnation }): Item => {
+      const ms = timestamp ? Date.parse(timestamp) : NaN;
+      const key = `tx:${incarnation}:${offset}`;
+      return { kind: "tx", scope: "bound", key, ev,
+        order: [Number.isFinite(ms) ? ms : Infinity, conv.node, `harness:${incarnation}`, offset, key] };
+    }),
+  ];
+  items.sort((a, b) => a.kind === "section" || b.kind === "section" ? 0 : compareDisplay(displayKey(a), displayKey(b)));
+  const untimed = items.findIndex((item) => item.kind === "tx" && item.order[0] === Infinity);
+  if (untimed >= 0) items.splice(untimed, 0, { kind: "section", scope: "bound", key: "section:tx-untimed",
+    label: "Harness transcript · untimed (in offset order)" });
+  const xmsgGaps = store.channelRows.some((row) => row.rowKind === "gap" && row.node === conv.node);
+  const xmsgUnresolved = showXmsg && !client.viewer && (!store.historyLoaded || store.historyLoading ||
+    !!client.historyError || xmsgGaps || store.nodes.get(conv.node)?.status !== "healthy" || store.fleetTruncated);
+  const harnessUnresolved = showHarness && (typeof target === "string" || mine?.pending !== undefined ||
+    !!mine?.error || !!mine?.page?.earlier_window_omitted ||
+    (target.live ? live?.state !== "live" : !mine?.page?.newest_first));
+  const provisional = xmsgUnresolved || harnessUnresolved;
+  const earlierControl = canPageXmsg || canPageHarness ? (
+    <button type="button" class="mc-btn" disabled={paging} onClick={loadEarlier}
+      data-harness-retry={mine?.error ? "" : undefined}>
+      {mine?.error || client.historyError ? "Try again" : mine?.page && !mine.page.newest_first ? "Load more" : "Load earlier"}
+    </button>
+  ) : null;
   const byId = new Map(all.map((c) => [c.id, c.name]));
   const names = (a: string | undefined) => resolveAddressName(store, a, byId);
   const nameSig = [...new Set(rows.flatMap((r) => [r.from, r.to]))].map((a) => names(a).text).join(",");
@@ -1267,20 +1123,59 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const pending = texts.length - withText - without;
   const serverNow = store.nowServerMs(Date.now());
   const requests = requestsFor(client, conv, serverNow);
-  // An empty xmsg conversation opens on the harness transcript, where the session's own work is.
 
   let state: ComponentChildren = null;
   if (client.viewer) state = <p class="mc-state" data-state="hidden">Observers do not receive message traffic.</p>;
   else if (rows.length === 0 && !store.historyLoaded) state = <p class="mc-state" data-state="loading">Loading message history… Reading retained messages from Mission Control; wait a moment.</p>;
   else if (rows.length === 0) state = (
     <p class="mc-state" data-state="no-messages">
-      No xmsg messages with this session yet. Send a message below or open the Harness transcript tab to read harness activity.{store.historyCursor ? " Older history is not loaded; load it under Coverage." : ""}
+      No xmsg messages with this session yet.{store.historyCursor ? " Older history is not loaded; load it under Coverage." : ""}
     </p>
   );
   else if (withText === 0 && pending === 0) {
     const whys = [...new Set(texts.map((t) => (t.kind === "none" ? plainWhy(t.why) : "")))].join("; ");
     state = <p class="mc-state" data-state="bodies-unavailable">Message text unavailable for all {rows.length} messages: {whys}. Check node capture settings or your sign-in's grant.</p>;
   }
+
+  const laneStatus = <>
+      <div role="status" aria-live="polite" data-timeline-coverage={provisional ? "provisional" : "ready"}>
+        {provisional ? "Timeline incomplete. Available entries are provisional." : null}
+        {showXmsg && xmsgGaps ? <p>xmsg history has a gap on this node.</p> : null}
+        {xmsgUnresolved && client.historyError
+          ? <p>xmsg history unavailable. <button type="button" class="mc-btn" onClick={() => client.requestHistory(store.historyCursor)}>Retry xmsg history</button></p>
+          : null}
+      </div>
+      {showXmsg ? state : null}
+      {showXmsg && history.length ? <p class="mc-muted" data-section="history">
+        Address history · read-only. These messages have no verified conversation generation.
+      </p> : null}
+      {showHarness ? (
+        <div class="mc-tx-status" data-transcript-label>
+          {typeof target === "string" ? <p data-transcript-state="none">{target}</p>
+            : target.live ? <span data-live-transcript-state={live?.state ?? "opening"}>
+                {live?.state === "gap" || live?.state === "error" ? <>
+                  {live.state === "gap" ? "Harness transcript gap." : `Harness transcript unavailable: ${plainWhy(`transcript:${live.error}`)}.`}
+                  {" "}<button type="button" class="mc-btn" onClick={restartHarness}>Load latest transcript</button>
+                </> : live?.state === "live" ? "Harness transcript live"
+                  : live?.state === "reconnecting" ? "Live stream disconnected; reconnecting automatically…"
+                  : "Loading the live transcript…"}
+              </span>
+            : <span data-transcript-state={mine?.error ? "error" : mine?.page ? "ready" : "loading"}>
+                {mine?.error && !mine.page ? <>
+                  {mine.error === "stale_cursor" ? "The transcript changed since its last page."
+                    : `Harness transcript unavailable: ${plainWhy(`transcript:${mine.error}`)}.`}
+                  {" "}<button type="button" class="mc-btn" onClick={restartHarness}>
+                    {mine.error === "stale_cursor" ? "Start over" : "Try again"}
+                  </button>
+                </> : mine?.page ? "Harness transcript · read-only" : "Loading the harness transcript…"}
+              </span>}
+          {mine?.error && mine.page ? <span> Earlier transcript could not be loaded.</span> : null}
+          {mine?.page?.earlier_window_omitted ? <span> Earlier transcript omitted.</span> : null}
+          {mine?.page && !mine.page.newest_first ? <span> {legacyTranscriptNotice}</span> : null}
+        </div>
+      ) : null}
+    {earlierControl}
+  </>;
 
   return (
     <section class="mc-conv" data-conversation={conv.key} aria-label={`Conversation with ${conv.name}`}>
@@ -1292,18 +1187,13 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           <SessionStatus client={client} node={conv.node} id={conv.id} />
         </p>
         <SessionActions client={client} conv={conv} />
-        <div class="mc-sources" role="tablist" aria-label="Sources" onKeyDown={(e) => {
-          if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
-          e.preventDefault();
-          const nextTab: SourceTab = e.key === "Home" ? "xmsg" : e.key === "End" ? "transcript" : tab === "xmsg" ? "transcript" : "xmsg";
-          if (nextTab === "xmsg" && !wantsTranscript) client.closeHarnessLive(conv.key);
-          onChoose(nextTab);
-          (e.currentTarget.querySelector(`[data-source-tab="${nextTab}"]`) as HTMLElement | null)?.focus();
-        }}>
-          <button type="button" role="tab" class="mc-source" data-source-tab="xmsg" aria-selected={tab === "xmsg"}
-            onClick={() => { if (!wantsTranscript) client.closeHarnessLive(conv.key); onChoose("xmsg"); }}>xmsg conversation</button>
-          <button type="button" role="tab" class="mc-source" data-source-tab="transcript" aria-selected={tab === "transcript"}
-            onClick={() => onChoose("transcript")}>Harness transcript (separate source, read-only)</button>
+        <div class="mc-sources" role="group" aria-label="Visible sources">
+          {(["both", "xmsg", "transcript"] as const).map((source) => (
+            <button key={source} type="button" class="mc-source" data-source-tab={source} aria-pressed={filter === source}
+              onClick={() => onChoose(source)}>
+              {source === "both" ? "Both sources" : source === "xmsg" ? "xmsg conversation" : "Harness transcript"}
+            </button>
+          ))}
         </div>
         <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
         <details class="mc-coverage" data-coverage>
@@ -1316,16 +1206,17 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
             {store.channelTruncated ? " Older rows beyond this tab's limit were dropped to keep the view responsive; load older history on the node if needed." : ""}
           </p>
           {store.historyCursor
-            ? <button type="button" class="mc-btn" onClick={() => client.requestHistory(store.historyCursor)}>Load older history</button>
+            ? <button type="button" class="mc-btn" onClick={loadEarlier}>Load older history</button>
             : null}
         </details>
       </header>
       <RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />
-      {tab === "xmsg" || xmsgEmpty ? state : null}
-      {tab === "transcript" ? <TranscriptPane client={client} conv={conv} filters={filters} /> : null}
-      <div class="mc-xmsg" data-xmsg-pane hidden={tab !== "xmsg"}>
-        <MessageList items={items} sig={signature(items, nameSig)} place={place} names={names} serverNow={serverNow}
-          folds={folds} onWant={(job) => client.want(job)} onPlace={save} />
+      <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
+        data-transcript-pane={showHarness ? "" : undefined}>
+        <MessageList items={items} sig={signature(items, nameSig) + `/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
+          place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
+          onPlace={save} earlier={laneStatus} onEarlier={!mine?.error && !client.historyError ? loadEarlier : undefined}
+          live={showHarness && !!live && typeof target !== "string" && target.live} />
       </div>
       {unknown
         ? <p class="mc-muted mc-note mc-composer" data-no-draft>This session reports no generation, so Mission Control keeps no draft or place for it.</p>
@@ -1337,7 +1228,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
 export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
-  const [sourceChoice, setSourceChoice] = useState<{ key: string; tab: SourceTab } | null>(null);
+  const [sourceChoice, setSourceChoice] = useState<{ key: string; tab: SourceFilter } | null>(null);
   const [filters, setFilters] = useState<StreamFilters>(() => loadFilters());
   const [host, setHost] = useState("");
   const onToggleFilter = (key: keyof StreamFilters) => {

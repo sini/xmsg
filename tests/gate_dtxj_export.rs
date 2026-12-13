@@ -2522,13 +2522,14 @@ async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
     );
     let witness = json!({"state_epoch":epoch,"incarnation":17});
     let open =
-        |checkpoint: Value| {
+        |checkpoint: Value, timestamps: bool| {
             let witness = &witness;
             let fixture = &f;
             async move {
                 let (mut sender, task) = fixture.connect().await;
                 let request = hyper::Request::post("/fed/v2/observe/harness-live/claude")
                 .header("host", "localhost").header("content-type", "application/json")
+                .header("x-xmsg-harness-timestamps", if timestamps { "1" } else { "0" })
                 .body(Full::new(Bytes::from(json!({
                     "selection":{"session":SESSION,"checkpoint":checkpoint},"activity":witness
                 }).to_string()))).unwrap();
@@ -2547,7 +2548,7 @@ async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
         Some(serde_json::from_slice(frame.unwrap().data_ref().unwrap()).unwrap())
     }
 
-    let (response, first_task) = open(Value::Null).await;
+    let (response, first_task) = open(Value::Null, true).await;
     assert_eq!(response.status(), 200);
     let mut body = response.into_body();
     let first = frame(&mut body).await.unwrap();
@@ -2564,7 +2565,7 @@ async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
     assert_eq!(status, 200, "{earlier}");
     assert!(!earlier["events"].as_array().unwrap().is_empty());
     let message = |text| {
-        json!({"type":"assistant","sessionId":SESSION,"message":{
+        json!({"type":"assistant","sessionId":SESSION,"timestamp":"2026-01-01T00:00:00Z","message":{
         "role":"assistant","content":[{"type":"thinking","thinking":"excluded-thinking"},
           {"type":"tool_use","name":"Bash","input":{"command":"excluded-tool"}},{"type":"text","text":text}]}})
     };
@@ -2585,22 +2586,33 @@ async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
         delta["page"]["rows"][0]["display"]["content"]["text"],
         "new delta"
     );
+    assert_eq!(
+        delta["page"]["rows"][0]["timestamp"],
+        "2026-01-01T00:00:00Z"
+    );
     assert!(!delta.to_string().contains("excluded-"));
     drop(body);
     first_task.abort();
 
-    let (response, replay_task) = open(checkpoint.clone()).await;
+    let (response, replay_task) = open(checkpoint.clone(), true).await;
     assert_eq!(response.status(), 200);
     let mut replay = response.into_body();
     let replay_frame = frame(&mut replay).await.unwrap();
     assert_eq!(replay_frame["snapshot"], false);
     assert_eq!(replay_frame["page"]["rows"], delta["page"]["rows"]);
+    let (response, legacy_task) = open(checkpoint.clone(), false).await;
+    assert_eq!(response.status(), 200);
+    let legacy_frame = frame(&mut response.into_body()).await.unwrap();
+    let legacy_row = &legacy_frame["page"]["rows"][0];
+    assert_eq!(legacy_row["display"], delta["page"]["rows"][0]["display"]);
+    assert!(legacy_row.get("timestamp").is_none());
+    legacy_task.abort();
     for _ in 0..140 {
         writeln!(output, "{}", message("retained new row")).unwrap();
     }
     drop(replay);
     replay_task.abort();
-    let (response, gap_task) = open(checkpoint).await;
+    let (response, gap_task) = open(checkpoint, true).await;
     assert_eq!(response.status(), 200);
     let gap = frame(&mut response.into_body()).await.unwrap();
     assert_eq!(gap["page"]["gap"], true);
@@ -2627,15 +2639,18 @@ async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
         "archive released an old page after Claude file rotation"
     );
     assert!(refused.get("events").is_none());
-    let (response, rotated_task) =
-        open(json!({"incarnation":incarnation,"offset":gap["page"]["watermark"]})).await;
+    let (response, rotated_task) = open(
+        json!({"incarnation":incarnation,"offset":gap["page"]["watermark"]}),
+        true,
+    )
+    .await;
     assert_eq!(response.status(), 200);
     let rotated = frame(&mut response.into_body()).await.unwrap();
     assert_eq!(rotated["page"]["gap"], true);
     assert_ne!(rotated["page"]["incarnation"], incarnation);
     rotated_task.abort();
 
-    let (response, task) = open(Value::Null).await;
+    let (response, task) = open(Value::Null, true).await;
     let mut live = response.into_body();
     assert_eq!(frame(&mut live).await.unwrap()["snapshot"], true);
     f.configure(|peer| peer["observe_transcript"] = json!(false));

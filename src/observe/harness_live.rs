@@ -22,8 +22,13 @@ CREATE TABLE IF NOT EXISTS observe_harness_rows (
 CREATE TABLE IF NOT EXISTS observe_harness_positions (
     incarnation TEXT NOT NULL, offset INTEGER NOT NULL, position INTEGER NOT NULL,
     PRIMARY KEY (incarnation, offset)
+);
+CREATE TABLE IF NOT EXISTS observe_harness_times (
+    incarnation TEXT NOT NULL, offset INTEGER NOT NULL, timestamp TEXT NOT NULL,
+    PRIMARY KEY (incarnation, offset)
 );";
 
+pub(crate) const TIMESTAMPS_HEADER: &str = "x-xmsg-harness-timestamps";
 pub(crate) const CODEX_PATH: &str = "/fed/v2/observe/harness-live";
 pub(crate) const CLAUDE_PATH: &str = "/fed/v2/observe/harness-live/claude";
 
@@ -69,6 +74,8 @@ impl Checkpoint {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Row {
     pub offset: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
     pub display: DisplayEvent,
 }
 
@@ -85,6 +92,8 @@ pub(crate) struct Page {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
     pub session: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timestamps: bool,
     pub checkpoint: Option<Checkpoint>,
 }
 
@@ -219,10 +228,12 @@ impl Frame {
     }
 }
 
+pub(crate) type InputRow = (i64, Option<String>, DisplayEvent);
+
 pub(crate) struct InputSpan {
     pub position: i64,
     pub anchor: String,
-    pub rows: Vec<(i64, DisplayEvent)>,
+    pub rows: Vec<InputRow>,
 }
 
 /// Capture and release share this source proof. The Claude anchor binds the opened file
@@ -264,7 +275,7 @@ pub(crate) fn read_display_span(
     source: &crate::transcript::Source,
     after: Option<u64>,
     decode: impl Fn(&[u8]) -> Result<crate::transcript::Record, ReadError>,
-) -> Result<(u64, Vec<(i64, DisplayEvent)>), ReadError> {
+) -> Result<(u64, Vec<InputRow>), ReadError> {
     use crate::transcript::{EventKind, Record};
     let (mut position, bytes) = source.append_window(after)?;
     let mut display = Vec::new();
@@ -277,25 +288,23 @@ pub(crate) fn read_display_span(
         let Record::Events(events) = decode(line)? else {
             continue;
         };
-        display.extend(
-            events
-                .into_iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::Message { role, mut content } => {
-                        content
-                            .text
-                            .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
-                        Some(DisplayEvent::Message { role, content })
-                    }
-                    EventKind::TurnStarted => Some(DisplayEvent::TurnStarted),
-                    EventKind::TurnCompleted { error, .. } => {
-                        Some(DisplayEvent::TurnCompleted { error })
-                    }
-                    EventKind::TurnAborted => Some(DisplayEvent::TurnAborted),
-                    EventKind::ToolCall { .. } | EventKind::ToolResult { .. } => None,
-                })
-                .map(|event| (record_start, event)),
-        );
+        display.extend(events.into_iter().filter_map(|event| {
+            let display = match event.kind {
+                EventKind::Message { role, mut content } => {
+                    content
+                        .text
+                        .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+                    Some(DisplayEvent::Message { role, content })
+                }
+                EventKind::TurnStarted => Some(DisplayEvent::TurnStarted),
+                EventKind::TurnCompleted { error, .. } => {
+                    Some(DisplayEvent::TurnCompleted { error })
+                }
+                EventKind::TurnAborted => Some(DisplayEvent::TurnAborted),
+                EventKind::ToolCall { .. } | EventKind::ToolResult { .. } => None,
+            }?;
+            Some((record_start, event.timestamp, display))
+        }));
     }
     Ok((position, display))
 }
@@ -462,6 +471,13 @@ pub(super) fn retain(db: &Connection, cutoff: i64, now: i64) -> rusqlite::Result
         "DELETE FROM observe_harness_rows WHERE incarnation NOT IN (SELECT incarnation FROM observe_harness_streams)",
         [],
     )?;
+    prune_times(db)?;
+    Ok(())
+}
+
+fn prune_times(db: &Connection) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM observe_harness_times AS time WHERE NOT EXISTS
+        (SELECT 1 FROM observe_harness_rows r WHERE r.incarnation=time.incarnation AND r.offset=time.offset)", [])?;
     Ok(())
 }
 
@@ -526,7 +542,7 @@ pub(crate) fn append(
     if span.position < next.position || (span.position == next.position && !span.rows.is_empty()) {
         return Err(ReadError::Changed);
     }
-    for (position, display) in span.rows {
+    for (position, timestamp, display) in span.rows {
         next.head = next.head.checked_add(1).ok_or(ReadError::Unavailable)?;
         let display = serde_json::to_string(&display).map_err(|_| ReadError::Unavailable)?;
         tx.execute(
@@ -534,6 +550,13 @@ pub(crate) fn append(
             params![next.incarnation, next.head, display],
         )
         .map_err(storage)?;
+        if let Some(timestamp) = timestamp {
+            tx.execute(
+                "INSERT INTO observe_harness_times VALUES (?1,?2,?3)",
+                params![next.incarnation, next.head, timestamp],
+            )
+            .map_err(storage)?;
+        }
         tx.execute(
             "INSERT INTO observe_harness_positions VALUES (?1,?2,?3)",
             params![next.incarnation, next.head, position],
@@ -587,6 +610,7 @@ pub(crate) fn append(
         ],
     )
     .map_err(storage)?;
+    prune_times(&tx).map_err(storage)?;
     tx.commit().map_err(storage)?;
     Ok(next)
 }
@@ -706,9 +730,10 @@ pub(crate) fn page(
     let order = if checkpoint.is_some() { "ASC" } else { "DESC" };
     let mut query = snapshot
         .prepare(&format!(
-            "SELECT offset, display FROM observe_harness_rows
-         WHERE incarnation=?1 AND offset>?2 AND offset<=?3
-         ORDER BY offset {order} LIMIT ?4",
+            "SELECT r.offset, r.display, t.timestamp FROM observe_harness_rows r
+         LEFT JOIN observe_harness_times t USING (incarnation, offset)
+         WHERE r.incarnation=?1 AND r.offset>?2 AND r.offset<=?3
+         ORDER BY r.offset {order} LIMIT ?4",
         ))
         .map_err(storage)?;
     let mut rows = query
@@ -717,12 +742,14 @@ pub(crate) fn page(
     let mut bytes = 256;
     while let Some(row) = rows.next().map_err(storage)? {
         let display: String = row.get(1).map_err(storage)?;
-        bytes += display.len() + 48;
+        let timestamp: Option<String> = row.get(2).map_err(storage)?;
+        bytes += display.len() + 48 + timestamp.as_ref().map_or(0, |text| text.len() + 15);
         if bytes > MAX_PAGE_BYTES {
             break;
         }
         page.rows.push(Row {
             offset: row.get(0).map_err(storage)?,
+            timestamp,
             display: serde_json::from_str(&display).map_err(|_| ReadError::Unavailable)?,
         });
     }
@@ -742,6 +769,7 @@ mod tests {
             anchor: format!("anchor-{position}"),
             rows: vec![(
                 position.saturating_sub(1),
+                None,
                 DisplayEvent::Message {
                     role: crate::transcript::Role::Assistant,
                     content: crate::transcript::TextField::new(text),

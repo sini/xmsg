@@ -1127,7 +1127,7 @@ impl Client {
         &self,
         node: &str,
         harness: crate::observe::harness_live::Harness,
-        query: crate::observe::harness_live::Query,
+        mut query: crate::observe::harness_live::Query,
     ) -> Result<HarnessLiveConnection, Error> {
         let source = self
             .sources
@@ -1150,16 +1150,20 @@ impl Client {
                 .map_err(|_| Error::Pending)?,
         };
         use crate::observe::harness_live::{Harness, CLAUDE_PATH, CODEX_PATH};
-        let request = hyper::Request::post(match harness {
+        let mut request = hyper::Request::post(match harness {
             Harness::Codex => CODEX_PATH,
             Harness::Claude => CLAUDE_PATH,
         })
         .header("host", &source.server_name)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(
-            serde_json::to_vec(&query).map_err(|_| Error::Configuration)?,
-        )))
-        .map_err(|_| Error::Configuration)?;
+        .header("content-type", "application/json");
+        if std::mem::take(&mut query.selection.timestamps) {
+            request = request.header(crate::observe::harness_live::TIMESTAMPS_HEADER, "1");
+        }
+        let request = request
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&query).map_err(|_| Error::Configuration)?,
+            )))
+            .map_err(|_| Error::Configuration)?;
         tokio::time::timeout(Duration::from_secs(5), async {
             let (tls, leases) = connect_peer(source, leases).await?;
             let mut builder = hyper::client::conn::http1::Builder::new();

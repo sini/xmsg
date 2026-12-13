@@ -818,6 +818,12 @@ source and the collector both recheck authority and audit data before release. T
 supports direct sources. The existing transcript page remains available on
 relays and older origins.
 
+Planned timeline clients use `harness_live_timestamps` to request a recorded
+timestamp on each live row where the source has one. The collector opts in
+with `X-Xmsg-Harness-Timestamps: 1` on direct node requests. Older nodes and older
+rows can omit the timestamp. The incarnation and append offset still identify
+the row and govern replay.
+
 ### Planned: batched text reads
 
 A capture-disabled node returns that disposition without body text. A
