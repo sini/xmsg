@@ -3662,12 +3662,27 @@ async fn exercise_u6_collector(canary: &str) {
     let negotiated = all_hello["capabilities"].as_array().unwrap();
     assert!(negotiated.contains(&json!("observe")));
     assert!(!negotiated.contains(&json!("future_optional")));
-    assert_eq!(
-        all_hello["actor"]["read_scope"],
-        json!({
-            "observe": [{"kind": "fleet"}], "body": [{"kind": "fleet"}], "reply": [{"kind": "fleet"}]
-        })
-    );
+    for field in ["observe", "body", "reply"] {
+        assert_eq!(
+            all_hello["actor"]["read_scope"][field],
+            json!([{"kind": "fleet"}])
+        );
+    }
+    assert!(all_hello["actor"]["read_scope"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|source| source["node"] == node));
+    issuer.authority.set_node_masked(&node, true).unwrap();
+    let (masked_socket, masked_hello) =
+        connect(super::websocket::SERVER_CAPABILITIES.to_vec()).await;
+    assert!(!masked_hello["actor"]["read_scope"]["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|source| source["node"] == node));
+    drop(masked_socket);
+    issuer.authority.set_node_masked(&node, false).unwrap();
     drop(all_socket);
     let (mut controls, hello) = connect(vec!["observe", "harness_live"]).await;
     let mixed = hello["capabilities"]

@@ -872,13 +872,16 @@ export type RetainedReadScope =
   | { kind: "session"; node: string; endpoint: string };
 
 export interface ReadContinuity {
+  epoch: string;
+  sources: { node: string; via_hub: string | null; origin: string | null }[];
+  witnesses: { endpoint: string; state_epoch: string; incarnation: number }[];
   observe: RetainedReadScope[];
   body: RetainedReadScope[];
   reply: RetainedReadScope[];
 }
 
 function decodeReadContinuity(value: unknown): ReadContinuity {
-  const obj = asObject(value, "actor.read_scope", new Set(["observe", "body", "reply"]));
+  const obj = asObject(value, "actor.read_scope", new Set(["epoch", "sources", "witnesses", "observe", "body", "reply"]));
   const scopes = (raw: unknown): RetainedReadScope[] => {
     const list = asArray(raw, "read scope");
     if (list.length > 256) throw new DecodeError("read scope exceeds 256 entries");
@@ -890,7 +893,27 @@ function decodeReadContinuity(value: unknown): ReadContinuity {
       throw new DecodeError("invalid read scope");
     });
   };
-  return { observe: scopes(obj.observe), body: scopes(obj.body), reply: scopes(obj.reply) };
+  const src = asArray(obj.sources, "read scope sources");
+  const witness = asArray(obj.witnesses, "read scope witnesses");
+  if (src.length > 256 || witness.length > 256) throw new DecodeError("read proof exceeds 256 entries");
+  const sources = src.map((raw) => {
+    const entry = asObject(raw, "read source", new Set(["node", "via_hub", "origin"]));
+    return {
+      node: asString(entry.node, "read source node"),
+      via_hub: entry.via_hub === null ? null : asString(entry.via_hub, "read source relay"),
+      origin: entry.origin === null ? null : asString(entry.origin, "read source origin"),
+    };
+  });
+  const witnesses = witness.map((raw) => {
+    const entry = asObject(raw, "read witness", new Set(["endpoint", "state_epoch", "incarnation"]));
+    return {
+      endpoint: asString(entry.endpoint, "read witness endpoint"),
+      state_epoch: asString(entry.state_epoch, "read witness epoch"),
+      incarnation: asInt(entry.incarnation, "read witness incarnation", 1),
+    };
+  });
+  return { epoch: asString(obj.epoch, "read scope epoch"), sources, witnesses,
+    observe: scopes(obj.observe), body: scopes(obj.body), reply: scopes(obj.reply) };
 }
 
 export interface OutgoingAttribution {
@@ -943,6 +966,7 @@ export type ServerMessage =
         tick_interval_ms: number;
       };
     }
+  | { v: 1; type: "continuity_ready"; sub: string; read_scope: ReadContinuity | null }
   | { v: 1; type: "subscribed"; re: number; sub: string; mode: "snapshot" | "resume"; stream_epoch: string }
   | { v: 1; type: "unsubscribed"; re: number; sub: string }
   | {
@@ -1603,6 +1627,12 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
           tick_interval_ms: asInt(limits.tick_interval_ms, "limits.tick_interval_ms", 1),
         },
       };
+    }
+    case "continuity_ready": {
+      asObject(o, "continuity_ready", new Set(["v", "type", "sub", "read_scope"]));
+      const sub = asString(o.sub, "continuity_ready.sub");
+      if (!SUB_RE.test(sub)) throw new DecodeError("invalid continuity subscription");
+      return { v: 1, type, sub, read_scope: o.read_scope === null ? null : decodeReadContinuity(o.read_scope) };
     }
     case "subscribed": {
       asObject(o, "subscribed", new Set(["v", "type", "re", "sub", "mode", "stream_epoch"]));

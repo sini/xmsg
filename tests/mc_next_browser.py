@@ -268,6 +268,11 @@ class Fixture:
         self.send_scope = "1" * 32
         self.read_scope = None
         self.visible_nodes = None
+        self.masked_nodes = set()
+        self.continuity_sockets = set()
+        self.resume_fleet = False
+        self.hold_continuity_ready = False
+        self.held_continuity = []
         self.send_lookup_admitted = False
         self.send_lookup_denied = False
         self.send_mode = "admit"
@@ -442,6 +447,17 @@ class Fixture:
         self.push({"kind": "exchange", "node": WS1,
                    "event": event(900 + self.rev, NOW + self.rev, "message_recorded", LEAD, BUILD, mid, "not_recorded")})
 
+    def read_proof(self):
+        nodes = [node for node in self.nodes()
+                 if not node.get("history_hidden") and node["node"] not in self.masked_nodes and
+                 (self.visible_nodes is None or node["node"] in self.visible_nodes)]
+        scopes = self.read_scope or {kind: [{"kind": "fleet"}] for kind in ("observe", "body", "reply")}
+        return {"epoch": "e1", **scopes,
+                "sources": [{"node": node["node"], "origin": f"source:{node['node']}", "via_hub": None} for node in nodes],
+                "witnesses": [{"endpoint": entry["descriptor"]["id"], "state_epoch": entry["activity"]["state_epoch"],
+                               "incarnation": entry["activity"]["incarnation"]}
+                              for node in nodes for entry in node["endpoints"] if entry.get("activity")]}
+
     def reply(self, conn, msg):
         t = msg.get("type")
         if t == "hello":
@@ -453,21 +469,22 @@ class Fixture:
                 caps = [cap for cap in caps if cap != "harness_live_timestamps"]
             if not self.viewer and "send_attribution" in (offered or []):
                 caps.append("send_attribution")
-            if self.read_scope is not None and "read_continuity" in (offered or []):
+            if not self.viewer and "read_continuity" in (offered or []):
                 caps.append("read_continuity")
+                self.continuity_sockets.add(conn)
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": caps,
                 "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser",
                     **({"send_scope": self.send_scope} if "send_attribution" in caps else {}),
                     **({"send_alias": "Ada"} if self.send_attribution else {}),
-                    **({"read_scope": self.read_scope} if "read_continuity" in caps else {})},
+                    **({"read_scope": self.read_proof()} if "read_continuity" in caps else {})},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
                            "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": 15000}}))
         elif t == "history":
             items = history() + self.extra_history + (self.earlier_history if "before" in msg else [])
-            if self.visible_nodes is not None:
-                items = [item for item in items if item["node"] in self.visible_nodes]
+            items = [item for item in items if item["node"] not in self.masked_nodes and
+                     (self.visible_nodes is None or item["node"] in self.visible_nodes)]
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000,
                 "truncated": False, "items": items,
@@ -700,15 +717,24 @@ class Fixture:
                                            "truncated": False, "nodes": [], "executor": self.exec[node]}))
         elif t == "subscribe":
             kind = msg["scope"]["kind"]
+            resume = kind == "fleet" and self.resume_fleet and "cursor" in msg
             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"],
-                                           "mode": "snapshot", "stream_epoch": "e1"}))
-            snap = {"v": 1, "type": "snapshot", "sub": msg["sub"], "part": 0, "final": True, "stream_epoch": "e1",
-                    "cursor": f"{msg['sub']}_c1", "server_at": NOW_MS + 100, "truncated": False, "nodes": []}
-            if kind == "fleet":
-                snap["nodes"] = [node for node in self.nodes() if self.visible_nodes is None or node["node"] in self.visible_nodes]
-            elif kind == "attention":
-                snap["attention"] = self.attention
-            ws_send_text(conn, json.dumps(snap))
+                                           "mode": "resume" if resume else "snapshot", "stream_epoch": "e1"}))
+            if not resume:
+                snap = {"v": 1, "type": "snapshot", "sub": msg["sub"], "part": 0, "final": True,
+                        "stream_epoch": "e1", "cursor": f"{msg['sub']}_c1", "server_at": NOW_MS + 100, "truncated": False, "nodes": []}
+                if kind == "fleet":
+                    snap["nodes"] = [node for node in self.nodes() if node["node"] not in self.masked_nodes and
+                                     (self.visible_nodes is None or node["node"] in self.visible_nodes)]
+                elif kind == "attention":
+                    snap["attention"] = self.attention
+                ws_send_text(conn, json.dumps(snap))
+            if kind == "fleet" and conn in self.continuity_sockets:
+                ready = {"v": 1, "type": "continuity_ready", "sub": msg["sub"], "read_scope": self.read_proof()}
+                if self.hold_continuity_ready:
+                    self.held_continuity.append((conn, ready))
+                else:
+                    ws_send_text(conn, json.dumps(ready))
 
 
 def make_handler(fx: Fixture):
@@ -3567,10 +3593,107 @@ def cell_mobile_live_lane_continuity(run):
         context.close()
 
 
+def exercise_mobile_masked_scope(run, resume):
+    """The authenticated mask is checked even if the signed-in actor and Send scope did not move."""
+    run.fx.harness_tail = True
+    mid = "m-mobile-retained"
+    BODIES[mid] = "Still allowed after the other node was masked"
+    run.fx.extra_history.append({"kind":"exchange","node":WS1,
+        "event":event(977,NOW,"message_recorded",QUIET,LEAD,mid,"retained_at_capture")})
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        region = page.locator("[data-stream]")
+        keep = region.locator(f"[data-item='msg:{mid}:']")
+        body = region.locator(f"[data-item='msg:m-{PAIRS - 1}:']")
+        reply = region.locator(f"[data-item='msg:m-{PAIRS - 1}:1']")
+        for row, value in [(keep, BODIES[mid]), (body, send_text(PAIRS - 1)), (reply, reply_text(PAIRS - 1))]:
+            row.evaluate("el => el.scrollIntoView({block:'center'})")
+            expect(row).to_contain_text(value, timeout=8000)
+        anchor = region.locator('[data-harness-row="-20"]')
+        anchor.evaluate("""el => {
+            const box = el.closest("[data-stream]");
+            box.dispatchEvent(new WheelEvent("wheel", {deltaY: -100}));
+            el.scrollIntoView({block:"start"});
+            box.scrollTop += 2;
+        }""")
+        measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
+        before = anchor.evaluate(measure)
+        expect(page.locator("[data-send]")).to_be_enabled()
+        start = len(run.fx.frames)
+        run.fx.masked_nodes = {BOX}
+        run.fx.resume_fleet = resume
+        run.fx.hold_continuity_ready = True
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        expect(body).to_have_count(0)
+        expect(reply).to_have_count(0)
+        expect(keep).to_contain_text(BODIES[mid])
+        expect(page.locator("[data-send]")).to_be_disabled()
+        assert abs(anchor.evaluate(measure) - before) <= 2, (before, anchor.evaluate(measure))
+        for _ in range(60):
+            if run.fx.held_continuity:
+                break
+            page.wait_for_timeout(50)
+        assert len(run.fx.held_continuity) == 1
+        if resume:
+            run.fx.seq += 1
+            ws_send_text(run.fx.conns[-1], json.dumps({"v":1,"type":"event","sub":"fleet","seq":run.fx.seq,
+                "cursor":f"c{run.fx.seq}","at":NOW_MS + 1000,"replayed":True,
+                "delta":{"kind":"exchange","node":WS1,
+                    "event":event(990,NOW,"message_recorded",QUIET,LEAD,"m-resume-marker","not_recorded")}}))
+            expect(region.locator("[data-item='msg:m-resume-marker:']")).to_be_attached()
+            expect(page.locator("[data-send]")).to_be_disabled()
+        outgoing = run.fx.frames[start:]
+        assert not [f for f in outgoing if f["type"] in
+                    {"message_body","text_batch","transcript","harness_transcript","prepare","commit","lookup"}], outgoing
+        conn, ready = run.fx.held_continuity.pop()
+        ws_send_text(conn, json.dumps(ready))
+        expect(page.locator("[data-send]")).to_be_enabled()
+        assert abs(anchor.evaluate(measure) - before) <= 2, (before, anchor.evaluate(measure))
+    finally:
+        BODIES.pop(mid, None)
+        context.close()
+
+
+def cell_mobile_mask_snapshot(run):
+    exercise_mobile_masked_scope(run, False)
+
+
+def cell_mobile_mask_resume(run):
+    exercise_mobile_masked_scope(run, True)
+
+
+def cell_mobile_masked_transcript(run):
+    run.fx.harness_tail = True
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        expect(page.locator('[data-harness-row="-20"]')).to_be_attached()
+        run.fx.masked_nodes = {WS1}
+        run.fx.resume_fleet = True
+        run.fx.hold_continuity_ready = True
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        expect(page.locator('[data-harness-row="-20"]')).to_have_count(0)
+        expect(page.locator(f".mc-session[data-session='{conv_key(BOX, BUILD, 1)}']")).to_have_count(1)
+        expect(page.locator("[data-send]")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_mobile_nonlease_expiry(run):
+    run.fx.harness_tail = True
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        expect(page.locator('[data-harness-row="-20"]')).to_be_attached()
+        ws_send_close(run.fx.conns[-1], 4401, "invalid credentials")
+        expect(page.locator('[data-harness-row="-20"]')).to_have_count(0)
+        expect(page.get_by_role("link", name="Sign in again")).to_be_visible()
+        assert len(frames_of(run.fx, "hello")) == 1
+    finally:
+        context.close()
+
+
 def cell_mobile_scope_narrows(run):
     run.fx.harness_tail = True
     run.fx.send_attribution = True
-    run.fx.read_scope = {kind: [{"kind": "fleet"}] for kind in ("observe", "body", "reply")}
     keep_mid, drop_mid = "m-scope-keep", "m-scope-drop"
     BODIES[keep_mid], BODIES[drop_mid] = "Still authorized", "Newly outside scope"
     run.fx.extra_history = [
@@ -3712,6 +3835,10 @@ CELLS = {
     "merged-pages": cell_merged_pages,
     "mobile-continuity": cell_mobile_continuity,
     "mobile-scope-narrows": cell_mobile_scope_narrows,
+    "mobile-mask-snapshot": cell_mobile_mask_snapshot,
+    "mobile-mask-resume": cell_mobile_mask_resume,
+    "mobile-masked-transcript": cell_mobile_masked_transcript,
+    "mobile-nonlease-expiry": cell_mobile_nonlease_expiry,
     "mobile-admission-refusal": cell_mobile_admission_refusal,
     "mobile-live-lane-continuity": cell_mobile_live_lane_continuity,
     "merged-follow-untimed-tail": cell_merged_follow_untimed_tail,
@@ -3826,10 +3953,19 @@ MUTANTS = [
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
      "      this.suspendReads();", "      this.suspendReads();\n      this.harness = null;"),
     ("mobile-clear-on-lease-rotation", "mobile-continuity", "client.ts",
-     "        if (hadAdmission) {\n          if (this.readmit()) return;",
-     '        if (hadAdmission) {\n          this.dropProtected("lease_expired");\n          if (this.readmit()) return;'),
+     '        if (hadAdmission && ev.reason === "lease_expired") {\n          if (this.readmit()) return;',
+     '        if (hadAdmission && ev.reason === "lease_expired") {\n          this.dropProtected("lease_expired");\n          if (this.readmit()) return;'),
     ("mobile-ignore-narrowed-scope", "mobile-scope-narrows", "client.ts",
-     "    this.store.restrictRetainedReads(proof, visible, caps.includes(\"recipient_body\"));", ""),
+     '    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, (receipt) =>\n'
+     '      caps.includes("recipient_body") && witnessed(\n'
+     '        receipt.recipient.split("@").at(-1)!, receipt.recipient, receipt.state_epoch, receipt.incarnation));', ""),
+    ("mobile-ignore-mask-proof", "mobile-mask-snapshot", "client.ts",
+     "      const source = sources.get(node);", "      const source = sources.get(node) ?? oldSources.get(node);"),
+    ("mobile-ready-before-replay", "mobile-mask-resume", "client.ts",
+     "const complete = confirmed || legacySnapshot;",
+     'const complete = confirmed || legacySnapshot || (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume");'),
+    ("mobile-retain-invalid-credentials", "mobile-nonlease-expiry", "client.ts",
+     'if (hadAdmission && ev.reason === "lease_expired")', 'if (hadAdmission)'),
     ("mobile-treat-partial-inventory-as-terminal", "mobile-live-lane-continuity", "client.ts",
      'const canRetryBinding = msg.code === "not_found_or_denied" && view.checkpoint !== undefined;', "const canRetryBinding = false;"),
     ("mobile-ignore-admission-denial", "mobile-admission-refusal", "client.ts",
