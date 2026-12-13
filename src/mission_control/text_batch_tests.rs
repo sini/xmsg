@@ -852,6 +852,48 @@ async fn recipient_copy_reads_only_the_authorized_receiver_with_an_exact_witness
     );
 
     h.hub.seed_nodes_for_test(vec![view]);
+    let mut stale = receipt.clone();
+    stale.incarnation += 1;
+    let item = |receipt: &crate::recipient_body::Receipt| json!({"node":receiver,"message_id":"m-receipt","receipt":receipt});
+    for (id, ordered) in [
+        (6, [&receipt, &stale, &receipt]),
+        (7, [&stale, &receipt, &stale]),
+    ] {
+        send(
+            &mut socket,
+            json!({
+                "v":1,"type":"text_batch","id":id,"items":ordered.map(item)
+            }),
+        )
+        .await;
+        let mut replies = Vec::new();
+        loop {
+            let frame = next(&mut socket).await;
+            assert_eq!(frame["re"], id, "{frame}");
+            if frame["type"] == "text_batch_done" {
+                break;
+            }
+            assert_eq!(frame["type"], "text_item", "{frame}");
+            replies.push(frame);
+        }
+        assert_eq!(replies.len(), 2, "{replies:?}");
+        let fresh = replies
+            .iter()
+            .find(|reply| reply["receipt"] == json!(receipt))
+            .unwrap();
+        assert!(has_text(fresh), "{fresh}");
+        let stale = replies
+            .iter()
+            .find(|reply| reply["receipt"] == json!(stale))
+            .unwrap();
+        assert_eq!(stale["code"], "not_found_or_denied", "{stale}");
+        assert!(!has_text(stale), "{stale}");
+    }
+    assert_eq!(
+        *stub.batches.lock().unwrap(),
+        vec![(receiver.clone(), 1); 3]
+    );
+
     let pause: Arc<(tokio::sync::Notify, tokio::sync::Notify)> = Arc::default();
     *stub.pause.lock().unwrap() = Some(pause.clone());
     send(&mut socket, request(5, "m-receipt")).await;
@@ -863,5 +905,5 @@ async fn recipient_copy_reads_only_the_authorized_receiver_with_an_exact_witness
     let refused = next(&mut socket).await;
     assert!(!has_text(&refused), "{refused}");
     assert_eq!(refused["code"], "not_found_or_denied");
-    assert_eq!(stub.batches(), 2);
+    assert_eq!(stub.batches(), 4);
 }

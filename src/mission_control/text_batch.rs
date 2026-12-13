@@ -309,7 +309,14 @@ pub(super) async fn run(
     let mut seen = HashSet::new();
     let items: Vec<TextItem> = items
         .into_iter()
-        .filter(|item| seen.insert((item.node.clone(), item.message_id.clone(), item.seq)))
+        .filter(|item| {
+            seen.insert((
+                item.node.clone(),
+                item.message_id.clone(),
+                item.seq,
+                item.receipt.clone(),
+            ))
+        })
         .collect();
     let mask = issuer.authority.masked_nodes();
     let masked = |node: &str| mask.as_ref().is_ok_and(|mask| mask.contains(node));
