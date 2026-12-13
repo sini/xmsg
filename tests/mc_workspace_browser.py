@@ -374,12 +374,17 @@ def cell_composer_owner_claude(browser, origin, fx):
         composer = page.locator(".mc-ws-pane form[data-composer='send']")
         expect(composer).to_have_count(1)
         page.get_by_label("Message xmsg-design-2a").fill("Status of the workspace preview?")
+        replacement = {**act("working", NOW - 31), "incarnation": 2}
+        convo.push_endpoint(fx, WS1, ORCH, "claude", "xmsg-design-2a", replacement)
+        expect(page.locator(".mc-ws-pane [data-verified-at]")).to_have_attribute(
+            "data-verified-at", str((NOW - 31) * 1000))
         before = len(fx.frames)
         page.locator("[data-action='Send message']").click()
         expect(composer.locator("[data-send-state]")).to_have_attribute("data-send-state", "replied", timeout=6000)
         sent = [f for f in fx.frames[before:] if f.get("type") in ("prepare", "commit")]
         assert [f["type"] for f in sent] == ["prepare", "commit"], sent
         assert sent[0]["verb"] == "send" and sent[0]["target"]["endpoint"] == ORCH, sent[0]
+        assert sent[0]["target"]["incarnation"] == 2, sent[0]
         for node, eid in ((WS1, REVIEW), (LAP, NOLABEL)):
             agent(page, node, eid).click()
             expect(page.locator(".mc-ws-pane form[data-composer='send'], .mc-ws-pane textarea")).to_have_count(0)

@@ -623,7 +623,9 @@ export class WorkspaceView {
     thread.appendChild(timeline);
     const composer = this.conversations.composerFor(agent, allRows, cb, true, `Message ${agent.name}`);
     if (composer) {
-      composer.dataset.keep = "ws-composer";
+      composer.dataset.keep = JSON.stringify([
+        "ws-composer", agent.entry.activity?.state_epoch, agent.entry.activity?.incarnation,
+      ]);
       thread.appendChild(composer);
     }
     pane.appendChild(thread);
