@@ -79,6 +79,8 @@ struct Subscription {
     replay_through: Option<u64>,
     masked: HashSet<String>,
     send_attribution: bool,
+    continuity_pending: bool,
+    read_continuity: bool,
 }
 
 pub(crate) fn is_session(path: &str) -> bool {
@@ -2155,6 +2157,8 @@ async fn begin_subscription(
         replay_through: None,
         masked: mask.clone(),
         send_attribution,
+        continuity_pending: read_continuity,
+        read_continuity,
     };
     let projection = Projection {
         viewer: record.grants.is_coarse_projection(record.class),
@@ -2211,17 +2215,6 @@ async fn begin_subscription(
         activity,
     )
     .await?;
-    if read_continuity && subscription.scope == Scope::Fleet {
-        let (proof, nodes) = read_scope(issuer, hub, record, activity).unwrap_or_default();
-        let mut ready = json!({"v":1, "type":"continuity_ready", "sub":sub, "read_scope":proof});
-        if ready.to_string().len() > writer.limits.max_server_message_bytes {
-            ready["read_scope"] = Value::Null;
-        }
-        let release: Vec<_> = nodes.iter().map(String::as_str).collect();
-        send(socket, writer, &release, None, ready.to_string())
-            .await
-            .map_err(|_| ())?;
-    }
     Ok(Some(subscription))
 }
 
@@ -2275,6 +2268,7 @@ async fn drain(
         {
             let (snapshot, epoch) = hub.frozen(&projection, false)?.ok_or(())?;
             gap(socket, writer, sub, Reset::ScopeChanged).await?;
+            state.continuity_pending = state.read_continuity;
             state.seq = snapshot.watermark;
             state.replay_through = None;
             parts(
@@ -2301,6 +2295,7 @@ async fn drain(
             Err(reason) => {
                 let (snapshot, epoch) = hub.frozen(&projection, false)?.ok_or(())?;
                 gap(socket, writer, sub, reason).await?;
+                state.continuity_pending = state.read_continuity;
                 state.seq = snapshot.watermark;
                 state.replay_through = None;
                 parts(
@@ -2366,6 +2361,19 @@ async fn drain(
             }
         }
         if state.seq == batch.through {
+            if state.continuity_pending && state.scope == Scope::Fleet {
+                let (proof, nodes) = read_scope(issuer, hub, record, activity).unwrap_or_default();
+                let mut ready =
+                    json!({"v":1, "type":"continuity_ready", "sub":sub, "read_scope":proof});
+                if ready.to_string().len() > writer.limits.max_server_message_bytes {
+                    ready["read_scope"] = Value::Null;
+                }
+                let release: Vec<_> = nodes.iter().map(String::as_str).collect();
+                send(socket, writer, &release, None, ready.to_string())
+                    .await
+                    .map_err(|_| ())?;
+                state.continuity_pending = false;
+            }
             return Ok(());
         }
         state.seq = batch.through;
