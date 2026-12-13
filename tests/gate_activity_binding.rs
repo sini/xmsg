@@ -379,3 +379,357 @@ async fn reaped_hook_after_ack_completes_walk() {
 
     srv.abort();
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn delayed_claude_hook_within_450ms_cap_keeps_attestation() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new().unwrap();
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let me = std::process::id();
+    write_claude_session(&sessions, me, &live_start(me));
+    let sock_dir = tmp.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = sock_dir.join("agent.sock");
+
+    let (_db_dir, conn) = setup_db();
+    let db = Arc::new(Mutex::new(conn));
+    let agy_config = xmsg::agy::AgyConfig {
+        presence_dir: tmp.path().join("agy-presence"),
+        brain_dir: tmp.path().join("agy-brain"),
+        proc_locks_path: tmp.path().join("agy-locks"),
+        proc_root: PathBuf::from(xmsg::process::LIVE_PROC_ROOT),
+        ..Default::default()
+    };
+    let state = Arc::new(xmsg::http::AppState {
+        sessions_dirs: vec![sessions.clone()],
+        agy_config,
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "hook-250ms-delay-test".into(),
+        max_body: 65536,
+        max_attachment_bytes: 65536,
+        request_counter: std::sync::atomic::AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        reply_ttl: Duration::from_secs(60),
+        idempotency_ttl: Duration::from_secs(60),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        fed_state: None,
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let engine = Arc::new(Mutex::new(ActivityEngine::disabled()));
+    xmsg::activity::register_runtime(&db, xmsg::activity::ActivityRuntime { engine, tx });
+    let my_uid = unsafe { libc::getuid() };
+    let listener = xmsg::agent::bind_agent_listener(&sock, my_uid)
+        .await
+        .unwrap();
+    let srv = tokio::spawn(async move {
+        // 250 ms server delay exceeds the old 150 ms cap, but stays within the 450 ms Linux cap.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let _ = xmsg::agent::run_agent_server_with_listener(listener, state, my_uid).await;
+    });
+
+    let mut hook = Kill(
+        Command::new("sh")
+            .arg("-c")
+            .arg(r#""$0" activity hook claude --sock "$1"; true"#)
+            .arg(env!("CARGO_BIN_EXE_xmsg"))
+            .arg(&sock)
+            .env("XMSG_SESSIONS_DIRS", &sessions)
+            .env("HOME", tmp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    hook.0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{SESSION}"}}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("250 ms delayed hook within 450 ms cap must keep attestation")
+        .expect("activity channel closed");
+    assert_eq!(frame.owner.expect("attested owner").pid, me);
+    assert_eq!(xmsg::activity::unverified_hook_drops(&db), 0);
+    srv.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn over_cap_claude_hook_records_unverified_hint_without_overwriting_verified_state() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new().unwrap();
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let me = std::process::id();
+    let start = live_start(me);
+    write_claude_session(&sessions, me, &start);
+    let sock_dir = tmp.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = sock_dir.join("agent.sock");
+
+    let (_db_dir, mut conn) = setup_db();
+    let resolver = DbOwnerResolver {
+        sessions_dirs: vec![sessions.clone()],
+    };
+    let (mut engine, _, _) = ActivityEngine::load_or_init(
+        &mut conn,
+        true,
+        ProofFlags::default(),
+        &resolver,
+        1,
+        tokio::time::Instant::now(),
+    )
+    .unwrap();
+    // Seed a stronger verified Working state that an over-cap hint must never overwrite.
+    let prompt = xmsg::activity::hook::normalize_hook_payload(
+        ActivityHarness::Claude,
+        format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{SESSION}"}}"#).as_bytes(),
+        false,
+        Some(OwnerProof {
+            pid: me,
+            started_at: start.parse::<u64>().unwrap(),
+        }),
+    )
+    .unwrap();
+    engine
+        .ingest(
+            &mut conn,
+            &prompt,
+            &resolver,
+            2,
+            tokio::time::Instant::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        engine.descriptor_for(SESSION).unwrap().state,
+        xmsg::activity::ActivityState::Working
+    );
+
+    let db = Arc::new(Mutex::new(conn));
+    let engine = Arc::new(Mutex::new(engine));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    xmsg::activity::register_runtime(
+        &db,
+        xmsg::activity::ActivityRuntime {
+            engine: engine.clone(),
+            tx,
+        },
+    );
+    let agy_config = xmsg::agy::AgyConfig {
+        presence_dir: tmp.path().join("agy-presence"),
+        brain_dir: tmp.path().join("agy-brain"),
+        proc_locks_path: tmp.path().join("agy-locks"),
+        proc_root: PathBuf::from(xmsg::process::LIVE_PROC_ROOT),
+        ..Default::default()
+    };
+    let state = Arc::new(xmsg::http::AppState {
+        sessions_dirs: vec![sessions.clone()],
+        agy_config,
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "hook-over-cap-hint-test".into(),
+        max_body: 65536,
+        max_attachment_bytes: 65536,
+        request_counter: std::sync::atomic::AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        reply_ttl: Duration::from_secs(60),
+        idempotency_ttl: Duration::from_secs(60),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        fed_state: None,
+    });
+
+    // Bind listener, wait for client to connect + write and exit over its 450 ms cap BEFORE accept().
+    let my_uid = unsafe { libc::getuid() };
+    let listener = xmsg::agent::bind_agent_listener(&sock, my_uid)
+        .await
+        .unwrap();
+    let srv_state = state.clone();
+    let srv = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let _ = xmsg::agent::run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_xmsg"))
+        .args([
+            "activity",
+            "hook",
+            "claude",
+            "--sock",
+            sock.to_str().unwrap(),
+        ])
+        .env("XMSG_SESSIONS_DIRS", &sessions)
+        .env("HOME", tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{SESSION}"}}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+    let status = hook.wait().unwrap();
+    assert!(status.success(), "over-cap hook must still fail open");
+
+    // Wait for accept() at 700 ms + hint recording.
+    let mut hint = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        hint = xmsg::activity::unverified_hook_hint(&db, SESSION, std::time::Instant::now());
+        if hint.is_some() {
+            break;
+        }
+    }
+    assert_eq!(
+        hint,
+        Some(xmsg::activity::UNVERIFIED_ACTIVITY_HINT_TEXT),
+        "unambiguous existing registration must receive short-lived unverified hint"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "over-cap unattested frame must never enter verified ActivityEngine channel"
+    );
+    assert_eq!(
+        engine
+            .lock()
+            .unwrap()
+            .descriptor_for(SESSION)
+            .unwrap()
+            .state,
+        xmsg::activity::ActivityState::Working,
+        "hint must never overwrite stronger verified Working state"
+    );
+    srv.abort();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn untrusted_or_mismatched_over_cap_hook_counts_drop_without_hint() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    let tmp = TempDir::new().unwrap();
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let me = std::process::id();
+    let start = live_start(me);
+    write_claude_session(&sessions, me, &start);
+    let sock_dir = tmp.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = sock_dir.join("agent.sock");
+
+    let (_db_dir, conn) = setup_db();
+    let db = Arc::new(Mutex::new(conn));
+    let agy_config = xmsg::agy::AgyConfig {
+        presence_dir: tmp.path().join("agy-presence"),
+        brain_dir: tmp.path().join("agy-brain"),
+        proc_locks_path: tmp.path().join("agy-locks"),
+        proc_root: PathBuf::from(xmsg::process::LIVE_PROC_ROOT),
+        ..Default::default()
+    };
+    let state = Arc::new(xmsg::http::AppState {
+        sessions_dirs: vec![sessions.clone()],
+        agy_config,
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "hook-mismatched-drop-test".into(),
+        max_body: 65536,
+        max_attachment_bytes: 65536,
+        request_counter: std::sync::atomic::AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx: tokio::sync::broadcast::channel(16).0,
+        reply_ttl: Duration::from_secs(60),
+        idempotency_ttl: Duration::from_secs(60),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        fed_state: None,
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let engine = Arc::new(Mutex::new(ActivityEngine::disabled()));
+    xmsg::activity::register_runtime(&db, xmsg::activity::ActivityRuntime { engine, tx });
+    let my_uid = unsafe { libc::getuid() };
+    let listener = xmsg::agent::bind_agent_listener(&sock, my_uid)
+        .await
+        .unwrap();
+    let srv_state = state.clone();
+    let srv = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let _ = xmsg::agent::run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+
+    // Send an over-cap hook claiming a non-existent/mismatched session ID.
+    let bogus = "0199cecf-0000-7000-8000-00000000dead";
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_xmsg"))
+        .args([
+            "activity",
+            "hook",
+            "claude",
+            "--sock",
+            sock.to_str().unwrap(),
+        ])
+        .env("XMSG_SESSIONS_DIRS", &sessions)
+        .env("HOME", tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            format!(r#"{{"hook_event_name":"UserPromptSubmit","session_id":"{bogus}"}}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+    let status = hook.wait().unwrap();
+    assert!(status.success());
+
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if xmsg::activity::unverified_hook_drops(&db) >= 1 {
+            break;
+        }
+    }
+    assert_eq!(xmsg::activity::unverified_hook_drops(&db), 1);
+    assert_eq!(
+        xmsg::activity::unverified_hook_hint(&db, SESSION, std::time::Instant::now()),
+        None
+    );
+    assert_eq!(
+        xmsg::activity::unverified_hook_hint(&db, bogus, std::time::Instant::now()),
+        None
+    );
+    assert!(rx.try_recv().is_err());
+    srv.abort();
+}
