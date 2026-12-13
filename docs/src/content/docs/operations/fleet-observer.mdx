@@ -1293,6 +1293,12 @@ each is off by default.
    template's `lifecycle_verbs`, on sessions the same owner identity launched
    remotely.
 
+For direct sources, a signed-in OIDC browser with `operate` on the node can
+request the configured `dispatch`, `stop` and `interrupt` commands. The
+executor applies its current grants to that exact remote principal. Enable
+the matching node software before updating the collector. An older node
+refuses commands from scoped actors.
+
 #### Remote approval forwarding
 
 <Status id="mission-control.remote-executor-approval" />

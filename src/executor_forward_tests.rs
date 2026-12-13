@@ -1877,3 +1877,37 @@ async fn r2_interrupt_and_replace_need_execute_and_requested_at() {
         assert_eq!(class, "effect", "{verb}");
     }
 }
+
+#[tokio::test]
+async fn scoped_human_execute_forwards_exact_actor_and_requires_peer_execute() {
+    for verb in ["dispatch", "stop", "interrupt"] {
+        let mut body = lifecycle_effect(verb);
+        body["actor"] = json!({
+            "iss": "https://issuer.fixture", "sub": "scoped-operator",
+            "class": "scoped_human", "grant": "execute"
+        });
+        body["call"]["request"]["args"] = json!({});
+        if verb == "dispatch" {
+            body["call"]["request"]["target"] = json!({"kind":"team","team_id":"team-1"});
+            body["call"]["request"]["args"] = json!({"brief":"fixture","requested":{}});
+        }
+        let denied = Node::new(observer());
+        assert_eq!(post(&denied.fed, &denied.router, &body).await, refused());
+        assert_eq!(denied.connections(), 0);
+        let node = Node::new(executor());
+        let answer = post(&node.fed, &node.router, &body).await;
+        assert_eq!(answer["forwarded"], true, "{verb}: {answer}");
+        assert_eq!(
+            *node.executor.lines.lock().unwrap(),
+            [json!({"request":body["call"]["request"], "remote": {
+                "principal":"remote:collector/https://issuer.fixture#scoped-operator",
+                "peer":"collector", "requested_at":REQUESTED_AT
+            }})]
+        );
+    }
+    let mut replace = lifecycle_effect("replace");
+    replace["actor"]["class"] = json!("scoped_human");
+    let node = Node::new(executor());
+    assert_eq!(post(&node.fed, &node.router, &replace).await, refused());
+    assert_eq!(node.connections(), 0);
+}

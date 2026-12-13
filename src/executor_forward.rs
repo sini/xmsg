@@ -286,6 +286,10 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
     })
 }
 
+pub(crate) fn scoped_executor_effect(verb: &str) -> bool {
+    matches!(verb, "dispatch" | "stop" | "interrupt")
+}
+
 fn right(verb: &str) -> Option<&'static str> {
     match verb {
         "list" | "status" | "result" => Some("executor_observe"),
@@ -317,7 +321,11 @@ pub(crate) fn permitted(
     let has = |op: &str| config.allow.iter().any(|item| item == op);
     let right = right(call.verb).ok_or("verb_not_forwarded")?;
     if call.actor.class == "scoped_human"
-        && (!matches!(call.verb, "approval_review" | "approve") || call.actor.grant != "approve")
+        && !match call.actor.grant.as_str() {
+            "approve" => matches!(call.verb, "approval_review" | "approve"),
+            "execute" => scoped_executor_effect(call.verb),
+            _ => false,
+        }
     {
         return Err("no_right");
     }

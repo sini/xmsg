@@ -113,7 +113,7 @@ async fn n6_community_record_is_refused_on_every_owner_only_route() {
     assert!(!live_view::entitled(&record));
     assert!(!harness_transcript::entitled(&record, NODE));
     assert!(pane_view::configured(&issuer, &record).is_none());
-    assert!(!command::Commands::unsafe_launch_entitled(&record, NODE));
+    assert!(!issuer.commands.unsafe_launch_entitled(&record, NODE));
     for verb in [
         "dispatch",
         "send",

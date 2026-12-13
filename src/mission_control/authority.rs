@@ -785,7 +785,7 @@ impl State {
         Ok(record.clone())
     }
 
-    pub(super) fn oidc_approver_identity(
+    pub(super) fn oidc_granted_identity(
         &self,
         principal: &str,
     ) -> Result<Option<super::executor_wire::RemoteActorConfig>> {

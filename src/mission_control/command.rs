@@ -579,11 +579,13 @@ impl Commands {
         {
             return true;
         }
-        if self
-            .remotes
-            .iter()
-            .any(|remote| Self::remote_owner(record, &remote.node))
-        {
+        if self.remotes.iter().any(|remote| {
+            Self::remote_owner(record, &remote.node)
+                || remote
+                    .commands
+                    .iter()
+                    .any(|verb| Self::scoped_remote_executor(record, verb, &remote.node))
+        }) {
             return true;
         }
         // decide alone is browser-only through the approval channel, so it does not advertise to native owners.
@@ -654,8 +656,9 @@ impl Commands {
             && record.grants.allows_executor_node(node)
     }
 
-    pub(super) fn unsafe_launch_entitled(record: &Record, node: &str) -> bool {
-        Self::executor_command_entitled(record, node)
+    pub(super) fn unsafe_launch_entitled(&self, record: &Record, node: &str) -> bool {
+        (!self.is_remote(node) || Self::remote_owner(record, node))
+            && Self::executor_command_entitled(record, node)
             && record
                 .grants
                 .has_permission(super::authority::Permission::LaunchUnsafe)
@@ -668,9 +671,18 @@ impl Commands {
             && Self::executor_command_entitled(record, node)
     }
 
+    fn scoped_remote_executor(record: &Record, verb: &str, node: &str) -> bool {
+        record.class == Class::Browser
+            && matches!(record.grants, Grants::Granted { .. })
+            && record.on_behalf_of.is_none()
+            && record.parent_record.is_none()
+            && crate::executor_forward::scoped_executor_effect(verb)
+            && Self::executor_command_entitled(record, node)
+    }
+
     pub(super) fn executor_command_allowed(&self, record: &Record, verb: &str, node: &str) -> bool {
         let entitled = if self.is_remote(node) {
-            Self::remote_owner(record, node)
+            Self::remote_owner(record, node) || Self::scoped_remote_executor(record, verb, node)
         } else {
             Self::executor_command_entitled(record, node)
         };
@@ -1188,7 +1200,17 @@ impl Issuer {
                         .template
                         .as_ref()
                         .is_some_and(|template| template.is_unsafe())
-                        && !Commands::unsafe_launch_entitled(&record, &target.node)
+                        && !self.commands.unsafe_launch_entitled(&record, &target.node)
+                    {
+                        return Err(Refusal::NOT_FOUND);
+                    }
+                    if self.commands.is_remote(&target.node)
+                        && Commands::scoped_remote_executor(
+                            &record,
+                            request.verb_str(),
+                            &target.node,
+                        )
+                        && !matches!(state.oidc_granted_identity(&record.principal), Ok(Some(_)))
                     {
                         return Err(Refusal::NOT_FOUND);
                     }
@@ -1663,10 +1685,9 @@ impl Issuer {
                                     .as_ref()
                                     .and_then(|executor| executor.template.as_ref())
                                     .is_some_and(|template| template.is_unsafe())
-                                    && !Commands::unsafe_launch_entitled(
-                                        &record,
-                                        &send.target.node,
-                                    ) =>
+                                    && !self
+                                        .commands
+                                        .unsafe_launch_entitled(&record, &send.target.node) =>
                             {
                                 return refused(
                                     &self.commands,
@@ -2549,22 +2570,41 @@ impl Issuer {
         state: &State,
         record_id: &str,
         request: &StoredCommandRequest,
-    ) -> Option<RemoteActorConfig> {
+    ) -> Option<crate::executor_forward::Actor> {
         let record = self
             .command_entitled_stored(state, record_id, request)
             .ok()?;
-        if !Commands::remote_owner(&record, request.node()) || state.node_masked(request.node()) {
+        let node = request.node();
+        if state.node_masked(node) {
             return None;
         }
         self.commands.bind(request).ok()?;
-        let super::executor_wire::ApprovalChannelDecisionCarrier::MissionControl {
-            issuer,
-            subject,
-            ..
-        } = state.approval_decision_carrier(record_id).ok()??;
-        Some(RemoteActorConfig {
-            iss: issuer,
-            sub: subject,
+        let (identity, class) = if Commands::remote_owner(&record, node) {
+            let super::executor_wire::ApprovalChannelDecisionCarrier::MissionControl {
+                issuer,
+                subject,
+                ..
+            } = state.approval_decision_carrier(record_id).ok()??;
+            (
+                RemoteActorConfig {
+                    iss: issuer,
+                    sub: subject,
+                },
+                "owner",
+            )
+        } else if Commands::scoped_remote_executor(&record, request.verb_str(), node) {
+            (
+                state.oidc_granted_identity(&record.principal).ok()??,
+                "scoped_human",
+            )
+        } else {
+            return None;
+        };
+        Some(crate::executor_forward::Actor {
+            iss: identity.iss,
+            sub: identity.sub,
+            class: class.into(),
+            grant: "execute".into(),
         })
     }
 
@@ -2605,7 +2645,7 @@ impl Issuer {
         {
             return None;
         }
-        let identity = state.oidc_approver_identity(&record.principal).ok()??;
+        let identity = state.oidc_granted_identity(&record.principal).ok()??;
         remote
             .approve_identities
             .contains(&identity)
@@ -2860,7 +2900,7 @@ impl Issuer {
         };
         super::executor_wire::submit_executor_action(request_id, action, |call| async move {
             let body = json!({
-                "actor":{"iss":actor.iss,"sub":actor.sub,"class":"owner","grant":"execute"},
+                "actor":actor,
                 "requested_at":row.requested_at,
                 "call":call,
             });
@@ -3593,8 +3633,8 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn remote_executor_requires_an_owner_browser_and_an_unmasked_node() {
-        use super::super::authority::{GrantPreset, Permission};
+    async fn remote_executor_refuses_non_browser_records_and_masked_nodes() {
+        use super::super::authority::Permission;
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
         let dir = tempfile::tempdir().unwrap();
         let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
@@ -3706,31 +3746,92 @@ pub(super) mod tests {
             .authority
             .edit_fixture_record(&viewer.record_id, |r| *r = viewer.clone());
         assert_denied("viewer", &viewer, "ws", 304);
-        for (name, preset, permissions, id) in [
-            (
-                "granted-operator",
-                Some(GrantPreset::Operator),
-                GrantPreset::Operator.permissions(),
-                305u128,
-            ),
-            (
-                "granted-explicit",
-                None,
-                vec![Permission::Operate, Permission::LaunchUnsafe],
-                306,
-            ),
+    }
+
+    #[tokio::test]
+    async fn scoped_oidc_browser_prepares_only_its_direct_executor_commands() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = super::super::tests::config(&oidc.issuer());
+        config.remote_executors = vec![serde_json::from_value(json!({
+            "node":"fixture.node","observe":true,
+            "commands":["dispatch","stop","interrupt","replace"],
+            "actor":{"iss":"https://poll.fixture","sub":"poller"}
+        }))
+        .unwrap()];
+        config.grants = serde_json::from_value(json!([
+            {"name":"scoped-operator","match":{"subject":{"iss":oidc.issuer(),"sub":"operator"}},
+             "preset":"operator","scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"},
+            {"name":"scoped-reader","match":{"subject":{"iss":oidc.issuer(),"sub":"reader"}},
+             "preset":"approver","scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"}
+        ])).unwrap();
+        let (issuer, authority, _) = super::super::tests::remote_command_fixture(
+            &oidc,
+            &directory,
+            config,
+            "fixture.node",
+            "fixture-owner",
+        )
+        .await;
+        let login = |sub: &str| {
+            authority
+                .login_with_grants(
+                    &crate::enroll_ca::VerifiedClaims {
+                        provider: oidc.issuer(),
+                        iss: oidc.issuer(),
+                        sub: sub.into(),
+                        email: None,
+                        email_verified: false,
+                        hd: None,
+                        groups: vec![],
+                        preferred_username: None,
+                    },
+                    &oidc.issuer(),
+                    None,
+                    None,
+                    &[],
+                    None,
+                )
+                .unwrap()
+                .record
+        };
+        let operator = login("operator");
+        let reader = login("reader");
+        observe_turn(&issuer, 2, "turn-2", Some("headless"));
+
+        assert!(issuer.advertises_commands(&operator));
+        assert!(!issuer
+            .commands
+            .unsafe_launch_entitled(&operator, "fixture.node"));
+        assert!(!issuer
+            .commands
+            .executor_command_allowed(&operator, "replace", "fixture.node"));
+        for request in [
+            executor_dispatch(761, now_ms()),
+            executor_stop(762, now_ms()),
+            executor_interrupt(763, 2, "turn-2"),
         ] {
-            let mut record = owner.record.clone();
-            record.grants = Grants::Granted {
-                preset,
-                permissions,
-                scope: node_scope.clone(),
-                grant_name: "probe".into(),
-            };
-            issuer
-                .authority
-                .edit_fixture_record(&record.record_id, |r| *r = record.clone());
-            assert_denied(name, &record, "ws", id);
+            assert_eq!(
+                prepare(&issuer, &reader, "ws", request.clone()).err(),
+                Some(Refusal::NOT_FOUND)
+            );
+            let prepared = prepare(&issuer, &operator, "ws", request).unwrap();
+            let request = prepared.request.unwrap();
+            let state = authority.locked().unwrap();
+            let actor = issuer
+                .remote_actor(&state, &operator.record_id, &request)
+                .unwrap();
+            assert_eq!(
+                (actor.iss.as_str(), actor.sub.as_str()),
+                (oidc.issuer().as_str(), "operator")
+            );
+            assert_eq!(
+                (actor.class.as_str(), actor.grant.as_str()),
+                ("scoped_human", "execute")
+            );
+            assert!(issuer
+                .remote_actor(&state, &reader.record_id, &request)
+                .is_none());
         }
     }
 

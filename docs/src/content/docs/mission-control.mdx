@@ -767,12 +767,16 @@ lookup after that shows **your answer is not retained**.
 
 <Status id="mission-control.remote-executor-commands" />
 
-An owner browser uses **Launch a teammate** or **Stop** on the selected node's
-executor. Remote commands default to off. Enable an observed direct node with
+A signed-in owner can use **Launch a teammate** or **Stop** on the selected
+node's executor. A signed-in OIDC operator with `operate` scoped to that
+executor can also launch a safe template, stop a generation or interrupt a
+turn when the node grants the exact actor that action. Remote commands
+default to off. Enable an observed direct node with
 `commands: ["dispatch", "stop"]` in its `mission_control.remote_executors`
 entry. The node must grant the collector peer `execute`, and the executor
-must separately grant the verified owner identity permission to dispatch the
-template or stop the execution. [Configure direct executor access](/operations/fleet-observer/#observe-remote-executor-sessions).
+must grant the verified actor permission to dispatch the template or stop the
+execution. The collector forwards the actor's verified issuer and subject, including
+for scoped operators. [Configure direct executor access](/operations/fleet-observer/#observe-remote-executor-sessions).
 
 The same review and confirmation flow applies. Every attempt keeps its
 original timestamp and is audited. During the connection phase, the receipt
@@ -787,14 +791,14 @@ Remote **Interrupt turn** and **Restart** are planned and not yet released.
 Add `"interrupt"` and `"replace"` to the node's `commands` to offer them on
 that node's headless sessions, with the same exact session, generation and
 turn binding as on the collector's own node. The node's `execute` right covers
-both. The executor admits the verified owner identity,
-`remote:<collector peer>/<iss>#<sub>`, per verb:
+both. The executor admits the verified actor
+`remote:<collector peer>/<iss>#<sub>` per verb:
 
 - **Interrupt** needs an `interrupt` grant on `{"kind": "node_sessions"}` for
   any session on the node, including ones a local orchestrator dispatched, or
   `interrupt` in the `lifecycle_verbs` of the template a session was launched
-  from, for sessions that same owner launched from Mission Control.
-- **Restart** has one route only: the session was launched from Mission Control
+  from, for sessions that same actor launched from Mission Control.
+- **Restart** is owner-only and has one route: the session was launched from Mission Control
   by the same owner identity through the same collector peer, from a template
   whose `lifecycle_verbs` include `replace`, and that identity still holds
   `dispatch` on the team. A `node_sessions` grant never admits `replace`. A
