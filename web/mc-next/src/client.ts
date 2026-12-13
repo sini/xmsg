@@ -1070,7 +1070,8 @@ export class Client {
         this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
       }
     } else if (msg.type === "receipt") {
-      if (state.stage !== "committing" && state.stage !== "unknown") return true;
+      if (state.stage !== "committing" && state.stage !== "unknown" &&
+          !(state.stage === "preparing" && msg.outcome === "refused")) return true;
       const [, endpoint] = JSON.parse(state.conversation) as [string, string, number];
       if (msg.outcome === "admitted" && msg.message?.id && msg.message.address === endpoint) {
         this.setSend({ ...state, stage: "sent", messageId: msg.message.id });
