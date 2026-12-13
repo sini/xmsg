@@ -407,6 +407,11 @@ class Fixture:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": mode.split(":", 1)[1],
                                                "fatal": False}))
                 return
+            if mode == "prepare-refusal-receipt":
+                ws_send_text(conn, json.dumps({"v": 1, "type": "receipt", "re": msg["id"],
+                    "request_id": msg["request_id"], "receipt_id": "refused_" + msg["request_id"],
+                    "at": NOW_MS + 400, "outcome": "refused", "code": "target_changed"}))
+                return
             self.send_requests.add(msg["request_id"])
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
@@ -2576,14 +2581,15 @@ def cell_send_refused(run):
     try:
         type_draft(page, "Synthetic send that the server refuses.")
         for mode, code, words in (("refuse:target_changed", "target_changed", "Not sent: the session changed since this conversation was shown"),
-                                  ("prepare-error:forbidden", "forbidden", "Not sent: this sign-in's grant may not send here")):
+                                  ("prepare-error:forbidden", "forbidden", "Not sent: this sign-in's grant may not send here"),
+                                  ("prepare-refusal-receipt", "target_changed", "Not sent: the session changed since this conversation was shown")):
             run.fx.send_mode = mode
             page.locator("[data-send]").click()
             expect(send_state(page)).to_have_attribute("data-send-code", code, timeout=5000)
             expect(send_state(page)).to_have_attribute("data-send-state", "refused")
             expect(send_state(page)).to_contain_text(words)
             assert code not in send_state(page).inner_text()
-        assert len(frames_of(run.fx, "prepare")) == 2 and len(frames_of(run.fx, "commit")) == 1
+        assert len(frames_of(run.fx, "prepare")) == 3 and len(frames_of(run.fx, "commit")) == 1
     finally:
         context.close()
 
