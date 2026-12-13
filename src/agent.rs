@@ -960,13 +960,21 @@ pub async fn run_agent_server_with_listener(
                         if act_frame.harness == crate::activity::ActivityHarness::Claude {
                             let proc_root = &state_clone.agy_config.proc_root;
                             let mut walk = crate::process::Ancestry::from_peer(proc_root, &peer);
-                            // Step 0 pins peer.pid (SO_PEERPIDFD) and reads /proc/<peer_pid>/stat;
-                            // ack right after step 0 so the hook exits while its parent stays alive.
-                            let step0 = walk.next();
-                            let _ = writer.write_all(b"{\"ok\":true}\n").await;
-                            let _ = writer.flush().await;
-                            #[cfg(test)]
-                            tests::run_after_activity_ack_hook();
+                            // On Linux, step 0 pins peer.pid (SO_PEERPIDFD) and reads
+                            // /proc/<peer_pid>/stat; ack right after step 0 so the hook exits
+                            // while its parent stays alive. On Darwin there is no SO_PEERPIDFD
+                            // and proc_pid_rusage fails once a non-exec parent shell exits to
+                            // zombie, so complete the ancestry walk before acking.
+                            let step0 = if cfg!(target_os = "linux") {
+                                let s0 = walk.next();
+                                let _ = writer.write_all(b"{\"ok\":true}\n").await;
+                                let _ = writer.flush().await;
+                                #[cfg(test)]
+                                tests::run_after_activity_ack_hook();
+                                s0
+                            } else {
+                                walk.next()
+                            };
 
                             let attested = step0.and_then(|s0| {
                                 let sessions = crate::registry::read_session_entries(
@@ -988,6 +996,10 @@ pub async fn run_agent_server_with_listener(
                                     })
                                 })
                             });
+                            if !cfg!(target_os = "linux") {
+                                let _ = writer.write_all(b"{\"ok\":true}\n").await;
+                                let _ = writer.flush().await;
+                            }
                             let Some(attested) = attested else {
                                 continue;
                             };
