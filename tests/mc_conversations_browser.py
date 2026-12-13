@@ -1016,7 +1016,7 @@ def cell_send_codex_and_agy(browser, origin, fx):
     fx.send_mode = "admit"
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
-        # Live Codex target
+        # Live Codex target (WS1 stays subscribed across incarnation=2 push)
         agent_button(page, "docs-review-c1").click()
         expect(page.locator("form[data-composer='send']")).to_be_visible()
         before = len(fx.frames)
@@ -1028,8 +1028,23 @@ def cell_send_codex_and_agy(browser, origin, fx):
         sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
         assert sent and sent[0]["target"]["endpoint"] == REVIEW and sent[0]["target"]["incarnation"] == 1, sent
 
-        # Live agy target
-        page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
+        # Replaced Codex root (incarnation=2) updates target incarnation
+        push_endpoint(fx, WS1, REVIEW, "codex", "docs-review-c1",
+                      {"state": "working", "state_epoch": "e1", "incarnation": 2, "revision": 2,
+                       "changed_at": NOW - 10, "fresh_at": NOW - 10})
+        expect(agent_button(page, "docs-review-c1")).to_contain_text("running")
+        before = len(fx.frames)
+        page.get_by_label("Message to this conversation").fill("Ping replaced codex.")
+        page.locator("[data-action='Send message']").click()
+        expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
+            "data-send-state", "replied", timeout=4000
+        )
+        sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
+        assert sent and sent[0]["target"]["incarnation"] == 2, sent
+
+        # Live agy target (LAP stays subscribed across incarnation=2 push)
+        agy_row = page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session")
+        agy_row.click()
         expect(page.locator("form[data-composer='send']")).to_be_visible()
         before = len(fx.frames)
         page.get_by_label("Message to this conversation").fill("Ping agy.")
@@ -1040,28 +1055,11 @@ def cell_send_codex_and_agy(browser, origin, fx):
         sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
         assert sent and sent[0]["target"]["endpoint"] == NOLABEL and sent[0]["target"]["incarnation"] == 1, sent
 
-        # Replaced Codex root (incarnation=2) updates target incarnation
-        push_endpoint(fx, WS1, REVIEW, "codex", "docs-review-c1",
-                      {"state": "working", "state_epoch": "e1", "incarnation": 2, "revision": 2,
-                       "changed_at": NOW - 10, "fresh_at": NOW - 10})
-        expect(agent_button(page, "docs-review-c1")).to_contain_text("running")
-        agent_button(page, "docs-review-c1").click()
-        before = len(fx.frames)
-        page.get_by_label("Message to this conversation").fill("Ping replaced codex.")
-        page.locator("[data-action='Send message']").click()
-        expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute(
-            "data-send-state", "replied", timeout=4000
-        )
-        sent = [f for f in fx.frames[before:] if f.get("type") == "prepare"]
-        assert sent and sent[0]["target"]["incarnation"] == 2, sent
-
         # Agy re-registration with new process incarnation (incarnation=2)
         push_endpoint(fx, LAP, NOLABEL, "agy", None,
                       {"state": "working", "state_epoch": "e1", "incarnation": 2, "revision": 2,
                        "changed_at": NOW - 5, "fresh_at": NOW - 5})
-        agy_row = page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session")
         expect(agy_row).to_contain_text("running")
-        agy_row.click()
         before = len(fx.frames)
         page.get_by_label("Message to this conversation").fill("Ping re-registered agy.")
         page.locator("[data-action='Send message']").click()
