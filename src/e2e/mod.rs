@@ -24,3 +24,6 @@ pub enum E2eError {
     #[error("rng error")]
     Rng,
 }
+
+#[cfg(test)]
+mod enrolled_stop_tests;
