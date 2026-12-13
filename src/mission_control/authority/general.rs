@@ -605,10 +605,11 @@ impl State {
         record: &Record,
         node: &str,
         endpoint: &str,
+        at: i64,
     ) -> Option<super::grant_policy::TranscriptTarget> {
         let (_, raw) = self.general_grant(&record.record_id).ok()??;
         let saved = decode_record_grant(&raw).ok()?;
-        if !saved.chosen.is_active(now()) {
+        if !saved.chosen.is_active(at) {
             return None;
         }
         saved
@@ -630,6 +631,9 @@ impl State {
     }
 
     pub(super) fn record_entitled(&self, record: &Record, at: i64) -> Result<bool> {
+        if at <= 0 {
+            return Ok(false);
+        }
         if record.class == Class::Native
             && self.native_parent_lease(&record.record_id)?
             && !record

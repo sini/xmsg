@@ -55,8 +55,8 @@ fn authorize_read(
     ),
     Code,
 > {
-    let current = state
-        .command_record(&record.record_id)
+    let (current, at) = state
+        .command_record_with_time(&record.record_id)
         .map_err(|_| Code::NotFoundOrDenied)?;
     if !entitled_session(&current, node, session)
         || state.node_masked(node)
@@ -68,7 +68,7 @@ fn authorize_read(
         return Ok((current, None));
     }
     let pin = state
-        .transcript_target(&current, node, &format!("{session}@{node}"))
+        .transcript_target(&current, node, &format!("{session}@{node}"), at)
         .ok_or(Code::NotFoundOrDenied)?;
     if client.harness_origin(node).as_deref() != Some(pin.origin.as_str())
         || registration.activity.as_ref() != Some(&pin.activity)
