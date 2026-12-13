@@ -2860,7 +2860,7 @@ def cell_addr_historical_label(run):
     context, page = open_lead(run)
     try:
         expect(page.locator("[data-item='msg:m-0:1'] .mc-msg-head")).to_contain_text("nix-builder", timeout=8000)
-        run.fx.push({"kind": "endpoint_removed", "node": BOX, "endpoint_id": BUILD})
+        run.fx.push({"kind": "endpoint_removed", "node": BOX, "id": BUILD})
         live_msg(run, "m-after-remove", BUILD, LEAD, 951)
         head = page.locator("[data-item='msg:m-after-remove:'] .mc-msg-head")
         expect(head).to_contain_text("nix-builder", timeout=8000)
