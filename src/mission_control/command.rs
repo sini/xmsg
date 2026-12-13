@@ -5830,7 +5830,7 @@ pub(super) mod tests {
             let replies = [first.unwrap(), second.unwrap()];
             let winner = replies
                 .iter()
-                .find(|reply| reply.body["lookup"].is_null() && reply.body["code"].is_null())
+                .find(|reply| reply.body["lookup"].is_null() && reply.body["code"] == "pending")
                 .unwrap();
             assert_eq!(winner.body["outcome"], "effect_unknown");
             if differs {
@@ -5841,6 +5841,8 @@ pub(super) mod tests {
                     .find(|reply| reply.body["lookup"] == true)
                     .expect("matching race loser did not receive the incumbent receipt");
                 assert_eq!(loser.body["receipt_id"], winner.body["receipt_id"]);
+                assert_eq!(loser.body["request_id"], winner.body["request_id"]);
+                assert_eq!(loser.body["code"], "pending");
             }
             double.submitted.acquire().await.unwrap().forget();
             assert_eq!(double.submitted.available_permits(), 0);
@@ -5851,6 +5853,8 @@ pub(super) mod tests {
                 let replay = commit(&issuer, &native.record, "ws", &a).unwrap();
                 assert_eq!(replay.body["receipt_id"], winner.body["receipt_id"]);
                 assert_eq!(replay.body["lookup"], true);
+                assert_eq!(replay.body["request_id"], winner.body["request_id"]);
+                assert_eq!(replay.body["code"], "pending");
                 assert_eq!(fixture.writes.lock().unwrap().len(), writes);
                 fixture.freeze_clock(at);
             }
