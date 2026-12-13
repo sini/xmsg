@@ -169,6 +169,7 @@
       {"tests": 1, "desc": "recipient text batch uses only its attested receiver"},
       {"tests": 1, "platforms": ["linux"], "desc": "recipient text batch node peer and audit recheck"},
       {"tests": 1, "desc": "recipient arrival projects the verified sender identity"},
+      {"tests": 1, "desc": "scoped reviewer harness transcript authority test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

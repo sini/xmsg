@@ -1728,6 +1728,24 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
     let mut wrong = archived;
     wrong["live_before"]["before"]["incarnation"] = json!(ulid::Ulid::new().to_string());
     assert_eq!(fetch_harness_page(&fixture, wrong).await.0, 409);
+    let registration = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(format!("codex:{generation}").as_bytes()))
+    };
+    let pinned = json!({
+        "session": SESSION, "scope": "4".repeat(32), "page": 1, "tail_v1": true,
+        "expected": {"activity": witness, "registration": registration},
+    });
+    assert_eq!(fetch_harness_page(&fixture, pinned.clone()).await.0, 200);
+    let mut wrong_registration = pinned.clone();
+    wrong_registration["expected"]["registration"] = json!("f".repeat(64));
+    assert_eq!(
+        fetch_harness_page(&fixture, wrong_registration).await.0,
+        409
+    );
+    let mut old_activity = pinned;
+    old_activity["expected"]["activity"]["state_epoch"] = json!("f".repeat(32));
+    assert_eq!(fetch_harness_page(&fixture, old_activity).await.0, 409);
     drop(live);
     task.abort();
 

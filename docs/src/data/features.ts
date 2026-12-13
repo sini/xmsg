@@ -121,6 +121,13 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-12',
 		evidence: [{ path: 'src/observe_collector.rs', anchor: 'async fn stream_source' }],
 	},
+	'mc.scoped-harness-transcript': {
+		id: 'mc.scoped-harness-transcript',
+		title: 'Scoped harness transcript access',
+		owner: 'sini',
+		plannedSince: '2026-12-12',
+		evidence: [{ path: 'src/mission_control/harness_transcript.rs', anchor: 'fn authorize_read' }],
+	},
 	'service.hello-capabilities': {
 		id: 'service.hello-capabilities',
 		title: 'Registered service capability advertisement',

@@ -206,6 +206,17 @@ pub fn runtime_snapshot_state(
     guard.descriptor_for(address)
 }
 
+pub(crate) fn runtime_transcript_owner(
+    db: &Arc<Mutex<Connection>>,
+    address: &str,
+) -> Option<(ActivityDescriptor, OwnerProof)> {
+    runtime_for_db(db)?
+        .engine
+        .lock()
+        .ok()?
+        .transcript_owner(address)
+}
+
 pub fn runtime_snapshot_state_with_stop_failure(
     db: &Arc<Mutex<Connection>>,
     address: &str,

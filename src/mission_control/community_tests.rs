@@ -12,13 +12,14 @@ const PROVIDER: &str = "fixture";
 const DIGEST: &str = "fixture-digest-1";
 const NODE: &str = "fixture.node";
 
-const ALL_PERMISSIONS: [Permission; 20] = [
+const ALL_PERMISSIONS: [Permission; 21] = [
     Permission::Observe,
     Permission::ObserveFull,
     Permission::History,
     Permission::ExecutorObserve,
     Permission::LiveView,
     Permission::Transcript,
+    Permission::ObserveTranscript,
     Permission::TerminalView,
     Permission::TerminalInput,
     Permission::Dispatch,
@@ -45,6 +46,7 @@ fn listed(permission: Permission) {
         | Permission::ExecutorObserve
         | Permission::LiveView
         | Permission::Transcript
+        | Permission::ObserveTranscript
         | Permission::TerminalView
         | Permission::TerminalInput
         | Permission::Dispatch

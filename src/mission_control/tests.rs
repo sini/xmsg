@@ -4441,3 +4441,407 @@ async fn next_preview_is_served_only_when_switched_on() {
         assert_eq!(served.as_bytes(), bytes);
     }
 }
+
+#[tokio::test]
+async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
+    use super::harness_transcript::{capture, open_live};
+    use crate::mission_control::authority::{
+        GrantConfigEntry, GrantPolicy, Permission, ViewerPolicy,
+    };
+    use crate::observe::harness_live::{Checkpoint, Selection};
+    use crate::observe_collector_store::{CachedSnapshot, NodeStatus, NodeView};
+    use crate::observe_export::{
+        EndpointDescriptor, EndpointKind, ExportSnapshot, Harness, RegistrationState,
+        SnapshotAvailability,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    const SESSION: &str = "33333333-3333-4333-8333-333333333333";
+    const SIBLING: &str = "44444444-4444-4444-8444-444444444444";
+    let source = crate::observe_collector_net::tests::Fixture::new().await;
+    let client =
+        Arc::new(crate::observe_collector_net::Client::new(&source.load().unwrap()).unwrap());
+    let node = client.sources[0].node.clone();
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, _) = transport_with_settings(&oidc, &directory, 900, None, None, &[&node]).await;
+    let owner = issuer
+        .authority
+        .login("alice@example.org", &oidc.issuer(), "transport-owner", None)
+        .unwrap();
+    let collector = crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+    let hub = collector.command_read_hub().clone();
+    let origin = client.harness_origin(&node).unwrap();
+    hub.set_harness_transcript_client(client.clone());
+    let now = now_epoch_secs();
+    let view = |state_epoch: String| NodeView {
+        failure: None,
+        origin_hub: None,
+        history_hidden: false,
+        has_stored_history: false,
+        node: node.clone(),
+        status: NodeStatus::Healthy,
+        events: Vec::new(),
+        latest_snapshot: Some(CachedSnapshot {
+            origin_hub: None,
+            received_at: now,
+            source_age_seconds: 0,
+            receipt_age_seconds: 0,
+            snapshot: ExportSnapshot {
+                v: 2,
+                node: node.clone(),
+                scope: "0".repeat(64),
+                observed_at: now,
+                endpoints: vec![EndpointDescriptor {
+                    id: format!("{SESSION}@{node}"),
+                    node: node.clone(),
+                    kind: EndpointKind::Instance,
+                    harness: Harness::Codex,
+                    state: RegistrationState::Registered,
+                    source_at: Some(now),
+                    label: None,
+                    context: None,
+                    activity: Some(crate::activity::ActivityDescriptor {
+                        state: crate::activity::ActivityState::Idle,
+                        block: None,
+                        reason: None,
+                        incarnation: 1,
+                        state_epoch,
+                        revision: 1,
+                        changed_at: now,
+                        fresh_at: now,
+                    }),
+                }],
+                truncated: false,
+                available: SnapshotAvailability::Available,
+                activity: crate::activity::SnapshotActivity {
+                    status: crate::activity::ActivityStatus::Disabled,
+                    complete: true,
+                },
+            },
+        }),
+        cursor: None,
+        gaps: Vec::new(),
+        truncated: false,
+        backfill: false,
+        last_activity: None,
+    };
+    hub.accept_poll(view("a".repeat(32)), Some(now), false, now)
+        .unwrap();
+    let canary = "synthetic scoped transcript";
+    let body = serde_json::json!({
+        "events": [{"kind":"message","role":"user","content":{"text":canary,"truncated":false}}],
+        "ignored_records": 0, "oversized_records": 0, "malformed_records": 0,
+        "earlier_window_omitted": false, "incomplete_tail": false, "newest_first":true, "next_cursor": "b".repeat(32)
+    })
+    .to_string();
+    let lease = (now + 60) * 1000;
+
+    let policy = |witness: &str, scoped: bool, expires_at: i64| {
+        let mut entry = json!({
+            "name": "pilot-read", "match": {"reviewer":"synthetic-scoped"},
+            "permissions": if scoped { vec!["observe","observe_full","observe_transcript"] } else { vec!["observe","observe_full"] },
+            "scope":[{"kind":"session","node":node,"endpoint":format!("{SESSION}@{node}")}],
+            "expires_at": expires_at
+        });
+        if scoped {
+            entry["transcript_targets"] = json!([{
+                "node":node, "endpoint":format!("{SESSION}@{node}"),
+                "origin":origin, "registration":crate::harness_transcript::registration_fingerprint("codex:1"), "activity":{"state_epoch":witness,"incarnation":1}
+            }]);
+        }
+        let grants: Vec<GrantConfigEntry> = serde_json::from_value(json!([entry])).unwrap();
+        GrantPolicy::new(grants, "groups".into(), std::slice::from_ref(&node)).unwrap()
+    };
+    let install = |witness: &str, scoped: bool| {
+        issuer
+            .authority
+            .apply_login_policy(
+                ViewerPolicy::default(),
+                Some(policy(witness, scoped, now + 300)),
+            )
+            .unwrap();
+    };
+    let mint = || {
+        issuer
+            .authority
+            .mint_invite(&owner.record.record_id, "pilot-read", 90, 4)
+            .unwrap()
+    };
+    install(&"a".repeat(32), false);
+    let metadata_reviewer = issuer.authority.redeem_invite(&mint()).unwrap();
+    assert!(!super::harness_transcript::entitled(
+        &metadata_reviewer.record,
+        &node
+    ));
+    let older = mint();
+    install(&"a".repeat(32), true);
+    assert!(
+        issuer.authority.redeem_invite(&older).is_err(),
+        "old invite acquired new transcript authority"
+    );
+    let old_pin = mint();
+    install(&"b".repeat(32), true);
+    assert!(
+        issuer.authority.redeem_invite(&old_pin).is_err(),
+        "unused invite followed a new incarnation"
+    );
+    install(&"a".repeat(32), true);
+    let reviewer = issuer.authority.redeem_invite(&mint()).unwrap();
+    let record = &reviewer.record;
+    assert_ne!(record.grants, authority::Grants::Owner);
+    assert!(!authority::allows_message_body(record, Some(&node)));
+    assert!(!record.grants.has_permission(Permission::Operate));
+    assert!(!record.grants.has_permission(Permission::Send));
+    assert!(!record.grants.allows_executor_node(&node));
+    assert!(!issuer.authority.can_manage_invites(&record.record_id));
+
+    let mut with_sibling = view("a".repeat(32));
+    let endpoints = &mut with_sibling
+        .latest_snapshot
+        .as_mut()
+        .unwrap()
+        .snapshot
+        .endpoints;
+    let mut other = endpoints[0].clone();
+    other.id = format!("{SIBLING}@{node}");
+    endpoints.push(other);
+    hub.accept_poll(with_sibling, Some(now), false, now)
+        .unwrap();
+    let url = format!(
+        "{}/v1/mission-control/session",
+        collector.url.replacen("http", "ws", 1)
+    );
+    let mut upgrade = url.as_str().into_client_request().unwrap();
+    let headers = upgrade.headers_mut();
+    headers.insert("origin", issuer.config.public_origin.parse().unwrap());
+    headers.insert(
+        "sec-websocket-protocol",
+        "xmsg.mission-control.v1".parse().unwrap(),
+    );
+    headers.insert(
+        "cookie",
+        format!("__Host-mc_session={}", reviewer.handle)
+            .parse()
+            .unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+    let frame = |body: serde_json::Value| Message::Text(body.to_string().into());
+    let parse = |message: Message| {
+        serde_json::from_str::<serde_json::Value>(message.to_text().unwrap()).unwrap()
+    };
+    socket.send(frame(json!({
+        "v":1,"type":"hello","protocol":1,"id":1,
+        "capabilities":["observe","harness_transcript","harness_live_lane","commands","send","message_body","recipient_body","text_batch"]
+    }))).await.unwrap();
+    let hello = parse(socket.next().await.unwrap().unwrap());
+    let caps = hello["capabilities"].as_array().unwrap();
+    for name in ["observe", "harness_transcript", "harness_live_lane"] {
+        assert!(caps.contains(&json!(name)), "{hello}");
+    }
+    for name in [
+        "commands",
+        "send",
+        "message_body",
+        "recipient_body",
+        "text_batch",
+    ] {
+        assert!(!caps.contains(&json!(name)), "{hello}");
+    }
+    socket
+        .send(frame(
+            json!({"v":1,"type":"subscribe","id":2,"sub":"scope","scope":{"kind":"fleet"}}),
+        ))
+        .await
+        .unwrap();
+    let projected = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = parse(socket.next().await.unwrap().unwrap());
+            if response["type"] == "snapshot" || response["type"] == "error" {
+                break response;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(projected["type"], "snapshot", "{projected}");
+    assert!(projected.to_string().contains(SESSION));
+    assert!(!projected.to_string().contains(SIBLING));
+    socket
+        .send(frame(
+            json!({"v":1,"type":"message_body","id":3,"node":node,"message_id":"synthetic-body"}),
+        ))
+        .await
+        .unwrap();
+    let body_denied = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = parse(socket.next().await.unwrap().unwrap());
+            if response["re"] == 3 {
+                break response;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(body_denied["code"], "forbidden", "{body_denied}");
+    socket.close(None).await.unwrap();
+
+    let read = |session: &str, cursor: Option<String>| {
+        capture(
+            &issuer,
+            &hub,
+            record,
+            lease,
+            node.clone(),
+            session.to_owned(),
+            cursor,
+            true,
+            None,
+        )
+    };
+    let requests = source.requests.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        read(SIBLING, None).await,
+        Err(request::Code::Forbidden)
+    ));
+    assert_eq!(
+        source.requests.load(std::sync::atomic::Ordering::SeqCst),
+        requests
+    );
+
+    source.set_response("200 OK", "", body.as_bytes());
+    let first = read(SESSION, None).await.unwrap();
+    assert!(first.complete(
+        &hub,
+        &issuer.authority.locked().unwrap(),
+        record,
+        body.len()
+    ));
+    let cursor = first.page.next_cursor.clone().unwrap();
+    drop(first);
+    source.set_response("200 OK", "", body.as_bytes());
+    let older_page = read(SESSION, Some(cursor.clone())).await.unwrap();
+    assert!(older_page.complete(
+        &hub,
+        &issuer.authority.locked().unwrap(),
+        record,
+        body.len()
+    ));
+    drop(older_page);
+    source.set_response("200 OK", "", body.as_bytes());
+    let held = read(SESSION, Some(cursor.clone())).await.unwrap();
+    hub.accept_poll(view("b".repeat(32)), Some(now), false, now)
+        .unwrap();
+    assert!(!held.complete(
+        &hub,
+        &issuer.authority.locked().unwrap(),
+        record,
+        body.len()
+    ));
+    drop(held);
+    assert!(matches!(
+        read(SESSION, Some(cursor)).await,
+        Err(request::Code::StaleCursor)
+    ));
+    hub.accept_poll(view("a".repeat(32)), Some(now), false, now)
+        .unwrap();
+
+    let mut changed_origin = source.load().unwrap();
+    changed_origin.sources[0].address = Some("127.0.0.1:1".into());
+    let replacement = Arc::new(crate::observe_collector_net::Client::new(&changed_origin).unwrap());
+    hub.set_harness_transcript_client(replacement);
+    assert!(
+        matches!(read(SESSION, None).await, Err(request::Code::StaleCursor)),
+        "same-node source substitution accepted"
+    );
+    assert_eq!(
+        issuer
+            .authority
+            .locked()
+            .unwrap()
+            .command_record(&record.record_id)
+            .unwrap()
+            .record_id,
+        record.record_id,
+    );
+    hub.set_harness_transcript_client(client);
+
+    let incarnation = ulid::Ulid::new().to_string();
+    for (offset, checkpoint) in [
+        (1, None),
+        (
+            2,
+            Some(Checkpoint {
+                incarnation: incarnation.clone(),
+                offset: 1,
+            }),
+        ),
+    ] {
+        let page = json!({
+            "v":1, "node":node, "session":SESSION,"snapshot":checkpoint.is_none(),
+            "page":{"incarnation":incarnation,"watermark":offset,"gap":false,
+              "rows":[{"offset":offset,"display":{"kind":"message","role":"assistant",
+                       "content":{"text":canary,"truncated":false}}}]}
+        });
+        source.set_response(
+            "200 OK",
+            "Content-Type: application/x-ndjson\r\n",
+            format!("{page}\n").as_bytes(),
+        );
+        let (binding, mut connection) = open_live(
+            &issuer,
+            &hub,
+            record,
+            node.clone(),
+            Selection {
+                session: SESSION.into(),
+                checkpoint,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(connection.next().await.unwrap().is_some());
+        assert!(binding.complete(&hub, &issuer.authority.locked().unwrap(), record, 10));
+        if offset == 2 {
+            issuer.authority.revoke(&record.record_id).unwrap();
+            assert!(!binding.complete(&hub, &issuer.authority.locked().unwrap(), record, 10));
+        }
+    }
+    assert!(read(SESSION, None).await.is_err());
+    let audits: i64 = issuer.authority.locked().unwrap().conn.query_row(
+        "SELECT count(*) FROM audit WHERE record_id=?1 AND action IN ('harness_transcript_complete','harness_live_frame')",
+        [&record.record_id], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(audits, 4);
+
+    let expiring = issuer.authority.redeem_invite(&mint()).unwrap();
+    source.set_response("200 OK", "", body.as_bytes());
+    let held = capture(
+        &issuer,
+        &hub,
+        &expiring.record,
+        lease,
+        node.clone(),
+        SESSION.into(),
+        None,
+        true,
+        None,
+    )
+    .await
+    .unwrap();
+    issuer
+        .authority
+        .apply_login_policy(
+            ViewerPolicy::default(),
+            Some(policy(&"a".repeat(32), true, now + 200)),
+        )
+        .unwrap();
+    assert!(!held.complete(
+        &hub,
+        &issuer.authority.locked().unwrap(),
+        &expiring.record,
+        body.len()
+    ));
+}
