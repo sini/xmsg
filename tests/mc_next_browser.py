@@ -1790,7 +1790,7 @@ def cell_transcript_tail_anchor(run):
 
 def cell_transcript_tail_retry(run):
     run.fx.harness_tail = True
-    context, page = open_lead(run)
+    context, page = run.page(conv_hash(WS1, LEAD))
     try:
         page.locator("[data-source-tab='transcript']").click()
         pane = page.locator("[data-transcript-pane]")
