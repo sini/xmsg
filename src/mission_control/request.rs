@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 
 use super::authority::Scope;
 
+const MAX_HELLO_CAPABILITIES: usize = 32;
 const SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -221,8 +222,8 @@ pub(super) fn decode_for_role_with_public(
             client,
             ..
         } => {
-            if capabilities.len() > 16
-                || require.len() > 16
+            if capabilities.len() > MAX_HELLO_CAPABILITIES
+                || require.len() > MAX_HELLO_CAPABILITIES
                 || !require.iter().all(|name| capabilities.contains(name))
                 || client.as_ref().is_some_and(|client| {
                     client.name.len() > 64
@@ -465,6 +466,33 @@ impl JsonBound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hello_accepts_the_full_catalog_and_bounds_optional_names() {
+        let encode = |names: &[&str]| {
+            serde_json::to_vec(&serde_json::json!({
+                "v":1, "type":"hello", "id":1, "protocol":1, "capabilities": names,
+                "require":["observe"]
+            }))
+            .unwrap()
+        };
+        let all = super::super::websocket::SERVER_CAPABILITIES;
+        assert!(matches!(
+            decode(&encode(all), 16, 4096),
+            Ok(Request::Hello { .. })
+        ));
+        let mut with_unknown = all.to_vec();
+        with_unknown.push("future_optional");
+        assert!(matches!(
+            decode(&encode(&with_unknown), 16, 4096),
+            Ok(Request::Hello { .. })
+        ));
+        with_unknown.resize(MAX_HELLO_CAPABILITIES + 1, "future_optional");
+        assert_eq!(
+            decode(&encode(&with_unknown), 16, 4096).unwrap_err().code,
+            Code::BadMessage
+        );
+    }
 
     #[test]
     fn rejects_duplicate_nested_fields_and_requires_explicit_version() {
