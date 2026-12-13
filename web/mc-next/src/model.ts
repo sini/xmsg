@@ -106,13 +106,14 @@ const UUID = /^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$/;
 export function harnessTarget(client: Client, c: Conversation, preferLive = true): { node: string; session: string; live: boolean } | string {
   if (client.viewer) return "Observers do not receive harness transcripts.";
   const d = c.entry.descriptor;
-  const live = preferLive && d.harness === "codex" && client.has("harness_live_lane");
+  const live = preferLive && client.has("harness_live_lane") &&
+    (d.harness === "codex" || (d.harness === "claude" && client.has("harness_live_claude")));
   if (!live && !client.has("harness_transcript")) return "This sign-in has no harness transcript grant.";
   const session = d.id.endsWith(`@${c.node}`) ? d.id.slice(0, -(c.node.length + 1)) : "";
   if (d.kind !== "instance" || !["codex", "claude", "agy"].includes(d.harness) || !UUID.test(session)) {
     return "Harness transcripts are read from Codex, Claude and agy sessions only.";
   }
-  if ((d.state !== "registered" && !(live && d.state === "seen")) || client.store.nodes.get(c.node)?.status !== "healthy") {
+  if ((d.state !== "registered" && !(live && d.harness === "codex" && d.state === "seen")) || client.store.nodes.get(c.node)?.status !== "healthy") {
     return "Harness transcripts are read only while the session is registered and its host is reachable.";
   }
   return { node: c.node, session, live };

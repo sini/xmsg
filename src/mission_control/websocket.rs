@@ -264,6 +264,7 @@ async fn session(
         "harness_live_history",
         "harness_live",
         "harness_live_lane",
+        "harness_live_claude",
         "message_body",
         "text_batch",
         "body_capture_reasons",
@@ -302,7 +303,7 @@ async fn session(
         "harness_live" => {
             transcript_lane && !community && super::harness_transcript::entitled(&record, "")
         }
-        "harness_live_lane" | "harness_live_history" => {
+        "harness_live_lane" | "harness_live_history" | "harness_live_claude" => {
             !transcript_lane && !community && super::harness_transcript::entitled(&record, "")
         }
         _ => !transcript_lane,

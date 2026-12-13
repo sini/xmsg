@@ -382,6 +382,7 @@ loopback routes:
 | `/fed/v2/messages/{id}/replies` | `GET` | Pulls stored replies for a message sent by an outbound-linked or leaf node. |
 | `/fed/v2/observe/events`, `/fed/v2/observe/snapshot` | `GET` | Bounded stored metadata for a peer with an explicit `observe` grant. |
 | `/fed/v2/observe/harness-live` | `POST` | Planned Codex snapshot and live stream for an explicitly authorized transcript peer. |
+| `/fed/v2/observe/harness-live/claude` | `POST` | Planned Claude snapshot and live stream for an explicitly authorized transcript peer. |
 | `/fed/v2/observe/history` | `GET` | Planned source-owned conversation metadata pages for a peer with an explicit `observe` grant. |
 | `/fed/v2/sessions` | `GET` | Returns this node's filtered recipient list for mesh `list`. |
 | `/fed/v2/routed/sessions` | `GET` | Planned: [routed `list`](/concepts/federation/#routed-list). A route member names the member it lists in `x-xmsg-routed-node`; the hub asks that member, naming the attested asker in `x-xmsg-routed-origin`. Returns the same body as `/fed/v2/sessions?v=3`, or the hub's view of the member as an error. |
@@ -793,7 +794,7 @@ their WebSocket when the `message_body` capability is offered. The answer has
 type `message_body` and carries `body`, or an error with the code `forbidden`,
 `rate_limited`, `not_found_or_denied`, `unavailable` or `internal`.
 
-### Planned: Codex live transcript stream
+### Planned: Codex and Claude live transcript streams
 
 A direct observation peer with `observe_transcript` can open a registered Codex
 root when activity export and Codex transcript reads are enabled on that node.
@@ -803,6 +804,11 @@ writer and rollout before returning a bounded newest snapshot with text inline.
 The same HTTP response streams subsequent typed records as newline-delimited
 JSON. It omits tool arguments and output. Replay takes an incarnation and the
 last offset the consumer applied. A checkpoint outside retention returns a gap.
+
+The Claude route uses the live claim and configured transcript project from the archived
+reader. Its checkpoint also fences the owned JSONL file identity. Rotation, truncation or
+a replaced transcript cannot replay against the old file's offsets. The preview negotiates
+`harness_live_claude` and uses archived pages when the node lacks the Claude route.
 
 Mission Control offers a dedicated `harness_live` WebSocket on the existing
 session route for entitled owner browser sessions. Its connection is counted
@@ -983,7 +989,7 @@ collector makes a legacy read and the UI identifies the oldest-first order.
 <Status id="mc.harness-live-history" />. When the preview negotiates
 `harness_live_history`, it can include `live_before` in a `tail_v1` request.
 The selection names the incarnation and append offset of the earliest live
-row in view. The origin resolves that row to a rollout record boundary under
+row in view. The origin resolves that row to a transcript record boundary under
 the current activity and transcript grants. It returns only earlier records
 with its normal backward cursor. If the boundary no longer resolves, the
 earlier page is unavailable and the live lane can continue.

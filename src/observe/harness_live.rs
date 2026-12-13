@@ -24,6 +24,15 @@ CREATE TABLE IF NOT EXISTS observe_harness_positions (
     PRIMARY KEY (incarnation, offset)
 );";
 
+pub(crate) const CODEX_PATH: &str = "/fed/v2/observe/harness-live";
+pub(crate) const CLAUDE_PATH: &str = "/fed/v2/observe/harness-live/claude";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Harness {
+    Codex,
+    Claude,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DisplayEvent {
@@ -142,7 +151,7 @@ impl Query {
             == Some(&self.activity)
     }
 
-    pub(crate) fn generation_current(&self, fs: &crate::fed::FedState) -> bool {
+    pub(crate) fn codex_current(&self, fs: &crate::fed::FedState) -> bool {
         if !crate::codex::runtime_initialized(&fs.db) {
             return false;
         }
@@ -216,14 +225,90 @@ pub(crate) struct InputSpan {
     pub rows: Vec<(i64, DisplayEvent)>,
 }
 
+/// Capture and release share this source proof. The Claude anchor binds the opened file
+/// and the last complete record, independently of the harness activity incarnation.
+pub(crate) struct Capture {
+    pub page: Page,
+    pub proof: ReleaseProof,
+}
+
+pub(crate) enum ReleaseProof {
+    Codex,
+    Claude(Option<(u64, String)>),
+}
+
+impl ReleaseProof {
+    pub(crate) fn current(&self, fs: &crate::fed::FedState, query: &Query) -> bool {
+        match self {
+            Self::Codex => query.codex_current(fs),
+            Self::Claude(anchor) => crate::harness_transcript::claude_live_project(
+                fs,
+                &query.selection.session,
+                &query.activity,
+            )
+            .is_ok_and(|project| {
+                anchor.as_ref().is_none_or(|(position, anchor)| {
+                    crate::claude_transcript::live_current(
+                        &project,
+                        &query.selection.session,
+                        *position,
+                        anchor,
+                    )
+                })
+            }),
+        }
+    }
+}
+
+pub(crate) fn read_display_span(
+    source: &crate::transcript::Source,
+    after: Option<u64>,
+    decode: impl Fn(&[u8]) -> Result<crate::transcript::Record, ReadError>,
+) -> Result<(u64, Vec<(i64, DisplayEvent)>), ReadError> {
+    use crate::transcript::{EventKind, Record};
+    let (mut position, bytes) = source.append_window(after)?;
+    let mut display = Vec::new();
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let record_start = i64::try_from(position).map_err(|_| ReadError::Unavailable)?;
+        position += line.len() as u64;
+        let Record::Events(events) = decode(line)? else {
+            continue;
+        };
+        display.extend(
+            events
+                .into_iter()
+                .filter_map(|event| match event.kind {
+                    EventKind::Message { role, mut content } => {
+                        content
+                            .text
+                            .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+                        Some(DisplayEvent::Message { role, content })
+                    }
+                    EventKind::TurnStarted => Some(DisplayEvent::TurnStarted),
+                    EventKind::TurnCompleted { error, .. } => {
+                        Some(DisplayEvent::TurnCompleted { error })
+                    }
+                    EventKind::TurnAborted => Some(DisplayEvent::TurnAborted),
+                    EventKind::ToolCall { .. } | EventKind::ToolResult { .. } => None,
+                })
+                .map(|event| (record_start, event)),
+        );
+    }
+    Ok((position, display))
+}
+
 pub(crate) fn capture(
     fs: &std::sync::Arc<crate::fed::FedState>,
     query: &Query,
+    harness: Harness,
     current: impl Fn() -> bool,
-) -> Result<Page, ReadError> {
+) -> Result<Capture, ReadError> {
     if !current()
-        || !crate::harness_transcript::codex_enabled(&fs.db)
-        || !crate::codex::runtime_initialized(&fs.db)
+        || (harness == Harness::Codex
+            && (!crate::harness_transcript::codex_enabled(&fs.db) || !query.codex_current(fs)))
     {
         return Err(ReadError::Unavailable);
     }
@@ -233,14 +318,17 @@ pub(crate) fn capture(
             .map_err(storage)?;
     db.busy_timeout(std::time::Duration::from_millis(250))
         .map_err(storage)?;
-    let runtime = crate::codex::for_db(&fs.db);
-    let runtime = runtime.try_lock().map_err(|_| ReadError::Busy)?;
-    let generation = runtime
-        .store
-        .transcript_generation(&query.selection.session)
-        .filter(|generation| *generation == query.activity.incarnation)
-        .and_then(|g| i64::try_from(g).ok())
-        .ok_or(ReadError::Unavailable)?;
+    let generation =
+        i64::try_from(query.activity.incarnation).map_err(|_| ReadError::Unavailable)?;
+    let project = (harness == Harness::Claude)
+        .then(|| {
+            crate::harness_transcript::claude_live_project(
+                fs,
+                &query.selection.session,
+                &query.activity,
+            )
+        })
+        .transpose()?;
     let epoch: String = db
         .query_row(
             "SELECT epoch FROM observer_meta WHERE singleton=1",
@@ -248,7 +336,12 @@ pub(crate) fn capture(
             |row| row.get(0),
         )
         .map_err(storage)?;
-    let index_key = format!("{epoch}/{}", query.selection.session);
+    let index_key = stream_key(
+        &epoch,
+        &query.selection.session,
+        harness,
+        &query.activity.state_epoch,
+    );
     let previous = progress(&db, &index_key, generation)?;
     let upgrade = if let Some(old) = previous.as_ref().filter(|old| old.head > 0) {
         !db.query_row(
@@ -268,6 +361,22 @@ pub(crate) fn capture(
         })
         .transpose()?;
     let read = |after| {
+        if let Some(project) = &project {
+            return crate::claude_transcript::read_live_span(
+                project,
+                &query.selection.session,
+                after,
+            );
+        }
+        let runtime = crate::codex::for_db(&fs.db);
+        let runtime = runtime.try_lock().map_err(|_| ReadError::Busy)?;
+        if runtime
+            .store
+            .transcript_generation(&query.selection.session)
+            != Some(query.activity.incarnation)
+        {
+            return Err(ReadError::Unavailable);
+        }
         crate::codex::transcript::read_live_span(
             &runtime.store,
             &runtime.config,
@@ -281,11 +390,17 @@ pub(crate) fn capture(
             Ok(span) => (span, true),
             Err(ReadError::Changed) if query.selection.checkpoint.is_some() && current() => {
                 let old = previous.as_ref().ok_or(ReadError::Changed)?;
-                return Ok(Page {
-                    incarnation: old.incarnation.clone(),
-                    watermark: old.head,
-                    rows: Vec::new(),
-                    gap: true,
+                return Ok(Capture {
+                    page: Page {
+                        incarnation: old.incarnation.clone(),
+                        watermark: old.head,
+                        rows: Vec::new(),
+                        gap: true,
+                    },
+                    proof: match harness {
+                        Harness::Codex => ReleaseProof::Codex,
+                        Harness::Claude => ReleaseProof::Claude(None),
+                    },
                 });
             }
             Err(error) => return Err(error),
@@ -314,7 +429,27 @@ pub(crate) fn capture(
     if !current() {
         return Err(ReadError::Unavailable);
     }
-    Ok(page)
+    let claude = (harness == Harness::Claude)
+        .then(|| {
+            u64::try_from(state.position)
+                .map(|position| (position, state.anchor))
+                .map_err(|_| ReadError::Changed)
+        })
+        .transpose()?;
+    Ok(Capture {
+        page,
+        proof: match harness {
+            Harness::Codex => ReleaseProof::Codex,
+            Harness::Claude => ReleaseProof::Claude(claude),
+        },
+    })
+}
+
+fn stream_key(epoch: &str, session: &str, harness: Harness, activity_epoch: &str) -> String {
+    match harness {
+        Harness::Codex => format!("{epoch}/{session}"),
+        Harness::Claude => format!("{epoch}/claude/{activity_epoch}/{session}"),
+    }
 }
 
 pub(super) fn retain(db: &Connection, cutoff: i64, now: i64) -> rusqlite::Result<()> {
@@ -474,6 +609,34 @@ impl HistoryFence {
             .and_then(ActivityWitness::from_activity)
             .as_ref()
             == Some(&self.activity)
+    }
+
+    pub(crate) fn claude_boundary(
+        &self,
+        fs: &crate::fed::FedState,
+        session: &str,
+    ) -> Result<(u64, u64, String), ReadError> {
+        let observer = super::for_db(&fs.db).ok_or(ReadError::Unavailable)?;
+        let db =
+            Connection::open_with_flags(&observer.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(storage)?;
+        db.busy_timeout(std::time::Duration::from_millis(250))
+            .map_err(storage)?;
+        let generation =
+            i64::try_from(self.activity.incarnation).map_err(|_| ReadError::Changed)?;
+        let (before, position, anchor): (i64, i64, String) = db.query_row(
+            "SELECT p.position,s.position,s.anchor FROM observe_harness_positions p
+             JOIN observe_harness_streams s ON s.incarnation=p.incarnation
+             JOIN observer_meta m ON m.singleton=1 AND s.root=(m.epoch || '/claude/' || ?1 || '/' || ?2)
+             WHERE p.incarnation=?3 AND p.offset=?4 AND s.generation=?5",
+            params![self.activity.state_epoch, session, self.before.incarnation, self.before.offset, generation],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).optional().map_err(storage)?.ok_or(ReadError::Changed)?;
+        Ok((
+            u64::try_from(before).map_err(|_| ReadError::Changed)?,
+            u64::try_from(position).map_err(|_| ReadError::Changed)?,
+            anchor,
+        ))
     }
 
     pub(crate) fn byte_before(

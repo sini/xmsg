@@ -176,6 +176,7 @@
       {"tests": 1, "desc": "scoped reviewer harness transcript authority test"},
       {"tests": 1, "desc": "direct CA and SPKI origin binding over mutual TLS"},
       {"tests": 1, "desc": "Codex untrusted delivery preamble text and byte-length pin"},
+      {"tests": 1, "desc": "Claude harness live replay and rotation mTLS test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

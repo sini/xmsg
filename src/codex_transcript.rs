@@ -223,7 +223,6 @@ pub(crate) fn read_live_span(
     root_id: &str,
     after: Option<(u64, &str)>,
 ) -> Result<crate::observe::harness_live::InputSpan, ReadError> {
-    use crate::observe::harness_live::DisplayEvent;
     let deadline = Instant::now() + Duration::from_secs(2);
     let root = verified_root(store, root_id)?;
     verify_writer(root, config, deadline)?;
@@ -233,46 +232,20 @@ pub(crate) fn read_live_span(
             return Err(ReadError::Changed);
         }
     }
-    let (start, bytes) = source.append_window(after.map(|(position, _)| position))?;
-    let mut position = start;
-    let mut display = Vec::new();
-    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
-        if !line.ends_with(b"\n") {
-            break;
-        }
-        let record_start = i64::try_from(position).map_err(|_| ReadError::Unavailable)?;
-        position += line.len() as u64;
-        let Record::Events(events) = decode_record(line, |row| {
-            Ok(Record::Events(project_event(row).into_iter().collect()))
-        })?
-        else {
-            continue;
-        };
-        display.extend(
-            events
-                .into_iter()
-                .filter_map(|event| match event.kind {
-                    EventKind::Message { role, mut content } => {
-                        content
-                            .text
-                            .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
-                        Some(DisplayEvent::Message { role, content })
-                    }
-                    EventKind::TurnStarted => Some(DisplayEvent::TurnStarted),
-                    EventKind::TurnCompleted { error, .. } => {
-                        Some(DisplayEvent::TurnCompleted { error })
-                    }
-                    EventKind::TurnAborted => Some(DisplayEvent::TurnAborted),
-                    EventKind::ToolCall { .. } | EventKind::ToolResult { .. } => None,
-                })
-                .map(|event| (record_start, event)),
-        );
-    }
+    let (position, rows) = crate::observe::harness_live::read_display_span(
+        &source,
+        after.map(|(position, _)| position),
+        |line| {
+            decode_record(line, |row| {
+                Ok(Record::Events(project_event(row).into_iter().collect()))
+            })
+        },
+    )?;
     verify_writer(root, config, deadline)?;
     Ok(crate::observe::harness_live::InputSpan {
         position: i64::try_from(position).map_err(|_| ReadError::Unavailable)?,
         anchor: source.append_anchor(position)?,
-        rows: display,
+        rows,
     })
 }
 

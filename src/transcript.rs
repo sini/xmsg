@@ -299,20 +299,6 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn read_from(
-        &mut self,
-        scope: &str,
-        key: K,
-        cursor: Option<&str>,
-        min_start: u64,
-        open: impl FnOnce(Option<&B>) -> Result<(Source, B), ReadError>,
-        verify: impl FnOnce(&B) -> Result<(), ReadError>,
-        project: impl Fn(&Value) -> Result<Record, ReadError>,
-    ) -> Result<Page, ReadError> {
-        self.read_range(scope, key, cursor, min_start, None, open, verify, project)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_range(
         &mut self,
         scope: &str,

@@ -160,6 +160,7 @@ fn single_text_code(error: crate::observe_collector_net::Error) -> super::reques
 
 #[derive(PartialEq, Eq, Clone)]
 pub(super) struct HarnessRegistration {
+    pub(super) harness: crate::observe_export::Harness,
     source_at: Option<i64>,
     context: Option<u64>,
     pub(super) activity: Option<crate::observe::harness_live::ActivityWitness>,
@@ -542,7 +543,7 @@ impl ReadHub {
         &self,
         node: &str,
         session: &str,
-        live_codex: bool,
+        live: bool,
     ) -> Option<(
         std::sync::Arc<crate::observe_collector_net::Client>,
         String,
@@ -559,12 +560,14 @@ impl ReadHub {
             let d = &entry.descriptor;
             d.id == address
                 && d.kind == EndpointKind::Instance
-                && if live_codex {
-                    d.harness == Harness::Codex
+                && if live {
+                    (d.harness == Harness::Codex
                         && matches!(
                             d.state,
                             RegistrationState::Registered | RegistrationState::Seen
-                        )
+                        ))
+                        || (d.harness == Harness::Claude
+                            && d.state == RegistrationState::Registered)
                 } else {
                     d.state == RegistrationState::Registered
                         && matches!(d.harness, Harness::Codex | Harness::Claude | Harness::Agy)
@@ -572,6 +575,7 @@ impl ReadHub {
         })?;
         let endpoint = &entry.descriptor;
         let registration = HarnessRegistration {
+            harness: endpoint.harness.clone(),
             source_at: endpoint.source_at,
             context: endpoint
                 .context

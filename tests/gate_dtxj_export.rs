@@ -2451,3 +2451,189 @@ async fn inventory_scan_is_shared_and_keeps_controls_responsive() {
         1
     );
 }
+
+#[tokio::test]
+async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
+    use harness_transcript_fixture::{SESSION, TEXT};
+    use std::io::Write;
+    use xmsg::activity::store::StoredActivityRow;
+
+    let f = Fixture::new(&["observe"]).await;
+    harness_transcript_fixture::install(&f.state, f.directory.path());
+    f.configure(|peer| peer["observe_transcript"] = json!(true));
+    let path = f
+        .directory
+        .path()
+        .join("project")
+        .join(format!("{SESSION}.jsonl"));
+    let boot_file = f
+        .state
+        .agy_config
+        .proc_root
+        .join("sys/kernel/random/boot_id");
+    std::fs::create_dir_all(boot_file.parent().unwrap()).unwrap();
+    std::fs::write(boot_file, "fixture-boot\n").unwrap();
+    let epoch = "b".repeat(32);
+    let now = xmsg::storage::now_epoch_secs();
+    let mut activity = xmsg::activity::ActivityEngine::disabled();
+    activity.enabled = true;
+    activity.state_epoch = epoch.clone();
+    let row = StoredActivityRow {
+        address: SESSION.into(),
+        harness: xmsg::activity::ActivityHarness::Claude,
+        incarnation: 17,
+        owner: Some(xmsg::activity::OwnerProof {
+            pid: 42,
+            started_at: 123,
+        }),
+        owner_boot_id: Some("fixture-boot".into()),
+        state: xmsg::activity::ActivityState::Idle,
+        block: None,
+        reason: None,
+        open_correlations: Vec::new(),
+        last_native_seq: None,
+        last_event_id: None,
+        last_payload_digest: None,
+        changed_at: now,
+        fresh_at: now,
+        ended_at: None,
+        revision: 1,
+        stop_failed: false,
+    };
+    activity.rows.insert(SESSION.into(), row);
+    {
+        let db = f.state.db.lock().unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO session_activity_meta VALUES(1,?1,1)",
+            [&epoch],
+        )
+        .unwrap();
+        db.execute("INSERT INTO session_activity
+            (address,harness,incarnation,owner_pid,owner_started_at,owner_boot_id,state,open_correlations,changed_at,fresh_at)
+            VALUES(?1,'claude',17,42,123,'fixture-boot','idle','[]',?2,?2)", rusqlite::params![SESSION, now]).unwrap();
+    }
+    let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    xmsg::activity::register_runtime(
+        &f.state.db,
+        xmsg::activity::ActivityRuntime {
+            engine: Arc::new(Mutex::new(activity)),
+            tx,
+        },
+    );
+    let witness = json!({"state_epoch":epoch,"incarnation":17});
+    let open =
+        |checkpoint: Value| {
+            let witness = &witness;
+            let fixture = &f;
+            async move {
+                let (mut sender, task) = fixture.connect().await;
+                let request = hyper::Request::post("/fed/v2/observe/harness-live/claude")
+                .header("host", "localhost").header("content-type", "application/json")
+                .body(Full::new(Bytes::from(json!({
+                    "selection":{"session":SESSION,"checkpoint":checkpoint},"activity":witness
+                }).to_string()))).unwrap();
+                let response =
+                    tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                (response, task)
+            }
+        };
+    async fn frame(body: &mut hyper::body::Incoming) -> Option<Value> {
+        let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await
+            .unwrap()?;
+        Some(serde_json::from_slice(frame.unwrap().data_ref().unwrap()).unwrap())
+    }
+
+    let (response, first_task) = open(Value::Null).await;
+    assert_eq!(response.status(), 200);
+    let mut body = response.into_body();
+    let first = frame(&mut body).await.unwrap();
+    let page = &first["page"];
+    assert_eq!(first["snapshot"], true);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 32);
+    assert_eq!(page["rows"][0]["display"]["content"]["text"], TEXT);
+    assert!(!first.to_string().contains("u6-excluded-field-canary"));
+    let incarnation = page["incarnation"].clone();
+    let checkpoint = json!({"incarnation":incarnation,"offset":page["watermark"]});
+    let mut history = json!({"session":SESSION,"scope":"0".repeat(32),"page":1,"tail_v1":true,
+        "live_before":{"activity":witness,"before":{"incarnation":incarnation,"offset":page["rows"][0]["offset"]}}});
+    let (status, earlier) = fetch_harness_page(&f, history.clone()).await;
+    assert_eq!(status, 200, "{earlier}");
+    assert!(!earlier["events"].as_array().unwrap().is_empty());
+    let message = |text| {
+        json!({"type":"assistant","sessionId":SESSION,"message":{
+        "role":"assistant","content":[{"type":"thinking","thinking":"excluded-thinking"},
+          {"type":"tool_use","name":"Bash","input":{"command":"excluded-tool"}},{"type":"text","text":text}]}})
+    };
+
+    let mut output = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    write!(output, "{}", message("new delta")).unwrap();
+    assert!(frame(&mut body).await.unwrap()["page"]["rows"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    writeln!(output).unwrap();
+    let delta = frame(&mut body).await.unwrap();
+    assert_eq!(delta["page"]["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        delta["page"]["rows"][0]["display"]["content"]["text"],
+        "new delta"
+    );
+    assert!(!delta.to_string().contains("excluded-"));
+    drop(body);
+    first_task.abort();
+
+    let (response, replay_task) = open(checkpoint.clone()).await;
+    assert_eq!(response.status(), 200);
+    let mut replay = response.into_body();
+    let replay_frame = frame(&mut replay).await.unwrap();
+    assert_eq!(replay_frame["snapshot"], false);
+    assert_eq!(replay_frame["page"]["rows"], delta["page"]["rows"]);
+    for _ in 0..140 {
+        writeln!(output, "{}", message("retained new row")).unwrap();
+    }
+    drop(replay);
+    replay_task.abort();
+    let (response, gap_task) = open(checkpoint).await;
+    assert_eq!(response.status(), 200);
+    let gap = frame(&mut response.into_body()).await.unwrap();
+    assert_eq!(gap["page"]["gap"], true);
+    assert_eq!(gap["page"]["incarnation"], incarnation);
+    assert_eq!(gap["page"]["rows"], json!([]));
+    gap_task.abort();
+    history["live_before"]["before"]["offset"] = gap["page"]["watermark"].clone();
+    let (status, earlier) = fetch_harness_page(&f, history.clone()).await;
+    assert_eq!(status, 200, "{earlier}");
+
+    // Copy exactly the old bytes into a different file, so content alone cannot identify it.
+    std::fs::copy(&path, path.with_extension("new")).unwrap();
+    std::fs::rename(path.with_extension("new"), &path).unwrap();
+    let (status, _) = fetch_harness_page(&f, history).await;
+    assert_ne!(
+        status, 200,
+        "archive accepted the rotated file with an old live fence"
+    );
+    let (response, rotated_task) =
+        open(json!({"incarnation":incarnation,"offset":gap["page"]["watermark"]})).await;
+    assert_eq!(response.status(), 200);
+    let rotated = frame(&mut response.into_body()).await.unwrap();
+    assert_eq!(rotated["page"]["gap"], true);
+    assert_ne!(rotated["page"]["incarnation"], incarnation);
+    rotated_task.abort();
+
+    let (response, task) = open(Value::Null).await;
+    let mut live = response.into_body();
+    assert_eq!(frame(&mut live).await.unwrap()["snapshot"], true);
+    f.configure(|peer| peer["observe_transcript"] = json!(false));
+    assert!(
+        frame(&mut live).await.is_none(),
+        "withdrawn peer received another frame"
+    );
+    task.abort();
+}

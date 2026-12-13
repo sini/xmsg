@@ -51,22 +51,37 @@ impl Reader {
         cursor: Option<&str>,
         min_byte: u64,
     ) -> Result<Page, ReadError> {
-        if project_dir.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
-            || !crate::claim::is_uuid_shaped(session_id)
-        {
-            return Err(ReadError::Unavailable);
-        }
-        self.pager.read_from(
+        self.read_range(project_dir, scope, session_id, cursor, min_byte, None)
+    }
+
+    pub(crate) fn read_range(
+        &mut self,
+        project_dir: &Path,
+        scope: &str,
+        session_id: &str,
+        cursor: Option<&str>,
+        min_byte: u64,
+        boundary: Option<(u64, u64, String)>,
+    ) -> Result<Page, ReadError> {
+        let open = || {
+            let (file, binding) = open_verified(project_dir, session_id)?;
+            let source = Source::File(file);
+            if let Some((_, position, expected)) = &boundary {
+                if live_anchor(&source, binding, *position)? != *expected {
+                    return Err(ReadError::Changed);
+                }
+            }
+            Ok((source, binding))
+        };
+        self.pager.read_range(
             scope,
             (project_dir.to_owned(), session_id.to_owned()),
             cursor,
             min_byte,
-            |_| {
-                open_verified(project_dir, session_id)
-                    .map(|(file, binding)| (Source::File(file), binding))
-            },
+            boundary.as_ref().map(|(before, _, _)| *before),
+            |_| open(),
             |binding| {
-                if open_verified(project_dir, session_id)?.1 != *binding {
+                if open()?.1 != *binding {
                     return Err(ReadError::Changed);
                 }
                 Ok(())
@@ -74,6 +89,50 @@ impl Reader {
             |row| project(row, session_id).map(Record::Events),
         )
     }
+}
+
+fn live_anchor(source: &Source, binding: Binding, position: u64) -> Result<String, ReadError> {
+    let ((dev, ino), (file_dev, file_ino)) = (binding.directory, binding.file);
+    Ok(format!(
+        "{dev}:{ino}:{file_dev}:{file_ino}:{}",
+        source.append_anchor(position)?
+    ))
+}
+
+pub(crate) fn live_current(project: &Path, session: &str, position: u64, expected: &str) -> bool {
+    open_verified(project, session)
+        .and_then(|(file, binding)| live_anchor(&Source::File(file), binding, position))
+        .is_ok_and(|anchor| anchor == expected)
+}
+
+pub(crate) fn read_live_span(
+    project_dir: &Path,
+    session: &str,
+    after: Option<(u64, &str)>,
+) -> Result<crate::observe::harness_live::InputSpan, ReadError> {
+    let (file, binding) = open_verified(project_dir, session)?;
+    let source = Source::File(file);
+    if let Some((position, expected)) = after {
+        if live_anchor(&source, binding, position)? != expected {
+            return Err(ReadError::Changed);
+        }
+    }
+    let (position, rows) = crate::observe::harness_live::read_display_span(
+        &source,
+        after.map(|(position, _)| position),
+        |line| {
+            crate::transcript::decode_record(line, |row| project(row, session).map(Record::Events))
+        },
+    )?;
+    let anchor = live_anchor(&source, binding, position)?;
+    if !live_current(project_dir, session, position, &anchor) {
+        return Err(ReadError::Changed);
+    }
+    Ok(crate::observe::harness_live::InputSpan {
+        position: i64::try_from(position).map_err(|_| ReadError::Unavailable)?,
+        anchor,
+        rows,
+    })
 }
 
 pub(crate) fn current_byte_len(project_dir: &Path, session_id: &str) -> Option<u64> {
@@ -87,6 +146,11 @@ pub(crate) fn current_byte_len(project_dir: &Path, session_id: &str) -> Option<u
 }
 
 fn open_verified(project_dir: &Path, session_id: &str) -> Result<(File, Binding), ReadError> {
+    if project_dir.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
+        || !crate::claim::is_uuid_shaped(session_id)
+    {
+        return Err(ReadError::Unavailable);
+    }
     let directory = open_owned_directory(project_dir)?;
     let dir = directory.metadata().map_err(|_| ReadError::Unavailable)?;
     let name = format!("{session_id}.jsonl");

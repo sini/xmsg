@@ -202,6 +202,30 @@ pub(crate) fn codex_enabled(db: &Arc<Db>) -> bool {
     service(db).is_ok_and(|node| node.config.codex)
 }
 
+pub(crate) fn claude_live_project(
+    fs: &FedState,
+    session: &str,
+    activity: &crate::observe::harness_live::ActivityWitness,
+) -> Result<PathBuf, ReadError> {
+    let Binding::Claude(claim, project) = service(&fs.db)?.resolve(fs, session)? else {
+        return Err(ReadError::Unavailable);
+    };
+    let db = fs.db.lock().map_err(|_| ReadError::Unavailable)?;
+    let current = crate::recipient_body::current_incarnation(
+        &db,
+        &fs.agy_config.proc_root,
+        &format!("{session}@{}", fs.node_name),
+        Some(claim.pid),
+    )
+    .map_err(|_| ReadError::Unavailable)?;
+    if !current.is_some_and(|(epoch, incarnation)| {
+        epoch == activity.state_epoch && incarnation == activity.incarnation
+    }) {
+        return Err(ReadError::Changed);
+    }
+    Ok(project)
+}
+
 pub(crate) fn config_for_db(db: &Arc<Db>) -> Option<Config> {
     service(db).ok().map(|node| node.config.clone())
 }
@@ -474,7 +498,9 @@ impl Node {
         end_cut: Option<u64>,
     ) -> Result<Page, ReadError> {
         let cursor = query.cursor.as_deref();
-        if query.live_before.is_some() && !matches!(binding, Binding::Codex(_)) {
+        if query.live_before.is_some()
+            && !matches!(binding, Binding::Codex(_) | Binding::Claude(..))
+        {
             return Err(ReadError::Changed);
         }
         match binding {
@@ -530,9 +556,14 @@ impl Node {
                 )
             }
             Binding::Claude(_, project) => {
+                let boundary = query
+                    .live_before
+                    .as_ref()
+                    .map(|fence| fence.claude_boundary(fs, &query.session))
+                    .transpose()?;
                 readers
                     .claude
-                    .read_from(project, scope, &query.session, cursor, cut)
+                    .read_range(project, scope, &query.session, cursor, cut, boundary)
             }
             Binding::Agy(_) => {
                 let min_step = i64::try_from(cut).map_err(|_| ReadError::Unavailable)?;

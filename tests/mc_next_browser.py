@@ -239,6 +239,7 @@ class Fixture:
         self.attest = False         # set_approval rows carry an exact binding to their address's current generation
         self.harness_live = False
         self.harness_live_history = False
+        self.harness_live_claude = False
         self.harness_live_unsupported = False
         self.history_before = None
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
@@ -269,6 +270,7 @@ class Fixture:
         return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
                 + (["harness_live_lane"] if self.harness_live else [])
                 + (["harness_live_history"] if self.harness_live_history else [])
+                + (["harness_live_claude"] if self.harness_live_claude else [])
                 + (["text_batch"] if self.batch and self.bodies else []) + (
             ["send"] if self.send_cap else []))
 
@@ -1543,24 +1545,27 @@ def live_frame(fx, request, incarnation, entries, watermark, snapshot=False, gap
             "page": {"incarnation": incarnation, "watermark": watermark, "rows": rows, "gap": gap}}}))
 
 
-def cell_transcript_live(run):
+def exercise_transcript_live(run, node, endpoint_id):
+    def send_frame(request, incarnation, rows, watermark, *, source=node, **flags):
+        live_frame(run.fx, request, incarnation, rows, watermark, node=source, **flags)
+
     run.fx.harness_live = True
     run.fx.history_before = "older"
-    context, page = run.page(conv_hash(BOX, BUILD))
+    context, page = run.page(conv_hash(node, endpoint_id))
     try:
         page.locator("[data-source-tab='transcript']").click()
         first = wait_live_open(run.fx, 1)
-        assert first["query"] == {"session": BUILD.split("@")[0], "checkpoint": None}, first
+        assert first["query"] == {"session": endpoint_id.split("@")[0], "checkpoint": None}, first
         page.locator("[data-coverage] summary").click()
         page.get_by_role("button", name="Load older history").click()
         expect(page.get_by_role("button", name="Load older history")).to_have_count(0)
         assert frames_of(run.fx, "history")[-1]["before"] == "older"
         pane = page.locator("[data-transcript-pane]")
         first_epoch = "01J00000000000000000000001"
-        live_frame(run.fx, first, first_epoch, [(4, "Snapshot text")], 4, snapshot=True)
+        send_frame(first, first_epoch, [(4, "Snapshot text")], 4, snapshot=True)
         expect(pane.get_by_text("Snapshot text")).to_have_count(1)
-        live_frame(run.fx, first, first_epoch, [(5, "Wrong source")], 5, node=LAP)
-        live_frame(run.fx, first, first_epoch, [(5, "Live text")], 5)
+        send_frame(first, first_epoch, [(5, "Wrong source")], 5, source=LAP)
+        send_frame(first, first_epoch, [(5, "Live text")], 5)
         expect(pane.get_by_text("Wrong source")).to_have_count(0)
         expect(pane.get_by_text("Live text")).to_have_count(1)
         assert len(frames_of(run.fx, "harness_live")) == 1
@@ -1570,7 +1575,7 @@ def cell_transcript_live(run):
         expect(pane.locator("[data-live-transcript-state='reconnecting']")).to_contain_text("Live unavailable, resuming")
         second = wait_live_open(run.fx, 2)
         assert second["query"]["checkpoint"] == {"incarnation": first_epoch, "offset": 5}, second
-        live_frame(run.fx, second, first_epoch, [(5, "Live text"), (6, "Replayed text")], 6)
+        send_frame(second, first_epoch, [(5, "Live text"), (6, "Replayed text")], 6)
         expect(pane.get_by_text("Replayed text")).to_have_count(1)
         expect(pane.get_by_text("Live text")).to_have_count(1)
 
@@ -1578,12 +1583,12 @@ def cell_transcript_live(run):
         third = wait_live_open(run.fx, 3)
         assert third["query"]["checkpoint"]["offset"] == 6, third
         new_epoch = "01J00000000000000000000002"
-        live_frame(run.fx, third, new_epoch, [], 4, gap=True)
+        send_frame(third, new_epoch, [], 4, gap=True)
         expect(pane.locator("[data-live-transcript-state='gap']")).to_contain_text("gap")
         pane.get_by_role("button", name="Load latest transcript").click()
         fourth = wait_live_open(run.fx, 4)
         assert fourth["query"]["checkpoint"] is None
-        live_frame(run.fx, fourth, new_epoch, [(4, "New incarnation")], 4, snapshot=True)
+        send_frame(fourth, new_epoch, [(4, "New incarnation")], 4, snapshot=True)
         expect(pane.get_by_text("New incarnation")).to_have_count(1)
         expect(pane.get_by_text("Replayed text")).to_have_count(0)
         page.locator("[data-source-tab='xmsg']").click()
@@ -1595,6 +1600,15 @@ def cell_transcript_live(run):
                 for f in frames_of(run.fx, "unsubscribe")), timeout=5)
     finally:
         context.close()
+
+
+def cell_transcript_live(run):
+    exercise_transcript_live(run, BOX, BUILD)
+
+
+def cell_claude_live(run):
+    run.fx.harness_live_claude = True
+    exercise_transcript_live(run, WS1, LEAD)
 
 
 def cell_transcript_live_history(run):
@@ -2994,6 +3008,7 @@ CELLS = {
     "transcript-tail-retry": cell_transcript_tail_retry,
     "transcript-tail-legacy": cell_transcript_tail_legacy,
     "transcript-live": cell_transcript_live,
+    "claude-live": cell_claude_live,
     "transcript-live-follow": cell_transcript_live_follow,
     "transcript-live-history": cell_transcript_live_history,
     "transcript-live-revoked": cell_transcript_live_revoked,
@@ -3056,6 +3071,9 @@ WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-e
                 "send-receipt", "send-draft-survives")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("claude-live-disabled", "claude-live", "model.ts",
+     '(d.harness === "claude" && client.has("harness_live_claude"))', "false"),
+
     ("addr-live-skips-live-label", "addr-live-label", "../../mc-roster/src/projection.ts",
      "  if (live) return { text: live };", '  if (live) return { text: "outside your grant" };'),
     ("addr-historical-skips-retained", "addr-historical-label", "../../mc-roster/src/projection.ts",

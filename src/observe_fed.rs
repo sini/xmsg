@@ -252,7 +252,8 @@ pub fn router(fed: Arc<FedState>) -> Router {
         .route("/fed/v2/observe/reply", get(reply))
         .route("/fed/v2/observe/message", get(message))
         .route("/fed/v2/observe/texts", post(texts))
-        .route("/fed/v2/observe/harness-live", post(harness_live))
+        .route(crate::observe::harness_live::CODEX_PATH, post(harness_live))
+        .route(crate::observe::harness_live::CLAUDE_PATH, post(claude_live))
         .route(
             "/fed/v2/observe/harness-transcript",
             post(harness_transcript),
@@ -605,6 +606,7 @@ struct HarnessStream {
     admission: Admission,
     requester: Arc<AuthenticatedPeer>,
     query: crate::observe::harness_live::Query,
+    harness: crate::observe::harness_live::Harness,
     deadline: std::time::Instant,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -629,9 +631,11 @@ impl HarnessStream {
     async fn capture(
         self: Arc<Self>,
         query: crate::observe::harness_live::Query,
-    ) -> Result<crate::observe::harness_live::Page, AppError> {
+    ) -> Result<crate::observe::harness_live::Capture, AppError> {
         tokio::task::spawn_blocking(move || {
-            crate::observe::harness_live::capture(&self.state.fed, &query, || self.current())
+            crate::observe::harness_live::capture(&self.state.fed, &query, self.harness, || {
+                self.current()
+            })
         })
         .await
         .map_err(|_| unavailable())?
@@ -648,7 +652,27 @@ async fn harness_live(
     State(state): State<Arc<ExportState>>,
     request: Request,
 ) -> Result<Response, AppError> {
-    use crate::observe::harness_live::{Checkpoint, Query};
+    harness_live_inner(state, request, crate::observe::harness_live::Harness::Codex).await
+}
+
+async fn claude_live(
+    State(state): State<Arc<ExportState>>,
+    request: Request,
+) -> Result<Response, AppError> {
+    harness_live_inner(
+        state,
+        request,
+        crate::observe::harness_live::Harness::Claude,
+    )
+    .await
+}
+
+async fn harness_live_inner(
+    state: Arc<ExportState>,
+    request: Request,
+    harness: crate::observe::harness_live::Harness,
+) -> Result<Response, AppError> {
+    use crate::observe::harness_live::{Capture, Checkpoint, Query};
 
     let requester = request
         .extensions()
@@ -695,6 +719,7 @@ async fn harness_live(
         admission,
         requester,
         query,
+        harness,
         deadline: std::time::Instant::now() + Duration::from_secs(300),
         _permit: permit,
     });
@@ -713,7 +738,7 @@ async fn harness_live(
                 return None;
             }
             let snapshot = first.is_some() && query.selection.checkpoint.is_none();
-            let page = if let Some(first) = first {
+            let Capture { page, proof } = if let Some(first) = first {
                 first
             } else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -754,7 +779,7 @@ async fn harness_live(
             let length = bytes.len();
             let audited = tokio::task::spawn_blocking(move || {
                 release.current()
-                    && release.query.generation_current(&release.state.fed)
+                    && proof.current(&release.state.fed, &release.query)
                     && crate::harness_transcript::audit_live(
                         &release.state.fed,
                         &release.admission.peer,
@@ -762,10 +787,14 @@ async fn harness_live(
                         Some(length),
                     )
                     .is_ok()
+                    && proof.current(&release.state.fed, &release.query)
             })
             .await
             .ok()?;
-            if !audited || !stream.current() || !stream.query.generation_current(&stream.state.fed)
+            if !audited
+                || !stream.current()
+                || (stream.harness == crate::observe::harness_live::Harness::Codex
+                    && !stream.query.codex_current(&stream.state.fed))
             {
                 return None;
             }

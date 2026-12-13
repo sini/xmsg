@@ -715,10 +715,16 @@ pub(super) async fn open_live(
         )
         .map_err(|_| Code::Unavailable)?;
     }
+    let harness = match binding.registration.harness {
+        crate::observe_export::Harness::Claude => crate::observe::harness_live::Harness::Claude,
+        crate::observe_export::Harness::Codex => crate::observe::harness_live::Harness::Codex,
+        _ => return Err(Code::Unsupported),
+    };
     let connection = binding
         .client
         .harness_live(
             &binding.node,
+            harness,
             crate::observe::harness_live::Query {
                 selection,
                 activity,

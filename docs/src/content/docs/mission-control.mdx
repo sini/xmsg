@@ -518,10 +518,10 @@ to populate **Channel** and **Graph**, with **Load older** paging and an explici
 `history before <time> is not retained` boundary when the store's retention
 floor is reached. Viewers do not receive history backfill.
 
-### Planned live Codex transcripts
+### Planned live Codex and Claude transcripts
 
 Open **Harness transcript** in the Mission Control preview to watch a
-registered Codex session on a direct source. The newest page includes text
+registered Codex or Claude session on a direct source. The newest page includes text
 and later entries arrive on the same transcript connection. Controls use
 the ordinary connection. When you are reading earlier
 entries, **New transcript entries** takes you back to the tail.
@@ -534,7 +534,8 @@ the same point.
 On reconnect the preview resumes from the last applied entry. If the source
 cannot replay that position, the preview shows a gap and offers **Load latest
 transcript**. When a source supports transcript pages only, the preview uses
-the read-only pager.
+the read-only pager. Claude reads use the configured Claude transcript project and the live
+session registration. If the transcript file rotates, an older checkpoint shows a gap.
 
 ### Direct node streaming
 
