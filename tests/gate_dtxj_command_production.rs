@@ -3029,7 +3029,16 @@ async fn s10_codex_mc_send_e2e_and_target_changed() {
     let app_state = Arc::new(xmsg::http::AppState {
         max_attachment_bytes: 8 * 1024 * 1024,
         sessions_dirs: vec![send.directory.path().to_path_buf()],
-        agy_config: xmsg::agy::AgyConfig::default(),
+        agy_config: xmsg::agy::AgyConfig {
+            presence_dir: send.directory.path().join("presence"),
+            proc_locks_path: send.directory.path().join("proc_locks"),
+            proc_root: Path::new(xmsg::process::LIVE_PROC_ROOT).to_path_buf(),
+            agy_bin: "agy".to_string(),
+            trusted_agy_exes: Vec::new(),
+            brain_dir: send.directory.path().join("brain"),
+            agy_exe_strict: false,
+            exe_drift: xmsg::process::new_exe_drift_slot(),
+        },
         agy_store: xmsg::agy::new_agy_store(),
         pi_store: xmsg::pi::new_pi_store(),
         pi_notify_tx,
