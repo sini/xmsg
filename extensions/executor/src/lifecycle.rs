@@ -426,7 +426,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         if binding(&tx, &native.identity.session_id, native.identity.generation)? != *native {
             return Err(ErrorCode::PendingMismatch);
         }
@@ -479,8 +479,16 @@ impl Journal {
             }
         };
         let res = self.write_reserved_frames(&submission, frames, clock, writer);
-        if res.is_err() {
-            driver.transport_lost();
+        if let Err(err) = res {
+            if !matches!(
+                err,
+                ErrorCode::JournalBusy
+                    | ErrorCode::PendingMismatch
+                    | ErrorCode::DeadlineExpired
+                    | ErrorCode::RequestConflict
+            ) {
+                driver.transport_lost();
+            }
         }
         res
     }
@@ -507,11 +515,12 @@ impl Journal {
         let id = submission.admission_id;
         let epoch = &submission.binding.transport_epoch;
         let policy = self.runtime_policy.clone();
+        let mut write_attempted = false;
         let result = (|| {
             let tx = self
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage)?;
+                .map_err(journal::metadata_error)?;
             let (principal, request, target) = effect_request(&tx, id)?;
             Self::require_native_effect(
                 policy.as_deref(),
@@ -534,13 +543,14 @@ impl Journal {
             if current.expires_at <= now || request.deadline.is_some_and(|at| at <= now) {
                 return Err(ErrorCode::DeadlineExpired);
             }
-            let submitting:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_operations WHERE admission_id=?1 AND state='submitting' AND transport_epoch=?2)",params![id,epoch],|r|r.get(0)).map_err(storage)?;
+            let submitting:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM native_operations WHERE admission_id=?1 AND state='submitting' AND transport_epoch=?2)",params![id,epoch],|r|r.get(0)).map_err(journal::metadata_error)?;
             if !submitting {
                 return Err(ErrorCode::RequestConflict);
             }
             if matches!(submission.command, Command::Prompt { .. }) {
                 check_owned_prompt_write(&tx, &submission.binding)?;
             }
+            write_attempted = true;
             for frame in &frames {
                 crate::framing::write_frame(writer, frame).map_err(|_| ErrorCode::Storage)?;
             }
@@ -550,33 +560,48 @@ impl Journal {
                 }
                 _ => None,
             };
-            tx.execute("UPDATE native_operations SET state='submitted',rpc_id=?1 WHERE admission_id=?2 AND state='submitting'",params![rpc,id]).map_err(storage)?;
-            tx.commit().map_err(storage)
+            tx.execute("UPDATE native_operations SET state='submitted',rpc_id=?1 WHERE admission_id=?2 AND state='submitting' AND transport_epoch=?3",params![rpc,id,epoch]).map_err(journal::metadata_error)?;
+            tx.commit().map_err(journal::metadata_error)
         })();
         if let Err(error) = result {
-            self.native_write_unknown(submission)?;
+            if write_attempted || error != ErrorCode::JournalBusy {
+                let _ = self.native_write_unknown(submission);
+            }
             return Err(error);
         }
         Ok(true)
     }
 
-    fn native_write_unknown(&self, submission: &NativeSubmission) -> Result<(), ErrorCode> {
-        self.db
+    fn native_write_unknown(&mut self, submission: &NativeSubmission) -> Result<(), ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let current = binding(
+            &tx,
+            &submission.binding.identity.session_id,
+            submission.binding.identity.generation,
+        )?;
+        if current != submission.binding {
+            return Err(ErrorCode::PendingMismatch);
+        }
+        let changed = tx
             .execute(
-                "UPDATE native_operations SET state='unknown' WHERE admission_id=?1",
-                [submission.admission_id],
+                "UPDATE native_operations SET state='unknown' WHERE admission_id=?1 AND state='submitting' AND transport_epoch=?2",
+                params![submission.admission_id, submission.binding.transport_epoch],
             )
-            .map_err(storage)?;
-        self.db
-            .execute(
+            .map_err(journal::metadata_error)?;
+        if changed == 1 {
+            tx.execute(
                 "UPDATE sessions SET state='unknown' WHERE id=?1 AND generation=?2",
                 params![
                     submission.binding.identity.session_id,
                     integer(submission.binding.identity.generation)?
                 ],
             )
-            .map_err(storage)?;
-        Ok(())
+            .map_err(journal::metadata_error)?;
+        }
+        tx.commit().map_err(journal::metadata_error)
     }
 
     pub(crate) fn require_native_effect(
@@ -661,7 +686,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         let identity = serde_json::to_string(&native.identity).map_err(storage)?;
         let id: i64 = tx.query_row("SELECT admission_id FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3 AND state IN('spawn_intent','running')",params![native.identity.session_id,integer(native.identity.generation)?,identity],|r|r.get(0)).optional().map_err(storage)?.ok_or(ErrorCode::StaleGeneration)?;
         let selected = crate::execution::revalidate_dispatch(&tx, id, now)?;
@@ -730,7 +755,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         let (principal, request, target) = effect_request(&tx, id)?;
         if !matches!(
             request.action,
@@ -811,7 +836,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         let (principal, request, target) = effect_request(&tx, id)?;
         let selected = Self::require_native_effect(
             policy.as_deref(),
@@ -1092,7 +1117,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(journal::metadata_error)?;
         if turn_budget_fenced(&tx, native)? {
             return Err(ErrorCode::ResourceLimit);
         }

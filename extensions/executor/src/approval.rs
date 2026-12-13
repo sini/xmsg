@@ -479,7 +479,7 @@ pub(crate) fn record_permission_refusal(
 ) -> Result<(), ErrorCode> {
     let last = serde_json::to_string(refusal).map_err(|_| ErrorCode::Storage)?;
     let generation = i64::try_from(native.identity.generation).map_err(|_| ErrorCode::Storage)?;
-    db.execute("INSERT INTO permission_refusals VALUES(?1,?2,1,?3) ON CONFLICT(session_id,generation) DO UPDATE SET count=count+1,last=excluded.last",params![native.identity.session_id,generation,last]).map_err(|_|ErrorCode::Storage)?;
+    db.execute("INSERT INTO permission_refusals VALUES(?1,?2,1,?3) ON CONFLICT(session_id,generation) DO UPDATE SET count=count+1,last=excluded.last",params![native.identity.session_id,generation,last]).map_err(crate::journal::metadata_error)?;
     Ok(())
 }
 
@@ -919,8 +919,8 @@ impl crate::journal::Journal {
             let tx = self
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|_| ErrorCode::Storage)?;
-            let (raw,payload,state):(String,String,String)=tx.query_row("SELECT p.record,d.payload,p.state FROM native_pending p JOIN decisions d ON d.approval_id=p.approval_id WHERE p.approval_id=?1",[approval_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(|_|ErrorCode::Storage)?.ok_or(ErrorCode::PendingMismatch)?;
+                .map_err(crate::journal::metadata_error)?;
+            let (raw,payload,state):(String,String,String)=tx.query_row("SELECT p.record,d.payload,p.state FROM native_pending p JOIN decisions d ON d.approval_id=p.approval_id WHERE p.approval_id=?1",[approval_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(crate::journal::metadata_error)?.ok_or(ErrorCode::PendingMismatch)?;
             if state != "decision_recorded" {
                 return Err(ErrorCode::AlreadyConsumed);
             }
@@ -985,11 +985,11 @@ impl crate::journal::Journal {
                 }
                 return Err(err);
             }
-            let changed=tx.execute("UPDATE native_pending SET state='response_submitting' WHERE approval_id=?1 AND state='decision_recorded'",[approval_id]).map_err(|_|ErrorCode::Storage)?;
+            let changed=tx.execute("UPDATE native_pending SET state='response_submitting' WHERE approval_id=?1 AND state='decision_recorded'",[approval_id]).map_err(crate::journal::metadata_error)?;
             if changed != 1 {
                 return Err(ErrorCode::AlreadyConsumed);
             }
-            tx.commit().map_err(|_| ErrorCode::Storage)?;
+            tx.commit().map_err(crate::journal::metadata_error)?;
             (pending, stored_call)
         };
         let call_request = match &call {
@@ -1019,35 +1019,59 @@ impl crate::journal::Journal {
                 return Err(ErrorCode::PendingMismatch);
             }
         };
-        let result = (|| {
-            let tx = self
-                .db
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .map_err(|_| ErrorCode::Storage)?;
-            let current: String = tx
-                .query_row(
-                    "SELECT state FROM native_pending WHERE approval_id=?1",
+        let tx2_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut write_attempted;
+        let result = loop {
+            write_attempted = false;
+            let attempt = (|| {
+                let tx = self
+                    .db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(crate::journal::metadata_error)?;
+                let current: String = tx
+                    .query_row(
+                        "SELECT state FROM native_pending WHERE approval_id=?1",
+                        [approval_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(crate::journal::metadata_error)?;
+                if current != "response_submitting" {
+                    return Err(ErrorCode::AlreadyConsumed);
+                }
+                call.response_authority(&tx, clock, policy.as_deref())?;
+                write_attempted = true;
+                crate::framing::write_frame(writer, &frame).map_err(|_| ErrorCode::Storage)?;
+                tx.execute(
+                    "UPDATE native_pending SET state='response_submitted' WHERE approval_id=?1 AND state='response_submitting'",
                     [approval_id],
-                    |r| r.get(0),
                 )
-                .map_err(|_| ErrorCode::Storage)?;
-            if current != "response_submitting" {
-                return Err(ErrorCode::AlreadyConsumed);
+                .map_err(crate::journal::metadata_error)?;
+                tx.commit().map_err(crate::journal::metadata_error)
+            })();
+            match attempt {
+                Err(ErrorCode::JournalBusy)
+                    if !write_attempted && std::time::Instant::now() < tx2_deadline =>
+                {
+                    std::thread::sleep(
+                        tx2_deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .min(std::time::Duration::from_millis(10)),
+                    );
+                }
+                other => break other,
             }
-            call.response_authority(&tx, clock, policy.as_deref())?;
-            crate::framing::write_frame(writer, &frame).map_err(|_| ErrorCode::Storage)?;
-            tx.execute("UPDATE native_pending SET state='response_submitted' WHERE approval_id=?1 AND state='response_submitting'",[approval_id]).map_err(|_|ErrorCode::Storage)?;
-            tx.commit().map_err(|_| ErrorCode::Storage)
-        })();
+        };
         if let Err(error) = result {
-            driver.transport_lost();
-            self.db
-                .execute(
-                    "UPDATE native_pending SET state='unknown' WHERE approval_id=?1",
-                    [approval_id],
-                )
-                .map_err(|_| ErrorCode::Storage)?;
-            self.native_transport_unknown(&pending.binding)?;
+            if write_attempted {
+                driver.transport_lost();
+            }
+            let _ = self.db.execute(
+                "UPDATE native_pending SET state='unknown' WHERE approval_id=?1 AND state='response_submitting'",
+                [approval_id],
+            );
+            if write_attempted {
+                let _ = self.native_transport_unknown(&pending.binding);
+            }
             return Err(error);
         }
         Ok(())
@@ -1078,16 +1102,16 @@ impl crate::journal::Journal {
             i64::try_from(native.identity.generation).map_err(|_| ErrorCode::Storage)?;
         // Runs every loop pass: only a read unless something has expired, so it never
         // competes for the journal's write lock.
-        let due: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.transport_epoch=?3 AND p.state IN('pending','decision_recorded') AND a.expires_at<=?4)",params![native.identity.session_id,generation,native.transport_epoch,now],|r|r.get(0)).map_err(|_|ErrorCode::Storage)?;
+        let due: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.transport_epoch=?3 AND p.state IN('pending','decision_recorded') AND a.expires_at<=?4)",params![native.identity.session_id,generation,native.transport_epoch,now],|r|r.get(0)).map_err(crate::journal::metadata_error)?;
         if !due {
             return Ok(Vec::new());
         }
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let records = {
-            let mut statement=tx.prepare("SELECT record FROM native_pending WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')").map_err(|_|ErrorCode::Storage)?;
+            let mut statement=tx.prepare("SELECT record FROM native_pending WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')").map_err(crate::journal::metadata_error)?;
             let records = statement
                 .query_map(
                     params![
@@ -1097,9 +1121,9 @@ impl crate::journal::Journal {
                     ],
                     |r| r.get::<_, String>(0),
                 )
-                .map_err(|_| ErrorCode::Storage)?
+                .map_err(crate::journal::metadata_error)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| ErrorCode::Storage)?;
+                .map_err(crate::journal::metadata_error)?;
             records
         };
         let mut expired = Vec::new();
@@ -1109,15 +1133,15 @@ impl crate::journal::Journal {
             if pending.expires_at > now {
                 continue;
             }
-            tx.execute("UPDATE native_pending SET state='expired' WHERE approval_id=?1 AND state IN('pending','decision_recorded')",[&pending.approval_id]).map_err(|_|ErrorCode::Storage)?;
+            tx.execute("UPDATE native_pending SET state='expired' WHERE approval_id=?1 AND state IN('pending','decision_recorded')",[&pending.approval_id]).map_err(crate::journal::metadata_error)?;
             tx.execute(
                 "UPDATE approvals SET consumed=1 WHERE id=?1",
                 [&pending.approval_id],
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
             expired.push(pending);
         }
-        tx.commit().map_err(|_| ErrorCode::Storage)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
         Ok(expired)
     }
     pub(crate) fn record_native_pending(
