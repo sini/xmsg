@@ -15,6 +15,19 @@ fn setup_claude_env(
     dir: &std::path::Path,
     session_id: &str,
 ) -> (Arc<AppState>, std::path::PathBuf, std::path::PathBuf) {
+    let (state, agent_sock, claude_sock, _) = setup_claude_env_with_signal(dir, session_id);
+    (state, agent_sock, claude_sock)
+}
+
+fn setup_claude_env_with_signal(
+    dir: &std::path::Path,
+    session_id: &str,
+) -> (
+    Arc<AppState>,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    tokio::sync::watch::Receiver<usize>,
+) {
     // Q1: call_agent_sock rejects dirs wider than 0700 without waiting 5 s.
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let mut db = Connection::open_in_memory().unwrap();
@@ -71,6 +84,7 @@ fn setup_claude_env(
 
     let db_for_ingest = db_arc.clone();
     let engine_for_ingest = rt.engine.clone();
+    let (ingested_tx, ingested) = tokio::sync::watch::channel(0usize);
     tokio::spawn(async move {
         while let Some(frame) = rx.recv().await {
             let mut db = db_for_ingest.lock().unwrap();
@@ -82,6 +96,7 @@ fn setup_claude_env(
                 storage::now_epoch_secs(),
                 tokio::time::Instant::now(),
             );
+            ingested_tx.send_modify(|n| *n += 1);
         }
     });
 
@@ -111,7 +126,7 @@ fn setup_claude_env(
     });
 
     let agent_sock = dir.join("agent.sock");
-    (state, agent_sock, sessions_dir)
+    (state, agent_sock, sessions_dir, ingested)
 }
 
 #[tokio::test]
@@ -512,7 +527,7 @@ async fn oop_stop_hook_delivers(accept_delay: Duration, limit: Duration) {
     let dir = tempfile::tempdir().unwrap();
     let sid = "55555555-5555-4555-8555-555555555555";
     let lead_sid = "lead-svc-oop";
-    let (state, agent_sock, _) = setup_claude_env(dir.path(), sid);
+    let (state, agent_sock, _, mut ingested) = setup_claude_env_with_signal(dir.path(), sid);
 
     let proc_start = xmsg::process::starttime(
         std::path::Path::new(xmsg::process::LIVE_PROC_ROOT),
@@ -628,6 +643,13 @@ async fn oop_stop_hook_delivers(accept_delay: Duration, limit: Duration) {
         "out-of-process Stop hook took {elapsed:?} (expected < {limit:?})"
     );
 
+    // Wait on the real ingest marker so the awaited-reply worker's 2 s interval sees the
+    // ingested Stop frame on its first tick rather than racing the post-ack async path.
+    tokio::time::timeout(Duration::from_secs(10), ingested.wait_for(|&n| n >= 1))
+        .await
+        .expect("Stop hook frame must reach ActivityEngine ingest")
+        .unwrap();
+
     let worker_state = state.clone();
     let worker = tokio::spawn(async move {
         xmsg::awaited_reply::run_with_release_hook_for_test(
@@ -639,7 +661,7 @@ async fn oop_stop_hook_delivers(accept_delay: Duration, limit: Duration) {
     });
 
     let mut delivered_bodies = Vec::new();
-    for _ in 0..40 {
+    for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let db = state.db.lock().unwrap();
         let mut stmt = db
