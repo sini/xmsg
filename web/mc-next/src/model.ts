@@ -21,11 +21,9 @@ export function generationOf(entry: EndpointEntry): number {
 }
 
 /**
- * Inline Approve/Deny in the preview. Off: every request hands off to the current Requests view or the
- * session. Even on, only a request whose row the executor attests to this conversation (attestedGeneration)
- * is decided inline; the tests build with it on to keep the decision path honest.
+ * Inline Approve/Deny requires a current decision grant and an attested conversation binding.
  */
-export const INLINE_DECIDE = false;
+export const INLINE_DECIDE = true;
 
 /** One approval: its executor session generation and its approval_ref. Decision state is kept per approval. */
 export function decisionKey(node: string, session: string, generation: number, approvalRef: string): string {
@@ -407,7 +405,7 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
       const attested = attestedGeneration(r, entry) === conv.generation;
       if (expiresAt !== undefined && expiresAt <= serverNow) out.push({ key, kind: "expired", what, expiresAt, action, unattested: !attested });
       else if (!pa?.approval_ref) out.push({ key, kind: "answer", what, expiresAt, action, unattested: !attested });
-      else if (INLINE_DECIDE && attested && r.binding && client.has("commands") && view.commands?.includes("decide")) {
+      else if (INLINE_DECIDE && attested && r.binding && client.canDecide(conv.node)) {
         out.push({ key, kind: "decide", what, expiresAt, action, decide: {
           node: conv.node, session: r.session_id, generation: r.generation, convGeneration: conv.generation,
           toolLabel: pa.tool_label, expiresAt: pa.expires_at, approvalRef: pa.approval_ref, action: pa.action,

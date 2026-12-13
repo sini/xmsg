@@ -612,6 +612,11 @@ export class Client {
     }
   }
 
+  canDecide(node: string): boolean {
+    return this.admitted && !this.viewer && this.store.wsOpen && this.has("commands") &&
+      this.executorRead(node) === "ok" && this.store.executors.get(node)?.commands?.includes("decide") === true;
+  }
+
   /**
    * The approval as the executor reports it now, if it is still exactly the one targeted: same
    * session generation, approval_ref, tool, action and expiry, unexpired, read in full, and still
@@ -621,11 +626,12 @@ export class Client {
     const row = this.store.executors.get(t.node)?.sessions.find((r) => r.session_id === t.session && r.generation === t.generation);
     const pa = row?.attention.pending_approval;
     const entry = row?.binding ? this.store.nodes.get(t.node)?.endpoints.find((e) => e.descriptor.id === row.binding?.endpoint) : undefined;
-    return this.executorRead(t.node) === "ok" && row?.attention.state === "awaiting_approval" &&
+    return this.canDecide(t.node) && row?.attention.state === "awaiting_approval" &&
       pa?.approval_ref === t.approvalRef && pa.tool_label === t.toolLabel && pa.expires_at === t.expiresAt &&
       JSON.stringify(pa.action ?? null) === JSON.stringify(t.action ?? null) &&
       pa.expires_at * 1000 > this.store.nowServerMs(Date.now()) &&
-      entry !== undefined && attestedGeneration(row, entry) === t.convGeneration;
+      sameBinding(row.binding, t.binding) && entry !== undefined &&
+      attestedGeneration(row, entry) === t.convGeneration;
   }
 
 
@@ -669,8 +675,7 @@ export class Client {
       this.decideById.delete(msg.re);
       const p = msg.presentation;
       const param = (name: string) => p.params.find((e) => e.name === name)?.value;
-      // The server's decide presentation names no approval_ref (it keeps the reference out of the
-      // prepared reply), so the commit could not be tied to the approval shown: hand off instead.
+      // A server that omits the approval reference cannot verify the decision shown.
       const unverifiable = param("approval_ref") === undefined;
       const mismatch = unverifiable || msg.request_id !== d.requestId || p.verb !== "decide" || p.node !== d.target.node ||
           p.selector.session_id !== d.target.session || p.selector.generation !== d.target.generation ||
@@ -755,7 +760,7 @@ export class Client {
    * expired or already-answered approval is not sent.
    */
   decide(target: DecideTarget, choice: "approve" | "deny"): void {
-    if (!INLINE_DECIDE || this.viewer || !this.store.wsOpen || !this.has("commands") || !this.stillCurrent(target)) return;
+    if (!INLINE_DECIDE || !this.stillCurrent(target)) return;
     const key = decisionKey(target.node, target.session, target.generation, target.approvalRef);
     // Unsettled (unknown or held) is never retried as a new request: it is reconciled or answered in the session.
     if (decisionBusy(this.store.executorDecisions.get(key)?.state)) return;
