@@ -1921,13 +1921,12 @@ pub(crate) fn live_owner_incarnation(
 ) -> Option<u64> {
     if let Ok(guard) = store.read() {
         for (key, info) in guard.iter() {
-            if key == &session.session_id
+            if (key == &session.session_id
                 || info.conversation_id == session.session_id
-                || session.name.as_deref() == Some(info.conversation_id.as_str())
+                || session.name.as_deref() == Some(info.conversation_id.as_str()))
+                && is_agy_session_alive(&config.proc_root, info)
             {
-                if is_agy_session_alive(&config.proc_root, info) {
-                    return info.starttime.parse::<u64>().ok().map(|s| s.max(1));
-                }
+                return info.starttime.parse::<u64>().ok().map(|s| s.max(1));
             }
         }
     }

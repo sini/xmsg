@@ -1410,6 +1410,7 @@ fn verify_target_binding(
     verify_target_binding_with_db(&db, local, target, binding)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn deliver_until(
     local: &Local<'_>,
     target: &ResolvedTarget,
