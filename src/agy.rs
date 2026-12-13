@@ -1848,6 +1848,7 @@ pub fn sweep_agy_subagent_queues(
                     message.from_name, message.id, message.body
                 ),
                 delivered_at: None,
+                expected_incarnation: None,
             };
             crate::storage::insert_agy_message(conn, &agy_msg)
                 .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -1905,6 +1906,32 @@ pub async fn flush_agy_queue(
     deliver_prepared_agy_queue(config, store, db, session_key, conv_id, pending_msgs).await;
 }
 
+pub(crate) fn live_owner_incarnation(
+    config: &AgyConfig,
+    store: &AgyStore,
+    session: &Session,
+) -> Option<u64> {
+    if let Ok(guard) = store.read() {
+        for (key, info) in guard.iter() {
+            if key == &session.session_id
+                || info.conversation_id == session.session_id
+                || session.name.as_deref() == Some(info.conversation_id.as_str())
+            {
+                if is_agy_session_alive(&config.proc_root, info) {
+                    return info.starttime.parse::<u64>().ok().map(|s| s.max(1));
+                }
+            }
+        }
+    }
+    if session.pid > 0 {
+        return crate::process::starttime(&config.proc_root, session.pid)
+            .ok()
+            .and_then(|st| st.parse::<u64>().ok())
+            .map(|s| s.max(1));
+    }
+    None
+}
+
 async fn deliver_prepared_agy_queue(
     config: &AgyConfig,
     store: &AgyStore,
@@ -1933,6 +1960,17 @@ async fn deliver_prepared_agy_queue(
     };
 
     for msg in pending_msgs {
+        if let Some(expected) = msg.expected_incarnation {
+            if live_owner_incarnation(config, store, &session) != Some(expected) {
+                let now = crate::storage::now_epoch_secs();
+                if let Ok(db_lock) = db.lock() {
+                    let _ = crate::storage::mark_agy_message_delivered(&db_lock, &msg.id, now);
+                    let _ =
+                        crate::storage::update_message_outcome(&db_lock, &msg.id, "target_changed");
+                }
+                continue;
+            }
+        }
         match deliver_agy_envelope(config, store, &session, &msg.from_name, &msg.envelope).await {
             Ok(()) => {
                 let now = crate::storage::now_epoch_secs();

@@ -3190,6 +3190,8 @@ async fn projection_budget_sustains_a_fleet_with_three_open_views_per_node() {
 pub const WIRE_VERSION: u32 = 2;
 // Only service-only sends use this version. A v2-only peer rejects it before delivery.
 pub(crate) const SERVICE_ONLY_WIRE_VERSION: u32 = 3;
+// Only target-bound Codex/agy sends use this version. Older peers reject it before delivery.
+pub(crate) const TARGET_BOUND_WIRE_VERSION: u32 = 4;
 
 /// The hop mark (A3, X26): set by the node that forwarded an envelope, which attests the
 /// origin's node. An envelope carrying it is never forwarded again.
@@ -3221,6 +3223,8 @@ pub struct FedEnvelope {
     pub forwarded: Option<FedForwarded>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<AttachmentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_binding: Option<crate::surface::TargetBinding>,
 }
 
 /// An envelope's origin with its node attested by this node: the authenticated peer's
@@ -4252,11 +4256,24 @@ async fn fed_send_message(
 ) -> Result<Response, AppError> {
     let live_only = headers.contains_key(LIVE_ONLY_HEADER);
     let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
-    if envelope.v != WIRE_VERSION && !service_only {
+    let target_bound = envelope.v == TARGET_BOUND_WIRE_VERSION;
+    if envelope.v != WIRE_VERSION && !service_only && !target_bound {
         return Err(AppError::BadRequest(format!(
             "unsupported protocol version {}",
             envelope.v
         )));
+    }
+    if target_bound {
+        let Some(binding) = envelope.target_binding.as_ref() else {
+            return Err(AppError::BadRequest(
+                "target-bound wire version requires target_binding".into(),
+            ));
+        };
+        binding.validate()?;
+    } else if envelope.target_binding.is_some() {
+        return Err(AppError::BadRequest(
+            "target_binding requires target-bound wire version".into(),
+        ));
     }
 
     if service_only {
@@ -4455,6 +4472,7 @@ async fn fed_send_message(
                 forwarder: fed_state.node_name.clone(),
                 targets: dest_cfg.targets.clone(),
             }),
+            target_binding: envelope.target_binding.clone(),
         };
 
         {
@@ -4772,6 +4790,7 @@ async fn fed_send_message(
         &envelope.body,
         origin,
         envelope.to.expires_at,
+        envelope.target_binding.as_ref(),
         || marked && marked_for(),
     )
     .await;
@@ -5339,6 +5358,7 @@ async fn fed_reply_handler(
                             forwarder: fed_state.node_name.clone(),
                             targets: None,
                         }),
+                        target_binding: None,
                     };
                     queue_leaf_mailbox_reply_in(
                         &fed_state,
@@ -6483,6 +6503,11 @@ fn queue_leaf_mailbox_message_in(
     in_reply_to: Option<&str>,
 ) -> Result<DeliveryResponse, AppError> {
     let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
+    if envelope.v == TARGET_BOUND_WIRE_VERSION {
+        return Err(AppError::OpDenied(
+            "target-bound delivery is unavailable for offline leaf mailboxes".into(),
+        ));
+    }
     if service_only {
         crate::surface::validate_service_expiry(envelope.to.expires_at)?;
         if fed_state.list_queries.leaf_strict_service(peer_name) == Some(false) {
@@ -7124,6 +7149,7 @@ async fn send_federated_message_request(
                     }
                     _ if err.error == "not_live" => Err(AppError::NotLive(err.detail)),
                     StatusCode::NOT_FOUND => Err(AppError::NotFoundDetail(err.detail)),
+                    _ if err.error == "target_changed" => Err(AppError::TargetChanged(err.detail)),
                     StatusCode::CONFLICT => Err(AppError::Ambiguous(err.detail)),
                     StatusCode::GONE => Err(AppError::Gone {
                         session_id: err.detail,
@@ -7231,6 +7257,7 @@ pub async fn send_federated_reply(
                         Err(AppError::PeerMailboxFull(err.detail))
                     }
                     StatusCode::NOT_FOUND => Err(AppError::NotFoundDetail(err.detail)),
+                    _ if err.error == "target_changed" => Err(AppError::TargetChanged(err.detail)),
                     StatusCode::CONFLICT => Err(AppError::Ambiguous(err.detail)),
                     StatusCode::GONE => Err(AppError::Gone {
                         session_id: err.detail,
@@ -10874,6 +10901,7 @@ mod attachment_query_tests {
             created_at: 1,
             forwarded: None,
             attachments: Vec::new(),
+            target_binding: None,
         };
         let value = serde_json::to_value(&envelope).unwrap();
         assert!(value.get("attachments").is_none());
