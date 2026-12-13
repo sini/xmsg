@@ -330,7 +330,9 @@ pub(super) async fn run(
     let mut misses = Vec::new();
     for item in items {
         let allowed = if item.seq.is_none() {
-            super::authority::allows_message_body(&record, Some(&item.node))
+            issuer
+                .authority
+                .allows_message_body(&record, Some(&item.node))
         } else {
             record.class != Class::Viewer && record.grants.allows_transcript_node(&item.node)
         };

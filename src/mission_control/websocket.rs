@@ -289,10 +289,10 @@ async fn session(
     .filter(|name| {
         !matches!(*name, "message_body" | "recipient_body")
             || (*name == "message_body" && community && public_messages)
-            || super::authority::allows_message_body(&record, None)
+            || issuer.authority.allows_message_body(&record, None)
     })
     .filter(|name| {
-        *name != "text_batch" || transcript || super::authority::allows_message_body(&record, None)
+        *name != "text_batch" || transcript || issuer.authority.allows_message_body(&record, None)
     })
     .filter(|name| {
         !matches!(*name, "harness_transcript" | "harness_transcript_tail")
@@ -779,7 +779,7 @@ async fn session(
                                     }
                                 };
                                 let allowed = if body_fetch {
-                                    super::authority::allows_message_body(&record, Some(&node))
+                                    issuer.authority.allows_message_body(&record, Some(&node))
                                 } else if community {
                                     issuer
                                         .authority
@@ -925,7 +925,20 @@ async fn session(
                                             }
                                             continue;
                                         }
-                                        if send_value(&mut socket, &writer, payload).await.is_err() {
+                                        if body_fetch {
+                                            match send_audited_frame(
+                                                &mut socket, &writer, &[&node], payload.to_string(), None, false,
+                                                |state, _| state.body_release_allowed(&record, &node),
+                                            ).await {
+                                                Ok(()) => {},
+                                                Err(WriteFailure::Ended) => break,
+                                                Err(WriteFailure::ScopeBeforeHandoff) => {
+                                                    if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        } else if send_value(&mut socket, &writer, payload).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1133,15 +1146,15 @@ async fn session(
                 // The mask is checked again at handoff; a node masked since the read sends no text.
                 let nodes: Vec<&str> = node.as_deref().into_iter().collect();
                 let text = payload.to_string();
-                let result = if let (Some(node), Some(receipt), Some(message_id)) = (
-                    node.as_deref(), receipt.as_ref(), payload["message_id"].as_str(),
+                let body = payload.get("body").is_some() || receipt.is_some();
+                let result = if let (true, Some(node), Some(message_id)) = (
+                    body, node.as_deref(), payload["message_id"].as_str(),
                 ) {
                     send_audited_frame(&mut socket, &writer, &nodes, text, None, false, |state, _| {
-                        state.command_record(&record.record_id).is_ok_and(|current| {
-                            current.policy_generation == record.policy_generation
-                                && super::authority::allows_message_body(&current, Some(node))
-                                && super::text_batch::recipient_current(&hub, node, message_id, receipt)
-                        })
+                        state.body_release_allowed(&record, node)
+                            && receipt.as_ref().is_none_or(|receipt| {
+                                super::text_batch::recipient_current(&hub, node, message_id, receipt)
+                            })
                     }).await
                 } else {
                     send(&mut socket, &writer, &nodes, None, text).await

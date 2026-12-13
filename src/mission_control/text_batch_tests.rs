@@ -98,32 +98,47 @@ async fn harness(nodes: &[&str], fetcher: Arc<dyn TranscriptFetcher>) -> Harness
 
 impl Harness {
     async fn connect(&self, handle: &str) -> (Socket, Value) {
-        let mut url = reqwest::Url::parse(&self.collector.url).unwrap();
-        url.set_scheme("ws").unwrap();
-        url.set_path("/v1/mission-control/session");
-        let mut request = url.as_str().into_client_request().unwrap();
+        connect_text(&self.collector, handle, false).await
+    }
+}
+
+async fn connect_text(collector: &Collector, handle: &str, browser: bool) -> (Socket, Value) {
+    let mut url = reqwest::Url::parse(&collector.url).unwrap();
+    url.set_scheme("ws").unwrap();
+    url.set_path("/v1/mission-control/session");
+    let mut request = url.as_str().into_client_request().unwrap();
+    request.headers_mut().insert(
+        header::SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_static("xmsg.mission-control.v1"),
+    );
+    let (name, value) = if browser {
         request.headers_mut().insert(
-            header::SEC_WEBSOCKET_PROTOCOL,
-            HeaderValue::from_static("xmsg.mission-control.v1"),
+            header::ORIGIN,
+            HeaderValue::from_static("https://collector.example"),
         );
-        request.headers_mut().insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {handle}")).unwrap(),
-        );
-        let (mut socket, _) = timeout(WAIT, connect_async(request))
-            .await
-            .unwrap()
-            .unwrap();
-        send(
+        (
+            header::COOKIE,
+            format!("{}={handle}", super::SESSION_COOKIE),
+        )
+    } else {
+        (header::AUTHORIZATION, format!("Bearer {handle}"))
+    };
+    request
+        .headers_mut()
+        .insert(name, HeaderValue::from_str(&value).unwrap());
+    let (mut socket, _) = timeout(WAIT, connect_async(request))
+        .await
+        .unwrap()
+        .unwrap();
+    send(
             &mut socket,
             json!({"v":1,"type":"hello","id":1,"protocol":1,
                 "capabilities":["observe","transcript","message_body","text_batch","commands","recipient_body"]}),
         )
         .await;
-        let hello = next(&mut socket).await;
-        assert_eq!(hello["type"], "hello", "{hello}");
-        (socket, hello)
-    }
+    let hello = next(&mut socket).await;
+    assert_eq!(hello["type"], "hello", "{hello}");
+    (socket, hello)
 }
 
 async fn send(socket: &mut Socket, value: Value) {
@@ -864,4 +879,247 @@ async fn recipient_copy_reads_only_the_authorized_receiver_with_an_exact_witness
     assert!(!has_text(&refused), "{refused}");
     assert_eq!(refused["code"], "not_found_or_denied");
     assert_eq!(stub.batches(), 2);
+}
+
+struct ScopedBodySource {
+    conn: Mutex<rusqlite::Connection>,
+    reads: AtomicUsize,
+    pause: Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>,
+}
+
+impl ScopedBodySource {
+    fn new() -> Self {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        crate::message_body::install(&conn, Some(3600)).unwrap();
+        let now = now_epoch_secs();
+        for (id, sender, recipient, at) in [
+            ("live", "sender", "receiver", now),
+            ("other-sender", "outside", "receiver", now),
+            ("other-recipient", "sender", "outside", now),
+            ("expired", "sender", "receiver", now - 7200),
+        ] {
+            conn.execute(
+                "INSERT INTO messages(id,created_at,session_id,from_name,bytes,outcome) VALUES(?1,?2,?3,?4,1,'queued')",
+                rusqlite::params![id, at, recipient, format!("fixture · {sender}@fixture.node")],
+            ).unwrap();
+            crate::message_body::capture(&conn, id, &format!("private-{id}"), at).unwrap();
+        }
+        Self {
+            conn: Mutex::new(conn),
+            reads: AtomicUsize::new(0),
+            pause: Mutex::new(None),
+        }
+    }
+
+    async fn read(
+        &self,
+        node: &str,
+        message_id: &str,
+    ) -> crate::message_body::ExportMessageBodyResponse {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let pause = self.pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.0.notify_one();
+            pause.1.notified().await;
+        }
+        let targets = ["sender".into(), "receiver".into()];
+        let scope =
+            crate::observe_export::Scope::new(node, "collector", Some(&targets), false).unwrap();
+        crate::message_body::export(
+            &self.conn.lock().unwrap(),
+            &scope,
+            "collector",
+            "direct",
+            message_id,
+        )
+        .unwrap()
+    }
+}
+
+impl TranscriptFetcher for ScopedBodySource {
+    fn fetch_message_body<'a>(
+        &'a self,
+        node: &'a str,
+        message_id: &'a str,
+    ) -> MessageBodyFuture<'a> {
+        Box::pin(async move { Ok(self.read(node, message_id).await) })
+    }
+
+    fn fetch_texts<'a>(&'a self, node: &'a str, items: &'a [TextQuery]) -> TextsFuture<'a> {
+        Box::pin(async move {
+            let mut replies = Vec::new();
+            for item in items {
+                assert!(item.seq.is_none() && item.receipt.is_none());
+                let answer = self.read(node, &item.message_id).await;
+                replies.push(TextResult {
+                    body: answer.body,
+                    endpoints: answer.endpoints,
+                    ..TextResult::status(item, TextStatus::Ok)
+                });
+            }
+            Ok(replies)
+        })
+    }
+
+    fn fetch_replies<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Option<i64>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        crate::observe_export::ExportRepliesResponse,
+                        crate::observe_collector_net::Error,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async { Err(crate::observe_collector_net::Error::Unavailable) })
+    }
+}
+
+fn single_body(id: u32, node: &str, message_id: &str) -> Value {
+    json!({"v":1,"type":"message_body","id":id,"node":node,"message_id":message_id})
+}
+
+async fn response_for(socket: &mut Socket, id: u32) -> Value {
+    timeout(WAIT, async {
+        loop {
+            let value = next(socket).await;
+            if value["re"] == id || value["type"] == "closed" {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn verified_node_owner_reads_the_same_scoped_bodies_on_both_paths() {
+    let oidc = Oidc::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = super::tests::config(&oidc.issuer());
+    config.grants = serde_json::from_value(json!([
+        {"name":"local-owner","match":{"subject":{"iss":oidc.issuer(),"sub":"local-owner"}},
+         "preset":"owner","scope":[{"kind":"node","node":"fixture.node"}],"expires_at":"never"}
+    ]))
+    .unwrap();
+    let issuer = super::tests::issuer_with_config(&oidc, &directory, false, config).await;
+    let collector = Collector::command_fixture(issuer.clone()).await;
+    let source = Arc::new(ScopedBodySource::new());
+    let hub = collector.command_read_hub();
+    hub.seed_nodes_for_test(vec![node("fixture.node"), node("other.node")]);
+    hub.set_transcript_fetcher(source.clone());
+    let login = || {
+        issuer
+            .authority
+            .login_with_grants(
+                &crate::enroll_ca::VerifiedClaims {
+                    provider: oidc.issuer(),
+                    iss: oidc.issuer(),
+                    sub: "local-owner".into(),
+                    email: None,
+                    email_verified: false,
+                    hd: None,
+                    groups: vec![],
+                    preferred_username: None,
+                },
+                &oidc.issuer(),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap()
+    };
+    let scoped = login();
+    assert!(matches!(
+        scoped.record.grants,
+        super::authority::Grants::Granted { .. }
+    ));
+    let (mut socket, hello) = connect_text(&collector, &scoped.handle, true).await;
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("message_body")),
+        "{hello}"
+    );
+
+    for (i, mid) in ["live", "other-sender", "other-recipient", "expired"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = 2 + i as u32;
+        send(&mut socket, single_body(id, "fixture.node", mid)).await;
+        let single = response_for(&mut socket, id).await;
+        assert_eq!(single["type"], "message_body", "{single}");
+        let results = read_batch(&mut socket, 8 + i as u32, &[("fixture.node", mid, None)]).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(has_text(&single), mid == "live", "{single}");
+        assert_eq!(single["body"], results[0]["body"], "{results:?}");
+    }
+    let before = source.reads.load(Ordering::SeqCst);
+    send(&mut socket, single_body(15, "other.node", "live")).await;
+    assert_eq!(response_for(&mut socket, 15).await["code"], "forbidden");
+    let denied = read_batch(&mut socket, 16, &[("other.node", "live", None)]).await;
+    assert_eq!(denied[0]["code"], "forbidden");
+    assert_eq!(source.reads.load(Ordering::SeqCst), before);
+
+    for request in [
+        single_body(2, "fixture.node", "live"),
+        batch(2, &[("fixture.node", "live", None)]),
+    ] {
+        let scoped = login();
+        let (mut connection, _) = connect_text(&collector, &scoped.handle, true).await;
+        let pause: Arc<(tokio::sync::Notify, tokio::sync::Notify)> = Arc::default();
+        *source.pause.lock().unwrap() = Some(pause.clone());
+        send(&mut connection, request).await;
+        timeout(WAIT, pause.0.notified())
+            .await
+            .expect("the source started reading");
+        issuer.authority.revoke(&scoped.record.record_id).unwrap();
+        pause.1.notify_one();
+        let response = response_for(&mut connection, 2).await;
+        assert!(!has_text(&response), "{response}");
+        assert!(
+            response["type"] == "closed" || response["code"] == "not_found_or_denied",
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mask_applied_during_body_fetch_prevents_both_writer_releases() {
+    let source = Arc::new(ScopedBodySource::new());
+    let h = harness(&["fixture.node"], source.clone()).await;
+    for request in [
+        single_body(2, "fixture.node", "live"),
+        batch(2, &[("fixture.node", "live", None)]),
+    ] {
+        let (mut socket, _) = h.connect(&h.native.handle).await;
+        let pause: Arc<(tokio::sync::Notify, tokio::sync::Notify)> = Arc::default();
+        *source.pause.lock().unwrap() = Some(pause.clone());
+        send(&mut socket, request).await;
+        timeout(WAIT, pause.0.notified())
+            .await
+            .expect("the source started reading");
+        h.issuer
+            .authority
+            .set_node_masked("fixture.node", true)
+            .unwrap();
+        pause.1.notify_one();
+        let response = response_for(&mut socket, 2).await;
+        assert!(!has_text(&response), "{response}");
+        assert_eq!(response["code"], "not_found_or_denied", "{response}");
+        h.issuer
+            .authority
+            .set_node_masked("fixture.node", false)
+            .unwrap();
+    }
 }
