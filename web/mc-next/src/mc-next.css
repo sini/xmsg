@@ -133,7 +133,8 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
   .mc-source { min-height: 2.75rem; padding: 0.35rem 0.75rem; }
   .mc-reply { margin-left: 0.75rem; }
   .mc-requests { max-height: 35dvh; overflow-y: auto; padding: 0.4rem 0.75rem; }
-  .mc-req-actions .mc-btn, .mc-send .mc-btn { min-height: 2.75rem; min-width: 4.5rem; }
+  .mc-req-actions .mc-btn, .mc-send .mc-btn, [data-stop-session] .mc-btn { min-height: 2.75rem; min-width: 4.5rem; }
+  [data-stop-session] [role="group"] { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
   .mc-composer { padding: 0.4rem 0.75rem; }
 }
 @media (max-height: 30rem) {
