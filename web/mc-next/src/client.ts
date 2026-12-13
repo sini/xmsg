@@ -223,8 +223,26 @@ export class Client {
     return () => this.listeners.delete(listener);
   }
 
-  private emit(change: Change): void {
-    for (const l of this.listeners) l(change);
+  private dataTimer: number | null = null;
+
+  private emit(change: Change, immediate = false): void {
+    if (change !== "data") {
+      for (const l of this.listeners) l(change);
+      return;
+    }
+    if (immediate) {
+      if (this.dataTimer !== null) {
+        window.clearTimeout(this.dataTimer);
+        this.dataTimer = null;
+      }
+      for (const l of this.listeners) l("data");
+      return;
+    }
+    if (this.dataTimer !== null) return;
+    this.dataTimer = window.setTimeout(() => {
+      this.dataTimer = null;
+      for (const l of this.listeners) l("data");
+    }, 16);
   }
 
   has(capability: string): boolean {
@@ -573,7 +591,7 @@ export class Client {
     this.sessionActions.clear();
     // In-flight and settled sends go too; the typed draft is the tab's (model.ts forgetPlaces).
     this.clearSends();
-    this.emit("data");
+    this.emit("data", true);
   }
 
   /**
@@ -821,7 +839,7 @@ export class Client {
           void this.confirmUpgradeFailure();
         }
       }
-      this.emit("data");
+      this.emit("data", true);
     });
   }
 

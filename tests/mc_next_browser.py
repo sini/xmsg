@@ -3868,6 +3868,82 @@ def cell_phone_landscape(run):
         context.close()
 
 
+def cell_perf_150_sessions(run):
+    """150-session, 4-host fixture: measure first roster paint, session open, and 50-delta burst."""
+    GPU = "alice.gpuhost"
+    orig_nodes = run.fx.nodes
+    extra_eps = []
+    def nodes_150():
+        base = orig_nodes()
+        # Distribute 150 total endpoints across 4 hosts (38, 38, 37, 37), keeping LEAD on WS1.
+        hosts = [WS1, BOX, LAP, GPU]
+        counts = [38, 38, 37, 37]
+        by_node = {n["node"]: n for n in base}
+        by_node[GPU] = {
+            "node": GPU, "status": "healthy", "delivery": "live", "last_source_at": NOW_MS - 2000,
+            "history_hidden": False, "activity_authority": "complete", "endpoints_truncated": False,
+            "exchanges": [], "source_gaps": [], "endpoints": [],
+        }
+        extra_eps.clear()
+        idx = 0
+        for host, target in zip(hosts, counts):
+            node = by_node[host]
+            while len(node["endpoints"]) < target:
+                idx += 1
+                eid = f"00000000-0000-4000-8000-{idx:012x}@{host}"
+                is_inactive = (idx % 5 == 0)  # 30 inactive, 120 active
+                st = act("idle", NOW - (7200 if is_inactive else 30), 1)
+                ep = endpoint(eid, host, "claude" if idx % 2 == 0 else "codex", f"worker-{idx:03d}", st)
+                if is_inactive:
+                    ep["descriptor"]["state"] = "released"
+                node["endpoints"].append(ep)
+                if not is_inactive and len(extra_eps) < 50:
+                    extra_eps.append((host, ep))
+        return [by_node[h] for h in hosts]
+
+    run.fx.exec[GPU] = exec_view(GPU, [])
+    run.fx.nodes = nodes_150
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    try:
+        t0 = time.monotonic()
+        page.goto(f"{run.origin}/next/", wait_until="domcontentloaded")
+        expect(page.locator(".mc-session").first).to_be_visible(timeout=15000)
+        t_roster_ms = (time.monotonic() - t0) * 1000.0
+
+        t1 = time.monotonic()
+        page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD)}']").click()
+        expect(page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 1))).to_be_visible(timeout=15000)
+        t_open_ms = (time.monotonic() - t1) * 1000.0
+
+        r0 = int(page.locator("[data-mc-next]").get_attribute("data-renders") or "0")
+        t2 = time.monotonic()
+        for host, ep in extra_eps:
+            run.fx.push({"kind": "endpoint_upserted", "node": host, **ep})
+        page.wait_for_timeout(150)
+        t_burst_ms = (time.monotonic() - t2) * 1000.0
+        r1 = int(page.locator("[data-mc-next]").get_attribute("data-renders") or "0")
+        burst_renders = r1 - r0
+        active_dom = page.locator("[data-active-sessions] .mc-session").count()
+        host_options = page.locator("[data-host-select] option").count()
+        js_bytes = next(p.stat().st_size for p in (REPO / "assets/mc-next").iterdir() if p.name.endswith(".js"))
+        css_bytes = next(p.stat().st_size for p in (REPO / "assets/mc-next").iterdir() if p.name.endswith(".css"))
+        print(
+            f"PERF_150 js_bytes={js_bytes} css_bytes={css_bytes} roster_ms={t_roster_ms:.1f} "
+            f"open_ms={t_open_ms:.1f} burst50_ms={t_burst_ms:.1f} burst50_renders={burst_renders} "
+            f"active_dom={active_dom} hosts={host_options - 1}",
+            flush=True,
+        )
+        assert js_bytes <= 200 * 1024, f"JS bundle too large: {js_bytes}"
+        assert css_bytes <= 20 * 1024, f"CSS bundle too large: {css_bytes}"
+        assert host_options == 5, f"expected All hosts + 4 hosts, got {host_options}"
+        assert active_dom >= 90, active_dom
+        assert 1 <= burst_renders <= 10, f"expected coalesced renders in [1, 10] for 50 deltas, got {burst_renders}"
+    finally:
+        run.fx.nodes = orig_nodes
+        context.close()
+
+
 CELLS = {
     "interrupt-confirm": cell_interrupt_confirm,
     "interrupt-turn-replaced": cell_interrupt_turn_replaced,
@@ -3985,12 +4061,14 @@ CELLS = {
     "a11y-keyboard-and-roles": cell_a11y_keyboard_and_roles,
     "phone-portrait": cell_phone_portrait,
     "phone-landscape": cell_phone_landscape,
+    "perf-150-sessions": cell_perf_150_sessions,
 }
 WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+<<<<<<< HEAD
     ("mobile-keep-unproven-outgoing", "mobile-unproven-outgoing", "client.ts",
      "private hideUnprovenReads(): void {\n    this.clearSends();", "private hideUnprovenReads(): void {"),
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
@@ -4026,6 +4104,8 @@ MUTANTS = [
      "  .mc-req-actions .mc-btn, .mc-send .mc-btn, [data-stop-session] .mc-btn, [data-interrupt-turn] .mc-btn { min-height: 1rem; min-width: 1rem; }"),
     ("phone-landscape-hides-composer", "phone-landscape", "mc-next.css",
      "@media (max-width: 47.99rem), (max-height: 30rem) {", "@media (max-width: 47.99rem) {"),
+    ("perf-uncoalesced-data-emit", "perf-150-sessions", "client.ts",
+     "    if (this.dataTimer !== null) return;", "    if (false && this.dataTimer !== null) return;"),
     ("a11y-no-focus-ring", "a11y-keyboard-and-roles", "mc-next.css",
  "  outline: 2px solid var(--accent);", "  outline: none;"),
     ('a11y-source-not-pressed', 'a11y-keyboard-and-roles', 'app.tsx', 'aria-pressed={filter === source}', 'aria-pressed={false}'),

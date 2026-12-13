@@ -1320,13 +1320,15 @@ export function App({ client }: { client: Client }) {
   const [filters, setFilters] = useState<StreamFilters>(() => loadFilters());
   const [host, setHost] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const renders = useRef(0);
+  renders.current++;
   const onToggleFilter = (key: keyof StreamFilters) => {
-    setFilters((prev) => {
-      const next = { ...prev, [key]: !prev[key] };
-      saveFilters(next);
-      return next;
-    });
-  };
+  setFilters((prev) => {
+    const next = { ...prev, [key]: !prev[key] };
+    saveFilters(next);
+    return next;
+  });
+};
   // Read only after the hello has checked whose places these are (adoptPrincipal).
   const remembered = useRef<boolean>(!route);
   const seenEpoch = useRef(client.epoch);
@@ -1416,7 +1418,7 @@ export function App({ client }: { client: Client }) {
   }
 
   return (
-    <div class="mc-app" data-mc-next>
+    <div class="mc-app" data-mc-next data-renders={renders.current}>
       <header class="mc-bar">
         <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean(!selected || drawerOpen)}
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
