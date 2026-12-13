@@ -75,7 +75,7 @@ banner's **Node reports** reading for the host that went quiet.
 
 <Status id="mission-control.browser-send" />
 
-Select a Claude session in **Conversations**. If the collector offers send, a box labelled
+Select a Claude, Codex or Antigravity session in **Conversations**. If the collector offers send, a box labelled
 **Message to this conversation** appears under the timeline. Type the message and select **Send**.
 The box shows **Sending…**, then the collector's receipt. When the agent's reply arrives, the
 message is marked **replied**.
@@ -83,9 +83,9 @@ message is marked **replied**.
 - **Who sees the box.** Owners, and anyone whose grant includes `send` for that session, its node or
   the fleet. Viewers and community observers never see it. The collector checks the grant again
   before it sends.
-- **Where it goes.** To the conversation, by the Claude session ID the collector observes on that
+- **Where it goes.** To the conversation, by the Claude, Codex or Antigravity session ID the collector observes on that
   node. Mission Control sends to the address the node reported, not to anything the browser
-  supplied. Codex, Antigravity, pi, opencode and Hermes sessions, subagents and services can't be
+  supplied. pi, opencode and Hermes sessions, subagents and services can't be
   reached from the box yet.
 - **Who it's from.** The agent sees the message from `mission-control`. The collector's audit log
   records who sent it.
