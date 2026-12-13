@@ -302,6 +302,7 @@ async fn sc14_silence_stays_nonfinal_and_loss_is_final_unknown() {
     let current = test.lookup(&id).await;
     assert_eq!(current["receipt_id"], receipt);
     assert_eq!(current["outcome"], "effect_unknown");
+    assert_eq!(current["code"], "pending");
     assert_eq!(test.state(&id), Some(State::Submitting));
     let future = test.clock + 31 * 24 * 60 * 60 * 1_000;
     let cutoff = future - 30 * 24 * 60 * 60 * 1_000;
@@ -318,6 +319,6 @@ async fn sc14_silence_stays_nonfinal_and_loss_is_final_unknown() {
     let final_receipt = test.lookup(&id).await;
     assert_eq!(final_receipt["receipt_id"], receipt);
     assert_eq!(final_receipt["outcome"], "effect_unknown");
-    assert!(final_receipt.get("code").is_none());
+    assert_eq!(final_receipt["code"], "outcome_unknown");
     assert_eq!(test.double.requests.lock().unwrap().len(), 1);
 }
