@@ -1878,11 +1878,12 @@ WS_ROWS = ".mc-ws-rail li[data-keep]"
 
 def push_endpoint(fx, node, eid, harness, label, activity):
     fx.seq += 1
+    desc = {"id": eid, "node": node, "kind": "instance", "harness": harness, "state": "registered"}
+    if label is not None:
+        desc["label"] = label
     ws_send_text(fx.conns[-1], json.dumps({
         "v": 1, "type": "event", "sub": "fleet", "seq": fx.seq, "cursor": f"c{fx.seq}", "at": NOW_MS,
-        "delta": {"kind": "endpoint_upserted", "node": node, "activity": activity,
-                  "descriptor": {"id": eid, "node": node, "kind": "instance", "harness": harness,
-                                 "state": "registered", "label": label}}}))
+        "delta": {"kind": "endpoint_upserted", "node": node, "activity": activity, "descriptor": desc}}))
 
 
 def cell_stable_rows(browser, origin, fx):
