@@ -237,19 +237,20 @@ pub(crate) fn audit(
     Ok(())
 }
 
+pub(crate) fn valid_display_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+}
+
 pub(crate) fn delivery_label(policy: &Acceptance) -> String {
     let name = policy
         .display_name
         .as_deref()
         .map(str::trim)
-        .filter(|name| {
-            !name.is_empty()
-                && name.len() <= 128
-                && !name.chars().any(|ch| {
-                    ch.is_control()
-                        || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                })
-        });
+        .filter(|name| valid_display_name(name));
     let name = name.map_or_else(
         || "Owner".to_owned(),
         |name| {

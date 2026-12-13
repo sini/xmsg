@@ -53,6 +53,7 @@ struct Subscription {
     viewer_seq: u64,
     replay_through: Option<u64>,
     masked: HashSet<String>,
+    send_attribution: bool,
 }
 
 pub(crate) fn is_session(path: &str) -> bool {
@@ -256,6 +257,7 @@ async fn session(
         "executor",
         "commands",
         "send",
+        "send_attribution",
         "live_view",
         "pane_view",
         "transcript",
@@ -284,6 +286,7 @@ async fn session(
     .filter(|name| *name != "executor" || observe_executor)
     .filter(|name| *name != "commands" || commands)
     .filter(|name| *name != "send" || sends)
+    .filter(|name| *name != "send_attribution" || record.class == super::authority::Class::Browser)
     .filter(|name| *name != "live_view" || live_view.is_some() || remote_live)
     .filter(|name| *name != "pane_view" || pane_config.is_some() || !remote_pane_nodes.is_empty())
     .filter(|name| *name != "transcript" || transcript)
@@ -329,6 +332,7 @@ async fn session(
     let observe_activity = capabilities.contains(&"activity");
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
+    let send_attribution = capabilities.contains(&"send_attribution");
     let live_view = live_view.filter(|_| capabilities.contains(&"live_view"));
     let remote_live = remote_live && capabilities.contains(&"live_view");
     if commands {
@@ -354,6 +358,22 @@ async fn session(
         "lease_expires_at":writer.lease_at,"server_at":stamp(),
         "limits":{"max_client_message_bytes":limits.max_client_message_bytes,"max_server_message_bytes":limits.max_server_message_bytes,
             "max_json_depth":limits.max_json_depth,"subscriptions_per_connection":limits.subscriptions_per_connection,"tick_interval_ms":limits.tick_interval_ms}});
+    if send_attribution {
+        use sha2::{Digest as _, Sha256};
+        if let Ok(binding) =
+            serde_json::to_vec(&(&record.record_id, record.policy_generation, &record.grants))
+        {
+            hello["actor"]["send_scope"] = json!(hex::encode(&Sha256::digest(binding)[..16]));
+        }
+        if let Some(actor) = issuer
+            .authority
+            .locked()
+            .ok()
+            .and_then(|state| super::send::display_actor(&issuer.config, &state, &record))
+        {
+            hello["actor"]["send_alias"] = json!(actor.name);
+        }
+    }
     let pane_view = capabilities.contains(&"pane_view");
     if let Some(exec) = pane_config.filter(|_| pane_view) {
         hello["pane_view_node"] = json!(exec.node);
@@ -615,6 +635,18 @@ async fn session(
                                             "items": page.items,
                                             "truncated": page.truncated,
                                         });
+                                        if send_attribution {
+                                            if let (Ok(authority), Some(items)) =
+                                                (issuer.authority.locked(), body["items"].as_array_mut())
+                                            {
+                                                for (item, encoded) in page.items.iter().zip(items) {
+                                                    let super::upstream::HistoryItem::Exchange { node, event } = item;
+                                                    if let Some(actor) = super::send::projected_attribution(&authority, &record, node, event) {
+                                                        encoded["outgoing"] = actor;
+                                                    }
+                                                }
+                                            }
+                                        }
                                         if let Some(before) = page.before {
                                             body["before"] = json!(before);
                                         }
@@ -1010,7 +1042,7 @@ async fn session(
                                     live.insert(sub, state);
                                     continue;
                                 }
-                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor).await {
+                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor,send_attribution).await {
                                     Ok(Some(state)) => { subscriptions.insert(sub,state); }
                                     Ok(None) => {}
                                     Err(()) => break,
@@ -1934,6 +1966,7 @@ async fn begin_subscription(
     cursor: Option<String>,
     activity: bool,
     observe_executor: bool,
+    send_attribution: bool,
 ) -> Result<Option<Subscription>, ()> {
     if matches!(scope, Scope::Executor { .. }) && !observe_executor {
         send_error(socket, Some(id), Code::CapabilityUnavailable, false)
@@ -1997,6 +2030,7 @@ async fn begin_subscription(
         viewer_seq: 0,
         replay_through: None,
         masked: mask.clone(),
+        send_attribution,
     };
     let projection = Projection {
         viewer: record.grants.is_coarse_projection(record.class),
@@ -2162,6 +2196,15 @@ async fn drain(
             };
             let delta = project_executor_delta(issuer, record, &event.delta);
             let mut message = json!({"v":1,"type":"event","sub":sub,"seq":seq,"cursor":cursor,"at":event.at,"delta":delta});
+            if state.send_attribution {
+                if let super::protocol::Delta::Exchange { node, event } = delta.as_ref() {
+                    if let Some(actor) = issuer.authority.locked().ok().and_then(|authority| {
+                        super::send::projected_attribution(&authority, record, node, event)
+                    }) {
+                        message["delta"]["outgoing"] = actor;
+                    }
+                }
+            }
             if state.replay_through.is_some_and(|max| event.seq <= max) {
                 message["replayed"] = json!(true);
             }

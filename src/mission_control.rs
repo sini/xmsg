@@ -178,6 +178,8 @@ pub struct Config {
     /// Serves the preview client at `/next/` and its assets. Off by default: a 404 like any unknown path.
     #[serde(default)]
     pub preview_next: bool,
+    #[serde(default)]
+    send_display_aliases: Vec<send::DisplayAlias>,
     #[serde(default = "slo")]
     pub revocation_slo_ms: u64,
     #[serde(default = "watchdog")]
@@ -440,6 +442,21 @@ impl Config {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
+        let mut alias_identities = std::collections::HashSet::new();
+        if self.send_display_aliases.len() > 128
+            || self.send_display_aliases.iter().any(|alias| {
+                (alias.issuer != self.issuer && !self.accepted_iss.contains(&alias.issuer))
+                    || alias.subject.is_empty()
+                    || alias.subject.len() > 1024
+                    || !crate::owner_attested_send::valid_display_name(&alias.name)
+                    || alias.name.trim() != alias.name
+                    || !alias_identities.insert((&alias.issuer, &alias.subject))
+            })
+        {
+            return Err(Error::Configuration(
+                "invalid or duplicate send display alias".into(),
+            ));
+        }
         if !(1..=3600).contains(&self.reviewer.invite_ttl_secs)
             || self.reviewer.pending_invites == 0
         {
