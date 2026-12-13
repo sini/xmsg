@@ -1133,17 +1133,34 @@ async fn stream_source(client: Arc<Client>, state: Arc<State>, index: usize) {
 }
 
 async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
+    poll_source_with_clock(
+        client,
+        state,
+        index,
+        tokio::time::Instant::now,
+        tokio::time::sleep_until,
+    )
+    .await;
+}
+
+async fn poll_source_with_clock<F: std::future::Future<Output = ()>>(
+    client: Arc<Client>,
+    state: Arc<State>,
+    index: usize,
+    now: impl Fn() -> tokio::time::Instant,
+    sleep_until: impl Fn(tokio::time::Instant) -> F,
+) {
     let source = &client.sources[index];
     if !source.supported {
         return;
     }
     let _poller_guard = PollerGuard::enter(state.pollers_alive.clone());
     let mut snapshot_due = true;
-    let mut snapshot_at = tokio::time::Instant::now();
+    let mut snapshot_at = now();
     let mut backfill = false;
-    let mut probe_not_before = tokio::time::Instant::now();
+    let mut probe_not_before = now();
     loop {
-        let started = tokio::time::Instant::now();
+        let started = now();
         let mut next_start = started + client.observe_poll_interval;
         let mut failure = None;
         let mut probe_stream = false;
@@ -1232,8 +1249,7 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
         }
         if let Some(error) = failure {
             if let net::Error::RateLimited(seconds) = error {
-                next_start =
-                    next_start.max(tokio::time::Instant::now() + Duration::from_secs(seconds));
+                next_start = next_start.max(now() + Duration::from_secs(seconds));
             }
             if error != net::Error::Pending {
                 mark_error(&state, source.node.clone(), error).await;
@@ -1242,12 +1258,12 @@ async fn poll_source(client: Arc<Client>, state: Arc<State>, index: usize) {
         publish_poll_view(&state, &source.node).await;
         if probe_stream {
             stream_source(client.clone(), state.clone(), index).await;
-            probe_not_before = tokio::time::Instant::now() + client.snapshot_interval;
+            probe_not_before = now() + client.snapshot_interval;
             snapshot_due = true;
             backfill = false;
         }
 
-        tokio::time::sleep_until(next_start).await;
+        sleep_until(next_start).await;
     }
 }
 

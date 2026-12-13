@@ -307,6 +307,8 @@ pub struct Client {
     pub sources: Vec<Source>,
     pub observe_poll_interval: Duration,
     pub(crate) snapshot_interval: Duration,
+    #[cfg(test)]
+    pub(crate) projection_clock: Option<Arc<Mutex<Instant>>>,
     slots: Arc<Semaphore>,
     harness_live_slots: Arc<Semaphore>,
     event_stream_slots: Arc<Semaphore>,
@@ -584,6 +586,14 @@ impl EventConnection {
 }
 
 impl Client {
+    fn projection_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.projection_clock {
+            return *clock.lock().unwrap();
+        }
+        Instant::now()
+    }
+
     pub fn new(config: &Config) -> Result<Self, Error> {
         let (chain, key) = credentials(&config.client_cert, &config.client_key)?;
         let mut entries = serde_json::Map::new();
@@ -677,6 +687,8 @@ impl Client {
             event_stream_slots: Arc::new(Semaphore::new(config.sources.len())),
             observe_poll_interval: Duration::from_millis(config.observe_poll_ms),
             snapshot_interval: Duration::from_secs(30),
+            #[cfg(test)]
+            projection_clock: None,
         })
     }
 
@@ -1493,13 +1505,13 @@ impl Client {
                 .projection_cooldown
                 .lock()
                 .map_err(|_| Error::Unavailable)?
-                .is_some_and(|until| Instant::now() < until)
+                .is_some_and(|until| self.projection_now() < until)
         {
             return Err(Error::Pending);
         }
         if enforce_poll_gate {
             let mut last = source.last_start.lock().map_err(|_| Error::Unavailable)?;
-            let now = Instant::now();
+            let now = self.projection_now();
             if last.is_some_and(|last| now.duration_since(last) < self.observe_poll_interval) {
                 return Err(Error::Pending);
             }
@@ -1564,7 +1576,7 @@ impl Client {
                         .unwrap_or(2)
                         .clamp(2, 60);
                     if projection_poll {
-                        let until = Instant::now() + Duration::from_secs(seconds);
+                        let until = self.projection_now() + Duration::from_secs(seconds);
                         let mut cooldown = source
                             .projection_cooldown
                             .lock()
