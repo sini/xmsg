@@ -293,6 +293,7 @@ pub struct Source {
     server_name: String,
     peer: Option<PeerConfig>,
     connector: Option<tokio_rustls::TlsConnector>,
+    ca_anchor_sha256: Option<[u8; 32]>,
     slot: Arc<Semaphore>,
     effect_slot: Arc<Semaphore>,
     harness_live_slot: Arc<Semaphore>,
@@ -620,8 +621,8 @@ impl Client {
         for config_source in &config.sources {
             let supported = config_source.relay.is_some() || !config_source.outbound_only;
             let mut server_name = config_source.node.clone();
-            let (peer, connector) = if !supported {
-                (None, None)
+            let (peer, connector, ca_anchor_sha256) = if !supported {
+                (None, None, None)
             } else {
                 let mut entry = serde_json::json!({"allow":[]});
                 if let Some(relay) = &config_source.relay {
@@ -648,6 +649,15 @@ impl Client {
                 let peer = peers
                     .get_peer_config(&server_name)
                     .ok_or(Error::Configuration)?;
+                // These digests and anchors came from the same loaded CA bytes. The
+                // connector can prove one particular anchor only for a single-anchor source.
+                let ca_anchor_sha256 = match (
+                    peers.get_ca_anchors(&server_name),
+                    peers.discovery_roots(&server_name),
+                ) {
+                    (Some([_]), [sha256]) if config_source.relay.is_none() => Some(*sha256),
+                    _ => None,
+                };
                 let connector = crate::fed::make_tls_connector_with_credentials(
                     chain.clone(),
                     key.clone(),
@@ -655,7 +665,7 @@ impl Client {
                     peers,
                 )
                 .map_err(|_| Error::Configuration)?;
-                (Some(peer), Some(connector))
+                (Some(peer), Some(connector), ca_anchor_sha256)
             };
             sources.push(Source {
                 node: config_source.node.clone(),
@@ -670,6 +680,7 @@ impl Client {
                 }),
                 peer,
                 connector,
+                ca_anchor_sha256,
                 slot: Arc::new(Semaphore::new(1)),
                 effect_slot: Arc::new(Semaphore::new(1)),
                 harness_live_slot: Arc::new(Semaphore::new(1)),
@@ -1423,10 +1434,33 @@ impl Client {
             .sources
             .iter()
             .find(|source| source.node == node && source.supported)?;
+        if source.relay.is_some() {
+            return None;
+        }
         let peer = source.peer.as_ref()?;
-        let pin = crate::fed::normalize_pin(peer.pin.as_deref()?);
         let route = self.harness_route(node)?;
-        let bytes = serde_json::to_vec(&(node, route, pin)).ok()?;
+        let bytes = if let Some(pin) = peer.pin.as_deref() {
+            serde_json::to_vec(&(node, route, crate::fed::normalize_pin(pin))).ok()?
+        } else {
+            let anchor = source.ca_anchor_sha256?;
+            let [identity] = peer.identities.as_deref()? else {
+                return None;
+            };
+            if identity.contains('*')
+                || crate::node::node_name_from_uri(identity).ok().as_deref() != Some(node)
+            {
+                return None;
+            }
+            // The direct connector requires that literal URI SAN on a chain to this anchor.
+            serde_json::to_vec(&(
+                "xmsg.mc.scoped-harness-origin.ca.v1",
+                node,
+                route,
+                hex::encode(anchor),
+                identity,
+            ))
+            .ok()?
+        };
         Some(hex::encode(Sha256::digest(bytes)))
     }
 

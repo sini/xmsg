@@ -174,6 +174,7 @@
       {"tests": 5, "desc": "source inventory reconciliation and control isolation tests"},
       {"tests": 4, "desc": "owner-attested send binding, reservation, presentation and direct mTLS tests"},
       {"tests": 1, "desc": "scoped reviewer harness transcript authority test"},
+      {"tests": 1, "desc": "direct CA and SPKI origin binding over mutual TLS"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
