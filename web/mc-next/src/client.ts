@@ -202,7 +202,6 @@ export class Client {
   private unsettledDrafts = new Map<string, string>();
   sendDisplay?: string;
   private sendScope?: string;
-  hideUnprovenOutgoing = false;
   private confirmedReadScope?: ReadContinuity;
   private helloReadScope?: ReadContinuity;
   private sendById = new Map<number, string>();
@@ -450,7 +449,7 @@ export class Client {
   }
 
   private hideUnprovenReads(): void {
-    this.hideUnprovenOutgoing = true;
+    this.clearSends();
     this.store.clearGrantScoped();
     this.store.clearChannel();
     this.harness = null;
@@ -559,7 +558,6 @@ export class Client {
     this.authorityLost = reason;
     this.confirmedReadScope = undefined;
     this.helloReadScope = undefined;
-    this.hideUnprovenOutgoing = false;
     this.queue = [];
     this.inFlight = null;
     this.batch = null;
@@ -762,7 +760,6 @@ export class Client {
           } else {
             this.confirmedReadScope = undefined;
           }
-          this.hideUnprovenOutgoing = false;
           this.attempt = 0;
           this.readmitting = false;
           this.authorityLost = null;

@@ -3678,6 +3678,42 @@ def cell_mobile_masked_transcript(run):
         context.close()
 
 
+def cell_mobile_unproven_outgoing(run):
+    run.fx.send_mode = "hold"
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        original = "Synthetic pending send without a final witness"
+        type_draft(page, original)
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "committing")
+        retained = page.locator("[data-stream]").get_by_text(original, exact=True)
+        expect(retained).to_have_count(1)
+        previous = frames_of(run.fx, "prepare")[-1]["request_id"]
+        run.fx.held = []
+        run.fx.hold_continuity_ready = True
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        for _ in range(60):
+            if run.fx.held_continuity:
+                break
+            page.wait_for_timeout(50)
+        assert len(run.fx.held_continuity) == 1
+        conn, ready = run.fx.held_continuity.pop()
+        ws_send_text(conn, json.dumps({**ready, "read_scope": None}))
+        expect(page.locator("[data-stream]")).not_to_contain_text(original)
+        expect(page.locator("[data-draft]")).to_have_value(original)
+        expect(page.locator("[data-send]")).to_be_disabled()
+        run.fx.send_mode = "admit"
+        # No protected state survives, but a distinct draft can still be submitted.
+        type_draft(page, "Synthetic fresh authorized send")
+        expect(page.locator("[data-send]")).to_be_enabled()
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent")
+        assert not [f for f in frames_of(run.fx, "lookup") if f["request_id"] == previous]
+        assert len(frames_of(run.fx, "commit")) == 2
+    finally:
+        context.close()
+
+
 def cell_mobile_nonlease_expiry(run):
     run.fx.harness_tail = True
     context, page = run.page(conv_hash(WS1, LEAD))
@@ -3839,6 +3875,7 @@ CELLS = {
     "mobile-mask-resume": cell_mobile_mask_resume,
     "mobile-masked-transcript": cell_mobile_masked_transcript,
     "mobile-nonlease-expiry": cell_mobile_nonlease_expiry,
+    "mobile-unproven-outgoing": cell_mobile_unproven_outgoing,
     "mobile-admission-refusal": cell_mobile_admission_refusal,
     "mobile-live-lane-continuity": cell_mobile_live_lane_continuity,
     "merged-follow-untimed-tail": cell_merged_follow_untimed_tail,
@@ -3950,6 +3987,8 @@ WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-e
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("mobile-keep-unproven-outgoing", "mobile-unproven-outgoing", "client.ts",
+     "private hideUnprovenReads(): void {\n    this.clearSends();", "private hideUnprovenReads(): void {"),
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
      "      this.suspendReads();", "      this.suspendReads();\n      this.harness = null;"),
     ("mobile-clear-on-lease-rotation", "mobile-continuity", "client.ts",

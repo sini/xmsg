@@ -1076,7 +1076,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
 
   const access: Access = { viewer: client.viewer, body: client.has("message_body"), transcript: client.has("transcript") };
   const activity = conv.entry.activity ?? conv.entry.descriptor.activity;
-  const visible = !client.authorityLost && !client.hideUnprovenOutgoing &&
+  const visible = !client.authorityLost &&
     !store.nodes.get(conv.node)?.history_hidden && client.has("send");
   const outgoing = visible ? [...client.outgoing.values()].filter((send) =>
     send.conversation === conv.key && send.stateEpoch === activity?.state_epoch) : [];
