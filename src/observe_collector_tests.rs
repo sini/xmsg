@@ -4505,7 +4505,33 @@ async fn projection_stream_reprobes_after_a_paced_authenticated_snapshot() {
     ]);
     let store = projection_stream_store(&fixture.files.path().join("projection-reprobe"), node);
     let state = scheduler_state(&fixture, node, store.clone());
-    let task = tokio::spawn(poll_source(Arc::new(client), state, 0));
+    // Advance the scheduler clock independently of TLS, I/O, and fixture arrival times.
+    let clock = Arc::new(Mutex::new(std::time::Instant::now()));
+    client.projection_clock = Some(clock.clone());
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    let task = tokio::spawn(poll_source_with_clock(
+        Arc::new(client),
+        state,
+        0,
+        {
+            let clock = clock.clone();
+            move || tokio::time::Instant::from_std(*clock.lock().unwrap())
+        },
+        {
+            let requests = exporter.requests.clone();
+            let waits = waits.clone();
+            move |deadline| {
+                let deadline = deadline.into_std();
+                let mut clock = clock.lock().unwrap();
+                waits.lock().unwrap().push((
+                    requests.load(Ordering::SeqCst),
+                    deadline.duration_since(*clock),
+                ));
+                *clock = (*clock).max(deadline);
+                std::future::ready(())
+            }
+        },
+    ));
     tokio::time::timeout(Duration::from_secs(12), exporter.wait_for_requests(8))
         .await
         .unwrap();
@@ -4527,12 +4553,15 @@ async fn projection_stream_reprobes_after_a_paced_authenticated_snapshot() {
             "{ledger_witness:?}"
         );
     }
-    {
-        let starts = exporter.starts.lock().unwrap();
-        assert!(starts[4].duration_since(starts[3]) >= Duration::from_secs(1));
-        assert!(starts[5].duration_since(starts[4]) >= Duration::from_secs(1));
-        assert!(starts[7].duration_since(starts[2]) >= cadence);
-    }
+    assert_eq!(
+        *waits.lock().unwrap(),
+        [
+            (3, Duration::from_secs(1)),
+            (4, Duration::from_secs(1)),
+            (5, Duration::from_secs(1)),
+            (6, Duration::from_secs(1))
+        ],
+    );
     eventually(|| store.cursor(node).unwrap().next == 4).await;
     task.abort();
     let _ = task.await;
