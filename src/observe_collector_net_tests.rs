@@ -2229,31 +2229,20 @@ async fn text_read_waits_for_a_held_slot_without_sending_twice() {
 }
 #[tokio::test]
 async fn local_leaf_reads_captured_body_without_network() {
+    let fixture = Fixture::new().await;
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("xmsg.db");
     let conn = crate::storage::open_db(&db_path).unwrap();
-    crate::message_body::init(&conn, Some(2_592_000)).unwrap();
-    crate::message_body::capture(
-        &conn,
-        "mc-send-1",
-        crate::message_body::unix_now(),
-        "Captured MC leaf send body",
-        false,
-    )
-    .unwrap();
+    crate::message_body::install(&conn, Some(2_592_000)).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    crate::message_body::capture(&conn, "mc-send-1", "Captured MC leaf send body", now).unwrap();
     drop(conn);
 
-    let client = Client::new(&Config {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        client_cert: dir.path().join("unused.crt"),
-        client_key: dir.path().join("unused.key"),
-        auth: None,
-        mission_control: None,
-        observe_poll_ms: 2_000,
-        retention_after_inactive_secs: 604_800,
-        sources: Vec::new(),
-    })
-    .unwrap();
+    let config = fixture.load().unwrap();
+    let client = Client::new(&config).unwrap();
     client.set_local_leaf("mission-control.collector".to_owned(), db_path, 2_592_000);
 
     let single = client
@@ -2282,4 +2271,5 @@ async fn local_leaf_reads_captured_body_without_network() {
         batch.items[0].body.as_ref().map(|b| b.text.as_str()),
         Some("Captured MC leaf send body")
     );
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
 }
