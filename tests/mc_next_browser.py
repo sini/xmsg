@@ -3112,6 +3112,80 @@ def cell_stop_replaced(run):
         context.close()
 
 
+def _open_phone(run, width, height):
+    run.fx.attest = True
+    context = run.browser.new_context(viewport={"width": width, "height": height})
+    page = context.new_page()
+    page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
+    expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible(timeout=8000)
+    page.wait_for_function("() => document.querySelector('[data-requests]')", timeout=8000)
+    page.wait_for_timeout(300)
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval())
+    expect(card(page, "decide")).to_be_visible(timeout=8000)
+    return context, page
+
+
+def _assert_no_horizontal_scroll(page):
+    dims = page.evaluate("() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth })")
+    assert dims["sw"] <= dims["cw"], f"horizontal scroll detected: {dims}"
+
+
+def cell_phone_portrait(run):
+    """Portrait 390x844: drawer collapses, tabs/Approve/Deny/Send fit with 44px targets and keyboard stays visible."""
+    context, page = _open_phone(run, 390, 844)
+    try:
+        _assert_no_horizontal_scroll(page)
+        expect(page.locator("nav.mc-picker")).not_to_be_visible()
+        toggle = page.locator("[data-drawer-toggle]")
+        expect(toggle).to_be_visible()
+        toggle.click()
+        expect(page.locator("nav.mc-picker")).to_be_visible()
+        _assert_no_horizontal_scroll(page)
+        toggle.click()
+        expect(page.locator("nav.mc-picker")).not_to_be_visible()
+
+        # Transcript tabs fit and switch without horizontal scroll.
+        page.get_by_role("tab", name="Harness transcript (separate source, read-only)").click()
+        expect(page.locator("[data-transcript-pane]")).to_be_visible(timeout=8000)
+        _assert_no_horizontal_scroll(page)
+        page.get_by_role("tab", name="xmsg conversation").click()
+
+        # Approve/Deny and Send meet 44px thumb-target height and sit within viewport width.
+        for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-send]"):
+            box = page.locator(sel).bounding_box()
+            assert box and box["height"] >= 44 and box["x"] + box["width"] <= 391, (sel, box)
+
+        # Simulated on-screen keyboard: viewport height shrinks, input & Send stay visible without horizontal scroll.
+        page.set_viewport_size({"width": 390, "height": 420})
+        draft = page.locator("[data-draft]")
+        draft.focus()
+        page.wait_for_timeout(150)
+        _assert_no_horizontal_scroll(page)
+        dbox = draft.bounding_box()
+        sbox = page.locator("[data-send]").bounding_box()
+        assert dbox and dbox["y"] >= 0 and dbox["y"] + dbox["height"] <= 421, dbox
+        assert sbox and sbox["y"] >= 0 and sbox["y"] + sbox["height"] <= 421, sbox
+    finally:
+        context.close()
+
+
+def cell_phone_landscape(run):
+    """Landscape 844x390: drawer collapses, composer & Approve/Deny stay reachable with no horizontal scroll."""
+    context, page = _open_phone(run, 844, 390)
+    try:
+        _assert_no_horizontal_scroll(page)
+        expect(page.locator("nav.mc-picker")).not_to_be_visible()
+        expect(page.locator("[data-drawer-toggle]")).to_be_visible()
+        for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-draft]", "[data-send]"):
+            box = page.locator(sel).bounding_box()
+            assert box and box["y"] >= 0 and box["y"] + box["height"] <= 391, (sel, box)
+        for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-send]"):
+            box = page.locator(sel).bounding_box()
+            assert box and box["height"] >= 44, (sel, box)
+    finally:
+        context.close()
+
+
 CELLS = {
     "stop-confirm": cell_stop_confirm,
     "stop-unavailable": cell_stop_unavailable,
@@ -3208,12 +3282,21 @@ CELLS = {
     "addr-unknown-short": cell_addr_unknown_short,
     "addr-masked-outside": cell_addr_masked_outside,
     "a11y-keyboard-and-roles": cell_a11y_keyboard_and_roles,
+    "phone-portrait": cell_phone_portrait,
+    "phone-landscape": cell_phone_landscape,
 }
 WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
-                "send-receipt", "send-draft-survives")
+                "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("phone-drawer-always-open", "phone-portrait", "mc-next.css",
+     "  .mc-picker[data-drawer-closed] { display: none; }", "  .mc-picker[data-drawer-closed] { display: block; }"),
+    ("phone-small-tap-targets", "phone-portrait", "mc-next.css",
+     "  .mc-req-actions .mc-btn, .mc-send .mc-btn { min-height: 2.75rem; min-width: 4.5rem; }",
+     "  .mc-req-actions .mc-btn, .mc-send .mc-btn { min-height: 1rem; min-width: 1rem; }"),
+    ("phone-landscape-hides-composer", "phone-landscape", "mc-next.css",
+     "@media (max-width: 47.99rem), (max-height: 30rem) {", "@media (max-width: 47.99rem) {"),
     ("a11y-no-focus-ring", "a11y-keyboard-and-roles", "mc-next.css",
      "  outline: 2px solid var(--accent);", "  outline: none;"),
     ("a11y-tablist-no-arrows", "a11y-keyboard-and-roles", "app.tsx",

@@ -149,9 +149,9 @@ function SessionRow({ client, c, waiting, atAddress, selected, inactive, serverN
   );
 }
 
-function Picker({ client, conversations, waiting, atAddress, pinned, selected, host, onHost }: {
+function Picker({ client, conversations, waiting, atAddress, pinned, selected, host, onHost, drawerOpen }: {
   client: Client; conversations: Conversation[]; waiting: Set<string>; atAddress: Set<string>; pinned: Set<string>;
-  selected: string | null; host: string; onHost: (h: string) => void;
+  selected: string | null; host: string; onHost: (h: string) => void; drawerOpen: boolean;
 }) {
   // Tab memory only: the inactive line starts folded in every new tab.
   const [showInactive, setShowInactive] = useState(false);
@@ -167,7 +167,7 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
     <SessionRow key={c.key} client={client} c={c} waiting={waiting} atAddress={atAddress} selected={selected} inactive={off} serverNowMs={serverNowMs} />
   );
   return (
-    <nav class="mc-picker" aria-label="Sessions">
+    <nav class="mc-picker" aria-label="Sessions" data-drawer-closed={drawerOpen ? undefined : ""}>
       <div class="mc-picker-head">
         <RequestSummary client={client} waiting={waiting.size} atAddress={atAddress.size} />
         <button
@@ -616,6 +616,7 @@ class Composer extends Component<ComposerProps> {
         <label for="mc-draft" class="mc-sr">Message to {name}</label>
         <textarea id="mc-draft" data-draft rows={2} placeholder={`Message to ${name}`} defaultValue={place.draft}
           ref={(el) => { this.box = el as HTMLTextAreaElement | null; }}
+          onFocus={(e) => (e.currentTarget as HTMLTextAreaElement).scrollIntoView({ block: "nearest" })}
           onInput={(e) => { place.draft = (e.currentTarget as HTMLTextAreaElement).value; onPlace(); }} />
         <SendBar client={client} conv={conv} place={place} box={() => this.box} />
       </form>
@@ -1326,6 +1327,7 @@ export function App({ client }: { client: Client }) {
   const [sourceChoice, setSourceChoice] = useState<{ key: string; tab: SourceTab } | null>(null);
   const [filters, setFilters] = useState<StreamFilters>(() => loadFilters());
   const [host, setHost] = useState("");
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const onToggleFilter = (key: keyof StreamFilters) => {
     setFilters((prev) => {
       const next = { ...prev, [key]: !prev[key] };
@@ -1359,6 +1361,7 @@ export function App({ client }: { client: Client }) {
       const next = parseHash(window.location.hash);
       if (client.harnessLive && client.harnessLive.key !== next) client.closeHarnessLive();
       setSourceChoice((choice) => choice?.key === next ? choice : null);
+      setDrawerOpen(false);
       setRoute(next);
     };
     window.addEventListener("hashchange", onHash);
@@ -1419,6 +1422,8 @@ export function App({ client }: { client: Client }) {
   return (
     <div class="mc-app" data-mc-next>
       <header class="mc-bar">
+        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean(!selected || drawerOpen)}
+          onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
         <h1>Mission Control <span class="mc-preview">preview</span></h1>
         <ConnectionStatus client={client} />
         <a class="mc-btn" href="/">Current view</a>
@@ -1426,7 +1431,7 @@ export function App({ client }: { client: Client }) {
       </header>
       <div class="mc-body">
         <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} pinned={pinned}
-          selected={selected?.key ?? null} host={host} onHost={setHost} />
+          selected={selected?.key ?? null} host={host} onHost={setHost} drawerOpen={!selected || drawerOpen} />
         <main class="mc-main">{main}</main>
       </div>
     </div>
