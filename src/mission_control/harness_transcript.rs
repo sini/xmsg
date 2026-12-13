@@ -706,8 +706,18 @@ pub(super) async fn open_live(
         registration,
         client,
     };
+    #[cfg(test)]
+    let probe = hub.live_open_lock_probe.lock().unwrap().take();
+    #[cfg(test)]
+    if let Some(probe) = &probe {
+        probe.0.wait();
+    }
     {
         let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        #[cfg(test)]
+        if let Some(probe) = &probe {
+            probe.1.wait();
+        }
         if !binding.current(hub, &state, record) {
             return Err(Code::NotFoundOrDenied);
         }

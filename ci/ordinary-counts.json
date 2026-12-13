@@ -14,6 +14,7 @@
       {"tests": 1, "desc": "invalid Mission Control authority clock test"},
       {"tests": 1, "desc": "read-only offline Mission Control inspection test"},
       {"tests": 1, "desc": "collector history and live release lock order test"},
+      {"tests": 2, "desc": "collector history, live release and harness open lock order tests"},
       {"tests": 1, "desc": "public message body source consent and audit test"},
       {"tests": 5, "desc": "public message body source and relay gate tests"},
       {"tests": 2, "desc": "public message body capture consent tests"},
