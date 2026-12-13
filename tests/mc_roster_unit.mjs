@@ -1759,3 +1759,28 @@ test("text reads back off once per key and cancel old watchdogs", async (t) => {
   assert.deepEqual(expired, [2]);
   assert.equal(reads.backoffUntil, 0);
 });
+
+test("documented text payloads keep identifiers and frames bounded", () => {
+  const limit = 16 * 1024;
+  const base = { v: 1, re: 1, node: "n", message_id: "m" };
+  const body = (text) => ({ ...base, type: "text_item", body: { created_at: 1, text, truncated: false } });
+  const reply = (text) => ({ ...base, type: "text_item", seq: 1,
+    reply: { seq: 1, message_id: "m", created_at: 1, replier_session_id: "s", text, truncated: false } });
+  for (const text of ["a".repeat(4097), "é".repeat(limit / 2)]) {
+    assert.equal(decodeServerMessage(JSON.stringify(body(text))).body.text, text);
+    assert.equal(decodeServerMessage(JSON.stringify(reply(text))).reply.text, text);
+  }
+  for (const [frame, field] of [[body, "body"], [reply, "reply"]]) {
+    const text = "a".repeat(limit - 1) + "é";
+    const decoded = decodeServerMessage(JSON.stringify(frame(text)));
+    assert.equal(decoded[field].text, "a".repeat(limit - 1));
+    assert.equal(decoded[field].truncated, true);
+  }
+  const pane = { v: 1, type: "pane_view", re: 2, node: "n", session_id: "s", generation: 1, text: "", truncated: false };
+  const room = 32 * 1024 - Buffer.byteLength(JSON.stringify(pane));
+  pane.text = "é".repeat(Math.floor(room / 2)) + "a".repeat(room % 2);
+  assert.equal(decodeServerMessage(JSON.stringify(pane)).text, pane.text);
+  assert.equal(decodeServerMessage(JSON.stringify({ ...pane, text: pane.text + "x" })).code, "pane_too_large");
+  assert.throws(() => decodeServerMessage(JSON.stringify(body("a")).replace('"m"', JSON.stringify("é".repeat(2049)))), DecodeError);
+  assert.throws(() => decodeServerMessage(JSON.stringify({ v: 1, type: "tick", server_at: 1, text: "a".repeat(4097) })), DecodeError);
+});

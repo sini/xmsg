@@ -1,5 +1,5 @@
 // Strict xmsg.mission-control.v1 JSON decoder and §2.5.1 validator.
-// Zero external dependencies; enforces depth <= 16, string <= 4096 bytes,
+// Zero external dependencies; bounds depth and strings, with separate text payload limits,
 // no duplicate object keys, closed enums (except descriptor.harness), and
 // no unknown fields at any level.
 
@@ -7,9 +7,12 @@ export const DEFAULT_MAX_SERVER_MESSAGE_BYTES = 262_144;
 export const DEFAULT_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
 export const MAX_JSON_DEPTH = 16;
 export const MAX_STRING_BYTES = 4096;
+const MAX_MESSAGE_TEXT_BYTES = 16 * 1024;
+const MAX_PANE_FRAME_BYTES = 32 * 1024;
 export const SUB_RE = /^[a-z0-9_-]{1,32}$/;
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 export class DecodeError extends Error {
   constructor(message: string) {
@@ -28,6 +31,10 @@ export function utf8ByteLength(s: string): number {
 // - no duplicate object keys
 // - finite safe integers for integer fields (checked by schema)
 export function parseStrictJson(raw: string): unknown {
+  return parseBoundedJson(raw);
+}
+
+function parseBoundedJson(raw: string, longTextOwners?: Set<object>): unknown {
   let pos = 0;
   const len = raw.length;
 
@@ -42,13 +49,13 @@ export function parseStrictJson(raw: string): unknown {
     }
   }
 
-  function parseValue(depth: number): unknown {
+  function parseValue(depth: number, textPayload = false): unknown {
     skipWs();
     if (pos >= len) throw new DecodeError("unexpected end of JSON");
     const c = raw.charCodeAt(pos);
     if (c === 0x7b) return parseObject(depth + 1); // '{'
     if (c === 0x5b) return parseArray(depth + 1); // '['
-    if (c === 0x22) return parseString(); // '"'
+    if (c === 0x22) return parseString(textPayload); // '"'
     if (c === 0x74) return parseLiteral("true", true);
     if (c === 0x66) return parseLiteral("false", false);
     if (c === 0x6e) return parseLiteral("null", null);
@@ -64,7 +71,7 @@ export function parseStrictJson(raw: string): unknown {
     throw new DecodeError(`expected ${lit} at ${pos}`);
   }
 
-  function parseString(): string {
+  function parseString(textPayload = false): string {
     if (raw.charCodeAt(pos) !== 0x22) throw new DecodeError("expected string");
     const start = pos;
     pos++;
@@ -75,7 +82,7 @@ export function parseStrictJson(raw: string): unknown {
         pos++;
         const slice = raw.slice(start, pos);
         const val = hasEscape ? (JSON.parse(slice) as string) : slice.slice(1, -1);
-        if (utf8ByteLength(val) > MAX_STRING_BYTES) {
+        if (!textPayload && utf8ByteLength(val) > MAX_STRING_BYTES) {
           throw new DecodeError(`string exceeds ${MAX_STRING_BYTES} bytes`);
         }
         return val;
@@ -165,7 +172,11 @@ export function parseStrictJson(raw: string): unknown {
       skipWs();
       if (pos >= len || raw.charCodeAt(pos) !== 0x3a) throw new DecodeError("expected ':'");
       pos++;
-      const val = parseValue(depth);
+      const textPayload = longTextOwners !== undefined && key === "text";
+      const val = parseValue(depth, textPayload);
+      if (textPayload && typeof val === "string" && utf8ByteLength(val) > MAX_STRING_BYTES) {
+        longTextOwners?.add(out);
+      }
       Object.defineProperty(out, key, { value: val, enumerable: true, configurable: true, writable: true });
       skipWs();
       if (pos >= len) throw new DecodeError("unterminated object");
@@ -336,24 +347,35 @@ function asInt(v: unknown, ctx: string, min = Number.MIN_SAFE_INTEGER, max = Num
   return v;
 }
 
+function boundedMessageText(value: unknown, ctx: string): { text: string; truncated: boolean } {
+  const text = asString(value, `${ctx}.text`);
+  const bytes = textEncoder.encode(text);
+  if (bytes.length <= MAX_MESSAGE_TEXT_BYTES) return { text, truncated: false };
+  let end = MAX_MESSAGE_TEXT_BYTES;
+  while ((bytes[end] & 0xc0) === 0x80) end--;
+  return { text: textDecoder.decode(bytes.subarray(0, end)), truncated: true };
+}
+
 function decodeReply(raw: unknown, ctx: string): TranscriptReply {
   const item = asObject(raw, ctx, new Set(["seq", "message_id", "created_at", "replier_session_id", "text", "truncated"]));
+  const { text, truncated } = boundedMessageText(item.text, ctx);
   return {
     seq: asInt(item.seq, `${ctx}.seq`, 0),
     message_id: asString(item.message_id, `${ctx}.message_id`),
     created_at: asInt(item.created_at, `${ctx}.created_at`, 0),
     replier_session_id: asString(item.replier_session_id, `${ctx}.replier_session_id`),
-    text: asString(item.text, `${ctx}.text`),
-    truncated: asBool(item.truncated, `${ctx}.truncated`),
+    text,
+    truncated: asBool(item.truncated, `${ctx}.truncated`) || truncated,
   };
 }
 
 function decodeBody(raw: unknown, ctx: string): MessageBodyText {
   const b = asObject(raw, ctx, new Set(["created_at", "text", "truncated"]));
+  const { text, truncated } = boundedMessageText(b.text, ctx);
   return {
     created_at: asInt(b.created_at, `${ctx}.created_at`, 0),
-    text: asString(b.text, `${ctx}.text`),
-    truncated: asBool(b.truncated, `${ctx}.truncated`),
+    text,
+    truncated: asBool(b.truncated, `${ctx}.truncated`) || truncated,
   };
 }
 
@@ -1462,10 +1484,12 @@ function decodePreparedSend(o: Record<string, unknown>): PreparedCommand {
 }
 
 export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_MESSAGE_BYTES, commands = false): ServerMessage {
-  if (utf8ByteLength(raw) > maxBytes) {
+  const frameBytes = utf8ByteLength(raw);
+  if (frameBytes > maxBytes) {
     throw new DecodeError(`server message exceeds ${maxBytes} bytes`);
   }
-  const parsed = parseStrictJson(raw);
+  const longTextOwners = new Set<object>();
+  const parsed = parseBoundedJson(raw, longTextOwners);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new DecodeError("top-level message must be object");
   }
@@ -1473,6 +1497,16 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
   const v = asInt(o.v, "v", 1, 1);
   if (v !== 1) throw new DecodeError("unsupported version");
   const type = asString(o.type, "type");
+  if (longTextOwners.size) {
+    const payloads = type === "pane_view" ? [o]
+      : type === "message_body" ? [o.body]
+      : type === "text_item" ? [o.body, o.reply]
+      : type === "transcript" && Array.isArray(o.replies) ? o.replies
+      : [];
+    for (const owner of longTextOwners) {
+      if (!payloads.includes(owner)) throw new DecodeError(`string exceeds ${MAX_STRING_BYTES} bytes`);
+    }
+  }
 
   switch (type) {
     case "hello": {
@@ -1726,11 +1760,10 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       };
     }
     case "pane_view": {
-      if (utf8ByteLength(raw) > 32 * 1024) throw new DecodeError("pane_view exceeds 32 KiB");
       asObject(o, "pane_view", new Set(["v", "type", "re", "node", "session_id", "generation", "text", "truncated"]));
-      return {
-        v: 1,
-        type: "pane_view",
+      const pane = {
+        v: 1 as const,
+        type: "pane_view" as const,
         re: asInt(o.re, "pane_view.re", 1),
         node: asString(o.node, "pane_view.node"),
         session_id: asString(o.session_id, "pane_view.session_id"),
@@ -1738,6 +1771,8 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         text: asString(o.text, "pane_view.text"),
         truncated: asBool(o.truncated, "pane_view.truncated"),
       };
+      return frameBytes <= MAX_PANE_FRAME_BYTES ? pane
+        : { v: 1, type: "error", re: pane.re, code: "pane_too_large", fatal: false };
     }
     case "live_rows": {
       asObject(o, "live_rows", new Set(["v", "type", "sub", "generation", "cursor", "available", "rows"]));
