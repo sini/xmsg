@@ -1166,6 +1166,12 @@ message, 4 MiB snapshot, and a 15-second heartbeat. The initial upstream
 is polled and reports `delivery: delayed`. The shared conformance
 vectors are in `tests/vectors/mission-control/v1/` in the source tree.
 
+The browser bounds identifiers and other ordinary strings to 4 KiB. Message
+bodies and reply text can use up to 16 KiB of UTF-8, and a serialized pane
+response can use up to 32 KiB including its envelope. Within the shared
+server frame limit, a body or reply over its text limit shows a truncated
+preview. An oversized pane is unavailable while the connection stays open.
+
 #### Planned community roster
 
 A Community client may negotiate `public_roster` and subscribe to a `fleet`

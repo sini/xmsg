@@ -538,7 +538,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
         <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
       </div>
       {text.kind === "text"
-        ? <p class="mc-text" data-text={row.key}>{text.text}{text.recipientCopy ? <em class="mc-muted"> (recipient copy)</em> : null}{text.truncated ? <em class="mc-muted"> (truncated at its node)</em> : null}</p>
+        ? <p class="mc-text" data-text={row.key}>{text.text}{text.recipientCopy ? <em class="mc-muted"> (recipient copy)</em> : null}{text.truncated ? <em class="mc-muted"> (truncated at the text limit)</em> : null}</p>
         : text.kind === "deferred" || text.kind === "unsupported" ? <>
           {text.kind === "unsupported" ? <span class="mc-muted">This node does not support batched text. </span> : null}
           <button type="button" onClick={() => onWant(text.job)}>Load text</button>

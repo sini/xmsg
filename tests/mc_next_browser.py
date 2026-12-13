@@ -817,6 +817,26 @@ def cell_text_batch(run):
         context.close()
 
 
+def cell_batch_text_limits(run):
+    """One oversized body cannot disconnect the client or discard the rest of its batch."""
+    run.fx.batch = True
+    mid = f"m-{PAIRS - 1}"
+    original = BODIES[mid]
+    BODIES[mid] = "Large body " + "é" * 8192
+    try:
+        context, page = open_lead(run)
+        try:
+            row = page.locator(f"[data-item='msg:{mid}:']")
+            expect(row).to_contain_text("Large body ")
+            expect(row).to_contain_text("truncated at the text limit")
+            expect(page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 1))).to_have_count(1)
+            assert len(frames_of(run.fx, "hello")) == 1
+        finally:
+            context.close()
+    finally:
+        BODIES[mid] = original
+
+
 def assert_mixed_version_rows(page, fx, before, row, direct_mid):
     expect(row("relay")).to_contain_text("Selected reply")
     expect(row("old")).to_contain_text("does not support batched text")
@@ -3180,6 +3200,7 @@ CELLS = {
     "bodies": cell_bodies,
     "rate-limited": cell_rate_limited,
     "text-batch": cell_text_batch,
+    "batch-text-limits": cell_batch_text_limits,
     "text-mixed-seqs": cell_text_mixed_sequences,
     "text-mixed-versions": cell_text_mixed_versions,
     "drag-select": cell_drag_select,
@@ -3275,6 +3296,8 @@ WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-e
                 "send-receipt", "send-draft-survives")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("long-text-as-identifier", "batch-text-limits", "../../mc-roster/src/protocol.ts",
+     "const parsed = parseBoundedJson(raw, longTextOwners);", "const parsed = parseStrictJson(raw);"),
     ("interrupt-ignore-terminal-backend", "interrupt-confirm", "../../mc-roster/src/commands.ts",
      '  if (row.backend === "tmux") return "Terminal-backed session: interrupt is not supported.";\n', ""),
     ("interrupt-ignore-turn-review", "interrupt-turn-replaced", "../../mc-roster/src/commands.ts",
