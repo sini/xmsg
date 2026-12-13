@@ -2611,14 +2611,22 @@ async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
     let (status, earlier) = fetch_harness_page(&f, history.clone()).await;
     assert_eq!(status, 200, "{earlier}");
 
-    // Copy exactly the old bytes into a different file, so content alone cannot identify it.
-    std::fs::copy(&path, path.with_extension("new")).unwrap();
-    std::fs::rename(path.with_extension("new"), &path).unwrap();
-    let (status, _) = fetch_harness_page(&f, history).await;
+    f.controls.before_emit.arm(1);
+    let rotate = async {
+        tokio::time::timeout(Duration::from_secs(5), f.controls.before_emit.wait_for(1))
+            .await
+            .unwrap();
+        // A byte-identical replacement must still invalidate the page already built.
+        std::fs::copy(&path, path.with_extension("new")).unwrap();
+        std::fs::rename(path.with_extension("new"), &path).unwrap();
+        f.controls.before_emit.release();
+    };
+    let ((status, refused), ()) = tokio::join!(fetch_harness_page(&f, history), rotate);
     assert_ne!(
         status, 200,
-        "archive accepted the rotated file with an old live fence"
+        "archive released an old page after Claude file rotation"
     );
+    assert!(refused.get("events").is_none());
     let (response, rotated_task) =
         open(json!({"incarnation":incarnation,"offset":gap["page"]["watermark"]})).await;
     assert_eq!(response.status(), 200);

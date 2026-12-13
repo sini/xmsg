@@ -615,7 +615,7 @@ impl HistoryFence {
         &self,
         fs: &crate::fed::FedState,
         session: &str,
-    ) -> Result<(u64, u64, String), ReadError> {
+    ) -> Result<crate::claude_transcript::PageBoundary, ReadError> {
         let observer = super::for_db(&fs.db).ok_or(ReadError::Unavailable)?;
         let db =
             Connection::open_with_flags(&observer.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -632,11 +632,11 @@ impl HistoryFence {
             params![self.activity.state_epoch, session, self.before.incarnation, self.before.offset, generation],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         ).optional().map_err(storage)?.ok_or(ReadError::Changed)?;
-        Ok((
-            u64::try_from(before).map_err(|_| ReadError::Changed)?,
-            u64::try_from(position).map_err(|_| ReadError::Changed)?,
+        Ok(crate::claude_transcript::PageBoundary {
+            before: u64::try_from(before).map_err(|_| ReadError::Changed)?,
+            position: u64::try_from(position).map_err(|_| ReadError::Changed)?,
             anchor,
-        ))
+        })
     }
 
     pub(crate) fn byte_before(

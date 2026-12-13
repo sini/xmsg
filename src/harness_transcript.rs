@@ -496,6 +496,7 @@ impl Node {
         query: &Query,
         cut: u64,
         end_cut: Option<u64>,
+        claude_boundary: Option<&crate::claude_transcript::PageBoundary>,
     ) -> Result<Page, ReadError> {
         let cursor = query.cursor.as_deref();
         if query.live_before.is_some()
@@ -555,16 +556,14 @@ impl Node {
                     max_byte,
                 )
             }
-            Binding::Claude(_, project) => {
-                let boundary = query
-                    .live_before
-                    .as_ref()
-                    .map(|fence| fence.claude_boundary(fs, &query.session))
-                    .transpose()?;
-                readers
-                    .claude
-                    .read_range(project, scope, &query.session, cursor, cut, boundary)
-            }
+            Binding::Claude(_, project) => readers.claude.read_range(
+                project,
+                scope,
+                &query.session,
+                cursor,
+                cut,
+                claude_boundary,
+            ),
             Binding::Agy(_) => {
                 let min_step = i64::try_from(cut).map_err(|_| ReadError::Unavailable)?;
                 readers.agy.read_from(
@@ -738,7 +737,22 @@ pub(crate) fn read_page(
             ))
             .map_err(|_| ReadError::Unavailable)?,
         ));
-        let page = node.read(fs, &mut readers, &binding, &scope, query, cut, end_cut)?;
+        let claude_fence = match (&binding, &query.live_before) {
+            (Binding::Claude(_, project), Some(fence)) => {
+                Some((project.clone(), fence.claude_boundary(fs, &query.session)?))
+            }
+            _ => None,
+        };
+        let page = node.read(
+            fs,
+            &mut readers,
+            &binding,
+            &scope,
+            query,
+            cut,
+            end_cut,
+            claude_fence.as_ref().map(|(_, boundary)| boundary),
+        )?;
         let body = serde_json::to_vec(&page).map_err(|_| ReadError::Unavailable)?;
         #[cfg(any(test, feature = "test-hooks"))]
         tokio::runtime::Handle::current().block_on(
@@ -759,6 +773,9 @@ pub(crate) fn read_page(
             || !recheck_ok
             || !fence_current()
             || !pinned(&binding)
+            || !claude_fence
+                .as_ref()
+                .is_none_or(|(project, boundary)| boundary.current(project, &query.session))
             || !current()
         {
             return Err(ReadError::Changed);
@@ -776,17 +793,23 @@ pub(crate) fn read_page(
             )
             .map_err(|_| ReadError::Unavailable)?;
         }
-        Ok(body)
+        Ok((body, claude_fence))
     })();
     match result {
-        Ok(body) => {
+        Ok((body, claude_fence)) => {
             audit(fs, peer, query, "released", body.len())?;
             let still_pinned = query.expected.as_ref().is_none_or(|expected| {
                 node.resolve(fs, &query.session).is_ok_and(|binding| {
                     Node::matches_activity(fs, &query.session, &binding, expected)
                 })
             });
-            if !fence_current() || !still_pinned || !current() {
+            if !fence_current()
+                || !claude_fence
+                    .as_ref()
+                    .is_none_or(|(project, boundary)| boundary.current(project, &query.session))
+                || !still_pinned
+                || !current()
+            {
                 return Err(ReadError::Unavailable);
             }
             Ok(body)

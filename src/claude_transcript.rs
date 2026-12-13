@@ -18,6 +18,18 @@ struct Binding {
     file: (u64, u64),
 }
 
+pub(crate) struct PageBoundary {
+    pub(crate) before: u64,
+    pub(crate) position: u64,
+    pub(crate) anchor: String,
+}
+
+impl PageBoundary {
+    pub(crate) fn current(&self, project: &Path, session: &str) -> bool {
+        live_current(project, session, self.position, &self.anchor)
+    }
+}
+
 /// Holds only bounded, short-lived cursor metadata.
 #[derive(Default)]
 pub struct Reader {
@@ -61,13 +73,13 @@ impl Reader {
         session_id: &str,
         cursor: Option<&str>,
         min_byte: u64,
-        boundary: Option<(u64, u64, String)>,
+        boundary: Option<&PageBoundary>,
     ) -> Result<Page, ReadError> {
         let open = || {
             let (file, binding) = open_verified(project_dir, session_id)?;
             let source = Source::File(file);
-            if let Some((_, position, expected)) = &boundary {
-                if live_anchor(&source, binding, *position)? != *expected {
+            if let Some(fence) = boundary {
+                if live_anchor(&source, binding, fence.position)? != fence.anchor {
                     return Err(ReadError::Changed);
                 }
             }
@@ -78,7 +90,7 @@ impl Reader {
             (project_dir.to_owned(), session_id.to_owned()),
             cursor,
             min_byte,
-            boundary.as_ref().map(|(before, _, _)| *before),
+            boundary.map(|fence| fence.before),
             |_| open(),
             |binding| {
                 if open()?.1 != *binding {
