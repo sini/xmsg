@@ -48,6 +48,8 @@ interface HarnessControls {
 
 function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
   const section = el("section");
+  section.dataset.keep = "harness-transcript";
+  section.dataset.keepChildren = "";
   section.dataset.harnessTranscript = "";
   section.appendChild(el("h3", undefined, "Transcript"));
   const toggle = el("button", "mc-btn", controls.view ? "Close transcript" : "Open transcript");
@@ -71,6 +73,8 @@ function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
   } else if (view.page) {
     const page = view.page;
     const body = el("div", "mc-transcript-box");
+    body.dataset.keep = "harness-scroll";
+    body.dataset.keepChildren = "";
     body.dataset.harnessScroll = "";
     const more = page.next_cursor ? el("button", "mc-btn", view.error ? "Try again" : page.newest_first ? "Load earlier" : "Load more") : null;
     if (more) {
@@ -97,6 +101,7 @@ function renderHarnessTranscript(controls: HarnessControls): HTMLElement {
     page.events.forEach((event, index) => {
       const row = index - page.events.length;
       const item = el("div");
+      item.dataset.keep = `hr:${row}`;
       item.dataset.harnessRow = String(row);
       body.appendChild(item);
       switch (event.kind) {
@@ -211,6 +216,10 @@ export class RosterRenderer {
   /** Set when the Workspace opens a decision: focus that request's Approve once Requests renders. */
   private focusDecision: string | null = null;
   private treeFocus: string | null = null;
+  private treeRows: {
+    key: string; parent?: string; label: string; item: HTMLElement;
+    expanded?: boolean; toggle?: () => void; activate: () => void;
+  }[] = [];
   private typeahead = "";
   private typedAt = 0;
   private announceTimer: number | null = null;
@@ -344,8 +353,12 @@ export class RosterRenderer {
         }));
       } else {
       const shell = el("div", "mc-tree-shell");
+      shell.dataset.keep = "tree-shell";
+      shell.dataset.keepChildren = "";
       shell.appendChild(this.renderTree(store, cb));
       const main = el("div", "mc-tree-main");
+      main.dataset.keep = "tree-main";
+      main.dataset.keepChildren = "";
       if (this.view === "requests") {
         main.appendChild(this.renderRequests(store, serverNow, cb));
       } else if (this.view === "graph" && !this.viewer) {
@@ -363,6 +376,8 @@ export class RosterRenderer {
       const selectedSession = selection && selection.kind !== "node";
       if (detailNode && (this.view === "roster" || selectedSession)) {
         const detail = el("div", "mc-tree-detail");
+        detail.dataset.keep = "tree-detail";
+        detail.dataset.keepChildren = "";
         detail.appendChild(selectedSession
           ? this.renderSessionPanel(store, detailNode, selection, serverNow, cb)
           : this.renderDetail(store, detailNode, serverNow, cb));
@@ -497,8 +512,12 @@ export class RosterRenderer {
 
   private renderTree(store: RosterStore, cb: RenderCallbacks): HTMLElement {
     const rail = el("nav", "mc-tree-rail");
+    rail.dataset.keep = "tree-rail";
+    rail.dataset.keepChildren = "";
     rail.setAttribute("aria-label", "Fleet navigation");
     const tree = el("div", "mc-tree");
+    tree.dataset.keep = "fleet-tree";
+    tree.dataset.keepChildren = "";
     tree.setAttribute("role", "tree");
     tree.setAttribute("aria-label", "Fleet");
     rail.appendChild(tree);
@@ -511,6 +530,8 @@ export class RosterRenderer {
       activate: () => void, parentKey?: string, expanded?: boolean, toggle?: () => void,
     ) => {
       const item = el("div", "mc-tree-item");
+      item.dataset.keep = `tree:${key}`;
+      item.dataset.keepChildren = "";
       item.dataset.treeKey = key;
       item.setAttribute("role", "treeitem");
       item.setAttribute("aria-level", String(level));
@@ -518,6 +539,7 @@ export class RosterRenderer {
       item.setAttribute("aria-label", [label, ...badges].join(", "));
       if (expanded !== undefined) item.setAttribute("aria-expanded", String(expanded));
       const line = el("div", "mc-tree-line");
+      line.dataset.keep = `line:${key}`;
       if (expanded !== undefined) {
         const glyph = el("span", "mc-tree-toggle", expanded ? "▾" : "▸");
         glyph.setAttribute("aria-hidden", "true");
@@ -531,12 +553,14 @@ export class RosterRenderer {
       rows.push({ key, parent: parentKey, label, item, expanded, toggle, activate });
       item.addEventListener("focus", () => {
         this.treeFocus = key;
-        for (const row of rows) row.item.tabIndex = row.key === key ? 0 : -1;
+        for (const row of this.treeRows) row.item.tabIndex = row.key === key ? 0 : -1;
       });
       return item;
     };
-    const children = (item: HTMLElement) => {
+    const children = (item: HTMLElement, key: string) => {
       const group = el("div", "mc-tree-group");
+      group.dataset.keep = `group:${key}`;
+      group.dataset.keepChildren = "";
       group.setAttribute("role", "group");
       item.appendChild(group);
       return group;
@@ -547,7 +571,7 @@ export class RosterRenderer {
       const toggle = () => cb.onToggleHost(host.key);
       const hostItem = add(tree, 1, host.key, host.label, [], toggle, undefined, open, toggle);
       if (!open) continue;
-      const nodes = children(hostItem);
+      const nodes = children(hostItem, host.key);
       for (const branch of host.nodes) {
         const nv = branch.node;
         const key = JSON.stringify(["node", nv.node]);
@@ -558,7 +582,7 @@ export class RosterRenderer {
         const nodeItem = add(nodes, 2, key, nv.node, badges,
           () => cb.onSelectTree(nv.node, { kind: "node", key }), host.key, expanded, toggleNode);
         if (!expanded) continue;
-        const leaves = children(nodeItem);
+        const leaves = children(nodeItem, key);
         for (const { entry, attention } of branch.endpoints) {
           const ep = entry.descriptor;
           const selection = endpointSelection(nv.node, ep.id);
@@ -582,10 +606,12 @@ export class RosterRenderer {
         }
       }
     }
+    this.treeRows = rows;
     const tabStop = rows.find((row) => row.key === this.treeFocus) ??
       rows.find((row) => row.key === cb.treeSelection?.key) ?? rows[0];
     for (const row of rows) row.item.tabIndex = row === tabStop ? 0 : -1;
     tree.addEventListener("keydown", (event) => {
+      const rows = this.treeRows;
       const index = rows.findIndex((row) => row.item === event.target);
       if (index < 0) return;
       const row = rows[index];
@@ -1767,12 +1793,15 @@ export class RosterRenderer {
     store: RosterStore, node: NodeView, selection: TreeSelection, serverNow: number, cb: RenderCallbacks,
   ): HTMLElement {
     const panel = el("aside", "mc-detail");
+    panel.dataset.keep = `session-panel:${node.node}:${selection.key}`;
+    panel.dataset.keepChildren = "";
     panel.dataset.sessionPanel = selection.kind;
     const data = sessionPanel(store, node.node, selection, this.viewer);
     const descriptor = data?.endpoint?.descriptor;
     const executor = data?.executor;
     const heading = descriptor?.label ?? descriptor?.id ?? executor?.session_id ?? "Session unavailable";
     const header = el("div", "mc-detail-head");
+    header.dataset.keep = "head";
     header.appendChild(el("h2", undefined, heading));
     const close = el("button", "mc-btn mc-btn-small", "Close session panel");
     close.type = "button";
@@ -1782,10 +1811,14 @@ export class RosterRenderer {
     if (!data) return panel;
 
     if (descriptor) {
-      panel.appendChild(el("p", "mc-mono", `${descriptor.id} · ${descriptor.harness} · ${descriptor.kind}`));
+      const desc = el("p", "mc-mono", `${descriptor.id} · ${descriptor.harness} · ${descriptor.kind}`);
+      desc.dataset.keep = "desc";
+      panel.appendChild(desc);
     }
     if (executor) {
-      panel.appendChild(el("p", "mc-mono", `${executor.session_id}#${executor.generation} · ${executor.harness} · ${executor.team_id}`));
+      const execId = el("p", "mc-mono", `${executor.session_id}#${executor.generation} · ${executor.harness} · ${executor.team_id}`);
+      execId.dataset.keep = "exec-id";
+      panel.appendChild(execId);
       const failure = executor.startup_failure;
       if (failure) {
         const reasons = {
@@ -1795,30 +1828,56 @@ export class RosterRenderer {
           bootstrap_protocol_error: "Runtime returned an invalid startup response",
         };
         const phases = { checking: "checking", initialize: "initializing", session_new: "opening session", configure: "configuring", terminal_composer: "waiting for terminal composer" };
-        panel.appendChild(el("p", undefined, reasons[failure.code]));
-        if (failure.phase) panel.appendChild(el("p", "mc-muted", `Phase: ${phases[failure.phase]}`));
-        if (failure.exit_status !== null) panel.appendChild(el("p", "mc-muted", `Exit status: ${failure.exit_status}`));
+        const status = el("p", undefined, reasons[failure.code]);
+        status.dataset.keep = "exec-status";
+        panel.appendChild(status);
+        if (failure.phase) {
+          const phase = el("p", "mc-muted", `Phase: ${phases[failure.phase]}`);
+          phase.dataset.keep = "exec-phase";
+          panel.appendChild(phase);
+        }
+        if (failure.exit_status !== null) {
+          const exit = el("p", "mc-muted", `Exit status: ${failure.exit_status}`);
+          exit.dataset.keep = "exec-exit";
+          panel.appendChild(exit);
+        }
       } else if (executor.pre_launch_failure) {
-        panel.appendChild(el("p", undefined, `Launch failed: ${executor.pre_launch_failure.replaceAll("_", " ")}`));
+        const status = el("p", undefined, `Launch failed: ${executor.pre_launch_failure.replaceAll("_", " ")}`);
+        status.dataset.keep = "exec-status";
+        panel.appendChild(status);
       } else {
         const readiness = !data.executorLive ? "Bus connection unavailable"
           : executor.ready ? "Connected to the bus"
           : executor.state === "starting" ? "Starting"
           : executor.state === "working" ? "Waiting for bus registration"
           : "Not connected to the bus";
-        panel.appendChild(el("p", undefined, readiness));
+        const status = el("p", undefined, readiness);
+        status.dataset.keep = "exec-status";
+        panel.appendChild(status);
       }
-      if (data.executorLive && executor.ready && data.address && !descriptor) panel.appendChild(el("p", "mc-mono", data.address));
-      panel.appendChild(el("p", "mc-muted", `${executor.repo_identity} · base ${executor.base_revision}`));
+      if (data.executorLive && executor.ready && data.address && !descriptor) {
+        const addr = el("p", "mc-mono", data.address);
+        addr.dataset.keep = "exec-addr";
+        panel.appendChild(addr);
+      }
+      const repo = el("p", "mc-muted", `${executor.repo_identity} · base ${executor.base_revision}`);
+      repo.dataset.keep = "exec-repo";
+      panel.appendChild(repo);
       if (!this.viewer && data.executorLive && executor.backend === "tmux" && executor.attach_command) {
-        panel.appendChild(this.renderAttachCommand(executor.attach_command));
+        const attach = this.renderAttachCommand(executor.attach_command);
+        attach.dataset.keep = "exec-attach";
+        panel.appendChild(attach);
       }
     }
     const publicOverride = cb.renderPublicOverride?.();
-    if (publicOverride) panel.appendChild(publicOverride);
+    if (publicOverride) {
+      publicOverride.dataset.keep = "public-override";
+      panel.appendChild(publicOverride);
+    }
     const context = !this.viewer && descriptor?.context;
     if (context) {
       const details = el("dl");
+      details.dataset.keep = "ctx-dl";
       for (const [label, value] of [
         ["Repository", context.repo], ["Branch", context.branch], ["Worktree", context.worktree],
         ["Task", context.task], ["PR", context.pr],
@@ -1827,47 +1886,91 @@ export class RosterRenderer {
         details.append(el("dt", undefined, label), el("dd", "mc-mono", value));
       }
       if (details.childElementCount) {
-        panel.append(el("h3", undefined, "Context"), details);
+        const ctxH = el("h3", undefined, "Context");
+        ctxH.dataset.keep = "ctx-h";
+        panel.append(ctxH, details);
       }
     }
-    panel.appendChild(el("h3", undefined, "Activity"));
+    const actH = el("h3", undefined, "Activity");
+    actH.dataset.keep = "act-h";
+    panel.appendChild(actH);
+    const liveAge = (text: string) => {
+      const s = el("span", undefined, text);
+      s.dataset.live = "";
+      return s;
+    };
     if (executor) {
       const state = executor.attention.state.replaceAll("_", " ");
-      panel.appendChild(el("p", undefined,
-        `${executor.state.replaceAll("_", " ")} · ${state} · observed ${formatAgeMs(serverNow - executor.observed_at)} ago${data.executorLive ? "" : " · stale"}`));
+      const actP = el("p");
+      actP.dataset.keep = "act";
+      actP.append(
+        `${executor.state.replaceAll("_", " ")} · ${state} · observed `,
+        liveAge(`${formatAgeMs(serverNow - executor.observed_at)} ago`),
+        data.executorLive ? "" : " · stale",
+      );
+      panel.appendChild(actP);
     } else if (data.endpoint) {
       const g = this.displayActivity(data.endpoint);
       const activity = data.endpoint.activity;
-      const age = activity ? ` · changed ${formatAgeMs(serverNow - activity.changed_at * 1000)} ago` : "";
       const stale = data.endpoint.activity_stale || node.status === "stale" || store.isNodeUnreachable(node.node);
-      panel.appendChild(el("p", undefined, `${g.glyph} ${g.label}${age}${stale ? " · stale" : ""}`));
+      const actP = el("p");
+      actP.dataset.keep = "act";
+      actP.append(`${g.glyph} ${g.label}`);
+      if (activity) actP.append(" · changed ", liveAge(`${formatAgeMs(serverNow - activity.changed_at * 1000)} ago`));
+      if (stale) actP.append(" · stale");
+      panel.appendChild(actP);
     }
     if (!this.viewer) {
-      panel.appendChild(el("h3", undefined, "Recent exchanges"));
+      const exH = el("h3", undefined, "Recent exchanges");
+      exH.dataset.keep = "ex-h";
+      panel.appendChild(exH);
       const exchanges = el("ul", "mc-exchanges");
+      exchanges.dataset.keep = "exchanges";
+      exchanges.dataset.keepChildren = "";
       for (const { event } of data.exchanges.slice(-10)) {
-        exchanges.appendChild(el("li", "mc-mono",
-          `${event.kind}: ${event.from ?? "?"} → ${event.to ?? "?"} (${event.available})`));
+        const li = el("li", "mc-mono",
+          `${event.kind}: ${event.from ?? "?"} → ${event.to ?? "?"} (${event.available})`);
+        li.dataset.keep = `ex:${event.seq}:${event.kind}:${event.message_id ?? ""}:${event.reply_id ?? ""}`;
+        exchanges.appendChild(li);
       }
-      panel.appendChild(exchanges.childElementCount ? exchanges : el("p", "mc-muted",
-        "No messages to or from this session in its node's recent window. Older traffic is in Conversations and Channel."));
+      if (exchanges.childElementCount) {
+        panel.appendChild(exchanges);
+      } else {
+        const empty = el("p", "mc-muted",
+          "No messages to or from this session in its node's recent window. Older traffic is in Conversations and Channel.");
+        empty.dataset.keep = "ex-empty";
+        panel.appendChild(empty);
+      }
     }
 
-    panel.appendChild(el("h3", undefined, "Open requests"));
+    const reqH = el("h3", undefined, "Open requests");
+    reqH.dataset.keep = "req-h";
+    panel.appendChild(reqH);
     const requests = el("ul", "mc-requests");
+    requests.dataset.keep = "requests";
+    requests.dataset.keepChildren = "";
     for (const request of data.requests) {
       const label = request.kind === "blocked_input" ? "Needs input" : "Needs approval";
-      requests.appendChild(el("li", undefined, `${label} · ${formatAgeMs(serverNow - request.since)} ago`));
+      const li = el("li");
+      li.dataset.keep = `req:${request.kind}:${request.since}`;
+      li.append(`${label} · `, liveAge(`${formatAgeMs(serverNow - request.since)} ago`));
+      requests.appendChild(li);
     }
     const blockedLabel = formatAttentionBlocked(executor?.attention.blocked);
     if (blockedLabel) {
-      requests.appendChild(el("li", undefined, blockedLabel));
+      const li = el("li", undefined, blockedLabel);
+      li.dataset.keep = "req:blocked";
+      requests.appendChild(li);
     }
     if (executor?.attention.state === "awaiting_approval") {
       const approval = data.approval;
       const remaining = approval ? approval.expires_at * 1000 - serverNow : 0;
-      const expiry = !approval ? "expiry unknown" : remaining > 0 ? `expires in ${formatAgeMs(remaining)}` : "expired";
-      const row = el("li", undefined, `Needs approval (${approval?.tool_label ?? "permission"}) · ${expiry}`);
+      const row = el("li");
+      row.dataset.keep = `req:approval:${approval?.approval_ref ?? ""}`;
+      row.append(`Needs approval (${approval?.tool_label ?? "permission"}) · `);
+      if (!approval) row.append("expiry unknown");
+      else if (remaining > 0) row.append("expires in ", liveAge(formatAgeMs(remaining)));
+      else row.append("expired");
       requests.appendChild(row);
       if (approval && data.executorLive && remaining > 0 && !this.viewer &&
           store.capabilities.includes("commands") && "approval_ref" in approval &&
@@ -1876,7 +1979,13 @@ export class RosterRenderer {
         if (decision) row.appendChild(decision);
       }
     }
-    panel.appendChild(requests.childElementCount ? requests : el("p", "mc-muted", "No open requests reported."));
+    if (requests.childElementCount) {
+      panel.appendChild(requests);
+    } else {
+      const empty = el("p", "mc-muted", "No open requests reported.");
+      empty.dataset.keep = "req-empty";
+      panel.appendChild(empty);
+    }
 
     panel.appendChild(this.renderSessionSources(store, node, data, cb));
     return panel;
@@ -1889,7 +1998,11 @@ export class RosterRenderer {
     cb: RenderCallbacks,
   ): HTMLElement {
     const sources = el("section");
-    sources.appendChild(el("h3", undefined, "Session sources"));
+    sources.dataset.keep = "sources";
+    sources.dataset.keepChildren = "";
+    const srcH = el("h3", undefined, "Session sources");
+    srcH.dataset.keep = "src-h";
+    sources.appendChild(srcH);
     const { executor } = data;
     const descriptor = data.endpoint?.descriptor;
     const executorUnavailable = !executor ? "No executor execution is associated with this session."
@@ -1900,8 +2013,14 @@ export class RosterRenderer {
       : undefined;
     const section = (kind: string, heading: string, description: string) => {
       const output = el("section");
+      output.dataset.keep = `source:${kind}`;
+      output.dataset.keepChildren = "";
       output.dataset.sessionSource = kind;
-      output.append(el("h4", undefined, heading), el("p", "mc-muted", description));
+      const h = el("h4", undefined, heading);
+      h.dataset.keep = "h";
+      const p = el("p", "mc-muted", description);
+      p.dataset.keep = "desc";
+      output.append(h, p);
       sources.appendChild(output);
       return output;
     };
@@ -1913,11 +2032,15 @@ export class RosterRenderer {
       liveUnavailable ?? "Live activity from this execution. Open to check source access.");
     if (executor && watch && !liveUnavailable) {
       const button = el("button", "mc-btn", "Watch live");
+      button.dataset.keep = "watch-btn";
       button.type = "button";
       button.addEventListener("click", () => watch(node.node, executor.session_id, executor.generation));
       live.appendChild(button);
       const rows = cb.renderLiveRows?.(node.node, executor.session_id, executor.generation);
-      if (rows) live.appendChild(rows);
+      if (rows) {
+        rows.dataset.keep = "live-rows";
+        live.appendChild(rows);
+      }
     }
 
     const paneUnavailable = executorUnavailable ??
@@ -1927,19 +2050,29 @@ export class RosterRenderer {
       paneUnavailable ?? "Read-only view of the selected tmux pane.");
     if (cb.onTogglePane && !paneUnavailable) {
       const button = el("button", "mc-btn", cb.pane ? "Close pane" : "Watch pane");
+      button.dataset.keep = "pane-btn";
       button.type = "button";
       button.setAttribute("data-pane-toggle", "");
       button.setAttribute("aria-expanded", String(Boolean(cb.pane)));
       button.addEventListener("click", cb.onTogglePane);
       pane.appendChild(button);
       if (cb.pane && !cb.pane.unavailable) {
-        pane.appendChild(el("p", "mc-muted", "Refreshes about every 5 seconds while open."));
+        const note = el("p", "mc-muted", "Refreshes about every 5 seconds while open.");
+        note.dataset.keep = "pane-note";
+        pane.appendChild(note);
       }
       if (cb.pane?.snapshot) {
-        if (cb.pane.snapshot.truncated) pane.appendChild(el("p", "mc-warn", "Pane snapshot truncated."));
-        pane.appendChild(el("pre", "mc-pane", cb.pane.snapshot.text));
+        if (cb.pane.snapshot.truncated) {
+          const warn = el("p", "mc-warn", "Pane snapshot truncated.");
+          warn.dataset.keep = "pane-trunc";
+          pane.appendChild(warn);
+        }
+        const pre = el("pre", "mc-pane", cb.pane.snapshot.text);
+        pre.dataset.keep = "pane-pre";
+        pane.appendChild(pre);
       } else if (cb.pane) {
         const status = el("p", "mc-muted", cb.pane.unavailable ? "Pane unavailable." : "Loading pane…");
+        status.dataset.keep = "pane-status";
         status.setAttribute("role", "status");
         pane.appendChild(status);
       }

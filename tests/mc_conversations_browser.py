@@ -1468,6 +1468,94 @@ def cell_stable_focus_scroll(browser, origin, fx):
         context.close()
 
 
+TREE_ITEMS = ".mc-tree-item[data-keep]"
+TREE_LINES = ".mc-tree-line[data-keep]"
+
+
+def open_fleet_with_session(browser, origin, fx, **kw):
+    context, page = open_page(browser, origin, fx, **kw)
+    page.locator("[data-mc-view='roster']").click()
+    page.wait_for_selector(TREE_ITEMS)
+    # Expand workstation node if collapsed so endpoint rows are visible, then select an endpoint.
+    node_key = json.dumps(["node", WS1], separators=(",", ":"))
+    node_row = page.locator(f".mc-tree-item[data-tree-key='{node_key}']")
+    if node_row.get_attribute("aria-expanded") == "false":
+        node_row.locator("> .mc-tree-line").click()
+    ep_key = json.dumps(["endpoint", WS1, ORCH], separators=(",", ":"))
+    page.locator(f".mc-tree-item[data-tree-key='{ep_key}'] > .mc-tree-line").click()
+    expect(page.locator("[data-session-panel='endpoint']")).to_be_visible()
+    return context, page
+
+
+def cell_fleet_stable_rows(browser, origin, fx):
+    """Five ticks with unchanged data keep Fleet tree rows and session panel nodes; relative times update in place."""
+    context, page = open_fleet_with_session(browser, origin, fx)
+    try:
+        page.wait_for_timeout(1200)
+        items = page.evaluate(MARK, TREE_ITEMS)
+        lines = page.evaluate(MARK, TREE_LINES)
+        assert items >= 4 and lines == items, (items, lines)
+        panel_parts = page.evaluate(MARK, "[data-session-panel='endpoint'], [data-session-panel='endpoint'] [data-keep='act']")
+        assert panel_parts == 2, panel_parts
+        page.evaluate(MARK, ".mc-banner")
+        before = page.evaluate("""() => {
+            const t = document.querySelector("[data-session-panel='endpoint'] [data-keep='act'] [data-live]")?.firstChild;
+            if (!t) return null;
+            t.mcMark = true;
+            return t.data;
+        }""")
+        assert before is not None
+        page.wait_for_timeout(5500)
+        assert page.evaluate(MARKED, TREE_ITEMS) == [items, items], page.evaluate(MARKED, TREE_ITEMS)
+        assert page.evaluate(MARKED, TREE_LINES) == [lines, lines], page.evaluate(MARKED, TREE_LINES)
+        assert page.evaluate(MARKED, "[data-session-panel='endpoint'], [data-session-panel='endpoint'] [data-keep='act']") == [2, 2]
+        assert page.evaluate(MARKED, ".mc-banner") == [0, 1], "no tick ran: the banner was never rebuilt"
+        after = page.evaluate("""() => {
+            const t = document.querySelector("[data-session-panel='endpoint'] [data-keep='act'] [data-live]")?.firstChild;
+            return t ? [t.mcMark === true, t.data] : [false, null];
+        }""")
+        assert after[0] and after[1] != before, ("session panel relative time did not update in place", before, after)
+    finally:
+        context.close()
+
+
+def cell_fleet_stable_one_row(browser, origin, fx):
+    """One endpoint changes in Fleet view: only its tree line is replaced; every other row keeps its node."""
+    context, page = open_fleet_with_session(browser, origin, fx)
+    try:
+        page.wait_for_timeout(1200)
+        lines = page.evaluate(MARK, TREE_LINES)
+        ep_key = json.dumps(["endpoint", WS1, REVIEW], separators=(",", ":"))
+        line_keep = f"line:{ep_key}"
+        push_endpoint(fx, WS1, REVIEW, "codex", "docs-review-c1", act("idle", NOW - 300, reason="scheduled_wake"))
+        expect(page.locator(f".mc-tree-item[data-tree-key='{ep_key}']")).to_contain_text("idle")
+        page.wait_for_timeout(2200)
+        marks = page.evaluate("""sel => [...document.querySelectorAll(sel)]
+            .map(e => [e.dataset.keep, e.mcMark === true])""", TREE_LINES)
+        assert len(marks) == lines, marks
+        assert [k for k, m in marks if not m] == [line_keep], marks
+    finally:
+        context.close()
+
+
+def cell_fleet_stable_focus_scroll(browser, origin, fx):
+    """Focused Fleet tree row and page scroll position survive ticks."""
+    context, page = open_fleet_with_session(browser, origin, fx, viewport={"width": 1180, "height": 420})
+    try:
+        page.wait_for_timeout(1200)
+        ep_key = json.dumps(["endpoint", WS1, ORCH], separators=(",", ":"))
+        row = page.locator(f".mc-tree-item[data-tree-key='{ep_key}']")
+        row.evaluate("e => { e.mcMark = true; e.focus(); }")
+        page.evaluate("window.scrollTo(0, 120)")
+        y = page.evaluate("scrollY")
+        assert y > 0, "the page does not scroll at this size"
+        page.wait_for_timeout(3500)
+        assert page.evaluate("document.activeElement.mcMark === true"), "focus moved to another node"
+        assert page.evaluate("scrollY") == y, (y, page.evaluate("scrollY"))
+    finally:
+        context.close()
+
+
 def cell_unavailable_hidden(browser, origin, fx):
     """Ended, stale and unreachable agents are hidden by default, behind one line that says how many."""
     context, page = open_page(browser, origin, fx)
@@ -1596,6 +1684,9 @@ CELLS = [
     ("stable: agent rows keep their nodes across five ticks", cell_stable_rows),
     ("stable: one changed agent replaces only its row", cell_stable_one_row),
     ("stable: focus and scroll persist across ticks", cell_stable_focus_scroll),
+    ("stable: fleet tree rows and session panel keep nodes across five ticks", cell_fleet_stable_rows),
+    ("stable: fleet one changed endpoint replaces only its row", cell_fleet_stable_one_row),
+    ("stable: fleet focus and scroll persist across ticks", cell_fleet_stable_focus_scroll),
     ("unavailable: hidden by default and counted", cell_unavailable_hidden),
     ("unavailable: the toggle shows them, for this tab", cell_unavailable_toggle),
     ("unavailable: one with a pending request stays visible", cell_unavailable_held),
@@ -1660,6 +1751,12 @@ MUTANTS = [
     ("full-rebuild", "stable: one changed agent replaces only its row", "render.ts",
      "    patchChildren(this.liveRoot, frag);\n", "    this.liveRoot.replaceChildren(frag);\n"),
     ("full-rebuild", "stable: focus and scroll persist across ticks", "render.ts",
+     "    patchChildren(this.liveRoot, frag);\n", "    this.liveRoot.replaceChildren(frag);\n"),
+    ("full-rebuild", "stable: fleet tree rows and session panel keep nodes across five ticks", "render.ts",
+     "    patchChildren(this.liveRoot, frag);\n", "    this.liveRoot.replaceChildren(frag);\n"),
+    ("full-rebuild", "stable: fleet one changed endpoint replaces only its row", "render.ts",
+     "    patchChildren(this.liveRoot, frag);\n", "    this.liveRoot.replaceChildren(frag);\n"),
+    ("full-rebuild", "stable: fleet focus and scroll persist across ticks", "render.ts",
      "    patchChildren(this.liveRoot, frag);\n", "    this.liveRoot.replaceChildren(frag);\n"),
     ("unavailable-shown", "unavailable: hidden by default and counted", "conversations.ts",
      "  return sessionStorage.getItem(SHOW_UNAVAILABLE) === \"1\";", "  return sessionStorage.getItem(SHOW_UNAVAILABLE) !== \"0\";"),
