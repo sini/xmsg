@@ -2728,12 +2728,32 @@ pub async fn run_register_server(
     run_register_server_with_listener(listener, state, my_uid, trusted_svc_exes).await
 }
 
+pub const AGY_WATCHER_STAND_DOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_register_server_with_listener(
     listener: tokio::net::UnixListener,
     state: Arc<crate::http::AppState>,
     my_uid: u32,
     trusted_svc_exes: HashMap<String, PathBuf>,
+) -> io::Result<()> {
+    run_register_server_with_listener_and_timeout(
+        listener,
+        state,
+        my_uid,
+        trusted_svc_exes,
+        AGY_WATCHER_STAND_DOWN_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_register_server_with_listener_and_timeout(
+    listener: tokio::net::UnixListener,
+    state: Arc<crate::http::AppState>,
+    my_uid: u32,
+    trusted_svc_exes: HashMap<String, PathBuf>,
+    stand_down_timeout: Duration,
 ) -> io::Result<()> {
     let config = state.agy_config.clone();
     let store = state.agy_store.clone();
@@ -2742,7 +2762,7 @@ pub async fn run_register_server_with_listener(
     let pi_notify_tx = state.pi_notify_tx.clone();
     let reply_ttl = state.reply_ttl;
 
-    let stand_down_counts: Arc<tokio::sync::RwLock<HashMap<String, u32>>> =
+    let stand_down_deadlines: Arc<tokio::sync::RwLock<HashMap<String, tokio::time::Instant>>> =
         Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
     let (arm_tx, arm_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Option<String>)>();
@@ -2785,7 +2805,7 @@ pub async fn run_register_server_with_listener(
         let pi_notify_tx_clone = pi_notify_tx.clone();
         let state_clone = state.clone();
         let trusted_svc_exes_clone = trusted_svc_exes.clone();
-        let stand_down_counts_clone = stand_down_counts.clone();
+        let stand_down_deadlines_clone = stand_down_deadlines.clone();
         let arm_tx_clone = arm_tx.clone();
 
         tokio::spawn(async move {
@@ -2861,22 +2881,28 @@ pub async fn run_register_server_with_listener(
                             });
                             (credentialed.is_some(), needs_locator_env)
                         };
-                        let (watching, stand_down) = if has_creds {
-                            stand_down_counts_clone.write().await.remove(conv_id);
-                            (false, false)
+                        let (watching, stand_down, watcher_state) = if has_creds {
+                            stand_down_deadlines_clone.write().await.remove(conv_id);
+                            (false, false, "ready")
                         } else {
                             let is_watched = is_conversation_proc_watched(&config_clone, conv_id);
                             if is_watched {
-                                // Arm the watcher: this turn's commands are where the
-                                // credentials appear.
+                                // Arm the watcher: stand down while within the startup deadline
+                                // so multi-turn cold starters do not inject `xmsg register agy`.
                                 let _ = arm_tx_clone.send((conv_id.to_string(), raw_label));
-                                let mut counts = stand_down_counts_clone.write().await;
-                                let count = counts.entry(conv_id.to_string()).or_insert(0);
-                                *count += 1;
-                                (true, *count == 1)
+                                let now = tokio::time::Instant::now();
+                                let mut deadlines = stand_down_deadlines_clone.write().await;
+                                let deadline = *deadlines
+                                    .entry(conv_id.to_string())
+                                    .or_insert_with(|| now + stand_down_timeout);
+                                if now < deadline {
+                                    (true, true, "armed")
+                                } else {
+                                    (true, false, "timeout")
+                                }
                             } else {
-                                stand_down_counts_clone.write().await.remove(conv_id);
-                                (false, false)
+                                stand_down_deadlines_clone.write().await.remove(conv_id);
+                                (false, false, "not_ready")
                             }
                         };
                         let resp = serde_json::json!({
@@ -2887,6 +2913,7 @@ pub async fn run_register_server_with_listener(
                             "watching": watching,
                             "stand_down": stand_down,
                             "standDown": stand_down,
+                            "watcher_state": watcher_state,
                         });
                         let _ = writer.write_all(format!("{resp}\n").as_bytes()).await;
                     }
@@ -3080,7 +3107,7 @@ pub async fn run_register_server_with_listener(
                                         #[cfg(any(test, feature = "test-hooks"))]
                                         hook_registration_test_hold::hold().await;
                                         notify_agy_escrow();
-                                        stand_down_counts_clone
+                                        stand_down_deadlines_clone
                                             .write()
                                             .await
                                             .remove(&req.conversation_id);

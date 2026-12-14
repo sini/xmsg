@@ -15,8 +15,8 @@ use tempfile::{tempdir, TempDir};
 use tokio::sync::broadcast;
 
 use xmsg::agy::{
-    dev_major, dev_minor, new_agy_store, run_register_server, scan_and_register_agy_proc,
-    AgyConfig, AgyProcWatch, AgyStore,
+    dev_major, dev_minor, new_agy_store, scan_and_register_agy_proc, AgyConfig, AgyProcWatch,
+    AgyStore,
 };
 use xmsg::storage;
 
@@ -205,6 +205,8 @@ fn serve_fifo(
 
 fn run_hook(bin: &str, sock_path: &Path, conv_id: &str) -> (i32, Value) {
     let mut child = spawn::command(bin)
+        .env_remove("ANTIGRAVITY_LS_ADDRESS")
+        .env_remove("ANTIGRAVITY_CSRF_TOKEN")
         .args([
             "register",
             "agy",
@@ -258,6 +260,14 @@ fn check(sock: &Path, conv: &str) -> Value {
 
 /// Starts `run_register_server` as `xmsg serve` does, and returns its socket once it exists.
 async fn start_server(config: AgyConfig, store: AgyStore) -> (TempDir, PathBuf) {
+    start_server_with_timeout(config, store, xmsg::agy::AGY_WATCHER_STAND_DOWN_TIMEOUT).await
+}
+
+async fn start_server_with_timeout(
+    config: AgyConfig,
+    store: AgyStore,
+    stand_down_timeout: Duration,
+) -> (TempDir, PathBuf) {
     let sock_dir = tempdir().unwrap();
     fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let sock = sock_dir.path().join("register.sock");
@@ -282,11 +292,14 @@ async fn start_server(config: AgyConfig, store: AgyStore) -> (TempDir, PathBuf) 
             long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
             fed_state: None,
         });
-        let _ = run_register_server(
-            s_path,
+        let listener = tokio::net::UnixListener::bind(&s_path).unwrap();
+        fs::set_permissions(&s_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = xmsg::agy::run_register_server_with_listener_and_timeout(
+            listener,
             state,
             xmsg::agent::current_uid(),
             std::collections::HashMap::new(),
+            stand_down_timeout,
         )
         .await;
     });
@@ -749,7 +762,8 @@ async fn oracle_4_unreadable_environ_leaves_registration_to_the_hook() {
             stat_line(4001, 4000, "200").into_bytes()
         },
     );
-    let (_dir, sock) = start_server(t.config(), store.clone()).await;
+    let (_dir, sock) =
+        start_server_with_timeout(t.config(), store.clone(), Duration::from_millis(150)).await;
     for _ in 0..200 {
         if scanned_once.load(Ordering::SeqCst) {
             break;
@@ -764,18 +778,26 @@ async fn oracle_4_unreadable_environ_leaves_registration_to_the_hook() {
     let (code1, out1) = run_hook(bin, &sock, "0199cecf-0004-7000-8000-000000000004");
     assert_eq!(code1, 0);
     assert_eq!(out1, serde_json::json!({}), "turn 1: stand-down");
+    tokio::time::sleep(Duration::from_millis(200)).await;
     let (code2, out2) = run_hook(bin, &sock, "0199cecf-0004-7000-8000-000000000004");
     assert_eq!(code2, 0);
-    assert_hook_injects(&out2, "turn 2 with environ unreadable");
+    assert_hook_injects(&out2, "turn 2 after expiry with environ unreadable");
+    assert!(
+        out2["injectSteps"][0]["ephemeralMessage"]
+            .as_str()
+            .unwrap()
+            .contains("watcher_timeout:"),
+        "expected typed watcher_timeout in {out2}"
+    );
     assert!(store.read().unwrap().is_empty());
     stop.store(true, Ordering::SeqCst);
 }
 
 // ---------------------------------------------------------------------------
 // Oracle 5: hook stand-down:
-//   A watching + first unregistered turn => hook prints {}
-//   still unregistered at a later turn   => hook injects ephemeralMessage
-//   A not watching                       => hook injects on first turn
+//   A watching + within startup deadline => hook prints {} (even on turn 2)
+//   still unregistered after deadline    => hook injects typed watcher_timeout
+//   A not watching                       => hook injects typed watcher_not_ready
 // Mutants: never stand down => RED; stand down forever => RED.
 // ---------------------------------------------------------------------------
 #[tokio::test(flavor = "multi_thread")]
@@ -786,7 +808,8 @@ async fn oracle_5_hook_stand_down_mechanics() {
     t.hold("0199cecf-0005-7000-8000-000000000005", 5000);
     t.children(5000, 5000, &[]);
 
-    let (_dir, sock) = start_server(t.config(), new_agy_store()).await;
+    let (_dir, sock) =
+        start_server_with_timeout(t.config(), new_agy_store(), Duration::from_millis(150)).await;
 
     let (code1, out1) = run_hook(bin, &sock, "0199cecf-0005-7000-8000-000000000005");
     assert_eq!(code1, 0);
@@ -798,12 +821,85 @@ async fn oracle_5_hook_stand_down_mechanics() {
 
     let (code2, out2) = run_hook(bin, &sock, "0199cecf-0005-7000-8000-000000000005");
     assert_eq!(code2, 0);
-    assert_hook_injects(&out2, "turn 2 still unregistered");
+    assert_eq!(
+        out2,
+        serde_json::json!({}),
+        "turn 2 while watched within deadline must still stand down and output {{}}"
+    );
 
-    // No presence lock held => A is not watching => inject on the first turn.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (code3, out3) = run_hook(bin, &sock, "0199cecf-0005-7000-8000-000000000005");
+    assert_eq!(code3, 0);
+    assert_hook_injects(&out3, "turn 3 after watcher deadline expiry");
+    assert!(
+        out3["injectSteps"][0]["ephemeralMessage"]
+            .as_str()
+            .unwrap()
+            .contains("watcher_timeout:"),
+        "expected typed watcher_timeout in {out3}"
+    );
+
+    // No presence lock held => A is not watching => inject typed watcher_not_ready on first turn.
     let (code_unw, out_unw) = run_hook(bin, &sock, "0199cecf-0006-7000-8000-000000000006");
     assert_eq!(code_unw, 0);
     assert_hook_injects(&out_unw, "turn 1 unwatched");
+    assert!(
+        out_unw["injectSteps"][0]["ephemeralMessage"]
+            .as_str()
+            .unwrap()
+            .contains("watcher_not_ready:"),
+        "expected typed watcher_not_ready in {out_unw}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_8_delayed_second_turn_watcher_success() {
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+    let t = Tree::new();
+    let c = "0199cecf-0008-7000-8000-000000000008";
+    t.agy(c, 8000, &t.trusted_exe);
+    t.hold(c, 8000);
+    t.children(8000, 8000, &[]);
+
+    let store = new_agy_store();
+    let (_dir, sock) =
+        start_server_with_timeout(t.config(), store.clone(), Duration::from_secs(3)).await;
+
+    // Turn 1 (e.g. cold starter): watcher armed, stands down.
+    let (code1, out1) = run_hook(bin, &sock, c);
+    assert_eq!(code1, 0);
+    assert_eq!(out1, serde_json::json!({}));
+
+    // Turn 2 before descendant LS env appears, still within deadline: still stands down.
+    let (code2, out2) = run_hook(bin, &sock, c);
+    assert_eq!(code2, 0);
+    assert_eq!(
+        out2,
+        serde_json::json!({}),
+        "turn 2 within deadline must not inject shell registration"
+    );
+
+    // Delayed descendant exposes LS credentials; watcher registers automatically.
+    t.children(8000, 8000, &[8001]);
+    t.process(8001, 8000, None, None, "200");
+    fs::write(t.environ(8001), agy_env("delayed-turn2-token")).unwrap();
+
+    for _ in 0..50 {
+        if csrf_of(&store, c).as_deref() == Some("delayed-turn2-token") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        csrf_of(&store, c).as_deref(),
+        Some("delayed-turn2-token"),
+        "watcher must register delayed descendant before deadline"
+    );
+
+    // Subsequent turn: already registered, no shell instruction.
+    let (code3, out3) = run_hook(bin, &sock, c);
+    assert_eq!(code3, 0);
+    assert_eq!(out3, serde_json::json!({}));
 }
 
 // ---------------------------------------------------------------------------

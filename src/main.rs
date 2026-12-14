@@ -1377,6 +1377,7 @@ pub struct SessionCheckResult {
     pub needs_locator_env: bool,
     pub watching: bool,
     pub stand_down: bool,
+    pub watcher_state: Option<String>,
     pub refusal_detail: Option<String>,
 }
 
@@ -1415,6 +1416,7 @@ fn check_session_has_credentials(
                             needs_locator_env: false,
                             watching: false,
                             stand_down: false,
+                            watcher_state: None,
                             refusal_detail: Some(detail),
                         });
                     }
@@ -1429,6 +1431,10 @@ fn check_session_has_credentials(
                         .or_else(|| v.get("standDown"))
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let watcher_state = v
+                        .get("watcher_state")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
                     return Ok(SessionCheckResult {
                         has_credentials: has_creds,
                         needs_locator_env: v
@@ -1437,6 +1443,7 @@ fn check_session_has_credentials(
                             .unwrap_or(false),
                         watching,
                         stand_down,
+                        watcher_state,
                         refusal_detail: None,
                     });
                 }
@@ -1458,6 +1465,7 @@ fn check_session_has_credentials(
                                 needs_locator_env: false,
                                 watching: false,
                                 stand_down: false,
+                                watcher_state: None,
                                 refusal_detail: None,
                             });
                         }
@@ -1480,6 +1488,7 @@ fn check_session_has_credentials(
                 needs_locator_env: false,
                 watching: false,
                 stand_down: false,
+                watcher_state: None,
                 refusal_detail: None,
             });
         }
@@ -1790,10 +1799,22 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
     if check.has_credentials || check.stand_down {
         println!("{{}}");
     } else {
-        if let Some(ref detail) = check.refusal_detail {
+        let typed_detail = match check.refusal_detail.as_deref() {
+            Some(detail) => Some(detail),
+            None => match check.watcher_state.as_deref() {
+                Some("timeout") => Some(
+                    "watcher_timeout: agy proc watcher deadline expired without session credentials",
+                ),
+                Some("not_ready") => {
+                    Some("watcher_not_ready: agy proc watcher is not active for this session")
+                }
+                _ => None,
+            },
+        };
+        if let Some(detail) = typed_detail {
             eprintln!("xmsg register agy notice: {detail}");
         }
-        let ephemeral = agy_registration_ephemeral(&args, check.refusal_detail.as_deref());
+        let ephemeral = agy_registration_ephemeral(&args, typed_detail);
         let resp = serde_json::json!({
             "injectSteps": [
                 {

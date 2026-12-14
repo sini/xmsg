@@ -66,8 +66,10 @@ Mission Control access, node opt-in, audit, and the federated route are planned.
   another version differs, the lock is unattested (fail closed) and the conversation is reached
   through the hook after its first turn, as before. agy leaves the `.lock` file behind when it
   exits; a holderless lock file is a finished conversation. It copies **only** `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`
-  into memory. While Arm A watches on the first turn, the `PreInvocation` hook does nothing (it
-  prints `{}`).
+  into memory. While Arm A is armed for the conversation and within its startup deadline (15 s by
+  default), the `PreInvocation` hook stands down and prints `{}`. If no watcher is active
+  (`watcher_not_ready`) or the startup deadline expires without credentials (`watcher_timeout`), it
+  emits a typed notice in the Arm B′ prompt.
 - **PreInvocation hook registration:** On any platform, when `ANTIGRAVITY_LS_ADDRESS` and
   `ANTIGRAVITY_CSRF_TOKEN` are present in the `PreInvocation` hook environment and the session has
   no fresh credentials yet, `xmsg register agy --hook --event pre-invocation` registers them
