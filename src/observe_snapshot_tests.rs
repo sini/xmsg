@@ -831,3 +831,29 @@ async fn activity_inventory_hints_cover_same_state_reincarnation_and_incomplete_
     );
     assert_eq!(observer.page(Default::default()).unwrap().head, head);
 }
+
+#[test]
+fn primary_mutex_contention_preserves_database_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = rusqlite::Connection::open(dir.path().join("primary.sqlite")).unwrap();
+    let fixture = PostAuthFixture::with_connection(primary);
+    let state = &fixture.state;
+    let _observer = crate::observe::Observer::start(
+        &state.db,
+        &dir.path().join("observe.sqlite"),
+        &state.node_name,
+        crate::observe::Config::default(),
+    );
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+    let held = state.db.lock().unwrap();
+    held.execute(
+        "INSERT INTO instance_claims (id,pid,proc_start,suffix,created_at) VALUES (?1,1,'fixture',1,0)",
+        [ID],
+    )
+    .unwrap();
+    let (records, _) = crate::observe_snapshot::collect(state);
+    assert!(
+        records.iter().any(|record| record.id == ID),
+        "primary mutex contention dropped the database inventory"
+    );
+}

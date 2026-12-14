@@ -10,7 +10,9 @@ use super::protocol::{
 };
 use crate::activity::{reconcile::CollectorActivityReconciler, ActivityStatus};
 use crate::observe_collector_store::{NodeStatus, NodeView, UnavailableKind};
-use crate::observe_export::{EventKind, ExportGap, SnapshotAvailability, MAX_EVENTS};
+use crate::observe_export::{
+    EventKind, ExportGap, RegistrationState, SnapshotAvailability, MAX_EVENTS,
+};
 
 use base64::Engine as _;
 
@@ -955,7 +957,7 @@ pub(super) struct PollSource {
     sequence: i64,
     gaps: Vec<ExportGap>,
     reconciler: CollectorActivityReconciler,
-    inventory: BTreeMap<String, Endpoint>,
+    inventory: BTreeMap<String, (Endpoint, i64)>,
 }
 
 impl PollSource {
@@ -1055,7 +1057,7 @@ impl PollSource {
             if complete {
                 self.inventory.clear();
             } else {
-                for endpoint in self.inventory.values_mut() {
+                for (endpoint, _) in self.inventory.values_mut() {
                     endpoint.activity_stale = Some(true);
                 }
             }
@@ -1069,14 +1071,36 @@ impl PollSource {
                 }
                 self.inventory.insert(
                     descriptor.id.clone(),
-                    Endpoint {
-                        descriptor,
-                        activity: None,
-                        activity_stale: None,
-                    },
+                    (
+                        Endpoint {
+                            descriptor,
+                            activity: None,
+                            activity_stale: None,
+                        },
+                        snapshot.observed_at.min(cached.received_at),
+                    ),
                 );
             }
-            node.endpoints = self.inventory.values().cloned().collect();
+            // Two normal snapshot intervals tolerate one partial inventory without
+            // treating an unconfirmed registration as live indefinitely.
+            const REGISTRATION_FRESH_SECS: i64 = 60;
+            let now = success_at
+                .unwrap_or(cached.received_at)
+                .max(cached.received_at);
+            node.endpoints = self
+                .inventory
+                .values()
+                .map(|(endpoint, seen_at)| {
+                    let mut endpoint = endpoint.clone();
+                    if endpoint.descriptor.state == RegistrationState::Registered
+                        && endpoint.activity_stale == Some(true)
+                        && now.saturating_sub(*seen_at) >= REGISTRATION_FRESH_SECS
+                    {
+                        endpoint.descriptor.state = RegistrationState::Seen;
+                    }
+                    endpoint
+                })
+                .collect();
         }
         let mut deltas = Vec::new();
         for cached in view.events.into_iter().rev() {
@@ -1670,17 +1694,43 @@ mod tests {
                 ("c@laptop".into(), false)
             ])
         );
+        let retained_state = |update: Update| {
+            update
+                .node
+                .endpoints
+                .into_iter()
+                .find(|ep| ep.descriptor.id == "a@laptop")
+                .unwrap()
+                .descriptor
+                .state
+        };
+        assert_eq!(
+            retained_state(source.update(
+                view("first", 1059, false, &["b", "c"]),
+                Some(1059),
+                false
+            )),
+            RegistrationState::Registered
+        );
+        assert_eq!(
+            retained_state(source.update(
+                view("first", 1060, false, &["b", "c"]),
+                Some(1060),
+                false
+            )),
+            RegistrationState::Seen
+        );
         let recovered = rows(source.update(
-            view("first", 1002, true, &["a", "b", "c"]),
-            Some(1002),
+            view("first", 1062, true, &["a", "b", "c"]),
+            Some(1062),
             false,
         ));
         assert_eq!(recovered.get("a@laptop"), Some(&false));
         let removed =
-            rows(source.update(view("first", 1003, true, &["b", "c"]), Some(1003), false));
+            rows(source.update(view("first", 1063, true, &["b", "c"]), Some(1063), false));
         assert!(!removed.contains_key("a@laptop"));
         let narrowed =
-            rows(source.update(view("narrowed", 1004, false, &["c"]), Some(1004), false));
+            rows(source.update(view("narrowed", 1064, false, &["c"]), Some(1064), false));
         assert_eq!(narrowed, BTreeMap::from([("c@laptop".into(), false)]));
     }
 }

@@ -112,12 +112,16 @@ fn scan_at(
     let harnesses = crate::harnesses::for_db(&state.db);
     let mut records = Vec::new();
     let mut partial = false;
-    let database = state.db.try_lock().ok().and_then(|connection| {
-        connection
-            .path()
-            .filter(|name| !name.is_empty())
-            .map(std::path::PathBuf::from)
-    });
+    let database = crate::observe::for_db(&state.db)
+        .and_then(|observer| observer.primary_path().map(std::path::Path::to_path_buf))
+        .or_else(|| {
+            state.db.try_lock().ok().and_then(|connection| {
+                connection
+                    .path()
+                    .filter(|name| !name.is_empty())
+                    .map(std::path::PathBuf::from)
+            })
+        });
     // Drop the `state.db` guard before `runtime_snapshot_state` re-locks it for activity reads.
     let plugin_rows = match state.db.try_lock() {
         Ok(db) => {

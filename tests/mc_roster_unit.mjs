@@ -8,9 +8,9 @@ import { fileURLToPath } from "node:url";
 import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey, bodyTextKey, selectReceiptBody } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 import { formatPendingAction } from "../web/mc-roster/src/status.ts";
-import { ConversationsView, textFailure } from "../web/mc-roster/src/conversations.ts";
+import { ConversationsView, listAgents, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
 
-import { rowText } from "../web/mc-next/src/model.ts";
+import { listConversations, pickerGroups, rowText } from "../web/mc-next/src/model.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -1778,4 +1778,53 @@ test("documented text payloads keep identifiers and frames bounded", () => {
   assert.equal(decodeServerMessage(JSON.stringify({ ...pane, text: pane.text + "x" })).code, "pane_too_large");
   assert.throws(() => decodeServerMessage(JSON.stringify(body("a")).replace('"m"', JSON.stringify("é".repeat(2049)))), DecodeError);
   assert.throws(() => decodeServerMessage(JSON.stringify({ v: 1, type: "tick", server_at: 1, text: "a".repeat(4097) })), DecodeError);
+});
+
+test("Current and Next group live sessions by registration independently of activity", () => {
+  const store = new RosterStore();
+  const now = Date.now() / 1000;
+  const endpoint = (id, state, activity, activity_stale = false) => ({
+    descriptor: { id, state, kind: "instance", harness: "claude" },
+    activity,
+    activity_stale,
+  });
+  const activity = (state, extra = {}) => ({
+    state, state_epoch: "e1", incarnation: 1, revision: 1, changed_at: now, fresh_at: now, ...extra,
+  });
+  store.nodes.set("local", { node: "local", status: "healthy", endpoints: [
+    endpoint("idle", "registered", activity("idle")),
+    endpoint("background", "registered", activity("working", { reason: "background" })),
+    endpoint("unknown", "registered", undefined),
+    endpoint("stale-activity", "registered", activity("blocked", { block: "permission" }), true),
+    endpoint("expired-registration", "seen", activity("working"), true),
+    endpoint("historical-running", "seen", activity("working")),
+    endpoint("closed", "released", activity("idle")),
+  ] });
+  store.nodes.set("remote", { node: "remote", status: "stale", endpoints: [
+    endpoint("disconnected", "registered", activity("idle")),
+  ] });
+
+  const agents = listAgents(store);
+  const current = splitUnavailable(store, agents);
+  const next = pickerGroups(store, listConversations(store), new Set(), now);
+  const ids = (sessions) => sessions.map((session) => session.id).sort();
+  const live = ["background", "idle", "stale-activity", "unknown"];
+  const inactive = ["closed", "disconnected", "expired-registration", "historical-running"];
+  assert.deepEqual(ids(current.shown), live);
+  assert.deepEqual(ids(next.active), live);
+  assert.deepEqual(ids(current.hidden), inactive);
+  assert.deepEqual(ids(next.inactive), inactive);
+  const status = Object.fromEntries(agents.map((agent) => [agent.id, agent.status]));
+  assert.equal(status.background.status, "background");
+  assert.equal(status["stale-activity"].status, "unknown");
+  assert.equal(status.unknown.status, "unknown");
+  assert.equal(status.closed.label, "ended");
+  assert.notEqual(status.disconnected.label, "ended");
+  assert.equal(status["expired-registration"].label, "registration unconfirmed");
+  const local = store.nodes.get("local");
+  local.endpoints = local.endpoints.map((entry) => entry.descriptor.id === "idle"
+    ? endpoint("idle", "registered", activity("idle", { incarnation: 2 }))
+    : entry);
+  const replaced = pickerGroups(store, listConversations(store), new Set(), now);
+  assert.deepEqual(replaced.active.filter((session) => session.id === "idle").map((session) => session.generation), [2]);
 });

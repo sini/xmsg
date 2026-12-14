@@ -357,6 +357,7 @@ pub struct Observer {
     inventory_dirty: tokio::sync::watch::Sender<u64>,
     inventory: std::sync::OnceLock<crate::observe_snapshot::Inventory>,
     path: PathBuf,
+    primary_path: Option<PathBuf>,
     config: Config,
     node: String,
 }
@@ -428,18 +429,27 @@ impl Observer {
             #[cfg(any(test, feature = "test-hooks"))]
             exited: AtomicBool::new(false),
         });
+        let (connection, primary_path) = primary
+            .lock()
+            .map(|connection| {
+                (
+                    &*connection as *const Connection as usize,
+                    connection
+                        .path()
+                        .filter(|name| !name.is_empty())
+                        .map(PathBuf::from),
+                )
+            })
+            .unwrap_or_default();
         let observer = Arc::new(Self {
             shared: shared.clone(),
             inventory_dirty: tokio::sync::watch::channel(0).0,
             inventory: std::sync::OnceLock::new(),
             path: sidecar.to_path_buf(),
+            primary_path,
             config: config.clone(),
             node: node.to_owned(),
         });
-        let connection = primary
-            .lock()
-            .map(|connection| &*connection as *const Connection as usize)
-            .unwrap_or(0);
         if let Ok(mut registry) = REGISTRY.lock() {
             registry.retain(|_, entry| {
                 entry.primary.strong_count() > 0 && entry.observer.strong_count() > 0
@@ -529,6 +539,10 @@ impl Observer {
 
     pub fn node(&self) -> &str {
         &self.node
+    }
+
+    pub(crate) fn primary_path(&self) -> Option<&Path> {
+        self.primary_path.as_deref()
     }
 
     pub(crate) fn signal_inventory(&self) {
