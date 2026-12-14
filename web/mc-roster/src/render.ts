@@ -1480,6 +1480,12 @@ export class RosterRenderer {
                 }
               } else {
                 switch (decState.code) {
+                  case "local_mismatch":
+                    label = "Refused: the prepared decision did not match the displayed approval";
+                    break;
+                  case "local_changed":
+                    label = "Refused: the approval changed before confirmation";
+                    break;
                   case "expired":
                     label = "Refused: expired";
                     break;

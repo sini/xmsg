@@ -353,12 +353,19 @@ class Fixture:
         elif t == "prepare":
             if self.hold_request_commit and msg["verb"] == "decide":
                 self.held_requests.add(msg["request_id"])
+            if msg["verb"] == "decide":
+                params = [{"name": key, "value": msg["params"][key]}
+                          for key in ("decision", "tool_label", "expires_at", "approval_ref")]
+            elif msg["verb"] == "replace":
+                params = [{"name": "reason", "value": msg["params"]["reason"]}]
+            else:
+                params = []
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                 "intent": "intent_1", "digest": "sha256:" + "b" * 64, "expires_at": NOW_MS + 60000,
                 "presentation": {"verb": msg["verb"], "node": msg["target"]["node"],
                                  "selector": msg["target"]["selector"],
-                                 "params": [{"name": "reason", "value": msg["params"]["reason"]}] if msg["verb"] == "replace" else []}}))
+                                 "params": params}}))
         elif t == "subscribe":
             kind = msg["scope"]["kind"]
             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"],
