@@ -235,6 +235,7 @@ export interface ConversationCallbacks {
   canSend?: boolean;
   sendState?: (agent: Agent) => SendView | undefined;
   onSend?: (agent: Agent, text: string) => void;
+  onCheckStatus?: (agent: Agent) => void;
 }
 
 export function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -439,12 +440,19 @@ export class ConversationsView {
         admitted: admittedText,
         replied: "Sent, and the conversation replied.",
         refused: `Not sent: ${(state.code ?? "refused").replaceAll("_", " ")}.`,
-        unknown: "Outcome unknown: Mission Control cannot confirm the effect. Check the conversation or the recipient before sending the same text again.",
+        unknown: "Outcome unknown / check status: Mission Control cannot confirm the effect. Check status or the conversation before sending the same text again.",
       }[shown]);
       status.setAttribute("role", "status");
       status.dataset.sendState = shown;
       if (state.messageId) status.dataset.messageId = state.messageId;
       form.appendChild(status);
+      if (state.stage === "unknown" && cb.onCheckStatus) {
+        const checkBtn = el("button", "mc-btn", "Check status");
+        checkBtn.setAttribute("type", "button");
+        checkBtn.dataset.checkStatus = "true";
+        checkBtn.addEventListener("click", () => cb.onCheckStatus?.(agent));
+        form.appendChild(checkBtn);
+      }
     }
     return form;
   }

@@ -586,7 +586,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
                       <p class="mc-text">{it.send.text}</p>
                       <p role="status">{sendBusy(it.send.stage) ? "Sending"
                         : it.send.stage === "sent" ? "Sent"
-                        : it.send.stage === "unknown" ? "Outcome unknown"
+                        : it.send.stage === "unknown" ? "Outcome unknown / check status"
                         : `Refused · ${sendText(it.send)}`}</p>
                     </li>
                   : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
@@ -753,7 +753,7 @@ function sendText(s: SendState): string {
     case "refused": return s.code && SEND_NOT_SENT[s.code]
       ? `Not sent: ${SEND_NOT_SENT[s.code]}. The draft is kept.`
       : `Not sent: ${SEND_REFUSALS[s.code ?? ""] ?? "Mission Control refused this send; try again or send from a terminal"}. The draft is kept.`;
-    default: return "Outcome unknown: Mission Control cannot confirm the effect. Check the conversation or the recipient before sending the same text again.";
+    default: return "Outcome unknown / check status: Mission Control cannot confirm the effect. Check status or the conversation before sending the same text again.";
   }
 }
 
@@ -788,6 +788,11 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
       {state ? (
         <p class={`mc-send-state mc-send-${state.stage}`} role="status" aria-live="polite" aria-atomic="true" data-send-state={state.stage}
           data-send-code={state.code ?? ""} data-message-id={state.messageId ?? ""}>{sendText(state)}</p>
+      ) : null}
+      {state?.stage === "unknown" ? (
+        <button type="button" class="mc-btn" data-check-status onClick={() => client.checkSendStatus(conv)}>
+          Check status
+        </button>
       ) : null}
       {!state && sameUnknownDraft ? <p role="status">The outcome of the previous send for this draft is unknown.</p> : null}
       {blocked !== null && !busy ? <p class="mc-muted mc-note" data-send-blocked={blocked}>{CANNOT_SEND[blocked]}</p> : null}

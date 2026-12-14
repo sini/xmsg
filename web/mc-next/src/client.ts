@@ -93,6 +93,7 @@ export interface SendState {
   code?: string;
   messageId?: string;
   deliveryOutcome?: string;
+  committedAt?: number;
   /** Set once the composer has handled a confirmed send's draft. */
   cleared?: boolean;
 }
@@ -217,7 +218,13 @@ export class Client {
   private harnessLiveAttempt = 0;
   private harnessLivePrincipal: string | undefined;
 
-  constructor(readonly viewer: boolean) {}
+  readonly viewer: boolean;
+  readonly pendingOutcomeBudgetMs: number;
+
+  constructor(viewer: boolean, pendingOutcomeBudgetMs = 120_000) {
+    this.viewer = viewer;
+    this.pendingOutcomeBudgetMs = pendingOutcomeBudgetMs;
+  }
 
   on(listener: Listener): () => void {
     this.listeners.add(listener);
@@ -1254,17 +1261,46 @@ export class Client {
     this.send({ v: 1, type: "lookup", id, request_id: requestId });
   }
 
+  public checkSendStatus(conv: Conversation): void {
+    const state = this.sends.get(conv.key);
+    if (!state || (state.stage !== "unknown" && state.stage !== "committing") ||
+        !this.sendTargetCurrent(state) || !this.store.wsOpen) return;
+    this.lookUpSend(state.requestId);
+  }
+
+  private clearSendPoll(requestId: string): void {
+    const timer = this.sendPolls.get(requestId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      this.sendPolls.delete(requestId);
+    }
+  }
+
   private pollSend(requestId: string, delay = 2_000): void {
     const ws = this.ws;
     if (this.sendPolls.has(requestId) || !this.store.wsOpen) return;
+    const current = this.outgoing.get(requestId);
+    if (!current || current.stage !== "committing" || !this.sendTargetCurrent(current)) return;
+    const elapsed = current.committedAt !== undefined ? Date.now() - current.committedAt : 0;
+    if (elapsed >= this.pendingOutcomeBudgetMs) {
+      this.setSend({ ...current, stage: "unknown" });
+      this.emit("data");
+      return;
+    }
+    const wait = Math.min(delay, Math.max(0, this.pendingOutcomeBudgetMs - elapsed));
     this.sendPolls.set(requestId, window.setTimeout(() => {
       this.sendPolls.delete(requestId);
       const state = this.outgoing.get(requestId);
-      if (this.ws === ws && state?.stage === "committing" && this.sendTargetCurrent(state)) {
-        this.lookUpSend(requestId);
-        this.pollSend(requestId, Math.min(30_000, delay * 2));
+      if (this.ws !== ws || state?.stage !== "committing" || !this.sendTargetCurrent(state)) return;
+      const nowElapsed = state.committedAt !== undefined ? Date.now() - state.committedAt : 0;
+      if (nowElapsed >= this.pendingOutcomeBudgetMs) {
+        this.setSend({ ...state, stage: "unknown" });
+        this.emit("data");
+        return;
       }
-    }, delay));
+      this.lookUpSend(requestId);
+      this.pollSend(requestId, Math.min(30_000, delay * 2));
+    }, wait));
   }
 
   private stopSendPolls(): void {
@@ -1275,8 +1311,14 @@ export class Client {
   private reconcileSends(): void {
     for (const state of this.outgoing.values()) {
       if (state.stage === "committing" && this.sendTargetCurrent(state)) {
-        this.lookUpSend(state.requestId);
-        this.pollSend(state.requestId);
+        const elapsed = state.committedAt !== undefined ? Date.now() - state.committedAt : 0;
+        if (elapsed >= this.pendingOutcomeBudgetMs) {
+          this.setSend({ ...state, stage: "unknown" });
+          this.emit("data");
+        } else {
+          this.lookUpSend(state.requestId);
+          this.pollSend(state.requestId);
+        }
       }
     }
   }
@@ -1301,7 +1343,7 @@ export class Client {
       } else {
         const commit = this.nextId++;
         this.sendById.set(commit, state.requestId);
-        this.setSend({ ...state, stage: "committing" });
+        this.setSend({ ...state, stage: "committing", committedAt: Date.now() });
         this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
         this.pollSend(state.requestId);
       }
@@ -1310,15 +1352,23 @@ export class Client {
           !(state.stage === "preparing" && msg.outcome === "refused")) return true;
       const [, endpoint] = JSON.parse(state.conversation) as [string, string, number];
       if (msg.outcome === "admitted" && msg.message?.id && msg.message.address === endpoint) {
+        this.clearSendPoll(state.requestId);
         this.setSend({ ...state, stage: "sent", messageId: msg.message.id, deliveryOutcome: msg.message.outcome });
       } else if (msg.outcome === "refused") {
+        this.clearSendPoll(state.requestId);
         this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });
       } else if (
         msg.code === "outcome_unknown" ||
         (msg.outcome === "effect_unknown" &&
           msg.code !== "pending" &&
-          (msg.re === undefined || msg.lookup === true))
+          (msg.re === undefined || msg.lookup === true)) ||
+        (msg.outcome === "effect_unknown" &&
+          msg.code === "pending" &&
+          state.stage === "committing" &&
+          state.committedAt !== undefined &&
+          Date.now() - state.committedAt >= this.pendingOutcomeBudgetMs)
       ) {
+        this.clearSendPoll(state.requestId);
         this.setSend({ ...state, stage: "unknown" });
       }
     } else if (state.stage === "preparing") {
