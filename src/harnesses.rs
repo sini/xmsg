@@ -13,6 +13,7 @@ use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use tokio::sync::watch;
 
+use crate::error::AppError;
 use crate::http::AppState;
 
 /// Built-in harness names that cannot be shadowed or overridden by `--harnesses-file`.
@@ -463,8 +464,10 @@ struct RegistryInner {
     drain_deadlines: HashMap<(String, u64), Instant>,
     /// Harnesses explicitly revoked in the current config snapshot.
     config_revoked: HashSet<String>,
-    /// Harnesses explicitly revoked via CLI/admin endpoint (sticky until daemon restart).
+    /// Harnesses explicitly revoked via CLI/admin endpoint (sticky across restarts).
     cli_revoked: HashSet<String>,
+    /// True if loading persisted revocations from SQLite failed (fail-closed).
+    load_failed: bool,
     version: u64,
 }
 
@@ -487,6 +490,7 @@ impl HarnessRegistry {
                 drain_deadlines: HashMap::new(),
                 config_revoked: HashSet::new(),
                 cli_revoked: HashSet::new(),
+                load_failed: false,
                 version: 0,
             }),
             events_tx,
@@ -520,6 +524,7 @@ impl HarnessRegistry {
                 drain_deadlines: HashMap::new(),
                 config_revoked: parsed.config_revoked,
                 cli_revoked: HashSet::new(),
+                load_failed: false,
                 version: 1,
             }),
             events_tx,
@@ -549,6 +554,7 @@ impl HarnessRegistry {
                 drain_deadlines: HashMap::new(),
                 config_revoked: parsed.config_revoked,
                 cli_revoked: HashSet::new(),
+                load_failed: false,
                 version: 1,
             }),
             events_tx,
@@ -680,13 +686,61 @@ impl HarnessRegistry {
         Ok(())
     }
 
+    /// Durable security revocation: persists to SQLite before applying in-memory state.
+    pub fn security_revoke_in(
+        &self,
+        conn: &rusqlite::Connection,
+        name: &str,
+        now: i64,
+    ) -> Result<(), AppError> {
+        if !valid_declared_name(name) {
+            return Err(AppError::BadRequest(format!(
+                "invalid declared harness '{name}': cannot revoke built-in or malformed harness"
+            )));
+        }
+        crate::storage::revoke_harness(conn, name, now)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        self.security_revoke(name).map_err(AppError::BadRequest)
+    }
+
+    /// Seeds persisted revocations on daemon startup; fails closed on DB load error.
+    pub fn seed_revoked(&self, names: impl IntoIterator<Item = String>) {
+        let new_version = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            for name in names {
+                guard.active.remove(&name);
+                guard.drain_deadlines.retain(|(h, _), _| h != &name);
+                guard.cli_revoked.insert(name);
+            }
+            guard.version += 1;
+            guard.version
+        };
+        let _ = self.events_tx.send(new_version);
+    }
+
+    /// Marks the registry failed closed when persisted revocations cannot be loaded.
+    pub fn mark_load_failed(&self) {
+        let new_version = {
+            let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            guard.load_failed = true;
+            guard.active.clear();
+            guard.drain_deadlines.clear();
+            guard.version += 1;
+            guard.version
+        };
+        let _ = self.events_tx.send(new_version);
+    }
+
     /// Evaluates whether a new `register.sock` connection claiming `name` may connect.
     pub fn connect_decision(&self, name: &str) -> ConnectDecision {
         if let Some(builtin) = crate::plugin::harness(name) {
             return ConnectDecision::Accepted(PinnedHarness::Builtin(builtin));
         }
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        if guard.config_revoked.contains(name) || guard.cli_revoked.contains(name) {
+        if guard.load_failed
+            || guard.config_revoked.contains(name)
+            || guard.cli_revoked.contains(name)
+        {
             return ConnectDecision::Revoked;
         }
         if let Some((generation, descriptor)) = guard.active.get(name) {
@@ -720,7 +774,10 @@ impl HarnessRegistry {
             return ConnectionState::Active;
         };
         let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        if guard.config_revoked.contains(name) || guard.cli_revoked.contains(name) {
+        if guard.load_failed
+            || guard.config_revoked.contains(name)
+            || guard.cli_revoked.contains(name)
+        {
             return ConnectionState::Revoked;
         }
         if let Some(&deadline) = guard.drain_deadlines.get(&(name.clone(), *generation)) {
@@ -754,6 +811,19 @@ pub fn init_for_db(
     db: &Arc<Mutex<rusqlite::Connection>>,
     registry: Arc<HarnessRegistry>,
 ) -> Arc<HarnessRegistry> {
+    match db.lock() {
+        Ok(conn) => match crate::storage::list_revoked_harnesses(&conn) {
+            Ok(names) => registry.seed_revoked(names),
+            Err(e) => {
+                tracing::error!("failed to load persisted harness revocations: {e}");
+                registry.mark_load_failed();
+            }
+        },
+        Err(e) => {
+            tracing::error!("db lock poisoned while loading persisted harness revocations: {e}");
+            registry.mark_load_failed();
+        }
+    }
     let key = Arc::as_ptr(db) as usize;
     let mut map = db_registry().lock().unwrap_or_else(|e| e.into_inner());
     map.retain(|_, slot| slot.weak_db.strong_count() > 0);
@@ -917,6 +987,48 @@ mod tests {
         );
         assert!(matches!(
             reg.connect_decision("cursor"),
+            ConnectDecision::Revoked
+        ));
+    }
+
+    #[test]
+    fn security_revoke_persists_across_restart_and_load_failure_fails_closed() {
+        let initial = r#"{
+            "drain_window_secs": 10,
+            "harnesses": {
+                "cursor": { "delivery_mode": "poll", "capabilities": { "attachments": false } }
+            }
+        }"#;
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+
+        let reg1 = init_for_db(&db, HarnessRegistry::from_json(initial).unwrap());
+        assert!(matches!(
+            reg1.connect_decision("cursor"),
+            ConnectDecision::Accepted(_)
+        ));
+
+        {
+            let guard = db.lock().unwrap();
+            reg1.security_revoke_in(&guard, "cursor", 1000).unwrap();
+        }
+
+        // Simulate daemon restart: fresh HarnessRegistry attached to same DB still revokes cursor.
+        let reg2 = init_for_db(&db, HarnessRegistry::from_json(initial).unwrap());
+        assert!(matches!(
+            reg2.connect_decision("cursor"),
+            ConnectDecision::Revoked
+        ));
+
+        // Simulate corrupted/missing revoked_harnesses table on startup -> fail closed.
+        db.lock()
+            .unwrap()
+            .execute("DROP TABLE revoked_harnesses", [])
+            .unwrap();
+        let reg3 = init_for_db(&db, HarnessRegistry::from_json(initial).unwrap());
+        assert!(matches!(
+            reg3.connect_decision("cursor"),
             ConnectDecision::Revoked
         ));
     }
