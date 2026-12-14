@@ -494,32 +494,88 @@ fn format_agent_sock_read_err(err: io::Error, read_timeout: Duration) -> String 
     }
 }
 
+struct AgentFailure {
+    detail: String,
+    interrupted: bool,
+    unconfirmed: bool,
+}
+
+impl AgentFailure {
+    fn definite(detail: String) -> Self {
+        Self {
+            detail,
+            interrupted: false,
+            unconfirmed: false,
+        }
+    }
+
+    fn io(error: io::Error, detail: String, unconfirmed: bool) -> Self {
+        Self {
+            detail,
+            unconfirmed,
+            interrupted: matches!(
+                error.kind(),
+                io::ErrorKind::NotFound
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::Interrupted
+            ),
+        }
+    }
+}
+
 struct AgentSockConn {
     reader: BufReader<UnixStream>,
     read_timeout: Duration,
 }
 
+fn remaining(deadline: std::time::Instant) -> io::Result<Duration> {
+    let time = deadline.saturating_duration_since(std::time::Instant::now());
+    if time.is_zero() {
+        return Err(io::Error::from(io::ErrorKind::TimedOut));
+    }
+    Ok(time)
+}
+
 impl AgentSockConn {
     fn connect(sock_path: &std::path::Path, read_timeout: Duration) -> Result<Self, String> {
-        let my_uid = crate::agent::current_uid();
+        Self::connect_before(
+            sock_path,
+            read_timeout,
+            std::time::Instant::now() + read_timeout,
+        )
+        .map_err(|failure| failure.detail)
+    }
+
+    fn connect_before(
+        sock_path: &std::path::Path,
+        read_timeout: Duration,
+        deadline: std::time::Instant,
+    ) -> Result<Self, AgentFailure> {
         if let Some(parent) = sock_path.parent() {
-            crate::agent::ensure_secure_socket_dir(parent, my_uid)
-                .map_err(|e| format!("insecure agent socket directory: {e}"))?;
+            crate::agent::ensure_secure_socket_dir(parent, crate::agent::current_uid()).map_err(
+                |e| AgentFailure::definite(format!("insecure agent socket directory: {e}")),
+            )?;
         }
-
-        let stream = UnixStream::connect(sock_path).map_err(|e| {
-            format!(
-                "failed to connect to agent socket at {}: {e}",
+        let stream = (|| {
+            let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+            let address = socket2::SockAddr::unix(sock_path)?;
+            socket.connect_timeout(&address, remaining(deadline)?.min(Duration::from_secs(5)))?;
+            Ok::<UnixStream, io::Error>(socket.into())
+        })()
+        .map_err(|error| {
+            let detail = format!(
+                "failed to connect to agent socket at {}: {error}",
                 sock_path.display()
-            )
+            );
+            AgentFailure::io(error, detail, false)
         })?;
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(read_timeout))
-            .map_err(|e| e.to_string())?;
-
         Ok(Self {
             reader: BufReader::new(stream),
             read_timeout,
@@ -527,38 +583,97 @@ impl AgentSockConn {
     }
 
     fn call(&mut self, payload: &Value) -> Result<Value, String> {
+        self.call_before(payload, std::time::Instant::now() + self.read_timeout)
+            .map_err(|failure| failure.detail)
+    }
+
+    fn call_before(
+        &mut self,
+        payload: &Value,
+        deadline: std::time::Instant,
+    ) -> Result<Value, AgentFailure> {
         let line = format!("{payload}\n");
-        self.reader
-            .get_mut()
-            .write_all(line.as_bytes())
-            .map_err(|e| format!("failed to write to agent socket: {e}"))?;
-        self.reader
-            .get_mut()
-            .flush()
-            .map_err(|e| format!("failed to flush agent socket: {e}"))?;
+        let mut written = 0;
+        while written < line.len() {
+            let result = (|| {
+                let stream = self.reader.get_mut();
+                stream.set_write_timeout(Some(remaining(deadline)?.min(Duration::from_secs(5))))?;
+                let count = stream.write(&line.as_bytes()[written..])?;
+                if count == 0 {
+                    return Err(io::Error::from(io::ErrorKind::WriteZero));
+                }
+                Ok::<usize, io::Error>(count)
+            })();
+            match result {
+                Ok(count) => written += count,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let detail = format!("failed to write to agent socket: {error}");
+                    return Err(AgentFailure::io(error, detail, written > 0));
+                }
+            }
+        }
 
-        let mut resp_line = String::new();
-        self.reader
-            .read_line(&mut resp_line)
-            .map_err(|e| format_agent_sock_read_err(e, self.read_timeout))?;
-
-        let resp_val: Value = serde_json::from_str(&resp_line)
-            .map_err(|e| format!("invalid response JSON from agent socket: {e}"))?;
-
-        if resp_val.get("status").and_then(Value::as_str) == Some("error") {
-            let err_kind = resp_val
+        let read_timeout = self.read_timeout;
+        let mut response = Vec::new();
+        loop {
+            let read_failure = |error| {
+                let detail = format_agent_sock_read_err(error, read_timeout);
+                AgentFailure {
+                    detail,
+                    interrupted: true,
+                    unconfirmed: true,
+                }
+            };
+            let time = remaining(deadline).map_err(read_failure)?;
+            self.reader
+                .get_ref()
+                .set_read_timeout(Some(time))
+                .map_err(read_failure)?;
+            let bytes = self.reader.fill_buf().map_err(read_failure)?;
+            if bytes.is_empty() {
+                return Err(AgentFailure::io(
+                    io::Error::from(io::ErrorKind::UnexpectedEof),
+                    "agent socket closed before confirming the reply".into(),
+                    true,
+                ));
+            }
+            let end = bytes.iter().position(|byte| *byte == b'\n');
+            let count = end.map_or(bytes.len(), |index| index + 1);
+            response.extend_from_slice(&bytes[..count]);
+            self.reader.consume(count);
+            if end.is_some() {
+                break;
+            }
+        }
+        let response: Value = serde_json::from_slice(&response).map_err(|e| AgentFailure {
+            detail: format!("invalid response JSON from agent socket: {e}"),
+            interrupted: false,
+            unconfirmed: true,
+        })?;
+        if response.get("status").and_then(Value::as_str) == Some("error") {
+            let kind = response
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("error");
-            let detail = resp_val
+            let detail = response
                 .get("detail")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown error");
-            Err(format!("{err_kind}: {detail}"))
+            Err(AgentFailure::definite(format!("{kind}: {detail}")))
         } else {
-            Ok(resp_val)
+            Ok(response)
         }
     }
+}
+
+fn agent_attempt(
+    sock_path: &std::path::Path,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<Value, AgentFailure> {
+    let deadline = std::time::Instant::now() + timeout;
+    AgentSockConn::connect_before(sock_path, timeout, deadline)?.call_before(payload, deadline)
 }
 
 pub fn call_agent_sock_within(
@@ -566,7 +681,37 @@ pub fn call_agent_sock_within(
     payload: &Value,
     read_timeout: Duration,
 ) -> Result<Value, String> {
-    AgentSockConn::connect(sock_path, read_timeout)?.call(payload)
+    agent_attempt(sock_path, payload, read_timeout).map_err(|failure| failure.detail)
+}
+
+fn call_agent_read(
+    sock_path: &std::path::Path,
+    payload: &Value,
+    timeout: Duration,
+) -> Result<Value, AgentFailure> {
+    let deadline = std::time::Instant::now() + timeout + Duration::from_secs(3);
+    let mut backoff_ms = 50u64;
+    loop {
+        let time = remaining(deadline).map_err(|error| {
+            AgentFailure::io(error, "agent read recovery deadline elapsed".into(), false)
+        })?;
+        match agent_attempt(sock_path, payload, timeout.min(time)) {
+            Ok(response) => return Ok(response),
+            Err(failure) if failure.interrupted => {
+                let delay = Duration::from_millis(
+                    backoff_ms / 2 + getrandom::u64().unwrap_or(0) % (backoff_ms / 2),
+                );
+                if remaining(deadline).is_err() {
+                    return Err(failure);
+                }
+                std::thread::sleep(
+                    delay.min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+                backoff_ms = (backoff_ms * 2).min(1000);
+            }
+            Err(failure) => return Err(failure),
+        }
+    }
 }
 
 /// The tools reply-only mode offers.
@@ -815,7 +960,13 @@ fn agent_tool(
     key: Option<&str>,
     read_timeout: Duration,
 ) -> Value {
-    match call_agent_sock_within(&config.agent_sock, payload, read_timeout) {
+    let action = payload["action"].as_str();
+    let response = if matches!(action, Some("replies" | "read_attachment")) {
+        call_agent_read(&config.agent_sock, payload, read_timeout)
+    } else {
+        agent_attempt(&config.agent_sock, payload, read_timeout)
+    };
+    match response {
         Ok(mut resp) => {
             if let Some(obj) = resp.as_object_mut() {
                 obj.remove("status");
@@ -826,7 +977,10 @@ fn agent_tool(
             };
             tool_ok(result.to_string())
         }
-        Err(e) => tool_err(e),
+        Err(failure) if action == Some("send") && failure.unconfirmed => {
+            tool_err("outcome_unknown: the daemon did not confirm Send. The message may have been sent. Do not send it again to check.".into())
+        }
+        Err(failure) => tool_err(failure.detail),
     }
 }
 
@@ -915,11 +1069,13 @@ pub fn execute_tool_with_meta(
             }
             if codex_meta.present {
                 attach_codex_meta(&mut agent_payload, codex_meta);
-                return match call_agent_sock_within(
+                return match call_agent_read(
                     &config.agent_sock,
                     &agent_payload,
                     Duration::from_secs(10),
-                ) {
+                )
+                .map_err(|failure| failure.detail)
+                {
                     Ok(resp) => format_list_response(resp),
                     Err(e) => tool_err(e),
                 };
@@ -928,11 +1084,9 @@ pub fn execute_tool_with_meta(
                 agent_payload["as_agent"] = Value::String(as_agent.to_string());
             }
             if config.agent_sock.exists() {
-                match call_agent_sock_within(
-                    &config.agent_sock,
-                    &agent_payload,
-                    Duration::from_secs(10),
-                ) {
+                match call_agent_read(&config.agent_sock, &agent_payload, Duration::from_secs(10))
+                    .map_err(|failure| failure.detail)
+                {
                     Ok(resp) => return format_list_response(resp),
                     Err(e)
                         if e.starts_with("not_recipient:")
@@ -1672,5 +1826,156 @@ mod attachment_tests {
             .collect();
         let expected: Vec<(&str, &Value)> = expected.iter().map(|(n, a)| (*n, a)).collect();
         assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn interrupt_receipt(
+        tool: &str,
+        args: Value,
+        first_response: Option<Value>,
+    ) -> (Value, Vec<Value>) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket_path = directory.path().join("agent.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let worker_path = socket_path.clone();
+        let tool_name = tool.to_owned();
+        let receipt = directory.path().join("committed");
+        let durable = receipt.clone();
+        let server = std::thread::spawn(move || {
+            let read_request = |stream: &UnixStream| {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).unwrap();
+                serde_json::from_str::<Value>(&line).unwrap()
+            };
+            listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let mut first = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(error) => panic!("fixture initial accept: {error}"),
+                }
+            };
+            let request = read_request(&first);
+            assert_eq!(request["action"], tool_name);
+            if tool_name == "send" {
+                std::fs::write(durable, b"one effect").unwrap();
+            }
+            if let Some(response) = first_response {
+                writeln!(first, "{response}").unwrap();
+            }
+            drop(listener);
+            std::fs::remove_file(&worker_path).unwrap();
+            let replacement = UnixListener::bind(worker_path).unwrap();
+            replacement.set_nonblocking(true).unwrap();
+            drop(first);
+            let deadline = std::time::Instant::now() + Duration::from_millis(900);
+            loop {
+                match replacement.accept() {
+                    Ok((mut stream, _)) => {
+                        let retried = read_request(&stream);
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({"status":"ok","replies":[{"text":"fixture reply"}]})
+                        )
+                        .unwrap();
+                        return vec![request, retried];
+                    }
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        return vec![request]
+                    }
+                    Err(error) => panic!("fixture replacement accept: {error}"),
+                }
+            }
+        });
+        let config = McpConfig {
+            agent_sock: socket_path,
+            http_sock: None,
+            sessions_dirs: vec![],
+            xmsg_url: "http://127.0.0.1:1".into(),
+            proc_root: directory.path().join("proc"),
+            presence_dir: directory.path().join("presence"),
+            proc_locks_path: directory.path().join("locks"),
+            reply_only: false,
+            executor_lifecycle_socket: None,
+        };
+        let result = handle_jsonrpc(
+            &config,
+            &reqwest::blocking::Client::new(),
+            &json!({
+                "jsonrpc":"2.0", "id":1, "method":"tools/call",
+                "params":{"name":tool, "arguments":args}
+            }),
+        )
+        .unwrap();
+        let requests = server.join().unwrap();
+        if tool == "send" {
+            assert_eq!(std::fs::read(receipt).unwrap(), b"one effect");
+        }
+        (result["result"].clone(), requests)
+    }
+
+    #[test]
+    fn mcp_pending_replies_read_recovers_across_socket_restart() {
+        let (result, requests) =
+            interrupt_receipt("replies", json!({"message_id":"fixture-message"}), None);
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0], requests[1],
+            "read recovery changed its binding"
+        );
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("fixture reply"));
+        let (denied, requests) = interrupt_receipt(
+            "replies",
+            json!({"message_id":"fixture-message"}),
+            Some(json!({"status":"error","error":"denied","detail":"fixture denial"})),
+        );
+        assert_eq!(denied["isError"], true);
+        assert_eq!(denied["content"][0]["text"], "denied: fixture denial");
+        assert_eq!(requests.len(), 1, "a terminal denial was retried");
+    }
+
+    #[test]
+    fn mcp_send_lost_receipt_is_unknown_without_replay_after_restart() {
+        let (result, requests) = interrupt_receipt(
+            "send",
+            json!({"to":"fixture","text":"fixture message"}),
+            None,
+        );
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("outcome_unknown:"),
+            "{result}"
+        );
+        assert_eq!(requests.len(), 1, "recovery sent the mutation again");
     }
 }
