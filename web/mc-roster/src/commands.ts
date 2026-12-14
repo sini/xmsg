@@ -150,7 +150,7 @@ export type ChoiceUi = {
   | { stage: "review"; form: ChoiceForm; picks: ChoicePicks; requestId: string; prepared: PreparedCommand }
   | { stage: "committing"; form: ChoiceForm; picks: ChoicePicks; requestId: string; correlation: number }
   | { stage: "checking"; requestId: string; pending?: boolean }
-  | { stage: "unknown" }
+  | { stage: "unknown"; requestId: string }
   | { stage: "receipt"; requestId: string; receipt: CommandReceipt }
   | { stage: "error"; message: string }
 );

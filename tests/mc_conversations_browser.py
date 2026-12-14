@@ -152,6 +152,7 @@ class Fixture:
         self.held_requests = set()
         self.committed_requests = set()
         self.looked_up_requests = set()
+        self.requests_stay_pending = False
         # Text reads: extra history rows, held answers, a code to answer instead, and one rate limit per id.
         self.extra_history = []
         self.hold_text = False
@@ -294,7 +295,7 @@ class Fixture:
             self.committed_requests.add(msg["request_id"])
         elif t == "lookup" and msg["request_id"] in self.committed_requests:
             request = msg["request_id"]
-            pending = request not in self.looked_up_requests
+            pending = self.requests_stay_pending or request not in self.looked_up_requests
             self.looked_up_requests.add(request)
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "receipt", "re": msg["id"], "request_id": request,
@@ -682,10 +683,8 @@ def reconnect_request(fx, start):
     assert all(f["request_id"] == commit["request_id"] for f in commands), commands
 
 
-def cell_decision_reconnect(browser, origin, fx):
-    saved = (EXECUTOR["commands"], EXECUTOR["sessions"])
-    EXECUTOR["commands"] = ["decide"]
-    EXECUTOR["sessions"] = [{
+def reconnect_approval_row():
+    return {
         "session_id": "approval-session", "generation": 1, "team_id": "ops", "harness": "claude",
         "repo_identity": "example/fleet", "base_revision": "b" * 40, "state": "awaiting_approval",
         "ready": True, "address": OPS, "observed_at": NOW_MS - 1000,
@@ -693,7 +692,13 @@ def cell_decision_reconnect(browser, origin, fx):
                       "refused_permissions": 0, "pending_approval": {
                           "tool_label": "fixture command", "expires_at": NOW + 600, "approval_ref": "approval-1",
                       }},
-    }]
+    }
+
+
+def cell_decision_reconnect(browser, origin, fx):
+    saved = (EXECUTOR["commands"], EXECUTOR["sessions"])
+    EXECUTOR["commands"] = ["decide"]
+    EXECUTOR["sessions"] = [reconnect_approval_row()]
     fx.hold_request_commit = True
     context, page = open_page(browser, origin, fx)
     try:
@@ -722,6 +727,73 @@ def cell_decision_reconnect(browser, origin, fx):
         EXECUTOR["commands"], EXECUTOR["sessions"] = saved
         fx.hold_request_commit = False
         fx.principal = "p_1"
+        fx.held_requests.clear()
+        fx.committed_requests.clear()
+        fx.looked_up_requests.clear()
+
+
+def cell_request_lookup_budget(browser, origin, fx):
+    saved = (EXECUTOR["commands"], EXECUTOR["sessions"])
+    approval = reconnect_approval_row()
+    choice = {**approval, "session_id": "budget-choice", "generation": 2, "state": "working", "turn_id": "turn-7",
+              "attention": {"state": "working", "stop_reason": None, "not_supported": [], "refused_permissions": 0},
+              "pending_choice": {"choice_id": "choice-live", "expires_at": NOW + 600, "selects": 2}}
+    EXECUTOR["commands"], EXECUTOR["sessions"] = ["choose", "decide"], [approval, choice]
+    fx.hold_request_commit = True
+    fx.requests_stay_pending = True
+    context, page = open_page(browser, origin, fx)
+    try:
+        page.get_by_role("button", name="Requests", exact=True).click()
+        page.clock.install()
+        decision_row = page.locator("[data-executor-request*='approval-session']")
+        choice_row = page.locator("[data-executor-choice*='budget-choice']")
+        start = len(fx.frames)
+        decision_row.locator("[data-decide-action='approve']").click()
+        choice_row.locator("[data-choice-action='answer']").click()
+        form = choice_row.locator("form[data-choice-form]")
+        form.get_by_label("train").check()
+        form.locator("[data-choice-action='submit']").click()
+        choice_row.locator("[data-choice-action='confirm']").click()
+        wait_for(lambda: len(fx.committed_requests) == 2, what="both recorded requests")
+        page.clock.fast_forward(90_000)
+        ws_send_close(fx.conns[-1], 1012, "test reconnect")
+        wait_for(lambda: fx.looked_up_requests == fx.committed_requests, ms=15000, what="both reconnected lookups")
+        expect(decision_row.get_by_text("Decision pending", exact=True)).to_be_visible()
+        expect(choice_row.get_by_text("Answer pending", exact=True)).to_be_visible()
+
+        page.clock.fast_forward(31_000)
+        expect(decision_row.get_by_text("Decision outcome unknown", exact=True)).to_be_visible()
+        expect(choice_row.get_by_text("Answer outcome unknown. Check the session.", exact=True)).to_be_visible()
+        expect(decision_row.locator("[data-decide-action='approve']")).to_be_disabled()
+        expect(choice_row.locator("[data-choice-action='answer']")).to_have_count(0)
+        expired = len(fx.frames)
+        page.clock.fast_forward(120_000)
+        conns = len(fx.conns)
+        ws_send_close(fx.conns[-1], 1012, "reconnect after the budget")
+        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="a connection after the budget")
+        expect(decision_row.get_by_text("Decision outcome unknown", exact=True)).to_be_visible()
+        expect(choice_row.get_by_text("Answer outcome unknown. Check the session.", exact=True)).to_be_visible()
+        assert not [f for f in fx.frames[expired:] if f["type"] == "lookup"], "automatic lookup ran after expiry"
+
+        decision_row.get_by_role("button", name="Check status").click()
+        choice_row.get_by_role("button", name="Check status").click()
+        wait_for(lambda: sum(f["type"] == "lookup" for f in fx.frames[expired:]) >= 2, what="the explicit lookups")
+        manual = [f for f in fx.frames[expired:] if f["type"] == "lookup"]
+        assert len(manual) == 2 and {f["request_id"] for f in manual} == fx.committed_requests, manual
+        commands = [f for f in fx.frames[start:] if f["type"] in ("prepare", "commit")]
+        assert len(commands) == 4 and sum(f["type"] == "commit" for f in commands) == 2, commands
+        for request_id in fx.committed_requests:
+            ws_send_text(fx.conns[-1], json.dumps({
+                "v": 1, "type": "receipt", "request_id": request_id,
+                "receipt_id": "r_late", "at": NOW_MS, "outcome": "admitted",
+            }))
+        expect(decision_row.get_by_text("Decision recorded", exact=True)).to_be_visible()
+        expect(choice_row.get_by_text("Answer recorded, not yet delivered", exact=True)).to_be_visible()
+    finally:
+        context.close()
+        EXECUTOR["commands"], EXECUTOR["sessions"] = saved
+        fx.hold_request_commit = False
+        fx.requests_stay_pending = False
         fx.held_requests.clear()
         fx.committed_requests.clear()
         fx.looked_up_requests.clear()
@@ -1833,6 +1905,7 @@ CELLS = [
     ("interrupt: offered only on a headless turn, prepared without a commit, resume unsupported", cell_interrupt),
     ("restart: offered only after an interrupt, labelled a restart, prepared without a commit", cell_restart),
     ("reconnect: a submitted decision looks up its original request", cell_decision_reconnect),
+    ("reconnect: pending answers and decisions stop auto-checking at the original deadline", cell_request_lookup_budget),
     ("reconnect: an interrupted text read restarts after admission", cell_text_reconnect),
     ("choose: Requests renders the read form, waits for required picks and the confirm click", cell_choose),
     ("reduced motion disables animation", cell_motion),
@@ -1880,6 +1953,8 @@ REPO = Path(__file__).resolve().parent.parent
 
 # (mutant, cell it must fail, file relative to web/mc-roster/src, exact text, replacement)
 MUTANTS = [
+    ("reconnect-extends-receipt-budget", "reconnect: pending answers and decisions stop auto-checking at the original deadline", "main.ts",
+     "const REQUEST_OUTCOME_BUDGET_MS = 120_000;", "const REQUEST_OUTCOME_BUDGET_MS = 3_600_000;"),
     ("reconnect-reuses-old-receipts", "reconnect: a submitted decision looks up its original request", "main.ts",
      "          if (this.sendPrincipal !== msg.actor.principal) this.clearRequestControls();",
      "          if (false) this.clearRequestControls();"),

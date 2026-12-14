@@ -24,6 +24,8 @@ const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
 const RECONNECT_CAP_MS = CLIENT_DEFAULTS.reconnect_cap_ms;
 
 /** `#live/<node>/<session_id>/<generation>` */
+const REQUEST_OUTCOME_BUDGET_MS = 120_000;
+
 function liveHash(): RegExpExecArray | null {
   return /^#live\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9._-]{1,128})\/([1-9][0-9]{0,15})$/.exec(window.location.hash);
 }
@@ -120,6 +122,7 @@ class MissionControlClient {
   private readonly choices = new Map<string, ChoiceUi>();
   private readonly choiceFrames = new Map<number, string>();
   private readonly choiceRequests = new Map<string, string>();
+  private readonly requestBudgets = new Map<string, { deadline: number; timer: number }>();
   private requestLookupTimer?: number;
   private requestLookupDelay = 2_000;
 
@@ -334,11 +337,13 @@ class MissionControlClient {
       onDecideExecutor: (nodeName, sessionId, generation, choice, toolLabel, expiresAt, approvalRef) =>
         this.decideExecutorApproval(nodeName, sessionId, generation, choice, toolLabel, expiresAt, approvalRef),
       choices: this.choices,
+      onCheckDecision: (key) => this.checkDecision(key),
       onChoice: this.viewer ? undefined : {
         open: (node, row) => this.openChoice(node, row),
         pick: (key, select, value, on) => this.pickChoice(key, select, value, on),
         submit: (key) => this.submitChoice(key),
         confirm: (key) => this.confirmChoice(key),
+        check: (key) => this.checkChoice(key),
         dismiss: (key) => {
           if (this.choices.get(key)?.stage !== "committing") this.choices.delete(key);
           this.renderNow();
@@ -649,6 +654,7 @@ class MissionControlClient {
 
   private clearRequestControls(): void {
     this.cancelRequestLookup();
+    for (const requestId of this.requestBudgets.keys()) this.stopRequestBudget(requestId);
     this.choices.clear();
     this.choiceFrames.clear();
     this.choiceRequests.clear();
@@ -672,6 +678,7 @@ class MissionControlClient {
     this.pendingCommands.clear();
     for (const [requestId, { key }] of this.pendingByRequestId) {
       const state = this.store.executorDecisions.get(key);
+      if (state?.requestId === requestId && state.state === "effect_unknown") continue;
       if (state?.requestId === requestId && (state.state === "committing" || state.state === "checking")) {
         this.store.executorDecisions.set(key, { ...state, state: "checking", code: undefined });
       } else {
@@ -696,22 +703,85 @@ class MissionControlClient {
     this.requestLookupDelay = Math.min(30_000, this.requestLookupDelay * 2);
   }
 
-  private reconcileRequestControls(): void {
-    if (!this.store.capabilities.includes("commands")) return;
-    const outstandingChoices = new Set(this.choiceFrames.values());
-    for (const [key, ui] of this.choices) {
-      if (ui.stage !== "checking" || outstandingChoices.has(key)) continue;
-      const id = this.nextId++;
-      this.choiceFrames.set(id, key);
-      this.sendJson({ v: 1, type: "lookup", id, request_id: ui.requestId });
+  private startRequestBudget(requestId: string): void {
+    const timer = window.setTimeout(() => this.expireRequest(requestId), REQUEST_OUTCOME_BUDGET_MS);
+    this.requestBudgets.set(requestId, { deadline: performance.now() + REQUEST_OUTCOME_BUDGET_MS, timer });
+  }
+
+  private stopRequestBudget(requestId: string): void {
+    window.clearTimeout(this.requestBudgets.get(requestId)?.timer);
+    this.requestBudgets.delete(requestId);
+  }
+
+  private expireRequest(requestId: string): void {
+    this.stopRequestBudget(requestId);
+    const choiceKey = this.choiceRequests.get(requestId);
+    const choice = choiceKey === undefined ? undefined : this.choices.get(choiceKey);
+    if (choiceKey !== undefined && choice && "requestId" in choice && choice.requestId === requestId) {
+      this.choices.set(choiceKey, { ...choice, stage: "unknown" });
+      for (const [id, key] of this.choiceFrames) {
+        if (key === choiceKey) this.choiceFrames.delete(id);
+      }
     }
-    const outstandingDecisions = new Set([...this.pendingCommands.values()].map(({ requestId }) => requestId));
+    const decision = this.pendingByRequestId.get(requestId);
+    if (decision && this.store.executorDecisions.get(decision.key)?.requestId === requestId) {
+      this.store.executorDecisions.set(decision.key, { state: "effect_unknown", choice: decision.choice, requestId });
+      for (const [id, frame] of this.pendingCommands) {
+        if (frame.requestId === requestId) this.pendingCommands.delete(id);
+      }
+    }
+    this.renderNow();
+  }
+
+  private requestCanPoll(requestId: string): boolean {
+    const budget = this.requestBudgets.get(requestId);
+    if (!budget) return false;
+    if (performance.now() < budget.deadline) return true;
+    this.expireRequest(requestId);
+    return false;
+  }
+
+  private canLookupRequestControls(): boolean {
+    return !this.viewer && this.store.wsOpen && this.store.subs.get("fleet")?.synced === true &&
+      this.store.capabilities.includes("commands");
+  }
+
+  private lookupChoice(key: string, requestId: string): void {
+    if ([...this.choiceFrames.values()].includes(key)) return;
+    const id = this.nextId++;
+    this.choiceFrames.set(id, key);
+    this.sendJson({ v: 1, type: "lookup", id, request_id: requestId });
+  }
+
+  private lookupDecision(key: string, requestId: string, choice: "approve" | "deny"): void {
+    if ([...this.pendingCommands.values()].some((frame) => frame.requestId === requestId)) return;
+    const id = this.nextId++;
+    this.pendingCommands.set(id, { key, requestId, choice, phase: "lookup" });
+    this.sendJson({ v: 1, type: "lookup", id, request_id: requestId });
+  }
+
+  private checkChoice(key: string): void {
+    const ui = this.choices.get(key);
+    if (this.canLookupRequestControls() && ui?.stage === "unknown") this.lookupChoice(key, ui.requestId);
+  }
+
+  private checkDecision(key: string): void {
+    const state = this.store.executorDecisions.get(key);
+    if (this.canLookupRequestControls() && state?.state === "effect_unknown") {
+      this.lookupDecision(key, state.requestId, state.choice);
+    }
+  }
+
+  private reconcileRequestControls(): void {
+    if (!this.canLookupRequestControls()) return;
+    for (const [key, ui] of this.choices) {
+      if (ui.stage === "checking" && this.requestCanPoll(ui.requestId)) this.lookupChoice(key, ui.requestId);
+    }
     for (const [requestId, { key, choice }] of this.pendingByRequestId) {
       const state = this.store.executorDecisions.get(key);
-      if (state?.state !== "checking" || state.requestId !== requestId || outstandingDecisions.has(requestId)) continue;
-      const id = this.nextId++;
-      this.pendingCommands.set(id, { key, requestId, choice, phase: "lookup" });
-      this.sendJson({ v: 1, type: "lookup", id, request_id: requestId });
+      if (state?.state === "checking" && state.requestId === requestId && this.requestCanPoll(requestId)) {
+        this.lookupDecision(key, requestId, choice);
+      }
     }
   }
 
@@ -811,6 +881,7 @@ class MissionControlClient {
       (existing.state === "preparing" ||
         existing.state === "committing" ||
         existing.state === "checking" ||
+        existing.state === "effect_unknown" ||
         existing.state === "admitted")
     ) {
       return;
@@ -1190,6 +1261,7 @@ class MissionControlClient {
     this.choices.set(key, { ...ui, stage: "committing", correlation });
     this.choiceFrames.set(correlation, key);
     this.choiceRequests.set(ui.requestId, key);
+    this.startRequestBudget(ui.requestId);
     this.sendJson({
       v: 1, type: "commit", id: correlation, request_id: ui.requestId,
       intent: ui.prepared.intent, digest: ui.prepared.digest,
@@ -1204,6 +1276,7 @@ class MissionControlClient {
     if (key === undefined || !ui) return false;
     if (msg.type === "receipt" && "requestId" in ui && ui.requestId !== msg.request_id) return true;
     if ("re" in msg && msg.re !== undefined) this.choiceFrames.delete(msg.re);
+    if (ui.stage === "receipt" && ui.receipt.outcome !== "effect_unknown") return true;
     if (msg.type === "choice_view" && ui.stage === "reading" && msg.choice_id === ui.choice_id) {
       this.choices.set(key, msg.outcome === "pending" && msg.choice
         ? { ...ui, stage: "form", form: msg.choice, picks: {} }
@@ -1217,18 +1290,28 @@ class MissionControlClient {
       this.choices.set(key, matches
         ? { ...ui, stage: "review", prepared: msg }
         : { ...ui, stage: "error", message: "The prepared answer did not match your choice." });
-    } else if (msg.type === "receipt" && (ui.stage === "committing" || ui.stage === "checking" || ui.stage === "receipt") &&
+    } else if (msg.type === "receipt" &&
+        (ui.stage === "committing" || ui.stage === "checking" || ui.stage === "receipt" || ui.stage === "unknown") &&
         msg.request_id === ui.requestId) {
-      if (ui.stage === "checking" && msg.outcome === "effect_unknown" && msg.code === "pending") {
-        this.choices.set(key, { ...ui, pending: true });
-        this.scheduleRequestLookup();
+      if (ui.stage === "unknown" && msg.outcome === "effect_unknown") return true;
+      if (msg.outcome !== "effect_unknown" || msg.code !== "pending") this.stopRequestBudget(ui.requestId);
+      if (ui.stage === "checking" && msg.outcome === "effect_unknown") {
+        if (msg.code !== "pending") this.expireRequest(ui.requestId);
+        else if (this.requestCanPoll(ui.requestId)) {
+          this.choices.set(key, { ...ui, pending: true });
+          this.scheduleRequestLookup();
+        }
       } else {
-        this.choices.set(key, { ...ui, stage: "receipt", receipt: ui.stage === "checking" ? { ...msg, re: undefined } : msg });
+        this.choices.set(key, { ...ui, stage: "receipt", receipt: msg });
       }
     } else if (msg.type === "error") {
-      if (ui.stage === "checking") this.choices.set(key, { ...ui, stage: "unknown" });
-      else this.choices.set(key, ui.stage === "reading" ? { ...ui, stage: "unavailable" }
-        : { ...ui, stage: "error", message: `Command request error: ${msg.code}` });
+      if (ui.stage === "unknown") return true;
+      if (ui.stage === "checking") this.expireRequest(ui.requestId);
+      else {
+        if ("requestId" in ui) this.stopRequestBudget(ui.requestId);
+        this.choices.set(key, ui.stage === "reading" ? { ...ui, stage: "unavailable" }
+          : { ...ui, stage: "error", message: `Command request error: ${msg.code}` });
+      }
     } else {
       return false;
     }
@@ -1453,6 +1536,7 @@ class MissionControlClient {
               choice: pending.choice,
               requestId: msg.request_id,
             });
+            this.startRequestBudget(msg.request_id);
             this.sendJson({
               v: 1,
               type: "commit",
@@ -1471,9 +1555,11 @@ class MissionControlClient {
           const tracked = fromId ?? this.pendingByRequestId.get(msg.request_id);
           if (tracked) {
             const state = this.store.executorDecisions.get(tracked.key);
-            if (state?.requestId !== msg.request_id) return;
+            if (state?.requestId !== msg.request_id || state.state === "admitted" || state.state === "refused") return;
             const checking = state.state === "checking";
+            if (state.state === "effect_unknown" && msg.outcome === "effect_unknown") return;
             if (checking && msg.outcome === "effect_unknown" && msg.code === "pending") {
+              if (!this.requestCanPoll(msg.request_id)) return;
               this.store.executorDecisions.set(tracked.key, {
                 state: "checking",
                 choice: tracked.choice,
@@ -1488,6 +1574,7 @@ class MissionControlClient {
                 requestId: msg.request_id,
               });
             } else if (msg.outcome === "admitted") {
+              this.stopRequestBudget(msg.request_id);
               this.pendingByRequestId.delete(msg.request_id);
               this.store.executorDecisions.set(tracked.key, {
                 state: "admitted",
@@ -1495,6 +1582,7 @@ class MissionControlClient {
                 requestId: msg.request_id,
               });
             } else if (msg.outcome === "refused") {
+              this.stopRequestBudget(msg.request_id);
               this.pendingByRequestId.delete(msg.request_id);
               this.store.executorDecisions.set(tracked.key, {
                 state: "refused",
@@ -1503,12 +1591,7 @@ class MissionControlClient {
                 requestId: msg.request_id,
               });
             } else if (msg.outcome === "effect_unknown") {
-              this.pendingByRequestId.delete(msg.request_id);
-              this.store.executorDecisions.set(tracked.key, {
-                state: "effect_unknown",
-                choice: tracked.choice,
-                requestId: msg.request_id,
-              });
+              this.expireRequest(msg.request_id);
             }
             this.renderNow();
             return;
@@ -1542,9 +1625,14 @@ class MissionControlClient {
           const pending = this.pendingCommands.get(msg.re);
           if (pending) {
             this.pendingCommands.delete(msg.re);
+            if (pending.phase === "lookup") {
+              this.expireRequest(pending.requestId);
+              return;
+            }
+            this.stopRequestBudget(pending.requestId);
             this.pendingByRequestId.delete(pending.requestId);
             this.store.executorDecisions.set(pending.key, {
-              state: pending.phase === "lookup" ? "effect_unknown" : "refused",
+              state: "refused",
               choice: pending.choice,
               code: msg.code,
               requestId: pending.requestId,
