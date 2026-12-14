@@ -6,7 +6,7 @@ use crate::{
     control::ErrorCode,
     execution::ExecutionIdentity,
     journal::Journal,
-    protocol::{Harness, MultiplexerKind, OnboardingScreen, TerminalAttach},
+    protocol::{BriefDelivery, Harness, MultiplexerKind, OnboardingScreen, TerminalAttach},
     runtime_config::{MultiplexerConfig, PinnedExecutable, ProgramConfig, RuntimeConfig},
     runtime_process::{retry_metadata, unix_now},
     supervisor::{
@@ -39,6 +39,7 @@ const COMMAND_BOUND: Duration = Duration::from_secs(3);
 /// recording a pane's exit. The runtime answers no supervisor call meanwhile, so a round stays
 /// far inside serve's 3-second call bound; what is still busy is tried again next round.
 const JOURNAL_ROUND: Duration = Duration::from_millis(200);
+const BRIEF_DELIVERY_WINDOW: Duration = Duration::from_secs(15);
 /// How long one journal attempt blocks inside SQLite while supervising.
 const JOURNAL_ATTEMPT: Duration = Duration::from_millis(100);
 const TERMINAL_INPUT_BOUND: Duration = Duration::from_millis(750);
@@ -635,6 +636,10 @@ struct TerminalBus {
     nonce: String,
     brief: Option<String>,
     initial: Option<InitialBrief>,
+    delivery: Option<BriefDelivery>,
+    recorded_delivery: Option<BriefDelivery>,
+    delivery_deadline: Option<Instant>,
+    brief_backoff: crate::content::RetryBackoff,
     next_check: Instant,
     address: Option<String>,
 }
@@ -658,7 +663,14 @@ impl TerminalBus {
                 .build()?,
             nonce: hex::encode(bytes),
             brief,
+            delivery: initial.as_ref().map(|_| BriefDelivery::Pending),
             initial,
+            recorded_delivery: None,
+            delivery_deadline: None,
+            brief_backoff: crate::content::RetryBackoff::new(
+                Duration::from_millis(250),
+                Duration::from_secs(2),
+            ),
             next_check: Instant::now(),
             address: None,
         })
@@ -678,6 +690,19 @@ impl TerminalBus {
             return Ok(());
         }
         self.next_check = now + Duration::from_secs(1);
+        if !self.record_delivery(journal, identity, busy)? {
+            return Ok(());
+        }
+        if self.delivery == Some(BriefDelivery::Pending) {
+            let deadline = self
+                .delivery_deadline
+                .get_or_insert(now + BRIEF_DELIVERY_WINDOW);
+            if now >= *deadline {
+                self.brief = None;
+                self.delivery = Some(BriefDelivery::BriefDeliveryFailed);
+                self.record_delivery(journal, identity, busy)?;
+            }
+        }
         let address = self
             .runtime
             .block_on(xmsg::client::lookup_executor_launch(
@@ -700,57 +725,10 @@ impl TerminalBus {
             self.address = address;
         }
         if self.address.is_some() {
-            if let Some(brief) = self.brief.take() {
-                let brief = if let Some(initial) = &self.initial {
-                    use sha2::{Digest, Sha256};
-                    let request = xmsg::client::ExecutorBriefRequest {
-                        request_id: initial.request_id.clone(),
-                        team: initial.team.clone(),
-                        brief_digest: hex::encode(Sha256::digest(&brief)),
-                        parent: initial.parent.clone(),
-                        session: identity.session_id.clone(),
-                        generation: identity.generation,
-                        nonce: self.nonce.clone(),
-                        pane_pid: attach.pid,
-                    };
-                    match self
-                        .runtime
-                        .block_on(xmsg::client::materialize_executor_brief(
-                            &self.options,
-                            &request,
-                        )) {
-                        Ok(Some(receipt))
-                            if receipt.message_id == initial.message_id
-                                && receipt.parent == initial.parent
-                                && receipt.submit =>
-                        {
-                            format!(
-                                "xmsg message {} from {} for execution {}/g{}. {} When done, reply to this message ID using xmsg Reply with completes=true.",
-                                receipt.message_id, receipt.parent, identity.session_id,
-                                identity.generation, brief,
-                            )
-                        }
-                        Ok(Some(receipt))
-                            if receipt.message_id == initial.message_id
-                                && receipt.parent == initial.parent
-                                && !receipt.submit =>
-                        {
-                            return Ok(());
-                        }
-                        Err(error) => {
-                            eprintln!("executor: initial message submission unavailable: {error}");
-                            return Ok(());
-                        }
-                        _ => {
-                            eprintln!(
-                                "executor: initial message receipt did not match the admission"
-                            );
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    brief
-                };
+            if self.initial.is_some() {
+                self.submit_initial(identity, adapter, attach, directory);
+                self.record_delivery(journal, identity, busy)?;
+            } else if let Some(brief) = self.brief.take() {
                 if adapter
                     .submit_line(
                         attach,
@@ -768,6 +746,113 @@ impl TerminalBus {
             }
         }
         Ok(())
+    }
+
+    fn record_delivery(
+        &mut self,
+        journal: &mut Journal,
+        identity: &ExecutionIdentity,
+        busy: &mut BusyJournal,
+    ) -> Result<bool, SupervisorError> {
+        let Some(delivery) = self
+            .delivery
+            .filter(|state| Some(*state) != self.recorded_delivery)
+        else {
+            return Ok(true);
+        };
+        if busy
+            .later(retry_metadata(
+                journal,
+                Instant::now() + JOURNAL_ROUND,
+                |journal| journal.set_terminal_brief_delivery(identity, delivery),
+            ))?
+            .is_none()
+        {
+            return Ok(false);
+        }
+        self.recorded_delivery = Some(delivery);
+        Ok(true)
+    }
+
+    fn submit_initial(
+        &mut self,
+        identity: &ExecutionIdentity,
+        adapter: &dyn MultiplexerAdapter,
+        attach: &TerminalAttach,
+        directory: &Path,
+    ) {
+        use sha2::{Digest, Sha256};
+        use xmsg::client::ClientError;
+        let (Some(initial), Some(brief)) = (&self.initial, &self.brief) else {
+            return;
+        };
+        let request = xmsg::client::ExecutorBriefRequest {
+            request_id: initial.request_id.clone(),
+            team: initial.team.clone(),
+            brief_digest: hex::encode(Sha256::digest(brief)),
+            parent: initial.parent.clone(),
+            session: identity.session_id.clone(),
+            generation: identity.generation,
+            nonce: self.nonce.clone(),
+            pane_pid: attach.pid,
+        };
+        let remaining = self.delivery_deadline.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        if remaining.is_zero() {
+            self.brief = None;
+            self.delivery = Some(BriefDelivery::BriefDeliveryFailed);
+            return;
+        }
+        let mut options = self.options.clone();
+        options.operation_timeout = options.operation_timeout.min(remaining);
+        let response = self
+            .runtime
+            .block_on(xmsg::client::materialize_executor_brief(&options, &request));
+        let delivery = match response {
+            Err(ClientError::Io(_) | ClientError::Timeout | ClientError::Disconnected) => {
+                let next = Instant::now() + self.brief_backoff.next_delay();
+                self.next_check = self
+                    .delivery_deadline
+                    .map_or(next, |deadline| next.min(deadline));
+                return;
+            }
+            Ok(Some(receipt))
+                if receipt.message_id == initial.message_id
+                    && receipt.parent == initial.parent
+                    && receipt.submit =>
+            {
+                let prompt = format!(
+                    "xmsg message {} from {} for execution {}/g{}. {} When done, reply to this message ID using xmsg Reply with completes=true.",
+                    receipt.message_id, receipt.parent, identity.session_id, identity.generation, brief,
+                );
+                self.brief = None;
+                if adapter
+                    .submit_line(
+                        attach,
+                        directory,
+                        &self.nonce,
+                        &prompt,
+                        Instant::now() + TERMINAL_INPUT_BOUND,
+                    )
+                    .is_ok()
+                {
+                    BriefDelivery::Submitted
+                } else {
+                    BriefDelivery::BriefDeliveryUnknown
+                }
+            }
+            Ok(Some(receipt))
+                if receipt.message_id == initial.message_id
+                    && receipt.parent == initial.parent
+                    && !receipt.submit =>
+            {
+                BriefDelivery::BriefDeliveryUnknown
+            }
+            _ => BriefDelivery::BriefDeliveryFailed,
+        };
+        self.brief = None;
+        self.delivery = Some(delivery);
     }
 }
 

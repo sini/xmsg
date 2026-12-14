@@ -1106,6 +1106,15 @@ pub enum ObservationSource {
     Journal,
     Unknown,
 }
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefDelivery {
+    Pending,
+    Submitted,
+    BriefDeliveryUnknown,
+    BriefDeliveryFailed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StatusReport {
@@ -1120,6 +1129,8 @@ pub struct StatusReport {
     pub attention: Attention,
     /// True only while the supervisor runs and the teammate is registered on the bus at `address`.
     pub ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_delivery: Option<BriefDelivery>,
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,

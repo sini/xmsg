@@ -225,6 +225,14 @@ impl Connection {
     }
 
     async fn exchange(&mut self, request: &impl Serialize) -> Result<Value, ClientError> {
+        self.exchange_with_eof(request, false).await
+    }
+
+    async fn exchange_with_eof(
+        &mut self,
+        request: &impl Serialize,
+        recover_eof: bool,
+    ) -> Result<Value, ClientError> {
         let mut bytes = serde_json::to_vec(request).map_err(|_| ClientError::Protocol)?;
         bytes.push(b'\n');
         if bytes.len() > self.max_frame_bytes {
@@ -237,8 +245,15 @@ impl Connection {
             .take(self.max_frame_bytes as u64 + 1)
             .read_until(b'\n', &mut response)
             .await?;
-        if response.len() > self.max_frame_bytes || !response.ends_with(b"\n") {
+        if response.len() > self.max_frame_bytes {
             return Err(ClientError::Protocol);
+        }
+        if !response.ends_with(b"\n") {
+            return Err(if recover_eof {
+                ClientError::Disconnected
+            } else {
+                ClientError::Protocol
+            });
         }
         let value: Value = serde_json::from_slice(&response).map_err(|_| ClientError::Protocol)?;
         if value.get("status").and_then(Value::as_str) == Some("error") {
@@ -286,10 +301,13 @@ pub async fn materialize_executor_brief(
         let mut connection =
             Connection::connect(&options.register_socket, options, options.daemon_uid).await?;
         let response = connection
-            .exchange(&serde_json::json!({
-                "action":"executor_initial_brief",
-                "request":request,
-            }))
+            .exchange_with_eof(
+                &serde_json::json!({
+                    "action":"executor_initial_brief",
+                    "request":request,
+                }),
+                true,
+            )
             .await?;
         if response["status"] != "ok"
             || response["node"].as_str() != options.expected_node.as_deref()

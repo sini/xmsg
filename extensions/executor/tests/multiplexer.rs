@@ -1749,15 +1749,25 @@ fn multiplexer_records_exit_after_a_reader_blocks_commit() {
 
 #[test]
 fn multiplexer_submits_the_brief_after_its_own_bus_registration() {
-    exercise_multiplexer_brief(false);
+    exercise_multiplexer_brief(false, None);
 }
 
 #[test]
 fn multiplexer_waits_for_composer_and_submits_starter_once() {
-    exercise_multiplexer_brief(true);
+    exercise_multiplexer_brief(true, None);
 }
 
-fn exercise_multiplexer_brief(starter: bool) {
+#[test]
+fn initial_brief_retries_transport_loss_before_permit() {
+    exercise_multiplexer_brief(true, Some(false));
+}
+
+#[test]
+fn initial_brief_reports_unknown_after_lost_permit_receipt() {
+    exercise_multiplexer_brief(true, Some(true));
+}
+
+fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
     if !cfg!(target_os = "linux") {
         return;
     }
@@ -1825,6 +1835,7 @@ fn exercise_multiplexer_brief(starter: bool) {
     let mut inbox = None;
     let mut address = String::new();
     let mut parent_inbox = None;
+    let mut fault_worker = None;
     const PARENT: &str = "0199cecf-6000-7000-8000-000000006002";
     const SESSION: &str = "0199cecf-6000-7000-8000-000000006000";
     const DESCENDANT: &str = "0199cecf-6000-7000-8000-000000006001";
@@ -1882,6 +1893,57 @@ fn exercise_multiplexer_brief(starter: bool) {
         assert_eq!(response["status"], "ok", "{response}");
         let node = response["node"].as_str().unwrap();
         address = format!("{SESSION}@{node}");
+        let register_socket = if let Some(committed) = lost_receipt {
+            let path = root.join("brief-fault.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let node = node.to_owned();
+            let permit = root.join("fixture-permit");
+            let database = root.join("bus.db");
+            fault_worker = Some(std::thread::spawn(move || {
+                let accept = || {
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    loop {
+                        match listener.accept() {
+                            Ok((s, _)) => return s,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            Err(e) => panic!("fixture materialization accept: {e}"),
+                        }
+                    }
+                };
+                let line = |stream: &UnixStream| {
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut input = String::new();
+                    std::io::BufRead::read_line(&mut std::io::BufReader::new(stream), &mut input).unwrap();
+                    serde_json::from_str::<Value>(&input).unwrap()
+                };
+                let first = accept();
+                let original = line(&first);
+                assert_eq!(original["action"], "executor_initial_brief");
+                if committed {
+                    std::fs::write(&permit, b"committed").unwrap();
+                }
+                drop(first);
+                let mut retry = accept();
+                assert_eq!(line(&retry), original, "retry changed the materialization");
+                let already_spent = permit.is_file();
+                std::fs::write(&permit, b"committed").unwrap();
+                let db = rusqlite::Connection::open(database).unwrap();
+                let id: String = db.query_row(
+                    "SELECT message_id FROM executor_initial_briefs", [], |r| r.get(0),
+                ).unwrap();
+                writeln!(retry, "{}", json!({"status":"ok","node":node,"brief":{
+                    "message_id":id,"parent":original["request"]["parent"],"submit":!already_spent
+                }})).unwrap();
+            }));
+            path
+        } else {
+            register_socket
+        };
         configuration.bus = Some(xmsg_executor::content::BusConfig {
             node: node.into(),
             register_socket,
@@ -1904,7 +1966,7 @@ fn exercise_multiplexer_brief(starter: bool) {
             String::new()
         };
         let first_input = if starter { "Reply with only READY. Do not use tools." } else { "register" };
-        let reply = if starter {
+        let reply = if starter && lost_receipt.is_none() {
             format!(
                 r#"
 set -- $line
@@ -2011,6 +2073,33 @@ done
         }
         assert!(!f.screen(session).contains("attachable teammate"));
         assert!(f.tmux(&["send-keys", "-t", pane, "register", "Enter"]).0);
+    }
+    if let Some(committed) = lost_receipt {
+        let marker = format!("received: xmsg message {}", initial_id.as_ref().unwrap());
+        if committed {
+            let status = f.status_until("brief delivery unknown", |s| {
+                s["brief_delivery"] == "brief_delivery_unknown"
+            });
+            assert_eq!(status["ready"], false);
+            assert!(!f.screen(session).contains(&marker));
+        } else {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let screen = f.screen(session);
+                if screen.contains(&marker) {
+                    assert_eq!(screen.matches(&marker).count(), 1);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "transport recovery lost the brief: {screen}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        fault_worker.take().unwrap().join().unwrap();
+        f.stop(json!({}));
+        return;
     }
     let ready = f.status_until("bus registration", |s| s["ready"] == true);
     assert_eq!(ready["address"], address);
