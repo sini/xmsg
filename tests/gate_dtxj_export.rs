@@ -1569,7 +1569,7 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
             ..Default::default()
         },
     );
-    let generation = {
+    let admitted = {
         let mut runtime = runtime.lock().unwrap();
         let config = runtime.config.clone();
         runtime
@@ -1587,8 +1587,19 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
             )
             .unwrap()
             .unwrap()
-            .generation
     };
+    const HISTORY: &str = "44444444-4444-4444-8444-444444444444";
+    let generation = admitted.generation;
+    {
+        let db = fixture.state.db.lock().unwrap();
+        xmsg::storage::upsert_codex_root(&db, &admitted).unwrap();
+        db.execute(
+            "INSERT INTO codex_roots(root_id,codex_home,owner_pid,owner_starttime,generation,label,registered_at,active)
+             SELECT ?1,codex_home,owner_pid,owner_starttime,generation,'historical',registered_at,0
+             FROM codex_roots WHERE root_id=?2",
+            [HISTORY, SESSION],
+        ).unwrap();
+    }
     let epoch = "a".repeat(32);
     let mut activity = xmsg::activity::ActivityEngine::disabled();
     activity.enabled = true;
@@ -1637,8 +1648,65 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
             agy_conversations: None,
         },
     );
+    let snapshot_entry = |page: &Value, id: &str| {
+        page["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == format!("{id}@{}", fixture.state.node_name))
+            .unwrap()
+            .clone()
+    };
+    let (status, snapshot) = fixture.request("/fed/v2/observe/snapshot?v=2").await;
+    assert_eq!(status, 200);
+    let idle = snapshot_entry(&snapshot, SESSION);
+    assert_eq!(idle["state"], "registered");
+    assert_eq!(idle["activity"]["state"], "idle");
+    assert_eq!(idle["activity"]["incarnation"], generation);
+    assert_eq!(snapshot_entry(&snapshot, HISTORY)["state"], "seen");
+
+    {
+        let activity = xmsg::activity::runtime_for_db(&fixture.state.db).unwrap();
+        let mut engine = activity.engine.lock().unwrap();
+        let row = engine.rows.get_mut(SESSION).unwrap();
+        row.state = xmsg::activity::ActivityState::Working;
+        row.revision += 1;
+    }
+    xmsg::storage::mark_live(&fixture.state.db.lock().unwrap(), SESSION, "codex", now).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (status, snapshot) = fixture.request("/fed/v2/observe/snapshot?v=2").await;
+            assert_eq!(status, 200);
+            let working = snapshot_entry(&snapshot, SESSION);
+            assert_eq!(working["state"], "registered");
+            if working["activity"]["state"] == "working" {
+                assert_eq!(working["activity"]["incarnation"], generation);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(750)).await;
+        }
+    })
+    .await
+    .expect("working live root was not observed");
+
     fixture.configure(|peer| peer["observe_transcript"] = json!(true));
     let query = json!({"session":SESSION, "scope":"0".repeat(32), "page":1});
+    fixture.configure(|peer| peer["observe_transcript"] = json!(false));
+    assert_eq!(fetch_harness_page(&fixture, query.clone()).await.0, 403);
+    fixture.configure(|peer| {
+        peer["observe_transcript"] = json!(true);
+        peer["targets"] = json!([HISTORY]);
+    });
+    assert_eq!(fetch_harness_page(&fixture, query.clone()).await.0, 403);
+    fixture.configure(|peer| {
+        peer.as_object_mut().unwrap().remove("targets");
+    });
+    let mut history = query.clone();
+    history["session"] = json!(HISTORY);
+    let (historical_status, historical_page) = fetch_harness_page(&fixture, history).await;
+    assert_ne!(historical_status, 200);
+    assert!(!historical_page.to_string().contains(TEXT));
+
     let (status, page) = fetch_harness_page(&fixture, query.clone()).await;
     assert_eq!(status, 200, "{page}");
     assert!(!page.to_string().contains("u6-codex-excluded"));

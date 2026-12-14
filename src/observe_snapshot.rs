@@ -173,17 +173,17 @@ fn scan_at(
         partial |= labels_partial;
         for (sql, kind, registration) in [
             (
-                "SELECT substr(id,1,513),substr(harness,1,33),last_live,NULL FROM instance_seen ORDER BY id LIMIT 201",
+                "SELECT substr(id,1,513),substr(harness,1,33),last_live,NULL,NULL,NULL,NULL FROM instance_seen ORDER BY id LIMIT 201",
                 EndpointKind::Instance,
                 RegistrationState::Seen,
             ),
             (
-                "SELECT substr(root_id,1,513),'codex',registered_at,substr(label,1,257) FROM codex_roots ORDER BY root_id LIMIT 201",
+                "SELECT substr(root_id,1,513),'codex',registered_at,substr(label,1,257),CASE WHEN active=1 AND revoked=0 AND restart_pending=0 THEN generation END,owner_pid,owner_starttime FROM codex_roots ORDER BY root_id LIMIT 201",
                 EndpointKind::Instance,
                 RegistrationState::Seen,
             ),
             (
-                "SELECT substr(id || CASE WHEN suffix>1 THEN '~'||suffix ELSE '' END,1,513),'claude',created_at,NULL FROM instance_claims WHERE released=0 ORDER BY created_at DESC LIMIT 201",
+                "SELECT substr(id || CASE WHEN suffix>1 THEN '~'||suffix ELSE '' END,1,513),'claude',created_at,NULL,NULL,NULL,NULL FROM instance_claims WHERE released=0 ORDER BY created_at DESC LIMIT 201",
                 EndpointKind::Instance,
                 RegistrationState::Registered,
             ),
@@ -202,6 +202,16 @@ fn scan_at(
                             .then(|| claude_labels.get(&id).map(|name| label(name)))
                             .flatten()
                     });
+                    let generation = row.get::<_, Option<i64>>(4)?
+                        .and_then(|generation| u64::try_from(generation).ok());
+                    let registration = match generation {
+                        Some(generation)
+                            if activity.as_ref().is_none_or(|value| value.incarnation == generation)
+                                && crate::codex::observe_admitted_root(
+                                    &state.db, &id, row.get(5)?, &row.get::<_, String>(6)?, generation,
+                                ) => RegistrationState::Registered,
+                        _ => registration,
+                    };
                     records.push(SnapshotRecord {
                         id,
                         kind,

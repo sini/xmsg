@@ -45,7 +45,26 @@ CASES = {
     "resume-live-operator": automatic_site("rollout verification failed on resume"),
     "fresh-invalid-operator": ("src/codex.rs", "if matches!(e, RolloutLookupError::Invalid(_)) {\n                    self.park_root_for_resume(root_id);", "if matches!(e, RolloutLookupError::Invalid(_)) {\n                    self.revoke_by_operator(root_id);", AUTOMATIC),
     "resume-invalid-operator": ("src/codex.rs", "Err(RolloutLookupError::Invalid(e)) => {\n                self.park_root_for_resume(root_id);", "Err(RolloutLookupError::Invalid(e)) => {\n                self.revoke_by_operator(root_id);", AUTOMATIC),
-    "validation-operator": ("src/codex.rs", 'self.park_root_for_resume(root_id);\n                return Err(format!(\n                    "codex root {root_id} rollout verification failed:', 'self.revoke_by_operator(root_id);\n                return Err(format!(\n                    "codex root {root_id} rollout verification failed:', LIVE),
+    "validation-operator": (
+        "src/codex.rs",
+        """        if result.is_err() {
+            self.park_root_for_resume(root_id);
+        }
+        result
+    }
+
+    fn verify_admitted_root(""",
+        """        if result.as_ref().is_err_and(|error| error.contains("rollout verification failed:")) {
+            self.revoke_by_operator(root_id);
+        } else if result.is_err() {
+            self.park_root_for_resume(root_id);
+        }
+        result
+    }
+
+    fn verify_admitted_root(""",
+        LIVE,
+    ),
     "unsupported-source-operator": ("src/agent.rs", "let _ = rt.store.park_root_for_resume(session_id);", "let _ = rt.store.revoke_by_operator(session_id);", AUTOMATIC),
 }
 
