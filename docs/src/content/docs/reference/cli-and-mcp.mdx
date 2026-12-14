@@ -574,9 +574,9 @@ If the daemon connection breaks during an agent-socket `list`, `replies`, or
 delay. An explicit refusal ends the attempt. For example, a `replies` call can
 recover across a daemon restart while still naming the same message ID.
 
-If the connection drops after Send starts writing and before the daemon confirms
-it, MCP reports `outcome_unknown`. The message may have been sent. Check the
-conversation before sending again.
+If the connection drops after Send starts writing, or the daemon's reply
+doesn't supply a complete receipt, MCP reports `outcome_unknown`. The message
+may have been sent. Check the conversation before sending again.
 
 ### `read_attachment(message_id, index, offset?, length?, as_agent?)`
 

@@ -642,15 +642,16 @@ impl AgentSockConn {
             unconfirmed: true,
         })?;
         if response.get("status").and_then(Value::as_str) == Some("error") {
-            let kind = response
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("error");
-            let detail = response
-                .get("detail")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error");
-            Err(AgentFailure::definite(format!("{kind}: {detail}")))
+            let kind = response.get("error").and_then(Value::as_str);
+            let detail = response.get("detail").and_then(Value::as_str);
+            let mut failure = AgentFailure::definite(format!(
+                "{}: {}",
+                kind.unwrap_or("error"),
+                detail.unwrap_or("unknown error")
+            ));
+            failure.unconfirmed = payload["action"] == "send"
+                && (kind.is_none_or(|kind| kind.trim().is_empty()) || detail.is_none());
+            Err(failure)
         } else {
             Ok(response)
         }
@@ -949,6 +950,19 @@ pub fn attach_codex_meta(payload: &mut Value, codex_meta: &CodexMcpMeta) {
     }
 }
 
+const SEND_OUTCOME_UNKNOWN: &str = "outcome_unknown: the daemon did not confirm Send. The message may have been sent. Do not send it again to check.";
+
+fn confirmed_send(response: &Value) -> bool {
+    response["status"] == "ok"
+        && ["message_id", "address", "outcome"]
+            .into_iter()
+            .all(|field| {
+                response[field]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+            })
+}
+
 /// Runs one `agent.sock` frame for a tool; the result is the frame's `key` member, or the
 /// whole answer without its `status` when `key` is `None`.
 fn agent_tool(
@@ -964,6 +978,9 @@ fn agent_tool(
         agent_attempt(&config.agent_sock, payload, read_timeout, None)
     };
     match response {
+        Ok(resp) if action == Some("send") && !confirmed_send(&resp) => {
+            tool_err(SEND_OUTCOME_UNKNOWN.into())
+        }
         Ok(mut resp) => {
             if let Some(obj) = resp.as_object_mut() {
                 obj.remove("status");
@@ -975,7 +992,7 @@ fn agent_tool(
             tool_ok(result.to_string())
         }
         Err(failure) if action == Some("send") && failure.unconfirmed => {
-            tool_err("outcome_unknown: the daemon did not confirm Send. The message may have been sent. Do not send it again to check.".into())
+            tool_err(SEND_OUTCOME_UNKNOWN.into())
         }
         Err(failure) => tool_err(failure.detail),
     }
@@ -2041,5 +2058,57 @@ mod restart_tests {
             "{result}"
         );
         assert_eq!(requests.len(), 1, "recovery sent the mutation again");
+    }
+
+    #[test]
+    fn mcp_send_requires_a_confirmed_daemon_receipt() {
+        let send = |reply| {
+            let (result, requests) = interrupt_receipt(
+                "send",
+                json!({"to":"fixture","text":"fixture message"}),
+                Some(reply),
+            );
+            assert_eq!(requests.len(), 1, "Send was submitted again");
+            result
+        };
+        for reply in [
+            json!({}),
+            json!({"status":"error"}),
+            json!({"status":"ok","outcome":"queued","address":"fixture@node"}),
+            json!({"status":"ok","message_id":"fixture-message","address":"fixture@node"}),
+            json!({"status":"ok","message_id":"fixture-message","outcome":"delivered"}),
+        ] {
+            let result = send(reply);
+            assert_eq!(result["isError"], true, "{result}");
+            assert!(
+                result["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("outcome_unknown:"),
+                "{result}"
+            );
+        }
+        for outcome in ["delivered", "queued"] {
+            let reply = json!({
+                "status":"ok",
+                "message_id":"fixture-message",
+                "address":"fixture@node",
+                "outcome":outcome
+            });
+            let result = send(reply.clone());
+            assert_eq!(result["isError"], false, "{result}");
+            let body: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            let mut expected = reply;
+            expected.as_object_mut().unwrap().remove("status");
+            assert_eq!(body, expected);
+        }
+        let result = send(json!({
+            "status":"error",
+            "error":"denied",
+            "detail":"fixture denial"
+        }));
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(result["content"][0]["text"], "denied: fixture denial");
     }
 }
