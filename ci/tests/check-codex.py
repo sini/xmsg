@@ -2255,7 +2255,7 @@ def run_oracle_c14(
         relayed_items = [
             part["text"]
             for request in new_reqs
-            for item in request.get("input", [])
+            for item in request["body"].get("input", [])
             for part in item.get("content", [])
             if isinstance(part, dict) and "C14_IDLE_LIVE_PUSH_MARKER" in part.get("text", "")
         ]
