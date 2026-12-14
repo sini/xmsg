@@ -240,6 +240,7 @@ class Fixture:
         self.harness_tail = False
         self.harness_tail_legacy = False
         self.harness_error = None   # answer harness_transcript reads with this error code
+        self.hold_earlier_transcript = False
         self.attest = False         # set_approval rows carry an exact binding to their address's current generation
         self.harness_live = False
         self.harness_live_history = False
@@ -614,6 +615,8 @@ class Fixture:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
                                                "code": "unsupported", "fatal": False}))
         elif t == "harness_transcript":
+            if self.hold_earlier_transcript and "cursor" in msg:
+                return
             if self.harness_error:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": self.harness_error,
                                                "fatal": False}))
@@ -1890,6 +1893,7 @@ def cell_transcript_readonly(run):
 
 def cell_transcript_tail_anchor(run):
     run.fx.harness_tail = True
+    run.fx.hold_earlier_transcript = True
     context, page = open_lead(run)
     try:
         page.locator("[data-source-tab='transcript']").click()
@@ -1898,18 +1902,34 @@ def cell_transcript_tail_anchor(run):
         expect(rows).to_have_count(42)
         expect(rows.last).to_contain_text("turn ended with an error")
         assert pane.locator("[data-stream]").evaluate("(el) => el.scrollHeight - el.clientHeight - el.scrollTop") <= 1
-        anchor = pane.locator('[data-harness-row="-42"]')
-        old_top = pane.locator("[data-stream]").evaluate("""el => {
-            el.scrollTop = 12;
+        anchor = pane.locator('[data-harness-row="-32"]')
+        stream = pane.locator("[data-stream]")
+        # End the restoration pin before measuring an active reader's anchor.
+        old_top = stream.evaluate("""async el => {
+            await document.fonts.ready;
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            el.dispatchEvent(new WheelEvent("wheel", {deltaY: -100}));
+            const row = el.querySelector('[data-harness-row="-32"]');
+            el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top;
             el.dispatchEvent(new Event("scroll"));
-            return el.querySelector('[data-harness-row="-42"]').getBoundingClientRect().top;
+            return row.getBoundingClientRect().top;
         }""")
+        expect(anchor).to_be_in_viewport()
+        assert stream.evaluate("el => el.scrollTop") > 32
+        pane.get_by_role("button", name="Load earlier").evaluate("button => button.click()")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: len(frames_of(run.fx, "harness_transcript")) == 2, timeout=5)
+        reads = frames_of(run.fx, "harness_transcript")
+        assert reads[1]["cursor"] == "a" * 32
+        expect(rows).to_have_count(42)
+        assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top") - old_top) <= 1
+        run.fx.hold_earlier_transcript = False
+        run.fx.reply(run.fx.conns[-1], reads[1])
         expect(rows.first).to_contain_text(TX_PAGE2)
         expect(rows).to_have_count(43)
         new_top = anchor.evaluate("(el) => el.getBoundingClientRect().top")
         assert abs(new_top - old_top) <= 1, (old_top, new_top)
-        reads = frames_of(run.fx, "harness_transcript")
-        assert len(reads) == 2 and reads[1]["cursor"] == "a" * 32
+        assert len(frames_of(run.fx, "harness_transcript")) == 2
     finally:
         context.close()
 
@@ -4256,7 +4276,8 @@ MUTANTS = [
     ("older-retry-discards-rows", "transcript-tail-retry", "client.ts",
      "page: retryableHarnessPageError(msg.code) ? h.page : undefined", "page: undefined"),
     ('live-history-uses-tail-offset', 'transcript-live-history', 'app.tsx', 'offset: live.rows[0].offset', 'offset: live.checkpoint.offset'),
-    ('tail-drop-scroll-anchor', 'transcript-tail-anchor', 'app.tsx', 'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(null);'),
+    ('tail-drop-scroll-anchor', 'transcript-tail-anchor', 'app.tsx',
+     'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(this.props.items.length > previous.items.length ? null : anchor);'),
     ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> {legacyTranscriptNotice}</span>', 'null'),
     ("live-only-revoke", "transcript-live-revoked", "client.ts",
      'if (msg.code === "lease_expired") ws.close(4401, "lease_expired");\n          else this.loseAuthority(msg.code);',
