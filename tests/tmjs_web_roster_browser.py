@@ -132,6 +132,7 @@ class FixtureState:
         self.grant_harness_transcript = True
         self.next_decide_refusal = None
         self.expected_decide_approval = ("appr-u2-1", "execute", 1795000060)
+        self.tamper_decide_echo = False
         self.next_launch_session = None
         self.next_stop_connecting = False
         self.executor_view = None
@@ -605,7 +606,7 @@ def make_handler(state: FixtureState):
                                         {"name": "decision", "value": msg["params"]["decision"]},
                                         {"name": "tool_label", "value": msg["params"]["tool_label"]},
                                         {"name": "expires_at", "value": msg["params"]["expires_at"]},
-                                        {"name": "approval_ref", "value": msg["params"]["approval_ref"]},
+                                        {"name": "approval_ref", "value": "other-approval" if state.tamper_decide_echo else msg["params"]["approval_ref"]},
                                     ],
                                 }
                             else:
@@ -2844,6 +2845,15 @@ def main():
                     assert "prepare" not in sent_types, "stale Decide click sent a prepare after the approval reference was withdrawn"
                     update_approval_row(u2_session, 2)
                     expect(req_row.locator("[data-decide-action='approve']")).to_be_enabled()
+
+                    state.tamper_decide_echo = True
+                    start = len(state.client_frames)
+                    req_row.locator("[data-decide-action='approve']").click()
+                    expect(req_row.get_by_text("Refused: the prepared decision did not match the displayed approval")).to_be_visible()
+                    frames = [f for f in state.client_frames[start:] if f["type"] in ("prepare", "commit")]
+                    assert [f["type"] for f in frames] == ["prepare"], frames
+                    assert 1795000000000 <= frames[0]["requested_at"] < 1795000060000, frames
+                    state.tamper_decide_echo = False
 
                     # 1. Expired refusal surfaces clearly.
                     state.next_decide_refusal = "expired"

@@ -34,6 +34,14 @@ function sendKey(node: string, id: string): string {
   return `${node}\u0000${id}`;
 }
 
+function sameApprovalFields(echo: unknown, shown: object | undefined): boolean {
+  if (shown === undefined) return echo === undefined;
+  if (typeof echo !== "object" || echo === null || Array.isArray(echo)) return false;
+  const fields = Object.entries(shown);
+  return Object.keys(echo).length === fields.length &&
+    fields.every(([name, value]) => Object.hasOwn(echo, name) && (echo as Record<string, unknown>)[name] === value);
+}
+
 class MissionControlClient {
   private readonly store = new RosterStore();
   private readonly renderer: RosterRenderer;
@@ -104,7 +112,9 @@ class MissionControlClient {
   private paneInFlight: number | null = null;
   private readonly pendingCommands = new Map<
     number,
-    { key: string; requestId: string; choice: "approve" | "deny"; phase: "prepare" | "commit" | "lookup" }
+    { key: string; requestId: string; choice: "approve" | "deny"; phase: "prepare" | "commit" | "lookup";
+      target: { node: string; sessionId: string; generation: number; approvalRef: string; toolLabel: string; expiresAt: number;
+        action: NonNullable<ExecutorSessionRow["attention"]["pending_approval"]>["action"]; binding: ExecutorSessionRow["binding"] } }
   >();
   /** Browser sends by conversation, and the frames and requests that belong to them. */
   private readonly sends = new Map<string, SendView & {
@@ -895,7 +905,9 @@ class MissionControlClient {
     }
     const requestId = this.randomRequestId();
     const id = this.nextId++;
-    this.pendingCommands.set(id, { key, requestId, choice, phase: "prepare" });
+    const target = { node: nodeName, sessionId, generation, approvalRef, toolLabel, expiresAt,
+      action: approval.action, binding: session.binding };
+    this.pendingCommands.set(id, { key, requestId, choice, phase: "prepare", target });
     this.pendingByRequestId.set(requestId, { key, choice });
     this.store.executorDecisions.set(key, {
       state: "preparing",
@@ -907,7 +919,7 @@ class MissionControlClient {
       type: "prepare",
       id,
       request_id: requestId,
-      requested_at: Date.now(),
+      requested_at: Math.floor(this.store.nowServerMs(Date.now())),
       verb: "decide",
       target: {
         node: nodeName,
@@ -1544,6 +1556,32 @@ class MissionControlClient {
           const pending = this.pendingCommands.get(msg.re);
           if (pending?.phase === "prepare" && pending.requestId === msg.request_id) {
             this.pendingCommands.delete(msg.re);
+            const { target } = pending;
+            const p = msg.presentation;
+            const param = (name: string) => p.params.find((item) => item.name === name)?.value;
+            const view = this.store.executors.get(target.node);
+            const row = view?.sessions.find((item) => item.session_id === target.sessionId && item.generation === target.generation);
+            const approval = row?.attention.pending_approval;
+            const mismatch = msg.request_id !== pending.requestId || p.verb !== "decide" || p.node !== target.node ||
+              p.selector.kind !== "execution" || p.selector.session_id !== target.sessionId ||
+              p.selector.generation !== target.generation || param("approval_ref") !== target.approvalRef ||
+              param("decision") !== pending.choice || param("tool_label") !== target.toolLabel ||
+              param("expires_at") !== target.expiresAt || !sameApprovalFields(param("action"), target.action) ||
+              !sameApprovalFields(param("binding"), target.binding);
+            const current = !this.textHalted && this.store.wsOpen && this.store.capabilities.includes("commands") &&
+              view?.available.state === "ok" && view.commands?.includes("decide") &&
+              row?.attention.state === "awaiting_approval" && approval?.approval_ref === target.approvalRef &&
+              approval.tool_label === target.toolLabel && approval.expires_at === target.expiresAt &&
+              target.expiresAt * 1000 > this.store.nowServerMs(Date.now()) &&
+              sameApprovalFields(approval.action, target.action) &&
+              sameApprovalFields(row.binding, target.binding);
+            if (mismatch || !current) {
+              this.pendingByRequestId.delete(pending.requestId);
+              this.store.executorDecisions.set(pending.key, { state: "refused", choice: pending.choice,
+                code: mismatch ? "local_mismatch" : "local_changed", requestId: pending.requestId });
+              this.renderNow();
+              return;
+            }
             const commitId = this.nextId++;
             this.pendingCommands.set(commitId, { ...pending, phase: "commit" });
             this.store.executorDecisions.set(pending.key, {
