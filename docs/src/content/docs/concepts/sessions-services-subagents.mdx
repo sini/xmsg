@@ -138,7 +138,7 @@ subagent. `list` shows live bound subagents with `kind: "subagent"`.
 
 | Harness | Sub-address Form | Attribution & Lifecycle |
 |---|---|---|
-| [Claude Code](/harnesses/claude-code/) | `<P>/<name>@<node>` and `<P>/<agent_id>@<node>` | `xmsg register claude --hook` on `SubagentStart`, `PostToolUse` (`Agent`/`SendMessage`), `SubagentStop`, and `PreToolUse` (stamping `as_agent`). |
+| [Claude Code](/harnesses/claude-code/) | `<P>/<name>@<node>` and `<P>/<agent_id>@<node>` (parent-only attribution) | `xmsg register claude --hook` tracks bindings/fallback on `SubagentStart`, `PostToolUse` (`Agent`/`SendMessage`), and `SubagentStop`; `PreToolUse` does not stamp `as_agent` (subagents act as `<P>@<node>`; omit `as_agent`—an explicit child or other-session claim is refused, the authenticated parent's own ID is still accepted, and child-only `inbox` is unsupported). |
 | [Codex](/harnesses/codex/) | `<P>/<X>@<node>` (direct children where `parent_thread_id == P`) | Attributed from runtime `params._meta` (`sessionId`, `threadId`); turn state tracked by `SubagentStart`, `PreModelRequest`, and `SubagentStop` hooks. |
 | [Antigravity](/harnesses/antigravity/) | `<P>/<child_uuid>@<node>` | Admitted from `P`'s `transcript.jsonl` (`invoke_subagent`) and tracked by `xmsg register agy --hook` (`pre-invocation`, `pre-tool-use`, `stop`). |
 | [opencode](/harnesses/opencode/) (1.x & 2.x) | `<P>/<child_ses>@<node>` | Child sessions walk `parentID` to root `P`, bind via `subagent` (`start`/`stop`/`end`) on `register.sock`, and pass `as_agent` on `xmsg_send`, `xmsg_reply`, and `xmsg_inbox`. |

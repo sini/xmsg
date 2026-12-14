@@ -96,8 +96,9 @@ events to `agent.sock`. Thus each subagent gets a delegated sub-address (`<P>/<n
   `hookSpecificOutput` with `hookEventName: "PreToolUse"` and omits `permissionDecision` and
   `updatedInput`. Claude Code therefore prompts normally unless you add explicit per-tool
   `permissions.allow` rules (or use Home Manager, which configures them for you); any existing
-  `deny` or `ask` rules remain untouched. Bare client-supplied `as_agent` child claims are refused
-  at the receiver, and Claude child-only `inbox` is intentionally unsupported (authenticated parent
+  `deny` or `ask` rules remain untouched. Callers omit `as_agent`: an explicit child or
+  other-session claim is refused at the receiver (the authenticated parent's own ID is still
+  accepted), and Claude child-only `inbox` is intentionally unsupported (authenticated parent
   session sends, replies, and attachments continue to work normally).
 - **`SubagentStop`:** Sends `{"action":"subagent","event":"stop","agent_id":…}` on `agent.sock`.
   This clears the active turn. Then later messages to `<P>/<child>@<node>` go to the parent `P`,
@@ -119,8 +120,8 @@ events to `agent.sock`. Thus each subagent gets a delegated sub-address (`<P>/<n
   `Stop`, `StopFailure`, and `UserPromptSubmit`) never return exit code `2` (which Claude Code
   treats as blocking). A missing or unreachable `agent.sock` degrades harmlessly with exit `0`,
   while malformed or incomplete payloads exit `1` (non-blocking diagnostic on stderr) with empty
-  stdout. Only `PreToolUse` identity-check failures (missing `tool_input` or non-string `agent_id`)
-  exit `2` to fail closed on `as_agent` stamping.
+  stdout. `PreToolUse` also leaves tool execution unblocked and emits `hookSpecificOutput` without
+  `as_agent` stamping, `permissionDecision`, or `updatedInput`.
 
 ## Manual setup without Home Manager
 

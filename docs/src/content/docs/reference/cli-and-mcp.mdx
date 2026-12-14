@@ -573,8 +573,7 @@ Reads a bounded byte range of attachment `index` (`>= 0`) on `message_id`. Attac
 - **`offset` / `length`:** `offset` defaults to `0`; `length` (`>= 1`) defaults to, and is capped
   at, the node's `max_body` limit. UTF-8 reads end on a character boundary; an offset inside a
   multi-byte UTF-8 character is refused.
-- **`as_agent`:** When a subagent calls the tool, the harness `PreToolUse` hook sets it
-  automatically.
+- **`as_agent`:** Set for supported child harnesses (`agy`, `codex`, `opencode`). Claude Code uses parent-only attribution (omit `as_agent`; an explicit child or other-session claim is refused; the authenticated parent's own ID is still accepted).
 - **Returns:** `{ attachment: { name, size, media_type, sha256 }, offset, length, next?, encoding, data }`,
   where `encoding` is `"utf-8"` or `"base64"` and `next` is the next byte offset when more bytes
   remain, or `{ state: "pending" }` while a planned federated fetch is in progress.
@@ -614,8 +613,7 @@ Sends a message to `<id or name>[@<node>]` (at most one `@`):
   `xmsg mcp`, defaulting `media_type` to `application/octet-stream`) or
   `{ name, text, media_type? }` (inline UTF-8 text, defaulting `media_type` to
   `text/plain; charset=utf-8`).
-- **`as_agent`:** When a subagent calls the tool, the harness `PreToolUse` hook sets it
-  automatically.
+- **`as_agent`:** Set for supported child harnesses (`agy`, `codex`, `opencode`). Claude Code uses parent-only attribution (omit `as_agent`; an explicit child or other-session claim is refused; the authenticated parent's own ID is still accepted).
 - **Returns:** `{ message_id, address, outcome }` where `outcome` is `"delivered"`, `"queued"`, or `"pending"`.
   Use the returned `address` for follow-ups. (<Status id="xmsg.codex-restart-custody" />) A failed immediate Codex push
   returns `queued` when xmsg proves custody for the live root's current generation,
@@ -631,8 +629,7 @@ sender. If you sent it, the reply is a follow-up to the recipient in the same ex
   must keep the same value.
 - **`attachments`:** Optional array of up to `8` `{ path, name?, media_type? }` or
   `{ name, text, media_type? }` entries, staged the same way as on `send`.
-- **`as_agent`:** When a subagent calls the tool, the harness `PreToolUse` hook sets it
-  automatically.
+- **`as_agent`:** Set for supported child harnesses (`agy`, `codex`, `opencode`). Claude Code uses parent-only attribution (omit `as_agent`; an explicit child or other-session claim is refused; the authenticated parent's own ID is still accepted).
 - **Returns:** `{ bytes, messageId, inReplyTo, outcome }`, where `messageId` is the new reply's
   ULID (or `null` when `outcome` is `"stored"` for pull-only callers) and `inReplyTo` is `message_id`.
 - **Delivery errors:** xmsg stores the reply first, then attempts to push it. If the push fails
@@ -673,7 +670,7 @@ Adds or removes a capability tag (`^[a-z0-9][a-z0-9._-]{0,63}$`, up to 8 per liv
 
 ### `inbox(wait?, as_agent?)`
 
-During a bound subagent's active turn, reads the messages in its `<P>/<child>@<node>`
+During a bound subagent's active turn (for harnesses with verified child attribution such as `agy`, `codex`, and `opencode`; unsupported for Claude Code children), reads the messages in its `<P>/<child>@<node>`
 [turn mailbox](/glossary/#turn-mailbox) that have not expired. It can wait up to `wait` seconds
 (`0..=60`) for the first message. It marks each message that it reads `delivered`:
 
