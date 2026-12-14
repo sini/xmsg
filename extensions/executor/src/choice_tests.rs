@@ -2595,8 +2595,9 @@ fn f3_submit_choice_tx2_busy_retries_and_writes_once() {
         None
     );
 
+    type BusyHook = Box<dyn FnMut(i32) -> bool>;
     thread_local! {
-        static BUSY_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(i32) -> bool>>> =
+        static BUSY_HOOK: std::cell::RefCell<Option<BusyHook>> =
             std::cell::RefCell::new(None);
     }
     fn busy_dispatch(attempts: i32) -> bool {
