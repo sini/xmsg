@@ -4428,10 +4428,42 @@ async fn projection_stream_liveness_does_not_refresh_lagging_or_half_open_source
         projection_http("403 Forbidden", "", b""),
     ]);
     let state = scheduler_state(&fixture, node, store.clone());
-    let task = tokio::spawn(poll_source(
-        Arc::new(Client::new(&config).unwrap()),
+    let client = Client::new(&config).unwrap();
+    let cadence = client.snapshot_interval;
+    let retry_due = Arc::new(AtomicBool::new(false));
+    let reauthorize = Arc::new(tokio::sync::Notify::new());
+    let task = tokio::spawn(poll_source_with_clock(
+        Arc::new(client),
         state.clone(),
         0,
+        {
+            let retry_due = retry_due.clone();
+            move || {
+                let now = tokio::time::Instant::now();
+                if retry_due.load(Ordering::SeqCst) {
+                    now + cadence
+                } else {
+                    now
+                }
+            }
+        },
+        {
+            let requests = exporter.requests.clone();
+            let reauthorize = reauthorize.clone();
+            let retry_due = retry_due.clone();
+            move |deadline| {
+                let after_denial = requests.load(Ordering::SeqCst) == 4;
+                let reauthorize = reauthorize.clone();
+                let retry_due = retry_due.clone();
+                async move {
+                    if after_denial {
+                        reauthorize.notified().await;
+                        retry_due.store(true, Ordering::SeqCst);
+                    }
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }
+        },
     ));
     eventually(|| state.failures.lock().unwrap().get(node) == Some(&UnavailableKind::Malformed))
         .await;
@@ -4454,9 +4486,10 @@ async fn projection_stream_liveness_does_not_refresh_lagging_or_half_open_source
     );
     assert!(store.view(Some(node), 200).unwrap()[0].events.is_empty());
     exporter.set_raw_responses(vec![
-        projection_chunks(&[streamed_event_page(node, 1, false)], false),
         projection_snapshot(node, &"a".repeat(64)),
+        projection_chunks(&[streamed_event_page(node, 1, false)], false),
     ]);
+    reauthorize.notify_one();
     tokio::time::timeout(Duration::from_secs(10), exporter.wait_for_requests(6))
         .await
         .unwrap();
@@ -4466,10 +4499,11 @@ async fn projection_stream_liveness_does_not_refresh_lagging_or_half_open_source
     .await;
     {
         let ledger = exporter.ledger.lock().unwrap();
-        assert!(ledger[4].starts_with("GET /fed/v2/observe/events/stream?"));
-        assert!(ledger[4].contains("after=0"));
-        assert!(!ledger[4].contains("epoch=") && !ledger[4].contains("scope="));
-        assert!(ledger[5].starts_with("GET /fed/v2/observe/snapshot?"));
+        assert!(ledger[4].starts_with("GET /fed/v2/observe/snapshot?"));
+        assert!(ledger[5].starts_with("GET /fed/v2/observe/events/stream?"));
+        assert!(ledger[5].contains("after=0"));
+        assert!(!ledger[5].contains("epoch="));
+        assert!(ledger[5].contains(&format!("scope={}", "a".repeat(64))));
     }
     assert!(!projection_ledger_has_events_poll(&exporter));
     task.abort();
