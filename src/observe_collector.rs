@@ -1650,6 +1650,7 @@ fn start_leaf(
         let mut backoff =
             crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
         loop {
+            tracing::debug!("starting Mission Control's embedded leaf");
             let (stop_leaf, stop_signal) = tokio::sync::oneshot::channel();
             let mut starting = starter(config.clone(), stop_signal);
             let started = tokio::select! {

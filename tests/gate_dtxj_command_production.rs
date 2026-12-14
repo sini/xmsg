@@ -176,8 +176,15 @@ async fn start_collector(directory: &Path, config: &Path, state: &Path) -> (Coll
     // A private runtime directory, as the chart's `/run`: never the host's, where a daemon may run.
     let runtime = directory.join("xdg-runtime");
     fs::create_dir_all(&runtime).unwrap();
+    let mut command = spawn::command(BIN);
+    #[cfg(all(target_os = "linux", feature = "test-hooks", feature = "mdns"))]
+    if directory.join("collector-hooks").is_dir() {
+        command
+            .env("XMSG_TEST_HOLD_DIR", directory.join("collector-hooks"))
+            .env("RUST_LOG", "info,xmsg::observe_collector=debug");
+    }
     let mut collector = Collector(
-        spawn::command(BIN)
+        command
             .env("XDG_RUNTIME_DIR", &runtime)
             .args(["observe-collector", "--config"])
             .arg(config)
@@ -859,6 +866,8 @@ enum Wire {
     Socket,
     /// `send.leaf`, the scratch daemon its hub.
     Leaf,
+    #[cfg(all(target_os = "linux", feature = "test-hooks", feature = "mdns"))]
+    LeafCycle,
     /// `send.leaf` with a certificate path that does not exist: the leaf never starts.
     LeafCertMissing,
     /// `send.leaf` whose state directory is inside the collector's own state directory, as the
@@ -1035,7 +1044,15 @@ impl Send {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let handle = seed_native_session(&config, &state, &provider.issuer);
         let viewer = seed_viewer(&state);
-        let up = matches!(wire, Wire::Leaf | Wire::LeafHub(..) | Wire::LeafNested);
+        let up = match wire {
+            Wire::Leaf | Wire::LeafHub(..) | Wire::LeafNested => true,
+            #[cfg(all(target_os = "linux", feature = "test-hooks", feature = "mdns"))]
+            Wire::LeafCycle => {
+                fs::create_dir(directory.path().join("collector-hooks")).unwrap();
+                true
+            }
+            _ => false,
+        };
         let (collector, address) = match wire {
             Wire::InProcess(starter) => {
                 start_collector_in_process(directory.path(), &config, &state, starter).await
@@ -2768,6 +2785,128 @@ async fn l10_sigterm_stops_the_collector_and_its_leaf() {
         "L10: the leaf did not drain: {}",
         send.collector_log()
     );
+}
+
+#[cfg(all(target_os = "linux", feature = "test-hooks", feature = "mdns"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn real_embedded_leaf_restarts_and_releases_ownership() {
+    use xmsg::runtime_lock::{RuntimeLockError, StateLock};
+
+    let mut send = Send::start_with(Wire::LeafCycle).await;
+    let pid = send.collector.child().id();
+    let discovery_threads = || {
+        fs::read_dir(format!("/proc/{pid}/task"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                fs::read_to_string(entry.path().join("comm"))
+                    .is_ok_and(|name| name.trim_end() == "xmsg-mdns")
+            })
+            .map(|entry| entry.file_name())
+            .collect::<Vec<_>>()
+    };
+    let wait_for_one_discovery = || async {
+        timeout(DEADLINE, async {
+            loop {
+                let threads = discovery_threads();
+                if threads.len() == 1 {
+                    return threads[0].clone();
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("one discovery thread")
+    };
+    let first_discovery = wait_for_one_discovery().await;
+    assert!(matches!(
+        StateLock::try_acquire(&send.leaf_state),
+        Err(RuntimeLockError::StateLockHeld { .. })
+    ));
+
+    fs::write(
+        send.directory
+            .path()
+            .join("collector-hooks/embedded-leaf-exit"),
+        b"",
+    )
+    .unwrap();
+    timeout(DEADLINE, async {
+        while send.collector_log().matches("embedded leaf ready").count() < 2 {
+            sleep(Duration::from_millis(25)).await;
+        }
+        while !offers_send(send.address, send.owner()).await {
+            sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("real replacement leaf ready: {}", send.collector_log()));
+    assert_ne!(first_discovery, wait_for_one_discovery().await);
+    assert!(matches!(
+        StateLock::try_acquire(&send.leaf_state),
+        Err(RuntimeLockError::StateLockHeld { .. })
+    ));
+    let (tcp, unix) = listeners(pid);
+    assert_eq!(tcp, vec![send.address.port()]);
+    assert!(!unix
+        .iter()
+        .any(|name| name.starts_with(send.leaf_runtime.to_str().unwrap())));
+
+    let (recipient, _inbox) = send.claim_x().await;
+    let receipt = send
+        .send_to_x(REQUEST_ID, "After real leaf recovery.")
+        .await;
+    assert_eq!(receipt["outcome"], "admitted", "{receipt}");
+    let message_id = receipt["message"]["id"].as_str().unwrap();
+    let (status, reply) = recipient
+        .request(
+            &http_child::Via::Unix(send.daemon.http_sock.clone()),
+            "POST",
+            &format!("/v1/messages/{message_id}/replies"),
+            Some(&json!({"text":"Recovered background worker."})),
+        )
+        .await;
+    assert!(status < 300, "{status} {reply}");
+    timeout(DEADLINE, async {
+        loop {
+            let replied = rusqlite::Connection::open(send.leaf_state.join("xmsg.db"))
+                .ok()
+                .and_then(|db| xmsg::storage::get_all_replies(&db, message_id).ok())
+                .is_some_and(|replies| {
+                    replies
+                        .iter()
+                        .any(|reply| reply.text == "Recovered background worker.")
+                });
+            if replied {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("replacement background worker pulled the reply");
+
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    let status = timeout(Duration::from_secs(12), async {
+        loop {
+            if let Some(status) = send.collector.child().try_wait().unwrap() {
+                return status;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("collector shutdown");
+    let log = send.collector_log();
+    assert!(status.success(), "{status}: {log}");
+    assert_eq!(
+        log.matches("starting Mission Control's embedded leaf")
+            .count(),
+        2,
+        "{log}"
+    );
+    assert!(StateLock::try_acquire(&send.leaf_state).is_ok());
+    assert!(TcpStream::connect(send.address).await.is_err());
 }
 
 /// L11: a collector observing nine nodes persists every poll, with or without its embedded leaf,

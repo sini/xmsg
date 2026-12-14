@@ -1911,6 +1911,12 @@ impl ServeBackground {
             task.abort();
         }
     }
+
+    async fn join(mut self) {
+        while let Some(task) = self.0.pop() {
+            let _ = task.await;
+        }
+    }
 }
 
 impl Drop for ServeBackground {
@@ -3270,6 +3276,26 @@ enum Stop {
     Caller(tokio::sync::oneshot::Receiver<()>),
 }
 
+async fn wait_for_embedded_stop(shutdown: tokio::sync::oneshot::Receiver<()>) {
+    #[cfg(feature = "test-hooks")]
+    if let Some(dir) = std::env::var_os("XMSG_TEST_HOLD_DIR") {
+        let marker = PathBuf::from(dir).join("embedded-leaf-exit");
+        tokio::select! {
+            _ = shutdown => {}
+            _ = async {
+                loop {
+                    if tokio::fs::remove_file(&marker).await.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+        return;
+    }
+    let _ = shutdown.await;
+}
+
 async fn run_shutdown_drain(
     stop: Stop,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
@@ -3277,10 +3303,11 @@ async fn run_shutdown_drain(
     server_tasks: Vec<tokio::task::JoinHandle<()>>,
     db: Arc<Mutex<rusqlite::Connection>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let embedded = matches!(&stop, Stop::Caller(_));
     match stop {
         Stop::Caller(shutdown) => {
-            let _ = shutdown.await;
-            info!("embedding process stopping, starting graceful drain");
+            wait_for_embedded_stop(shutdown).await;
+            info!("embedded leaf stopping, starting graceful drain");
         }
         Stop::Signals(mut sigterm, mut sigint) => {
             // Wait for first signal
@@ -3313,6 +3340,9 @@ async fn run_shutdown_drain(
 
     // 2. Stop pull loops and background listeners immediately
     bg_tasks.stop();
+    if embedded {
+        bg_tasks.join().await;
+    }
 
     // 3. Drain in-flight HTTP requests bounded by 5s
     // Rationale: local HTTP/IPC requests in xmsg take <10ms; 5s provides ample headroom
