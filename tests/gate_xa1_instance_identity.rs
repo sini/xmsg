@@ -2328,4 +2328,23 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
             .all(|c| c.released),
         "verified real exit must retire even during partial sibling scan"
     );
+
+    // Cell 2c: When the process probe backend is unavailable (e.g. /proc absent),
+    // a live claim whose session file is present falls back cleanly: it is not retired,
+    // not marked uncertain, and does not permanently mark snapshots partial.
+    std::fs::write(&path_b, &original_b).unwrap();
+    let no_proc_root = tmp.path().join("no-proc");
+    std::fs::create_dir_all(&no_proc_root).unwrap();
+    let (pairs_no_proc, _) = sync_claims_db(&conn, &no_proc_root, &dirs, "test-node").unwrap();
+    assert!(
+        pairs_no_proc.iter().any(|(c, _)| c.id == id_a),
+        "live claim must remain active when probe backend is unavailable"
+    );
+    let claim_a_no_proc = get_all_claims_for_id(&conn, id_a)
+        .unwrap()
+        .into_iter()
+        .find(|c| !c.released)
+        .expect("claim_a active without /proc");
+    assert!(!xmsg::claim::is_claim_uncertain(&conn, &claim_a_no_proc).unwrap());
+    assert!(!xmsg::claim::has_uncertain_claims(&conn).unwrap());
 }

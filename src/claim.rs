@@ -255,7 +255,18 @@ enum ProcLiveness {
     Uncertain,
 }
 
+fn probe_backend_available(proc_root: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if process::is_live(proc_root) {
+        return true;
+    }
+    process::starttime(proc_root, std::process::id()).is_ok()
+}
+
 fn probe_claude_proc(proc_root: &Path, pid: u32, expected: &str) -> ProcLiveness {
+    if !probe_backend_available(proc_root) {
+        return ProcLiveness::Live;
+    }
     match process::probe_starttime(proc_root, pid) {
         Ok(process::StartTimeProbe::Known(token)) => {
             if process::claude_start_token_matches(proc_root, &token, expected) {
