@@ -22,7 +22,7 @@ use std::path::Path;
 /// The proc root that means "the running system".
 pub const LIVE_PROC_ROOT: &str = "/proc";
 
-fn is_live(proc_root: &Path) -> bool {
+pub(crate) fn is_live(proc_root: &Path) -> bool {
     cfg!(target_os = "macos") && proc_root == Path::new(LIVE_PROC_ROOT)
 }
 

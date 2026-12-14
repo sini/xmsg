@@ -262,14 +262,30 @@ enum ProbeBackend {
     Unsupported,
 }
 
+fn proc_backend_has_entries(proc_root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return false;
+    };
+    entries.flatten().take(64).any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 fn classify_probe_backend(proc_root: &Path) -> ProbeBackend {
-    #[cfg(target_os = "macos")]
     if process::is_live(proc_root) {
         return ProbeBackend::Available;
     }
     match process::starttime(proc_root, std::process::id()) {
         Ok(_) => ProbeBackend::Available,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProbeBackend::Unsupported,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if proc_backend_has_entries(proc_root) {
+                ProbeBackend::Transient
+            } else {
+                ProbeBackend::Unsupported
+            }
+        }
         Err(_) => ProbeBackend::Transient,
     }
 }

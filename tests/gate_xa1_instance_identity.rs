@@ -2272,11 +2272,12 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
     assert_eq!(pairs_rec2.len(), 2);
     assert!(!xmsg::claim::has_uncertain_claims(&conn).unwrap());
 
-    // Cell 2b: /proc/<pid>/stat unreadable preserves claim as uncertain.
+    // Cell 2b: /proc/<pid>/stat corrupt/unreadable preserves claim as uncertain (deterministic fixture).
     let stat_b = proc_root.join("8102").join("stat");
-    std::fs::set_permissions(&stat_b, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let orig_stat_b = std::fs::read_to_string(&stat_b).unwrap();
+    std::fs::write(&stat_b, "8102 (claude) S\n").unwrap();
     let (pairs_proc_err, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
-    std::fs::set_permissions(&stat_b, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&stat_b, &orig_stat_b).unwrap();
     assert_eq!(
         pairs_proc_err
             .iter()
@@ -2288,7 +2289,7 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
         .unwrap()
         .into_iter()
         .find(|c| !c.released)
-        .expect("claim_b must survive /proc stat EACCES");
+        .expect("claim_b must survive /proc stat failure");
     assert_eq!(claim_b_proc_err.reg(), reg_b_initial);
     assert!(xmsg::claim::is_claim_uncertain(&conn, &claim_b_proc_err).unwrap());
 
@@ -2298,9 +2299,9 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
         [id_b],
     )
     .unwrap();
-    std::fs::set_permissions(&stat_b, std::fs::Permissions::from_mode(0o000)).unwrap();
+    std::fs::write(&stat_b, "8102 (claude) S\n").unwrap();
     let _ = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
-    std::fs::set_permissions(&stat_b, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&stat_b, &orig_stat_b).unwrap();
     assert!(
         get_all_claims_for_id(&conn, id_b)
             .unwrap()
@@ -2348,16 +2349,16 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
     assert!(!xmsg::claim::is_claim_uncertain(&conn, &claim_a_no_proc).unwrap());
     assert!(!xmsg::claim::has_uncertain_claims(&conn).unwrap());
 
-    // Cell 2d: Available backend whose self-probe fails transiently (e.g. EACCES on self stat)
-    // must classify as Transient, never Unsupported: existing claims become/stay Uncertain,
-    // and stale/new session files do NOT get a fresh claim or Live status.
+    // Cell 2d: Available backend whose self-probe fails transiently (corrupt self stat OR
+    // self-ENOENT while another valid numeric PID exists in proc_root) must classify as Transient:
+    // existing claims stay Uncertain and stale/new session files do NOT get a fresh claim or Live status.
     let id_d = "44444444-4444-4444-8444-444444444444";
     let sock_d = tmp.path().join("d.sock");
     write_claude_session_file(&sessions_dir, 8104, id_d, "delta", "104", &sock_d);
     let self_stat = proc_root.join(self_pid.to_string()).join("stat");
-    std::fs::set_permissions(&self_stat, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let orig_self_stat = std::fs::read_to_string(&self_stat).unwrap();
+    std::fs::write(&self_stat, "self (xmsg) S\n").unwrap();
     let (pairs_transient, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
-    std::fs::set_permissions(&self_stat, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(
         pairs_transient.is_empty(),
         "transient self-probe failure must not mark any entry Live"
@@ -2372,4 +2373,12 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
         get_all_claims_for_id(&conn, id_d).unwrap().is_empty(),
         "stale/new session file must not receive a fresh claim during transient self-probe failure"
     );
+
+    // Self-ENOENT while proc_root still contains valid numeric PID 8101 -> also Transient (not Unsupported).
+    std::fs::remove_dir_all(proc_root.join(self_pid.to_string())).unwrap();
+    let (pairs_enoent, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    assert!(pairs_enoent.is_empty());
+    assert!(xmsg::claim::is_claim_uncertain(&conn, &claim_a_transient).unwrap());
+    assert!(get_all_claims_for_id(&conn, id_d).unwrap().is_empty());
+    let _ = orig_self_stat;
 }
