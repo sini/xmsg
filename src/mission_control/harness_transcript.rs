@@ -687,24 +687,63 @@ impl LiveBinding {
                 Arc::ptr_eq(&self.client, &client)
                     && route == self.route
                     && registration == self.registration
-                    && authorize_read(
-                        state,
-                        record,
-                        &self.node,
-                        &self.session,
-                        &client,
-                        &registration,
-                    )
-                    .is_ok_and(|(_, expected)| {
-                        expected.is_none_or(|pin| {
-                            registration.harness == crate::observe_export::Harness::Codex
-                                && crate::harness_transcript::registration_fingerprint(&format!(
-                                    "codex:{}",
-                                    pin.activity.incarnation
-                                )) == pin.registration
-                        })
-                    })
+                    && self.authorized(state, record, &registration)
             })
+    }
+
+    fn authorized(
+        &self,
+        state: &super::authority::State,
+        record: &Record,
+        registration: &super::upstream::HarnessRegistration,
+    ) -> bool {
+        authorize_read(
+            state,
+            record,
+            &self.node,
+            &self.session,
+            &self.client,
+            registration,
+        )
+        .is_ok_and(|(_, expected)| {
+            expected.is_none_or(|pin| {
+                registration.harness == crate::observe_export::Harness::Codex
+                    && crate::harness_transcript::registration_fingerprint(&format!(
+                        "codex:{}",
+                        pin.activity.incarnation
+                    )) == pin.registration
+            })
+        })
+    }
+
+    fn rebind_for_retry(
+        &mut self,
+        issuer: &super::Issuer,
+        hub: &super::upstream::ReadHub,
+        record: &Record,
+        previous: &crate::observe::harness_live::ActivityWitness,
+    ) -> Result<crate::observe::harness_live::ActivityWitness, Code> {
+        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        let (client, route, registration) = hub
+            .harness_source(&self.node, &self.session, true)
+            .ok_or(Code::LiveDenied)?;
+        let activity = registration.activity.clone().ok_or(Code::LiveNoWitness)?;
+        if !Arc::ptr_eq(&self.client, &client)
+            || route != self.route
+            || registration.harness != self.registration.harness
+            || registration.source_at != self.registration.source_at
+            || registration.context != self.registration.context
+        {
+            return Err(Code::LiveDenied);
+        }
+        if activity.incarnation != previous.incarnation {
+            return Err(Code::LiveReplacement);
+        }
+        if !self.authorized(&state, record, &registration) {
+            return Err(Code::LiveDenied);
+        }
+        self.registration = registration;
+        Ok(activity)
     }
 
     pub(super) fn complete(
@@ -835,13 +874,8 @@ pub(super) async fn open_live(
             }
         };
         tokio::time::sleep(delay).await;
-        {
-            let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
-            if !binding.current(hub, &state, record) {
-                return Err(Code::LiveDenied);
-            }
-        }
-        if refresh {
+        let observed = binding.rebind_for_retry(issuer, hub, record, &activity)?;
+        if refresh && observed == activity {
             tokio::time::timeout(
                 Duration::from_secs(5),
                 hub.refresh_harness_projection(&binding.node),
@@ -854,31 +888,13 @@ pub(super) async fn open_live(
                 Error::Timeout => Code::LiveTimeout,
                 other => super::upstream::fetch_code(other),
             })?;
-            let (client, route, registration) = hub
-                .harness_source(&binding.node, &binding.session, true)
-                .ok_or(Code::LiveDenied)?;
-            let refreshed = registration
-                .activity
-                .clone()
-                .ok_or(Code::LiveStaleWitness)?;
-            if !Arc::ptr_eq(&binding.client, &client)
-                || route != binding.route
-                || registration.harness != binding.registration.harness
-                || registration.source_at != binding.registration.source_at
-                || registration.context != binding.registration.context
-                || refreshed.incarnation != activity.incarnation
-            {
-                return Err(Code::LiveDenied);
-            }
-            binding.registration = registration;
-            let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
-            if !binding.current(hub, &state, record) {
-                return Err(Code::LiveDenied);
-            }
+            let refreshed = binding.rebind_for_retry(issuer, hub, record, &activity)?;
             if refreshed == activity {
                 return Err(Code::LiveStaleWitness);
             }
             activity = refreshed;
+        } else {
+            activity = observed;
         }
     }
 }

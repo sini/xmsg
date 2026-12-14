@@ -5015,6 +5015,62 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert_eq!(source.ledger.lock().unwrap().len() - posts, 2);
     assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    for (status, headers, epoch) in [
+        (
+            "409 Conflict",
+            "x-xmsg-harness-open-refusal: stale-witness\r\n",
+            "c",
+        ),
+        ("429 Too Many Requests", "", "d"),
+    ] {
+        source.set_responses(&[
+            (status, headers, b""),
+            (
+                "200 OK",
+                "Content-Type: application/x-ndjson\r\n",
+                claude_ndjson.as_bytes(),
+            ),
+        ]);
+        use std::sync::atomic::Ordering::SeqCst;
+        let posts = source.requests.load(SeqCst);
+        source.hold.store(true, SeqCst);
+        let update = async {
+            source.wait_for_requests(posts + 1).await;
+            hub.accept_poll(
+                claude_view_for_recovery(view(epoch.repeat(32))),
+                Some(now),
+                false,
+                now,
+            )
+            .unwrap();
+            source.hold.store(false, SeqCst);
+        };
+        let (opened, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                open_live(
+                    &issuer,
+                    &hub,
+                    &current_owner,
+                    node.clone(),
+                    selection.clone()
+                ),
+                update,
+            )
+        })
+        .await
+        .unwrap();
+        let (binding, mut connection) =
+            opened.unwrap_or_else(|code| panic!("retry refused: {code:?}"));
+        assert!(connection.next().await.unwrap().is_some());
+        assert!(binding.complete(
+            &hub,
+            &issuer.authority.locked().unwrap(),
+            &current_owner,
+            10
+        ));
+        assert_eq!(source.requests.load(SeqCst) - posts, 2);
+        assert_eq!(refreshes.load(SeqCst), 1);
+    }
     hub.accept_poll(view("a".repeat(32)), Some(now), false, now)
         .unwrap();
 
