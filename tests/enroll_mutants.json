@@ -1799,8 +1799,8 @@
     "edits": [
       {
         "file": "src/enroll_cli.rs",
-        "needle": ".min(Duration::from_secs(900))",
-        "replacement": "",
+        "needle": "Duration::from_secs(900)",
+        "replacement": "Duration::from_secs(3600)",
         "start": "fn renewal_backoff(",
         "end": "pub async fn auto_renew("
       }
