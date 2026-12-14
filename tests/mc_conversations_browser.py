@@ -1127,6 +1127,28 @@ def screenshots(browser, origin, fx, out: Path):
         context.close()
 
 
+def cell_live_textarea(browser, origin, fx):
+    fx.send_mode = "admit"
+    context, page = open_page(browser, origin, fx)
+    try:
+        agent_button(page, "xmsg-design-2a").click()
+        draft = page.locator("form[data-composer='send'] textarea")
+        draft.fill("Keep this draft")
+        draft.evaluate("""el => {
+            el.focus();
+            el.setSelectionRange(2, 6);
+            window.originalDraft = el;
+            window.originalBanner = document.querySelector(".mc-banner");
+        }""")
+        page.wait_for_function("() => window.originalBanner !== document.querySelector('.mc-banner')")
+        assert draft.evaluate("el => el === window.originalDraft && el === document.activeElement")
+        assert draft.evaluate("el => [el.selectionStart, el.selectionEnd]") == [2, 6]
+        expect(draft).to_have_value("Keep this draft")
+    finally:
+        context.close()
+        fx.send_mode = None
+
+
 def cell_send_owner(browser, origin, fx):
     """An owner sends; the composer shows sending, then the receipt, then the reply."""
     fx.send_mode = "slow"
@@ -1985,6 +2007,7 @@ CELLS = [
     ("tablet: chat first, drawer on request, lanes by pane width", cell_tablet_chat_first),
     ("keyboard: arrow keys move, Enter selects, focus stays on the selection", cell_keyboard),
     ("light theme uses the light tokens", cell_light),
+    ("send: live textarea survives a tick", cell_live_textarea),
     ("send: an owner sees sending, the receipt, then the reply", cell_send_owner),
     ("send: a refusal is rendered", cell_send_refused),
     ("send: an unavailable receipt is unknown", cell_send_lookup_denied),
@@ -2029,6 +2052,8 @@ MUTANTS = [
     ("reconnect-reuses-old-receipts", "reconnect: a submitted decision looks up its original request", "main.ts",
      "    this.pendingCommands.clear();\n    this.pendingByRequestId.clear();\n    this.store.executorDecisions.clear();",
      "    this.pendingCommands.clear();"),
+    ("replace-composer-on-tick", "send: live textarea survives a tick", "conversations.ts",
+     '    keepContainer(main, `convo-main:${selKey}`);', ''),
     ('legacy-auto-fallback', 'text: legacy reads require a click on the exact row', 'conversations.ts', '      line.append(" ", btn);', '      line.append(" ", btn);\n      if (st?.error === "unsupported") queueMicrotask(retry);'),
     ('legacy-retry-denied', 'text: legacy reads require a click on the exact row', 'projection.ts', '    if (msg.type === "error") item.code = msg.code;', '    if (msg.type === "error") item.code = "unsupported";'),
     ('legacy-wrong-reply', 'text: legacy reads require a click on the exact row', 'projection.ts', 'item.reply = msg.replies.find((reply) => reply.message_id === messageId && reply.seq === seq);', 'item.reply = msg.replies.length ? { ...msg.replies[0], seq } : undefined;'),

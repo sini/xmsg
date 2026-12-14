@@ -272,6 +272,7 @@ export class ConversationsView {
   private drawerClosedFor: string | null = null;
   private drawerOpenFor: string | null = null;
   /** Unsent composer text per conversation, kept across the once-a-second re-render. */
+  private composer?: { key: string; agent: Agent; callbacks: ConversationCallbacks };
   private readonly drafts = new Map<string, string>();
 
   render(store: RosterStore, cb: ConversationCallbacks): HTMLElement {
@@ -317,6 +318,7 @@ export class ConversationsView {
       main.dataset.timelineFor = JSON.stringify(["all"]);
     }
     const selKey = main.dataset.timelineFor;
+    keepContainer(main, `convo-main:${selKey}`);
     const hasDetail = Boolean(agent || thread);
     const tablet = window.matchMedia(DRAWER_QUERY).matches;
     const drawerOpen = hasDetail && (tablet ? this.drawerOpenFor === selKey : this.drawerClosedFor !== selKey);
@@ -396,7 +398,10 @@ export class ConversationsView {
   private renderComposer(agent: Agent, allRows: ChannelMessageRow[], cb: ConversationCallbacks, text: string): HTMLElement {
     const key = `${agent.node}\u0000${agent.id}`;
     const state = cb.sendState?.(agent);
-    const form = el("form", "mc-composer");
+    const activity = agent.entry.activity ?? agent.entry.descriptor.activity;
+    const identity = JSON.stringify([key, activity?.state_epoch, activity?.incarnation]);
+    this.composer = { key: identity, agent, callbacks: cb };
+    const form = keepContainer(el("form", "mc-composer"), identity);
     form.dataset.composer = "send";
     const label = el("label", "mc-composer-label", text);
     const input = el("textarea", "mc-composer-input");
@@ -404,25 +409,32 @@ export class ConversationsView {
     input.required = true;
     input.dataset.executorField = "send-text";
     input.id = "mc-composer-text";
+    input.dataset.keep = "draft";
     label.htmlFor = input.id;
     input.value = this.drafts.get(key) ?? "";
-    const send = el("button", "mc-btn", state?.stage === "sending" ? "Sending…" : "Send");
+    const send = keepContainer(el("button", "mc-btn", state?.stage === "sending" ? "Sending…" : "Send"), "send");
     send.type = "submit";
     send.dataset.action = "Send message";
-    const blocked = () => state?.stage === "sending" ||
-      (state?.stage === "unknown" && input.value.trim() === state.text);
-    send.disabled = blocked();
+    const blocked = (current: SendView | undefined, value: string) => current?.stage === "sending" ||
+      (current?.stage === "unknown" && value.trim() === current.text);
+    send.disabled = blocked(state, input.value);
     input.addEventListener("input", () => {
       this.drafts.set(key, input.value);
-      send.disabled = blocked();
+      const current = this.composer;
+      const button = input.form?.querySelector<HTMLButtonElement>("button[type=submit]");
+      if (current?.key === identity && button) {
+        button.disabled = blocked(current.callbacks.sendState?.(current.agent), input.value);
+      }
     });
     input.addEventListener("keydown", (event) => submitComposerOnEnter(event, send));
     form.addEventListener("submit", (event) => {
       event.preventDefault();
+      const current = this.composer;
       const text = input.value.trim();
-      if (!text || blocked()) return;
+      if (!form.isConnected || current?.key !== identity || !text || blocked(current.callbacks.sendState?.(current.agent), text)) return;
       this.drafts.delete(key);
-      cb.onSend?.(agent, text);
+      input.value = "";
+      current.callbacks.onSend?.(current.agent, text);
     });
     form.append(label, input, send);
     if (state) {
