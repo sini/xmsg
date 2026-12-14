@@ -112,9 +112,12 @@ class MissionControlClient {
   private paneInFlight: number | null = null;
   private readonly pendingCommands = new Map<
     number,
-    { key: string; requestId: string; choice: "approve" | "deny"; phase: "prepare" | "commit" | "lookup";
-      target: { node: string; sessionId: string; generation: number; approvalRef: string; toolLabel: string; expiresAt: number;
-        action: NonNullable<ExecutorSessionRow["attention"]["pending_approval"]>["action"]; binding: ExecutorSessionRow["binding"] } }
+    { key: string; requestId: string; choice: "approve" | "deny" } & (
+      | { phase: "prepare"; target: { node: string; sessionId: string; generation: number; approvalRef: string;
+        toolLabel: string; expiresAt: number; action: NonNullable<ExecutorSessionRow["attention"]["pending_approval"]>["action"];
+        binding: ExecutorSessionRow["binding"] } }
+      | { phase: "commit" | "lookup" }
+    )
   >();
   /** Browser sends by conversation, and the frames and requests that belong to them. */
   private readonly sends = new Map<string, SendView & {
@@ -1562,7 +1565,7 @@ class MissionControlClient {
             const view = this.store.executors.get(target.node);
             const row = view?.sessions.find((item) => item.session_id === target.sessionId && item.generation === target.generation);
             const approval = row?.attention.pending_approval;
-            const mismatch = msg.request_id !== pending.requestId || p.verb !== "decide" || p.node !== target.node ||
+            const mismatch = p.verb !== "decide" || p.node !== target.node ||
               p.selector.kind !== "execution" || p.selector.session_id !== target.sessionId ||
               p.selector.generation !== target.generation || param("approval_ref") !== target.approvalRef ||
               param("decision") !== pending.choice || param("tool_label") !== target.toolLabel ||
