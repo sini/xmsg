@@ -393,7 +393,32 @@ pub(super) async fn capture(
         expected,
         audience: crate::observe_export::Audience::Owner,
     };
-    let result = client.harness_transcript(&node, &query).await;
+    let result = client
+        .harness_transcript(&node, &query, || {
+            let state = issuer.authority.locked().map_err(|_| Error::Unavailable)?;
+            let (current, expected) =
+                authorize_read(&state, record, &node, &session, &client, &registration).map_err(
+                    |code| match code {
+                        Code::StaleCursor => Error::StaleCursor,
+                        _ => Error::Denied,
+                    },
+                )?;
+            if remaining(lease_at, &current).is_zero() {
+                return Err(Error::Denied);
+            }
+            let same_source = hub
+                .harness_source(&node, &session, query.live_before.is_some())
+                .is_some_and(|(candidate, current_route, current_registration)| {
+                    Arc::ptr_eq(&client, &candidate)
+                        && route == current_route
+                        && registration == current_registration
+                });
+            if !same_source || expected != query.expected {
+                return Err(Error::StaleCursor);
+            }
+            Ok(())
+        })
+        .await;
     let mut page = match result {
         Ok(page) => page,
         Err(error) => {
@@ -494,7 +519,30 @@ pub(super) async fn capture_public(
         expected: None,
         audience: crate::observe_export::Audience::Public,
     };
-    let result = client.harness_transcript(&node, &query).await;
+    let result = client
+        .harness_transcript(&node, &query, || {
+            let state = issuer.authority.locked().map_err(|_| Error::Unavailable)?;
+            let current = state
+                .community_record(&record.record_id)
+                .map_err(|_| Error::Denied)?;
+            if state.node_masked(&node)
+                || current.policy_generation != record.policy_generation
+                || remaining(lease_at, &current).is_zero()
+                || !issuer
+                    .authority
+                    .community_capabilities(&current)
+                    .contains(&super::authority::CommunityCapability::PublicTranscripts)
+                || !hub
+                    .public_harness_transcript_client(&node, &session)
+                    .is_some_and(|(candidate, current_route)| {
+                        Arc::ptr_eq(&client, &candidate) && route == current_route
+                    })
+            {
+                return Err(Error::Denied);
+            }
+            Ok(())
+        })
+        .await;
     let mut page = match result {
         Ok(page) => page,
         Err(error) => {

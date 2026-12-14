@@ -93,6 +93,8 @@ pub enum Error {
     ApprovalSettingRenamed(&'static str, &'static str),
     #[error("observation exporter unavailable")]
     Unavailable,
+    #[error("authenticated read connection interrupted")]
+    ReadInterrupted,
     #[error("observation endpoint not found/unsupported or misconfigured")]
     EndpointNotFound,
     #[error("harness transcript cursor must be reset")]
@@ -113,6 +115,47 @@ pub enum Error {
     Malformed,
     #[error("observation exporter rate limited")]
     RateLimited(u64),
+}
+
+pub(crate) async fn retry_read_once<T, F>(
+    mut read: impl FnMut() -> F,
+    before_retry: impl FnOnce() -> Result<(), Error>,
+) -> Result<T, Error>
+where
+    F: std::future::Future<Output = Result<T, Error>>,
+{
+    match read().await {
+        Err(Error::ReadInterrupted) => {
+            let mut backoff =
+                crate::backoff::Backoff::new(Duration::from_millis(200), Duration::from_secs(1));
+            tokio::time::sleep(backoff.delay()).await;
+            before_retry()?;
+            read().await
+        }
+        result => result,
+    }
+}
+
+fn interrupted_read(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if error.downcast_ref::<hyper::Error>().is_some_and(|error| {
+            error.is_closed() || error.is_incomplete_message() || error.is_canceled()
+        }) || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            )
+        }) {
+            return true;
+        }
+        match error.source() {
+            Some(source) => error = source,
+            None => return false,
+        }
+    }
 }
 
 pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, Error> {
@@ -1209,6 +1252,15 @@ impl Client {
         &self,
         node: &str,
         query: &crate::harness_transcript::Query,
+        before_retry: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<crate::transcript::Page, Error> {
+        retry_read_once(|| self.harness_transcript_once(node, query), before_retry).await
+    }
+
+    async fn harness_transcript_once(
+        &self,
+        node: &str,
+        query: &crate::harness_transcript::Query,
     ) -> Result<crate::transcript::Page, Error> {
         let index = self
             .sources
@@ -1515,7 +1567,9 @@ impl Client {
         let direct_snapshot =
             source.relay.is_none() && path.starts_with("/fed/v2/observe/snapshot?");
         let text_batch = path == "/fed/v2/observe/texts";
-        let versioned_harness = path == "/fed/v2/observe/harness-transcript"
+        let harness = path == "/fed/v2/observe/harness-transcript";
+        let resumable_read = harness || text_batch;
+        let versioned_harness = harness
             && body.as_ref().is_some_and(|body| {
                 serde_json::from_slice::<crate::harness_transcript::Query>(body)
                     .is_ok_and(|query| query.newest_first)
@@ -1610,10 +1664,13 @@ impl Client {
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|_| Error::Configuration)?;
             let read_response = async move {
-                let response = sender
-                    .send_request(request)
-                    .await
-                    .map_err(|_| Error::Unavailable)?;
+                let response = sender.send_request(request).await.map_err(|error| {
+                    if resumable_read && interrupted_read(&error) {
+                        Error::ReadInterrupted
+                    } else {
+                        Error::Unavailable
+                    }
+                })?;
                 if direct_snapshot && response.status() == hyper::StatusCode::OK {
                     let supported = response
                         .headers()
@@ -1689,7 +1746,13 @@ impl Client {
                     .collect()
                     .await
                     .map(|body| body.to_bytes().to_vec())
-                    .map_err(|_| Error::Malformed)
+                    .map_err(|error| {
+                        if resumable_read && interrupted_read(error.as_ref()) {
+                            Error::ReadInterrupted
+                        } else {
+                            Error::Malformed
+                        }
+                    })
             };
             if effect.is_some() {
                 // Drop the connection inline and keep TLS shutdown writes out of the witness.

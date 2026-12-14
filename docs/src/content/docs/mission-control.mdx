@@ -686,7 +686,10 @@ path metadata and Codex-injected environment and instruction blocks.
 Secrets embedded in message or tool text remain visible to authorized
 readers. Each page is authorized and audited on both sides. The browser
 clears the page on close, selection changes, and disconnect. The collector
-keeps no transcript content in its store or replay history.
+keeps no transcript content in its store or replay history. If the source
+connection drops during a read, the collector can retry the same page once
+after checking the current grant and source again. If the source no longer
+recognizes that cursor, load the latest page to start again.
 
 A page holds at most 64 events and 32 KiB of encoded source data. Each
 continuation is single-use. The paging window expires within 60 seconds of

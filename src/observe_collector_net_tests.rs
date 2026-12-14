@@ -19,6 +19,7 @@ pub(crate) struct Fixture {
     pub(crate) hold: Arc<AtomicBool>,
     pub(crate) ledger: Arc<Mutex<Vec<String>>>,
     closed: Arc<AtomicUsize>,
+    cut_response: Arc<AtomicBool>,
     empty_requests: Arc<AtomicUsize>,
     pub(crate) starts: Arc<Mutex<Vec<tokio::time::Instant>>>,
     pub(crate) pre_start_delay_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -96,6 +97,8 @@ impl Fixture {
         let hold = Arc::new(AtomicBool::new(false));
         let ledger = Arc::new(Mutex::new(Vec::new()));
         let closed = Arc::new(AtomicUsize::new(0));
+        let cut_response = Arc::new(AtomicBool::new(false));
+        let should_cut = cut_response.clone();
         let empty_requests = Arc::new(AtomicUsize::new(0));
         let empty = empty_requests.clone();
         let starts = Arc::new(Mutex::new(Vec::new()));
@@ -113,6 +116,7 @@ impl Fixture {
                 let starts = request_starts.clone();
                 let delay_ms = delay_ms.clone();
                 let request_notify = request_notify.clone();
+                let should_cut = should_cut.clone();
                 let empty = empty.clone();
                 let (reply, hold, ledger, closed) = (
                     responses.clone(),
@@ -179,6 +183,9 @@ impl Fixture {
                         return;
                     }
                     let _ = tls.write_all(&response).await;
+                    if should_cut.swap(false, Ordering::SeqCst) {
+                        return;
+                    }
                     let mut byte = [0];
                     let _ = tls.read(&mut byte).await;
                     closed.fetch_add(1, Ordering::SeqCst);
@@ -202,6 +209,7 @@ impl Fixture {
             hold,
             ledger,
             closed,
+            cut_response,
             empty_requests,
             starts,
             pre_start_delay_ms,
@@ -2169,13 +2177,16 @@ async fn harness_tail_negotiates_legacy_only_on_first_page() {
         expected: None,
         audience: crate::observe_export::Audience::Owner,
     };
-    let page = client.harness_transcript(&node, &query).await.unwrap();
+    let page = client
+        .harness_transcript(&node, &query, || Ok(()))
+        .await
+        .unwrap();
     assert!(!page.newest_first);
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 2);
 
     fixture.set_response("403 Forbidden", "", b"");
     assert!(matches!(
-        client.harness_transcript(&node, &query).await,
+        client.harness_transcript(&node, &query, || Ok(())).await,
         Err(Error::Denied)
     ));
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 3);
@@ -2184,7 +2195,7 @@ async fn harness_tail_negotiates_legacy_only_on_first_page() {
     query.page = 2;
     query.cursor = Some("c".repeat(32));
     assert!(matches!(
-        client.harness_transcript(&node, &query).await,
+        client.harness_transcript(&node, &query, || Ok(())).await,
         Err(Error::LegacyHarnessTranscript)
     ));
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 4);
@@ -2226,4 +2237,68 @@ async fn text_read_waits_for_a_held_slot_without_sending_twice() {
     drop(permit);
     assert_eq!(read.await.unwrap().items.len(), 1);
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn harness_page_recovers_the_same_cursor_after_a_partial_response() {
+    let fixture = Fixture::new().await;
+    let config = fixture.load().unwrap();
+    let node = &config.sources[0].node;
+    let client = Client::new(&config).unwrap();
+    let query = crate::harness_transcript::Query {
+        session: "33333333-3333-4333-8333-333333333333".into(),
+        scope: "b".repeat(32),
+        cursor: Some("c".repeat(32)),
+        page: 2,
+        newest_first: false,
+        live_before: None,
+        expected: None,
+        audience: crate::observe_export::Audience::Owner,
+    };
+    let page = br#"{"events":[],"ignored_records":0,"oversized_records":0,"malformed_records":0,"earlier_window_omitted":false,"incomplete_tail":false}"#;
+    let truncated = response_bytes("200 OK", "", page);
+    let cut_then = |reply| {
+        fixture.set_raw_responses(vec![truncated[..truncated.len() - 5].to_vec(), reply]);
+        fixture.cut_response.store(true, Ordering::SeqCst);
+    };
+    cut_then(response_bytes("200 OK", "", page));
+    let response = client.harness_transcript(node, &query, || Ok(())).await;
+    assert!(
+        response.is_ok(),
+        "interrupted page should recover: {response:?}"
+    );
+    {
+        let ledger = fixture.ledger.lock().unwrap();
+        assert_eq!(ledger.len(), 2);
+        assert_eq!(ledger[0], ledger[1], "retry changed the request");
+    }
+
+    cut_then(response_bytes("409 Conflict", "", b""));
+    assert!(matches!(
+        client.harness_transcript(node, &query, || Ok(())).await,
+        Err(Error::StaleCursor)
+    ));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 4);
+
+    cut_then(response_bytes("200 OK", "", page));
+    assert!(matches!(
+        client
+            .harness_transcript(node, &query, || Err(Error::Denied))
+            .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(
+        fixture.requests.load(Ordering::SeqCst),
+        5,
+        "revoked while retrying"
+    );
+
+    fixture.set_response("403 Forbidden", "", b"");
+    assert!(matches!(
+        client
+            .harness_transcript(node, &query, || panic!("retries after denial"))
+            .await,
+        Err(Error::Denied)
+    ));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 6);
 }
