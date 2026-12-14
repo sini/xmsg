@@ -8,6 +8,7 @@ import { legacyTranscriptNotice } from "../../mc-roster/src/harness-pages.ts";
 import { Component, Fragment, h } from "preact";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/chat-text.ts";
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
 import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
@@ -583,7 +584,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
                 : it.kind === "outgoing"
                   ? <li key={it.key} data-item={it.key} data-outgoing-send={it.send.stage} data-lane="xmsg" class="mc-msg mc-outgoing">
                       <strong>{it.alias ? `You · ${it.alias}` : "You · Mission Control"}</strong>
-                      <p class="mc-text">{it.send.text}</p>
+                      <p class="mc-text"><MessageText text={it.send.text} /></p>
                       <p role="status">{sendBusy(it.send.stage) ? "Sending"
                         : it.send.stage === "sent" ? "Sent"
                         : it.send.stage === "unknown" ? "Outcome unknown"
@@ -598,6 +599,12 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
 
 function missionControlSender(row: ChannelMessageRow): boolean {
   return row.reply_id === undefined && /^(?:svc:)?mission-control@/.test(row.from ?? "");
+}
+
+function MessageText({ text }: { text: string }) {
+  return <>{messageTextParts(text).map((part) => part.href
+    ? <a href={part.href} target="_blank" rel="noopener noreferrer">{part.text}</a>
+    : part.text)}</>;
 }
 
 function MessageRow({ scope, row, text, names, serverNow, onWant }: {
@@ -627,7 +634,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
         <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
       </div>
       {text.kind === "text"
-        ? <p class="mc-text" data-text={row.key}>{text.text}{text.recipientCopy ? <em class="mc-muted"> (recipient copy)</em> : null}{text.truncated ? <em class="mc-muted"> (truncated at the text limit)</em> : null}</p>
+        ? <p class="mc-text" data-text={row.key}><MessageText text={text.text} />{text.recipientCopy ? <em class="mc-muted"> (recipient copy)</em> : null}{text.truncated ? <em class="mc-muted"> (truncated at the text limit)</em> : null}</p>
         : text.kind === "deferred" || text.kind === "unsupported" ? <>
           {text.kind === "unsupported" ? <span class="mc-muted">This node does not support batched text. </span> : null}
           <button type="button" onClick={() => onWant(text.job)}>Load text</button>
@@ -682,8 +689,7 @@ interface ComposerProps {
 
 /**
  * The draft: uncontrolled, and never re-rendered for its conversation, so no update rewrites what is
- * being typed. Enter inserts a newline and the button sends, as in the current client. The send
- * controls and outcome re-render on their own (SendBar).
+ * being typed. The send controls and outcome re-render on their own (SendBar).
  */
 class Composer extends Component<ComposerProps> {
   private box: HTMLTextAreaElement | null = null;
@@ -706,6 +712,7 @@ class Composer extends Component<ComposerProps> {
         <textarea id="mc-draft" data-draft rows={2} placeholder={`Message to ${name}`} defaultValue={place.draft}
           ref={(el) => { this.box = el as HTMLTextAreaElement | null; }}
           onFocus={(e) => (e.currentTarget as HTMLTextAreaElement).closest("form")?.scrollIntoView({ block: "nearest" })}
+          onKeyDown={(event) => submitComposerOnEnter(event, event.currentTarget.form?.querySelector<HTMLButtonElement>("[data-send]") ?? null)}
           onInput={(e) => { place.draft = (e.currentTarget as HTMLTextAreaElement).value; onPlace(); }} />
         <SendBar client={client} conv={conv} place={place} box={() => this.box} />
       </form>
@@ -789,7 +796,7 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
       ) : null}
       {!state && sameUnknownDraft ? <p role="status">The outcome of the previous send for this draft is unknown.</p> : null}
       {blocked !== null && !busy ? <p class="mc-muted mc-note" data-send-blocked={blocked}>{CANNOT_SEND[blocked]}</p> : null}
-      <p class="mc-muted mc-note">Drafts stay in this tab and are never stored. Enter adds a new line; Send sends.</p>
+      <p class="mc-muted mc-note">Drafts stay in this tab and are never stored. Enter sends. Shift+Enter adds a new line.</p>
     </div>
   );
 }

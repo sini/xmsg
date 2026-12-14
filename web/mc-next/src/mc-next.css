@@ -92,6 +92,7 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
 .mc-time { margin-left: auto; }
 .mc-tag { font-size: 0.75rem; border: 1px solid var(--line); border-radius: 4px; padding: 0 0.3rem; }
 .mc-text { margin: 0.3rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.mc-text a { color: inherit; text-decoration: underline; }
 .mc-section { margin: 0.8rem 0 0.3rem; padding-top: 0.4rem; border-top: 1px solid var(--line); font-size: 0.8rem; color: var(--muted); }
 .mc-section-history { border-top: 0; font-style: italic; }
 .mc-msg[data-scope="history"] { background: transparent; border-style: dashed; }

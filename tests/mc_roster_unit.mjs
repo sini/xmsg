@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey, bodyTextKey, selectReceiptBody } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 import { formatPendingAction } from "../web/mc-roster/src/status.ts";
+import { sourceForSinkCheck } from "../web/mc-roster/sink-check.mjs";
 import { ConversationsView, textFailure } from "../web/mc-roster/src/conversations.ts";
 
 import { rowText } from "../web/mc-next/src/model.ts";
@@ -43,7 +44,7 @@ test("WR-2 static banned-sink check on web/mc-roster/src", () => {
   ];
   for (const f of fs.readdirSync(srcDir)) {
     if (!f.endsWith(".ts")) continue;
-    const text = fs.readFileSync(path.join(srcDir, f), "utf8");
+    const text = sourceForSinkCheck(f, fs.readFileSync(path.join(srcDir, f), "utf8"));
     for (const pat of banned) {
       assert.equal(pat.test(text), false, `banned sink ${pat} found in ${f}`);
     }

@@ -138,6 +138,7 @@ class Fixture:
         self.seq = 100
         self.cond = threading.Condition()
         # Browser send: None offers no `send`; "admit" and "refuse" answer a commit that way.
+        self.body_overrides = {}
         self.send_mode = None
         self.viewer = False
         # False: the hello withholds `transcript` and `message_body`, as for a grant without them.
@@ -183,7 +184,7 @@ class Fixture:
             self.rate_limit_once.discard(mid)
             ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"], "code": code, "fatal": False}))
         elif msg["type"] == "message_body":
-            text = body_text(mid)
+            text = self.body_overrides.get(mid, body_text(mid))
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "message_body", "re": msg["id"], "node": msg["node"], "message_id": mid,
                 "body": {"created_at": NOW - 600, "text": text, "truncated": False} if text else None}))
@@ -220,7 +221,7 @@ class Fixture:
                 out["code"] = "rate_limited" if mid in self.rate_limit_once else self.text_errors[mid]
                 self.rate_limit_once.discard(mid)
             elif seq is None:
-                text = body_text(mid)
+                text = self.body_overrides.get(mid, body_text(mid))
                 out["body"] = {"created_at": NOW - 600, "text": text, "truncated": False} if text else None
             else:
                 out["reply"] = ({"seq": 1, "message_id": "m-fed", "created_at": NOW - 420, "replier_session_id": "build-session",
@@ -947,17 +948,24 @@ def cell_send_owner(browser, origin, fx):
         replies_before = page.locator(".mc-bubble .mc-kind").count()
         composer = page.locator("form[data-composer='send']")
         expect(composer).to_contain_text("Message to this conversation")
-        page.get_by_label("Message to this conversation").fill("Status of the conversations preview?")
+        draft = page.get_by_label("Message to this conversation")
+        draft.fill("Status of the conversations preview?")
+        draft.press("Shift+Enter")
+        expect(draft).to_have_value("Status of the conversations preview?\n")
+        before = len(fx.frames)
+        for ime in ({"isComposing": True}, {"keyCode": 229}):
+            draft.dispatch_event("keydown", {"key": "Enter", "bubbles": True, **ime})
         page.evaluate("""() => {
             document.body.dataset.sawUnknown = "false";
             new MutationObserver(() => {
                 if (document.querySelector('[data-send-state="unknown"]')) document.body.dataset.sawUnknown = "true";
             }).observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ["data-send-state"]});
         }""")
-        before = len(fx.frames)
-        page.locator("[data-action='Send message']").click()
+        assert not any(f.get("verb") == "send" for f in fx.frames[before:]), "IME Enter sent the draft"
+        draft.press("Enter")
         status = composer.locator("[data-send-state]")
         expect(status).to_have_attribute("data-send-state", "sending")
+        draft.press("Enter")
         expect(status).to_have_attribute("data-send-state", "admitted", timeout=4000)
         expect(status).to_have_attribute("data-message-id", "m-mc")
         assert page.locator("body").get_attribute("data-saw-unknown") == "false"
@@ -1053,6 +1061,30 @@ def wait_for(pred, ms=5000, what="condition"):
             return
         time.sleep(0.05)
     raise AssertionError(f"timed out waiting for {what}")
+
+
+def cell_message_links(browser, origin, fx):
+    url = "https://example.test/path?q=one"
+    message = f"See {url}. javascript:alert(1) data:text/plain,(https://inert.test) <img src=x onerror=alert(1)>"
+    fx.body_overrides["m-docs"] = message
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
+    try:
+        context.route(url, lambda route: route.fulfill(body="Synthetic link target"))
+        body = page.locator(".mc-bubble[data-message='msg:m-docs:'] .mc-body")
+        expect(body).to_have_text(message)
+        expect(body.locator("img")).to_have_count(0)
+        expect(body.locator("a")).to_have_count(1)
+        link = body.get_by_role("link", name=url)
+        expect(link).to_have_attribute("href", url)
+        expect(link).to_have_attribute("target", "_blank")
+        expect(link).to_have_attribute("rel", "noopener noreferrer")
+        with page.expect_popup() as popup:
+            link.click()
+        expect(popup.value.get_by_text("Synthetic link target")).to_be_visible()
+        assert popup.value.evaluate("window.opener === null")
+    finally:
+        context.close()
+        fx.body_overrides.pop("m-docs", None)
 
 
 def cell_text_owner(browser, origin, fx):
@@ -1742,6 +1774,7 @@ CELLS = [
     ("send: an unavailable receipt is unknown", cell_send_lookup_denied),
     ("send: a viewer gets no composer", cell_send_viewer),
     ("send: no server capability, or not a conversation, keeps it read-only", cell_send_not_offered),
+    ("text: safe message links", cell_message_links),
     ("text: an owner sees a send's text and a reply's text without a click", cell_text_owner),
     ("text: a send's text comes from the recording node", cell_text_sender_node),
     ("text: at most three reads in flight, newest on screen first", cell_text_concurrency),

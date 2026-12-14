@@ -319,7 +319,8 @@ In this first version you can:
   node; the sender’s node does not keep message text; its node did not answer or refused the read;
   not found or denied for
   this sign-in; and this sign-in's grant does not allow the read. A conversation
-  whose messages all lack text says so once, with the reason.
+  whose messages all lack text says so once, with the reason. HTTP and HTTPS links in xmsg
+  messages open in a new tab. Other message content appears as plain text.
 - **Read the session timeline.** <Status id="mc.session-timeline" />. The preview opens at the newest entries in one
   timeline. Labels distinguish xmsg messages from read-only harness transcript entries. Dated
   entries interleave by their recorded timestamps, with consistent ordering for ties. Transcript
@@ -369,7 +370,7 @@ Mission Control has no `mission_control.send`, or your sign-in has no send grant
 **Sending isn't available on this Mission Control** and keeps your draft. Like the current view, the
 preview sends only to Claude sessions.
 
-- **Enter adds a new line; Send sends**, as in the current view.
+- **Send** or **Enter** sends the message. **Shift+Enter** adds a new line. Enter confirms text composition without sending.
 - **What the status line says.** **Sending** until the server's receipt arrives. **Sent** with the
   message id once the receipt admits it. **Refused** with the server's code, such as `target_changed`.
   A committed send stays **Sending** during reconnect and receipt lookup. The original request ID
@@ -908,7 +909,8 @@ must both allow the read. [Configure remote pane access](/operations/fleet-obser
 
 With `mission_control.send` set ([configure it](/operations/fleet-observer/#planned-browser-send)),
 the Conversations view shows **Message to this conversation** under the timeline of a selected Claude
-session. Type the text and select **Send**. The composer shows **Sending…**, then the
+session. Type the text and select **Send** or press **Enter**. Press **Shift+Enter** for a new
+line. The composer shows **Sending…**, then the
 collector's receipt, then **replied** when the conversation's reply arrives on the exchange stream.
 
 - **Who can send.** An owner, and a record whose grant includes `send` for the target: a scoped
