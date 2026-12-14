@@ -1372,6 +1372,7 @@ def cell_control_recovery(browser, origin, fx, mode):
         window.WebSocket = class extends WebSocket {
             constructor(...args) {
                 super(...args);
+                window.controlSocket ??= this;
                 this.addEventListener("close", event => window.controlCloseCodes.push(event.code));
             }
         };
@@ -1399,6 +1400,7 @@ def cell_control_recovery(browser, origin, fx, mode):
                 conn.shutdown(2)
                 page.wait_for_function("() => window.controlCloseCodes[0] === 1006")
             elif mode == "silent":
+                page.evaluate("() => { window.controlSocket.close = () => {}; }")
                 page.clock.fast_forward(46_000)
             page.clock.run_for(2_000)
         expect(page.locator(".mc-bubble").first).to_be_attached()
@@ -2053,7 +2055,7 @@ MUTANTS = [
     ("control-terminal-clean-close", "control recovery clean", "main.ts",
      "    this.scheduleBackoff();\n  }\n\n  private stopForReauth", "    if (code !== 1000) this.scheduleBackoff();\n  }\n\n  private stopForReauth"),
     ("control-no-liveness", "control recovery silent", "socket-retry.ts",
-     'socket.close(4000, "heartbeat timeout")', 'void socket'),
+     'timeout("heartbeat timeout")', 'void socket'),
     ("reconnect-extends-receipt-budget", "reconnect: pending answers and decisions stop auto-checking at the original deadline", "main.ts",
      "const REQUEST_OUTCOME_BUDGET_MS = 120_000;", "const REQUEST_OUTCOME_BUDGET_MS = 3_600_000;"),
     ("reconnect-reuses-old-receipts", "reconnect: a submitted decision looks up its original request", "main.ts",

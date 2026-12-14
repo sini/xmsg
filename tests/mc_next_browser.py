@@ -3721,6 +3721,7 @@ def cell_control_recovery(run, mode):
         window.WebSocket = class extends WebSocket {
             constructor(...args) {
                 super(...args);
+                window.controlSocket ??= this;
                 this.addEventListener("close", event => window.controlCloseCodes.push(event.code));
             }
         };
@@ -3748,6 +3749,7 @@ def cell_control_recovery(run, mode):
                 conn.shutdown(2)
                 page.wait_for_function("() => window.controlCloseCodes[0] === 1006")
             elif mode == "silent":
+                page.evaluate("() => { window.controlSocket.close = () => {}; }")
                 page.clock.fast_forward(46_000)
             page.clock.run_for(2_000)
         expect(page.locator("[data-stream] [data-item]").first).to_be_attached()
@@ -4562,9 +4564,9 @@ MUTANTS = [
 
     ("control-terminal-clean-close", "control-recovery-clean", "client.ts",
      "      } else {\n        if (hadAdmission) this.reconnectSoon();",
-     "      } else if (ev.code !== 1000) {\n        if (hadAdmission) this.reconnectSoon();"),
+     "      } else if (code !== 1000) {\n        if (hadAdmission) this.reconnectSoon();"),
     ("control-no-liveness", "control-recovery-silent", "../../mc-roster/src/socket-retry.ts",
-     'socket.close(4000, "heartbeat timeout")', 'void socket'),
+     'timeout("heartbeat timeout")', 'void socket'),
     ("mobile-keep-unproven-outgoing", "mobile-unproven-outgoing", "client.ts",
  "private hideUnprovenReads(): void {\n    this.clearSends();", "private hideUnprovenReads(): void {"),
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
