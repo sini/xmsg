@@ -1832,7 +1832,10 @@ pub fn sweep_agy_subagent_queues(
         let sub_queue_id = format!("{}/{}", sub.parent, sub.agent_id);
         let child_part = sub.name.as_deref().unwrap_or(&sub.agent_id);
         let header = format!("to={}/{} agent_id={}", sub.parent, child_part, sub.agent_id);
-        for message in crate::storage::take_queued(conn, &sub_queue_id, now)
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        for message in crate::storage::move_queued(&tx, &sub_queue_id, now)
             .map_err(|e| AppError::Internal(e.to_string()))?
         {
             let body_with_header = format!("{header}\n{}", message.body);
@@ -1849,9 +1852,14 @@ pub fn sweep_agy_subagent_queues(
                 ),
                 delivered_at: None,
             };
-            crate::storage::insert_agy_message(conn, &agy_msg)
-                .map_err(|e| AppError::Internal(e.to_string()))?;
+            if !crate::storage::insert_agy_message(&tx, &agy_msg)
+                .map_err(|e| AppError::Internal(e.to_string()))?
+            {
+                crate::storage::unmove_queued(&tx, &message.id)
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+            }
         }
+        tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
     }
     Ok(())
 }

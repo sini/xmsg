@@ -357,7 +357,8 @@ pub(crate) const SCHEMA_N: &str = r#"
             expires_at INTEGER NOT NULL,
             from_name TEXT NOT NULL,
             body TEXT NOT NULL,
-            delivered_at INTEGER
+            delivered_at INTEGER,
+            moved_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_instance_queue_instance ON instance_queue(instance_id, delivered_at);
 
@@ -550,6 +551,14 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         )?;
         if !has_reclaim_hash {
             conn.execute_batch("ALTER TABLE instance_seen ADD COLUMN reclaim_hash TEXT")?;
+        }
+        let has_moved_at: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('instance_queue') WHERE name = 'moved_at'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_moved_at {
+            conn.execute_batch("ALTER TABLE instance_queue ADD COLUMN moved_at INTEGER")?;
         }
         for (col, ddl) in [
             ("rollout_dev", "INTEGER NOT NULL DEFAULT 0"),
@@ -2283,7 +2292,7 @@ pub fn drop_handed_over(
         crate::observe_effects::transfer_after(&tx, id, observed);
     }
     tx.execute(
-        "DELETE FROM instance_seen WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM instance_queue WHERE instance_id = ?1 AND delivered_at IS NULL)",
+        "DELETE FROM instance_seen WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM instance_queue WHERE instance_id = ?1 AND delivered_at IS NULL AND moved_at IS NULL)",
         params![instance_id],
     )?;
     let remaining = queued_for(&tx, instance_id, now)?.len();
@@ -2370,7 +2379,7 @@ pub fn settle_handoff(conn: &Connection, id: &str, holder: &str) -> Result<()> {
 /// The unexpired, undelivered messages queued for `instance_id`, oldest first.
 pub fn queued_for(conn: &Connection, instance_id: &str, now: i64) -> Result<Vec<QueuedMessage>> {
     let mut stmt = conn.prepare(
-        "SELECT id, instance_id, created_at, expires_at, from_name, body FROM instance_queue WHERE instance_id = ?1 AND delivered_at IS NULL AND expires_at > ?2 ORDER BY created_at ASC, id ASC",
+        "SELECT id, instance_id, created_at, expires_at, from_name, body FROM instance_queue WHERE instance_id = ?1 AND delivered_at IS NULL AND moved_at IS NULL AND expires_at > ?2 ORDER BY created_at ASC, id ASC",
     )?;
     let msgs = stmt
         .query_map(params![instance_id, now], |row| {
@@ -2409,10 +2418,35 @@ pub fn untake_queued(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Marks unexpired, unmoved messages queued for `instance_id` as moved to another custody table
+/// without marking them delivered (`delivered_at` stays `NULL`).
+pub(crate) fn move_queued(
+    conn: &Connection,
+    instance_id: &str,
+    now: i64,
+) -> Result<Vec<QueuedMessage>> {
+    let msgs = queued_for(conn, instance_id, now)?;
+    for m in &msgs {
+        conn.execute(
+            "UPDATE instance_queue SET moved_at = ?1 WHERE id = ?2",
+            params![now, m.id],
+        )?;
+    }
+    Ok(msgs)
+}
+
+pub(crate) fn unmove_queued(conn: &Connection, id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE instance_queue SET moved_at = NULL WHERE id = ?1",
+        params![id],
+    )?;
+    Ok(())
+}
+
 pub fn purge_instance_queue(conn: &Connection, ttl_secs: u64) -> Result<usize> {
     let now = now_epoch_secs();
     conn.execute(
-        "DELETE FROM instance_queue WHERE expires_at <= ?1 OR (delivered_at IS NOT NULL AND delivered_at < ?2)",
+        "DELETE FROM instance_queue WHERE expires_at <= ?1 OR (delivered_at IS NOT NULL AND delivered_at < ?2) OR (moved_at IS NOT NULL AND moved_at < ?2)",
         params![now, now - ttl_secs as i64],
     )
 }
@@ -2614,7 +2648,7 @@ pub fn seen_instance(
         Err(e) => return Err(e),
     };
     let queued: i64 = conn.query_row(
-        "SELECT (SELECT COUNT(*) FROM instance_queue WHERE instance_id = ?1 AND delivered_at IS NULL AND expires_at > ?2) \
+        "SELECT (SELECT COUNT(*) FROM instance_queue WHERE instance_id = ?1 AND delivered_at IS NULL AND moved_at IS NULL AND expires_at > ?2) \
          + (SELECT COUNT(*) FROM agy_pending_messages WHERE session_id = ?1 AND delivered_at IS NULL AND created_at >= ?2 - ?3) \
          + (SELECT COUNT(*) FROM pi_pending_messages WHERE session_id = ?1 AND delivered_at IS NULL AND created_at >= ?2 - ?3)",
         params![id, now, ttl_secs],
@@ -2640,7 +2674,7 @@ pub fn parked_instances(
     let mut stmt = conn.prepare(
         "SELECT id, harness, last_live, reclaim_hash IS NOT NULL, (last_live + ?2 > ?1) \
          FROM instance_seen s WHERE (last_live + ?2 > ?1 \
-         OR EXISTS (SELECT 1 FROM instance_queue q WHERE q.instance_id = s.id AND q.delivered_at IS NULL AND q.expires_at > ?1) \
+         OR EXISTS (SELECT 1 FROM instance_queue q WHERE q.instance_id = s.id AND q.delivered_at IS NULL AND q.moved_at IS NULL AND q.expires_at > ?1) \
          OR EXISTS (SELECT 1 FROM agy_pending_messages a WHERE a.session_id = s.id AND a.delivered_at IS NULL AND a.created_at >= ?1 - ?2) \
          OR EXISTS (SELECT 1 FROM pi_pending_messages p WHERE p.session_id = s.id AND p.delivered_at IS NULL AND p.created_at >= ?1 - ?2)) \
          ORDER BY id",
@@ -2680,7 +2714,7 @@ pub fn parked_instances(
 pub fn purge_instance_seen(conn: &Connection, now: i64, ttl_secs: i64) -> Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT id FROM instance_seen WHERE last_live + ?2 <= ?1 \
-         AND NOT EXISTS (SELECT 1 FROM instance_queue q WHERE q.instance_id = instance_seen.id AND q.delivered_at IS NULL AND q.expires_at > ?1) \
+         AND NOT EXISTS (SELECT 1 FROM instance_queue q WHERE q.instance_id = instance_seen.id AND q.delivered_at IS NULL AND q.moved_at IS NULL AND q.expires_at > ?1) \
          AND NOT EXISTS (SELECT 1 FROM agy_pending_messages a WHERE a.session_id = instance_seen.id AND a.delivered_at IS NULL AND a.created_at >= ?1 - ?2) \
          AND NOT EXISTS (SELECT 1 FROM pi_pending_messages p WHERE p.session_id = instance_seen.id AND p.delivered_at IS NULL AND p.created_at >= ?1 - ?2)",
     )?;
@@ -3083,7 +3117,7 @@ pub fn inactive_instances(
     let mut stmt = conn.prepare(
         "SELECT id, harness, last_live, \
          (last_live + ?2 > ?1 \
-          OR EXISTS (SELECT 1 FROM instance_queue q WHERE q.instance_id = s.id AND q.delivered_at IS NULL AND q.expires_at > ?1) \
+          OR EXISTS (SELECT 1 FROM instance_queue q WHERE q.instance_id = s.id AND q.delivered_at IS NULL AND q.moved_at IS NULL AND q.expires_at > ?1) \
           OR EXISTS (SELECT 1 FROM agy_pending_messages a WHERE a.session_id = s.id AND a.delivered_at IS NULL AND a.created_at >= ?1 - ?2)), \
          reclaim_hash IS NOT NULL, \
          (last_live + ?2 > ?1) \
@@ -3245,18 +3279,18 @@ pub fn startup_invalidate_codex(
                 c_rows.collect::<Result<Vec<_>>>()?
             };
             for agent_id in child_ids {
-                let _ = take_codex_subagent_queue_to_parent(
+                take_codex_subagent_queue_to_parent_in(
                     &tx,
                     &id,
                     gen.max(0) as u64,
                     &agent_id,
                     now,
-                );
+                )?;
             }
         }
         tx.execute("DELETE FROM subagents WHERE parent = ?1", params![id])?;
         tx.execute(
-            "DELETE FROM instance_queue WHERE instance_id LIKE ?1 || '/%' AND delivered_at IS NULL",
+            "DELETE FROM instance_queue WHERE instance_id LIKE ?1 || '/%' AND delivered_at IS NULL AND moved_at IS NULL",
             params![id],
         )?;
         if rev != 0 {
@@ -3454,8 +3488,7 @@ fn rebind_codex_root_in(
         rows.collect::<Result<Vec<_>>>()?
     };
     for agent_id in child_ids {
-        let _ =
-            take_codex_subagent_queue_to_parent(tx, &snap.root_id, snap.generation, &agent_id, now);
+        take_codex_subagent_queue_to_parent_in(tx, &snap.root_id, snap.generation, &agent_id, now)?;
     }
     tx.execute(
         "DELETE FROM subagents WHERE parent = ?1",
@@ -3570,8 +3603,7 @@ fn park_codex_root_with_restart(conn: &Connection, root_id: &str, preserve: bool
         rows.collect::<Result<Vec<_>>>()?
     };
     for agent_id in child_ids {
-        let _ =
-            take_codex_subagent_queue_to_parent(&tx, root_id, gen.max(0) as u64, &agent_id, now);
+        take_codex_subagent_queue_to_parent_in(&tx, root_id, gen.max(0) as u64, &agent_id, now)?;
     }
     tx.execute(
         "UPDATE codex_roots SET active = 0, restart_pending = CASE WHEN ?2 THEN restart_pending ELSE 0 END WHERE root_id = ?1",
@@ -3672,8 +3704,9 @@ pub(crate) fn enqueue_codex_root_message_in(
         return Ok(false);
     }
     conn.execute(
-        "INSERT OR REPLACE INTO codex_handoff (message_id, root_id, root_generation, carrier, state, updated_at) \
-         VALUES (?1, ?2, ?3, 'none', 'pending', ?4)",
+        "INSERT INTO codex_handoff (message_id, root_id, root_generation, carrier, state, updated_at) \
+         VALUES (?1, ?2, ?3, 'none', 'pending', ?4) \
+         ON CONFLICT(message_id) DO NOTHING",
         params![msg.id, root_id, root_generation as i64, msg.created_at],
     )?;
     Ok(true)
@@ -3786,6 +3819,7 @@ pub fn reserve_codex_child_hook_batch(
              LEFT JOIN codex_handoff h ON h.message_id = q.id \
              WHERE q.instance_id = ?1 \
                AND q.delivered_at IS NULL \
+               AND q.moved_at IS NULL \
                AND q.expires_at > ?2 \
                AND (h.state IS NULL OR h.state = 'pending') \
              ORDER BY q.created_at ASC, q.id ASC",
@@ -3954,10 +3988,24 @@ pub fn take_codex_subagent_queue_to_parent(
     agent_id: &str,
     now: i64,
 ) -> Result<Vec<PiPendingMessage>> {
+    let tx = conn.unchecked_transaction()?;
+    let moved =
+        take_codex_subagent_queue_to_parent_in(&tx, parent_id, root_generation, agent_id, now)?;
+    tx.commit()?;
+    Ok(moved)
+}
+
+pub(crate) fn take_codex_subagent_queue_to_parent_in(
+    tx: &Connection,
+    parent_id: &str,
+    root_generation: u64,
+    agent_id: &str,
+    now: i64,
+) -> Result<Vec<PiPendingMessage>> {
     let sub_queue_id = format!("{parent_id}/{agent_id}");
     let header = format!("to={parent_id}/{agent_id} agent_id={agent_id}");
-    let mut observed = crate::observe_effects::transfers_for_instance(conn, &sub_queue_id, now);
-    let taken = take_queued(conn, &sub_queue_id, now)?;
+    let mut observed = crate::observe_effects::transfers_for_instance(tx, &sub_queue_id, now);
+    let taken = move_queued(tx, &sub_queue_id, now)?;
     let mut moved = Vec::new();
     for message in taken {
         let before = observed
@@ -3977,12 +4025,12 @@ pub fn take_codex_subagent_queue_to_parent(
             ),
             delivered_at: None,
         };
-        if enqueue_codex_root_message(conn, parent_id, root_generation, &pi_msg)? {
+        if enqueue_codex_root_message_in(tx, parent_id, root_generation, &pi_msg)? {
             moved.push(pi_msg);
         } else {
-            untake_queued(conn, &message.id)?;
+            unmove_queued(tx, &message.id)?;
         }
-        crate::observe_effects::transfer_after(conn, &message.id, before);
+        crate::observe_effects::transfer_after(tx, &message.id, before);
     }
     Ok(moved)
 }
@@ -4319,5 +4367,219 @@ mod queue_tests {
         assert_eq!(utc_rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(utc_rfc3339(951_782_400), "2000-02-29T00:00:00Z");
         assert_eq!(utc_rfc3339(1_791_801_000), "2026-10-12T10:30:00Z");
+    }
+
+    fn seed_codex_root_and_child_msg(
+        c: &Connection,
+        root_id: &str,
+        gen: i64,
+        agent_id: &str,
+        msg_id: &str,
+        now: i64,
+    ) {
+        c.execute(
+            "INSERT INTO codex_roots (root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, rollout_dev, rollout_ino, active, revoked, restart_pending) \
+             VALUES (?1, '/tmp/codex', 123, 'start-1', ?2, 'root', '/tmp', ?3, 1, 1, 1, 0, 1)",
+            params![root_id, gen, now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO subagents (parent, agent_id, name, created_at, last_active) VALUES (?1, ?2, 'child', ?3, ?3)",
+            params![root_id, agent_id, now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO instance_queue (id, instance_id, created_at, expires_at, from_name, body) VALUES (?1, ?2, ?3, ?4, 'sender', 'hello')",
+            params![msg_id, format!("{root_id}/{agent_id}"), now, now + 3600],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn codex_park_rebind_and_startup_preserve_unread_child_messages() {
+        let now = now_epoch_secs();
+        // 1. Park
+        {
+            let c = Connection::open_in_memory().unwrap();
+            init_db(&c).unwrap();
+            seed_codex_root_and_child_msg(&c, "root-park", 1, "a1", "m-park", now);
+            park_codex_root(&c, "root-park").unwrap();
+            let (delivered_at, moved_at): (Option<i64>, Option<i64>) = c
+                .query_row(
+                    "SELECT delivered_at, moved_at FROM instance_queue WHERE id = 'm-park'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(delivered_at, None);
+            assert!(moved_at.is_some());
+            let dest_count: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM pi_pending_messages WHERE id = 'm-park' AND session_id = 'root-park' AND delivered_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dest_count, 1);
+        }
+        // 2. Startup invalidation
+        {
+            let c = Connection::open_in_memory().unwrap();
+            init_db(&c).unwrap();
+            seed_codex_root_and_child_msg(&c, "root-boot", 2, "a2", "m-boot", now);
+            let _ = startup_invalidate_codex(&c, |_, _| false).unwrap();
+            let dest_count: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM pi_pending_messages WHERE id = 'm-boot' AND session_id = 'root-boot' AND delivered_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dest_count, 1);
+        }
+        // 3. Rebind
+        {
+            let c = Connection::open_in_memory().unwrap();
+            init_db(&c).unwrap();
+            seed_codex_root_and_child_msg(&c, "root-rebind", 3, "a3", "m-rebind", now);
+            let snap = crate::codex::CodexRootSnapshot {
+                root_id: "root-rebind".to_owned(),
+                codex_home: std::path::PathBuf::from("/tmp/codex"),
+                owner_pid: 123,
+                owner_starttime: "start-1".to_owned(),
+                generation: 4,
+                label: "root".to_owned(),
+                cwd: Some("/tmp".to_owned()),
+                registered_at: now,
+                rollout_dev: 1,
+                rollout_ino: 2,
+            };
+            assert!(rebind_startup_codex_root(&c, &snap, 3).unwrap());
+            let dest_count: i64 = c
+                .query_row(
+                    "SELECT COUNT(*) FROM pi_pending_messages WHERE id = 'm-rebind' AND session_id = 'root-rebind' AND delivered_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dest_count, 1);
+        }
+    }
+
+    #[test]
+    fn codex_mid_move_db_error_preserves_custody_for_retry() {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        let now = now_epoch_secs();
+        seed_codex_root_and_child_msg(&c, "root-err", 1, "a-err", "m-err", now);
+        c.execute_batch(
+            "CREATE TRIGGER abort_pi_insert BEFORE INSERT ON pi_pending_messages BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+        assert!(park_codex_root(&c, "root-err").is_err());
+        let (delivered_at, moved_at): (Option<i64>, Option<i64>) = c
+            .query_row(
+                "SELECT delivered_at, moved_at FROM instance_queue WHERE id = 'm-err'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((delivered_at, moved_at), (None, None));
+        let subs: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM subagents WHERE parent = 'root-err'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(subs, 1);
+
+        c.execute_batch("DROP TRIGGER abort_pi_insert;").unwrap();
+        park_codex_root(&c, "root-err").unwrap();
+        let dest_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM pi_pending_messages WHERE id = 'm-err' AND session_id = 'root-err'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dest_count, 1);
+    }
+
+    #[test]
+    fn codex_handoff_unknown_and_settled_unchanged_on_reenqueue() {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        let now = now_epoch_secs();
+        for (mid, state) in [("m-unk", "unknown"), ("m-acc", "accepted")] {
+            c.execute(
+                "INSERT INTO codex_handoff (message_id, root_id, root_generation, carrier, state, updated_at) VALUES (?1, 'root-h', 1, 'push', ?2, ?3)",
+                params![mid, state, now],
+            )
+            .unwrap();
+            let msg = PiPendingMessage {
+                id: mid.to_owned(),
+                session_id: "root-h".to_owned(),
+                created_at: now,
+                from_name: "sender".to_owned(),
+                bytes: 5,
+                text: "hello".to_owned(),
+                envelope: "hello".to_owned(),
+                delivered_at: None,
+            };
+            assert!(enqueue_codex_root_message(&c, "root-h", 1, &msg).unwrap());
+            let got: String = c
+                .query_row(
+                    "SELECT state FROM codex_handoff WHERE message_id = ?1",
+                    [mid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(got, state);
+        }
+    }
+
+    #[test]
+    fn claim_and_agy_subagent_sweep_move_custody_atomically() {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        let now = now_epoch_secs();
+        // Claim sweep for pi parent with child message + mid-move failure/retry
+        mark_live(&c, "pi-parent", "pi", now).unwrap();
+        c.execute(
+            "INSERT INTO subagents (parent, agent_id, name, created_at, last_active) VALUES ('pi-parent', 'sub1', 'sub1', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO instance_queue (id, instance_id, created_at, expires_at, from_name, body) VALUES ('m-claim', 'pi-parent/sub1', ?1, ?2, 'sender', 'hi')",
+            params![now, now + 3600],
+        )
+        .unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER abort_claim_insert BEFORE INSERT ON pi_pending_messages BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        assert!(crate::claim::take_queued_for(&c, dir.path(), &[]).is_err());
+        let moved_at: Option<i64> = c
+            .query_row(
+                "SELECT moved_at FROM instance_queue WHERE id = 'm-claim'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved_at, None);
+        c.execute_batch("DROP TRIGGER abort_claim_insert;").unwrap();
+        let _ = crate::claim::take_queued_for(&c, dir.path(), &[]).unwrap();
+        let (delivered_at, moved_at): (Option<i64>, Option<i64>) = c
+            .query_row(
+                "SELECT delivered_at, moved_at FROM instance_queue WHERE id = 'm-claim'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(delivered_at, None);
+        assert!(moved_at.is_some());
     }
 }

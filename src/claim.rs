@@ -692,13 +692,14 @@ pub fn take_queued_for(
                 other => Err(other),
             })
         {
-            let _ = storage::take_codex_subagent_queue_to_parent(
+            storage::take_codex_subagent_queue_to_parent(
                 conn,
                 &sub.parent,
                 codex_gen.max(0) as u64,
                 &sub.agent_id,
                 now,
-            );
+            )
+            .map_err(|e| AppError::Internal(e.to_string()))?;
         } else {
             let is_plugin_or_pi = crate::plugin::session(conn, &sub.parent)
                 .map_err(|e| AppError::Internal(e.to_string()))?
@@ -711,7 +712,10 @@ pub fn take_queued_for(
                             && now < s.last_live + 604_800
                     });
             if is_plugin_or_pi {
-                for message in storage::take_queued(conn, &sub_queue_id, now)
+                let tx = conn
+                    .unchecked_transaction()
+                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                for message in storage::move_queued(&tx, &sub_queue_id, now)
                     .map_err(|e| AppError::Internal(e.to_string()))?
                 {
                     let body_with_header = format!("{header}\n{}", message.body);
@@ -728,13 +732,14 @@ pub fn take_queued_for(
                         ),
                         delivered_at: None,
                     };
-                    if !storage::insert_pi_message(conn, &pi_msg)
+                    if !storage::insert_pi_message(&tx, &pi_msg)
                         .map_err(|e| AppError::Internal(e.to_string()))?
                     {
-                        storage::untake_queued(conn, &message.id)
+                        storage::unmove_queued(&tx, &message.id)
                             .map_err(|e| AppError::Internal(e.to_string()))?;
                     }
                 }
+                tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
             }
         }
     }
