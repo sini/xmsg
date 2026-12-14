@@ -1512,7 +1512,7 @@ class MissionControlClient {
         const msg = decodeServerMessage(
           ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
         );
-        if (msg.type === "tick") progress(this.store.tickIntervalMs);
+        progress(this.store.tickIntervalMs);
         if (this.authorityDropped(msg)) {
           this.dropGrantScoped();
           if (msg.type === "hello") {

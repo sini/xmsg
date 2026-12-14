@@ -687,7 +687,7 @@ export class Client {
       }
       try {
         const msg = decodeServerMessage(ev.data, this.store.maxServerMessageBytes, !this.viewer && this.has("commands"));
-        if (msg.type === "tick") progress(this.store.tickIntervalMs);
+        progress(this.store.tickIntervalMs);
         // Authority first: a lost grant answering an in-flight read is not a row error.
         if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
           if (msg.code === "lease_expired" && this.admitted) {
