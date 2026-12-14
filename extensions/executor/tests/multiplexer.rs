@@ -1971,12 +1971,21 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
         let reply = if starter && lost_receipt.is_none() {
             format!(
                 r#"
+[ "${{XMSG_REPLY_ONLY:-}}" = true ] || exit 10
+tools=$(printf '{{"jsonrpc":"2.0","id":1,"method":"tools/list"}}\n' | '{}' mcp --agent-sock '{}')
+case "$tools" in
+  *'"name":"list"'*|*'"name":"send"'*) exit 11 ;;
+esac
+case "$tools" in
+  *'"name":"reply"'*) ;;
+  *) exit 12 ;;
+esac
 set -- $line
 [ "$1" = xmsg ] && [ "$2" = message ] || exit 9
 printf '{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"reply","arguments":{{"message_id":"%s","text":"synthetic answer","completes":true}}}}}}\n' "$3" |
-  '{}' mcp --reply-only --agent-sock '{}'
+  '{}' mcp --agent-sock '{}'
 "#,
-                daemon_bin.display(), agent_socket.display(),
+                daemon_bin.display(), agent_socket.display(), daemon_bin.display(), agent_socket.display(),
             )
         } else {
             String::new()
@@ -2020,16 +2029,36 @@ done
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(parent.stdin.take().unwrap(), "{}", json!({
+        let mut input = parent.stdin.take().unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":0,"method":"tools/list"})
+        )
+        .unwrap();
+        writeln!(input, "{}", json!({
             "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
                 "name":"spawn","arguments":{
                     "request_id":"dispatch","team_id":"team","brief":"attachable teammate","lead":"self"
                 }
             }
         })).unwrap();
+        drop(input);
         let output = parent.wait_with_output().unwrap();
         assert!(output.status.success(), "{output:?}");
-        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut frames = stdout
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let listing = frames.next().unwrap();
+        let tools = listing["result"]["tools"].as_array().unwrap();
+        for expected in ["send", "list", "spawn"] {
+            assert!(
+                tools.iter().any(|tool| tool["name"] == expected),
+                "{listing}"
+            );
+        }
+        let response = frames.next().unwrap();
         let receipt = &response["result"]["structuredContent"];
         assert_eq!(receipt["status"], "ok", "{receipt}");
         initial_id = Some(receipt["initial_message_id"].as_str().unwrap().to_owned());

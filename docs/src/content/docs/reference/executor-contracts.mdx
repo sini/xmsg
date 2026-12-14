@@ -1109,7 +1109,9 @@ permit or an unconfirmed paste reports `brief_delivery_unknown` without
 another submission. An explicit refusal or exhausted materialization deadline
 reports `brief_delivery_failed`. Both outcomes leave the worker unready.
 
-The reply-only worker can store one text completion through `reply` with
+A handback-bound worker launches with `XMSG_REPLY_ONLY=true`. Its xmsg MCP offers
+`reply` and `replies`. The parent's tools and the tools for legacy launches
+follow their existing configuration. The worker can store one text completion through `reply` with
 `completes: true`. Retrying the same answer returns the same reply ID. Only the
 original parent registration can read it through MCP `replies`. A replacement
 registration cannot answer or read the earlier message. This uses the
