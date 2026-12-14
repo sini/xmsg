@@ -22,6 +22,9 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[path = "enroll_transport.rs"]
+mod transport;
+
 #[path = "enroll_device.rs"]
 mod device;
 pub(crate) use device::ApprovalRequest;
@@ -769,13 +772,12 @@ pub async fn listen_with_config(
     service: Arc<Service>,
     config: Arc<rustls::ServerConfig>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use tower::ServiceExt;
     let acceptor = tokio_rustls::TlsAcceptor::from(config);
     let semaphore = Arc::new(tokio::sync::Semaphore::new(128));
     let counts = Arc::new(Mutex::new(HashMap::<IpAddr, usize>::new()));
     let router = router(service);
     loop {
-        let (socket, address) = listener.accept().await?;
+        let (socket, address) = transport::accept(|| listener.accept()).await?;
         let Ok(permit) = semaphore.clone().try_acquire_owned() else {
             continue;
         };
@@ -813,17 +815,7 @@ pub async fn listen_with_config(
                 ip: address.ip(),
                 certificates,
             };
-            let handler = hyper::service::service_fn(
-                move |mut request: hyper::Request<hyper::body::Incoming>| {
-                    request.extensions_mut().insert(peer.clone());
-                    let router = router.clone();
-                    async move { router.oneshot(request).await }
-                },
-            );
-            let _ =
-                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                    .serve_connection(hyper_util::rt::TokioIo::new(tls), handler)
-                    .await;
+            transport::serve(tls, router, peer).await;
         });
     }
 }

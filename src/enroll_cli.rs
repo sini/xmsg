@@ -92,10 +92,12 @@ async fn response(mut response: reqwest::Response) -> Result<serde_json::Value> 
                 format!("invalid_name: users rule {rule} needs a literal user mapping").into(),
             );
         }
+        if reason == "reenroll_required" {
+            return Err(Error::ReenrollRequired.into());
+        }
         return Err(match reason {
             "unsupported_issuer" => "unsupported_issuer",
             "reauth_required" => "reauth_required",
-            "reenroll_required" => "reenroll_required",
             "superseded" => "superseded",
             "denied" => "denied",
             "name_bound" => "name_bound",
@@ -560,12 +562,24 @@ fn renewal_due(state: &SavedState) -> i64 {
             / 3,
     )
 }
-fn renewal_backoff(current: Duration) -> Duration {
-    current.saturating_mul(2).min(Duration::from_secs(900))
+fn renewal_backoff() -> crate::backoff::Backoff {
+    crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(900))
+}
+
+const RENEWAL_CLOCK_RECHECK: Duration = Duration::from_secs(30);
+
+async fn wait_for_renewal(due: i64, wall_now: impl Fn() -> i64) {
+    loop {
+        let remaining = due.saturating_sub(wall_now());
+        if remaining <= 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(remaining as u64).min(RENEWAL_CLOCK_RECHECK)).await;
+    }
 }
 
 pub async fn auto_renew(directory: PathBuf, reloader: Arc<crate::fed::CredentialReloader>) {
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = renewal_backoff();
     loop {
         let state = private_read(&directory, "enroll.json")
             .ok()
@@ -578,21 +592,27 @@ pub async fn auto_renew(directory: PathBuf, reloader: Arc<crate::fed::Credential
             tokio::time::sleep(Duration::from_secs(900)).await;
             continue;
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let due = renewal_due(&state);
-        tokio::time::sleep(Duration::from_secs(due.saturating_sub(now).max(0) as u64)).await;
+        wait_for_renewal(renewal_due(&state), crate::storage::now_epoch_secs).await;
         match renew_once(&directory, Some(&reloader)).await {
-            Ok(()) => backoff = Duration::from_secs(1),
+            Ok(()) => backoff.reset(),
+            Err(error)
+                if matches!(error.downcast_ref::<Error>(), Some(Error::ReenrollRequired)) =>
+            {
+                tracing::warn!(
+                    class = "enroll_reenroll_required",
+                    "enrollment renewal ended; enroll into a new state directory"
+                );
+                return;
+            }
             Err(_) => {
                 tracing::warn!(
                     class = "enroll_renewal_failed",
                     "enrollment renewal deferred"
                 );
-                tokio::time::sleep(backoff).await;
-                backoff = renewal_backoff(backoff);
+                let delay = backoff.delay();
+                let seconds = delay.as_secs() + u64::from(delay.subsec_nanos() > 0);
+                let retry_at = crate::storage::now_epoch_secs().saturating_add(seconds as i64);
+                wait_for_renewal(retry_at, crate::storage::now_epoch_secs).await;
             }
         }
     }
@@ -601,6 +621,26 @@ pub async fn auto_renew(directory: PathBuf, reloader: Arc<crate::fed::Credential
 #[cfg(test)]
 mod renewal_policy_tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn renewal_rechecks_wall_time_after_simulated_suspend() {
+        use std::{
+            future::Future,
+            sync::atomic::{AtomicI64, Ordering},
+            task::{Context, Waker},
+        };
+
+        let wall = AtomicI64::new(1_000);
+        let wait = wait_for_renewal(1_000 + 16 * 3600, || wall.load(Ordering::Relaxed));
+        tokio::pin!(wait);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(RENEWAL_CLOCK_RECHECK).await;
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        wall.store(1_000 + 24 * 3600, Ordering::Relaxed);
+        tokio::time::advance(RENEWAL_CLOCK_RECHECK).await;
+        assert!(wait.as_mut().poll(&mut cx).is_ready());
+    }
+
     #[test]
     fn default_lifetime_renews_at_sixteen_hours_and_retry_stops_at_fifteen_minutes() {
         let state = SavedState {
@@ -616,14 +656,13 @@ mod renewal_policy_tests {
             16 * 3600,
             "default certificate renewal is not at sixteen hours"
         );
-        let mut delay = Duration::from_secs(1);
+        let mut backoff = renewal_backoff();
         for _ in 0..20 {
-            delay = renewal_backoff(delay);
             assert!(
-                delay <= Duration::from_secs(900),
+                backoff.delay() <= Duration::from_secs(900),
                 "renewal retry exceeded fifteen minutes"
             );
         }
-        assert_eq!(delay, Duration::from_secs(900));
+        assert!(backoff.delay() >= Duration::from_secs(450));
     }
 }

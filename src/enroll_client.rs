@@ -25,6 +25,8 @@ pub enum Error {
     State,
     #[error("private_key_already_exists")]
     KeyExists,
+    #[error("reenroll_required")]
+    ReenrollRequired,
     #[error("invalid_enrollment_response")]
     Response,
 }

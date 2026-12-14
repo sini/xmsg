@@ -554,6 +554,23 @@ async fn protocol_trace_child() {
     assert_eq!(renewed.status(), reqwest::StatusCode::OK);
     let renewed = renewed.json::<Value>().await.unwrap();
     assert_ne!(collected["serial"], renewed["serial"]);
+    let renewed_pem = renewed["cert_chain_pem"].as_str().unwrap();
+    h.clock
+        .0
+        .store(renewed["not_after"].as_i64().unwrap() + 1, Ordering::SeqCst);
+    let after_wake = enroll_client::http_client(&trust, Some((renewed_pem.as_bytes(), &key)))
+        .unwrap()
+        .post(format!("{url}/enroll/v1/renew"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_wake.status(),
+        reqwest::StatusCode::OK,
+        "expired leaf inside grace did not renew"
+    );
+    let after_wake = after_wake.json::<Value>().await.unwrap();
+    assert_ne!(after_wake["serial"], renewed["serial"]);
     let mut secrets = h.idp.secret_values();
     secrets.push(handle.to_string());
     let trace = output.0.lock().unwrap().clone();
