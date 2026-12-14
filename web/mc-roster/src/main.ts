@@ -347,6 +347,12 @@ class MissionControlClient {
           this.requestHistoryPage(this.store.historyCursor);
         }
       },
+      onJumpLatestHistory: () => {
+        if (this.viewer || !this.store.wsOpen || this.store.historyLoading) return;
+        this.store.clearChannel();
+        this.requestHistoryPage();
+        this.renderNow();
+      },
       onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
       onLoadMessageBody: (node, messageId) => this.requestMessageBody(node, messageId),
       onContinueText: (node, messageId, seq, receipt) => {

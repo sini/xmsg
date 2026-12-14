@@ -193,6 +193,24 @@ export interface ChannelGapRow {
 
 export type ChannelRow = ChannelMessageRow | ChannelGapRow;
 
+export type DisplayKey = [at: number, origin: string, stream: string, offset: number, key: string];
+
+export function compareDisplay(a: DisplayKey, b: DisplayKey): number {
+  const text = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
+  return (a[0] === b[0] ? 0 : a[0] < b[0] ? -1 : 1) ||
+    text(a[1], b[1]) || text(a[2], b[2]) || a[3] - b[3] || text(a[4], b[4]);
+}
+
+export function channelDisplayKey(row: ChannelRow): DisplayKey {
+  if (row.rowKind === "gap") return [row.at, row.node, "xmsg", 0, row.key];
+  let earliest: DisplayKey | undefined;
+  for (const stage of row.stages) {
+    const key: DisplayKey = [stage.persisted_at * 1000, stage.node, "xmsg", stage.sequence, row.key];
+    if (!earliest || compareDisplay(key, earliest) < 0) earliest = key;
+  }
+  return earliest ?? [row.first_at * 1000, "", "xmsg", 0, row.key];
+}
+
 export function bodyTextKey(node: string, messageId: string, receipt?: RecipientReceipt): string {
   return receipt ? JSON.stringify([node, messageId, receipt.sender, receipt.recipient, receipt.state_epoch, receipt.incarnation])
     : transcriptKey(node, messageId);
@@ -316,6 +334,8 @@ export class RosterStore {
   executorRejections = new Map<string, string>();
   channelRows: ChannelRow[] = [];
   channelTruncated = false;
+  channelNewerGap = false;
+  channelReadingEarlier = false;
   historyCursor: string | undefined = undefined;
   historyRetainedFrom: number | undefined = undefined;
   historyTruncated = false;
@@ -644,17 +664,14 @@ export class RosterStore {
       case "history_page": {
         this.historyLoading = false;
         this.historyLoaded = true;
+        const older = this.historyCursor !== undefined;
         this.historyCursor = msg.before;
         this.historyRetainedFrom = msg.retained_from;
         this.historyTruncated = msg.truncated;
         for (const item of msg.items) {
-          this.recordChannelExchange(item.node, item.event, item.outgoing);
+          this.recordChannelExchange(item.node, item.event, item.outgoing, true);
         }
-        this.channelRows.sort((a, b) => {
-          const atA = a.rowKind === "message" ? a.first_at : a.at;
-          const atB = b.rowKind === "message" ? b.first_at : b.at;
-          return atA - atB;
-        });
+        this.trimChannel(older);
         return true;
       }
       case "transcript": {
@@ -924,6 +941,8 @@ export class RosterStore {
     this.channelRows = [];
     this.channelByKey.clear();
     this.channelTruncated = false;
+    this.channelNewerGap = false;
+    this.channelReadingEarlier = false;
     this.historyCursor = undefined;
     this.historyRetainedFrom = undefined;
     this.historyTruncated = false;
@@ -931,18 +950,30 @@ export class RosterStore {
     this.historyLoaded = false;
   }
 
-  private pushChannelRow(row: ChannelRow): void {
-    this.channelRows.push(row);
-    if (this.channelRows.length > MAX_CHANNEL_ROWS) {
-      const dropped = this.channelRows.shift();
-      if (dropped && dropped.rowKind === "message") {
-        this.channelByKey.delete(dropped.key);
-      }
-      this.channelTruncated = true;
+  private trimChannel(older = false): void {
+    this.channelRows.sort((a, b) => compareDisplay(channelDisplayKey(a), channelDisplayKey(b)));
+    const excess = this.channelRows.length - MAX_CHANNEL_ROWS;
+    if (excess <= 0) return;
+    const trimNewest = older || this.channelReadingEarlier || this.channelNewerGap;
+    const dropped = this.channelRows.splice(trimNewest ? MAX_CHANNEL_ROWS : 0, excess);
+    for (const row of dropped) {
+      if (row.rowKind === "message") this.channelByKey.delete(row.key);
     }
+    if (trimNewest) this.channelNewerGap = true;
+    else this.channelTruncated = true;
   }
 
-  private recordChannelExchange(nodeName: string, ev: ExportEvent, outgoing?: OutgoingAttribution): void {
+  private addChannelRow(row: ChannelRow, paging = false): void {
+    const tail = this.channelRows.at(-1);
+    if (!paging && this.channelNewerGap && tail && compareDisplay(channelDisplayKey(row), channelDisplayKey(tail)) > 0) {
+      return;
+    }
+    if (row.rowKind === "message") this.channelByKey.set(row.key, row);
+    this.channelRows.push(row);
+    if (!paging && (this.channelRows.length > MAX_CHANNEL_ROWS || this.channelNewerGap)) this.trimChannel();
+  }
+
+  private recordChannelExchange(nodeName: string, ev: ExportEvent, outgoing?: OutgoingAttribution, paging = false): void {
     const at = ev.source_at ?? ev.observed_at;
     let key = ev.message_id ? `msg:${ev.message_id}:${ev.reply_id ?? ""}` : `ev:${nodeName}:${ev.sequence}`;
     const stage: ChannelStage = {
@@ -990,6 +1021,7 @@ export class RosterStore {
       existing.first_at = Math.min(existing.first_at, at);
       existing.latest_at = Math.max(existing.latest_at, at);
       if (ev.available !== "not_recorded") existing.available = ev.available;
+      if (!paging && this.channelNewerGap) this.trimChannel();
       return;
     }
     const row: ChannelMessageRow = {
@@ -1007,12 +1039,11 @@ export class RosterStore {
       latest_at: at,
       available: ev.available,
     };
-    this.channelByKey.set(key, row);
-    this.pushChannelRow(row);
+    this.addChannelRow(row, paging);
   }
 
   private recordChannelGap(nodeName: string, gap: ExportGap, at: number): void {
-    this.pushChannelRow({
+    this.addChannelRow({
       rowKind: "gap",
       key: `gap:${nodeName}:${this.nextGapSeq++}:${gap.reason}`,
       node: nodeName,

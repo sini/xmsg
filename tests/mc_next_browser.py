@@ -249,6 +249,7 @@ class Fixture:
         self.harness_live_claude = False
         self.harness_live_unsupported = False
         self.history_before = None
+        self.history_pages = None
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
         self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
                      BOX: exec_view(BOX, [exec_row("build-session", 3, BUILD)]),
@@ -482,13 +483,18 @@ class Fixture:
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
                            "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": 15000}}))
         elif t == "history":
-            items = history() + self.extra_history + (self.earlier_history if "before" in msg else [])
+            before = msg.get("before")
+            if self.history_pages is not None:
+                items, next_before = self.history_pages[before]
+            else:
+                items = history() + self.extra_history + (self.earlier_history if before else [])
+                next_before = self.history_before if before is None else None
             items = [item for item in items if item["node"] not in self.masked_nodes and
                      (self.visible_nodes is None or item["node"] in self.visible_nodes)]
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000,
                 "truncated": False, "items": items,
-                **({"before": self.history_before} if self.history_before and "before" not in msg else {})}))
+                **({"before": next_before} if next_before else {})}))
         elif t == "message_body":
             mid = msg["message_id"]
             self.body_reads += 1
@@ -3498,6 +3504,58 @@ def cell_merged_follow_untimed_tail(run):
         context.close()
 
 
+def cell_anchored_history_window(run):
+    """At capacity, continue paging to the start while the live tail advances."""
+    def item(n):
+        mid = f"window-{n}"
+        BODIES[mid] = f"History entry {n}"
+        return {"kind": "exchange", "node": WS1, "event": event(
+            n, NOW - 3000 + n, "message_recorded", LEAD, BUILD, mid, "retained_at_capture")}
+    run.fx.history_pages = {
+        None if last == 2600 else str(last): (
+            [item(n) for n in range(last - 199, last + 1)],
+            str(last - 200) if last > 200 else None,
+        )
+        for last in range(2600, 0, -200)
+    }
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        page.get_by_role("button", name="xmsg conversation").click()
+        region = page.locator("[data-stream]")
+        row = lambda n: region.locator(f"[data-item='msg:window-{n}:']")
+        earlier = region.get_by_role("button", name=re.compile(r"^Load (earlier|more)$"))
+        jump = page.get_by_role("button", name="Jump to latest")
+        expect(row(2600)).to_be_attached()
+        for last in range(2400, 0, -200):
+            # Place the a row near the older edge at the viewport top before requesting the prepend.
+            anchor = row(last + 21)
+            anchor.evaluate("""el => {
+                const stream = el.closest('[data-stream]');
+                stream.dispatchEvent(new WheelEvent('wheel', {deltaY: -1}));
+                stream.scrollTop += el.getBoundingClientRect().top - stream.getBoundingClientRect().top;
+            }""")
+            expect(anchor).to_be_in_viewport()
+            expect(earlier, f"request before {last}").to_be_enabled()
+            earlier.evaluate("button => button.click()")
+            expect(row(last - 199)).to_be_attached()
+            expect(anchor).to_be_in_viewport()
+            if last <= 600:
+                run.fx.push(item(3000 - last // 200))
+                expect(jump).to_be_visible()
+                expect(row(3000 - last // 200)).to_have_count(0)
+        expect(earlier).to_have_count(0)
+        expect(row(1)).to_be_attached()
+        expect(row(2000)).to_be_attached()
+        expect(row(2001)).to_have_count(0)
+        jump.click()
+        expect(row(2600)).to_be_in_viewport()
+        expect(jump).to_have_count(0)
+    finally:
+        context.close()
+        for n in range(1, 3001):
+            BODIES.pop(f"window-{n}", None)
+
+
 def cell_mobile_continuity(run):
     """An archive plus conversation stays anchored across network loss and lease rotation."""
     run.fx.harness_tail = True
@@ -3873,6 +3931,7 @@ CELLS = {
     "interrupt-turn-replaced": cell_interrupt_turn_replaced,
     "merged-timeline": cell_merged_timeline,
     "merged-pages": cell_merged_pages,
+    "anchored-history-window": cell_anchored_history_window,
     "mobile-continuity": cell_mobile_continuity,
     "mobile-scope-narrows": cell_mobile_scope_narrows,
     "mobile-mask-snapshot": cell_mobile_mask_snapshot,

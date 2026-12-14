@@ -1515,6 +1515,13 @@ export class Client {
     this.emit("data");
   }
 
+  jumpToLatestHistory(): boolean {
+    if (this.viewer || !this.store.wsOpen || this.store.historyLoading) return false;
+    this.store.clearChannel();
+    this.requestHistory();
+    return true;
+  }
+
   requestHistory(before?: string): void {
     if (this.viewer || !this.store.wsOpen || this.store.historyLoading) return;
     this.store.historyLoading = true;

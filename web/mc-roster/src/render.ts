@@ -193,6 +193,7 @@ export interface RenderCallbacks {
     dismiss: (key: string) => void;
   };
   onLoadHistory?: () => void;
+  onJumpLatestHistory?: () => void;
   onLoadTranscript?: (node: string, messageId: string, after?: number) => void;
   onContinueText?: (node: string, messageId: string, seq?: number) => void;
   onLoadMessageBody?: (node: string, messageId: string) => void;
@@ -1056,6 +1057,14 @@ export class RosterRenderer {
       });
       bar.appendChild(btn);
     }
+    if (store.channelNewerGap && cb.onJumpLatestHistory) {
+      bar.appendChild(el("span", "mc-muted", "Newer exchanges are outside this window."));
+      const btn = el("button", "mc-btn mc-btn-small", "Jump to latest");
+      btn.type = "button";
+      btn.disabled = store.historyLoading || !store.wsOpen;
+      btn.addEventListener("click", () => cb.onJumpLatestHistory?.());
+      bar.appendChild(btn);
+    }
     if (store.historyLoaded && !store.historyCursor && store.historyRetainedFrom !== undefined) {
       const ret = el(
         "span",
@@ -1123,7 +1132,7 @@ export class RosterRenderer {
     );
     notice.setAttribute("data-channel-notice", "cross-node");
     panel.appendChild(notice);
-    if (store.channelTruncated) {
+    if (store.channelTruncated && !store.channelNewerGap) {
       const trunc = el("span", "mc-warn", `showing the last ${MAX_CHANNEL_ROWS}`);
       trunc.setAttribute("data-channel-truncated", "true");
       panel.appendChild(trunc);
