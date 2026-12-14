@@ -10,7 +10,9 @@ use super::protocol::{
 };
 use crate::activity::{reconcile::CollectorActivityReconciler, ActivityStatus};
 use crate::observe_collector_store::{NodeStatus, NodeView, UnavailableKind};
-use crate::observe_export::{EventKind, ExportGap, SnapshotAvailability, MAX_EVENTS};
+use crate::observe_export::{
+    EventKind, ExportGap, RegistrationState, SnapshotAvailability, MAX_EVENTS,
+};
 
 use base64::Engine as _;
 
@@ -955,7 +957,7 @@ pub(super) struct PollSource {
     sequence: i64,
     gaps: Vec<ExportGap>,
     reconciler: CollectorActivityReconciler,
-    inventory: BTreeMap<String, Endpoint>,
+    inventory: BTreeMap<String, (Endpoint, i64)>,
 }
 
 impl PollSource {
@@ -1055,7 +1057,7 @@ impl PollSource {
             if complete {
                 self.inventory.clear();
             } else {
-                for endpoint in self.inventory.values_mut() {
+                for (endpoint, _) in self.inventory.values_mut() {
                     endpoint.activity_stale = Some(true);
                 }
             }
@@ -1069,14 +1071,36 @@ impl PollSource {
                 }
                 self.inventory.insert(
                     descriptor.id.clone(),
-                    Endpoint {
-                        descriptor,
-                        activity: None,
-                        activity_stale: None,
-                    },
+                    (
+                        Endpoint {
+                            descriptor,
+                            activity: None,
+                            activity_stale: None,
+                        },
+                        snapshot.observed_at.min(cached.received_at),
+                    ),
                 );
             }
-            node.endpoints = self.inventory.values().cloned().collect();
+            // Two normal snapshot intervals tolerate one partial inventory without
+            // treating an unconfirmed registration as live indefinitely.
+            const REGISTRATION_FRESH_SECS: i64 = 60;
+            let now = success_at
+                .unwrap_or(cached.received_at)
+                .max(cached.received_at);
+            node.endpoints = self
+                .inventory
+                .values()
+                .map(|(endpoint, seen_at)| {
+                    let mut endpoint = endpoint.clone();
+                    if endpoint.descriptor.state == RegistrationState::Registered
+                        && endpoint.activity_stale == Some(true)
+                        && now.saturating_sub(*seen_at) >= REGISTRATION_FRESH_SECS
+                    {
+                        endpoint.descriptor.state = RegistrationState::Seen;
+                    }
+                    endpoint
+                })
+                .collect();
         }
         let mut deltas = Vec::new();
         for cached in view.events.into_iter().rev() {
@@ -1604,13 +1628,19 @@ mod tests {
     #[test]
     fn partial_inventory_keeps_only_previous_same_scope_rows_stale_until_complete() {
         use crate::observe_collector_store::{CachedSnapshot, Cursor};
+        const A: &str = "00000000-0000-4000-8000-000000000001";
+        const B: &str = "00000000-0000-4000-8000-000000000002";
+        const EPOCH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let view = |scope: &str, at: i64, complete: bool, names: &[&str]| {
             let endpoints: Vec<_> = names
                 .iter()
                 .map(|name| {
                     serde_json::json!({
                         "id":format!("{name}@laptop"),"node":"laptop","kind":"instance",
-                        "harness":"codex","state":"registered"
+                        "harness":"claude","state":"registered",
+                        "activity":{"state":"idle","state_epoch":EPOCH,"incarnation":1,
+                            "revision":at,"changed_at":at,"fresh_at":at}
+
                     })
                 })
                 .collect();
@@ -1630,7 +1660,7 @@ mod tests {
                     snapshot: serde_json::from_value(serde_json::json!({
                         "v":2,"node":"laptop","scope":scope,"observed_at":at,
                         "endpoints":endpoints,"truncated":false,
-                        "activity":{"status":"disabled","complete":false},
+                        "activity":{"status":"enabled","complete":complete},
                         "available":if complete {"available"} else {"partial"},
                     }))
                     .unwrap(),
@@ -1646,41 +1676,70 @@ mod tests {
                 last_activity: None,
             }
         };
-        let rows = |update: Update| {
+        let target = |id| super::super::command_wire::Target {
+            node: "laptop".into(),
+            endpoint: format!("{id}@laptop"),
+            incarnation: 1,
+            state_epoch: EPOCH.into(),
+            selector: None,
+        };
+        let mut source = PollSource::default();
+        let mut update = |at, complete, names: &[&str]| {
+            source.update(view("first", at, complete, names), Some(at), false)
+        };
+        let state = |update: &Update, id| {
             update
                 .node
                 .endpoints
-                .into_iter()
-                .map(|ep| (ep.descriptor.id, ep.activity_stale.unwrap_or(false)))
-                .collect::<BTreeMap<_, _>>()
+                .iter()
+                .find(|ep| ep.descriptor.id == format!("{id}@laptop"))
+                .map(|ep| ep.descriptor.state)
         };
-        let mut source = PollSource::default();
-        let first = rows(source.update(view("first", 1000, true, &["a", "b"]), Some(1000), false));
+        let send =
+            |update: &Update, id| super::super::send::resolve(Some(&update.node), &target(id));
+
+        let current = update(1000, true, &[A, B]);
+        assert_eq!(state(&current, A), Some(RegistrationState::Registered));
+        assert!(send(&current, A).is_ok());
+
+        let partial = update(1030, false, &[B]);
+        assert_eq!(state(&partial, A), Some(RegistrationState::Registered));
+        assert_eq!(send(&partial, A), Err("denied"));
+        assert!(send(&partial, B).is_ok());
+
+        let still_recent = update(1059, false, &[]);
+        assert_eq!(state(&still_recent, A), Some(RegistrationState::Registered));
+        assert_eq!(send(&still_recent, A), Err("denied"));
+        let expired = update(1060, false, &[]);
         assert_eq!(
-            first,
-            BTreeMap::from([("a@laptop".into(), false), ("b@laptop".into(), false)])
+            state(&expired, A),
+            Some(RegistrationState::Seen),
+            "partial polls did not enumerate A and cannot refresh its registration"
         );
-        let partial =
-            rows(source.update(view("first", 1001, false, &["b", "c"]), Some(1001), false));
+        assert_eq!(send(&expired, A), Err("denied"));
         assert_eq!(
-            partial,
-            BTreeMap::from([
-                ("a@laptop".into(), true),
-                ("b@laptop".into(), false),
-                ("c@laptop".into(), false)
-            ])
+            state(&expired, B),
+            Some(RegistrationState::Registered),
+            "the prior partial poll positively enumerated B and refreshed its registration"
         );
-        let recovered = rows(source.update(
-            view("first", 1002, true, &["a", "b", "c"]),
-            Some(1002),
-            false,
-        ));
-        assert_eq!(recovered.get("a@laptop"), Some(&false));
-        let removed =
-            rows(source.update(view("first", 1003, true, &["b", "c"]), Some(1003), false));
-        assert!(!removed.contains_key("a@laptop"));
-        let narrowed =
-            rows(source.update(view("narrowed", 1004, false, &["c"]), Some(1004), false));
-        assert_eq!(narrowed, BTreeMap::from([("c@laptop".into(), false)]));
+        assert_eq!(send(&expired, B), Err("denied"));
+
+        let recovered = update(1061, false, &[A, B]);
+        assert_eq!(state(&recovered, A), Some(RegistrationState::Registered));
+        assert!(send(&recovered, A).is_ok());
+        let removed = update(1062, true, &[B]);
+        assert_eq!(
+            state(&removed, A),
+            None,
+            "complete inventory removes A immediately"
+        );
+        assert_eq!(send(&removed, A), Err("denied"));
+
+        let narrowed = source.update(view("narrowed", 1063, false, &[]), Some(1063), false);
+        assert_eq!(
+            state(&narrowed, B),
+            None,
+            "scope change clears the old inventory"
+        );
     }
 }

@@ -37,14 +37,21 @@ export function nodeIsStale(store: RosterStore, node: NodeView): boolean {
   return node.status === "stale" || store.isNodeUnreachable(node.node);
 }
 
+export function endpointIsLive(entry: EndpointEntry, node: NodeView, nodeStale: boolean): boolean {
+  return entry.descriptor.state === "registered" && node.status === "healthy" && !nodeStale;
+}
+
 export const STALE_WORKING_SECS = 30 * 60;
 
 export function endpointStatus(entry: EndpointEntry, node: NodeView, nodeStale: boolean, nowSecs?: number): StatusReading {
   const act = entry.activity;
   const verifiedAt = act ? act.fresh_at * 1000 : undefined;
   if (entry.descriptor.state === "released") return { status: "offline", label: "ended", verifiedAt, detail: "session ended" };
-  if (nodeStale || entry.activity_stale) {
-    return { status: "offline", label: "stale", verifiedAt, detail: nodeStale ? `${node.node} stopped reporting` : "activity report aged out" };
+  if (nodeStale) {
+    return { status: "offline", label: "stale", verifiedAt, detail: `${node.node} stopped reporting` };
+  }
+  if (entry.activity_stale) {
+    return { status: "unknown", label: endpointIsLive(entry, node, nodeStale) ? "activity stale" : "registration unconfirmed", verifiedAt, detail: "activity report aged out" };
   }
   if (entry.descriptor.kind === "service") return { status: "unknown", label: "service", detail: "services do not report activity" };
   if (!act) {

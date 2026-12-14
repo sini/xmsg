@@ -53,9 +53,6 @@ export function listConversations(store: RosterStore): Conversation[] {
   });
 }
 
-/** A session with a reading this recent (seconds, server time) counts as recently active. */
-export const RECENT_SECS = 3600;
-
 /** The latest server time (seconds) anything reported this session: activity, registration or a message. */
 export function lastActivity(store: RosterStore, c: Conversation): number {
   let at = Math.max(c.entry.activity?.changed_at ?? 0, c.entry.descriptor.activity?.changed_at ?? 0,
@@ -66,17 +63,6 @@ export function lastActivity(store: RosterStore, c: Conversation): number {
   return at;
 }
 
-/**
- * Active: running, a live registration, or recently active. Ended, lost, stale and unreachable
- * sessions (all read "offline") are not, however recent.
- */
-export function isActive(c: Conversation, lastAt: number, nowSecs: number): boolean {
-  const s = c.status.status;
-  if (s === "offline") return false;
-  return s === "running" || s === "background" || s === "needs_human" ||
-    c.entry.descriptor.state === "registered" || nowSecs - lastAt <= RECENT_SECS;
-}
-
 /** True when an attention item names this session (any kind): it stays in view. */
 export function hasAttention(store: RosterStore, c: { node: string; id: string }): boolean {
   for (const a of store.attention.values()) if (a.node === c.node && a.endpoint === c.id) return true;
@@ -84,16 +70,15 @@ export function hasAttention(store: RosterStore, c: { node: string; id: string }
 }
 
 /**
- * The picker's two groups: active (and any `pinned` session) first, then everything else. Each is
- * ordered by most recent activity.
+ * Group by registration, then order each group by most recent activity.
  */
-export function pickerGroups(store: RosterStore, conversations: Conversation[], pinned: Set<string>, nowSecs: number):
+export function pickerGroups(store: RosterStore, conversations: Conversation[]):
   { active: Conversation[]; inactive: Conversation[] } {
   const last = new Map(conversations.map((c) => [c.key, lastActivity(store, c)]));
   const byRecent = (a: Conversation, b: Conversation) => last.get(b.key)! - last.get(a.key)! || a.name.localeCompare(b.name);
   const active: Conversation[] = [];
   const inactive: Conversation[] = [];
-  for (const c of conversations) (pinned.has(c.key) || isActive(c, last.get(c.key)!, nowSecs) ? active : inactive).push(c);
+  for (const c of conversations) (c.live ? active : inactive).push(c);
   return { active: active.sort(byRecent), inactive: inactive.sort(byRecent) };
 }
 

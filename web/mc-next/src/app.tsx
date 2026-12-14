@@ -162,9 +162,9 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
     .sort((a, b) => a[1].localeCompare(b[1]));
   const shown = conversations.filter((c) => host === "" || hostGroup(c.node).key === host);
   const serverNowMs = client.store.nowServerMs(Date.now());
-  const { active, inactive } = pickerGroups(client.store, shown, pinned, serverNowMs / 1000);
+  const { active, inactive } = pickerGroups(client.store, shown);
   // The open session stays in view under a folded line.
-  const loose = showInactive ? undefined : inactive.find((c) => c.key === selected);
+  const loose = showInactive ? [] : inactive.filter((c) => c.key === selected || pinned.has(c.key));
   const row = (c: Conversation, off: boolean) => (
     <SessionRow key={c.key} client={client} c={c} waiting={waiting} atAddress={atAddress} selected={selected} inactive={off} serverNowMs={serverNowMs} />
   );
@@ -218,7 +218,7 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
         </button>
       ) : null}
       {showInactive ? <ul class="mc-sessions" data-inactive-sessions>{inactive.map((c) => row(c, true))}</ul> : null}
-      {loose ? <ul class="mc-sessions" data-inactive-sessions>{row(loose, true)}</ul> : null}
+      {loose.length ? <ul class="mc-sessions" data-inactive-sessions>{loose.map((c) => row(c, true))}</ul> : null}
     </nav>
   );
 }

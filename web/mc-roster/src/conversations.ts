@@ -10,7 +10,7 @@ import type { EndpointEntry, RecipientReceipt } from "./protocol.ts";
 import type { RouteSelection } from "./route.ts";
 import { hostGroup } from "./tree.ts";
 import {
-  describeStatus, endpointStatus, formatWhen, nodeIsStale, STATUS_RANK, type StatusReading,
+  describeStatus, endpointIsLive, endpointStatus, formatWhen, nodeIsStale, STATUS_RANK, type StatusReading,
 } from "./status.ts";
 
 /** Must match the drawer breakpoint in mc-roster.css. */
@@ -40,6 +40,7 @@ export interface Agent {
   host: string;
   entry: EndpointEntry;
   status: StatusReading;
+  live: boolean;
 }
 
 export interface Thread {
@@ -92,6 +93,7 @@ export function listAgents(store: RosterStore): Agent[] {
       agents.push({
         node: node.node, id: d.id, label, harness: d.harness, host: hostGroup(node.node).label, entry,
         name: label ?? `${d.harness} session ${shortId(d.id)}`,
+        live: endpointIsLive(entry, node, stale),
         status: endpointStatus(entry, node, stale, store.nowServerMs(Date.now()) / 1000),
       });
     }
@@ -107,10 +109,8 @@ export function showUnavailable(): boolean {
   return sessionStorage.getItem(SHOW_UNAVAILABLE) === "1";
 }
 
-const ACTIVE = new Set(["needs_human", "running", "background", "idle"]);
-
 /**
- * Only active sessions are listed by default: a live registration with a current activity reading.
+ * Live registrations are listed by default, including sessions whose activity is unavailable.
  * The rest (ended, lost, stale, unreachable, never reporting, or historical) go behind one line. One
  * that holds a request, needs attention or is selected is never hidden. Active sessions list those
  * that need a person first, then by most recent activity.
@@ -122,8 +122,7 @@ export function splitUnavailable(store: RosterStore, agents: readonly Agent[], s
       (r.attention.state === "awaiting_approval" || r.attention.blocked)));
   const shown: Agent[] = [];
   const hidden: Agent[] = [];
-  const active = (a: Agent) => a.entry.descriptor.state === "registered" && ACTIVE.has(a.status.status);
-  for (const a of agents) (!active(a) && !held(a) ? hidden : shown).push(a);
+  for (const a of agents) (!a.live && !held(a) ? hidden : shown).push(a);
   shown.sort((a, b) => Number(b.status.status === "needs_human") - Number(a.status.status === "needs_human") ||
     (b.status.verifiedAt ?? 0) - (a.status.verifiedAt ?? 0));
   return { shown, hidden };

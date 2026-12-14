@@ -2063,7 +2063,7 @@ MUTANTS = [
     ("unavailable-shown", "unavailable: hidden by default and counted", "conversations.ts",
      "  return sessionStorage.getItem(SHOW_UNAVAILABLE) === \"1\";", "  return sessionStorage.getItem(SHOW_UNAVAILABLE) !== \"0\";"),
     ("held-hidden", "unavailable: one with a pending request stays visible", "conversations.ts",
-     "(!active(a) && !held(a) ? hidden : shown)", "(!active(a) ? hidden : shown)"),
+     "(!a.live && !held(a) ? hidden : shown)", "(!a.live ? hidden : shown)"),
     ("no-active-sort", "unavailable: active sessions first, most recent activity first", "conversations.ts",
      "  shown.sort(", "  void ("),
     ("fold-ignores-host", "unavailable: the host filter narrows both groups", "workspace.ts",

@@ -1654,8 +1654,8 @@ def cell_picker_attention(run):
                          "detail": {"delivery": "delayed"}}]
     context, page = run.page()
     try:
-        expect(page.locator(f"[data-active-sessions] .mc-session[data-session='{conv_key(LAP, TRAVEL)}']")).to_be_visible()
-        expect(page.locator("[data-inactive-toggle]")).to_have_text("1 inactive (show)")
+        expect(page.locator(f"[data-inactive-sessions] .mc-session[data-session='{conv_key(LAP, TRAVEL)}']")).to_be_visible()
+        expect(page.locator("[data-inactive-toggle]")).to_have_text("2 inactive (show)")
     finally:
         context.close()
 
@@ -4670,15 +4670,15 @@ MUTANTS = [
      "  else if (rows.length === 0) state =", "  else if (withText === 0) state ="),
     # the picker, the empty and fold states, the transcript
     ("everything-active", "picker-active-first", "model.ts",
-     '  if (s === "offline") return false;\n', '  return true;\n'),
+     '(c.live ? active : inactive)', '(true ? active : inactive)'),
     ("picker-by-name", "picker-active-first", "model.ts",
      "last.get(b.key)! - last.get(a.key)! || a.name.localeCompare(b.name)", "a.name.localeCompare(b.name)"),
     ("attention-not-pinned", "picker-attention", "app.tsx",
      ", ...all.filter((c) => hasAttention(store, c)).map((c) => c.key)]", "]"),
     ("inactive-ignores-host", "picker-host-filter", "app.tsx",
-     "  const { active, inactive } = pickerGroups(client.store, shown, pinned, serverNowMs / 1000);",
-     "  const { active } = pickerGroups(client.store, shown, pinned, serverNowMs / 1000);\n"
-     "  const { inactive } = pickerGroups(client.store, conversations, pinned, serverNowMs / 1000);"),
+     "  const { active, inactive } = pickerGroups(client.store, shown);",
+     "  const { active } = pickerGroups(client.store, shown);\n"
+     "  const { inactive } = pickerGroups(client.store, conversations);"),
     ('empty-stays-on-xmsg', 'empty-opens-transcript', 'app.tsx', 'const showHarness = filter !== "xmsg"', 'const showHarness = filter === "transcript"'),
     ('transcript-unlabelled', 'transcript-readonly', 'app.tsx', '"Harness transcript · read-only"', '"Transcript"'),
     ("reason-behind-click", "fold-reason-inline", "app.tsx",

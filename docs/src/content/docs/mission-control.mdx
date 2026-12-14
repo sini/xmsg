@@ -103,11 +103,11 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
   label shows its harness and a short ID, marked "label unavailable from this node". Below the agents,
   **Conversations** lists threads by their participants' names. The filter matches names, harnesses
   and hosts.
-- **Active sessions first.** By default the list shows only active sessions: a live registration
-  with a current reading of working, waiting on background work, idle or needing a person. Those that
-  need a person come first, then the rest by most recent activity. Every other session (ended, lost
-  contact, stale or unreachable, never reporting activity, or a past registration) waits behind one
-  line that counts them, for example **2 unavailable (show)**. Select it to list them in place; select
+- **Live sessions first.** A current registration on a reachable host stays in the list when the
+  session is idle, waiting on background work, or has no fresh activity reading. Sessions that
+  need a person come first, then the rest by most recent activity. Ended sessions, past
+  registrations, and hosts that stopped reporting wait behind one line that counts them,
+  for example **2 unavailable (show)**. Select it to list them in place; select
   it again to hide them. The choice lasts for the browser tab. A session that still holds a request,
   needs attention or is selected always stays in the main list.
 - **Steady while you read.** The page refreshes every second, but an agent row is redrawn only when
@@ -276,13 +276,14 @@ is off, `/next/` answers 404 like any unknown path. It uses the same sign-in, an
 
 In this first version you can:
 
-- **Find the sessions that matter.** The list on the left shows active sessions first: running ones,
-  ones with a live registration, and ones active in the last hour. The most recently active come first.
+- **Find the sessions that matter.** The list on the left shows current registrations on reachable
+  hosts first. A stale activity reading or lack of recent messages leaves a live session in the list.
+  The most recently active come first.
   Each shows a status dot with a tooltip and accessible label naming the state and when it was last
   verified: green for running or awaiting background work, amber for needs you, muted grey for reported
   idle, a dashed grey ring for unknown or no activity reported, and a hollow ring for offline. A **?**
-  button in the picker header toggles a four-line key. Ended sessions, and
-  sessions on a host Mission Control lost contact with, wait behind one line such as "12 inactive
+  button in the picker header toggles a status key. Ended sessions, unconfirmed
+  registrations, and sessions on a host Mission Control lost contact with wait behind one line such as "12 inactive
   (show)", ordered the same way. That line stays open or closed for the rest of the tab, and starts
   closed in a new tab. A session with a request or an attention item always stays in view. The host
   filter applies to both groups, and each count is what the filter shows.
