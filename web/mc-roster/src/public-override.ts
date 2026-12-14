@@ -56,7 +56,13 @@ export class PublicOverridePanel {
   private committing = false;
   private receipt: string | null = null;
 
-  constructor(private readonly csrf: string, private readonly redraw: () => void) {}
+  private readonly csrf: string;
+  private readonly redraw: () => void;
+
+  constructor(csrf: string, redraw: () => void) {
+    this.csrf = csrf;
+    this.redraw = redraw;
+  }
 
   select(target: Target | null): void {
     if (this.target?.node === target?.node && this.target?.session_id === target?.session_id &&

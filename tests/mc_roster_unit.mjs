@@ -1944,3 +1944,369 @@ test("temporary executor subscription refusals back off and stop at four retries
     globalThis.window = saved;
   }
 });
+
+function installClientGlobals(sockets) {
+  const saved = {
+    window: Object.getOwnPropertyDescriptor(globalThis, "window"),
+    document: Object.getOwnPropertyDescriptor(globalThis, "document"),
+    WebSocket: Object.getOwnPropertyDescriptor(globalThis, "WebSocket"),
+    location: Object.getOwnPropertyDescriptor(globalThis, "location"),
+    history: Object.getOwnPropertyDescriptor(globalThis, "history"),
+    HTMLElement: Object.getOwnPropertyDescriptor(globalThis, "HTMLElement"),
+    sessionStorage: Object.getOwnPropertyDescriptor(globalThis, "sessionStorage"),
+  };
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    readyState = 1;
+    sent = [];
+    handlers = new Map();
+    constructor(url) {
+      this.url = url;
+      sockets.push(this);
+    }
+    addEventListener(type, fn) {
+      const list = this.handlers.get(type) ?? [];
+      list.push(fn);
+      this.handlers.set(type, list);
+    }
+    dispatch(type, ev = {}) {
+      for (const fn of this.handlers.get(type) ?? []) fn(ev);
+    }
+    onopen() { this.dispatch("open"); }
+    onmessage(ev) { this.dispatch("message", ev); }
+    send(raw) { this.sent.push(JSON.parse(raw)); }
+    close() { this.readyState = 3; this.dispatch("close", { code: 1006, reason: "" }); }
+  }
+  const activeTimeouts = new Set();
+  const activeIntervals = new Set();
+  const fakeWindow = {
+    setTimeout: (fn, ms, ...a) => {
+      const h = globalThis.setTimeout(fn, ms, ...a);
+      activeTimeouts.add(h);
+      return h;
+    },
+    clearTimeout: (h) => {
+      activeTimeouts.delete(h);
+      return globalThis.clearTimeout(h);
+    },
+    setInterval: (fn, ms, ...a) => {
+      const h = globalThis.setInterval(fn, ms, ...a);
+      activeIntervals.add(h);
+      return h;
+    },
+    clearInterval: (h) => {
+      activeIntervals.delete(h);
+      return globalThis.clearInterval(h);
+    },
+    addEventListener: () => {},
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    location: { protocol: "http:", host: "127.0.0.1:8080", pathname: "/", search: "", hash: "" },
+  };
+  const fakeEl = () => ({
+    dataset: {},
+    style: {},
+    children: [],
+    childNodes: [],
+    className: "",
+    textContent: "",
+    setAttribute: () => {},
+    removeAttribute: () => {},
+    appendChild: () => {},
+    append: () => {},
+    replaceChildren: () => {},
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    remove: () => {},
+  });
+  const fakeDoc = {
+    visibilityState: "visible",
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    addEventListener: () => {},
+    createElement: fakeEl,
+    createDocumentFragment: fakeEl,
+    createTextNode: () => ({}),
+    getSelection: () => null,
+  };
+  Object.defineProperty(globalThis, "window", { value: fakeWindow, configurable: true });
+  Object.defineProperty(globalThis, "document", { value: fakeDoc, configurable: true });
+  Object.defineProperty(globalThis, "WebSocket", { value: FakeWebSocket, configurable: true });
+  Object.defineProperty(globalThis, "location", { value: fakeWindow.location, configurable: true });
+  Object.defineProperty(globalThis, "history", { value: { replaceState: () => {}, pushState: () => {} }, configurable: true });
+  Object.defineProperty(globalThis, "HTMLElement", { value: class {}, configurable: true });
+  Object.defineProperty(globalThis, "sessionStorage", { value: { getItem: () => null, setItem: () => {}, removeItem: () => {} }, configurable: true });
+  return () => {
+    for (const h of activeTimeouts) globalThis.clearTimeout(h);
+    for (const h of activeIntervals) globalThis.clearInterval(h);
+    for (const [k, d] of Object.entries(saved)) {
+      if (d) Object.defineProperty(globalThis, k, d);
+      else delete globalThis[k];
+    }
+  };
+}
+
+const TEST_EP = "11111111-1111-4111-8111-111111111111@n1";
+const READ_SCOPE = {
+  epoch: "epoch-stream-1",
+  sources: [{ node: "n1", origin: "n1", via_hub: null }],
+  witnesses: [{ endpoint: TEST_EP, state_epoch: "epoch-1", incarnation: 1 }],
+  observe: [{ kind: "fleet" }],
+  body: [],
+  reply: [],
+};
+
+function validHello(re = 1, server_at = 1_000) {
+  return {
+    v: 1,
+    type: "hello",
+    re,
+    protocol: 1,
+    capabilities: ["observe", "send", "commands", "read_continuity"],
+    connection: "live",
+    actor: { principal: "p_1", display: "owner", class: "browser", read_scope: READ_SCOPE },
+    lease_expires_at: 9_999_999,
+    server_at,
+    limits: {
+      max_client_message_bytes: 16_384,
+      max_server_message_bytes: 262_144,
+      max_json_depth: 16,
+      subscriptions_per_connection: 16,
+      tick_interval_ms: 15_000,
+    },
+  };
+}
+
+function sendableNodeSnapshot(sub = "fleet", node = "n1", endpoint = TEST_EP) {
+  return {
+    v: 1,
+    type: "snapshot",
+    sub,
+    part: 0,
+    final: true,
+    stream_epoch: "epoch-stream-1",
+    cursor: "c1",
+    server_at: 1_000,
+    truncated: false,
+    nodes: [{
+      node,
+      status: "healthy",
+      delivery: "live",
+      history_hidden: false,
+      endpoints: [{
+        descriptor: { id: endpoint, node, kind: "instance", harness: "codex", state: "seen" },
+        activity: { state: "idle", state_epoch: "epoch-1", incarnation: 1, revision: 1, changed_at: 100, fresh_at: 1000 },
+      }],
+      endpoints_truncated: false,
+      exchanges: [],
+      source_gaps: [],
+    }],
+  };
+}
+
+test("mc-next bounds pending sends across reconnects, keeps request id, and settles on late receipt", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const sockets = [];
+  const restore = installClientGlobals(sockets);
+  try {
+    const { Client } = await import("../web/mc-next/src/client.ts");
+    const client = new Client(false, 10_000);
+    client.start();
+    const ws1 = sockets[0];
+    ws1.onopen();
+    const hello1 = ws1.sent.find((m) => m.type === "hello");
+    ws1.onmessage({ data: JSON.stringify(validHello(hello1.id, 1_000)) });
+    const fleetSubMsg1 = ws1.sent.find((m) => m.type === "subscribe" && m.scope?.kind === "fleet");
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "subscribed", re: fleetSubMsg1.id, sub: fleetSubMsg1.sub, mode: "snapshot", stream_epoch: "epoch-stream-1" }) });
+    ws1.onmessage({ data: JSON.stringify(sendableNodeSnapshot(fleetSubMsg1.sub)) });
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "continuity_ready", sub: fleetSubMsg1.sub, read_scope: READ_SCOPE }) });
+
+    const entry = {
+      descriptor: { id: TEST_EP, node: "n1", kind: "instance", harness: "codex", state: "seen" },
+      activity: { state: "idle", state_epoch: "epoch-1", incarnation: 1 },
+    };
+    const conv = {
+      key: JSON.stringify(["n1", TEST_EP, 1]),
+      id: TEST_EP,
+      title: "EP",
+      node: "n1",
+      harness: "codex",
+      generation: 1,
+      entry,
+      rows: [],
+      participants: new Set([TEST_EP]),
+      sendable: true,
+    };
+
+    // 1) pending -> pending -> final
+    client.sendMessage(conv, "first-msg");
+    const prep1 = ws1.sent.filter((m) => m.type === "prepare");
+    assert.equal(prep1.length, 1, `blocked=${client.sendBlocked(conv)} caps=${JSON.stringify(client.store.capabilities)} nodes=${client.store.nodes.size}`);
+    const req1 = prep1[0].request_id;
+    ws1.onmessage({
+      data: JSON.stringify({
+        v: 1, type: "prepared", re: prep1[0].id, request_id: req1, intent: "i1", expires_at: 9_999_999, digest: "sha256:d1",
+        presentation: { verb: "send", node: "n1", endpoint: TEST_EP, incarnation: 1, state_epoch: "epoch-1", params: [{ name: "text", value: "first-msg" }] },
+      }),
+    });
+    assert.equal(ws1.sent.filter((m) => m.type === "commit").length, 1);
+    t.mock.timers.tick(2_000);
+    const l1 = ws1.sent.filter((m) => m.type === "lookup");
+    assert.equal(l1.length, 1);
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "receipt", re: l1[0].id, request_id: req1, receipt_id: "rc1", at: 2_000, outcome: "effect_unknown", code: "pending", lookup: true }) });
+    assert.equal(client.sendState(conv)?.stage, "committing");
+    t.mock.timers.tick(4_000);
+    const l2 = ws1.sent.filter((m) => m.type === "lookup");
+    assert.equal(l2.length, 2);
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "receipt", re: l2[1].id, request_id: req1, receipt_id: "rc2", at: 6_000, outcome: "effect_unknown", code: "pending", lookup: true }) });
+    assert.equal(client.sendState(conv)?.stage, "committing");
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "receipt", request_id: req1, receipt_id: "rc3", at: 6_500, outcome: "admitted", message: { id: "m-final-1", address: TEST_EP, outcome: "delivered" } }) });
+    assert.equal(client.sendState(conv)?.stage, "sent");
+    assert.equal(client.sendState(conv)?.deliveryOutcome, "delivered");
+    assert.equal(ws1.sent.filter((m) => m.type === "prepare").length, 1);
+    assert.equal(ws1.sent.filter((m) => m.type === "commit").length, 1);
+
+    // 2) never-settles -> bounded unknown across reconnect, same-draft blocked, checkSendStatus lookup-only, late final receipt settles
+    ws1.sent.length = 0;
+    client.sendMessage(conv, "second-msg");
+    const prep2 = ws1.sent.filter((m) => m.type === "prepare");
+    assert.equal(prep2.length, 1);
+    const req2 = prep2[0].request_id;
+    ws1.onmessage({
+      data: JSON.stringify({
+        v: 1, type: "prepared", re: prep2[0].id, request_id: req2, intent: "i2", expires_at: 9_999_999, digest: "sha256:d2",
+        presentation: { verb: "send", node: "n1", endpoint: TEST_EP, incarnation: 1, state_epoch: "epoch-1", params: [{ name: "text", value: "second-msg" }] },
+      }),
+    });
+    assert.equal(ws1.sent.filter((m) => m.type === "commit").length, 1);
+    t.mock.timers.tick(6_000);
+    // Simulate disconnect and reconnect past the 10_000ms budget
+    ws1.close();
+    t.mock.timers.tick(5_000);
+    const ws2 = sockets[1];
+    ws2.onopen();
+    const hello2 = ws2.sent.find((m) => m.type === "hello");
+    ws2.onmessage({ data: JSON.stringify(validHello(hello2.id, 12_000)) });
+    const fleetSubMsg2 = ws2.sent.find((m) => m.type === "subscribe" && m.scope?.kind === "fleet");
+    ws2.onmessage({ data: JSON.stringify({ v: 1, type: "subscribed", re: fleetSubMsg2.id, sub: fleetSubMsg2.sub, mode: "resume", stream_epoch: "epoch-stream-1" }) });
+    ws2.onmessage({ data: JSON.stringify({ v: 1, type: "continuity_ready", sub: fleetSubMsg2.sub, read_scope: READ_SCOPE }) });
+    assert.equal(client.sendState(conv)?.stage, "unknown");
+    assert.equal(client.sendState(conv)?.requestId, req2);
+
+    // Check status is lookup-only (no prepare/commit)
+    const lookupsBefore = ws2.sent.filter((m) => m.type === "lookup").length;
+    client.checkSendStatus(conv);
+    const lookupsAfter = ws2.sent.filter((m) => m.type === "lookup");
+    assert.equal(lookupsAfter.length, lookupsBefore + 1);
+    assert.equal(lookupsAfter.at(-1).request_id, req2);
+    assert.equal(ws2.sent.filter((m) => m.type === "prepare").length, 0);
+    assert.equal(ws2.sent.filter((m) => m.type === "commit").length, 0);
+
+    // Late authorized final receipt settles the row
+    ws2.onmessage({ data: JSON.stringify({ v: 1, type: "receipt", re: lookupsAfter.at(-1).id, request_id: req2, receipt_id: "rc4", at: 12_500, outcome: "admitted", message: { id: "m-final-2", address: TEST_EP, outcome: "queued" }, lookup: true }) });
+    assert.equal(client.sendState(conv)?.stage, "sent");
+    assert.equal(client.sendState(conv)?.deliveryOutcome, "queued");
+  } finally {
+    t.mock.timers.reset();
+    restore();
+  }
+});
+
+test("mc-roster bounds pending sends across reconnects, keeps request id, and settles on late receipt", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const sockets = [];
+  const restore = installClientGlobals(sockets);
+  try {
+    const { MissionControlClient } = await import("../web/mc-roster/src/main.ts");
+    const liveRoot = { dataset: {}, style: {}, children: [], childNodes: [], setAttribute: () => {}, appendChild: () => {}, replaceChildren: () => {}, querySelectorAll: () => [], querySelector: () => null };
+    const client = new MissionControlClient(liveRoot, null, 10_000);
+    client.start();
+    const ws1 = sockets[0];
+    ws1.onopen();
+    const hello1 = ws1.sent.find((m) => m.type === "hello");
+    ws1.onmessage({ data: JSON.stringify(validHello(hello1.id, 1_000)) });
+    const fleetSubMsg1 = ws1.sent.find((m) => m.type === "subscribe" && m.scope?.kind === "fleet");
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "subscribed", re: fleetSubMsg1.id, sub: fleetSubMsg1.sub, mode: "snapshot", stream_epoch: "epoch-stream-1" }) });
+    ws1.onmessage({ data: JSON.stringify(sendableNodeSnapshot(fleetSubMsg1.sub)) });
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "continuity_ready", sub: fleetSubMsg1.sub, read_scope: READ_SCOPE }) });
+
+    const agent = { node: "n1", id: TEST_EP, harness: "codex", entry: { descriptor: { id: TEST_EP, node: "n1", kind: "instance", harness: "codex", state: "seen" }, activity: { state: "idle", state_epoch: "epoch-1", incarnation: 1 } } };
+
+    // 1) pending -> pending -> final
+    client.sendMessage(agent, "roster-msg-1");
+    const prep1 = ws1.sent.filter((m) => m.type === "prepare");
+    assert.equal(prep1.length, 1);
+    const req1 = prep1[0].request_id;
+    ws1.onmessage({
+      data: JSON.stringify({
+        v: 1, type: "prepared", re: prep1[0].id, request_id: req1, intent: "i1", expires_at: 9_999_999, digest: "sha256:d1",
+        presentation: { verb: "send", node: "n1", endpoint: TEST_EP, incarnation: 1, state_epoch: "epoch-1", params: [{ name: "text", value: "roster-msg-1" }] },
+      }),
+    });
+    assert.equal(ws1.sent.filter((m) => m.type === "commit").length, 1);
+    t.mock.timers.tick(2_000);
+    const l1 = ws1.sent.filter((m) => m.type === "lookup");
+    assert.equal(l1.length, 1);
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "receipt", re: l1[0].id, request_id: req1, receipt_id: "rrc1", at: 2_000, outcome: "effect_unknown", code: "pending", lookup: true }) });
+    t.mock.timers.tick(4_000);
+    const l2 = ws1.sent.filter((m) => m.type === "lookup");
+    assert.equal(l2.length, 2);
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "receipt", re: l2[1].id, request_id: req1, receipt_id: "rrc2", at: 6_000, outcome: "effect_unknown", code: "pending", lookup: true }) });
+    ws1.onmessage({ data: JSON.stringify({ v: 1, type: "receipt", request_id: req1, receipt_id: "rrc3", at: 6_500, outcome: "admitted", message: { id: "rm-1", address: TEST_EP, outcome: "delivered" } }) });
+    assert.equal(client.sends.get(`n1\u0000${TEST_EP}`)?.stage, "admitted");
+    assert.equal(client.sends.get(`n1\u0000${TEST_EP}`)?.deliveryOutcome, "delivered");
+    assert.equal(ws1.sent.filter((m) => m.type === "prepare").length, 1);
+    assert.equal(ws1.sent.filter((m) => m.type === "commit").length, 1);
+
+    // 2) never-settles -> bounded unknown across reconnect, same-draft blocked, checkSendStatus lookup-only, late final receipt settles
+    ws1.sent.length = 0;
+    client.sendMessage(agent, "roster-msg-2");
+    const prep2 = ws1.sent.filter((m) => m.type === "prepare");
+    assert.equal(prep2.length, 1);
+    const req2 = prep2[0].request_id;
+    ws1.onmessage({
+      data: JSON.stringify({
+        v: 1, type: "prepared", re: prep2[0].id, request_id: req2, intent: "i2", expires_at: 9_999_999, digest: "sha256:d2",
+        presentation: { verb: "send", node: "n1", endpoint: TEST_EP, incarnation: 1, state_epoch: "epoch-1", params: [{ name: "text", value: "roster-msg-2" }] },
+      }),
+    });
+    assert.equal(ws1.sent.filter((m) => m.type === "commit").length, 1);
+    t.mock.timers.tick(6_000);
+    ws1.close();
+    t.mock.timers.tick(5_000);
+    const ws2 = sockets[1];
+    ws2.onopen();
+    const hello2 = ws2.sent.find((m) => m.type === "hello");
+    ws2.onmessage({ data: JSON.stringify(validHello(hello2.id, 12_000)) });
+    const fleetSubMsg2 = ws2.sent.find((m) => m.type === "subscribe" && m.scope?.kind === "fleet");
+    ws2.onmessage({ data: JSON.stringify({ v: 1, type: "subscribed", re: fleetSubMsg2.id, sub: fleetSubMsg2.sub, mode: "snapshot", stream_epoch: "epoch-stream-1" }) });
+    ws2.onmessage({ data: JSON.stringify(sendableNodeSnapshot(fleetSubMsg2.sub)) });
+    ws2.onmessage({ data: JSON.stringify({ v: 1, type: "continuity_ready", sub: fleetSubMsg2.sub, read_scope: READ_SCOPE }) });
+    assert.equal(client.sends.get(`n1\u0000${TEST_EP}`)?.stage, "unknown");
+    assert.equal(client.sends.get(`n1\u0000${TEST_EP}`)?.requestId, req2);
+
+    // Same-draft send must be blocked
+    client.sendMessage(agent, "roster-msg-2");
+    assert.equal(ws2.sent.filter((m) => m.type === "prepare").length, 0);
+
+    // Check status is lookup-only
+    const lookupsBefore = ws2.sent.filter((m) => m.type === "lookup").length;
+    client.checkSendStatus(agent);
+    const lookupsAfter = ws2.sent.filter((m) => m.type === "lookup");
+    assert.equal(lookupsAfter.length, lookupsBefore + 1);
+    assert.equal(lookupsAfter.at(-1).request_id, req2);
+    assert.equal(ws2.sent.filter((m) => m.type === "prepare").length, 0);
+    assert.equal(ws2.sent.filter((m) => m.type === "commit").length, 0);
+
+    // Late authorized final receipt settles the row
+    ws2.onmessage({ data: JSON.stringify({ v: 1, type: "receipt", re: lookupsAfter.at(-1).id, request_id: req2, receipt_id: "rrc4", at: 12_500, outcome: "admitted", message: { id: "rm-2", address: TEST_EP, outcome: "queued" }, lookup: true }) });
+    assert.equal(client.sends.get(`n1\u0000${TEST_EP}`)?.stage, "admitted");
+    assert.equal(client.sends.get(`n1\u0000${TEST_EP}`)?.deliveryOutcome, "queued");
+  } finally {
+    t.mock.timers.reset();
+    restore();
+  }
+});

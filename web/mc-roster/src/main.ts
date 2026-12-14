@@ -42,7 +42,7 @@ function sameApprovalFields(echo: unknown, shown: object | undefined): boolean {
     fields.every(([name, value]) => Object.hasOwn(echo, name) && (echo as Record<string, unknown>)[name] === value);
 }
 
-class MissionControlClient {
+export class MissionControlClient {
   private readonly store = new RosterStore();
   private readonly renderer: RosterRenderer;
   private readonly viewer: boolean;
@@ -122,9 +122,10 @@ class MissionControlClient {
   >();
   /** Browser sends by conversation, and the frames and requests that belong to them. */
   private readonly sends = new Map<string, SendView & {
-    requestId: string; committed: boolean; stateEpoch: string; incarnation: number;
+    requestId: string; committed: boolean; stateEpoch: string; incarnation: number; committedAt?: number;
   }>();
   private readonly sendPolls = new Map<string, number>();
+  private pendingOutcomeBudgetMs = 120_000;
   private sendPrincipal?: string;
   private readonly pendingSends = new Map<number, string>();
   private readonly sendByRequest = new Map<string, string>();
@@ -140,7 +141,11 @@ class MissionControlClient {
   private requestLookupTimer?: number;
   private requestLookupDelay = 2_000;
 
-  constructor(private readonly liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
+  private readonly liveRoot: HTMLElement;
+
+  constructor(liveRoot: HTMLElement, ssrRoot: HTMLElement | null, pendingOutcomeBudgetMs = 120_000) {
+    this.liveRoot = liveRoot;
+    this.pendingOutcomeBudgetMs = pendingOutcomeBudgetMs;
     this.viewer = liveRoot.dataset.viewer === "true";
     this.view = this.viewer ? "roster" : "conversations";
     this.renderer = new RosterRenderer(liveRoot, ssrRoot);
@@ -394,6 +399,7 @@ class MissionControlClient {
         return this.sendTargetCurrent(key) ? this.sends.get(key) : undefined;
       },
       onSend: (agent, text) => this.sendMessage(agent, text),
+      onCheckStatus: (agent) => this.checkSendStatus(agent),
     });
     const harness = this.liveRoot.querySelector<HTMLElement>("[data-harness-scroll]");
     if (harness && this.harnessView?.page?.newest_first) {
@@ -1168,26 +1174,64 @@ class MissionControlClient {
     this.sendJson({ v: 1, type: "lookup", id, request_id: requestId });
   }
 
+  private checkSendStatus(agent: Agent): void {
+    if (this.viewer || !this.store.wsOpen || !this.store.capabilities.includes("send")) return;
+    const key = sendKey(agent.node, agent.id);
+    const state = this.sends.get(key);
+    if (!state || (state.stage !== "unknown" && state.stage !== "sending") ||
+        !state.committed || !this.sendTargetCurrent(key)) return;
+    this.lookupSend(state.requestId);
+  }
+
+  private clearSendPoll(requestId: string): void {
+    const timer = this.sendPolls.get(requestId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      this.sendPolls.delete(requestId);
+    }
+  }
+
   private pollSend(key: string, requestId: string, delay = 2_000): void {
     const ws = this.ws;
     if (this.sendPolls.has(requestId) || !this.store.wsOpen) return;
+    const current = this.sends.get(key);
+    if (!current || current.requestId !== requestId || current.stage !== "sending" ||
+        !current.committed || !this.sendTargetCurrent(key)) return;
+    const elapsed = current.committedAt !== undefined ? Date.now() - current.committedAt : 0;
+    if (elapsed >= this.pendingOutcomeBudgetMs) {
+      this.sends.set(key, { ...current, stage: "unknown" });
+      this.renderNow();
+      return;
+    }
+    const wait = Math.min(delay, Math.max(0, this.pendingOutcomeBudgetMs - elapsed));
     this.sendPolls.set(requestId, window.setTimeout(() => {
       this.sendPolls.delete(requestId);
       const state = this.sends.get(key);
-      if (this.ws === ws && state?.requestId === requestId && state.stage === "sending" &&
-          state.committed && this.sendTargetCurrent(key)) {
-        this.lookupSend(requestId);
-        this.pollSend(key, requestId, Math.min(30_000, delay * 2));
+      if (this.ws !== ws || state?.requestId !== requestId || state.stage !== "sending" ||
+          !state.committed || !this.sendTargetCurrent(key)) return;
+      const nowElapsed = state.committedAt !== undefined ? Date.now() - state.committedAt : 0;
+      if (nowElapsed >= this.pendingOutcomeBudgetMs) {
+        this.sends.set(key, { ...state, stage: "unknown" });
+        this.renderNow();
+        return;
       }
-    }, delay));
+      this.lookupSend(requestId);
+      this.pollSend(key, requestId, Math.min(30_000, delay * 2));
+    }, wait));
   }
 
   private reconcileSends(): void {
     if (!this.store.capabilities.includes("send")) return;
     for (const [key, state] of this.sends) {
       if (state.stage === "sending" && state.committed && this.sendTargetCurrent(key)) {
-        this.lookupSend(state.requestId);
-        this.pollSend(key, state.requestId);
+        const elapsed = state.committedAt !== undefined ? Date.now() - state.committedAt : 0;
+        if (elapsed >= this.pendingOutcomeBudgetMs) {
+          this.sends.set(key, { ...state, stage: "unknown" });
+          this.renderNow();
+        } else {
+          this.lookupSend(state.requestId);
+          this.pollSend(key, state.requestId);
+        }
       }
     }
   }
@@ -1201,7 +1245,7 @@ class MissionControlClient {
         (correlated !== undefined && correlated !== request)) return false;
     if (msg.type !== "prepared" && msg.type !== "receipt" && msg.type !== "error") return false;
     if (msg.re !== undefined) this.pendingSends.delete(msg.re);
-    if (state.stage !== "sending" || !this.sendTargetCurrent(key)) return true;
+    if ((state.stage !== "sending" && state.stage !== "unknown") || !this.sendTargetCurrent(key)) return true;
     const [node, endpoint] = key.split("\u0000");
 
     if (msg.type === "prepared") {
@@ -1213,12 +1257,13 @@ class MissionControlClient {
       } else {
         const commit = this.nextId++;
         this.pendingSends.set(commit, state.requestId);
-        this.sends.set(key, { ...state, committed: true });
+        this.sends.set(key, { ...state, committed: true, committedAt: Date.now() });
         this.sendJson({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
         this.pollSend(key, state.requestId);
       }
     } else if (msg.type === "receipt") {
       if (msg.outcome === "admitted" && state.committed && msg.message?.id && msg.message.address === endpoint) {
+        this.clearSendPoll(state.requestId);
         this.sends.set(key, {
           ...state,
           stage: "admitted",
@@ -1226,14 +1271,22 @@ class MissionControlClient {
           deliveryOutcome: msg.message?.outcome,
         });
       } else if (msg.outcome === "refused") {
+        this.clearSendPoll(state.requestId);
         this.sends.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
       } else if (
         ((msg.re === undefined || msg.lookup === true) &&
           msg.outcome === "effect_unknown" &&
           msg.code !== "pending" &&
           msg.code !== "outcome_unknown") ||
-        state.committed && msg.code === "outcome_unknown"
+        (state.committed && msg.code === "outcome_unknown") ||
+        (state.stage === "sending" &&
+          state.committed &&
+          msg.outcome === "effect_unknown" &&
+          msg.code === "pending" &&
+          state.committedAt !== undefined &&
+          Date.now() - state.committedAt >= this.pendingOutcomeBudgetMs)
       ) {
+        this.clearSendPoll(state.requestId);
         this.sends.set(key, { ...state, stage: "unknown" });
       }
     } else if (!state.committed) {
@@ -1938,10 +1991,12 @@ class MissionControlClient {
   }
 }
 
-window.addEventListener("DOMContentLoaded", () => {
-  const liveRoot = document.getElementById("mc-live");
-  if (!liveRoot) return;
-  const ssrRoot = document.getElementById("mc-ssr");
-  const client = new MissionControlClient(liveRoot, ssrRoot);
-  client.start();
-});
+if (typeof window !== "undefined") {
+  window.addEventListener("DOMContentLoaded", () => {
+    const liveRoot = document.getElementById("mc-live");
+    if (!liveRoot) return;
+    const ssrRoot = document.getElementById("mc-ssr");
+    const client = new MissionControlClient(liveRoot, ssrRoot);
+    client.start();
+  });
+}
