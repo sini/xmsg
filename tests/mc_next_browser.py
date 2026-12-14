@@ -4146,7 +4146,7 @@ MUTANTS = [
      '      if (this.textReads.retry(jobKey(f.job), msg.code)) {',
      '      if (msg.code !== "rate_limited" && this.textReads.retry(jobKey(f.job), msg.code)) {'),
     ("remount-on-heartbeat", "drag-select", "app.tsx",
-     "<MessageList items={items}", "<MessageList key={Date.now()} items={items}"),
+     "<MessageList key={historyView} items={items}", "<MessageList key={Date.now()} items={items}"),
     ("composer-remount", "draft-focus", "app.tsx",
      "<Composer place={place}", "<Composer key={Date.now()} place={place}"),
     ("stick-to-bottom", "scroll-stable", "app.tsx",
