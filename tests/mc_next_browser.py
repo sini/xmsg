@@ -1900,7 +1900,10 @@ def cell_transcript_readonly(run):
             "Harness transcript · read-only")
         expect(pane).to_contain_text(TX_ASSISTANT, timeout=8000)
         expect(pane.locator("textarea, input, select, [contenteditable]")).to_have_count(0)
-        expect(pane.locator("details summary").first).to_have_text("Harness · Tool call: Bash")
+        group = pane.locator("[data-tool-block] > details > summary").first
+        expect(group).to_have_text("1 tool call · Bash")
+        group.click()
+        expect(pane.locator("[data-tx-kind='txToolCall'] summary")).to_have_text("Harness · Tool call: Bash")
         expect(page.locator("[data-xmsg-pane]")).to_be_hidden()
         before = len(run.fx.frames)
         pane.get_by_role("button", name="Load more").click()
@@ -2373,6 +2376,7 @@ def cell_flag_no_summary(run):
         for mode in ("omit-action", "empty-action"):
             run.fx.decide_mode = mode
             run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref=mode))
+            expect(card(page, "decide")).to_have_attribute("data-request", re.compile(mode))
             open_review(page)
             card(page, "decide").locator("[data-decide='approve']").click()
             expect(status_of(page)).to_have_attribute("data-decide-code", "local_mismatch", timeout=5000)
@@ -3151,6 +3155,7 @@ def cell_stream_filter_kinds(run):
 
 def cell_stream_filter_anchor(run):
     """Hiding a kind keeps the scroll anchor if still visible, or moves to the nearest visible row."""
+    run.fx.harness_tail = True  # Keep enough later rows to position the replacement anchor at the top.
     context, page = open_lead(run)
     try:
         expect(page.locator("[data-tx-kind]").first).to_be_attached(timeout=8000)
@@ -3158,7 +3163,8 @@ def cell_stream_filter_anchor(run):
         page.evaluate("""key => {
             const box = document.querySelector('[data-stream]');
             const el = box.querySelector(`[data-item="${key}"]`);
-            box.scrollTop = el.offsetTop - box.offsetTop;
+            box.dispatchEvent(new WheelEvent("wheel", {deltaY:-100}));
+            box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top + 2;
             box.dispatchEvent(new Event('scroll'));
         }""", anchor_key)
         page.wait_for_timeout(200)
@@ -3931,7 +3937,8 @@ def cell_mobile_scope_narrows(run):
         expect(keep).to_be_attached()
         keep.evaluate("el => el.scrollIntoView({block:'center'})")
         expect(keep).to_contain_text(BODIES[keep_mid], timeout=8000)
-        expect(drop).to_be_attached()
+        drop.evaluate("el => el.scrollIntoView({block:'center'})")
+        expect(drop).to_contain_text(BODIES[drop_mid], timeout=8000)
         run.fx.visible_nodes = {WS1}
         run.fx.send_scope = "2" * 32
         run.fx.read_scope = {kind: [{"kind": "node", "node": WS1}] for kind in ("observe", "body", "reply")}
@@ -4245,6 +4252,13 @@ def cell_catch_up_request_backscrolled(run):
         assert abs(anchor.evaluate(position) - top) <= 2
         expect(page.get_by_role("button", name="New messages", exact=True)).to_have_count(0)
         page.clock.fast_forward(12000)
+        expect(shortcut).to_have_count(0)
+        assert abs(anchor.evaluate(position) - top) <= 2
+
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD,
+                            approval(ref="resolved-request"), binding=bound(LEAD))
+        expect(shortcut).to_be_in_viewport()
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, None, binding=bound(LEAD))
         expect(shortcut).to_have_count(0)
         assert abs(anchor.evaluate(position) - top) <= 2
 
