@@ -7958,8 +7958,9 @@ fn f1_f2_commit_contention_marks_unknown_without_resending() {
     // Use SQLite's busy_handler so the test deterministically observes SQLITE_BUSY on tx.commit(),
     // fails the commit with JournalBusy, and only then releases the reader so native_write_unknown
     // can commit 'unknown'.
+    type BusyHook = Box<dyn FnMut(i32) -> bool>;
     thread_local! {
-        static BUSY_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(i32) -> bool>>> =
+        static BUSY_HOOK: std::cell::RefCell<Option<BusyHook>> =
             std::cell::RefCell::new(None);
     }
     fn busy_dispatch(attempts: i32) -> bool {
@@ -8063,8 +8064,9 @@ fn f3_submit_native_decision_tx2_busy_retries_and_writes_once() {
 
     // Hold BEGIN IMMEDIATE on a separate connection until the writer provably observes busy,
     // then release so the writer retries and writes once.
+    type BusyHook = Box<dyn FnMut(i32) -> bool>;
     thread_local! {
-        static BUSY_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(i32) -> bool>>> =
+        static BUSY_HOOK: std::cell::RefCell<Option<BusyHook>> =
             std::cell::RefCell::new(None);
     }
     fn busy_dispatch(attempts: i32) -> bool {
