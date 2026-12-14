@@ -162,8 +162,8 @@
   {
     "id": "runtime-cancel-submitted-as-terminal",
     "file": "extensions/executor/src/lifecycle.rs",
-    "needle": "UPDATE native_operations SET state='submitted',rpc_id=?1 WHERE admission_id=?2 AND state='submitting'",
-    "replacement": "UPDATE native_operations SET state=CASE WHEN json_extract(command,'$.command')='cancel' THEN 'turn_ended' ELSE 'submitted' END,rpc_id=?1 WHERE admission_id=?2 AND state='submitting'",
+    "needle": "UPDATE native_operations SET state='submitted',rpc_id=?1 WHERE admission_id=?2 AND state='unknown'",
+    "replacement": "UPDATE native_operations SET state=CASE WHEN json_extract(command,'$.command')='cancel' THEN 'turn_ended' ELSE 'submitted' END,rpc_id=?1 WHERE admission_id=?2 AND state='unknown'",
     "test": "cancel_notification_submission_never_confirms_quiescence_or_ends_the_session",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
