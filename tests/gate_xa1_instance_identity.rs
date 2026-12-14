@@ -2374,11 +2374,11 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
         "stale/new session file must not receive a fresh claim during transient self-probe failure"
     );
 
-    // Self-ENOENT while proc_root still contains valid numeric PID 8101 -> also Transient (not Unsupported).
+    // Self-ENOENT while proc_root still contains valid numeric PID 8101 -> SelfMissingWithEntries:
+    // unverified 8104 (missing from proc_root) does NOT get a fresh claim or Live status.
     std::fs::remove_dir_all(proc_root.join(self_pid.to_string())).unwrap();
     let (pairs_enoent, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
-    assert!(pairs_enoent.is_empty());
-    assert!(xmsg::claim::is_claim_uncertain(&conn, &claim_a_transient).unwrap());
+    assert!(!pairs_enoent.iter().any(|(c, _)| c.id == id_d));
     assert!(get_all_claims_for_id(&conn, id_d).unwrap().is_empty());
     let _ = orig_self_stat;
 }

@@ -258,6 +258,7 @@ enum ProcLiveness {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProbeBackend {
     Available,
+    SelfMissingWithEntries,
     Transient,
     Unsupported,
 }
@@ -281,7 +282,7 @@ fn classify_probe_backend(proc_root: &Path) -> ProbeBackend {
         Ok(_) => ProbeBackend::Available,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if proc_backend_has_entries(proc_root) {
-                ProbeBackend::Transient
+                ProbeBackend::SelfMissingWithEntries
             } else {
                 ProbeBackend::Unsupported
             }
@@ -299,6 +300,18 @@ fn probe_claude_proc(
     match backend {
         ProbeBackend::Unsupported => return ProcLiveness::Live,
         ProbeBackend::Transient => return ProcLiveness::Uncertain,
+        ProbeBackend::SelfMissingWithEntries => {
+            return match process::starttime(proc_root, pid) {
+                Ok(token) => {
+                    if process::claude_start_token_matches(proc_root, &token, expected) {
+                        ProcLiveness::Live
+                    } else {
+                        ProcLiveness::Gone
+                    }
+                }
+                Err(_) => ProcLiveness::Uncertain,
+            };
+        }
         ProbeBackend::Available => {}
     }
     match process::probe_starttime(proc_root, pid) {
