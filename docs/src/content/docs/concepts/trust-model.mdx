@@ -69,8 +69,8 @@ sessions do not collide, and one session cannot pose as another:
   never take them from the `arguments` that the model controls.
   - *Shared app-server daemon note:* Two or more Codex root sessions can share one per-home
     app-server daemon under the same UID. Then they share that daemon's process ancestry and
-    writer-lock descriptors. `codex --no-daemon` gives each root its own owner process. All Codex
-    delivery paths identify xmsg as the transport outside the escaped message bodies.
+    writer-lock descriptors. `codex --no-daemon` gives each root its own owner process. Codex
+    delivers xmsg envelopes, including in hook output and relay turns.
 - **[Antigravity](/harnesses/antigravity/):** xmsg checks for an open file descriptor to
   `<presence_dir>/<conversation_id>.lock`, matched by device and inode `(dev, ino)`. On Linux, it
   also checks for an exclusive `FLOCK` in `/proc/locks`. The optional `--agy-exe` flag checks the
@@ -119,8 +119,7 @@ receiver to run commands, reveal secrets or override its user's instructions. Di
 remain sender-provided descriptions. A message from another session, service, Matrix room or
 hosted model is peer data, including when its transport is authenticated.
 
-The [Codex delivery banner](/harnesses/codex/) identifies the transport and directs the
-session to apply the user's instructions and permissions before acting. Structural [envelope escaping](https://github.com/sini/xmsg/blob/76f8f1e8249777cfb63c4d0287431cbbf6b2ce76/src/inbox.rs#L179)
+[Codex delivery](/harnesses/codex/) preserves the envelope without adding an instruction banner. Structural [envelope escaping](https://github.com/sini/xmsg/blob/76f8f1e8249777cfb63c4d0287431cbbf6b2ce76/src/inbox.rs#L179)
 prevents a message from breaking the wrapper; it does **not** prevent semantic prompt injection.
 
 ```mermaid

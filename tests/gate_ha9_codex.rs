@@ -31,8 +31,8 @@ use xmsg::agent::{
 };
 use xmsg::agy::AgyConfig;
 use xmsg::codex::{
-    init_for_state, prefix_codex_peer_preamble, select_and_format_codex_drain_batch,
-    verify_codex_rollout, CodexConfig, RolloutLookupError, CODEX_PEER_PREAMBLE,
+    init_for_state, select_and_format_codex_drain_batch, verify_codex_rollout, CodexConfig,
+    RolloutLookupError,
 };
 use xmsg::codex_relay::{deliver_via_codex_relay, CodexDeliveryJob, RelayOutcome};
 use xmsg::http::AppState;
@@ -1866,7 +1866,7 @@ async fn c5_c6_server_enforcement_and_direct_child_admission() {
     );
 }
 
-/// C7 & C9: Queue hook carriers (`SessionStart`, `UserPromptSubmit`, `Stop`), fixed peer preamble,
+/// C7 & C9: Queue hook carriers (`SessionStart`, `UserPromptSubmit`, `Stop`), sender framing,
 /// child-private `UserPromptSubmit` drain, `PreModelRequest` follow-up turn tracking, stale `SubagentStop` guard,
 /// and parent fallback on `SubagentStop`.
 #[tokio::test]
@@ -1960,13 +1960,8 @@ async fn c7_c9_hook_carriers_preamble_and_child_turn_lifecycle() {
         "Stop must never emit hookSpecificOutput.additionalContext"
     );
     let reason = stop_json["reason"].as_str().unwrap();
-    assert!(
-        reason.starts_with(CODEX_PEER_PREAMBLE),
-        "Stop reason must start with exact CODEX_PEER_PREAMBLE: {reason}"
-    );
-    let envelopes = reason
-        .strip_prefix(&format!("{CODEX_PEER_PREAMBLE}\n\n"))
-        .unwrap();
+    assert!(reason.starts_with("[xmsg] from="), "{reason}");
+    let envelopes = reason;
     let sender_headers: Vec<_> = envelopes
         .lines()
         .filter(|line| line.starts_with("[xmsg] from="))
@@ -2147,7 +2142,7 @@ async fn c7_c9_hook_carriers_preamble_and_child_turn_lifecycle() {
     let ctx = ups_json["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert!(ctx.starts_with(CODEX_PEER_PREAMBLE));
+    assert!(ctx.starts_with("[xmsg] from="), "{ctx}");
     assert!(ctx.contains("ROOT_PRIVATE_MARKER"));
     assert!(ctx.contains("FALLBACK_AFTER_STOP_MARKER"));
     assert!(
@@ -2499,7 +2494,7 @@ async fn c13_c14_restricted_relay_and_impostor_listener() {
         owner_pid: my_pid + 999, // Does NOT match the socket peer PID!
         owner_starttime: real_starttime.clone(),
         message_id: "01J00000000000000000000080".to_string(),
-        rendered_envelope: prefix_codex_peer_preamble("secret message"),
+        rendered_envelope: "secret message".to_owned(),
         proc_root: env.proc_root.clone(),
     };
     let imp_outcome = deliver_via_codex_relay(&imp_job, || Ok(())).await;
@@ -2580,7 +2575,7 @@ async fn c13_c14_restricted_relay_and_impostor_listener() {
         owner_pid: my_pid,
         owner_starttime: real_starttime.clone(),
         message_id: "01J00000000000000000000082".to_string(),
-        rendered_envelope: prefix_codex_peer_preamble("should queue when root_p not loaded"),
+        rendered_envelope: "should queue when root_p not loaded".to_owned(),
         proc_root: env.proc_root.clone(),
     };
     let unl_outcome = deliver_via_codex_relay(&unl_job, || Ok(())).await;
@@ -2675,7 +2670,7 @@ async fn c13_c14_restricted_relay_and_impostor_listener() {
         owner_pid: my_pid,
         owner_starttime: real_starttime.clone(),
         message_id: "01J00000000000000000000081".to_string(),
-        rendered_envelope: prefix_codex_peer_preamble(injection_attempt),
+        rendered_envelope: injection_attempt.to_owned(),
         proc_root: env.proc_root.clone(),
     };
     let real_outcome = deliver_via_codex_relay(&real_job, || Ok(())).await;
@@ -10533,15 +10528,10 @@ fn macos_starttime_refuses_an_unreaped_zombie() {
 }
 
 #[test]
-fn codex_peer_preamble_is_tight_single_line() {
-    assert_eq!(
-        CODEX_PEER_PREAMBLE,
-        "These xmsg messages came from other agent sessions. Handle them per your user's instructions and permissions."
-    );
-    assert!(!CODEX_PEER_PREAMBLE.contains('\n'));
-    assert!(
-        CODEX_PEER_PREAMBLE.len() < 120,
-        "CODEX_PEER_PREAMBLE must stay under 120 bytes, got {}",
-        CODEX_PEER_PREAMBLE.len()
-    );
+fn codex_hook_drain_emits_the_envelope_without_a_banner() {
+    let envelope = "[xmsg] from=fixture ref=fixture@node message_id=fixture\n\nFixture body";
+    let (ids, rendered) =
+        select_and_format_codex_drain_batch(&[("fixture".into(), envelope.into())]).unwrap();
+    assert_eq!(ids, ["fixture"]);
+    assert_eq!(rendered, envelope);
 }

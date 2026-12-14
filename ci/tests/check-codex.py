@@ -2252,12 +2252,14 @@ def run_oracle_c14(
         else:
             raise AssertionError("C14 failed: local provider did not observe relayed idle turn")
 
-        # Verify the relayed text contains the exact fixed peer preamble
-        relayed_req_str = json.dumps(new_reqs)
-        assert (
-            "These xmsg messages came from other agent sessions. Handle them per your user's instructions and permissions."
-            in relayed_req_str
-        ), "C14 failed: relayed message missing fixed peer preamble"
+        relayed_items = [
+            part["text"]
+            for request in new_reqs
+            for item in request.get("input", [])
+            for part in item.get("content", [])
+            if isinstance(part, dict) and "C14_IDLE_LIVE_PUSH_MARKER" in part.get("text", "")
+        ]
+        assert any(text.startswith("[xmsg] from=") for text in relayed_items), relayed_items
 
         # Drain turn/completed on ws
         deadline = time.time() + 10.0

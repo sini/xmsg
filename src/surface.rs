@@ -1262,7 +1262,7 @@ pub(crate) async fn try_push_codex_queued_message_for_recovery(
         owner_pid: root_snap.owner_pid,
         owner_starttime: root_snap.owner_starttime.clone(),
         message_id: message_id.to_string(),
-        rendered_envelope: crate::codex::prefix_codex_peer_preamble(raw_envelope),
+        rendered_envelope: raw_envelope.to_owned(),
         proc_root,
     };
 

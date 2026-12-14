@@ -476,7 +476,6 @@ mod tests {
         let ordinary_text = ordinary["message"]["content"].as_str().unwrap();
         assert_eq!(owner_text.matches("</cross-session-message>").count(), 1);
         assert!(owner_text.contains("Owner via Mission Control (MC-attested)"));
-        assert!(!owner_text.contains(crate::codex::CODEX_PEER_PREAMBLE));
         assert!(owner_text.starts_with("<cross-session-message from-name=\"mission-control@collector\" authority=\"mc-attested-owner\">"));
         assert_eq!(
             ordinary_text,
