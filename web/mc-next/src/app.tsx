@@ -367,6 +367,7 @@ function pointAt(container: Element, offset: number): [Node, number] {
 export class MessageList extends Component<ListProps, { newEntry: string | null }> {
   state: { newEntry: string | null } = { newEntry: null };
   private followKey: string | null = null;
+  private pendingSendPin: string | null = null;
   private previousTop = 0;
   private box: HTMLElement | null = null;
   private observer: IntersectionObserver | null = null;
@@ -379,7 +380,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
   private unmounted = false;
   private onSelection = () => this.recordSelection();
   private onScroll = () => this.recordAnchor();
-  private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; };
+  private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };
 
   shouldComponentUpdate(next: ListProps, state: { newEntry: string | null }): boolean {
     return next.sig !== this.props.sig || state.newEntry !== this.state.newEntry;
@@ -394,8 +395,17 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     }, { root: this.box, rootMargin: "400px 0px" });
     const items = this.box?.querySelector(".mc-items");
     if (typeof ResizeObserver !== "undefined" && items) {
-      this.resizeObserver = new ResizeObserver(() => this.repinAnchor());
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.pendingSendPin && this.rowForKey(this.pendingSendPin)?.hasAttribute("data-outgoing-send")) {
+          this.followKey = this.pendingSendPin;
+          this.scrollToAnchor(null);
+        } else {
+          this.pendingSendPin = null;
+          this.repinAnchor();
+        }
+      });
       this.resizeObserver.observe(items);
+      if (this.box) this.resizeObserver.observe(this.box);
     }
     document.fonts?.ready.then(() => { if (!this.unmounted) this.repinAnchor(); });
     document.addEventListener("selectionchange", this.onSelection);
@@ -450,6 +460,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
       this.restoring = false;
       this.pinAnchor = false;
       this.followKey = submitted;
+      this.pendingSendPin = submitted;
       this.scrollToAnchor(null);
     } else if (this.restoring) this.restore();
     else if (anchor) {
