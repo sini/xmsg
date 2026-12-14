@@ -1334,8 +1334,9 @@ class MissionControlClient {
           if (msg.type === "hello") {
             this.store.clearChannel();
             this.requestHistoryPage();
-          } else if (msg.type === "error" && msg.code !== "lease_expired") {
-            this.store.clearChannel();
+          } else if (msg.type === "error") {
+            if (msg.code !== "lease_expired" && this.store.channelNewerGap) this.store.clearChannel();
+            this.renderNow();
           }
         }
         if (this.receiveHarness(msg)) return;
