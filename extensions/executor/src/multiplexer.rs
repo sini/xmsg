@@ -957,6 +957,13 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
     } else {
         None
     };
+    if terminal_bus
+        .as_ref()
+        .is_some_and(|bus| bus.initial.is_some())
+    {
+        environment.retain(|(name, _)| name != "XMSG_REPLY_ONLY");
+        environment.push(("XMSG_REPLY_ONLY".into(), "true".into()));
+    }
     let passed: Vec<String> = environment
         .iter()
         .filter_map(|(name, _)| name.to_str())

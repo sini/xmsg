@@ -557,7 +557,7 @@ observe stores and `xmsg backup` take no lease.
 ## MCP server tools (`xmsg mcp`)
 
 `xmsg mcp` gives eight tools over stdio JSON-RPC (`read_attachment`, `list`, `tag`, `send`,
-`release_awaited`, `reply`, `replies`, and `inbox`). With `--reply-only` / `XMSG_REPLY_ONLY=1`, it gives only `reply` and
+`release_awaited`, `reply`, `replies`, and `inbox`). With `--reply-only` / `XMSG_REPLY_ONLY=true`, it gives only `reply` and
 `replies`. When configured with `--executor-lifecycle-socket <path>` (`XMSG_MCP_EXECUTOR_LIFECYCLE_SOCKET`), it also exposes the planned local teams tools (`spawn`, `status`, `stop`, and `result`); see [Planned local teams tools](/reference/executor-contracts/#planned-local-teams-tools).
 
 `read_attachment`, `list` and `replies` carry the MCP annotation `readOnlyHint: true`. `inbox` is marked
