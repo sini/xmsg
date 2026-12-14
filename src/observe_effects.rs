@@ -728,7 +728,10 @@ fn read_transfer(conn: &Connection, id: &str) -> rusqlite::Result<Transfer> {
         message: read_message(conn, id)?,
         instance: conn
             .query_row(
-                "SELECT instance_id, CASE WHEN moved_at IS NULL THEN delivered_at ELSE NULL END FROM instance_queue WHERE id=?1",
+                // Rollback encoding: move_queued stamps both delivered_at and moved_at so older binaries
+                // skip moved rows in instance_queue; exclude moved_at IS NOT NULL from instance custody
+                // here so draining root never falls back to the child row as a reverse transfer.
+                "SELECT instance_id, delivered_at FROM instance_queue WHERE id=?1 AND moved_at IS NULL",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1478,21 +1481,64 @@ mod tests {
             Some(("recipient".to_owned(), Some(9)))
         );
 
-        // Moved row (delivered_at + moved_at stamped) -> read_arrival returns None, read_transfer reports instance delivered_at = None.
+        // Moved row (delivered_at + moved_at stamped) -> excluded from instance custody,
+        // keeps child->parent Transferred while parent is queued, and parent drain causes
+        // neither reverse transfer to child nor false Arrival.
         conn.execute(
             "INSERT INTO instance_queue(id, instance_id, from_name, body, created_at, expires_at)
              VALUES('m-moved', 'parent/sub1', 'sender', 'hi', 1, 9999)",
             [],
         )
         .unwrap();
+        let before_move = read_transfer(&conn, "m-moved").unwrap();
+        assert_eq!(before_move.instance, Some(("parent/sub1".to_owned(), None)));
         storage::move_queued(&conn, "parent/sub1", 10).unwrap();
+        storage::insert_pi_message(
+            &conn,
+            &storage::PiPendingMessage {
+                id: "m-moved".to_owned(),
+                session_id: "parent".to_owned(),
+                created_at: 1,
+                from_name: "sender".to_owned(),
+                bytes: 2,
+                text: "hi".to_owned(),
+                envelope: "{}".to_owned(),
+                delivered_at: None,
+            },
+        )
+        .unwrap();
         assert!(
             read_arrival(&conn, "m-moved", "parent/sub1", "parent/sub1@local.example")
                 .unwrap()
                 .is_none()
         );
         let moved_tx = read_transfer(&conn, "m-moved").unwrap();
-        assert_eq!(moved_tx.instance, Some(("parent/sub1".to_owned(), None)));
+        assert_eq!(moved_tx.instance, None);
+        assert_eq!(moved_tx.root, Some(("parent".to_owned(), None)));
+        assert_eq!(
+            before_move.owner("local.example").as_deref(),
+            Some("parent/sub1@local.example")
+        );
+        assert_eq!(
+            moved_tx.owner("local.example").as_deref(),
+            Some("parent@local.example")
+        );
+
+        // Parent drains -> no reverse transfer to child and no false Arrival.
+        conn.execute(
+            "UPDATE pi_pending_messages SET delivered_at = 11 WHERE id = 'm-moved'",
+            [],
+        )
+        .unwrap();
+        let drained_tx = read_transfer(&conn, "m-moved").unwrap();
+        assert_eq!(drained_tx.instance, None);
+        assert_eq!(drained_tx.root, Some(("parent".to_owned(), Some(11))));
+        assert_eq!(drained_tx.owner("local.example"), None);
+        assert!(
+            read_arrival(&conn, "m-moved", "parent/sub1", "parent/sub1@local.example")
+                .unwrap()
+                .is_none()
+        );
 
         let capture = batch(&conn, &sink);
         inbox_arrived(&conn, "m-moved", "parent/sub1", "parent/sub1@local.example");
