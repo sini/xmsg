@@ -3,6 +3,8 @@ use crate::observe_export::{EndpointKind, Harness, RegistrationState, SnapshotRe
 use crate::session_context::{project, Surface};
 
 const SOURCE_ROWS: usize = 201;
+// A full scan of 200 admitted roots needs time to recheck their owner descriptors.
+const CODEX_REGISTRATION_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 pub(crate) const INVENTORY_FRESHNESS: std::time::Duration = std::time::Duration::from_secs(15);
 pub(crate) const INVENTORY_RECONCILE_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(10);
@@ -105,7 +107,7 @@ pub(crate) fn collect_at(
     (records, true)
 }
 
-fn scan_at(
+pub(crate) fn scan_at(
     state: &std::sync::Arc<FedState>,
     now: std::time::Instant,
 ) -> (Vec<SnapshotRecord>, bool) {
@@ -168,6 +170,7 @@ fn scan_at(
             .ok()?;
         Some(connection)
     });
+    let mut unverified_codex = std::collections::HashSet::new();
     if let Some(connection) = connection.as_ref() {
         let (claude_labels, labels_partial) = claude_labels(connection, &state.sessions_dirs);
         partial |= labels_partial;
@@ -188,6 +191,7 @@ fn scan_at(
                 RegistrationState::Registered,
             ),
         ] {
+            let deadline = std::time::Instant::now() + CODEX_REGISTRATION_SCAN_BUDGET;
             let result = (|| -> rusqlite::Result<()> {
                 let mut statement = connection.prepare(sql)?;
                 let mut rows = statement.query([])?;
@@ -204,13 +208,25 @@ fn scan_at(
                     });
                     let generation = row.get::<_, Option<i64>>(4)?
                         .and_then(|generation| u64::try_from(generation).ok());
-                    let registration = match generation {
-                        Some(generation)
-                            if activity.as_ref().is_none_or(|value| value.incarnation == generation)
-                                && crate::codex::observe_admitted_root(
-                                    &state.db, &id, row.get(5)?, &row.get::<_, String>(6)?, generation,
-                                ) => RegistrationState::Registered,
-                        _ => registration,
+                    let registration = if let Some(generation) = generation {
+                        let admitted = if activity.as_ref().is_none_or(|value| value.incarnation == generation) {
+                            crate::codex::observe_admitted_root(
+                                &state.db, &id, row.get(5)?, &row.get::<_, String>(6)?, generation, deadline,
+                            )
+                        } else {
+                            Some(false)
+                        };
+                        match admitted {
+                            Some(true) => RegistrationState::Registered,
+                            Some(false) => registration,
+                            None => {
+                                partial = true;
+                                unverified_codex.insert(id);
+                                continue;
+                            }
+                        }
+                    } else {
+                        registration
                     };
                     records.push(SnapshotRecord {
                         id,
@@ -230,6 +246,9 @@ fn scan_at(
     } else {
         partial = true;
     }
+    records.retain(|record| {
+        record.harness != Harness::Codex || !unverified_codex.contains(&record.id)
+    });
     for PluginSessionRow {
         id,
         source,
