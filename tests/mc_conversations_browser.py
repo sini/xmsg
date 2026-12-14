@@ -130,7 +130,7 @@ def version_replies(mid):
 
 class Fixture:
     def __init__(self, assets: Path):
-        self.tick_interval_ms = 15000
+        self.tick_interval_ms = 15_000
         self.assets = assets
         self.js = next(p.name for p in assets.iterdir() if p.name.endswith(".js"))
         self.css = next(p.name for p in assets.iterdir() if p.name.endswith(".css"))
@@ -749,22 +749,47 @@ def cell_request_lookup_budget(browser, origin, fx):
     fx.hold_request_commit = True
     fx.requests_stay_pending = True
     fx.tick_interval_ms = 60_000
-    context, page = open_page(browser, origin, fx)
+    context = browser.new_context()
+    page = context.new_page()
+    page.clock.install(time=NOW_MS)
+    page.clock.pause_at(NOW_MS + 30_000)
+    decision_selector = "[data-executor-request*='approval-session']"
+    choice_selector = "[data-executor-choice*='budget-choice']"
+
+    def activate(selector, label=None):
+        control = page.locator(selector).filter(has_text=label) if label else page.locator(selector)
+        expect(control).to_be_enabled()
+        assert page.evaluate("""([selector, label]) => {
+            const control = Array.from(document.querySelectorAll(selector))
+                .find(node => !node.disabled && (!label || node.textContent === label));
+            if (!control) return false;
+            control.click();
+            return true;
+        }""", [selector, label]), (selector, label)
+
+    def reconnect(socket, reason):
+        with socket.expect_event("close"):
+            ws_send_close(fx.conns[-1], 1012, reason)
+        with page.expect_websocket() as replacement:
+            page.clock.run_for(2_000)
+        return replacement.value
+
     try:
-        page.get_by_role("button", name="Requests", exact=True).click()
-        page.clock.install()
-        decision_row = page.locator("[data-executor-request*='approval-session']")
-        choice_row = page.locator("[data-executor-choice*='budget-choice']")
+        with page.expect_websocket() as opened:
+            page.goto(f"{origin}/#/conversations", wait_until="domcontentloaded")
+        socket = opened.value
+        activate("button[data-mc-view='requests']")
+        decision_row = page.locator(decision_selector)
+        choice_row = page.locator(choice_selector)
         start = len(fx.frames)
-        decision_row.locator("[data-decide-action='approve']").click()
-        choice_row.locator("[data-choice-action='answer']").click()
-        form = choice_row.locator("form[data-choice-form]")
-        form.get_by_label("train").check()
-        form.locator("[data-choice-action='submit']").click()
-        choice_row.locator("[data-choice-action='confirm']").click()
+        activate(f"{decision_selector} [data-decide-action='approve']")
+        activate(f"{choice_selector} [data-choice-action='answer']")
+        activate(f"{choice_selector} form[data-choice-form] input[value='train']")
+        activate(f"{choice_selector} [data-choice-action='submit']")
+        activate(f"{choice_selector} [data-choice-action='confirm']")
         wait_for(lambda: len(fx.committed_requests) == 2, what="both recorded requests")
         page.clock.fast_forward(90_000)
-        ws_send_close(fx.conns[-1], 1012, "test reconnect")
+        socket = reconnect(socket, "test reconnect")
         wait_for(lambda: fx.looked_up_requests == fx.committed_requests, ms=15000, what="both reconnected lookups")
         expect(decision_row.get_by_text("Decision pending", exact=True)).to_be_visible()
         expect(choice_row.get_by_text("Answer pending", exact=True)).to_be_visible()
@@ -776,17 +801,17 @@ def cell_request_lookup_budget(browser, origin, fx):
         expect(choice_row.locator("[data-choice-action='answer']")).to_have_count(0)
         expired = len(fx.frames)
         page.clock.fast_forward(120_000)
-        conns = len(fx.conns)
-        ws_send_close(fx.conns[-1], 1012, "reconnect after the budget")
-        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="a connection after the budget")
+        reconnect(socket, "reconnect after the budget")
         expect(decision_row.get_by_text("Decision outcome unknown", exact=True)).to_be_visible()
         expect(choice_row.get_by_text("Answer outcome unknown. Check the session.", exact=True)).to_be_visible()
+        expect(decision_row.get_by_role("button", name="Check status", exact=True)).to_be_enabled()
+        expect(choice_row.get_by_role("button", name="Check status", exact=True)).to_be_enabled()
         assert not [f for f in fx.frames[expired:] if f["type"] == "lookup"], "automatic lookup ran after expiry"
 
         expected = {f["verb"]: f["request_id"] for f in fx.frames[start:] if f["type"] == "prepare"}
-        decision_row.get_by_role("button", name="Check status").click()
+        activate(f"{decision_selector} button", "Check status")
         wait_for(lambda: any(f["type"] == "lookup" for f in fx.frames[expired:]), what="the explicit decision lookup")
-        choice_row.get_by_role("button", name="Check status").click()
+        activate(f"{choice_selector} button", "Check status")
         wait_for(lambda: sum(f["type"] == "lookup" for f in fx.frames[expired:]) >= 2, what="the explicit choice lookup")
         manual = [f for f in fx.frames[expired:] if f["type"] == "lookup"]
         assert [f["request_id"] for f in manual] == [expected["decide"], expected["choose"]], manual
