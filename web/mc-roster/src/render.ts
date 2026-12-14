@@ -185,7 +185,7 @@ export interface RenderCallbacks {
   ) => void;
   /** Requests answers to typed choices, by `choiceKey`. */
   choices?: ReadonlyMap<string, ChoiceUi>;
-  onCheckDecision?: (key: string) => void;
+  onCheckDecision?: (requestId: string) => void;
   onChoice?: {
     open: (node: string, row: ExecutorSessionRow) => void;
     pick: (key: string, select: string, value: string, on: boolean) => void;
@@ -1461,7 +1461,7 @@ export class RosterRenderer {
                   const check = el("button", "mc-btn mc-btn-small", "Check status");
                   check.type = "button";
                   check.disabled = !store.wsOpen || !store.subs.get("fleet")?.synced;
-                  check.addEventListener("click", () => cb.onCheckDecision?.(decideKey));
+                  check.addEventListener("click", () => cb.onCheckDecision?.(decState.requestId));
                   row.appendChild(check);
                 }
               } else {

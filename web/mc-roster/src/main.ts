@@ -337,7 +337,7 @@ class MissionControlClient {
       onDecideExecutor: (nodeName, sessionId, generation, choice, toolLabel, expiresAt, approvalRef) =>
         this.decideExecutorApproval(nodeName, sessionId, generation, choice, toolLabel, expiresAt, approvalRef),
       choices: this.choices,
-      onCheckDecision: (key) => this.checkDecision(key),
+      onCheckDecision: (requestId) => this.checkDecision(requestId),
       onChoice: this.viewer ? undefined : {
         open: (node, row) => this.openChoice(node, row),
         pick: (key, select, value, on) => this.pickChoice(key, select, value, on),
@@ -765,10 +765,12 @@ class MissionControlClient {
     if (this.canLookupRequestControls() && ui?.stage === "unknown") this.lookupChoice(key, ui.requestId);
   }
 
-  private checkDecision(key: string): void {
-    const state = this.store.executorDecisions.get(key);
-    if (this.canLookupRequestControls() && state?.state === "effect_unknown") {
-      this.lookupDecision(key, state.requestId, state.choice);
+  private checkDecision(requestId: string): void {
+    const decision = this.pendingByRequestId.get(requestId);
+    if (!decision || !this.canLookupRequestControls()) return;
+    const state = this.store.executorDecisions.get(decision.key);
+    if (state?.state === "effect_unknown" && state.requestId === requestId) {
+      this.lookupDecision(decision.key, requestId, state.choice);
     }
   }
 

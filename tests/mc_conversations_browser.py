@@ -775,11 +775,13 @@ def cell_request_lookup_budget(browser, origin, fx):
         expect(choice_row.get_by_text("Answer outcome unknown. Check the session.", exact=True)).to_be_visible()
         assert not [f for f in fx.frames[expired:] if f["type"] == "lookup"], "automatic lookup ran after expiry"
 
+        expected = {f["verb"]: f["request_id"] for f in fx.frames[start:] if f["type"] == "prepare"}
         decision_row.get_by_role("button", name="Check status").click()
+        wait_for(lambda: any(f["type"] == "lookup" for f in fx.frames[expired:]), what="the explicit decision lookup")
         choice_row.get_by_role("button", name="Check status").click()
-        wait_for(lambda: sum(f["type"] == "lookup" for f in fx.frames[expired:]) >= 2, what="the explicit lookups")
+        wait_for(lambda: sum(f["type"] == "lookup" for f in fx.frames[expired:]) >= 2, what="the explicit choice lookup")
         manual = [f for f in fx.frames[expired:] if f["type"] == "lookup"]
-        assert len(manual) == 2 and {f["request_id"] for f in manual} == fx.committed_requests, manual
+        assert [f["request_id"] for f in manual] == [expected["decide"], expected["choose"]], manual
         commands = [f for f in fx.frames[start:] if f["type"] in ("prepare", "commit")]
         assert len(commands) == 4 and sum(f["type"] == "commit" for f in commands) == 2, commands
         for request_id in fx.committed_requests:
