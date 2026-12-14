@@ -7230,6 +7230,237 @@ fn amendment_19_cleanup_stopped_never_reclaims_inherited_worktree() {
     cleanup_launched(&mut h);
 }
 
+fn stop_and_settle_gen1(h: &mut ReplaceHarness, req_id: &str) -> PathBuf {
+    let stop = ControlRequest {
+        version: crate::protocol::CONTROL_VERSION,
+        request_id: req_id.into(),
+        target: Some(Target::Execution {
+            session_id: "session-1".into(),
+            generation: 1,
+        }),
+        action: Action::Stop(EmptyArgs::default()),
+        deadline: None,
+    };
+    let receipt = h.service.lifecycle(peer(), stop, h.now).unwrap();
+    assert!(matches!(
+        receipt.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    h._f.dir
+        .path()
+        .join("worktrees")
+        .join(component("session-1", 1))
+}
+
+#[test]
+fn hefl_clean_stopped_worktree_is_removed_and_restart_idempotent() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    let wt = stop_and_settle_gen1(&mut h, "stop-clean");
+    assert!(!wt.exists(), "clean stopped worktree must be removed");
+
+    let (outcome, reason): (String, Option<String>) = {
+        let j = h.service.journal.lock().unwrap();
+        j.db.query_row(
+            "SELECT outcome, reason FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(outcome, "removed");
+    assert_eq!(reason, None);
+
+    // Restart idempotence: re-running serve_pass / cleanup_pending_stopped does not fail or duplicate.
+    crate::operator::cleanup_pending_stopped(&h.service, &h.configuration);
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    let (cleanup_rows, audit_rows): (i64, i64) = {
+        let j = h.service.journal.lock().unwrap();
+        let c = j
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let a =
+            j.db.query_row(
+                "SELECT COUNT(*) FROM audit WHERE event LIKE 'workspace_cleanup_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (c, a)
+    };
+    assert_eq!(cleanup_rows, 1);
+    assert_eq!(audit_rows, 1);
+    cleanup_launched(&mut h);
+}
+
+#[test]
+fn hefl_dirty_untracked_and_new_commit_worktrees_are_preserved_and_reported() {
+    // 1. Uncommitted modification (dirty tracked file)
+    {
+        let mut h = replace_harness(false);
+        let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+        let wt =
+            h._f.dir
+                .path()
+                .join("worktrees")
+                .join(component("session-1", 1));
+        fs::write(wt.join("README"), "dirty modification\n").unwrap();
+        stop_and_settle_gen1(&mut h, "stop-dirty");
+        assert!(wt.exists(), "dirty worktree must be preserved");
+        assert_eq!(
+            fs::read_to_string(wt.join("README")).unwrap(),
+            "dirty modification\n"
+        );
+        let j = h.service.journal.lock().unwrap();
+        let (outcome, reason, dirty): (String, Option<String>, Option<i64>) = j
+            .db
+            .query_row(
+                "SELECT outcome, reason, dirty_entries FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "preserved");
+        assert_eq!(reason.as_deref(), Some("dirty"));
+        assert!(dirty.unwrap_or(0) >= 1);
+        let audit_count: i64 =
+            j.db.query_row(
+                "SELECT COUNT(*) FROM audit WHERE event='workspace_cleanup_preserved: dirty'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_count, 1);
+        drop(j);
+        cleanup_launched(&mut h);
+    }
+
+    // 2. Untracked file
+    {
+        let mut h = replace_harness(false);
+        let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+        let wt =
+            h._f.dir
+                .path()
+                .join("worktrees")
+                .join(component("session-1", 1));
+        fs::write(wt.join("untracked.txt"), "keep me\n").unwrap();
+        stop_and_settle_gen1(&mut h, "stop-untracked");
+        assert!(wt.exists(), "untracked worktree must be preserved");
+        assert_eq!(
+            fs::read_to_string(wt.join("untracked.txt")).unwrap(),
+            "keep me\n"
+        );
+        let j = h.service.journal.lock().unwrap();
+        let (outcome, reason): (String, Option<String>) = j
+            .db
+            .query_row(
+                "SELECT outcome, reason FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "preserved");
+        assert_eq!(reason.as_deref(), Some("dirty"));
+        drop(j);
+        cleanup_launched(&mut h);
+    }
+
+    // 3. New commit relative to base_revision
+    {
+        let mut h = replace_harness(false);
+        let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+        let wt =
+            h._f.dir
+                .path()
+                .join("worktrees")
+                .join(component("session-1", 1));
+        fs::write(wt.join("committed.txt"), "new commit\n").unwrap();
+        let _ = git(&wt, &["add", "committed.txt"]);
+        let _ = git(
+            &wt,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "worker commit",
+            ],
+        );
+        stop_and_settle_gen1(&mut h, "stop-commit");
+        assert!(wt.exists(), "new-commit worktree must be preserved");
+        let j = h.service.journal.lock().unwrap();
+        let (outcome, reason): (String, Option<String>) = j
+            .db
+            .query_row(
+                "SELECT outcome, reason FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "preserved");
+        assert_eq!(reason.as_deref(), Some("new_commits"));
+        let audit_count: i64 =
+            j.db.query_row(
+                "SELECT COUNT(*) FROM audit WHERE event='workspace_cleanup_preserved: new_commits'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_count, 1);
+        drop(j);
+        cleanup_launched(&mut h);
+    }
+}
+
+#[test]
+fn hefl_restart_after_already_removed_worktree_records_already_removed_idempotently() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    let wt = stop_and_settle_gen1(&mut h, "stop-pre-restart");
+    assert!(!wt.exists());
+
+    // Simulate a crash before workspace_cleanups was recorded by clearing the row and running cleanup again.
+    {
+        let j = h.service.journal.lock().unwrap();
+        j.db.execute(
+            "DELETE FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+            [],
+        )
+        .unwrap();
+    }
+    crate::operator::cleanup_pending_stopped(&h.service, &h.configuration);
+    let outcome: String = {
+        let j = h.service.journal.lock().unwrap();
+        j.db.query_row(
+            "SELECT outcome FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(outcome, "already_removed");
+    cleanup_launched(&mut h);
+}
+
 #[test]
 fn l1_replacement_inherits_turn_cap_and_content_budget() {
     let mut h = replace_harness(false);

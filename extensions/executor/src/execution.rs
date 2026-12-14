@@ -115,6 +115,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS command_inventory_omissions(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,bytes INTEGER NOT NULL,last_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS runtime_exit_causes(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cause TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS observe_drops(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,last_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS workspace_cleanups(session_id TEXT NOT NULL,generation INTEGER NOT NULL,outcome TEXT NOT NULL,reason TEXT,dirty_entries INTEGER,destination TEXT,at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS pre_launch_failures(admission_id INTEGER PRIMARY KEY,code TEXT NOT NULL,observed_at INTEGER NOT NULL,detail TEXT);
       CREATE TABLE IF NOT EXISTS startup_failures(session_id TEXT NOT NULL,generation INTEGER NOT NULL,failure TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS terminal_onboarding(session_id TEXT NOT NULL,generation INTEGER NOT NULL,screen TEXT NOT NULL,PRIMARY KEY(session_id,generation));

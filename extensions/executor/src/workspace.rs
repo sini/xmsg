@@ -465,6 +465,15 @@ impl OwnedWorkspaceIdentity {
     pub fn path(&self) -> &Path {
         &self.destination
     }
+    pub(crate) fn repo_id(&self) -> &str {
+        &self.repo_id
+    }
+    pub(crate) fn destination_selector(&self) -> &str {
+        &self.destination_selector
+    }
+    pub(crate) fn base_revision(&self) -> &str {
+        &self.base_revision
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +502,18 @@ impl PreparedWorkspace {
             contexts: Vec::new(),
         };
         prepared.verify_owned()?;
+        Ok(prepared)
+    }
+    pub(crate) fn recover_without_head(
+        binding: &OwnerWorkspaceBinding,
+        identity: OwnedWorkspaceIdentity,
+    ) -> Result<Self, WorkspaceError> {
+        let prepared = Self {
+            binding: binding.clone(),
+            identity,
+            contexts: Vec::new(),
+        };
+        prepared.verify_owned_without_head()?;
         Ok(prepared)
     }
     pub(crate) fn inspect_for_replacement(
@@ -540,7 +561,7 @@ impl PreparedWorkspace {
     pub(crate) fn contexts(&self) -> &[VerifiedContext] {
         &self.contexts
     }
-    fn verify_owned_without_head(&self) -> Result<(), WorkspaceError> {
+    pub(crate) fn verify_owned_without_head(&self) -> Result<(), WorkspaceError> {
         let parent = self
             .identity
             .destination

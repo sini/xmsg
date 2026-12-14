@@ -571,8 +571,13 @@ preparation does not copy dirty work or harness auth files. The source checkout
 must have no tracked changes (staged or unstaged). Untracked files do not count:
 the workspace is created from the base commit, so they cannot enter it. This also
 means the result does not depend on the owner's global Git excludes, which the
-executor's Git, run with a cleared environment, does not read. Dirty or unowned
-workspaces are preserved on cleanup.
+executor's Git, run with a cleared environment, does not read. Once an execution settles
+`stopped` (via explicit stop or runtime exit) with no active replacement or other
+generation sharing its destination, the executor runs a bounded, non-force `git
+worktree remove`: clean worktrees (`HEAD` at `base_revision` with no uncommitted or
+untracked changes) are removed and audited (`workspace_cleanup_removed`), while dirty,
+untracked, or new-commit (`HEAD` moved) worktrees are preserved on disk and audited
+(`workspace_cleanup_preserved`). Cleanup is recorded idempotently across restarts.
 
 ### Per-dispatch base revision
 

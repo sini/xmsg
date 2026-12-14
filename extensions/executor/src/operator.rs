@@ -383,6 +383,7 @@ pub(crate) fn serve_pass(
         configuration.bus.as_ref(),
     );
     settle_ended(service, launched);
+    cleanup_pending_stopped(service, configuration);
 }
 
 /// Reaps the supervisors this serve launched and records each one that has exited, then checks
@@ -414,6 +415,312 @@ pub(crate) fn serve_pass_with_fixture(
         configuration.bus.as_ref(),
     );
     settle_ended(service, launched);
+    cleanup_pending_stopped(service, configuration);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_workspace_cleanup(
+    service: &ControlService,
+    session_id: &str,
+    generation: i64,
+    outcome: &str,
+    reason: Option<&str>,
+    dirty_entries: Option<usize>,
+    destination: Option<&std::path::Path>,
+    now: i64,
+) {
+    let Ok(journal) = service.journal.lock() else {
+        return;
+    };
+    let dirty_i64 = dirty_entries.and_then(|n| i64::try_from(n).ok());
+    let dest_str = destination.map(|p| p.to_string_lossy().into_owned());
+    let _ = journal.db.execute(
+        "INSERT OR IGNORE INTO workspace_cleanups(session_id,generation,outcome,reason,dirty_entries,destination,at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        rusqlite::params![
+            session_id,
+            generation,
+            outcome,
+            reason,
+            dirty_i64,
+            dest_str,
+            now
+        ],
+    );
+    let audit_event = match reason {
+        Some(r) => format!("workspace_cleanup_{outcome}: {r}"),
+        None => format!("workspace_cleanup_{outcome}"),
+    };
+    let _ = journal.db.execute(
+        "INSERT INTO audit(principal,request_id,event,at) SELECT a.principal,a.request_id,?3,?4 FROM executions e JOIN admissions a ON a.id=e.admission_id WHERE e.session_id=?1 AND e.generation=?2",
+        rusqlite::params![session_id, generation, audit_event, now],
+    );
+}
+
+fn cleanup_one_stopped_workspace(
+    service: &ControlService,
+    configuration: &RuntimeConfig,
+    session_id: &str,
+    generation: i64,
+    workspace_json: &str,
+    now: i64,
+) {
+    let shared: bool = {
+        let Ok(journal) = service.journal.lock() else {
+            return;
+        };
+        let Ok(shared) = journal.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executions WHERE json_extract(workspace,'$.destination')=json_extract(?1,'$.destination') AND NOT(session_id=?2 AND generation=?3))",
+            rusqlite::params![workspace_json, session_id, generation],
+            |r| r.get(0),
+        ) else {
+            return;
+        };
+        shared
+    };
+    if shared {
+        record_workspace_cleanup(
+            service,
+            session_id,
+            generation,
+            "preserved",
+            Some("shared_workspace"),
+            None,
+            None,
+            now,
+        );
+        return;
+    }
+
+    let Ok(identity) =
+        serde_json::from_str::<crate::workspace::OwnedWorkspaceIdentity>(workspace_json)
+    else {
+        record_workspace_cleanup(
+            service,
+            session_id,
+            generation,
+            "preserved",
+            Some("invalid_workspace_identity"),
+            None,
+            None,
+            now,
+        );
+        return;
+    };
+    let dest = identity.path().to_path_buf();
+
+    match std::fs::symlink_metadata(&dest) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            record_workspace_cleanup(
+                service,
+                session_id,
+                generation,
+                "already_removed",
+                None,
+                None,
+                Some(&dest),
+                now,
+            );
+            return;
+        }
+        Err(_) | Ok(_) => {}
+    }
+
+    let Some(ws_cfg) = configuration.workspaces.iter().find(|w| {
+        w.repo_id == identity.repo_id() && w.destination_selector == identity.destination_selector()
+    }) else {
+        record_workspace_cleanup(
+            service,
+            session_id,
+            generation,
+            "preserved",
+            Some("unconfigured_workspace"),
+            None,
+            Some(&dest),
+            now,
+        );
+        return;
+    };
+
+    let Ok(owner) = crate::workspace::OwnerWorkspaceBinding::new(
+        &ws_cfg.repo_id,
+        &ws_cfg.repository,
+        &ws_cfg.approved_root,
+        identity.base_revision(),
+        &ws_cfg.destination_selector,
+    ) else {
+        record_workspace_cleanup(
+            service,
+            session_id,
+            generation,
+            "preserved",
+            Some("invalid_owner_binding"),
+            None,
+            Some(&dest),
+            now,
+        );
+        return;
+    };
+
+    let recovered = match crate::workspace::PreparedWorkspace::recover(&owner, identity.clone()) {
+        Ok(r) => r,
+        Err(crate::workspace::WorkspaceError::Ownership) => {
+            let reason =
+                if crate::workspace::PreparedWorkspace::recover_without_head(&owner, identity)
+                    .is_ok()
+                {
+                    "new_commits"
+                } else {
+                    "ownership_mismatch"
+                };
+            eprintln!(
+                "xmsg-executor: preserving stopped worktree {} (session={session_id}, generation={generation}, reason={reason})",
+                dest.display()
+            );
+            record_workspace_cleanup(
+                service,
+                session_id,
+                generation,
+                "preserved",
+                Some(reason),
+                None,
+                Some(&dest),
+                now,
+            );
+            return;
+        }
+        Err(other) => {
+            eprintln!(
+                "xmsg-executor: preserving stopped worktree {} after recover error ({other}) (session={session_id}, generation={generation})",
+                dest.display()
+            );
+            record_workspace_cleanup(
+                service,
+                session_id,
+                generation,
+                "preserved",
+                Some("recover_failed"),
+                None,
+                Some(&dest),
+                now,
+            );
+            return;
+        }
+    };
+
+    match recovered.cleanup() {
+        Ok(()) => {
+            record_workspace_cleanup(
+                service,
+                session_id,
+                generation,
+                "removed",
+                None,
+                None,
+                Some(&dest),
+                now,
+            );
+        }
+        Err(crate::workspace::WorkspaceError::Dirty(count)) => {
+            eprintln!(
+                "xmsg-executor: preserving dirty stopped worktree {} (session={session_id}, generation={generation}, dirty_entries={count})",
+                dest.display()
+            );
+            record_workspace_cleanup(
+                service,
+                session_id,
+                generation,
+                "preserved",
+                Some("dirty"),
+                Some(count),
+                Some(&dest),
+                now,
+            );
+        }
+        Err(crate::workspace::WorkspaceError::Ownership) => {
+            let reason = match crate::workspace::PreparedWorkspace::recover(&owner, identity)
+                .and_then(|ws| ws.verify_owned_without_head())
+            {
+                Ok(()) => "new_commits",
+                Err(_) => "ownership_mismatch",
+            };
+            eprintln!(
+                "xmsg-executor: preserving stopped worktree {} (session={session_id}, generation={generation}, reason={reason})",
+                dest.display()
+            );
+            record_workspace_cleanup(
+                service,
+                session_id,
+                generation,
+                "preserved",
+                Some(reason),
+                None,
+                Some(&dest),
+                now,
+            );
+        }
+        Err(other) => {
+            eprintln!(
+                "xmsg-executor: preserving stopped worktree {} after cleanup error ({other}) (session={session_id}, generation={generation})",
+                dest.display()
+            );
+            record_workspace_cleanup(
+                service,
+                session_id,
+                generation,
+                "preserved",
+                Some("cleanup_error"),
+                None,
+                Some(&dest),
+                now,
+            );
+        }
+    }
+}
+
+/// Cleans up worktrees for settled `stopped` or exited executions that are not referenced by
+/// another generation or an active replacement, removing only clean trees and preserving/reporting
+/// dirty, untracked, or new-commit trees.
+pub(crate) fn cleanup_pending_stopped(service: &ControlService, configuration: &RuntimeConfig) {
+    let Ok(now) = crate::runtime_process::unix_now() else {
+        return;
+    };
+    let pending: Vec<(String, i64, String)> = {
+        let Ok(journal) = service.journal.lock() else {
+            return;
+        };
+        let Ok(mut stmt) = journal.db.prepare(
+            "SELECT e.session_id, e.generation, e.workspace FROM executions e
+             WHERE e.state='stopped'
+               AND e.workspace IS NOT NULL
+               AND NOT EXISTS(
+                 SELECT 1 FROM workspace_cleanups c
+                 WHERE c.session_id=e.session_id AND c.generation=e.generation
+               )
+               AND NOT EXISTS(
+                 SELECT 1 FROM replacements r
+                 WHERE r.session_id=e.session_id AND r.from_generation=e.generation
+                   AND r.state != 'record_failed'
+               )
+             ORDER BY e.admission_id",
+        ) else {
+            return;
+        };
+        let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else {
+            return;
+        };
+        rows.filter_map(Result::ok).collect()
+    };
+
+    for (session_id, generation, workspace_json) in pending {
+        cleanup_one_stopped_workspace(
+            service,
+            configuration,
+            &session_id,
+            generation,
+            &workspace_json,
+            now,
+        );
+    }
 }
 
 /// Reaps each launched supervisor once it has exited, whether stopped, failed during launch or
@@ -707,8 +1014,37 @@ fn replace_once_inner(
             &workspace.destination_selector,
         )
         .map_err(|_| ErrorCode::InvalidConfiguration)?;
-        crate::workspace::PreparedWorkspace::inspect_for_replacement(&owner, identity)
-            .map_err(|_| ErrorCode::InvalidConfiguration)
+        match crate::workspace::PreparedWorkspace::inspect_for_replacement(&owner, identity.clone())
+        {
+            Ok(f) => Ok(f),
+            Err(err) => {
+                let cleanly_removed: bool = if !identity.path().exists() {
+                    let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+                    journal
+                        .db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM workspace_cleanups WHERE session_id=?1 AND generation=?2 AND outcome='removed')",
+                            rusqlite::params![session_id, from_gen_i64],
+                            |r| r.get(0),
+                        )
+                        .map_err(|_| ErrorCode::Storage)?
+                } else {
+                    false
+                };
+                if cleanly_removed {
+                    Ok(crate::workspace::ReplacementWorkspaceFacts {
+                        repo_identity: workspace.repo_id.clone(),
+                        worktree: workspace.destination_selector.clone(),
+                        base_revision: base_rev.clone(),
+                        result_revision: base_rev,
+                        dirty: false,
+                        next_identity: identity,
+                    })
+                } else {
+                    Err(err).map_err(|_| ErrorCode::InvalidConfiguration)
+                }
+            }
+        }
     })();
 
     let facts = match facts {
@@ -729,8 +1065,11 @@ fn replace_once_inner(
     let sha256 = hex::encode(sha2::Sha256::digest(brief.as_bytes()));
     let reason: crate::protocol::ReplaceReason =
         serde_json::from_str(&reason_raw).map_err(|_| ErrorCode::Storage)?;
-    let next_ws_json =
-        serde_json::to_string(&facts.next_identity).map_err(|_| ErrorCode::Storage)?;
+    let next_ws_json = if facts.next_identity.path().exists() {
+        Some(serde_json::to_string(&facts.next_identity).map_err(|_| ErrorCode::Storage)?)
+    } else {
+        None
+    };
     let mut next_resolved =
         serde_json::from_str::<crate::capability::ResolvedDispatch>(&dispatch_resolved)
             .map_err(|_| ErrorCode::Storage)?;
