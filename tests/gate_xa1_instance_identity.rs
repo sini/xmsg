@@ -2385,7 +2385,7 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
     // Inconclusive -> Transient/Uncertain (not Unsupported/Live).
     let capped_proc_root = tmp.path().join("capped-proc");
     std::fs::create_dir_all(&capped_proc_root).unwrap();
-    for i in 0..64 {
+    for i in 0..65 {
         std::fs::write(capped_proc_root.join(format!("non_pid_{i}")), b"").unwrap();
     }
     let (pairs_capped, _) = sync_claims_db(&conn, &capped_proc_root, &dirs, "test-node").unwrap();
