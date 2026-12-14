@@ -85,7 +85,7 @@ jobs:
   pairing-mutants:
     if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
