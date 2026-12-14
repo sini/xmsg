@@ -212,7 +212,7 @@ export class TrafficGraphRenderer {
     panel.appendChild(html("h2", "Traffic graph"));
     const gap = store.channelRows.some((row) => row.rowKind === "gap" && row.at >= now - windowMs);
     panel.appendChild(html("p", `Reports from the last ${trafficWindowLabel(windowMs)}. Cross-node coverage depends on the server projection.`));
-    if (gap || store.channelTruncated) panel.appendChild(html("p", "Traffic coverage is incomplete."));
+    if (gap || store.channelTruncated || store.channelNewerGap) panel.appendChild(html("p", "Traffic coverage is incomplete."));
     if (model.limited) panel.appendChild(html("p", "Diagram limited for readability. The table lists all reported edges in the window."));
 
     const drawing = svg("svg", { viewBox: `0 0 ${model.width} ${model.height}`, role: "img", "aria-label": "Fleet traffic diagram" });
