@@ -53,7 +53,7 @@ CASES = {
         result
     }
 
-    fn verify_admitted_root(""",
+    fn admitted_root(""",
         """        if result.as_ref().is_err_and(|error| error.contains("rollout verification failed:")) {
             self.revoke_by_operator(root_id);
         } else if result.is_err() {
@@ -62,7 +62,7 @@ CASES = {
         result
     }
 
-    fn verify_admitted_root(""",
+    fn admitted_root(""",
         LIVE,
     ),
     "unsupported-source-operator": ("src/agent.rs", "let _ = rt.store.park_root_for_resume(session_id);", "let _ = rt.store.revoke_by_operator(session_id);", AUTOMATIC),

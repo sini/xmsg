@@ -30,6 +30,10 @@ struct PostAuthFixture {
     controls: Arc<crate::observe_fed::test_hooks::Controls>,
 }
 
+pub(crate) fn inventory_fixture(connection: rusqlite::Connection) -> Arc<FedState> {
+    PostAuthFixture::with_connection(connection).state
+}
+
 impl PostAuthFixture {
     fn new() -> Self {
         Self::with_connection(rusqlite::Connection::open_in_memory().unwrap())
@@ -830,6 +834,56 @@ async fn activity_inventory_hints_cover_same_state_reincarnation_and_incomplete_
         "completeness loss missed inventory invalidation"
     );
     assert_eq!(observer.page(Default::default()).unwrap().head, head);
+}
+
+#[test]
+fn busy_codex_registration_omits_only_unverified_rows_in_large_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = PostAuthFixture::with_connection(
+        rusqlite::Connection::open(dir.path().join("primary.sqlite")).unwrap(),
+    );
+    let state = &fixture.state;
+    let runtime = crate::codex::init_for_db(&state.db, crate::codex::CodexConfig::default());
+    let current_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    {
+        let db = state.db.lock().unwrap();
+        for id in (0..199)
+            .map(|index| format!("00000000-0000-4000-8000-{index:012}"))
+            .chain(std::iter::once(current_id.to_owned()))
+        {
+            db.execute(
+                "INSERT INTO codex_roots (root_id,codex_home,owner_pid,owner_starttime,generation,label,registered_at,active)
+                 VALUES (?1,'/unused',1,'fixture',1,'fixture',1,?2)",
+                rusqlite::params![id, id == current_id],
+            ).unwrap();
+        }
+        crate::storage::mark_live(&db, current_id, "codex", 1).unwrap();
+    }
+    let held = runtime.lock().unwrap();
+    let scanner_state = state.clone();
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let scanner = std::thread::spawn(move || {
+        let _ = send.send(crate::observe_snapshot::scan_at(
+            &scanner_state,
+            std::time::Instant::now(),
+        ));
+    });
+    let result = receive.recv_timeout(Duration::from_secs(2));
+    drop(held);
+    scanner.join().unwrap();
+    let (records, partial) = result.expect("inventory blocked on the Codex runtime");
+    assert!(partial);
+    assert!(
+        !records.iter().any(|record| record.id == current_id),
+        "busy proof demoted a current root to historical Seen"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter(|row| row.harness == crate::observe_export::Harness::Codex)
+            .count(),
+        199
+    );
 }
 
 #[test]

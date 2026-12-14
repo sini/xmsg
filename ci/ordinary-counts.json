@@ -9,6 +9,7 @@
       {"tests": 1, "desc": "Mission Control command receipt audit fault test"},
       {"tests": 1, "desc": "observation inventory primary mutex contention test"},
       {"tests": 1, "desc": "Codex observation registration continuity test"},
+      {"tests": 3, "desc": "Codex observation registration continuity and scan budget tests"},
       {"tests": 1, "desc": "Mission Control hello capability budget test"},
       {"tests": 1, "desc": "Mission Control outgoing actor projection binding test"},
       {"tests": 3, "desc": "enrolled encrypted Stop proof tests"},

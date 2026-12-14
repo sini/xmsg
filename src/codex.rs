@@ -782,6 +782,7 @@ fn openat_dir_nofollow(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexRolloutMeta {
+    path: PathBuf,
     pub id: String,
     pub session_id: String,
     pub parent_thread_id: Option<String>,
@@ -1177,6 +1178,7 @@ fn walk_sessions_dir_fd(
             .map(String::from);
 
         matches.push(CodexRolloutMeta {
+            path: canon_file,
             id: id_str.to_string(),
             session_id: sess_str.to_string(),
             parent_thread_id,
@@ -1321,6 +1323,7 @@ pub fn find_nearest_codex_owner_from_peer(
 /// An admitted Codex root session (`P`) with its continuous writer-lease witness (§2.1, §6.2).
 #[derive(Debug)]
 pub struct CodexRootEntry {
+    rollout_path: PathBuf,
     pub root_id: String,
     pub codex_home: PathBuf,
     pub owner_pid: u32,
@@ -1774,6 +1777,7 @@ impl CodexStore {
                 );
                 self.noted_unavailable_roots.remove(root_id);
                 let entry = CodexRootEntry {
+                    rollout_path: rollout_meta.path,
                     root_id: root_id.to_string(),
                     codex_home: canon_home,
                     owner_pid,
@@ -1931,6 +1935,7 @@ impl CodexStore {
         self.noted_unavailable_roots.remove(root_id);
 
         let entry = CodexRootEntry {
+            rollout_path: rollout_meta.path,
             root_id: root_id.to_string(),
             codex_home: canon_home,
             owner_pid,
@@ -2005,18 +2010,28 @@ impl CodexStore {
         }
 
         let generation = entry.generation;
-        let result = self.verify_admitted_root(
-            config,
-            root_id,
-            owner_pid,
-            owner_starttime,
-            generation,
-            None,
-        );
+        let result =
+            self.verify_admitted_root(config, root_id, owner_pid, owner_starttime, generation);
         if result.is_err() {
             self.park_root_for_resume(root_id);
         }
         result
+    }
+
+    fn admitted_root(
+        &self,
+        root_id: &str,
+        owner_pid: u32,
+        owner_starttime: &str,
+        generation: u64,
+    ) -> Option<&CodexRootEntry> {
+        self.roots.get(root_id).filter(|entry| {
+            crate::claim::is_uuid_shaped(root_id)
+                && !self.revoked_by_operator.contains(root_id)
+                && entry.owner_pid == owner_pid
+                && entry.owner_starttime == owner_starttime
+                && entry.generation == generation
+        })
     }
 
     fn verify_admitted_root(
@@ -2026,45 +2041,19 @@ impl CodexStore {
         owner_pid: u32,
         owner_starttime: &str,
         generation: u64,
-        observation_deadline: Option<std::time::Instant>,
     ) -> Result<CodexRootSnapshot, String> {
         let entry = self
-            .roots
-            .get(root_id)
-            .filter(|entry| {
-                crate::claim::is_uuid_shaped(root_id)
-                    && !self.revoked_by_operator.contains(root_id)
-                    && entry.owner_pid == owner_pid
-                    && entry.owner_starttime == owner_starttime
-                    && entry.generation == generation
-            })
+            .admitted_root(root_id, owner_pid, owner_starttime, generation)
             .ok_or_else(|| format!("codex root {root_id} is not the admitted registration"))?;
         let continuity = || {
-            if let Some(deadline) = observation_deadline {
-                // An observer must not consume the lease-loss event needed by admission.
-                entry
-                    .watch
-                    .readonly_continuity(&config.proc_root, owner_pid, owner_starttime, deadline)
-                    .map_err(|e| format!("{e:?}"))
-            } else {
-                entry
-                    .watch
-                    .verify_continuity(&config.proc_root, owner_pid, owner_starttime)
-            }
+            entry
+                .watch
+                .verify_continuity(&config.proc_root, owner_pid, owner_starttime)
+                .map_err(|e| format!("codex root {root_id} writer lease closed: {e}"))
         };
-        let continuity =
-            || continuity().map_err(|e| format!("codex root {root_id} writer lease closed: {e}"));
         continuity()?;
-        if let Some(deadline) = observation_deadline {
-            let meta = readonly_rollout(&entry.codex_home, root_id, root_id, None, deadline)
-                .map_err(|e| format!("codex root {root_id} rollout verification failed: {e:?}"))?;
-            if (meta.rollout_dev, meta.rollout_ino) != (entry.rollout_dev, entry.rollout_ino) {
-                return Err(format!("codex root {root_id} rollout identity changed"));
-            }
-        } else {
-            verify_codex_rollout(&entry.codex_home, root_id, root_id, None)
-                .map_err(|e| format!("codex root {root_id} rollout verification failed: {e}"))?;
-        }
+        verify_codex_rollout(&entry.codex_home, root_id, root_id, None)
+            .map_err(|e| format!("codex root {root_id} rollout verification failed: {e}"))?;
         continuity()?;
         Ok(entry.snapshot())
     }
@@ -2951,25 +2940,50 @@ pub(crate) fn observe_admitted_root(
     owner_pid: u32,
     owner_starttime: &str,
     generation: u64,
-) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(25);
-    let Ok(runtime) = readonly_runtime_for_db(db, deadline) else {
-        return false;
-    };
-    let Ok(runtime) = runtime.try_lock() else {
-        return false;
-    };
-    runtime
+    deadline: std::time::Instant,
+) -> Option<bool> {
+    use crate::client::caller_attribution::FailureReason;
+
+    let runtime = readonly_runtime_for_db(db, deadline).ok()?;
+    let runtime = runtime.try_lock().ok()?;
+    let Some(root) = runtime
         .store
-        .verify_admitted_root(
-            &runtime.config,
-            root_id,
-            owner_pid,
-            owner_starttime,
-            generation,
-            Some(deadline),
-        )
-        .is_ok()
+        .admitted_root(root_id, owner_pid, owner_starttime, generation)
+    else {
+        return Some(false);
+    };
+    let continuity = root.watch.readonly_continuity(
+        &runtime.config.proc_root,
+        owner_pid,
+        owner_starttime,
+        deadline,
+    );
+    match continuity {
+        Ok(()) => {}
+        Err(FailureReason::DeadPeer | FailureReason::Context | FailureReason::Changed) => {
+            return Some(false)
+        }
+        Err(_) => return None,
+    }
+    // Reuse the inode and path verified at admission, without walking the sessions tree.
+    let meta = match std::fs::symlink_metadata(&root.rollout_path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let canonical = root.rollout_path.canonicalize().ok()?;
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    Some(
+        meta.is_file()
+            && meta.uid() == effective_uid()
+            && (meta.dev(), meta.ino()) == (root.rollout_dev, root.rollout_ino)
+            && canonical == root.rollout_path,
+    )
 }
 
 /// Revalidate a single Codex root `root_id` in `for_db(db)`, syncing any lease loss (`park_codex_root`)
@@ -3495,10 +3509,9 @@ fn open_readonly_rollout(
             {
                 return Err(FailureReason::Changed);
             }
-            if !opened_fd_kernel_path(owned.as_raw_fd())
-                .map_err(|_| FailureReason::AuthorityUnavailable)?
-                .starts_with(&expected)
-            {
+            let canonical_file = opened_fd_kernel_path(owned.as_raw_fd())
+                .map_err(|_| FailureReason::AuthorityUnavailable)?;
+            if !canonical_file.starts_with(&expected) {
                 return Err(FailureReason::Context);
             }
             let mut file = std::fs::File::from(owned);
@@ -3545,6 +3558,7 @@ fn open_readonly_rollout(
             }
             matches.push((
                 CodexRolloutMeta {
+                    path: canonical_file,
                     id: id.into(),
                     session_id: session.into(),
                     parent_thread_id: parent.map(str::to_owned),
@@ -3651,6 +3665,7 @@ mod readonly_attribution_tests {
         f.store.roots.insert(
             id.into(),
             CodexRootEntry {
+                rollout_path: f.home.join("sessions").join(format!("rollout-{id}.jsonl")),
                 root_id: id.into(),
                 codex_home: f.home.clone(),
                 owner_pid: 100,
@@ -3668,6 +3683,43 @@ mod readonly_attribution_tests {
         f.locks.push(file);
     }
     #[test]
+    fn observation_proves_two_hundred_uncontended_admitted_roots() {
+        let mut f = fixture();
+        let ids: Vec<_> = (0..200)
+            .map(|index| format!("00000000-0000-4000-8000-{index:012}"))
+            .collect();
+        for id in &ids {
+            root(&mut f, id, 7);
+        }
+        let state = crate::observe_snapshot_tests::inventory_fixture(
+            rusqlite::Connection::open(f._dir.path().join("primary.sqlite")).unwrap(),
+        );
+        let runtime = init_for_db(&state.db, f.config.clone());
+        for root in f.store.roots.values() {
+            crate::storage::upsert_codex_root(&state.db.lock().unwrap(), &root.snapshot()).unwrap();
+        }
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM instance_seen", [])
+            .unwrap();
+        runtime.lock().unwrap().store = f.store;
+        let start = std::time::Instant::now();
+        let (records, partial) = crate::observe_snapshot::scan_at(&state, start);
+        let current = records
+            .iter()
+            .filter(|row| row.state == crate::observe_export::RegistrationState::Registered)
+            .count();
+        eprintln!(
+            "200-root observation scan: {current} current in {:?}",
+            start.elapsed()
+        );
+        assert!(!partial);
+        assert_eq!(current, 200);
+    }
+
+    #[test]
     fn observation_requires_the_current_admitted_root_and_does_not_repair_it() {
         let mut f = fixture();
         root(&mut f, A, 7);
@@ -3675,9 +3727,12 @@ mod readonly_attribution_tests {
         crate::storage::init_db(&db.lock().unwrap()).unwrap();
         let runtime = init_for_db(&db, f.config.clone());
         runtime.lock().unwrap().store = f.store;
-        assert!(observe_admitted_root(&db, A, 100, "42", 7));
-        assert!(!observe_admitted_root(&db, B, 100, "42", 7));
-        assert!(!observe_admitted_root(&db, A, 100, "43", 7));
+        let proof = |id, start, generation| {
+            observe_admitted_root(&db, id, 100, start, generation, deadline())
+        };
+        assert_eq!(proof(A, "42", 7), Some(true));
+        assert_eq!(proof(B, "42", 7), Some(false));
+        assert_eq!(proof(A, "43", 7), Some(false));
 
         runtime
             .lock()
@@ -3687,11 +3742,11 @@ mod readonly_attribution_tests {
             .get_mut(A)
             .unwrap()
             .generation = 8;
-        assert!(!observe_admitted_root(&db, A, 100, "42", 7));
-        assert!(observe_admitted_root(&db, A, 100, "42", 8));
+        assert_eq!(proof(A, "42", 7), Some(false));
+        assert_eq!(proof(A, "42", 8), Some(true));
 
-        std::fs::remove_file(f.config.proc_root.join("100/fdinfo/4")).unwrap();
-        assert!(!observe_admitted_root(&db, A, 100, "42", 8));
+        std::fs::remove_file(f.config.proc_root.join("100/fd/4")).unwrap();
+        assert_eq!(proof(A, "42", 8), Some(false));
         assert_eq!(
             runtime.lock().unwrap().store.transcript_generation(A),
             Some(8)
