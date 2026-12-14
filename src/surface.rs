@@ -1898,12 +1898,7 @@ async fn deliver_impl(
                     from_name: from_name.to_string(),
                     bytes: body.len(),
                     text: body.to_string(),
-                    envelope: match in_reply_to {
-                        Some(_) => envelope_text(),
-                        None => format!(
-                            "[xmsg] from={from_name}{ref_part} message_id={message_id} sent={sent} — reply with the xmsg reply tool (tools: send, reply, list, replies){attachment_summary}\n\n{body}"
-                        ),
-                    },
+                    envelope: envelope_text(),
                     delivered_at: None,
                     expected_state_epoch: binding.state_epoch.clone(),
                     expected_incarnation: binding.incarnation,

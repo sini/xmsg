@@ -296,8 +296,29 @@ pub(super) enum SendOutcome {
     EffectUnknown,
 }
 
-/// One `POST /v1/messages`. Nothing written is `executor_unreachable`; anything after the first
-/// byte that is not a clear answer is `effect_unknown`, and is never sent again.
+fn request_path_and_body(
+    to: &str,
+    text: &str,
+    key: &str,
+    from: Option<&str>,
+    target_binding: Option<&crate::surface::TargetBinding>,
+) -> (&'static str, String) {
+    let mut payload = serde_json::json!({"to": to, "text": text, "idempotency_key": key});
+    if let Some(from) = from {
+        payload["from"] = serde_json::json!(from);
+    }
+    let path = if let Some(binding) = target_binding {
+        payload["target_binding"] = serde_json::json!(binding);
+        "/v1/messages/bound"
+    } else {
+        "/v1/messages"
+    };
+    (path, payload.to_string())
+}
+
+/// One `POST /v1/messages` (or `/v1/messages/bound` when `target_binding` is set). Nothing written
+/// is `executor_unreachable`; anything after the first byte that is not a clear answer is
+/// `effect_unknown`, and is never sent again.
 pub(super) fn post(
     socket: &Path,
     to: &str,
@@ -305,17 +326,7 @@ pub(super) fn post(
     key: &str,
     target_binding: Option<&crate::surface::TargetBinding>,
 ) -> SendOutcome {
-    let mut payload =
-        serde_json::json!({"to": to, "text": text, "from": SENDER, "idempotency_key": key});
-    if let Some(binding) = target_binding {
-        payload["target_binding"] = serde_json::json!(binding);
-    }
-    let path = if target_binding.is_some() {
-        "/v1/messages/bound"
-    } else {
-        "/v1/messages"
-    };
-    let body = payload.to_string();
+    let (path, body) = request_path_and_body(to, text, key, Some(SENDER), target_binding);
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -357,8 +368,9 @@ pub(super) fn post(
     answer_raw(&response)
 }
 
-/// One `POST /v1/messages` through the embedded leaf's router, in process. The body carries no
-/// `from`: the leaf attributes the sender to its own principal.
+/// One `POST /v1/messages` (or `/v1/messages/bound` when `target_binding` is set) through the
+/// embedded leaf's router, in process. The body carries no `from`: the leaf attributes the sender
+/// to its own principal.
 pub(super) async fn post_leaf(
     router: axum::Router,
     to: &str,
@@ -369,12 +381,8 @@ pub(super) async fn post_leaf(
 ) -> SendOutcome {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    let mut payload = serde_json::json!({"to": to, "text": text, "idempotency_key": key});
-    if let Some(binding) = target_binding {
-        payload["target_binding"] = serde_json::json!(binding);
-    }
-    let body = payload.to_string();
-    let Ok(mut request) = axum::http::Request::post("/v1/messages")
+    let (path, body) = request_path_and_body(to, text, key, None, target_binding);
+    let Ok(mut request) = axum::http::Request::post(path)
         .header(axum::http::header::CONTENT_TYPE, "application/json")
         .body(axum::body::Body::from(body))
     else {
@@ -443,11 +451,15 @@ fn answer(status: Option<u16>, body: &[u8]) -> SendOutcome {
         Some(202) => serde_json::from_slice::<crate::client::wire::SendResult>(body).map_or(
             SendOutcome::EffectUnknown,
             |sent| match sent.outcome.as_str() {
-                "delivered" | "queued" => SendOutcome::Admitted {
-                    id: sent.message_id,
-                    address: sent.address,
-                    outcome: sent.outcome,
-                },
+                "delivered" | "queued"
+                    if !sent.message_id.is_empty() && !sent.address.is_empty() =>
+                {
+                    SendOutcome::Admitted {
+                        id: sent.message_id,
+                        address: sent.address,
+                        outcome: sent.outcome,
+                    }
+                }
                 _ => SendOutcome::EffectUnknown,
             },
         ),
@@ -842,6 +854,20 @@ mod tests {
             answer(
                 Some(202),
                 br#"{"message_id":"m5","address":"a@n","outcome":"pending"}"#
+            ),
+            SendOutcome::EffectUnknown
+        );
+        assert_eq!(
+            answer(
+                Some(202),
+                br#"{"message_id":"","address":"a@n","outcome":"delivered"}"#
+            ),
+            SendOutcome::EffectUnknown
+        );
+        assert_eq!(
+            answer(
+                Some(202),
+                br#"{"message_id":"m6","address":"","outcome":"queued"}"#
             ),
             SendOutcome::EffectUnknown
         );

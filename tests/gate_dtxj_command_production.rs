@@ -3431,6 +3431,254 @@ async fn s10_codex_mc_send_e2e_and_target_changed() {
     mock_server.abort();
 }
 
+/// S10b: Collector embedded-leaf path (`post_leaf`) routes bound Codex sends to
+/// `/v1/messages/bound` (admitting with nonempty id/address), refuses stale bindings
+/// (`target_changed`, no unbound fallback), and leaves ordinary Claude sends unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s10b_embedded_leaf_bound_codex_stale_binding_and_ordinary_claude() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner_pid = std::process::id();
+    let owner_start =
+        xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), owner_pid).unwrap();
+    let codex_home = dir.path().join("codex-home");
+    let rollout_dir = codex_home.join("sessions/2026/11/04");
+    fs::create_dir_all(&rollout_dir).unwrap();
+    let lock_dir = codex_home.join("thread-writer-locks");
+    fs::create_dir_all(&lock_dir).unwrap();
+    let lock_path = lock_dir.join(format!("{Y}.lock"));
+    let _writer_lock = {
+        use std::os::unix::io::AsRawFd;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0, "flock failed: {}", std::io::Error::last_os_error());
+        f
+    };
+    let rollout_path = rollout_dir.join(format!("rollout-2026-11-04T12-00-00-{Y}.jsonl"));
+    fs::write(
+        &rollout_path,
+        format!(
+            "{}\n",
+            json!({
+                "timestamp": "2026-11-04T12:00:00Z",
+                "type": "session_meta",
+                "payload": {
+                    "id": Y,
+                    "session_id": Y,
+                    "cwd": "/w",
+                }
+            })
+        ),
+    )
+    .unwrap();
+    let owner_exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
+    let codex_cfg = xmsg::codex::CodexConfig {
+        trusted_codex_exes: vec![owner_exe],
+        codex_homes: vec![fs::canonicalize(&codex_home).unwrap()],
+        proc_root: Path::new(xmsg::process::LIVE_PROC_ROOT).to_path_buf(),
+        ..Default::default()
+    };
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    conn.execute(
+        "INSERT OR REPLACE INTO session_activity_meta(singleton, state_epoch, revision)
+         VALUES (1, ?1, 1)",
+        rusqlite::params![EPOCH],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO codex_roots(root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, active, revoked)
+         VALUES ('5a1e0c2d-0000-4000-8000-0000000000ff', '/synthetic/prior', 1, '1', ?1, 'prior', '/w', 1, 0, 1)",
+        rusqlite::params![(INCARNATION - 1) as i64],
+    )
+    .unwrap();
+    let db = Arc::new(std::sync::Mutex::new(conn));
+    let rt = xmsg::codex::init_for_db(&db, codex_cfg.clone());
+    let snap = {
+        let mut guard = rt.lock().unwrap();
+        guard
+            .store
+            .register_fresh_root(
+                &codex_cfg,
+                xmsg::codex::FreshRootRegistration {
+                    owner_pid,
+                    owner_starttime: &owner_start,
+                    root_id: Y,
+                    cwd_hint: Some("/w"),
+                    label_override: Some("codex-leaf"),
+                    allow_candidate: true,
+                },
+            )
+            .unwrap()
+            .expect("fresh codex root registered")
+    };
+    {
+        let conn = db.lock().unwrap();
+        xmsg::storage::upsert_codex_root(&conn, &snap).unwrap();
+    }
+    let inc = snap.generation.max(1);
+    assert_eq!(inc, INCARNATION);
+
+    let (_exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+    let exit_rx = Arc::new(std::sync::Mutex::new(Some(exit_rx)));
+    let db_leaf = db.clone();
+    let sessions_leaf = dir.path().to_path_buf();
+    let starter: xmsg::observe_collector::LeafStarter = Box::new(move |config, _shutdown| {
+        let db = db_leaf.clone();
+        let sessions_dir = sessions_leaf.clone();
+        let exit_rx = exit_rx.clone();
+        use rustls::pki_types::pem::PemObject;
+        let cert_der = rustls::pki_types::CertificateDer::from_pem_file(
+            config.cert.with_file_name("node.pem"),
+        )
+        .unwrap();
+        let node_name = xmsg::node::node_name_from_cert(cert_der.as_ref()).unwrap();
+        Box::pin(async move {
+            let (notify_tx, _) = tokio::sync::broadcast::channel(16);
+            let (pi_notify_tx, _) = tokio::sync::broadcast::channel(16);
+            let svc_store = xmsg::svc::new_svc_store();
+            let svc_notify_tx = tokio::sync::broadcast::channel(16).0;
+            let agy_config = xmsg::agy::AgyConfig {
+                presence_dir: sessions_dir.join("presence"),
+                proc_locks_path: sessions_dir.join("proc_locks"),
+                proc_root: Path::new(xmsg::process::LIVE_PROC_ROOT).to_path_buf(),
+                agy_bin: "agy".to_string(),
+                trusted_agy_exes: Vec::new(),
+                brain_dir: sessions_dir.join("brain"),
+                agy_exe_strict: false,
+                exe_drift: xmsg::process::new_exe_drift_slot(),
+            };
+            let agy_store = xmsg::agy::new_agy_store();
+            let pi_store = xmsg::pi::new_pi_store();
+            let fed = Arc::new(xmsg::fed::FedState {
+                discovery: Default::default(),
+                node_name: node_name.clone(),
+                peers: Arc::new(xmsg::fed::PeersMap::empty()).into(),
+                cert_der: vec![],
+                cert_chain_der: vec![],
+                key_der: vec![],
+                rate_limiter: Arc::new(xmsg::fed::RateLimiter::new(600, 200)),
+                db: db.clone(),
+                sessions_dirs: vec![sessions_dir.clone()],
+                agy_config: agy_config.clone(),
+                agy_store: agy_store.clone(),
+                pi_store: pi_store.clone(),
+                pi_notify_tx: pi_notify_tx.clone(),
+                svc_store: svc_store.clone(),
+                svc_notify_tx: svc_notify_tx.clone(),
+                notify_tx: notify_tx.clone(),
+                max_body: 64 * 1024,
+                max_attachment_bytes: 8 * 1024 * 1024,
+                is_leaf: true,
+                leaf_principal: Some("svc:mission-control".to_string()),
+                outbound_replies_pushed: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                dynamic_tls: Default::default(),
+                reply_ttl: Duration::from_secs(604800),
+                list_queries: Default::default(),
+                plugin_snapshot_cache: Default::default(),
+            });
+            let app_state = Arc::new(xmsg::http::AppState {
+                max_attachment_bytes: 8 * 1024 * 1024,
+                sessions_dirs: vec![sessions_dir.clone()],
+                agy_config,
+                agy_store,
+                pi_store,
+                pi_notify_tx,
+                svc_store,
+                svc_notify_tx,
+                node_name,
+                max_body: 64 * 1024,
+                request_counter: std::sync::atomic::AtomicU64::new(1),
+                db,
+                notify_tx,
+                reply_ttl: Duration::from_secs(604800),
+                idempotency_ttl: Duration::from_secs(86400),
+                long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+                fed_state: Some(fed),
+            });
+            let router = xmsg::http::build_router(app_state);
+            let rx = exit_rx.lock().unwrap().take().unwrap();
+            Ok(xmsg::observe_collector::LeafRunning {
+                router,
+                exited: Box::pin(async move {
+                    let _ = rx.await;
+                }),
+            })
+        })
+    });
+
+    let send = Send::start_with(Wire::InProcess(starter)).await;
+    let mut codex_act = activity(inc);
+    codex_act.revision = 1;
+    send.export.activity_changed(Y, codex_act);
+    send.export.polled(1).await;
+
+    // 1. Bound Codex send through embedded leaf (`post_leaf` -> `/v1/messages/bound`).
+    let req_ok = "4444444444444444444444444444aaaa";
+    let (status, prepared) = send
+        .prepare(&send.handle, req_ok, &send.target(Y, inc))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let settled = send.commit_and_wait(req_ok, &prepared).await;
+    assert_eq!(settled["outcome"], "admitted", "S10b leaf ok: {settled}");
+    assert_eq!(settled["message"]["outcome"], "queued");
+    assert!(
+        !settled["message"]["id"].as_str().unwrap_or("").is_empty(),
+        "S10b leaf admitted receipt must carry nonempty message.id: {settled}"
+    );
+
+    // 2. Stale binding through embedded leaf -> refused (`target_changed`), no unbound fallback.
+    let req_stale = "4444444444444444444444444444bbbb";
+    let (status, prepared_stale) = send
+        .prepare(&send.handle, req_stale, &send.target(Y, inc))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let count_before: i64 = {
+        let db = db.lock().unwrap();
+        db.execute(
+            "UPDATE codex_roots SET generation = ?1 WHERE root_id = ?2",
+            rusqlite::params![(inc + 1) as i64, Y],
+        )
+        .unwrap();
+        db.query_row("SELECT COUNT(*) FROM pi_pending_messages", [], |r| r.get(0))
+            .unwrap()
+    };
+    let settled_stale = send.commit_and_wait(req_stale, &prepared_stale).await;
+    assert_eq!(settled_stale["outcome"], "refused", "{settled_stale}");
+    assert_eq!(settled_stale["code"], "target_changed", "{settled_stale}");
+    let count_after: i64 = {
+        let db = db.lock().unwrap();
+        db.query_row("SELECT COUNT(*) FROM pi_pending_messages", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(count_after, count_before);
+
+    // 3. Ordinary Claude regression through real embedded leaf (`Wire::Leaf`).
+    let claude_send = Send::start_with(Wire::Leaf).await;
+    let (_recipient, _inbox) = claude_send.claim_x().await;
+    let req_claude = "4444444444444444444444444444cccc";
+    let (status, prepared_claude) = claude_send
+        .prepare(
+            &claude_send.handle,
+            req_claude,
+            &claude_send.target(X, INCARNATION),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let settled_claude = claude_send
+        .commit_and_wait(req_claude, &prepared_claude)
+        .await;
+    assert_eq!(
+        settled_claude["outcome"], "admitted",
+        "S10b ordinary claude leaf regression: {settled_claude}"
+    );
+}
+
 /// S11: Agy end-to-end destination binding verification, replacement refusal (`target_changed`),
 /// and pending-queue incarnation fence across owner process replacement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
