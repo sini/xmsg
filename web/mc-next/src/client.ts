@@ -1315,6 +1315,7 @@ export class Client {
         this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });
       } else if (
         msg.outcome === "effect_unknown" &&
+        msg.code !== "pending" &&
         (msg.re === undefined || msg.lookup === true || msg.code === "outcome_unknown")
       ) {
         this.setSend({ ...state, stage: "unknown" });
