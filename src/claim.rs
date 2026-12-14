@@ -263,15 +263,45 @@ enum ProbeBackend {
     Unsupported,
 }
 
-fn proc_backend_has_entries(proc_root: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return false;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcEntries {
+    Absent,
+    Present,
+    Inconclusive,
+}
+
+fn scan_proc_entries(proc_root: &Path) -> ProcEntries {
+    const CAP: usize = 64;
+    let entries = match std::fs::read_dir(proc_root) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ProcEntries::Absent,
+        Err(_) => return ProcEntries::Inconclusive,
     };
-    entries.flatten().take(64).any(|e| {
-        e.file_name()
-            .to_str()
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    })
+    let mut saw_error = false;
+    for (idx, entry_res) in entries.enumerate() {
+        if idx >= CAP {
+            return ProcEntries::Inconclusive;
+        }
+        match entry_res {
+            Ok(entry) => {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return ProcEntries::Present;
+                }
+            }
+            Err(_) => {
+                saw_error = true;
+            }
+        }
+    }
+    if saw_error {
+        ProcEntries::Inconclusive
+    } else {
+        ProcEntries::Absent
+    }
 }
 
 fn classify_probe_backend(proc_root: &Path) -> ProbeBackend {
@@ -280,13 +310,11 @@ fn classify_probe_backend(proc_root: &Path) -> ProbeBackend {
     }
     match process::starttime(proc_root, std::process::id()) {
         Ok(_) => ProbeBackend::Available,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if proc_backend_has_entries(proc_root) {
-                ProbeBackend::SelfMissingWithEntries
-            } else {
-                ProbeBackend::Unsupported
-            }
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match scan_proc_entries(proc_root) {
+            ProcEntries::Present => ProbeBackend::SelfMissingWithEntries,
+            ProcEntries::Absent => ProbeBackend::Unsupported,
+            ProcEntries::Inconclusive => ProbeBackend::Transient,
+        },
         Err(_) => ProbeBackend::Transient,
     }
 }
