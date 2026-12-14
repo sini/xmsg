@@ -1102,9 +1102,12 @@ the admitted brief. A local tmux worker gets the original brief and its
 `initial_message_id` through the native bootstrap. The daemon checks the
 configured executor executable and the current registered launch witness
 before it binds the message to the admitted execution and generation.
-The first materialization permits one terminal submission. A replay returns
-the same message ID without another submission. An unconfirmed submission
-stays unconfirmed.
+The first materialization permits one terminal submission. The executor retries
+interrupted materialization calls with the same key and a bounded backoff.
+While the brief is pending, Status reports the worker as unready. A spent
+permit or an unconfirmed paste reports `brief_delivery_unknown` without
+another submission. An explicit refusal or exhausted materialization deadline
+reports `brief_delivery_failed`. Both outcomes leave the worker unready.
 
 The reply-only worker can store one text completion through `reply` with
 `completes: true`. Retrying the same answer returns the same reply ID. Only the

@@ -113,6 +113,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
       CREATE TABLE IF NOT EXISTS execution_content(session_id TEXT NOT NULL,generation INTEGER NOT NULL,message_id TEXT NOT NULL,record TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(session_id,generation,message_id));
       CREATE TABLE IF NOT EXISTS execution_events(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cursor INTEGER NOT NULL,event TEXT NOT NULL,PRIMARY KEY(session_id,generation,cursor));
       CREATE TABLE IF NOT EXISTS command_inventory_omissions(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,bytes INTEGER NOT NULL,last_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
+      CREATE TABLE IF NOT EXISTS terminal_brief_delivery(session_id TEXT NOT NULL,generation INTEGER NOT NULL,state TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS runtime_exit_causes(session_id TEXT NOT NULL,generation INTEGER NOT NULL,cause TEXT NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS observe_drops(session_id TEXT NOT NULL,generation INTEGER NOT NULL,count INTEGER NOT NULL,last_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS workspace_cleanups(session_id TEXT NOT NULL,generation INTEGER NOT NULL,outcome TEXT NOT NULL,reason TEXT,dirty_entries INTEGER,destination TEXT,at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));
@@ -487,6 +488,18 @@ pub(crate) fn journal_reports(
         .and_then(|count| u64::try_from(count).ok())
         .filter(|count| *count > 0);
     let exit_cause = runtime_exit_cause(db, session, generation)?;
+    let brief_delivery: Option<crate::protocol::BriefDelivery> = db
+        .query_row(
+            "SELECT state FROM terminal_brief_delivery WHERE session_id=?1 AND generation=?2",
+            params![session, integer(generation)?],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .map(|state| serde_json::from_str(&state).map_err(storage))
+        .transpose()?;
+    let brief_ready =
+        brief_delivery.is_none_or(|state| state == crate::protocol::BriefDelivery::Submitted);
     let last_choice = db
         .query_row(
             "SELECT choice_id,state FROM native_choices WHERE session_id=?1 AND generation=?2 AND state!='pending' ORDER BY rowid DESC LIMIT 1",
@@ -603,10 +616,12 @@ pub(crate) fn journal_reports(
             observed_at: now,
             source: ObservationSource::Journal,
             attention,
-            ready: running && alive && address.is_some(),
+            ready: running && alive && address.is_some() && brief_ready,
+            brief_delivery,
             ready_for_work: running
                 && alive
                 && address.is_some()
+                && brief_ready
                 && background
                 && turn.is_none()
                 && !interrupt_open,
@@ -1350,6 +1365,21 @@ impl Journal {
         .map(drop)
         .map_err(journal::metadata_error)
     }
+    pub(crate) fn set_terminal_brief_delivery(
+        &mut self,
+        id: &ExecutionIdentity,
+        state: crate::protocol::BriefDelivery,
+    ) -> Result<(), ErrorCode> {
+        let identity = serde_json::to_string(id).map_err(storage)?;
+        let state = serde_json::to_string(&state).map_err(storage)?;
+        self.db.execute(
+            "INSERT INTO terminal_brief_delivery SELECT ?1,?2,?3
+             WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?4)
+             ON CONFLICT(session_id,generation) DO UPDATE SET state=excluded.state",
+             params![id.session_id,integer(id.generation)?,state,identity],
+        ).map(drop).map_err(journal::metadata_error)
+    }
+
     pub(crate) fn set_harness_address(
         &mut self,
         id: &ExecutionIdentity,

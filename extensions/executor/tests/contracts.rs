@@ -643,6 +643,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
             blocked: None,
         },
         ready: true,
+        brief_delivery: None,
         address: Some("team_a@node".into()),
         exit_code: None,
         close_fallback: None,
