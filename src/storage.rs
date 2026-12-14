@@ -335,6 +335,14 @@ pub(crate) const SCHEMA_N: &str = r#"
         CREATE INDEX IF NOT EXISTS idx_instance_claims_id ON instance_claims(id);
         CREATE INDEX IF NOT EXISTS idx_instance_claims_proc ON instance_claims(pid, proc_start);
 
+        CREATE TABLE IF NOT EXISTS instance_claim_uncertainty (
+            id TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            proc_start TEXT NOT NULL,
+            uncertain_since INTEGER NOT NULL,
+            PRIMARY KEY (id, pid, proc_start)
+        );
+
         CREATE TABLE IF NOT EXISTS subagents (
             parent      TEXT NOT NULL,
             agent_id    TEXT NOT NULL,

@@ -174,6 +174,7 @@ pub(crate) fn scan_at(
     if let Some(connection) = connection.as_ref() {
         let (claude_labels, labels_partial) = claude_labels(connection, &state.sessions_dirs);
         partial |= labels_partial;
+        partial |= crate::claim::has_uncertain_claims(connection).unwrap_or(true);
         for (sql, kind, registration) in [
             (
                 "SELECT substr(id,1,513),substr(harness,1,33),last_live,NULL,NULL,NULL,NULL FROM instance_seen ORDER BY id LIMIT 201",

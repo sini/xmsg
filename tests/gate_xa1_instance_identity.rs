@@ -2129,3 +2129,203 @@ async fn test_xs3_sync_claims_refuses_claude_session_file_claiming_non_claude_uu
         "fallback message must be queued in pi_pending_messages for pi_id"
     );
 }
+
+#[test]
+fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proc_root = tmp.path().join("proc");
+    let sessions_dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(&proc_root).unwrap();
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+
+    // Create self stat so process::probe_starttime knows proc_root is valid.
+    let self_pid = std::process::id();
+    setup_mock_proc(&proc_root, self_pid, "100");
+    setup_mock_proc(&proc_root, 8101, "101");
+    setup_mock_proc(&proc_root, 8102, "102");
+
+    let id_a = "11111111-1111-4111-8111-111111111111";
+    let id_b = "22222222-2222-4222-8222-222222222222";
+    let sock_a = tmp.path().join("a.sock");
+    let sock_b = tmp.path().join("b.sock");
+    write_claude_session_file(&sessions_dir, 8101, id_a, "alpha", "101", &sock_a);
+    write_claude_session_file(&sessions_dir, 8102, id_b, "beta", "102", &sock_b);
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    init_db(&conn).unwrap();
+    let now = xmsg::storage::now_epoch_secs();
+    let dirs = vec![sessions_dir.clone()];
+    let (pairs, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    assert_eq!(pairs.len(), 2);
+
+    let claim_b_initial = get_all_claims_for_id(&conn, id_b)
+        .unwrap()
+        .into_iter()
+        .find(|c| !c.released)
+        .expect("claim_b active");
+    let reg_b_initial = claim_b_initial.reg();
+    assert!(!xmsg::claim::is_claim_uncertain(&conn, &claim_b_initial).unwrap());
+
+    // Bind session_context + subagent + queued message for id_b/sub1.
+    conn.execute(
+        "INSERT INTO session_context (id, harness, display_id, updated_at, fields, generation)
+         VALUES (?1, 'claude', ?1, ?2, '{\"repo\":\"repo-b\"}', 1)",
+        rusqlite::params![id_b, now],
+    )
+    .unwrap();
+    xmsg::storage::subagent_bind_spawn(&conn, id_b, "abcdef01234567890", Some("worker"), None, now)
+        .unwrap();
+    conn.execute(
+        "INSERT INTO instance_queue (id, instance_id, created_at, expires_at, from_name, body)
+         VALUES ('m-sub-queued', ?1, 100, 9999999999, 'sender', 'hello sub')",
+        [format!("{id_b}/abcdef01234567890")],
+    )
+    .unwrap();
+
+    // Cell 1: Corrupt 8102's session file into a partial JSON write while keeping 8101's intact.
+    let path_b = std::fs::read_dir(&sessions_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension().and_then(|s| s.to_str()) == Some("json")
+                && std::fs::read_to_string(p).is_ok_and(|c| c.contains(id_b))
+        })
+        .expect("session file for id_b");
+    let original_b = std::fs::read_to_string(&path_b).unwrap();
+    std::fs::write(&path_b, "{\"pid\":8102,").unwrap();
+
+    let (pairs_partial, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    // Per-file degrading: id_a stays in active_pairs!
+    assert_eq!(
+        pairs_partial
+            .iter()
+            .map(|(c, _)| c.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![id_a]
+    );
+    // id_b claim, reg, tags, and subagent are preserved and marked uncertain.
+    let claim_b_after_partial = get_all_claims_for_id(&conn, id_b)
+        .unwrap()
+        .into_iter()
+        .find(|c| !c.released)
+        .expect("claim_b must remain unreleased on partial file");
+    assert_eq!(claim_b_after_partial.reg(), reg_b_initial);
+    assert!(xmsg::claim::is_claim_uncertain(&conn, &claim_b_after_partial).unwrap());
+    assert!(xmsg::claim::has_uncertain_claims(&conn).unwrap());
+    let ctx_rows: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM session_context WHERE id = ?1",
+            [id_b],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ctx_rows, 1);
+    assert!(xmsg::storage::list_all_subagents(&conn)
+        .unwrap()
+        .into_iter()
+        .any(|s| s.parent == id_b));
+
+    // Cell 5: Queued messages for id_b/sub1 do NOT move or drain during partial observation.
+    let taken_during_partial =
+        xmsg::claim::take_queued_for(&conn, &proc_root, &pairs_partial).unwrap();
+    assert!(taken_during_partial.is_empty());
+    let still_queued: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM instance_queue WHERE id = 'm-sub-queued' AND delivered_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(still_queued, 1);
+
+    // Cell 4: Recovery with reg UNCHANGED once 8102.json is readable again.
+    std::fs::write(&path_b, &original_b).unwrap();
+    let (pairs_recovered, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    assert_eq!(pairs_recovered.len(), 2);
+    let claim_b_recovered = get_all_claims_for_id(&conn, id_b)
+        .unwrap()
+        .into_iter()
+        .find(|c| !c.released)
+        .expect("claim_b active after recovery");
+    assert_eq!(claim_b_recovered.reg(), reg_b_initial);
+    assert!(!xmsg::claim::is_claim_uncertain(&conn, &claim_b_recovered).unwrap());
+    assert!(!xmsg::claim::has_uncertain_claims(&conn).unwrap());
+
+    // Cell 2a: Incomplete directory observation (read_dir EACCES).
+    std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (pairs_eacces, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    std::fs::set_permissions(&sessions_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(pairs_eacces.is_empty());
+    let claim_b_eacces = get_all_claims_for_id(&conn, id_b)
+        .unwrap()
+        .into_iter()
+        .find(|c| !c.released)
+        .expect("claim_b must survive read_dir EACCES");
+    assert_eq!(claim_b_eacces.reg(), reg_b_initial);
+    assert!(xmsg::claim::is_claim_uncertain(&conn, &claim_b_eacces).unwrap());
+
+    // Recover from read_dir failure.
+    let (pairs_rec2, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    assert_eq!(pairs_rec2.len(), 2);
+    assert!(!xmsg::claim::has_uncertain_claims(&conn).unwrap());
+
+    // Cell 2b: /proc/<pid>/stat unreadable preserves claim as uncertain.
+    let stat_b = proc_root.join("8102").join("stat");
+    std::fs::set_permissions(&stat_b, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (pairs_proc_err, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    std::fs::set_permissions(&stat_b, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        pairs_proc_err
+            .iter()
+            .map(|(c, _)| c.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![id_a]
+    );
+    let claim_b_proc_err = get_all_claims_for_id(&conn, id_b)
+        .unwrap()
+        .into_iter()
+        .find(|c| !c.released)
+        .expect("claim_b must survive /proc stat EACCES");
+    assert_eq!(claim_b_proc_err.reg(), reg_b_initial);
+    assert!(xmsg::claim::is_claim_uncertain(&conn, &claim_b_proc_err).unwrap());
+
+    // Bounded retirement: an uncertain claim older than UNCERTAIN_CLAIM_RETIRE_SECS retires.
+    conn.execute(
+        "UPDATE instance_claim_uncertainty SET uncertain_since = 1 WHERE id = ?1",
+        [id_b],
+    )
+    .unwrap();
+    std::fs::set_permissions(&stat_b, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _ = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    std::fs::set_permissions(&stat_b, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        get_all_claims_for_id(&conn, id_b)
+            .unwrap()
+            .into_iter()
+            .all(|c| c.released),
+        "claim_b must retire once uncertainty TTL expires"
+    );
+
+    // Cell 3: Verified real exit retires correctly (even if a sibling file is partial).
+    let id_c = "33333333-3333-4333-8333-333333333333";
+    let sock_c = tmp.path().join("c.sock");
+    setup_mock_proc(&proc_root, 8103, "103");
+    write_claude_session_file(&sessions_dir, 8103, id_c, "gamma", "103", &sock_c);
+    let (pairs_with_c, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    assert!(pairs_with_c.iter().any(|(c, _)| c.id == id_c));
+
+    // Kill proc 8103 (remove /proc/8103) while 8102.json is partial -> id_c positively retires!
+    std::fs::remove_dir_all(proc_root.join("8103")).unwrap();
+    std::fs::write(&path_b, "{\"pid\":8102,").unwrap();
+    let _ = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    assert!(
+        get_all_claims_for_id(&conn, id_c)
+            .unwrap()
+            .into_iter()
+            .all(|c| c.released),
+        "verified real exit must retire even during partial sibling scan"
+    );
+}

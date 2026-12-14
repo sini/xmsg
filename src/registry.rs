@@ -402,25 +402,46 @@ pub(crate) fn read_session_entries_for_inventory(
             if file.path().extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let read = || -> Option<Vec<u8>> {
-                let file = std::fs::OpenOptions::new()
+            enum ReadOutcome {
+                Bytes(Vec<u8>),
+                NotFound,
+                Failed,
+            }
+            let read = || -> ReadOutcome {
+                let file = match std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
                     .open(file.path())
-                    .ok()?;
-                let meta = file.metadata().ok()?;
+                {
+                    Ok(f) => f,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return ReadOutcome::NotFound;
+                    }
+                    Err(_) => return ReadOutcome::Failed,
+                };
+                let Ok(meta) = file.metadata() else {
+                    return ReadOutcome::Failed;
+                };
                 if !meta.is_file() || meta.uid() != crate::agent::current_uid() {
-                    return None;
+                    return ReadOutcome::Failed;
                 }
                 let mut bytes = Vec::new();
-                file.take((MAX_FILE_BYTES.min(MAX_BYTES - bytes_read) + 1) as u64)
+                if file
+                    .take((MAX_FILE_BYTES.min(MAX_BYTES - bytes_read) + 1) as u64)
                     .read_to_end(&mut bytes)
-                    .ok()?;
-                Some(bytes)
+                    .is_err()
+                {
+                    return ReadOutcome::Failed;
+                }
+                ReadOutcome::Bytes(bytes)
             };
-            let Some(bytes) = read() else {
-                partial = true;
-                continue;
+            let bytes = match read() {
+                ReadOutcome::Bytes(b) => b,
+                ReadOutcome::NotFound => continue,
+                ReadOutcome::Failed => {
+                    partial = true;
+                    continue;
+                }
             };
             bytes_read += bytes.len();
             if bytes.len() > MAX_FILE_BYTES || bytes_read > MAX_BYTES {

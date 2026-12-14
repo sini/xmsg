@@ -247,6 +247,44 @@ pub struct ForkNoticeToSend {
     pub text: String,
 }
 
+pub const UNCERTAIN_CLAIM_RETIRE_SECS: i64 = 300;
+
+enum ProcLiveness {
+    Live,
+    Gone,
+    Uncertain,
+}
+
+fn probe_claude_proc(proc_root: &Path, pid: u32, expected: &str) -> ProcLiveness {
+    match process::probe_starttime(proc_root, pid) {
+        Ok(process::StartTimeProbe::Known(token)) => {
+            if process::claude_start_token_matches(proc_root, &token, expected) {
+                ProcLiveness::Live
+            } else {
+                ProcLiveness::Gone
+            }
+        }
+        Ok(process::StartTimeProbe::Gone) => ProcLiveness::Gone,
+        Ok(process::StartTimeProbe::Unavailable) | Err(_) => ProcLiveness::Uncertain,
+    }
+}
+
+pub fn is_claim_uncertain(conn: &Connection, claim: &InstanceClaim) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM instance_claim_uncertainty WHERE id = ?1 AND pid = ?2 AND proc_start = ?3)",
+        params![claim.id, claim.pid, claim.proc_start],
+        |r| r.get(0),
+    )
+}
+
+pub fn has_uncertain_claims(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM instance_claim_uncertainty u JOIN instance_claims c ON c.id = u.id AND c.pid = u.pid AND c.proc_start = u.proc_start WHERE c.released = 0)",
+        [],
+        |r| r.get(0),
+    )
+}
+
 pub fn is_claude_proc_live(proc_root: &Path, pid: u32, expected: &str) -> bool {
     process::claude_proc_start_matches(proc_root, pid, expected)
 }
@@ -277,8 +315,8 @@ pub fn sync_claims_db(
     ),
     AppError,
 > {
-    let raw_entries = registry::read_session_entries(sessions_dirs);
-    sync_claims_entries(conn, proc_root, raw_entries, node_name)
+    let (raw_entries, dir_partial) = registry::read_session_entries_for_inventory(sessions_dirs);
+    sync_claims_entries_with_observation(conn, proc_root, raw_entries, dir_partial, node_name)
 }
 
 /// One claim scan over session file entries in the order given. The scan
@@ -298,6 +336,23 @@ pub fn sync_claims_entries(
     ),
     AppError,
 > {
+    sync_claims_entries_with_observation(conn, proc_root, raw_entries, false, node_name)
+}
+
+#[allow(clippy::type_complexity)]
+pub fn sync_claims_entries_with_observation(
+    conn: &Connection,
+    proc_root: &Path,
+    raw_entries: Vec<SessionFileEntry>,
+    dir_partial: bool,
+    node_name: &str,
+) -> Result<
+    (
+        Vec<(InstanceClaim, SessionFileEntry)>,
+        Vec<ForkNoticeToSend>,
+    ),
+    AppError,
+> {
     // One transaction per scan: an error part-way rolls back every claim and
     // every notice claim it made, so none is recorded without being returned.
     let tx = conn
@@ -307,12 +362,11 @@ pub fn sync_claims_entries(
     // Filter to live entries where process is still alive, proc_start matches, the entry passes
     // SessionFileEntry validation (XB2 F3), and the presented session_id is not already recorded
     // for a non-Claude harness (XS3).
+    let mut valid_entries = Vec::new();
     let mut live_entries = Vec::new();
+    let mut proc_uncertain = std::collections::HashSet::new();
     for e in raw_entries {
         if !registry::validate_session_file_entry(&e) {
-            continue;
-        }
-        if !is_claude_proc_live(proc_root, e.pid, &e.proc_start) {
             continue;
         }
         if is_non_claude_instance(conn, &e.session_id)
@@ -320,7 +374,19 @@ pub fn sync_claims_entries(
         {
             continue;
         }
-        live_entries.push(e);
+        match probe_claude_proc(proc_root, e.pid, &e.proc_start) {
+            ProcLiveness::Live => {
+                valid_entries.push(e.clone());
+                live_entries.push(e);
+            }
+            ProcLiveness::Gone => {
+                valid_entries.push(e);
+            }
+            ProcLiveness::Uncertain => {
+                proc_uncertain.insert((e.session_id.clone(), e.pid, e.proc_start.clone()));
+                valid_entries.push(e);
+            }
+        }
     }
 
     let now = now_epoch_secs();
@@ -348,9 +414,59 @@ pub fn sync_claims_entries(
             e.pid == claim.pid && e.proc_start == claim.proc_start && e.session_id == claim.id
         });
 
-        if !still_presented {
+        if still_presented {
+            let cleared = conn
+                .execute(
+                    "DELETE FROM instance_claim_uncertainty WHERE id = ?1 AND pid = ?2 AND proc_start = ?3",
+                    params![claim.id, claim.pid, claim.proc_start],
+                )
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            if cleared > 0 {
+                crate::observe::inventory_changed(conn);
+            }
+            continue;
+        }
+
+        let in_proc_uncertain =
+            proc_uncertain.contains(&(claim.id.clone(), claim.pid, claim.proc_start.clone()));
+        let switched_session = valid_entries.iter().any(|e| {
+            e.pid == claim.pid && e.proc_start == claim.proc_start && e.session_id != claim.id
+        });
+
+        let should_retire = if !in_proc_uncertain && (!dir_partial || switched_session) {
+            true
+        } else if !in_proc_uncertain
+            && matches!(
+                probe_claude_proc(proc_root, claim.pid, &claim.proc_start),
+                ProcLiveness::Gone
+            )
+        {
+            true
+        } else {
+            conn.execute(
+                "INSERT INTO instance_claim_uncertainty (id, pid, proc_start, uncertain_since) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(id, pid, proc_start) DO NOTHING",
+                params![claim.id, claim.pid, claim.proc_start, now],
+            )
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+            let uncertain_since: i64 = conn
+                .query_row(
+                    "SELECT uncertain_since FROM instance_claim_uncertainty WHERE id = ?1 AND pid = ?2 AND proc_start = ?3",
+                    params![claim.id, claim.pid, claim.proc_start],
+                    |r| r.get(0),
+                )
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            crate::observe::inventory_changed(conn);
+            now.saturating_sub(uncertain_since) >= UNCERTAIN_CLAIM_RETIRE_SECS
+        };
+
+        if should_retire {
             conn.execute(
                 "UPDATE instance_claims SET released = 1 WHERE id = ?1 AND pid = ?2 AND proc_start = ?3",
+                params![claim.id, claim.pid, claim.proc_start],
+            )
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+            conn.execute(
+                "DELETE FROM instance_claim_uncertainty WHERE id = ?1 AND pid = ?2 AND proc_start = ?3",
                 params![claim.id, claim.pid, claim.proc_start],
             )
             .map_err(|e| AppError::Internal(e.to_string()))?;
