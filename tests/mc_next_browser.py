@@ -3757,9 +3757,13 @@ def cell_control_recovery(run, mode):
             page.clock.run_for(2_000)
         expect(page.locator("[data-stream] [data-item]").first).to_be_attached()
         assert len(fx.conns) == before + 1
-        fleet = next(frame for frame in fx.frames[frame_start:]
-                     if frame["type"] == "subscribe" and frame["scope"]["kind"] == "fleet")
-        assert fleet.get("cursor") == "fleet_c1", fleet
+        def fleet_subscriptions():
+            return [frame for frame in fx.frames[frame_start:]
+                    if frame["type"] == "subscribe" and frame["scope"]["kind"] == "fleet"]
+
+        with fx.cond:
+            assert fx.cond.wait_for(fleet_subscriptions, timeout=5)
+        assert fleet_subscriptions()[0].get("cursor") == "fleet_c1", fleet_subscriptions()
     finally:
         context.close()
 
