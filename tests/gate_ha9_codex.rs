@@ -9512,7 +9512,7 @@ async fn codex_restart_continuity_different_process_rebind_drops_tags() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn codex_restart_continuity_long_poll_errors_on_daemon_restart() {
+async fn codex_restart_continuity_pending_read_recovers_on_daemon_restart() {
     let root = "019a0000-0000-7000-8000-000000000905";
     let (env, _sock_dir, agent_sock, _lock_file, self_pid, _) =
         codex_restart_continuity_live_setup(root);
@@ -9545,7 +9545,9 @@ async fn codex_restart_continuity_long_poll_errors_on_daemon_restart() {
     .await
     .unwrap();
 
-    let cfg = McpConfig::new(vec![], "http://127.0.0.1:0".to_string()).with_agent_sock(agent_sock);
+    let slots = env.state.long_poll_semaphore.available_permits();
+    let cfg = McpConfig::new(vec![], "http://127.0.0.1:0".to_string())
+        .with_agent_sock(agent_sock.clone());
     let call_task = tokio::task::spawn_blocking(move || {
         let http = reqwest::blocking::Client::new();
         let meta = extract_codex_meta(Some(&json!({
@@ -9558,24 +9560,36 @@ async fn codex_restart_continuity_long_poll_errors_on_daemon_restart() {
             &cfg,
             &http,
             "replies",
-            &json!({"message_id": sent.message_id, "wait": 30}),
+            &json!({"message_id": sent.message_id, "wait": 1}),
             &meta,
         )
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while env.state.long_poll_semaphore.available_permits() >= slots {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first daemon did not enter the long poll");
     srv.abort();
+    let _ = srv.await;
 
-    let res = tokio::time::timeout(Duration::from_secs(5), call_task)
-        .await
-        .expect("long-poll must surface error promptly when daemon exits")
+    restart_codex_fixture(&env);
+    fs::remove_file(&agent_sock).unwrap();
+    let listener = UnixListener::bind(&agent_sock).unwrap();
+    fs::set_permissions(&agent_sock, fs::Permissions::from_mode(0o600)).unwrap();
+    let srv_state = env.state.clone();
+    let replacement = tokio::spawn(async move {
+        let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
+    });
+    let result = tokio::time::timeout(Duration::from_secs(5), call_task).await;
+    replacement.abort();
+    let _ = replacement.await;
+    let result = result
+        .expect("read did not recover within its deadline")
         .unwrap();
-    assert_eq!(res["isError"], json!(true), "long-poll must error: {res}");
-    let text = res["content"][0]["text"].as_str().unwrap_or("");
-    assert!(
-        text.contains("invalid response JSON from agent socket")
-            || text.contains("failed to read response from agent socket"),
-        "unexpected long-poll error text: {text}"
-    );
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["content"][0]["text"], "[]", "{result}");
 }
 
 async fn gate502_mcp_start(env: &CodexTestEnv) -> (Value, tempfile::TempDir) {
