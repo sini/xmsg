@@ -361,13 +361,7 @@ pub fn verify_svc_process_peer(
     peer: &crate::process::PeerCred,
     name: &str,
 ) -> Result<String, AppError> {
-    let peer_uid = peer.uid;
-    let peer_pid = peer.pid.unwrap_or(0);
-    if peer_uid != my_uid {
-        return Err(AppError::NotRecipient(format!(
-            "peer UID {peer_uid} does not match server UID {my_uid}"
-        )));
-    }
+    verify_service_uid(peer, my_uid)?;
 
     let trusted_path = match trusted_executable(trusted_exes, name) {
         Some(p) => p,
@@ -378,13 +372,46 @@ pub fn verify_svc_process_peer(
         }
     };
 
+    verify_executable_peer(proc_root, trusted_path, peer, name)
+}
+
+pub(crate) fn verify_team_executor_peer(
+    proc_root: &Path,
+    trusted_exes: &HashMap<String, PathBuf>,
+    my_uid: u32,
+    peer: &crate::process::PeerCred,
+) -> Result<(), AppError> {
+    verify_service_uid(peer, my_uid)?;
+    let trusted = trusted_exes
+        .get(TEAM_PREFIX_KEY)
+        .ok_or_else(|| AppError::Denied("no trusted team executor executable configured".into()))?;
+    verify_executable_peer(proc_root, trusted, peer, TEAM_PREFIX_KEY).map(|_| ())
+}
+
+fn verify_service_uid(peer: &crate::process::PeerCred, my_uid: u32) -> Result<(), AppError> {
+    if peer.uid != my_uid {
+        return Err(AppError::NotRecipient(format!(
+            "peer UID {} does not match server UID {my_uid}",
+            peer.uid
+        )));
+    }
+    Ok(())
+}
+
+fn verify_executable_peer(
+    proc_root: &Path,
+    trusted_path: &Path,
+    peer: &crate::process::PeerCred,
+    name: &str,
+) -> Result<String, AppError> {
+    let peer_pid = peer.pid.unwrap_or(0);
     let exe = peer
         .exe_path(proc_root)
         .map_err(|e| AppError::NotFound(format!("process {peer_pid} exe not found: {e}")))?;
 
     let exe_canon = std::fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
     let trusted_canon =
-        std::fs::canonicalize(trusted_path).unwrap_or_else(|_| trusted_path.clone());
+        std::fs::canonicalize(trusted_path).unwrap_or_else(|_| trusted_path.to_owned());
 
     if exe_canon != trusted_canon {
         return Err(AppError::BadRequest(format!(

@@ -1300,6 +1300,11 @@ pub fn execute_tool_with_meta(
                     }
                     let new_id = match reply_val.get("pushedMessageId").and_then(Value::as_str) {
                         Some(id) => Value::String(id.to_string()),
+                        None if outcome == "stored"
+                            && crate::team_brief::is_message(message_id) =>
+                        {
+                            reply_val["reply_id"].clone()
+                        }
                         None if outcome == "stored" => Value::Null,
                         None => {
                             return tool_err(

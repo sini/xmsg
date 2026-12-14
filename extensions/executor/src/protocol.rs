@@ -214,6 +214,8 @@ pub struct DispatchOptions {
     pub base_revision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -542,6 +544,14 @@ impl ControlRequest {
         match &self.action {
             Action::Dispatch(a) => {
                 text(&a.brief)?;
+                if let Some(id) = &a.requested.initial_message {
+                    let Some(hash) = id.strip_prefix("team-brief-") else {
+                        return Err(ContractError::Invalid("initial_message"));
+                    };
+                    if hash.len() != 32 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(ContractError::Invalid("initial_message"));
+                    }
+                }
                 if let Some(w) = &a.requested.workspace {
                     token(&w.repo_identity, "repo_identity")?;
                     token(&w.destination_selector, "destination_selector")?;

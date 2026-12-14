@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use super::{attach_codex_meta, CodexMcpMeta, McpConfig};
 use crate::mission_control::executor_wire::{exchange_line, ExchangeError};
@@ -55,6 +54,8 @@ struct Caller {
     address: String,
     node: String,
     executor_launched: bool,
+    #[serde(default)]
+    team_brief: bool,
 }
 
 fn response(status: &str, code: &str) -> Value {
@@ -154,14 +155,38 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
         return response("refused", "managed_spawn");
     }
 
-    let namespace = serde_json::to_vec(&("xmsg-teams-mcp-v1", &caller.address, key))
-        .expect("string tuple serializes");
-    let request_id = format!("mcp:{}", hex::encode(Sha256::digest(namespace)));
+    let request_id = crate::team_brief::scoped_request(&caller.address, key);
+    let initial_message = if bind_lead && caller.team_brief {
+        let mut prepare = json!({
+            "action":"executor_brief_prepare","schema_version":crate::surface::MCP_SCHEMA_VERSION,
+            "key":key,"team":args["team_id"],"brief":args["brief"],
+        });
+        attach_codex_meta(&mut prepare, meta);
+        let id = exchange(&config.agent_sock, prepare, 4096)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(|reply| reply["status"] == "ok")
+            .and_then(|reply| {
+                reply["message_id"]
+                    .as_str()
+                    .filter(|id| crate::team_brief::is_message(id))
+                    .map(str::to_owned)
+            });
+        let Some(id) = id else {
+            return response("refused", "executor_brief_not_prepared");
+        };
+        Some(id)
+    } else {
+        None
+    };
     let mut command = json!({"request":{
         "version":1,"request_id":request_id,"verb":verb,"target":target,"args":parameters
     }});
     if bind_lead {
         command["lead_address"] = json!(caller.address);
+    }
+    if let Some(id) = &initial_message {
+        command["request"]["args"]["requested"] = json!({"initial_message":id});
     }
     let effect = matches!(name, "spawn" | "stop");
     let uncertain = || {
@@ -215,6 +240,16 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
         output["execution"] = json!({
             "executor":caller.node,"session_id":session,"generation":generation
         });
+    }
+    if output.get("execution").is_some()
+        && output["status"] == "ok"
+        && result["dispatch"]["resolved"]["environment"]["backend"]
+            .get("multiplexer")
+            .is_some()
+    {
+        if let Some(id) = initial_message {
+            output["initial_message_id"] = json!(id);
+        }
     }
     if let Some(address) = result["lead_address"].as_str() {
         let live = if result["replayed"] == true {

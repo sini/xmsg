@@ -1090,6 +1090,29 @@ The executor prunes settled or ended stall rows after
 It keeps at most 16 rows per reason and generation so a flapping
 session also has bounded storage within the retention window.
 
+### Planned initial brief reply
+
+An MCP `spawn` using `lead: "self"` can carry a daemon-prepared message ID with
+the admitted brief. A local tmux worker gets the original brief and its
+`initial_message_id` through the native bootstrap. The daemon checks the
+configured executor executable and the current registered launch witness
+before it binds the message to the admitted execution and generation.
+The first materialization permits one terminal submission. A replay returns
+the same message ID without another submission. An unconfirmed submission
+stays unconfirmed.
+
+The reply-only worker can store one text completion through `reply` with
+`completes: true`. Retrying the same answer returns the same reply ID. Only the
+original parent registration can read it through MCP `replies`. A replacement
+registration cannot answer or read the earlier message. This uses the
+existing local executor trust and supplies no additional tool grant.
+
+An older daemon does not resolve these initial message IDs through its
+ordinary message store. It therefore refuses a reply on such an ID even if
+it understands `completes`. Keep the MCP client, daemon and executor on
+compatible versions for handback. An admitted initial message whose daemon
+cannot verify it is left without an initial submission.
+
 ### Status readiness
 
 A `StatusReport` also carries `ready` and `address`. With `bus` configured, the

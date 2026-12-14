@@ -358,6 +358,12 @@ impl Journal {
         attested_principal: Option<&crate::auth::TrustedPrincipal>,
         lead_address: Option<&str>,
     ) -> Result<ControlReply, ErrorCode> {
+        if lead_address.is_none()
+            && matches!(&request.action, Action::Dispatch(args)
+            if args.requested.initial_message.is_some())
+        {
+            return Err(ErrorCode::MalformedFrame);
+        }
         if let Action::Lookup(args) = &request.action {
             return self.lookup_attested(principal, &args.request_id);
         }

@@ -622,11 +622,19 @@ fn end_group(pid: u32) -> Result<(), SupervisorError> {
     )
 }
 
+struct InitialBrief {
+    message_id: String,
+    request_id: String,
+    team: String,
+    parent: String,
+}
+
 struct TerminalBus {
     options: xmsg::client::ClientOptions,
     runtime: tokio::runtime::Runtime,
     nonce: String,
     brief: Option<String>,
+    initial: Option<InitialBrief>,
     next_check: Instant,
     address: Option<String>,
 }
@@ -635,6 +643,7 @@ impl TerminalBus {
     fn new(
         config: &crate::content::BusConfig,
         brief: Option<String>,
+        initial: Option<InitialBrief>,
     ) -> Result<Self, SupervisorError> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
@@ -649,6 +658,7 @@ impl TerminalBus {
                 .build()?,
             nonce: hex::encode(bytes),
             brief,
+            initial,
             next_check: Instant::now(),
             address: None,
         })
@@ -691,6 +701,56 @@ impl TerminalBus {
         }
         if self.address.is_some() {
             if let Some(brief) = self.brief.take() {
+                let brief = if let Some(initial) = &self.initial {
+                    use sha2::{Digest, Sha256};
+                    let request = xmsg::client::ExecutorBriefRequest {
+                        request_id: initial.request_id.clone(),
+                        team: initial.team.clone(),
+                        brief_digest: hex::encode(Sha256::digest(&brief)),
+                        parent: initial.parent.clone(),
+                        session: identity.session_id.clone(),
+                        generation: identity.generation,
+                        nonce: self.nonce.clone(),
+                        pane_pid: attach.pid,
+                    };
+                    match self
+                        .runtime
+                        .block_on(xmsg::client::materialize_executor_brief(
+                            &self.options,
+                            &request,
+                        )) {
+                        Ok(Some(receipt))
+                            if receipt.message_id == initial.message_id
+                                && receipt.parent == initial.parent
+                                && receipt.submit =>
+                        {
+                            format!(
+                                "xmsg message {} from {} for execution {}/g{}. {} When done, reply to this message ID using xmsg Reply with completes=true.",
+                                receipt.message_id, receipt.parent, identity.session_id,
+                                identity.generation, brief,
+                            )
+                        }
+                        Ok(Some(receipt))
+                            if receipt.message_id == initial.message_id
+                                && receipt.parent == initial.parent
+                                && !receipt.submit =>
+                        {
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            eprintln!("executor: initial message submission unavailable: {error}");
+                            return Ok(());
+                        }
+                        _ => {
+                            eprintln!(
+                                "executor: initial message receipt did not match the admission"
+                            );
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    brief
+                };
                 if adapter
                     .submit_line(
                         attach,
@@ -785,11 +845,30 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         let (_, request, _) = retry_metadata(&mut journal, ready_by, |journal| {
             crate::lifecycle::effect_request(&journal.db, admission)
         })?;
-        let brief = match request.action {
-            crate::protocol::Action::Dispatch(args) => Some(args.brief),
-            _ => None,
+        let (brief, initial) = match request.action {
+            crate::protocol::Action::Dispatch(args) => {
+                let initial = if let Some(message_id) = args.requested.initial_message {
+                    let parent = retry_metadata(&mut journal, ready_by, |journal| {
+                        journal.db.query_row(
+                            "SELECT address FROM stall_lead_bindings WHERE session_id=?1 AND generation=?2",
+                            rusqlite::params![identity.session_id, i64::try_from(identity.generation).map_err(|_| ErrorCode::InvalidConfiguration)?],
+                            |row| row.get(0),
+                        ).map_err(crate::journal::metadata_error)
+                    })?;
+                    Some(InitialBrief {
+                        message_id,
+                        request_id: request.request_id,
+                        team: team.clone(),
+                        parent,
+                    })
+                } else {
+                    None
+                };
+                (Some(args.brief), initial)
+            }
+            _ => (None, None),
         };
-        Some(TerminalBus::new(bus, brief)?)
+        Some(TerminalBus::new(bus, brief, initial)?)
     } else {
         None
     };

@@ -490,6 +490,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         // Plugin registrations end with this connection, so their tables are not schema N's.
         conn.execute_batch(crate::plugin::SCHEMA)?;
         conn.execute_batch(SCHEMA_N)?;
+        crate::team_brief::init(conn)?;
         conn.execute_batch(crate::session_context::SCHEMA)?;
         conn.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
         conn.execute_batch(crate::message_body::SCHEMA)?;
@@ -685,6 +686,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(crate::plugin::SCHEMA)?;
     tx.execute_batch(SCHEMA_N)?;
+    crate::team_brief::init(&tx)?;
     tx.execute_batch(crate::session_context::SCHEMA)?;
     tx.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
     tx.execute_batch(crate::message_body::SCHEMA)?;

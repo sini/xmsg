@@ -181,3 +181,6 @@ pub mod public_selection;
 mod transcript;
 #[cfg(feature = "daemon")]
 mod transcript_fs;
+
+#[cfg(feature = "daemon")]
+mod team_brief;

@@ -1763,6 +1763,12 @@ fn exercise_multiplexer_brief(starter: bool) {
     }
     use std::os::unix::net::{UnixListener, UnixStream};
 
+    fn agent_call(socket: &Path, frame: Value) -> Value {
+        let mut stream = UnixStream::connect(socket).unwrap();
+        writeln!(stream, "{frame}").unwrap();
+        serde_json::from_str(&read_line_with_poll(stream, Duration::from_secs(10))).unwrap()
+    }
+
     struct ScratchDaemon(Child);
     impl Drop for ScratchDaemon {
         fn drop(&mut self) {
@@ -1785,6 +1791,8 @@ fn exercise_multiplexer_brief(starter: bool) {
                 .arg(root.join("http.sock"))
                 .arg("--register-sock")
                 .arg(root.join("register.sock"))
+                .arg("--svc-exe")
+                .arg(format!("team_*={}", env!("CARGO_BIN_EXE_xmsg-executor")))
                 .arg("--agent-sock")
                 .arg(root.join("agent.sock"))
                 .arg("--peers-file")
@@ -1816,6 +1824,8 @@ fn exercise_multiplexer_brief(starter: bool) {
     let mut daemon = None;
     let mut inbox = None;
     let mut address = String::new();
+    let mut parent_inbox = None;
+    const PARENT: &str = "0199cecf-6000-7000-8000-000000006002";
     const SESSION: &str = "0199cecf-6000-7000-8000-000000006000";
     const DESCENDANT: &str = "0199cecf-6000-7000-8000-000000006001";
     let f = start_with(&[], |_, socket, configuration| {
@@ -1840,6 +1850,18 @@ fn exercise_multiplexer_brief(starter: bool) {
             "name_patterns": ["public-fixture-*"],
             "launch_journal": configuration.paths.journal,
         }).to_string()).unwrap();
+        if starter {
+            let pid = std::process::id();
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            let start = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(19).unwrap();
+            let path = root.join("parent.sock");
+            parent_inbox = Some(UnixListener::bind(&path).unwrap());
+            std::fs::write(sessions.join(format!("{pid}.json")), json!({
+                "pid":pid,"sessionId":PARENT,"name":"fixture parent","cwd":root,
+                "kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,
+                "procStart":start,"messagingSocketPath":path
+            }).to_string()).unwrap();
+        }
         daemon = Some(start_daemon(&daemon_bin, root));
         let until = Instant::now() + Duration::from_secs(10);
         let mut stream = loop {
@@ -1882,6 +1904,19 @@ fn exercise_multiplexer_brief(starter: bool) {
             String::new()
         };
         let first_input = if starter { "Reply with only READY. Do not use tools." } else { "register" };
+        let reply = if starter {
+            format!(
+                r#"
+set -- $line
+[ "$1" = xmsg ] && [ "$2" = message ] || exit 9
+printf '{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"reply","arguments":{{"message_id":"%s","text":"synthetic answer","completes":true}}}}}}\n' "$3" |
+  '{}' mcp --reply-only --agent-sock '{}'
+"#,
+                daemon_bin.display(), agent_socket.display(),
+            )
+        } else {
+            String::new()
+        };
         let script = format!(r#"#!/bin/sh
 printf 'waiting to register\n'
 {gate}IFS= read -r register
@@ -1899,6 +1934,7 @@ printf '{{"pid":%s,"sessionId":"{DESCENDANT}","name":"public-fixture-child","cwd
 '{}' mcp --agent-sock '{}' </dev/null
 while IFS= read -r line; do
   printf 'received: %s\n' "$line"
+{reply}
 done
 "#, inbox_socket.display(), sessions.display(), find("sleep").unwrap().display(), inbox_socket.display(), sessions.display(), daemon_bin.display(), agent_socket.display());
         let native = &mut configuration.programs[0].native;
@@ -1907,14 +1943,32 @@ done
     }).unwrap();
 
     let session = "xmsg-team-session-1-g1";
+    let agent = f.socket.with_file_name("agent.sock");
+    let mut initial_id = None;
     if starter {
-        let receipt = f.call(
-            "dispatch",
-            "dispatch",
-            json!({"kind":"team","team_id":"team"}),
-            json!({"brief":"attachable teammate"}),
-        );
-        assert_eq!(receipt["receipt"]["authorization"]["state"], "allowed");
+        let mut parent = Command::new(&daemon_bin)
+            .env_clear()
+            .args(["mcp", "--agent-sock"])
+            .arg(&agent)
+            .arg("--executor-lifecycle-socket")
+            .arg(&f.configuration.paths.lifecycle_socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(parent.stdin.take().unwrap(), "{}", json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"spawn","arguments":{
+                    "request_id":"dispatch","team_id":"team","brief":"attachable teammate","lead":"self"
+                }
+            }
+        })).unwrap();
+        let output = parent.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let receipt = &response["result"]["structuredContent"];
+        assert_eq!(receipt["status"], "ok", "{receipt}");
+        initial_id = Some(receipt["initial_message_id"].as_str().unwrap().to_owned());
         let until = Instant::now() + Duration::from_secs(40);
         while !f.socket.with_file_name("waiting-for-composer").is_file() {
             if Instant::now() >= until {
@@ -1981,17 +2035,71 @@ done
     );
     drop(journal);
 
+    let marker = initial_id.as_ref().map_or_else(
+        || "received: attachable teammate".to_owned(),
+        |id| format!("received: xmsg message {id}"),
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let screen = f.screen(session);
-        if screen.contains("received: attachable teammate") {
-            assert_eq!(screen.matches("received: attachable teammate").count(), 1);
+        if screen.contains(&marker) {
+            assert_eq!(screen.matches(&marker).count(), 1);
             break;
         }
-        assert!(Instant::now() < deadline, "brief missing: {screen}");
+        if Instant::now() >= deadline {
+            let root = f.socket.parent().unwrap();
+            let states: Vec<_> = std::fs::read_dir(root.join("runtime"))
+                .unwrap()
+                .flatten()
+                .map(|entry| {
+                    let logs: Vec<_> = std::fs::read_dir(entry.path())
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|file| {
+                            std::fs::read_to_string(file.path())
+                                .ok()
+                                .filter(|text| text.contains("executor: initial message"))
+                        })
+                        .collect();
+                    (entry.file_name(), logs)
+                })
+                .collect();
+            let bus = rusqlite::Connection::open(root.join("bus.db")).unwrap();
+            let token: (String, Option<String>) = bus
+                .query_row(
+                    "SELECT message_id, claim FROM executor_initial_briefs",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+            let action: (String, Option<String>) = journal.query_row(
+                "SELECT payload,(SELECT address FROM stall_lead_bindings WHERE session_id='session-1') FROM admissions WHERE verb='\"dispatch\"'",
+                [], |row| Ok((row.get(0)?,row.get(1)?)),
+            ).unwrap();
+            panic!("brief missing: {screen}; runtime diagnostics: {states:?}; bus={token:?} executor={action:?}");
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let expect_completion = |id: &str| {
+        let reply = agent_call(
+            &agent,
+            json!({
+                "action":"replies","schema_version":xmsg::client::SCHEMA_VERSION,
+                "message_id":id, "wait":5,
+            }),
+        );
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["replies"].as_array().unwrap().len(), 1, "{reply}");
+        assert_eq!(reply["replies"][0]["text"], "synthetic answer");
+        assert_eq!(reply["replies"][0]["session_id"], "session-1");
+        assert_eq!(reply["replies"][0]["generation"], 1);
+        assert_eq!(reply["replies"][0]["completes"], true);
+        reply["replies"][0]["reply_id"].as_str().unwrap().to_owned()
+    };
+    let reply_id = initial_id.as_ref().map(|id| expect_completion(id));
     let root = f.socket.parent().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -2024,12 +2132,10 @@ done
     let _restarted = start_daemon(&daemon_bin, f.socket.parent().unwrap());
     let restored = f.status_until("bus registration restored", |s| s["ready"] == true);
     assert_eq!(restored["address"], address);
-    assert_eq!(
-        f.screen(session)
-            .matches("received: attachable teammate")
-            .count(),
-        1
-    );
+    assert_eq!(f.screen(session).matches(&marker).count(), 1);
+    if let Some(id) = &initial_id {
+        assert_eq!(Some(expect_completion(id)), reply_id);
+    }
     assert_eq!(
         f.screen(session)
             .matches("registration input received")
