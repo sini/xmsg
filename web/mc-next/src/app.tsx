@@ -335,6 +335,7 @@ interface ListProps {
   onEarlier?: () => void;
   earlier?: ComponentChildren;
   after?: ComponentChildren;
+  requestShortcut?: ComponentChildren;
   live?: boolean;
   rawTrace?: boolean;
 }
@@ -594,16 +595,19 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     }
   }
 
-  render({ items, names, serverNow, folds, onWant, earlier, after, live, rawTrace = false }: ListProps) {
+  render({ items, names, serverNow, folds, onWant, earlier, after, requestShortcut, live, rawTrace = false }: ListProps) {
     return (
       <div class={`mc-stream${live ? " mc-live-transcript" : ""}`} ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
         aria-label="Session timeline" data-stream>
         {earlier}
-        {this.state.newEntry ? <div class="mc-new-entries"><button type="button" class="mc-btn" onClick={() => {
-          this.followKey = this.state.newEntry;
-          this.scrollToAnchor(null);
-          this.setState({ newEntry: null });
-        }}>New messages</button></div> : null}
+        <div class="mc-new-entries">
+          {requestShortcut}
+          {this.state.newEntry ? <button type="button" class="mc-btn" onClick={() => {
+            this.followKey = this.state.newEntry;
+            this.scrollToAnchor(null);
+            this.setState({ newEntry: null });
+          }}>New messages</button> : null}
+        </div>
         <ol class="mc-items" aria-live="polite" aria-relevant="additions" data-transcript-events={items.some((item) => item.kind === "tx") ? "" : undefined}>
           {(rawTrace ? items : groupToolRows(items)).map((it) => it.kind === "tools"
             ? <ToolBlockRow key={it.key} block={it} />
@@ -912,6 +916,52 @@ class RequestCards extends Component<CardsProps> {
       </section>
     );
   }
+}
+
+/** Surface only a current inline decision whose card is outside the reading viewport. */
+function RequestShortcut({ client, requests }: { client: Client; requests: PendingRequest[] }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const now = client.store.nowServerMs(useNow(client));
+  const eligible = requests.flatMap((request) => {
+    if (!request.decide || request.kind !== "decide" ||
+        request.expiresAt === undefined || request.expiresAt <= now) return [];
+    const d = request.decide;
+    const decision = client.store.executorDecisions.get(decisionKey(d.node, d.session, d.generation, d.approvalRef));
+    return decisionBusy(decision?.state) ? [] : [request.key];
+  });
+  const keys = JSON.stringify(eligible);
+  const [offscreen, setOffscreen] = useState<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    setOffscreen(undefined);
+    const stream = ref.current?.closest("[data-stream]");
+    if (!stream || eligible.length === 0) return;
+    const outside = new Set<string>();
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const key = entry.target.getAttribute("data-request");
+        if (!key) continue;
+        if (entry.isIntersecting) outside.delete(key);
+        else outside.add(key);
+      }
+      setOffscreen(eligible.find((key) => outside.has(key)));
+    }, { root: stream });
+    for (const key of eligible) {
+      const card = stream.querySelector(`[data-request="${CSS.escape(key)}"]`);
+      if (card) observer.observe(card);
+    }
+    return () => observer.disconnect();
+  }, [keys]);
+  return <span ref={ref}>{offscreen && eligible.includes(offscreen) ? (
+    <button type="button" class="mc-btn" onClick={() => {
+      const card = ref.current?.closest("[data-stream]")?.querySelector<HTMLElement>(
+        `[data-request="${CSS.escape(offscreen)}"]`);
+      const review = card?.querySelector<HTMLDetailsElement>(".mc-req-review");
+      if (!review) return;
+      review.open = true;
+      card?.scrollIntoView({ block: "nearest" });
+      review.querySelector("summary")?.focus({ preventScroll: true });
+    }}>Review request</button>
+  ) : null}</span>;
 }
 
 function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
@@ -1453,6 +1503,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus}
           after={<RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />}
+          requestShortcut={requests.length ? <RequestShortcut client={client} requests={requests} /> : null}
           onEarlier={wsOpen && !mine?.error && !client.historyError ? loadEarlier : undefined}
           rawTrace={rawTrace} live={showHarness && !!live && typeof target !== "string" && target.live} />
       </div>

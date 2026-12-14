@@ -4215,6 +4215,57 @@ def cell_catch_up_request(run):
         context.close()
 
 
+def cell_catch_up_request_backscrolled(run):
+    run.fx.attest = True
+    owner, reply = catch_up_fixture(run.fx, 30, history_rows=30)
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, None, push=False, binding=bound(LEAD))
+    context = run.browser.new_context(viewport={"width":390,"height":844}, has_touch=True)
+    context, page = run.page(conv_hash(WS1, LEAD), context=context)
+    try:
+        expect(page.locator("nav.mc-picker")).not_to_be_visible()
+        anchor = page.get_by_text("Earlier fixture entry 12", exact=True)
+        expect(anchor).to_be_attached()
+        anchor.evaluate("""row => {
+            const box = row.closest('[data-stream]');
+            box.dispatchEvent(new WheelEvent('wheel', {deltaY:-100}));
+            box.scrollTop += row.getBoundingClientRect().top-box.getBoundingClientRect().top;
+            box.dispatchEvent(new Event("scroll"));
+        }""")
+        expect(anchor).to_be_in_viewport()
+        wait_quiet(page)
+        position = "el => el.getBoundingClientRect().top"
+        top = anchor.evaluate(position)
+        shortcut = page.get_by_role("button", name="Review request", exact=True)
+        expect(shortcut).to_have_count(0)
+
+        page.clock.install()
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD,
+                            approval(ref="short-request", expires=NOW + 10), binding=bound(LEAD))
+        expect(shortcut).to_be_in_viewport()
+        assert abs(anchor.evaluate(position) - top) <= 2
+        expect(page.get_by_role("button", name="New messages", exact=True)).to_have_count(0)
+        page.clock.fast_forward(12000)
+        expect(shortcut).to_have_count(0)
+        assert abs(anchor.evaluate(position) - top) <= 2
+
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), binding=bound(LEAD))
+        expect(shortcut).to_be_in_viewport()
+        assert abs(anchor.evaluate(position) - top) <= 2
+        shortcut.click()
+        request = card(page, "decide")
+        expect(request.get_by_role("button", name="Approve", exact=True)).to_be_in_viewport()
+        expect(request.locator(".mc-req-review > summary")).to_be_focused()
+        expect(shortcut).to_have_count(0)
+        assert not frames_of(run.fx, "prepare"), "revealing the card sent a command"
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, None, binding=bound(LEAD))
+        expect(request).to_have_count(0)
+        expect(shortcut).to_have_count(0)
+    finally:
+        context.close()
+        for mid in (owner, reply):
+            BODIES.pop(mid, None)
+
+
 def cell_catch_up_header(run):
     for width, height, touch, row in ((1536,1152,True,44),(1152,1536,True,44),
                                       (1280,720,False,36),(390,844,True,44)):
@@ -4286,6 +4337,7 @@ def cell_catch_up_anchor(run):
 CELLS = {
     "catch-up-order": cell_catch_up_order,
     "catch-up-request": cell_catch_up_request,
+    "catch-up-request-backscrolled": cell_catch_up_request_backscrolled,
     "catch-up-header": cell_catch_up_header,
     "catch-up-anchor": cell_catch_up_anchor,
     "interrupt-confirm": cell_interrupt_confirm,
@@ -4408,11 +4460,13 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("catch-up-order", "catch-up-request", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("catch-up-miss-offscreen-request", "catch-up-request-backscrolled", "app.tsx",
+     "else outside.add(key);", "else outside.delete(key);"),
     ("catch-up-tools-ungrouped", "catch-up-order", "app.tsx",
      "(rawTrace ? items : groupToolRows(items)).map", "items.map"),
     ("mobile-keep-unproven-outgoing", "mobile-unproven-outgoing", "client.ts",

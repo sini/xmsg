@@ -223,8 +223,8 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
 .mc-session-controls .mc-session-panel .mc-sources { flex-wrap: wrap; }
 .mc-session-row .mc-session-panel .mc-btn { min-height: 36px; }
 .mc-xmsg { position: relative; }
-.mc-new-entries { position: absolute; top: auto; bottom: .55rem; inset-inline: 0; height: auto; display: flex; justify-content: center; pointer-events: none; }
-.mc-new-entries > button { pointer-events: auto; }
+.mc-new-entries { position: absolute; top: auto; bottom: .55rem; inset-inline: 0; height: auto; display: flex; justify-content: center; flex-wrap: wrap; gap: .35rem; pointer-events: none; }
+.mc-new-entries button { pointer-events: auto; }
 .mc-msg, .mc-tx-user, .mc-tx-assistant { margin: 0; background: transparent; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
 .mc-msg.mc-outgoing { border-inline-start: 3px solid var(--accent); }
 .mc-msg.mc-outgoing[data-outgoing-actor] { border-inline-start-color: hsl(var(--mc-actor-hue) 50% 50%); }
