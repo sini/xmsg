@@ -193,17 +193,24 @@ directory is recreated cleanly. Never edit `owner.json` by hand.
 ### Harness revocation rollback gate
 
 Persisted runtime harness revocations live in SQLite (`revoked_harnesses`), which older binaries do
-not read. Before starting an older daemon binary with `--harnesses-file`, carry forward every
-persisted revocation into the older binary's config allowlist deny field (`revoked_harnesses`):
+not read. Before rolling back to an older daemon binary:
+
+1. **Stop or quiesce the current daemon** (revocation writer) before exporting, so no revocation
+   committed after the SQLite snapshot can be missed.
+2. **Export persisted revocations** into `revoked_harnesses` in a writable config file:
 
 ```sh
 python3 scripts/rollback-preflight-harnesses.py \
   --db /path/to/xmsg.db \
-  --harnesses-file /path/to/harnesses.json
+  --harnesses-file /path/to/harnesses.json \
+  --output /path/to/harnesses-rollback.json
 ```
 
-If that export cannot complete or reconcile cleanly, omit `--harnesses-file` when starting the
-older daemon so declared plugin harness registration remains disabled.
+For fleet hosts with a read-only declarative `--harnesses-file` (for example under `/nix/store`),
+always pass `--output` to write a private `0600` copy and never mutate the Nix store.
+3. **Start the older daemon only with the resulting `--harnesses-file`** path. If the export or
+   reconciliation fails, omit `--harnesses-file` when starting the older daemon so declared plugin
+   harness registration remains disabled.
 
 ## What clients do
 
