@@ -913,22 +913,30 @@ def cell_text_batch(run):
     waits and is read again; a denied row keeps its own reason."""
     run.fx.batch = True
     run.fx.rate_limit_once = {f"m-{PAIRS - 2}"}
-    context, page = open_lead(run)
+    context = run.browser.new_context(viewport={**run.viewport, "height": 2400})
+    context, page = open_lead(run, context=context)
     try:
         expect(page.locator(".mc-text").filter(has_text=send_text(PAIRS - 1))).to_be_visible(timeout=8000)
         # m-10's first answer is rate limited (its reply row, the first item naming m-10): it waits, then is read again.
         expect(page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 2))).to_be_visible(timeout=25000)
+        for text in (send_text(0), reply_text(0), TRAVEL_TEXT):
+            expect(page.locator(".mc-text").filter(has_text=text)).to_be_attached()
+
         singles = [f for f in run.fx.frames if f["type"] in ("message_body", "transcript")]
         assert not singles, f"per-row reads beside text_batch: {singles[:3]}"
-        batches = [f for f in run.fx.frames if f["type"] == "text_batch"]
-        items = [i for f in batches for i in f["items"]]
-        assert {"node": BOX, "message_id": f"m-{PAIRS - 1}", "seq": 1} in items, items[:6]
-        print(f"  text_batch requests: {len(batches)}, rows each: {[len(f['items']) for f in batches]}", flush=True)
-        first = batches[0]["items"]
-        assert len(first) > 1, f"the first request named one row: {first}"
-        # One request for the page, one for the row whose answer was rate limited.
-        assert len(batches) == 2, f"{len(batches)} text_batch requests: {[len(f['items']) for f in batches]}"
-        assert batches[1]["items"] == [{"node": BOX, "message_id": f"m-{PAIRS - 2}", "seq": 1}], batches[1]["items"]
+        batches = [f["items"] for f in run.fx.frames if f["type"] == "text_batch"]
+        sizes = [len(batch) for batch in batches]
+        print(f"  text_batch requests: {len(batches)}, rows each: {sizes}", flush=True)
+        assert batches and all(1 <= size <= 100 for size in sizes), sizes
+        assert any(size > 1 for size in sizes), f"every batch named one row: {sizes}"
+
+        rows = [(item["node"], item["message_id"], item.get("seq")) for batch in batches for item in batch]
+        expected = {(WS1, f"m-{i}", None) for i in range(PAIRS)}
+        expected.update((BOX, f"m-{i}", 1) for i in range(PAIRS))
+        expected.add((LAP, "m-travel", None))
+        assert set(rows) == expected, (expected - set(rows), set(rows) - expected)
+        retried = (BOX, f"m-{PAIRS - 2}", 1)
+        assert rows.count(retried) >= 2, rows
         assert not page.errors, page.errors
     finally:
         context.close()
