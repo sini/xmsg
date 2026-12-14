@@ -3201,7 +3201,7 @@ async fn s10_codex_mc_send_e2e_and_target_changed() {
         ),
     )
     .unwrap();
-    let owner_exe = fs::canonicalize(format!("/proc/{owner_pid}/exe")).unwrap();
+    let owner_exe = fs::canonicalize(std::env::current_exe().unwrap()).unwrap();
     let codex_cfg = xmsg::codex::CodexConfig {
         trusted_codex_exes: vec![owner_exe],
         codex_homes: vec![fs::canonicalize(&codex_home).unwrap()],
