@@ -764,13 +764,32 @@ async fn test_oracle_3a_hub_forwards_canonical_origin() {
     let (status, body) = hop_send(&origin, &h_pin, h.fed_port, &r, "via the hub").await;
     assert_eq!(status, 202, "{r} through the hub: {body}");
     let line = wait_line(&bob).await.expect("bob on C receives the relay");
+    let payload: Value = serde_json::from_str(&line).unwrap();
+    let envelope = payload["message"]["content"].as_str().unwrap();
     assert!(
-        line.contains(&format!("alice@{l_name}")),
-        "C has no nickname for L, so it sees L's canonical name {l_name}: {line}"
+        envelope.starts_with(&format!(
+            "<cross-session-message from-name=\"Alice · alice@{l_name}\">"
+        )),
+        "the sender badge shows L's canonical name: {envelope}"
     );
     assert!(
-        !line.contains("laptop") && !line.contains("@hub") && !line.contains(&h_name),
-        "neither H's nickname for L nor H's own name stands for the origin: {line}"
+        envelope.contains(&format!(" ref=alice@{l_name} ")),
+        "{envelope}"
+    );
+    assert!(
+        envelope
+            .lines()
+            .any(|line| line == format!("[xmsg] via={h_name}")),
+        "{envelope}"
+    );
+    assert_eq!(
+        envelope.matches(&h_name).count(),
+        1,
+        "hub appears only in via: {envelope}"
+    );
+    assert!(
+        !envelope.contains("laptop") && !envelope.contains("@hub"),
+        "{envelope}"
     );
 }
 
