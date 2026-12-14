@@ -766,8 +766,8 @@ fn test_claude_hook_non_blocking_exits_for_all_installed_events() {
         );
     }
 
-    // 3. Deliberate PreToolUse identity-check refusal still exits 2.
-    let (rc_refuse, out_refuse, _err_refuse) = run_with_args(
+    // 3. Under F8, non-string `agent_id` in PreToolUse is non-blocking (rc 0) and performs no rewrite.
+    let (rc_refuse, out_refuse, err_refuse) = run_with_args(
         &[],
         &json!({
             "hook_event_name": "PreToolUse",
@@ -776,10 +776,11 @@ fn test_claude_hook_non_blocking_exits_for_all_installed_events() {
         .to_string(),
     );
     assert_eq!(
-        rc_refuse, 2,
-        "deliberate PreToolUse identity refusal must exit 2"
+        rc_refuse, 0,
+        "F8: PreToolUse with non-string agent_id must be non-blocking: {err_refuse}"
     );
-    assert!(out_refuse.is_empty());
+    assert!(!out_refuse.contains("updatedInput"));
+    assert!(!out_refuse.contains("permissionDecision"));
 }
 
 // =============================================================================
