@@ -329,7 +329,9 @@ In this first version you can:
   to control which sources are visible. The entry-kind filters further narrow the list and persist
   across sessions and reloads. Scroll up or choose **Load earlier** to request older entries from
   each visible source with more history. The view keeps your place as pages arrive. When you are
-  away from the bottom, **New entries** takes you back to the tail.
+  away from the bottom, **New entries** takes you back to the tail. At the tab's 2,000-row xmsg
+  limit, loading earlier entries keeps the reading window contiguous and drops rows from its
+  newest end. **Jump to latest** reloads the newest xmsg page when there is a gap at that end.
 - **Check coverage.** The sources keep their own cursors and permissions. A pending or unavailable
   source leaves the timeline provisional. Gaps and read refusals appear next to the affected
   source's status. Older nodes that page their transcripts oldest-first show that limitation.

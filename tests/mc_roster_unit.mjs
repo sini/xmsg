@@ -1779,3 +1779,33 @@ test("documented text payloads keep identifiers and frames bounded", () => {
   assert.throws(() => decodeServerMessage(JSON.stringify(body("a")).replace('"m"', JSON.stringify("é".repeat(2049)))), DecodeError);
   assert.throws(() => decodeServerMessage(JSON.stringify({ v: 1, type: "tick", server_at: 1, text: "a".repeat(4097) })), DecodeError);
 });
+
+test("F6: older pages at the channel cap keep a contiguous window through the start", () => {
+  const store = new RosterStore();
+  store.allocSub("fleet");
+  const exchange = (n) => ({ kind: "exchange", node: "n1", event: {
+    sequence: n, persisted_at: n, observed_at: n,
+    kind: "message_recorded", message_id: String(n), available: "not_recorded",
+  } });
+  const page = (first, last, before) => store.applyMessage({
+    v: 1, type: "history_page", re: 1, before, truncated: false,
+    items: Array.from({ length: last - first + 1 }, (_, i) => exchange(first + i)),
+  }, 0, 0);
+  const live = (n) => store.applyMessage({
+    v: 1, type: "event", sub: "fleet", seq: n, cursor: String(n), at: n, delta: exchange(n),
+  }, 0, n);
+  const ids = () => store.channelRows.map((row) => Number(row.message_id));
+  for (let last = 2600; last > 600; last -= 200) page(last - 199, last, String(last - 199));
+  assert.equal(store.channelRows.length, 2000);
+  store.channelReadingEarlier = true;
+  assert.equal(live(2601), true);
+  assert.equal(store.channelNewerGap, true);
+  assert.deepEqual(ids(), Array.from({ length: 2000 }, (_, i) => i + 601));
+  for (let last = 600; last > 0; last -= 200) {
+    page(last - 199, last, last === 200 ? undefined : String(last - 199));
+    live(3301 - last);
+    assert.deepEqual(ids(), Array.from({ length: 2000 }, (_, i) => last - 199 + i));
+    assert.equal(store.channelNewerGap, true);
+  }
+  assert.equal(store.historyCursor, undefined);
+});

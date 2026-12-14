@@ -9,7 +9,7 @@ import { Component, Fragment, h } from "preact";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
-import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName } from "../../mc-roster/src/projection.ts";
+import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
@@ -233,26 +233,10 @@ type Item =
   | { kind: "section"; scope: Scope; key: string; label: string }
   | { kind: "tx"; scope: "bound"; key: string; ev: HarnessEvent | HarnessLiveDisplay; order: DisplayKey };
 
-type DisplayKey = [at: number, origin: string, stream: string, offset: number, key: string];
-
-function stableText(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function compareDisplay(a: DisplayKey, b: DisplayKey): number {
-  return (a[0] === b[0] ? 0 : a[0] < b[0] ? -1 : 1) ||
-    stableText(a[1], b[1]) || stableText(a[2], b[2]) || a[3] - b[3] || stableText(a[4], b[4]);
-}
-
 function displayKey(item: Exclude<Item, { kind: "section" }>): DisplayKey {
   if (item.kind === "tx" || item.kind === "outgoing") return item.order;
   const row = item.kind === "msg" ? item.row : item.rows[0].row;
-  let earliest: DisplayKey | undefined;
-  for (const stage of row.stages) {
-    const key: DisplayKey = [stage.persisted_at * 1000, stage.node, "xmsg", stage.sequence, row.key];
-    if (!earliest || compareDisplay(key, earliest) < 0) earliest = key;
-  }
-  return earliest ?? [row.first_at * 1000, "", "xmsg", 0, row.key];
+  return channelDisplayKey(row);
 }
 
 /** Rows with text stay in the reading stream; each non-text run with at least one settled reason
@@ -1063,14 +1047,22 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   // An unknown generation keeps and resumes nothing: no draft, no selection, no position.
   const unknown = conv.generation === 0;
   const place = useRef<Place>(unknown ? { anchor: null, selection: null, draft: "" } : loadPlace(conv.key)).current;
+  const [historyView, setHistoryView] = useState(0);
   const saveTimer = useRef<number | null>(null);
   const save = () => {
+    store.channelReadingEarlier = place.anchor !== null;
     if (unknown || client.epoch !== epoch.current) return;
     if (saveTimer.current === null) {
       saveTimer.current = window.setTimeout(() => { saveTimer.current = null; if (client.epoch === epoch.current) savePlace(conv.key, place); }, 150);
     }
   };
-  useEffect(() => () => { if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place); }, []);
+  useEffect(() => {
+    store.channelReadingEarlier = place.anchor !== null;
+    return () => {
+      store.channelReadingEarlier = false;
+      if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place);
+    };
+  }, []);
   let folds = FOLDS.get(conv.key);
   if (!folds) FOLDS.set(conv.key, folds = new Map());
 
@@ -1301,7 +1293,16 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       <RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
-        <MessageList items={items} sig={signature(items, nameSig) + `/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
+        {showXmsg && store.channelNewerGap ? <p class="mc-muted" role="status">Newer xmsg messages are outside this window.{" "}
+          <button type="button" class="mc-btn" disabled={!wsOpen || store.historyLoading} onClick={() => {
+            if (client.jumpToLatestHistory()) {
+              place.anchor = null;
+              place.selection = null;
+              save();
+              setHistoryView((view) => view + 1);
+            }
+          }}>Jump to latest</button></p> : null}
+        <MessageList key={historyView} items={items} sig={signature(items, nameSig) + `/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus} onEarlier={wsOpen && !mine?.error && !client.historyError ? loadEarlier : undefined}
           live={showHarness && !!live && typeof target !== "string" && target.live} />
