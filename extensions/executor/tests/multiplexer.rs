@@ -285,7 +285,7 @@ fn configuration(root: &Path, tmux: PinnedExecutable, quit_keys: Vec<String>) ->
             native_model_id: "fixture-native-model".into(),
             terminal: Some(TerminalProgram {
                 starter: false,
-                agy_reply_mcp_allow: false,
+                agy_xmsg_mcp_allow: false,
                 arguments: vec![],
                 quit_keys,
             }),
@@ -976,7 +976,7 @@ fn check_config_selects_two_codex_modes_under_one_pin() {
                     arguments: vec!["--sandbox".into(), sandbox.into()],
                     quit_keys: vec![],
                     starter: false,
-                    agy_reply_mcp_allow: false,
+                    agy_xmsg_mcp_allow: false,
                 },
             },
         );
@@ -2735,7 +2735,7 @@ fn demo_config(config: &mut RuntimeConfig, headless: bool) {
             arguments: vec!["tmux".into()],
             quit_keys: vec!["C-c".into()],
             starter: false,
-            agy_reply_mcp_allow: false,
+            agy_xmsg_mcp_allow: false,
         }),
     }];
 }

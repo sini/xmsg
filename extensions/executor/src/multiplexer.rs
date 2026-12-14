@@ -833,7 +833,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
             &manifest.workspace,
             profile,
             &arguments,
-            terminal.agy_reply_mcp_allow,
+            terminal.agy_xmsg_mcp_allow,
         );
         arguments.splice(0..0, ["--settings".into(), settings.to_string()]);
     }
@@ -1451,7 +1451,7 @@ fn agy_starter_settings(
     workspace: &Path,
     profile: crate::capability::TrustProfile,
     arguments: &[String],
-    agy_reply_mcp_allow: bool,
+    agy_xmsg_mcp_allow: bool,
 ) -> serde_json::Value {
     let full_access = profile == crate::capability::TrustProfile::Unsafe
         && arguments
@@ -1462,9 +1462,9 @@ fn agy_starter_settings(
         "agentMode": "",
         "toolPermission": if full_access { "always-proceed" } else { "request-review" },
     });
-    if agy_reply_mcp_allow && !full_access {
+    if agy_xmsg_mcp_allow && !full_access {
         settings["permissions"] = serde_json::json!({
-            "allow": ["mcp(xmsg/reply)"]
+            "allow": ["mcp(xmsg/*)"]
         });
     }
     settings
@@ -1821,7 +1821,7 @@ mod tests {
     }
 
     #[test]
-    fn agy_starter_settings_inert_by_default_and_narrows_only_mcp_xmsg_reply() {
+    fn agy_starter_settings_inert_by_default_and_narrows_only_mcp_xmsg_server() {
         let ws = Path::new("/tmp/ws");
         let safe_args = vec!["--model".to_string(), "gemini".into(), "--sandbox".into()];
 
@@ -1831,18 +1831,17 @@ mod tests {
         assert_eq!(inert["toolPermission"], "request-review");
         assert!(inert.get("permissions").is_none());
 
-        // Enabled on safe agy-tmux: keeps request-review and allows ONLY mcp(xmsg/reply).
+        // Enabled on safe agy-tmux: keeps request-review and allows ONLY mcp(xmsg/*).
         let scoped =
             agy_starter_settings(ws, crate::capability::TrustProfile::Safe, &safe_args, true);
         assert_eq!(scoped["toolPermission"], "request-review");
         let allow = scoped["permissions"]["allow"].as_array().unwrap();
-        assert_eq!(allow, &vec![serde_json::json!("mcp(xmsg/reply)")]);
+        assert_eq!(allow, &vec![serde_json::json!("mcp(xmsg/*)")]);
         let allow_strs: Vec<&str> = allow.iter().filter_map(|v| v.as_str()).collect();
         for forbidden in [
             "mcp(*)",
-            "mcp(xmsg/*)",
-            "mcp(xmsg/send)",
-            "mcp(xmsg/list)",
+            "mcp(chrome-devtools/*)",
+            "mcp(github/*)",
             "command(",
         ] {
             assert!(
