@@ -685,6 +685,8 @@
   "supervisor::tests::runtime_namespace_identity_collision_never_adopts_existing_root",
   "supervisor::tests::runtime_namespace_refuses_precreation_without_taking_it_over",
   "supervisor::tests::s11_f1_unknown_execution_settles_stopped_when_owned_exit_and_group_absence_proven",
+  "supervisor::tests::s11_f2_stop_never_signals_when_deadline_expires_during_grace",
+  "supervisor::tests::s11_f2_stop_never_signals_when_journal_lock_contended_past_deadline",
   "supervisor::tests::s12_f1_revoke_profile_keeps_ended_and_failed_sessions_and_frees_slots",
   "supervisor::tests::serve_reaps_a_supervisor_it_launched_that_ended_on_its_own",
   "supervisor::tests::serve_reaps_a_supervisor_whose_launch_failed_after_spawn",
