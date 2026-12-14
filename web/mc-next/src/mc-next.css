@@ -225,7 +225,12 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
 .mc-xmsg { position: relative; }
 .mc-new-entries { position: absolute; top: auto; bottom: .55rem; inset-inline: 0; height: auto; display: flex; justify-content: center; pointer-events: none; }
 .mc-new-entries > button { pointer-events: auto; }
-.mc-msg:not(.mc-outgoing), .mc-tx-user, .mc-tx-assistant { margin: 0; background: transparent; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.mc-msg, .mc-tx-user, .mc-tx-assistant { margin: 0; background: transparent; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.mc-msg.mc-outgoing { border-inline-start: 3px solid var(--accent); }
+.mc-msg.mc-outgoing[data-outgoing-actor] { border-inline-start-color: hsl(var(--mc-actor-hue) 50% 50%); }
+.mc-msg-head { flex-wrap: nowrap; }
+.mc-msg-head .mc-tag, .mc-msg-head .mc-who { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-msg-head time { flex: none; white-space: nowrap; }
 .mc-msg .mc-tag { border: 0; padding: 0; }
 .mc-tool-block { padding-inline: .65rem; background: var(--soft); border-radius: 6px; }
 .mc-requests { padding-block: .25rem; max-height: 35dvh; overflow-y: auto; }
@@ -240,3 +245,10 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
 .mc-session-action-status { padding: .25rem .75rem; color: var(--warn); font-size: .85rem; }
 
 .mc-stream > .mc-requests { max-height: none; overflow: visible; padding: .5rem 0 0; border: 0; background: transparent; }
+
+@media (max-width: 30rem) {
+  .mc-app[data-session-selected] .mc-bar h1 {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);
+  }
+  .mc-app[data-session-selected] .mc-bar .mc-conn { margin-inline-start: auto; }
+}
