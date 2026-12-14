@@ -3716,6 +3716,15 @@ def cell_control_recovery(run, mode):
     context = browser.new_context()
     page = context.new_page()
     page.clock.install()
+    page.add_init_script("""(() => {
+        window.controlCloseCodes = [];
+        window.WebSocket = class extends WebSocket {
+            constructor(...args) {
+                super(...args);
+                this.addEventListener("close", event => window.controlCloseCodes.push(event.code));
+            }
+        };
+    })()""")
     try:
         with page.expect_websocket() as opened:
             page.goto(f"{origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
@@ -3723,11 +3732,7 @@ def cell_control_recovery(run, mode):
         conn = fx.conns[-1]
         before = len(fx.conns)
         frame_start = len(fx.frames)
-        if mode == "clean":
-            ws_send_close(conn, 1000, "idle")
-        elif mode == "drop":
-            conn.shutdown(2)
-        elif mode == "quiet":
+        if mode == "quiet":
             for i in range(4):
                 page.clock.fast_forward(15_000)
                 with opened.value.expect_event("framereceived", predicate=lambda data: '"tick"' in data):
@@ -3735,9 +3740,15 @@ def cell_control_recovery(run, mode):
             assert len(fx.conns) == before
             assert not opened.value.is_closed()
             return
-        elif mode == "silent":
-            page.clock.fast_forward(46_000)
         with page.expect_websocket(timeout=7000):
+            if mode == "clean":
+                ws_send_close(conn, 1000, "idle")
+                page.wait_for_function("() => window.controlCloseCodes[0] === 1000")
+            elif mode == "drop":
+                conn.shutdown(2)
+                page.wait_for_function("() => window.controlCloseCodes[0] === 1006")
+            elif mode == "silent":
+                page.clock.fast_forward(46_000)
             page.clock.run_for(2_000)
         expect(page.locator("[data-stream] [data-item]").first).to_be_attached()
         assert len(fx.conns) == before + 1
