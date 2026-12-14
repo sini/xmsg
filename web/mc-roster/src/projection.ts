@@ -339,7 +339,13 @@ export class RosterStore {
   historyCursor: string | undefined = undefined;
   historyRetainedFrom: number | undefined = undefined;
   historyTruncated = false;
-  historyLoading = false;
+  private historyRequest?: { id: number; older: boolean; jump: boolean };
+  historyJumpFailed = false;
+  historyWindow = 0;
+
+  get historyLoading(): boolean {
+    return this.historyRequest !== undefined;
+  }
   historyLoaded = false;
   transcripts = new Map<string, TranscriptState>();
   exactReplies = new Map<string, TranscriptState>();
@@ -404,6 +410,7 @@ export class RosterStore {
 
   /** Forget content read under a grant (message text, transcripts, a live view) before that grant may have narrowed. */
   clearGrantScoped(): void {
+    this.cancelHistory();
     this.messageBodies.clear();
     this.transcripts.clear();
     this.exactReplies.clear();
@@ -662,16 +669,21 @@ export class RosterStore {
         return false;
       }
       case "history_page": {
-        this.historyLoading = false;
+        const request = this.historyRequest;
+        if (request?.id !== msg.re) return false;
+        this.cancelHistory();
+        if (request.jump) {
+          this.clearChannel();
+          this.historyWindow++;
+        }
         this.historyLoaded = true;
-        const older = this.historyCursor !== undefined;
         this.historyCursor = msg.before;
         this.historyRetainedFrom = msg.retained_from;
         this.historyTruncated = msg.truncated;
         for (const item of msg.items) {
           this.recordChannelExchange(item.node, item.event, item.outgoing, true);
         }
-        this.trimChannel(older);
+        this.trimChannel(request.older);
         return true;
       }
       case "transcript": {
@@ -729,7 +741,10 @@ export class RosterStore {
           rec.pendingEpoch = undefined;
           if (msg.reason === "scope_changed") {
             if (rec.kind === "fleet") this.invalidateOnPolicyOrScope();
-            else if (rec.kind === "node" && rec.node) this.invalidateNode(rec.node);
+            else if (rec.kind === "node" && rec.node) {
+              this.cancelHistory();
+              this.invalidateNode(rec.node);
+            }
             else if (rec.kind === "executor" && rec.node) this.executors.delete(rec.node);
           } else if (rec.kind === "fleet") {
             this.nodes.clear();
@@ -769,6 +784,7 @@ export class RosterStore {
         rec.pendingParts = [];
         rec.pendingBytes = 0;
         rec.pendingEpoch = undefined;
+        if (rec.kind === "fleet" && rec.streamEpoch !== msg.stream_epoch) this.cancelHistory();
         rec.streamEpoch = msg.stream_epoch;
         rec.cursor = msg.cursor;
         rec.synced = true;
@@ -842,6 +858,7 @@ export class RosterStore {
           const nextStatus = d.status as string;
           const hidden = d.history_hidden as boolean;
           if (existing) {
+            const wasVisible = !existing.history_hidden && existing.status !== "removed_retained";
             existing.status = nextStatus;
             existing.delivery = d.delivery as "live" | "delayed";
             existing.last_success_at = d.last_success_at as number | undefined;
@@ -849,6 +866,7 @@ export class RosterStore {
             existing.via_hub = d.via_hub as string | undefined;
             existing.history_hidden = hidden;
             if (hidden || nextStatus === "removed_retained") {
+              if (wasVisible) this.cancelHistory();
               this.invalidateNode(nodeName);
             }
           }
@@ -937,6 +955,23 @@ export class RosterStore {
     }
   }
 
+  beginHistory(id: number, before?: string, jump = false): void {
+    this.historyRequest = { id, older: before !== undefined, jump };
+    this.historyJumpFailed = false;
+  }
+
+  cancelHistory(): void {
+    this.historyRequest = undefined;
+  }
+
+  failHistory(id?: number): "jump" | "page" | undefined {
+    const request = this.historyRequest;
+    if (!request || request.id !== id) return;
+    this.cancelHistory();
+    if (request.jump) this.historyJumpFailed = true;
+    return request.jump ? "jump" : "page";
+  }
+
   clearChannel(): void {
     this.channelRows = [];
     this.channelByKey.clear();
@@ -946,7 +981,8 @@ export class RosterStore {
     this.historyCursor = undefined;
     this.historyRetainedFrom = undefined;
     this.historyTruncated = false;
-    this.historyLoading = false;
+    this.cancelHistory();
+    this.historyJumpFailed = false;
     this.historyLoaded = false;
   }
 

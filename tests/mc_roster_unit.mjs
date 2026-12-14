@@ -1069,6 +1069,7 @@ test("X6: history_page backfills channelRows chronologically, deduplicates live 
       },
     ],
   });
+  store.beginHistory(5, "before");
   store.applyMessage(decodeServerMessage(histRaw), Buffer.byteLength(histRaw), 3000);
   assert.equal(store.historyLoaded, true);
   assert.equal(store.historyCursor, "cur-older");
@@ -1646,6 +1647,7 @@ test("recipient copies merge with the verified sender and stop at a new incarnat
       from: receipt.sender, to: receipt.recipient, message_id: "one", available: "not_recorded", ...fields },
   });
   const page = (items) => {
+    store.beginHistory(5);
     const raw = JSON.stringify({ v: 1, type: "history_page", re: 5, truncated: false, items });
     store.applyMessage(decodeServerMessage(raw), Buffer.byteLength(raw), 1000);
   };
@@ -1787,10 +1789,13 @@ test("F6: older pages at the channel cap keep a contiguous window through the st
     sequence: n, persisted_at: n, observed_at: n,
     kind: "message_recorded", message_id: String(n), available: "not_recorded",
   } });
-  const page = (first, last, before) => store.applyMessage({
-    v: 1, type: "history_page", re: 1, before, truncated: false,
-    items: Array.from({ length: last - first + 1 }, (_, i) => exchange(first + i)),
-  }, 0, 0);
+  const page = (first, last, before) => {
+    store.beginHistory(1, store.historyCursor);
+    store.applyMessage({
+      v: 1, type: "history_page", re: 1, before, truncated: false,
+      items: Array.from({ length: last - first + 1 }, (_, i) => exchange(first + i)),
+    }, 0, 0);
+  };
   const live = (n) => store.applyMessage({
     v: 1, type: "event", sub: "fleet", seq: n, cursor: String(n), at: n, delta: exchange(n),
   }, 0, n);
@@ -1808,4 +1813,36 @@ test("F6: older pages at the channel cap keep a contiguous window through the st
     assert.equal(store.channelNewerGap, true);
   }
   assert.equal(store.historyCursor, undefined);
+});
+
+test("F6: a latest-page replacement commits only for the matching request and current scope", () => {
+  const store = new RosterStore();
+  store.allocSub("fleet");
+  const page = (id, mid) => store.applyMessage({
+    v: 1, type: "history_page", re: id, truncated: false,
+    items: [{ kind: "exchange", node: "n1", event: {
+      sequence: id, persisted_at: id, observed_at: id, kind: "message_recorded",
+      message_id: mid, available: "not_recorded",
+    } }],
+  }, 0, 0);
+  store.beginHistory(1);
+  assert.equal(page(1, "old"), true);
+  store.channelNewerGap = true;
+  store.beginHistory(2, undefined, true);
+  assert.equal(page(10, "unmatched"), false);
+  assert.deepEqual(store.channelRows.map((row) => row.message_id), ["old"]);
+  assert.equal(store.failHistory(2), "jump");
+  assert.equal(store.historyJumpFailed, true);
+  assert.equal(store.historyWindow, 0);
+  store.beginHistory(3, undefined, true);
+  assert.equal(page(2, "late"), false);
+  assert.equal(page(3, "latest"), true);
+  assert.deepEqual(store.channelRows.map((row) => row.message_id), ["latest"]);
+  assert.equal(store.historyWindow, 1);
+  store.beginHistory(4, undefined, true);
+  store.applyMessage({ v: 1, type: "gap", sub: "fleet",
+    reason: "scope_changed", reset: true, unknown_loss: true }, 0, 0);
+  assert.equal(page(4, "previous-scope"), false);
+  assert.deepEqual(store.channelRows, []);
+  assert.equal(store.historyWindow, 1);
 });

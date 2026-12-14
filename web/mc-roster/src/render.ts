@@ -206,6 +206,7 @@ export class RosterRenderer {
   private readonly ssrRoot: HTMLElement | null;
   private readonly liveRegion: HTMLElement;
   private readonly viewer: boolean;
+  private historyWindow = 0;
   /** Set by the client from the route; the picker and in-view links report changes through onSelectView. */
   view: View;
   private readonly conversations = new ConversationsView();
@@ -417,7 +418,10 @@ export class RosterRenderer {
     const textSelection = this.textSelection();
     patchChildren(this.liveRoot, frag);
     textSelection?.();
-    if (anchor && anchorTop !== undefined) {
+    if (this.historyWindow !== store.historyWindow) {
+      this.historyWindow = store.historyWindow;
+      if (this.view === "channel") channelRows().at(-1)?.scrollIntoView({ block: "end" });
+    } else if (anchor && anchorTop !== undefined) {
       const restored = channelRows().find((row) => row.dataset.channelRowKey === anchor.dataset.channelRowKey);
       if (restored) window.scrollBy(0, restored.getBoundingClientRect().top - anchorTop);
     }
@@ -1059,9 +1063,10 @@ export class RosterRenderer {
     }
     if (store.channelNewerGap && cb.onJumpLatestHistory) {
       bar.appendChild(el("span", "mc-muted", "Newer exchanges are outside this window."));
-      const btn = el("button", "mc-btn mc-btn-small", "Jump to latest");
+      if (store.historyJumpFailed) bar.appendChild(el("span", "mc-muted", "Could not load the latest page."));
+      const btn = el("button", "mc-btn mc-btn-small", store.historyJumpFailed ? "Retry jump to latest" : "Jump to latest");
       btn.type = "button";
-      btn.disabled = store.historyLoading || !store.wsOpen;
+      btn.disabled = store.historyLoading || !store.wsOpen || !store.subs.get("fleet")?.synced;
       btn.addEventListener("click", () => cb.onJumpLatestHistory?.());
       bar.appendChild(btn);
     }
