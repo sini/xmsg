@@ -4775,6 +4775,7 @@ async fn fed_send_message(
         &envelope.body,
         origin,
         envelope.to.expires_at,
+        envelope.forwarded.as_ref().map(|_| sender_node.as_str()),
         || if marked { checked_owner_label() } else { None },
     )
     .await;
@@ -4877,6 +4878,7 @@ pub async fn deliver_federated_reply_locally(
                 replier_badge,
                 text,
                 ("fed", replier_id),
+                &replier_origin,
                 Some(peer_name),
                 false,
                 Some((&refs, peer_name, storage::now_epoch_secs())),

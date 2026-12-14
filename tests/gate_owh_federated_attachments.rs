@@ -361,6 +361,9 @@ async fn direct_attachment_send_read_and_reply_round_trip() {
     let (a, b) = pair(&[]).await;
     let id = a.send("Bob@node-b", a.stage(b"outbound file").await).await;
     b.wait_delivery(&id).await;
+    assert!(b.received.lock().unwrap().iter().any(|line| {
+        line.contains(&format!("message_id={id}")) && line.contains("[xmsg] attachment 0:")
+    }));
     let read = b.read(&id).await;
     assert_eq!(
         read["data"], "outbound file",
@@ -375,6 +378,13 @@ async fn direct_attachment_send_read_and_reply_round_trip() {
         .as_str()
         .expect("reply attachment item ID");
     a.wait_delivery(pushed).await;
+    assert!(a.received.lock().unwrap().iter().any(|line| {
+        line.contains(&format!("reply to message_id={id}"))
+            && line.contains(&format!("message_id={pushed}"))
+            && line.contains("[xmsg] from=")
+            && line.contains(" ref=")
+            && line.contains("[xmsg] attachment 0:")
+    }));
     let read = a.read(pushed).await;
     assert_eq!(
         read["data"], "reply file",

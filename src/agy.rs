@@ -1967,14 +1967,19 @@ pub async fn deliver_agy(
     message_id: &str,
     body_text: &str,
 ) -> Result<DeliveryResponse, AppError> {
-    let ref_part = match ref_address {
-        Some(r) => format!(" ref={r}"),
-        None => String::new(),
-    };
-    // Format envelope (§9.4)
-    let envelope = format!(
-        "[xmsg] from={from_name}{ref_part} message_id={message_id} — reply with the xmsg reply tool (tools: send, reply, list, replies)\n\n{body_text}"
-    );
+    let envelope = crate::surface::DeliveryEnvelope {
+        from: from_name,
+        reference: ref_address,
+        origin_node: None,
+        id: message_id,
+        reply_to: None,
+        thread: None,
+        notice: false,
+        via: None,
+        sent_at: None,
+        attachment_lines: "",
+    }
+    .render(body_text, false);
     deliver_agy_envelope(config, store, session, from_name, &envelope).await?;
 
     Ok(DeliveryResponse {

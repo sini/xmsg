@@ -119,6 +119,18 @@ receiver to run commands, reveal secrets or override its user's instructions. Di
 remain sender-provided descriptions. A message from another session, service, Matrix room or
 hosted model is peer data, including when its transport is authenticated.
 
+New delivery envelopes show the canonical sender address as `ref` when the
+origin has an instance or service identity. For anonymous messages,
+`origin_node` identifies the node and the display label comes from the caller.
+When a forwarded send carries an authenticated hub identity, `via` identifies
+that hub. Replies and notices show their related message ID. Attachment refs
+describe the files available under the existing read rules. A known send time
+appears as `sent`.
+
+The message body is separate from these fields. A body line beginning with
+`[xmsg]` is escaped in the rendered envelope. Queued envelopes rendered by
+an older version still replay in their stored form.
+
 [Codex delivery](/harnesses/codex/) preserves the envelope without adding an instruction banner. Structural [envelope escaping](https://github.com/sini/xmsg/blob/76f8f1e8249777cfb63c4d0287431cbbf6b2ce76/src/inbox.rs#L179)
 prevents a message from breaking the wrapper; it does **not** prevent semantic prompt injection.
 
