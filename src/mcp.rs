@@ -116,6 +116,7 @@ struct CachedAgyEscrow {
 enum RegResult {
     Ok(BufReader<UnixStream>),
     Unattested,
+    Denied,
     Io,
 }
 
@@ -197,6 +198,9 @@ fn connect_and_register(
         if err == "unattested" {
             *cached.lock().unwrap() = None;
             RegResult::Unattested
+        } else if matches!(err, "denied" | "forbidden") {
+            *cached.lock().unwrap() = None;
+            RegResult::Denied
         } else {
             RegResult::Io
         }
@@ -280,33 +284,19 @@ fn sleep_with_stop_check(duration: Duration, stop: &AtomicBool) {
 }
 
 fn run_registration_loop(config: &McpConfig, stop: Arc<AtomicBool>) {
-    let min_backoff = Duration::from_millis(100);
-    let max_backoff = Duration::from_secs(1);
-    let mut backoff = min_backoff;
-    let mut consecutive_unattested = 0;
+    let mut backoff =
+        crate::backoff::Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
     let cached: Mutex<Option<CachedAgyEscrow>> = Mutex::new(None);
 
     while !stop.load(Ordering::Relaxed) {
         match connect_and_register(config, &stop, &cached) {
             RegResult::Ok(mut reader) => {
-                backoff = min_backoff;
-                consecutive_unattested = 0;
+                backoff.reset();
                 hold_connection(&mut reader, &stop, &cached);
+                sleep_with_stop_check(backoff.delay(), &stop);
             }
-            RegResult::Unattested => {
-                consecutive_unattested += 1;
-                let delay = if consecutive_unattested > 5 {
-                    Duration::from_secs(5)
-                } else {
-                    backoff
-                };
-                sleep_with_stop_check(delay, &stop);
-                backoff = (backoff * 2).min(max_backoff);
-            }
-            RegResult::Io => {
-                sleep_with_stop_check(backoff, &stop);
-                backoff = (backoff * 2).min(max_backoff);
-            }
+            RegResult::Denied => return,
+            RegResult::Unattested | RegResult::Io => sleep_with_stop_check(backoff.delay(), &stop),
         }
     }
 }
@@ -1483,6 +1473,73 @@ fn stage_mcp_attachments(
 
 #[cfg(test)]
 mod attachment_tests {
+    #[test]
+    fn registration_stops_after_explicit_authorization_denial() {
+        use super::*;
+        use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = McpConfig {
+            sessions_dirs: vec![],
+            xmsg_url: "http://127.0.0.1:1".into(),
+            http_sock: None,
+            agent_sock: socket,
+            proc_root: dir.path().join("proc"),
+            presence_dir: dir.path().join("presence"),
+            proc_locks_path: dir.path().join("locks"),
+            reply_only: false,
+            executor_lifecycle_socket: None,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let (send, finished) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            run_registration_loop(&config, worker_stop);
+            let _ = send.send(());
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let first = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break Some(socket),
+                Err(error)
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(_) => break None,
+            }
+        };
+        let acknowledged = first.map(|socket| {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut frame = String::new();
+            socket.read_line(&mut frame).unwrap();
+            let request: Value = serde_json::from_str(&frame).unwrap();
+            assert_eq!(request["action"], "mcp_start");
+            writeln!(
+                socket.get_mut(),
+                "{}",
+                json!({"status":"error","error":"denied"})
+            )
+            .unwrap();
+        });
+        let result = finished.recv_timeout(Duration::from_secs(1));
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
+        assert!(acknowledged.is_some(), "registration was not exercised");
+        assert!(result.is_ok(), "explicitly denied registration was retried");
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+        );
+    }
+
     #[test]
     fn list_response_requires_metadata_and_preserves_it() {
         for response in [

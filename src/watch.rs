@@ -440,7 +440,8 @@ impl State {
                 self.fatal = false;
             }
             Err(error) => {
-                self.fatal = error.is::<SnapshotUnsupported>();
+                self.fatal =
+                    error.is::<SnapshotUnsupported>() || authorization_lost(error.as_ref());
                 self.error = Some(error.to_string());
             }
         }
@@ -644,6 +645,15 @@ fn render_timeline(state: &TimelineState, now: Instant) -> String {
     out
 }
 
+fn authorization_lost(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<HttpStatus>().is_some_and(|status| {
+        matches!(
+            status.0,
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        )
+    })
+}
+
 async fn refresh(
     client: &reqwest::Client,
     node: Option<&str>,
@@ -661,6 +671,12 @@ async fn refresh(
     let result = tokio::time::timeout_at(deadline, fetch_timeline(client, timeline.cursor.clone()))
         .await
         .unwrap_or_else(|_| Err("observation refresh deadline exceeded".into()));
+    if let Err(error) = &result {
+        if authorization_lost(error.as_ref()) {
+            state.fatal = true;
+            state.error = Some(error.to_string());
+        }
+    }
     timeline.apply(result, Instant::now());
 }
 
@@ -677,6 +693,8 @@ pub async fn run(args: WatchArgs) -> Result<()> {
         && std::env::var("TERM").is_ok_and(|term| term != "dumb");
     let mut state = State::default();
     let mut timeline = TimelineState::default();
+    let interval = Duration::from_secs(args.interval);
+    let mut backoff = xmsg::backoff::Backoff::new(interval, interval.max(Duration::from_secs(60)));
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
@@ -708,9 +726,15 @@ pub async fn run(args: WatchArgs) -> Result<()> {
                 Ok(())
             };
         }
+        let delay = if state.error.is_some() || timeline.error.is_some() {
+            backoff.delay().max(interval)
+        } else {
+            backoff.reset();
+            interval
+        };
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_secs(args.interval)) => {},
+            _ = tokio::time::sleep(delay) => {},
         }
     }
 }
@@ -765,6 +789,23 @@ mod tests {
 
     fn roster(rows: usize) -> String {
         json!({"read_only":true,"partial":true,"recipients": (0..rows).map(|i| json!({"address":format!("id{i}"),"kind":"instance","harness":"codex","label":"hello","status":"registered","node":"local","user":"user","registered_at":90})).collect::<Vec<_>>(), "nodes":[{"node":"local","status":"ok"}]}).to_string()
+    }
+
+    #[test]
+    fn authorization_loss_ends_watch_instead_of_retrying() {
+        let mut state = State::default();
+        for status in [
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+        ] {
+            state.apply(Err(HttpStatus(status).into()), Instant::now());
+            assert!(state.fatal);
+        }
+        state.apply(
+            Err(HttpStatus(reqwest::StatusCode::SERVICE_UNAVAILABLE).into()),
+            Instant::now(),
+        );
+        assert!(!state.fatal);
     }
 
     #[tokio::test]
