@@ -661,9 +661,12 @@ fn agent_attempt(
     sock_path: &std::path::Path,
     payload: &Value,
     timeout: Duration,
+    connect_until: Option<std::time::Instant>,
 ) -> Result<Value, AgentFailure> {
     let deadline = std::time::Instant::now() + timeout;
-    AgentSockConn::connect_before(sock_path, timeout, deadline)?.call_before(payload, deadline)
+    let connect_deadline = deadline.min(connect_until.unwrap_or(deadline));
+    AgentSockConn::connect_before(sock_path, timeout, connect_deadline)?
+        .call_before(payload, deadline)
 }
 
 pub fn call_agent_sock_within(
@@ -671,7 +674,7 @@ pub fn call_agent_sock_within(
     payload: &Value,
     read_timeout: Duration,
 ) -> Result<Value, String> {
-    agent_attempt(sock_path, payload, read_timeout).map_err(|failure| failure.detail)
+    agent_attempt(sock_path, payload, read_timeout, None).map_err(|failure| failure.detail)
 }
 
 fn call_agent_read(
@@ -679,24 +682,28 @@ fn call_agent_read(
     payload: &Value,
     timeout: Duration,
 ) -> Result<Value, AgentFailure> {
-    let deadline = std::time::Instant::now() + timeout + Duration::from_secs(3);
+    const RECONNECT_WINDOW: Duration = Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + timeout + RECONNECT_WINDOW;
+    let mut recovery_deadline = None;
     let mut backoff_ms = 50u64;
     loop {
         let time = remaining(deadline).map_err(|error| {
             AgentFailure::io(error, "agent read recovery deadline elapsed".into(), false)
         })?;
-        match agent_attempt(sock_path, payload, timeout.min(time)) {
+        match agent_attempt(sock_path, payload, timeout.min(time), recovery_deadline) {
             Ok(response) => return Ok(response),
             Err(failure) if failure.interrupted => {
+                let now = std::time::Instant::now();
+                let recovery_until =
+                    *recovery_deadline.get_or_insert((now + RECONNECT_WINDOW).min(deadline));
+                let budget = recovery_until.saturating_duration_since(now);
+                if budget.is_zero() {
+                    return Err(failure);
+                }
                 let delay = Duration::from_millis(
                     backoff_ms / 2 + getrandom::u64().unwrap_or(0) % (backoff_ms / 2),
                 );
-                if remaining(deadline).is_err() {
-                    return Err(failure);
-                }
-                std::thread::sleep(
-                    delay.min(deadline.saturating_duration_since(std::time::Instant::now())),
-                );
+                std::thread::sleep(delay.min(budget));
                 backoff_ms = (backoff_ms * 2).min(1000);
             }
             Err(failure) => return Err(failure),
@@ -954,7 +961,7 @@ fn agent_tool(
     let response = if matches!(action, Some("replies" | "read_attachment")) {
         call_agent_read(&config.agent_sock, payload, read_timeout)
     } else {
-        agent_attempt(&config.agent_sock, payload, read_timeout)
+        agent_attempt(&config.agent_sock, payload, read_timeout, None)
     };
     match response {
         Ok(mut resp) => {
