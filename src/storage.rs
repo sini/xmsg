@@ -2418,8 +2418,9 @@ pub fn untake_queued(conn: &Connection, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Marks unexpired, unmoved messages queued for `instance_id` as moved to another custody table
-/// without marking them delivered (`delivered_at` stays `NULL`).
+/// Marks unexpired, unmoved messages queued for `instance_id` as moved to another custody table.
+/// Also stamps `delivered_at` so an older binary that only filters `delivered_at IS NULL` cannot
+/// redeliver moved rows on rollback.
 pub(crate) fn move_queued(
     conn: &Connection,
     instance_id: &str,
@@ -2428,7 +2429,7 @@ pub(crate) fn move_queued(
     let msgs = queued_for(conn, instance_id, now)?;
     for m in &msgs {
         conn.execute(
-            "UPDATE instance_queue SET moved_at = ?1 WHERE id = ?2",
+            "UPDATE instance_queue SET delivered_at = ?1, moved_at = ?1 WHERE id = ?2",
             params![now, m.id],
         )?;
     }
@@ -2437,7 +2438,7 @@ pub(crate) fn move_queued(
 
 pub(crate) fn unmove_queued(conn: &Connection, id: &str) -> Result<()> {
     conn.execute(
-        "UPDATE instance_queue SET moved_at = NULL WHERE id = ?1",
+        "UPDATE instance_queue SET delivered_at = NULL, moved_at = NULL WHERE id = ?1",
         params![id],
     )?;
     Ok(())
@@ -4411,7 +4412,7 @@ mod queue_tests {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
-            assert_eq!(delivered_at, None);
+            assert!(delivered_at.is_some());
             assert!(moved_at.is_some());
             let dest_count: i64 = c
                 .query_row(
@@ -4584,7 +4585,16 @@ mod queue_tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(delivered_at, None);
+        assert!(delivered_at.is_some());
         assert!(moved_at.is_some());
+        // Rollback compatibility: legacy `delivered_at IS NULL` filter sees 0 undelivered rows.
+        let legacy_visible: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM instance_queue WHERE id = 'm-claim' AND delivered_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_visible, 0);
     }
 }
