@@ -834,12 +834,15 @@ fn main_from_args(
             // The collector logs its own warnings, with or without an embedded leaf; on stderr,
             // so `observe-collector admin` output stays parseable.
             init_tracing(true);
+            let effective_umask = xmsg::install_paths::sample_effective_umask();
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?
                 .block_on(xmsg::observe_collector::run_with(
                     args,
-                    Some(Box::new(embedded_leaf)),
+                    Some(Box::new(move |config, shutdown| {
+                        embedded_leaf(config, shutdown, effective_umask)
+                    })),
                 ))?;
         }
         Commands::MissionControl(args) => {
@@ -1035,10 +1038,11 @@ fn main_from_args(
             }
         }
         Commands::Serve(args) => {
+            let effective_umask = xmsg::install_paths::sample_effective_umask();
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(run_serve(*args))?;
+            rt.block_on(run_serve(*args, effective_umask))?;
         }
         Commands::Mcp(args) => {
             let (agent_sock, http_sock) = if let Some(db) = args.db_path.as_deref() {
@@ -1827,6 +1831,7 @@ fn init_tracing(stderr: bool) {
 fn embedded_leaf(
     config: xmsg::mission_control::LeafSendConfig,
     shutdown: tokio::sync::oneshot::Receiver<()>,
+    effective_umask: u32,
 ) -> xmsg::observe_collector::LeafStart {
     Box::pin(async move {
         use clap::{CommandFactory, FromArgMatches};
@@ -1859,27 +1864,66 @@ fn embedded_leaf(
         let mut args = ServeArgs::from_arg_matches(&matches).map_err(|error| error.to_string())?;
         let (router, handed) = tokio::sync::oneshot::channel();
         args.embed = Some(Embed { router, shutdown });
-        let leaf = tokio::spawn(async move { run_serve(args).await.map_err(|e| e.to_string()) });
-        match handed.await {
-            Ok(router) => Ok(xmsg::observe_collector::LeafRunning {
+        let mut leaf = tokio::spawn(async move {
+            run_serve(args, effective_umask)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        match tokio::time::timeout(Duration::from_secs(15), handed).await {
+            Ok(Ok(router)) => Ok(xmsg::observe_collector::LeafRunning {
                 router,
                 exited: Box::pin(async move {
-                    let _ = leaf.await;
+                    if !matches!(leaf.await, Ok(Ok(()))) {
+                        let _ = tokio::task::spawn_blocking(|| {
+                            xmsg::discovery::stop(Duration::from_secs(1))
+                        })
+                        .await;
+                    }
                 }),
             }),
-            Err(_) => Err(match leaf.await {
+            Ok(Err(_)) => Err(match leaf.await {
                 Ok(Err(error)) => error,
                 Ok(Ok(())) => "the leaf stopped before it started".to_owned(),
                 Err(error) => error.to_string(),
             }),
+            Err(_) => {
+                leaf.abort();
+                let _ = (&mut leaf).await;
+                let _ =
+                    tokio::task::spawn_blocking(|| xmsg::discovery::stop(Duration::from_secs(1)))
+                        .await;
+                Err("embedded leaf startup timed out".to_owned())
+            }
         }
     })
 }
 
-async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
+#[derive(Default)]
+struct ServeBackground(Vec<tokio::task::JoinHandle<()>>);
+
+impl ServeBackground {
+    fn push(&mut self, task: tokio::task::JoinHandle<()>) {
+        self.0.push(task);
+    }
+
+    fn stop(&self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for ServeBackground {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+async fn run_serve(
+    mut args: ServeArgs,
+    effective_umask: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
     let embed = args.embed.take();
-    // Sample actual effective kernel umask before spawning concurrent work (A3 / M-S9d).
-    let effective_umask = xmsg::install_paths::sample_effective_umask();
 
     if let Some(directory) = &args.enroll_state {
         if args.fed_cert.is_some() || args.fed_key.is_some() {
@@ -2249,7 +2293,7 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         }
     };
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let mut bg_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut bg_tasks = ServeBackground::default();
     let mailbox_ttl = args.reply_ttl;
 
     if (args.peers_file.is_some() || args.fed_listen.is_some())
@@ -3079,10 +3123,12 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             // The embedder calls the router in process: no listener, so no peer to attribute.
             Some(router) => {
                 info!("embedded leaf ready");
-                xmsg::discovery::spawn(fed_state.clone(), discovery_listen);
                 if router.send(app).is_err() {
                     return Err("the embedding process stopped before the leaf started".into());
                 }
+                bg_tasks
+                    .0
+                    .extend(xmsg::discovery::spawn(fed_state.clone(), discovery_listen));
             }
             None => {
                 let tcp_addr = args.listen.as_deref().unwrap();
@@ -3102,7 +3148,9 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
                         tracing::error!("leaf tcp http server error: {e}");
                     }
                 }));
-                xmsg::discovery::spawn(fed_state.clone(), discovery_listen);
+                bg_tasks
+                    .0
+                    .extend(xmsg::discovery::spawn(fed_state.clone(), discovery_listen));
                 xmsg::systemd::notify_ready();
             }
         }
@@ -3182,7 +3230,9 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
         }));
     }
 
-    xmsg::discovery::spawn(fed_state.clone(), discovery_listen);
+    bg_tasks
+        .0
+        .extend(xmsg::discovery::spawn(fed_state.clone(), discovery_listen));
     xmsg::systemd::notify_ready();
     run_shutdown_drain(stop, shutdown_tx, bg_tasks, server_tasks, db).await?;
     drop(endpoint_locks);
@@ -3223,7 +3273,7 @@ enum Stop {
 async fn run_shutdown_drain(
     stop: Stop,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
-    bg_tasks: Vec<tokio::task::JoinHandle<()>>,
+    bg_tasks: ServeBackground,
     server_tasks: Vec<tokio::task::JoinHandle<()>>,
     db: Arc<Mutex<rusqlite::Connection>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -3262,9 +3312,7 @@ async fn run_shutdown_drain(
     let _ = shutdown_tx.send(true);
 
     // 2. Stop pull loops and background listeners immediately
-    for handle in bg_tasks {
-        handle.abort();
-    }
+    bg_tasks.stop();
 
     // 3. Drain in-flight HTTP requests bounded by 5s
     // Rationale: local HTTP/IPC requests in xmsg take <10ms; 5s provides ample headroom

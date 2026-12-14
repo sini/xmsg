@@ -604,9 +604,12 @@ service `mission-control`, with its own fleet identity:
 - `state_dir` holds the leaf's database, including its reply mailbox and idempotency keys. Keep it on
   persistent storage; a subdirectory of the collector's own state directory is supported.
   `runtime_dir` holds only its lock files: the embedded leaf binds no socket.
-- The collector starts the leaf without waiting for it, and keeps serving if it fails. While the
-  leaf is starting, has failed or has stopped, the collector does not offer `send`, and a send is
-  refused with `executor_unreachable`. The collector's log names the reason.
+- The collector keeps serving while the leaf starts or recovers. It allows up to 15 seconds for a
+  startup attempt and retries failed starts and unexpected exits with backoff. While the leaf is
+  unavailable, the collector omits `send` and refuses a new send with `executor_unreachable`.
+  Once a replacement starts, the collector can accept new sends. A send already handed off with
+  an unknown outcome keeps its receipt and is never replayed by recovery. The collector logs leaf
+  failures.
 - The embedded leaf registers no signal handler. `SIGTERM` stops the collector, which stops the leaf
   and waits for it to drain.
 - The collector logs to stderr (`RUST_LOG`, default `info`), with or without the leaf. A SQLite

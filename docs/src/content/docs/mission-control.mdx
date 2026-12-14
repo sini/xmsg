@@ -961,7 +961,8 @@ collector's receipt, then **replied** when the conversation's reply arrives on t
   epoch or incarnation moved since the browser read it is `target_changed`: read the conversation again
   and resend. A daemon that could not be reached before any byte was written, or an embedded leaf
   that is still starting, failed to start or has stopped, is `executor_unreachable`; the collector
-  offers `send` only while the leaf is up. A refusal made before the message is stored (`400`, `403`,
+  offers `send` only while the leaf is up and restores it for new requests after leaf recovery.
+  A refusal made before the message is stored (`400`, `403`,
   `404`, `409`, `410` or `429`) is `refused`. Anything else, including a hub that stopped or
   answered without a readable body, is `effect_unknown`, and Mission Control never sends it again on
   its own. Text is limited to 32 KiB once JSON-encoded, checked when the send is prepared.
