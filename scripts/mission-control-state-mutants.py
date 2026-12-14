@@ -410,7 +410,7 @@ pub(super) struct Transition""",
                 """            let latest: String = state.conn.query_row(
                 "SELECT request_json FROM command_intents
                  WHERE principal = ? AND request_id = ? ORDER BY rowid DESC LIMIT 1",
-                rusqlite::params![record.principal, request_id],
+                rusqlite::params![row.principal, row.request_id],
                 |row| row.get(0),
             ).map_err(store_error)?;
             let mut submitted = request.clone();
