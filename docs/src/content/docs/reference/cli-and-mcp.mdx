@@ -569,6 +569,15 @@ The MCP background registration connection reconnects with capped jittered
 backoff after a daemon interruption. An explicit authorization denial ends that
 registration loop.
 
+If the daemon connection breaks during an agent-socket `list`, `replies`, or
+`read_attachment` call, MCP retries the read with the same inputs and a bounded
+delay. An explicit refusal ends the attempt. For example, a `replies` call can
+recover across a daemon restart while still naming the same message ID.
+
+If the connection drops after Send starts writing and before the daemon confirms
+it, MCP reports `outcome_unknown`. The message may have been sent. Check the
+conversation before sending again.
+
 ### `read_attachment(message_id, index, offset?, length?, as_agent?)`
 
 Reads a bounded byte range of attachment `index` (`>= 0`) on `message_id`. Attachment contents are
