@@ -353,6 +353,7 @@ pub(crate) fn install_mc_policy(
     tx.commit()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_mc_sent_body(
     conn: &Connection,
     message_id: &str,
