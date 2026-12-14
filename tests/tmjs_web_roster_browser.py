@@ -2715,10 +2715,23 @@ def main():
                     page.locator("[data-mc-view='channel']").click()
                     channel = page.locator("[data-mc-channel]")
                     rows = channel.locator("[data-channel-message]")
-                    anchor = channel.locator("[data-channel-message='big-1000']")
-                    anchor.evaluate("el => el.scrollIntoView({block: 'start'})")
-                    measure = "el => el.getBoundingClientRect().top"
-                    anchor_top = anchor.evaluate(measure)
+                    anchor_selector = "[data-channel-message='big-1000']"
+                    anchor = channel.locator(anchor_selector)
+                    expect(anchor).to_be_attached()
+
+                    def anchor_position(place=False):
+                        # Find the current row and measure it in one browser task.
+                        return page.evaluate("""([selector, place]) => {
+                            const row = document.querySelector(selector);
+                            if (place) {
+                                row.scrollIntoView({block: "start"});
+                                window.scrollBy(0, -24);
+                            }
+                            return row.getBoundingClientRect().top;
+                        }""", [anchor_selector, place])
+
+                    anchor_top = anchor_position(place=True)
+                    assert anchor_top > 2, anchor_top
                     state.hold_latest_history = True
 
                     def latest_request(payload):
@@ -2749,14 +2762,16 @@ def main():
                     conn, held = request_latest("Jump to latest")
                     expect(channel.get_by_role("button", name="Jump to latest", exact=True)).to_be_disabled()
                     expect(rows).to_have_count(2000)
-                    assert abs(anchor.evaluate(measure) - anchor_top) <= 2
+                    current_top = anchor_position()
+                    assert abs(current_top - anchor_top) <= 2, (anchor_top, current_top)
                     ws_send_text(conn, json.dumps({
                         "v": 1, "type": "error", "re": held["id"], "code": "unavailable", "fatal": False,
                     }))
                     retry = channel.get_by_role("button", name="Retry jump to latest")
                     expect(retry).to_be_enabled()
                     expect(rows).to_have_count(2000)
-                    assert abs(anchor.evaluate(measure) - anchor_top) <= 2
+                    current_top = anchor_position()
+                    assert abs(current_top - anchor_top) <= 2, (anchor_top, current_top)
                     retry_conn, retry_request = request_latest("Retry jump to latest")
                     assert retry_conn is conn, "fixture reconnected during latest-page retry"
                     assert retry_request["id"] != held["id"] and "before" not in retry_request
