@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::authority::{Authority, Record};
-use super::command::{self, CommandDouble, ExactCommandAuthorityFixture};
+use super::command::{self, Commands, ExactCommandAuthorityFixture};
 use super::command_store::{self as store, Reservation, State};
 use super::command_wire::{CommandRequest, PreparedRequest};
 use super::{Config, Issuer, Prepared, Provider};
@@ -21,6 +21,7 @@ const ENTRY: &str = "mission_control::command_crash_tests::sc14_abrupt_restart";
 const STATE_ROOT: &str = "XMSG_TEST_COMMAND_CRASH_ROOT";
 const IPC_ADDRESS: &str = "XMSG_TEST_COMMAND_CRASH_IPC";
 const OIDC_ISSUER: &str = "XMSG_TEST_COMMAND_CRASH_ISSUER";
+const DAEMON_SOCKET: &str = "daemon.sock";
 const CERTIFICATE_FILE: &str = "oidc-fixture.der";
 const CASE: &str = "XMSG_TEST_COMMAND_CRASH_CASE";
 const REQUEST_ID: &str = "00000000000000000000000000000001";
@@ -40,11 +41,7 @@ async fn open(
     root: &Path,
     issuer_url: &str,
     client: reqwest::Client,
-) -> (
-    Arc<Issuer>,
-    Arc<ExactCommandAuthorityFixture>,
-    Arc<CommandDouble>,
-) {
+) -> (Arc<Issuer>, Arc<ExactCommandAuthorityFixture>) {
     let config: Config = serde_json::from_value(json!({
         "public_origin": "https://collector.example",
         "issuer": issuer_url,
@@ -66,8 +63,7 @@ async fn open(
     )
     .unwrap();
     let fixture = Arc::new(ExactCommandAuthorityFixture::default());
-    let double = Arc::new(CommandDouble::default());
-    let issuer = Issuer::start_with_command_double_for_test(
+    let mut issuer = Issuer::start(
         Prepared {
             config,
             provider,
@@ -75,11 +71,12 @@ async fn open(
             community: Vec::new(),
         },
         authority,
-        fixture.clone(),
-        double.clone(),
     );
+    Arc::get_mut(&mut issuer).unwrap().commands = Commands::exact(fixture.clone()).with_send(Some(
+        super::send::SendConfig::HttpSocket(root.join(DAEMON_SOCKET)),
+    ));
     issuer.recover_commands().unwrap();
-    (issuer, fixture, double)
+    (issuer, fixture)
 }
 
 async fn child(role: &str) {
@@ -106,7 +103,7 @@ async fn child(role: &str) {
         .add_root_certificate(reqwest::Certificate::from_der(&certificate).unwrap())
         .build()
         .unwrap();
-    let (issuer, fixture, double) = open(&root, &issuer_url, client).await;
+    let (issuer, fixture) = open(&root, &issuer_url, client).await;
     let (_, native, _) = super::tests::transport_owner_records(&issuer, &issuer_url);
     fixture.bind(target());
     fixture.abandon.store(role == "reserved", Ordering::SeqCst);
@@ -136,36 +133,27 @@ async fn child(role: &str) {
     assert_eq!(commit.body["outcome"], "effect_unknown");
 
     if role == "submitting" {
-        timeout(TIMEOUT, double.submitted.acquire())
-            .await
-            .expect("double did not observe the submitted command")
-            .unwrap()
-            .forget();
+        for recovered in [
+            issuer.command(
+                &native.record,
+                "http",
+                CommandRequest::Lookup {
+                    id: None,
+                    request_id: REQUEST_ID.into(),
+                },
+            ),
+            issuer.command(&native.record, "http", commit_request()),
+        ] {
+            let recovered = recovered.unwrap();
+            assert_eq!(recovered.body["outcome"], "effect_unknown");
+            assert_eq!(recovered.body["receipt_id"], commit.body["receipt_id"]);
+            assert_eq!(recovered.body["lookup"], true);
+        }
     }
 
-    for recovered in [
-        issuer.command(
-            &native.record,
-            "http",
-            CommandRequest::Lookup {
-                id: None,
-                request_id: REQUEST_ID.into(),
-            },
-        ),
-        issuer.command(&native.record, "http", commit_request()),
-    ] {
-        let recovered = recovered.unwrap();
-        assert_eq!(recovered.body["outcome"], "effect_unknown");
-        assert_eq!(recovered.body["receipt_id"], commit.body["receipt_id"]);
-        assert_eq!(recovered.body["lookup"], true);
-    }
-
-    // The parent owns this IPC listener and retains the count across the crash.
-    let observed = double.requests.lock().unwrap().len();
     let marker = json!({
         "principal": native.record.principal,
         "receipt_id": commit.body["receipt_id"],
-        "submitted": observed,
     });
     ipc.get_mut()
         .write_all(format!("{marker}\n").as_bytes())
@@ -192,6 +180,9 @@ async fn crash_and_recover(
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let ipc = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let daemon_socket = directory.path().join(DAEMON_SOCKET);
+    let daemon = UnixListener::bind(&daemon_socket).unwrap();
+    std::fs::set_permissions(&daemon_socket, std::fs::Permissions::from_mode(0o600)).unwrap();
     let issuer_url = oidc.issuer();
     std::fs::write(
         directory.path().join(CERTIFICATE_FILE),
@@ -235,7 +226,20 @@ async fn crash_and_recover(
     let mut contents = String::new();
     wait_for_child(&mut process, &diagnostic, stream.read_line(&mut contents)).await;
     let marker: Value = serde_json::from_str(&contents).unwrap();
-    assert_eq!(marker["submitted"], submitted);
+    let _in_flight = if submitted == 1 {
+        let (socket, _) = timeout(TIMEOUT, daemon.accept()).await.unwrap().unwrap();
+        let mut post = BufReader::new(socket);
+        let mut line = String::new();
+        timeout(TIMEOUT, post.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "POST /v1/messages HTTP/1.1\r\n");
+        Some(post)
+    } else {
+        assert_no_redrive(&daemon, "before handoff").await;
+        None
+    };
     let principal = marker["principal"].as_str().unwrap();
     let original = load(directory.path(), principal);
     assert_eq!(original.state, before);
@@ -243,15 +247,12 @@ async fn crash_and_recover(
     assert!(process.try_wait().unwrap().is_none());
     timeout(TIMEOUT, process.kill()).await.unwrap().unwrap();
 
-    let (issuer, fixture, double) = open(directory.path(), &issuer_url, oidc.http_client()).await;
+    let (issuer, fixture) = open(directory.path(), &issuer_url, oidc.http_client()).await;
     fixture.bind(target());
     let recovered = load(directory.path(), principal);
     assert_eq!(recovered.state, after);
     assert_eq!(recovered.receipt_id, original.receipt_id);
-    assert_eq!(
-        recovered.code.as_deref(),
-        (role == "reserved").then_some("interrupted")
-    );
+    assert_eq!(recovered.code, None);
     let record: Record = {
         let state = issuer.authority.locked().unwrap();
         let encoded: String = state
@@ -275,21 +276,16 @@ async fn crash_and_recover(
         )
         .unwrap();
     assert_eq!(receipt.body["receipt_id"], original.receipt_id);
-    assert_eq!(
-        receipt.body["outcome"],
-        if role == "reserved" {
-            "refused"
-        } else {
-            "effect_unknown"
-        }
-    );
+    assert_eq!(receipt.body["outcome"], "effect_unknown");
+    assert_eq!(receipt.body["code"], "outcome_unknown");
+    assert_eq!(receipt.body["request_id"], REQUEST_ID);
     assert_eq!(receipt.body["lookup"], true);
-    assert_no_redrive(&double, "first").await;
+    assert_no_redrive(&daemon, "first").await;
     drop(issuer);
 
-    let (_issuer, _, second_double) = open(directory.path(), &issuer_url, oidc.http_client()).await;
+    let (_issuer, _) = open(directory.path(), &issuer_url, oidc.http_client()).await;
     assert_eq!(load(directory.path(), principal), recovered);
-    assert_no_redrive(&second_double, "second").await;
+    assert_no_redrive(&daemon, "second").await;
 }
 
 async fn wait_for_child<T>(
@@ -323,14 +319,13 @@ async fn wait_for_child<T>(
     }
 }
 
-async fn assert_no_redrive(double: &CommandDouble, restart: &str) {
+async fn assert_no_redrive(daemon: &UnixListener, checkpoint: &str) {
     assert!(
-        timeout(Duration::from_millis(100), double.submitted.acquire())
+        timeout(Duration::from_millis(100), daemon.accept())
             .await
             .is_err(),
-        "{restart} restart redrove a command"
+        "{checkpoint}: unexpected daemon POST"
     );
-    assert!(double.requests.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -340,7 +335,7 @@ async fn sc14_abrupt_restart() {
         return;
     }
     let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
-    crash_and_recover(&oidc, "reserved", State::Reserved, State::Refused, 0).await;
+    crash_and_recover(&oidc, "reserved", State::Reserved, State::EffectUnknown, 0).await;
     crash_and_recover(
         &oidc,
         "submitting",

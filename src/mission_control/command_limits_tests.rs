@@ -378,8 +378,8 @@ async fn sc14_reserved_cap_applies_across_records_and_releases_on_restart() {
         second_receipt.body["receipt_id"]
     );
     h.issuer.recover_commands().unwrap();
-    assert_eq!(h.lookup(&a.record, 1).body["code"], "interrupted");
-    assert_eq!(h.lookup(&b.record, 2).body["code"], "interrupted");
+    assert_eq!(h.lookup(&a.record, 1).body["code"], "outcome_unknown");
+    assert_eq!(h.lookup(&b.record, 2).body["code"], "outcome_unknown");
     assert_eq!(
         h.commit(&b.record, &rejected).unwrap().body["outcome"],
         "effect_unknown"
