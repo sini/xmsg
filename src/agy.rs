@@ -2826,6 +2826,55 @@ pub async fn run_register_server_with_listener_and_timeout(
             if !line.trim().is_empty() {
                 let val: Result<serde_json::Value, _> = serde_json::from_str(line.trim());
                 match val {
+                    Ok(ref v) if v["action"] == "executor_initial_brief" => {
+                        let response = async {
+                            crate::svc::verify_team_executor_peer(
+                                &config_clone.proc_root,
+                                &trusted_svc_exes_clone,
+                                my_uid,
+                                &peer,
+                            )?;
+                            let request: crate::client::ExecutorBriefRequest =
+                                serde_json::from_value(v["request"].clone()).map_err(|_| {
+                                    AppError::BadRequest("invalid executor brief request".into())
+                                })?;
+                            if !request.request_id.starts_with("mcp:")
+                                || request.request_id.len() != 68
+                                || request.generation != 1
+                                || request.session.is_empty()
+                                || request.session.len() > 256
+                            {
+                                return Err(AppError::BadRequest(
+                                    "invalid dispatch binding".into(),
+                                ));
+                            }
+                            let worker = crate::agent::resolve_executor_launch(
+                                &state_clone,
+                                &request.nonce,
+                                request.pane_pid,
+                            )
+                            .await?
+                            .ok_or_else(|| {
+                                AppError::NotRecipient("unverified executor worker".into())
+                            })?;
+                            let mut db = db_clone.lock().map_err(|_| {
+                                AppError::Internal("executor brief storage unavailable".into())
+                            })?;
+                            let brief = crate::team_brief::materialize(
+                                &mut db,
+                                &request,
+                                worker,
+                                &state_clone.node_name,
+                                crate::storage::now_epoch_secs(),
+                            )?;
+                            Ok::<_, AppError>(serde_json::json!({
+                                "status":"ok", "node":state_clone.node_name, "brief":brief,
+                            }))
+                        }
+                        .await
+                        .unwrap_or_else(|error| error.frame());
+                        let _ = writer.write_all(format!("{response}\n").as_bytes()).await;
+                    }
                     Ok(ref v)
                         if v.get("action").and_then(|a| a.as_str()) == Some("check")
                             || v.get("action").and_then(|a| a.as_str())

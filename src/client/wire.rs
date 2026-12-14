@@ -77,6 +77,15 @@ pub enum AgentFrame {
         codex_thread: Option<String>,
         codex_turn: Option<String>,
     },
+    ExecutorBriefPrepare {
+        schema_version: u32,
+        key: String,
+        team: String,
+        brief: String,
+        codex_session: Option<String>,
+        codex_thread: Option<String>,
+        codex_turn: Option<String>,
+    },
     ExecutorLaunchLookup {
         schema_version: u32,
         nonce: String,

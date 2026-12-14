@@ -114,6 +114,17 @@ another full commit ID, which must exist in the configured repository
 The shape allows a foreign executor later, but v1 resolves locally and must
 report unsupported placement rather than switch host or harness.
 
+### Planned initial brief handback for local tmux teams
+
+With a compatible MCP client, daemon and executor, a local MCP spawn using
+`lead: "self"` returns an `initial_message_id` for the admitted tmux execution.
+The worker sees that ID and the authenticated parent's address in its first
+native brief. It can answer with the existing `reply` tool and `completes: true`.
+The parent can call `replies` with the same ID to read the answer and completion.
+This path uses the launch already in progress and does not wake an idle worker
+through the ordinary message queue. The executor's `result` continues to give
+the runtime and artifact receipt.
+
 ## Approvals and trust profiles
 
 SAFE profiles use the approval channel by default. Only a genuinely

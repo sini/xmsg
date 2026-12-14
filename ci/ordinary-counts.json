@@ -7,6 +7,7 @@
     },
     "additions": [
       {"tests": 2, "desc": "agy watcher stand-down deadline and managed hook failure tests"},
+      {"tests": 1, "desc": "executor initial message and scoped handback recovery test"},
       {"tests": 2, "desc": "shared delivery envelope provenance and body boundary tests"},
       {"tests": 3, "desc": "shared connection backoff and terminal authorization tests"},
       {"tests": 3, "desc": "MCP restart recovery and ambiguous send tests"},

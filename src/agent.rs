@@ -638,11 +638,11 @@ fn record_executor_launch(
     }
 }
 
-async fn lookup_executor_launch(
+pub(crate) async fn resolve_executor_launch(
     state: &AppState,
     nonce: &str,
     pane_pid: u32,
-) -> Result<serde_json::Value, AppError> {
+) -> Result<Option<crate::team_brief::Endpoint>, AppError> {
     if !crate::client::valid_executor_launch_nonce(nonce) || pane_pid <= 1 {
         return Err(AppError::BadRequest(
             "invalid executor launch lookup".to_owned(),
@@ -678,7 +678,7 @@ async fn lookup_executor_launch(
     } else {
         Default::default()
     };
-    let mut live: Option<(String, String)> = None;
+    let mut live = None;
     for (address, harness, registration) in tags {
         let registered = match harness.as_str() {
             "claude" => claims.iter().any(|(claim, _)| {
@@ -709,20 +709,38 @@ async fn lookup_executor_launch(
                 live = None;
                 break;
             }
-            live = Some((address, harness));
+            live = Some(crate::team_brief::Endpoint {
+                session: address,
+                harness,
+                registration,
+            });
         }
     }
+    Ok(live)
+}
+
+async fn lookup_executor_launch(
+    state: &AppState,
+    nonce: &str,
+    pane_pid: u32,
+) -> Result<serde_json::Value, AppError> {
+    let live = resolve_executor_launch(state, nonce, pane_pid).await?;
     let mut response = serde_json::json!({
         "status":"ok",
-        "address":live.as_ref().map(|(address, _)| format!("{address}@{}", state.node_name)),
+        "address":live.as_ref().map(|endpoint| format!("{}@{}", endpoint.session, state.node_name)),
         "node":state.node_name,
     });
-    if let Some(activity) =
-        live.filter(|(_, harness)| harness == "claude")
-            .and_then(|(address, _)| {
-                let db = state.db.lock().ok()?;
-                launch_activity(&db, &state.agy_config.proc_root, &address, pane_pid)
-            })
+    if let Some(activity) = live
+        .filter(|endpoint| endpoint.harness == "claude")
+        .and_then(|endpoint| {
+            let db = state.db.lock().ok()?;
+            launch_activity(
+                &db,
+                &state.agy_config.proc_root,
+                &endpoint.session,
+                pane_pid,
+            )
+        })
     {
         response["activity"] = activity;
     }
@@ -1741,9 +1759,15 @@ pub async fn handle_agent_frame(
     let caller_trace = trace_caller_or_codex_owner(state, peer);
     match frame {
         AgentFrame::ExecutorMcpCaller {
-            codex_session,
-            codex_thread,
-            codex_turn,
+            ref codex_session,
+            ref codex_thread,
+            ref codex_turn,
+            ..
+        }
+        | AgentFrame::ExecutorBriefPrepare {
+            ref codex_session,
+            ref codex_thread,
+            ref codex_turn,
             ..
         } => {
             let codex_owner = match &caller_trace {
@@ -1761,7 +1785,7 @@ pub async fn handle_agent_frame(
                 codex_thread.as_deref(),
                 codex_turn.as_deref(),
             )?;
-            let db = state
+            let mut db = state
                 .db
                 .lock()
                 .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
@@ -1781,11 +1805,45 @@ pub async fn handle_agent_frame(
                     |r| r.get(0),
                 )
                 .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+            if let AgentFrame::ExecutorBriefPrepare {
+                key, team, brief, ..
+            } = frame
+            {
+                if executor_launched
+                    || !team_brief_token(&key)
+                    || !team_brief_token(&team)
+                    || brief.is_empty()
+                    || brief.len() > state.max_body
+                {
+                    return Err(AppError::Denied(
+                        "executor brief preparation refused".into(),
+                    ));
+                }
+                let address = format!("{}@{}", caller.session_id, state.node_name);
+                let request = crate::team_brief::scoped_request(&address, &key);
+                let parent = crate::team_brief::Endpoint {
+                    session: caller.session_id,
+                    harness: caller.harness,
+                    registration: reg
+                        .ok_or_else(|| AppError::NotRecipient("unregistered parent".into()))?,
+                };
+                let id = crate::team_brief::prepare(
+                    &mut db,
+                    &request,
+                    parent,
+                    team,
+                    &brief,
+                    crate::storage::now_epoch_secs(),
+                    i64::try_from(state.reply_ttl.as_secs()).unwrap_or(i64::MAX),
+                )?;
+                return Ok(serde_json::json!({ "status":"ok", "message_id":id }));
+            }
             Ok(serde_json::json!({
                 "status":"ok",
                 "address":format!("{}@{}", caller.session_id, state.node_name),
                 "node":state.node_name,
                 "executor_launched": executor_launched,
+                "team_brief": true,
             }))
         }
         AgentFrame::UpdateContext {
@@ -2095,6 +2153,42 @@ pub async fn handle_agent_frame(
             codex_turn,
             ..
         } => {
+            if crate::team_brief::is_message(&message_id) {
+                if as_agent.is_some()
+                    || !completes
+                    || !attachments.is_empty()
+                    || text.is_empty()
+                    || text.len() > state.max_body
+                {
+                    return Err(AppError::BadRequest(
+                        "the executor handback requires one text reply with completes=true".into(),
+                    ));
+                }
+                let (caller, owner) = team_brief_caller(
+                    state,
+                    caller_trace,
+                    codex_session.as_deref(),
+                    codex_thread.as_deref(),
+                    codex_turn.as_deref(),
+                )?;
+                let reply = {
+                    let mut db = state.db.lock().map_err(|_| {
+                        AppError::Internal("executor brief storage unavailable".into())
+                    })?;
+                    let worker = team_brief_endpoint(state, &db, &caller, &owner)?;
+                    crate::team_brief::answer(
+                        &mut db,
+                        &message_id,
+                        &worker,
+                        &text,
+                        crate::storage::now_epoch_secs(),
+                    )?
+                };
+                let _ = state.notify_tx.send(message_id);
+                return Ok(serde_json::json!({
+                    "status":"ok", "reply":{"pushOutcome":"stored","reply_id":reply.reply_id},
+                }));
+            }
             let effective_res = match caller_trace {
                 Ok(CallerTrace::CodexOwner {
                     owner_pid,
@@ -2178,6 +2272,52 @@ pub async fn handle_agent_frame(
             codex_turn,
             ..
         } => {
+            if crate::team_brief::is_message(&message_id) {
+                let (caller, owner) = team_brief_caller(
+                    state,
+                    caller_trace,
+                    codex_session.as_deref(),
+                    codex_thread.as_deref(),
+                    codex_turn.as_deref(),
+                )?;
+                let wait = wait.unwrap_or(0).min(60);
+                let _permit = if wait > 0 {
+                    Some(
+                        state
+                            .long_poll_semaphore
+                            .clone()
+                            .try_acquire_owned()
+                            .map_err(|_| {
+                                AppError::ServiceUnavailable(
+                                    "too many concurrent long-poll requests".into(),
+                                )
+                            })?,
+                    )
+                } else {
+                    None
+                };
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(wait);
+                let mut notifications = state.notify_tx.subscribe();
+                loop {
+                    let replies = {
+                        let db = state.db.lock().map_err(|_| {
+                            AppError::Internal("executor brief storage unavailable".into())
+                        })?;
+                        let parent = team_brief_endpoint(state, &db, &caller, &owner)?;
+                        crate::team_brief::replies(
+                            &db,
+                            &message_id,
+                            &parent,
+                            after.unwrap_or(0),
+                            crate::storage::now_epoch_secs(),
+                        )?
+                    };
+                    if !replies.is_empty() || tokio::time::Instant::now() >= deadline {
+                        return Ok(serde_json::json!({ "status": "ok", "replies": replies }));
+                    }
+                    let _ = tokio::time::timeout_at(deadline, notifications.recv()).await;
+                }
+            }
             let codex_check = match &caller_trace {
                 Ok(CallerTrace::CodexOwner {
                     owner_pid,
@@ -2373,6 +2513,48 @@ fn handle_agent_tag(
         codex_turn,
         || {},
     )
+}
+
+fn team_brief_caller(
+    state: &AppState,
+    trace: Result<CallerTrace, AppError>,
+    session: Option<&str>,
+    thread: Option<&str>,
+    turn: Option<&str>,
+) -> Result<(Session, Option<(i64, String)>), AppError> {
+    let owner = match &trace {
+        Ok(CallerTrace::CodexOwner {
+            owner_pid,
+            owner_starttime,
+        }) => Some((i64::from(*owner_pid), owner_starttime.clone())),
+        _ => None,
+    };
+    let caller = context_owner(state, trace, None, session, thread, turn)?;
+    Ok((caller, owner))
+}
+
+fn team_brief_endpoint(
+    state: &AppState,
+    db: &rusqlite::Connection,
+    caller: &Session,
+    owner: &Option<(i64, String)>,
+) -> Result<crate::team_brief::Endpoint, AppError> {
+    let registration = lookup_current_reg(
+        state,
+        db,
+        caller,
+        owner.as_ref().map(|(pid, start)| (*pid, start.as_str())),
+    )?
+    .ok_or_else(|| AppError::NotRecipient("unregistered executor brief caller".into()))?;
+    Ok(crate::team_brief::Endpoint {
+        session: caller.session_id.clone(),
+        harness: caller.harness.clone(),
+        registration,
+    })
+}
+
+fn team_brief_token(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
 pub(crate) fn lookup_current_reg(

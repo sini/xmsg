@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -255,6 +255,51 @@ impl Connection {
         }
         Ok(value)
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorBriefRequest {
+    pub request_id: String,
+    pub team: String,
+    pub brief_digest: String,
+    pub parent: String,
+    pub session: String,
+    pub generation: u64,
+    pub nonce: String,
+    pub pane_pid: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorBrief {
+    pub message_id: String,
+    pub parent: String,
+    pub submit: bool,
+}
+
+pub async fn materialize_executor_brief(
+    options: &ClientOptions,
+    request: &ExecutorBriefRequest,
+) -> Result<Option<ExecutorBrief>, ClientError> {
+    timeout(options.operation_timeout, async {
+        let mut connection =
+            Connection::connect(&options.register_socket, options, options.daemon_uid).await?;
+        let response = connection
+            .exchange(&serde_json::json!({
+                "action":"executor_initial_brief",
+                "request":request,
+            }))
+            .await?;
+        if response["status"] != "ok"
+            || response["node"].as_str() != options.expected_node.as_deref()
+        {
+            return Err(ClientError::Protocol);
+        }
+        serde_json::from_value(response["brief"].clone()).map_err(|_| ClientError::Protocol)
+    })
+    .await
+    .map_err(|_| ClientError::Timeout)?
 }
 
 /// Resolves a private launch tag through the local daemon without registering a service.
