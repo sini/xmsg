@@ -1398,6 +1398,9 @@ def cell_control_recovery(browser, origin, fx, mode):
             constructor(...args) {
                 super(...args);
                 window.controlSocket ??= this;
+                this.addEventListener("message", event => {
+                    if (this === window.controlSocket && window.controlSilence) event.stopImmediatePropagation();
+                });
                 this.addEventListener("close", event => window.controlCloseCodes.push(event.code));
             }
         };
@@ -1425,7 +1428,7 @@ def cell_control_recovery(browser, origin, fx, mode):
                 conn.shutdown(2)
                 page.wait_for_function("() => window.controlCloseCodes[0] === 1006")
             elif mode == "silent":
-                page.evaluate("() => { window.controlSocket.close = () => {}; }")
+                page.evaluate("() => { window.controlSilence = true; window.controlSocket.close = () => {}; }")
                 page.clock.fast_forward(46_000)
             page.clock.run_for(2_000)
         expect(page.locator(".mc-bubble").first).to_be_attached()
