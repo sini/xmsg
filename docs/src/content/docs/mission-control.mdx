@@ -356,6 +356,9 @@ In this first version you can:
 Roster approval controls use Mission Control’s clock. If the server’s prepared decision
 differs from the displayed approval, the roster refuses to commit it.
 
+Mission Control retries temporary executor subscription failures with backoff. A denied
+subscription is retried on a new connection.
+
 ### Reconnecting while reading
 
 <Status id="mc.mobile-read-continuity" />. A network interruption, app sleep, or

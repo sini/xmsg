@@ -212,6 +212,7 @@ class Fixture:
         self.conns = []
         self.closed_conns = []
         self.frames = []
+        self.executor_errors = {}
         self.seq = 100
         self.rev = 1
         self.bodies = True          # the grant includes message_body and transcript
@@ -463,6 +464,12 @@ class Fixture:
 
     def reply(self, conn, msg):
         t = msg.get("type")
+        if t == "subscribe" and msg["scope"]["kind"] == "executor":
+            errors = self.executor_errors.get(msg["scope"]["node"], [])
+            if errors:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                                               "fatal": False, "code": errors.pop(0)}))
+                return
         if t == "hello":
             if self.hold_hello:
                 return
@@ -870,6 +877,20 @@ def open_review(page):
     review = page.locator(".mc-req-review").first
     if review.get_attribute("open") is None:
         review.locator("summary").click()
+
+def cell_executor_subscription_retry(run):
+    run.fx.executor_errors = {WS1: ["rate_limited"], BOX: ["forbidden"]}
+    context, page = open_lead(run)
+    try:
+        def requests(node):
+            return [f for f in run.fx.frames if f["type"] == "subscribe" and
+                    f["scope"] == {"kind": "executor", "node": node}]
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: len(requests(WS1)) >= 2, timeout=6)
+        assert len(requests(WS1)) == 2
+        assert len(requests(BOX)) == 1
+    finally:
+        context.close()
 
 
 def open_lead(run, **kw):
@@ -4386,6 +4407,8 @@ CELLS = {
     "catch-up-request-backscrolled": cell_catch_up_request_backscrolled,
     "catch-up-header": cell_catch_up_header,
     "catch-up-anchor": cell_catch_up_anchor,
+
+    "executor-subscription-retry": cell_executor_subscription_retry,
     "interrupt-confirm": cell_interrupt_confirm,
     "interrupt-turn-replaced": cell_interrupt_turn_replaced,
     "merged-timeline": cell_merged_timeline,
