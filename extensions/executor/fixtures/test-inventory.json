@@ -417,6 +417,7 @@
   "multiplexer::terminal_trust::tests::claude_external_imports_are_approved_on_a_linked_worktrees_main_checkout",
   "multiplexer::terminal_trust::tests::claude_profile_references_login_and_settings_and_cleans_up",
   "multiplexer::terminal_trust::tests::codex_launch_trust_uses_one_exact_worktree_table",
+  "multiplexer::tests::agy_starter_settings_inert_by_default_and_narrows_only_mcp_xmsg_server",
   "multiplexer::tests::end_group_does_not_treat_eperm_as_gone_and_waits_for_esrch",
   "multiplexer::tests::only_tmux_has_an_adapter",
   "multiplexer::tests::persist_does_not_retry_storage_errors",
