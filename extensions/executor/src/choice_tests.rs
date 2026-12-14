@@ -2602,6 +2602,13 @@ fn f3_submit_choice_tx2_busy_retries_and_writes_once() {
     fn busy_dispatch(attempts: i32) -> bool {
         BUSY_HOOK.with(|cell| cell.borrow_mut().as_mut().is_some_and(|cb| cb(attempts)))
     }
+    struct BusyHookGuard;
+    impl Drop for BusyHookGuard {
+        fn drop(&mut self) {
+            BUSY_HOOK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _hook_guard = BusyHookGuard;
     let (busy_tx, busy_rx) = std::sync::mpsc::channel();
     let triggered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2612,7 +2619,11 @@ fn f3_submit_choice_tx2_busy_retries_and_writes_once() {
             if !triggered_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let _ = busy_tx.send(());
             }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !released_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             true
@@ -2626,9 +2637,10 @@ fn f3_submit_choice_tx2_busy_retries_and_writes_once() {
     let blocker = rusqlite::Connection::open(&journal_path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let releaser = std::thread::spawn(move || {
-        busy_rx.recv().unwrap();
-        blocker.execute_batch("ROLLBACK").unwrap();
+        let recv = busy_rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = blocker.execute_batch("ROLLBACK");
         released.store(true, std::sync::atomic::Ordering::SeqCst);
+        recv.expect("writer never observed SQLITE_BUSY within 5s");
     });
 
     let (res, wire) = write_choice(&mut f, &record.choice_id, 105);
