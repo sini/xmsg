@@ -133,6 +133,10 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
         // group from a later one that reused the pid.
         ("executions", "diagnostic_start INTEGER"),
         ("executions", "diagnostic_boot TEXT"),
+        (
+            "executions",
+            "stop_sigterm_attempted INTEGER NOT NULL DEFAULT 0",
+        ),
         ("harness_addresses", "activity_epoch TEXT"),
         ("harness_addresses", "activity_incarnation INTEGER"),
     ] {
@@ -1630,16 +1634,13 @@ impl Journal {
     ) -> Result<ExecutionIdentity, ErrorCode> {
         self.authorize_stop_verb(id, now, true)
     }
-    fn authorize_stop_verb(
-        &mut self,
+    fn check_stop_entitlement(
+        runtime_policy: Option<&crate::runtime_policy::RuntimePolicy>,
+        tx: &rusqlite::Transaction<'_>,
         id: i64,
         now: i64,
         for_replace: bool,
-    ) -> Result<ExecutionIdentity, ErrorCode> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(journal::metadata_error)?;
+    ) -> Result<(String, u64, ControlRequest), ErrorCode> {
         let expected_verb = if for_replace {
             "\"replace\""
         } else {
@@ -1674,21 +1675,21 @@ impl Journal {
             )
             .optional()
             .map_err(storage)?;
-        let cfg = journal::config(&tx)?;
+        let cfg = journal::config(tx)?;
         journal::profile(&cfg, &profile_id.ok_or(ErrorCode::StaleGeneration)?)?;
         let verb = if for_replace {
             Verb::Replace
         } else {
             Verb::Stop
         };
-        if !journal::has_current_grant(&tx, &cfg, &principal, verb, &target)? {
+        if !journal::has_current_grant(tx, &cfg, &principal, verb, &target)? {
             return Err(ErrorCode::GrantDenied);
         }
         if principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX) {
-            let policy = self.runtime_policy.as_ref().ok_or(ErrorCode::GrantDenied)?;
+            let policy = runtime_policy.ok_or(ErrorCode::GrantDenied)?;
             policy
                 .callers
-                .require(&tx, id, cfg.revision, now)
+                .require(tx, id, cfg.revision, now)
                 .map_err(|error| match error {
                     ErrorCode::CallerScopeUnproven
                     | ErrorCode::CallerPolicyStoreUnproven
@@ -1699,7 +1700,78 @@ impl Journal {
                     other => other,
                 })?;
         }
-        let identity:String=tx.query_row("SELECT identity FROM executions WHERE session_id=?1 AND generation=?2 AND state IN('running','unknown','spawn_intent')",params![session_id,integer(*generation)?],|r|r.get(0)).optional().map_err(storage)?.ok_or(ErrorCode::UnknownTarget)?;
+        Ok((session_id.clone(), *generation, request))
+    }
+
+    /// Reserves the one-shot graceful SIGTERM escalation for an admitted Stop after rechecking
+    /// exact generation/effect entitlement and ensuring it is never replayed after a restart.
+    pub(crate) fn reserve_stop_sigterm(
+        &mut self,
+        id: i64,
+        now: i64,
+        for_replace: bool,
+        pid: u32,
+    ) -> Result<Option<(Option<i64>, Option<String>)>, ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let Ok((session_id, generation, _)) =
+            Self::check_stop_entitlement(self.runtime_policy.as_deref(), &tx, id, now, for_replace)
+        else {
+            return Ok(None);
+        };
+        let gen_i64 = integer(generation)?;
+        let row: Option<(String, Option<i64>, Option<i64>, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT state,diagnostic_pid,diagnostic_start,diagnostic_boot,stop_sigterm_attempted
+                 FROM executions WHERE session_id=?1 AND generation=?2",
+                params![session_id, gen_i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .map_err(storage)?;
+        let Some((state, diag_pid, diag_start, diag_boot, attempted)) = row else {
+            return Ok(None);
+        };
+        if !matches!(state.as_str(), "running" | "unknown" | "spawn_intent")
+            || diag_pid != Some(i64::from(pid))
+            || attempted != 0
+        {
+            return Ok(None);
+        }
+        let changed = tx
+            .execute(
+                "UPDATE executions SET stop_sigterm_attempted=1
+                 WHERE session_id=?1 AND generation=?2 AND stop_sigterm_attempted=0",
+                params![session_id, gen_i64],
+            )
+            .map_err(storage)?;
+        if changed != 1 {
+            return Ok(None);
+        }
+        tx.commit().map_err(journal::metadata_error)?;
+        Ok(Some((diag_start, diag_boot)))
+    }
+
+    fn authorize_stop_verb(
+        &mut self,
+        id: i64,
+        now: i64,
+        for_replace: bool,
+    ) -> Result<ExecutionIdentity, ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let (session_id, generation, request) = Self::check_stop_entitlement(
+            self.runtime_policy.as_deref(),
+            &tx,
+            id,
+            now,
+            for_replace,
+        )?;
+        let identity:String=tx.query_row("SELECT identity FROM executions WHERE session_id=?1 AND generation=?2 AND state IN('running','unknown','spawn_intent')",params![session_id,integer(generation)?],|r|r.get(0)).optional().map_err(storage)?.ok_or(ErrorCode::UnknownTarget)?;
         if !for_replace {
             let operation = if matches!(request.action, Action::GracefulStop(_)) {
                 "close"

@@ -1627,6 +1627,25 @@ pub(crate) fn process_start(pid: u32) -> Option<u64> {
 
 pub(crate) use xmsg::process_identity::{boot_id, launch_boot_id};
 
+/// Verifies that `pid` is still the recorded process-group leader (same boot, same pid,
+/// same start time, still leading its group). Returns `Some(leader)` if verified, `None`
+/// (touching nothing) when that cannot be verified (e.g., if `/proc` proofs are unavailable).
+fn verify_recorded_group(
+    pid: u32,
+    recorded: Option<i64>,
+    boot: Option<String>,
+) -> Result<Option<i32>, SupervisorError> {
+    let leader = i32::try_from(pid).map_err(|_| SupervisorError::Unknown)?;
+    // A start time names one process only within one boot (or one pod sandbox).
+    let same_boot = boot.is_some_and(|boot| boot_id().as_deref() == Some(boot.as_str()));
+    let verified = same_boot
+        && recorded.is_some_and(|start| {
+            process_start(pid).and_then(|t| i64::try_from(t).ok()) == Some(start)
+                && unsafe { libc::getpgid(leader) } == leader
+        });
+    Ok(verified.then_some(leader))
+}
+
 /// Kills the supervisor's process group when its leader is still the process recorded at launch
 /// (same boot, same pid, same start time, still leading its group), then waits for the group to
 /// go.
@@ -1651,17 +1670,9 @@ fn fence_recorded_group(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(|_| ErrorCode::Storage)?;
-    let leader = i32::try_from(pid).map_err(|_| SupervisorError::Unknown)?;
-    // A start time names one process only within one boot (or one pod sandbox).
-    let same_boot = boot.is_some_and(|boot| boot_id().as_deref() == Some(boot.as_str()));
-    let verified = same_boot
-        && recorded.is_some_and(|start| {
-            process_start(pid).and_then(|t| i64::try_from(t).ok()) == Some(start)
-                && unsafe { libc::getpgid(leader) } == leader
-        });
-    if !verified {
+    let Some(leader) = verify_recorded_group(pid, recorded, boot)? else {
         return Ok(false);
-    }
+    };
     if unsafe { libc::kill(negative_owned_group(leader)?, libc::SIGKILL) } != 0 {
         return Ok(false);
     }
@@ -2054,7 +2065,24 @@ fn stop_admitted_inner(
     let Some(pid) = observation.diagnostic_pid else {
         return Ok(observation);
     };
-    if !owned_group_gone(pid, Duration::from_secs(3))? {
+    let mut gone = owned_group_gone(pid, Duration::from_secs(3))?;
+    if !gone && !for_replace {
+        let reserved = {
+            let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+            journal.reserve_stop_sigterm(admission_id, now, for_replace, pid)?
+        };
+        if let Some((recorded, boot)) = reserved {
+            if let Some(leader) = verify_recorded_group(pid, recorded, boot)? {
+                let sig_ok = unsafe { libc::kill(negative_owned_group(leader)?, libc::SIGTERM) }
+                    == 0
+                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if sig_ok {
+                    gone = owned_group_gone(pid, Duration::from_secs(2))?;
+                }
+            }
+        }
+    }
+    if !gone {
         return Ok(observation);
     }
     let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;

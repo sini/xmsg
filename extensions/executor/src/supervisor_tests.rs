@@ -11034,3 +11034,186 @@ fn s11_f1_unknown_execution_settles_stopped_when_owned_exit_and_group_absence_pr
     assert_eq!(exec_state, "stopped");
     assert_eq!(sess_state, "ended");
 }
+
+fn spawn_isolated_dummy_group(script: &str) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", script]);
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().unwrap()
+}
+
+fn setup_dummy_stop_execution(
+    f: &Fixture,
+    pid: u32,
+    start: Option<i64>,
+    boot: Option<String>,
+) -> (ExecutionIdentity, i64) {
+    admit(f);
+    let _lock = ExecutionLock::acquire(&f.runtime.root, "session-1", 1).unwrap();
+    let identity = {
+        let mut j = f.service.journal.lock().unwrap();
+        let lease = j.reserve_launch(1, 100).unwrap();
+        j.commit_spawn_intent(&lease, 100).unwrap();
+        j.mark_running(&lease.identity, pid, 0, 100).unwrap();
+        j.db.execute(
+            "UPDATE executions SET diagnostic_pid=?1,diagnostic_start=?2,diagnostic_boot=?3 WHERE session_id='session-1' AND generation=1",
+            rusqlite::params![i64::from(pid), start, boot],
+        )
+        .unwrap();
+        lease.identity
+    };
+    f.service
+        .lifecycle(
+            peer(),
+            ControlRequest {
+                version: 1,
+                request_id: "stop-dummy".into(),
+                target: Some(Target::Execution {
+                    session_id: "session-1".into(),
+                    generation: 1,
+                }),
+                action: Action::Stop(EmptyArgs::default()),
+                deadline: Some(500),
+            },
+            100,
+        )
+        .unwrap();
+    (identity, 2)
+}
+
+#[test]
+fn s11_f2_stop_escalates_sigterm_when_supervisor_unreachable_and_settles_stopped() {
+    let f = fixture();
+    let mut dummy =
+        spawn_isolated_dummy_group("trap 'exit 0' TERM; while true; do sleep 0.1; done");
+    let pid = dummy.id();
+    let start = process_start(pid).map(|t| i64::try_from(t).unwrap());
+    let boot = boot_id();
+    let (_identity, stop_id) = setup_dummy_stop_execution(&f, pid, start, boot);
+
+    let obs = stop_admitted(&f.runtime.root, &f.service, stop_id, 101).unwrap();
+    let _ = dummy.wait();
+    if start.is_some() && boot_id().is_some() {
+        assert_eq!(obs.state, ExecutionState::Stopped);
+        let attempted: i64 = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .query_row(
+                "SELECT stop_sigterm_attempted FROM executions WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempted, 1);
+    } else {
+        // Without /proc process identity proofs, Stop falls back cleanly without signaling.
+        assert_eq!(obs.state, ExecutionState::Unknown);
+        let _ = dummy.kill();
+        let _ = dummy.wait();
+    }
+}
+
+#[test]
+fn s11_f2_stop_stays_unknown_if_sigterm_ignored_and_never_replays_after_restart() {
+    let f = fixture();
+    let mut dummy = spawn_isolated_dummy_group("trap '' TERM; while true; do sleep 0.1; done");
+    let pid = dummy.id();
+    let start = process_start(pid).map(|t| i64::try_from(t).unwrap());
+    let boot = boot_id();
+    let (_identity, stop_id) = setup_dummy_stop_execution(&f, pid, start, boot);
+
+    let obs = stop_admitted(&f.runtime.root, &f.service, stop_id, 101).unwrap();
+    assert_eq!(obs.state, ExecutionState::Unknown);
+    assert!(
+        dummy.try_wait().unwrap().is_none(),
+        "graceful Stop must not automatically SIGKILL a process that survives SIGTERM"
+    );
+
+    // Simulate restart / re-invocation: durable reservation prevents replaying SIGTERM.
+    let second = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_stop_sigterm(stop_id, 102, false, pid)
+        .unwrap();
+    assert_eq!(
+        second, None,
+        "SIGTERM attempt must not replay after restart"
+    );
+
+    let _ = dummy.kill();
+    let _ = dummy.wait();
+}
+
+#[test]
+fn s11_f2_stop_never_signals_when_identity_mismatch_or_grant_revoked() {
+    let f = fixture();
+    let mut dummy =
+        spawn_isolated_dummy_group("trap 'exit 0' TERM; while true; do sleep 0.1; done");
+    let pid = dummy.id();
+    let wrong_start = process_start(pid).map(|t| i64::try_from(t + 999).unwrap());
+    let boot = boot_id();
+    let (_identity, stop_id) = setup_dummy_stop_execution(&f, pid, wrong_start, boot.clone());
+
+    let obs = stop_admitted(&f.runtime.root, &f.service, stop_id, 101).unwrap();
+    assert_eq!(obs.state, ExecutionState::Unknown);
+    assert!(
+        dummy.try_wait().unwrap().is_none(),
+        "SIGTERM must not be sent when process identity does not match"
+    );
+
+    // Now fix the start time and revoke the Stop grant before the SIGTERM boundary.
+    let real_start = process_start(pid).map(|t| i64::try_from(t).unwrap());
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET diagnostic_start=?1, stop_sigterm_attempted=0 WHERE session_id='session-1' AND generation=1",
+            rusqlite::params![real_start],
+        )
+        .unwrap();
+    let mut cfg = f.config.clone();
+    cfg.revision = 2;
+    cfg.grants.retain(|g| g.verb != Verb::Stop);
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            crate::control::AdminCommand::ReplacePolicy {
+                request_id: "revoke-stop".into(),
+                expected_revision: 1,
+                configuration: cfg,
+            },
+            101,
+        )
+        .unwrap();
+    let reserved = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_stop_sigterm(stop_id, 102, false, pid)
+        .unwrap();
+    assert_eq!(
+        reserved, None,
+        "SIGTERM must not be reserved when Stop grant is revoked"
+    );
+    assert!(dummy.try_wait().unwrap().is_none());
+
+    let _ = dummy.kill();
+    let _ = dummy.wait();
+}
