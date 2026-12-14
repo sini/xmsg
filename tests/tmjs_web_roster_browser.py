@@ -685,7 +685,9 @@ def make_handler(state: FixtureState):
                             if before is None and state.hold_latest_history:
                                 with state.ws_cond:
                                     state.held_latest_history = (conn, msg)
-                                    state.ws_cond.notify_all()
+                                ws_send_text(conn, json.dumps({
+                                    "v": 1, "type": "tick", "server_at": 1795000000000 + msg["id"],
+                                }))
                                 continue
                             if state.scenario == "graph-big":
                                 ws_send_text(conn, json.dumps(graph_history_page(msg)))
@@ -2694,7 +2696,9 @@ def main():
                     state.scenario = "graph-big"
                     ctx = browser.new_context(reduced_motion="reduce")
                     page = ctx.new_page()
-                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
+                    with page.expect_websocket() as opened_channel:
+                        page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
+                    channel_socket = opened_channel.value
                     page.locator("[data-mc-view='graph']").click()
                     graph = page.locator("[data-mc-graph]")
                     edge = graph.get_by_role("table", name="Reported traffic edges").get_by_role(
@@ -2716,15 +2720,36 @@ def main():
                     measure = "el => el.getBoundingClientRect().top"
                     anchor_top = anchor.evaluate(measure)
                     state.hold_latest_history = True
-                    jump = channel.get_by_role("button", name="Jump to latest")
-                    jump.evaluate("button => button.click()")
-                    expect(jump).to_be_disabled()
+
+                    def latest_request(payload):
+                        request = json.loads(payload)
+                        return request.get("type") == "history" and "before" not in request
+
+                    def request_latest(label):
+                        # The fixture tick is sent only after it records the held request.
+                        is_tick = lambda payload: json.loads(payload).get("type") == "tick"
+                        with channel_socket.expect_event("framereceived", predicate=is_tick) as acknowledged:
+                            with channel_socket.expect_event("framesent", predicate=latest_request) as sent:
+                                # Resolve and click in the same task to avoid a replaced button
+                                # and keep the offscreen control from moving the scroll anchor.
+                                page.wait_for_function("""label => {
+                                    const button = Array.from(document.querySelectorAll("[data-mc-channel] button"))
+                                        .find(button => button.textContent === label && !button.disabled);
+                                    if (!button) return false;
+                                    button.click();
+                                    return true;
+                                }""", arg=label)
+                        request_id = json.loads(sent.value)["id"]
+                        assert json.loads(acknowledged.value)["server_at"] == 1795000000000 + request_id
+                        with state.ws_cond:
+                            held_conn, held = state.held_latest_history
+                        assert held["id"] == request_id, held
+                        return held_conn, held
+
+                    conn, held = request_latest("Jump to latest")
+                    expect(channel.get_by_role("button", name="Jump to latest", exact=True)).to_be_disabled()
                     expect(rows).to_have_count(2000)
                     assert abs(anchor.evaluate(measure) - anchor_top) <= 2
-                    with state.ws_cond:
-                        assert state.ws_cond.wait_for(lambda: state.held_latest_history is not None, timeout=5)
-                    conn, held = state.held_latest_history
-                    assert "before" not in held
                     ws_send_text(conn, json.dumps({
                         "v": 1, "type": "error", "re": held["id"], "code": "unavailable", "fatal": False,
                     }))
@@ -2732,11 +2757,7 @@ def main():
                     expect(retry).to_be_enabled()
                     expect(rows).to_have_count(2000)
                     assert abs(anchor.evaluate(measure) - anchor_top) <= 2
-                    state.held_latest_history = None
-                    retry.evaluate("button => button.click()")
-                    with state.ws_cond:
-                        assert state.ws_cond.wait_for(lambda: state.held_latest_history is not None, timeout=5)
-                    retry_conn, retry_request = state.held_latest_history
+                    retry_conn, retry_request = request_latest("Retry jump to latest")
                     assert retry_conn is conn, "fixture reconnected during latest-page retry"
                     assert retry_request["id"] != held["id"] and "before" not in retry_request
                     state.hold_latest_history = False
