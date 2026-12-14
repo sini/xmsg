@@ -2419,3 +2419,87 @@ fn events_never_carry_a_raw_tool_title_in_any_page_or_log() {
         "a raw title reached a log"
     );
 }
+
+#[test]
+fn f6_journal_lock_waits_with_bounded_backoff_and_succeeds_on_release() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let mut f = fixture(config(vec![grant(Verb::List, "session-a", 1)]));
+    f.service.owner_trust = true;
+    let contended_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count_clone = contended_count.clone();
+    *f.service.on_journal_contended.lock().unwrap() = Some(Box::new(move || {
+        count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+
+    let call_over_unix = |id: &str| {
+        let req = LifecycleCall {
+            request: ControlRequest {
+                version: crate::protocol::CONTROL_VERSION,
+                request_id: id.into(),
+                target: None,
+                action: Action::List(crate::protocol::ListArgs { max_sessions: 32 }),
+                deadline: None,
+            },
+            caller_context: None,
+        };
+        let (mut client, server) = UnixStream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| f.service.handle_lifecycle_connection(server).unwrap());
+            let mut wire = serde_json::to_vec(&req).unwrap();
+            wire.push(b'\n');
+            client.write_all(&wire).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut reply = String::new();
+            client.read_to_string(&mut reply).unwrap();
+            worker.join().unwrap();
+            reply
+        })
+    };
+
+    let held = f.service.journal.lock().unwrap();
+    let started = std::time::Instant::now();
+    let busy_reply = call_over_unix("f6-busy");
+    let elapsed = started.elapsed();
+    drop(held);
+
+    assert!(
+        busy_reply.contains("journal_busy"),
+        "expected journal_busy refusal, got {busy_reply}"
+    );
+    assert!(
+        elapsed >= crate::journal::RUNTIME_BUSY_TIMEOUT,
+        "expected backoff to wait at least RUNTIME_BUSY_TIMEOUT, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < crate::journal::RUNTIME_BUSY_TIMEOUT + std::time::Duration::from_secs(1),
+        "expected backoff to return within bound, got {elapsed:?}"
+    );
+    let hits = contended_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (5..=250).contains(&hits),
+        "expected bounded backoff contention attempts (not tight yield_now spin), got {hits}"
+    );
+
+    let (contended_tx, contended_rx) = std::sync::mpsc::channel();
+    let signalled = std::sync::atomic::AtomicBool::new(false);
+    *f.service.on_journal_contended.lock().unwrap() = Some(Box::new(move || {
+        if !signalled.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let _ = contended_tx.send(());
+        }
+    }));
+
+    let held = f.service.journal.lock().unwrap();
+    std::thread::scope(|scope| {
+        let call = scope.spawn(|| call_over_unix("f6-release"));
+        contended_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("control path should hit journal contention");
+        drop(held);
+        let reply = call.join().unwrap();
+        assert!(
+            reply.contains("\"status\":\"ok\""),
+            "expected success after lock release, got {reply}"
+        );
+    });
+}

@@ -433,6 +433,8 @@ pub struct ControlService {
     clock: Box<dyn WallClock>,
     #[cfg(test)]
     after_attestation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    on_journal_contended: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 pub use crate::auth::daemon::DaemonAttributionConfig;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -581,6 +583,8 @@ impl ControlService {
             clock: Box::new(SystemClock),
             #[cfg(test)]
             after_attestation: Mutex::new(None),
+            #[cfg(test)]
+            on_journal_contended: Mutex::new(None),
         })
     }
     pub fn open_with_daemon_attribution(
@@ -608,6 +612,8 @@ impl ControlService {
             clock: Box::new(SystemClock),
             #[cfg(test)]
             after_attestation: Mutex::new(None),
+            #[cfg(test)]
+            on_journal_contended: Mutex::new(None),
         })
     }
     /// Attests every same-UID lifecycle caller as the owner; no daemon bridge is consulted.
@@ -646,6 +652,50 @@ impl ControlService {
     }
     pub(crate) fn bridge_configured(&self) -> bool {
         self.bridge.is_some()
+    }
+    fn lock_journal_with_backoff(
+        &self,
+        deadline: std::time::Instant,
+    ) -> Result<std::sync::MutexGuard<'_, Journal>, ErrorCode> {
+        // Leave time to return a refusal before the lifecycle client gives up.
+        let journal_deadline = std::time::Instant::now() + crate::journal::RUNTIME_BUSY_TIMEOUT;
+        let mut cap_ms: u64 = 1;
+        loop {
+            match self.journal.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err(ErrorCode::Storage),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    #[cfg(test)]
+                    if let Some(hook) = self
+                        .on_journal_contended
+                        .lock()
+                        .map_err(|_| ErrorCode::Storage)?
+                        .as_mut()
+                    {
+                        hook();
+                    }
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(ErrorCode::DeadlineExpired);
+                    }
+                    if now >= journal_deadline {
+                        return Err(ErrorCode::JournalBusy);
+                    }
+                    let half = cap_ms / 2;
+                    let jitter_span = cap_ms - half + 1;
+                    let rand = getrandom::u64().unwrap_or(0);
+                    let delay_ms = half + (rand % jitter_span);
+                    let remaining = journal_deadline
+                        .min(deadline)
+                        .saturating_duration_since(now);
+                    let delay = std::time::Duration::from_millis(delay_ms).min(remaining);
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    cap_ms = (cap_ms * 2).min(16);
+                }
+            }
+        }
     }
     fn call_nonce(&self) -> Result<u64, ErrorCode> {
         let mut value = self.next_call.load(Ordering::Relaxed);
@@ -811,24 +861,7 @@ impl ControlService {
         {
             barrier();
         }
-        // Leave time to return a refusal before the lifecycle client gives up.
-        let journal_deadline = std::time::Instant::now() + crate::journal::RUNTIME_BUSY_TIMEOUT;
-        let mut journal = loop {
-            match self.journal.try_lock() {
-                Ok(guard) => break guard,
-                Err(std::sync::TryLockError::Poisoned(_)) => return Err(ErrorCode::Storage),
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        return Err(ErrorCode::DeadlineExpired);
-                    }
-                    if now >= journal_deadline {
-                        return Err(ErrorCode::JournalBusy);
-                    }
-                    std::thread::yield_now();
-                }
-            }
-        };
+        let mut journal = self.lock_journal_with_backoff(deadline)?;
         if std::time::Instant::now() >= deadline {
             return Err(ErrorCode::DeadlineExpired);
         }
@@ -863,23 +896,7 @@ impl ControlService {
                 &ctx.node,
                 self.clock.now(),
             );
-            let journal_deadline = std::time::Instant::now() + crate::journal::RUNTIME_BUSY_TIMEOUT;
-            let mut journal = loop {
-                match self.journal.try_lock() {
-                    Ok(guard) => break guard,
-                    Err(std::sync::TryLockError::Poisoned(_)) => return Err(ErrorCode::Storage),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        let now = std::time::Instant::now();
-                        if now >= deadline {
-                            return Err(ErrorCode::DeadlineExpired);
-                        }
-                        if now >= journal_deadline {
-                            return Err(ErrorCode::JournalBusy);
-                        }
-                        std::thread::yield_now();
-                    }
-                }
-            };
+            let mut journal = self.lock_journal_with_backoff(deadline)?;
             if std::time::Instant::now() >= deadline {
                 return Err(ErrorCode::DeadlineExpired);
             }
