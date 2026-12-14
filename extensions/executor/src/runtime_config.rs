@@ -70,6 +70,11 @@ pub struct TerminalProgram {
     pub quit_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starter: bool,
+    /// Inert until enabled on a team's `terminal` config: when `true` on a non-`Unsafe`
+    /// `agy` starter profile, allows ONLY `mcp(xmsg/reply)` in `--settings` while keeping
+    /// `toolPermission: "request-review"` for everything else.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agy_reply_mcp_allow: bool,
 }
 
 /// A terminal multiplexer this executor launches sessions into.
@@ -556,6 +561,18 @@ impl RuntimeConfig {
                 {
                     return Some(format!(
                         "team {} cannot combine --settings with the agy terminal starter",
+                        d.team_id
+                    ));
+                }
+                Some(t)
+                    if t.agy_reply_mcp_allow
+                        && (!t.starter
+                            || d.resolved.harness != crate::protocol::Harness::Agy
+                            || d.resolved.profile.mode
+                                == crate::capability::TrustProfile::Unsafe) =>
+                {
+                    return Some(format!(
+                        "team {} cannot enable agy_reply_mcp_allow outside a safe agy terminal starter",
                         d.team_id
                     ));
                 }
@@ -1649,6 +1666,7 @@ mod tests {
             arguments: vec!["--settings".into(), "explicit.json".into()],
             quit_keys: vec![],
             starter: false,
+            agy_reply_mcp_allow: false,
         });
         let err = config.validate_detailed().unwrap_err();
         assert!(err.contains("beads_dir_in_worktree"), "got: {err}");
@@ -1670,6 +1688,7 @@ mod tests {
             arguments: vec!["--permission-mode".into(), "bypassPermissions".into()],
             quit_keys: vec![],
             starter: false,
+            agy_reply_mcp_allow: false,
         });
         let err_unsafe = config.validate_detailed().unwrap_err();
         assert!(
@@ -1806,6 +1825,7 @@ mod tests {
             arguments: vec![],
             quit_keys: vec![],
             starter: false,
+            agy_reply_mcp_allow: false,
         });
         refused(&terminal, "non-acp");
 

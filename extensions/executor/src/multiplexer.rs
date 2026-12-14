@@ -829,15 +829,12 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         arguments.insert(0, "--no-daemon".into());
     }
     if terminal.starter && harness == Harness::Agy {
-        let full_access = profile == crate::capability::TrustProfile::Unsafe
-            && arguments
-                .iter()
-                .any(|arg| arg == "--dangerously-skip-permissions");
-        let settings = serde_json::json!({
-            "trustedWorkspaces": [&manifest.workspace],
-            "agentMode": "",
-            "toolPermission": if full_access { "always-proceed" } else { "request-review" },
-        });
+        let settings = agy_starter_settings(
+            &manifest.workspace,
+            profile,
+            &arguments,
+            terminal.agy_reply_mcp_allow,
+        );
         arguments.splice(0..0, ["--settings".into(), settings.to_string()]);
     }
     let handoff = directory.join(TERMINAL_EXEC);
@@ -1450,6 +1447,29 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
     ErrorCode::NotSupported
 }
 
+fn agy_starter_settings(
+    workspace: &Path,
+    profile: crate::capability::TrustProfile,
+    arguments: &[String],
+    agy_reply_mcp_allow: bool,
+) -> serde_json::Value {
+    let full_access = profile == crate::capability::TrustProfile::Unsafe
+        && arguments
+            .iter()
+            .any(|arg| arg == "--dangerously-skip-permissions");
+    let mut settings = serde_json::json!({
+        "trustedWorkspaces": [workspace],
+        "agentMode": "",
+        "toolPermission": if full_access { "always-proceed" } else { "request-review" },
+    });
+    if agy_reply_mcp_allow && !full_access {
+        settings["permissions"] = serde_json::json!({
+            "allow": ["mcp(xmsg/reply)"]
+        });
+    }
+    settings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1798,6 +1818,49 @@ mod tests {
             assert!(wait.records.is_empty(), "{harness:?}");
             assert_eq!(wait.resumed_by, Duration::ZERO, "{harness:?}");
         }
+    }
+
+    #[test]
+    fn agy_starter_settings_inert_by_default_and_narrows_only_mcp_xmsg_reply() {
+        let ws = Path::new("/tmp/ws");
+        let safe_args = vec!["--model".to_string(), "gemini".into(), "--sandbox".into()];
+
+        // Default (inert): no permissions key emitted.
+        let inert =
+            agy_starter_settings(ws, crate::capability::TrustProfile::Safe, &safe_args, false);
+        assert_eq!(inert["toolPermission"], "request-review");
+        assert!(inert.get("permissions").is_none());
+
+        // Enabled on safe agy-tmux: keeps request-review and allows ONLY mcp(xmsg/reply).
+        let scoped =
+            agy_starter_settings(ws, crate::capability::TrustProfile::Safe, &safe_args, true);
+        assert_eq!(scoped["toolPermission"], "request-review");
+        let allow = scoped["permissions"]["allow"].as_array().unwrap();
+        assert_eq!(allow, &vec![serde_json::json!("mcp(xmsg/reply)")]);
+        let allow_strs: Vec<&str> = allow.iter().filter_map(|v| v.as_str()).collect();
+        for forbidden in [
+            "mcp(*)",
+            "mcp(xmsg/*)",
+            "mcp(xmsg/send)",
+            "mcp(xmsg/list)",
+            "command(",
+        ] {
+            assert!(
+                !allow_strs.iter().any(|rule| rule.contains(forbidden)),
+                "unexpected broad rule matching {forbidden} in {allow_strs:?}"
+            );
+        }
+
+        // Unsafe + bypass: always-proceed, no permissions override.
+        let unsafe_args = vec!["--dangerously-skip-permissions".into()];
+        let full = agy_starter_settings(
+            ws,
+            crate::capability::TrustProfile::Unsafe,
+            &unsafe_args,
+            true,
+        );
+        assert_eq!(full["toolPermission"], "always-proceed");
+        assert!(full.get("permissions").is_none());
     }
 
     fn tmux(socket: Option<&str>) -> Tmux {
