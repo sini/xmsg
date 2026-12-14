@@ -361,6 +361,10 @@ subscription is retried on a new connection.
 
 ### Reconnecting while reading
 
+Planned: both clients reconnect when the server closes an active connection,
+when transport drops, or when server messages stop arriving. They back off
+between attempts and resume the fleet feed from the last cursor when possible.
+
 <Status id="mc.mobile-read-continuity" />. A network interruption, app sleep, or
 connection lease renewal keeps your already loaded conversation and transcript
 in memory, marked stale while Mission Control reconnects. The preview keeps your

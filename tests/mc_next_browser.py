@@ -789,13 +789,18 @@ def make_handler(fx: Fixture):
                 with fx.cond:
                     fx.conns.append(conn)
                     fx.cond.notify_all()
+                closing = False
                 try:
                     while True:
                         op, data = ws_recv_frame(conn)
                         if op is None or op == 0x8:
                             break
-                        if op == 0x1:
+                        if op == 0x1 and not closing:
                             msg = json.loads(data)
+                            if msg.get("type") == "fixture_close":
+                                ws_send_close(conn, 1000, "idle")
+                                closing = True
+                                continue
                             with fx.cond:
                                 fx.frames.append(msg)
                                 fx.cond.notify_all()
@@ -3740,6 +3745,63 @@ def cell_anchored_history_window(run):
             BODIES.pop(f"window-{n}", None)
 
 
+def cell_control_recovery(run, mode):
+    browser, origin, fx = run.browser, run.origin, run.fx
+    context = browser.new_context()
+    page = context.new_page()
+    page.clock.install()
+    page.add_init_script("""(() => {
+        window.controlCloseCodes = [];
+        window.WebSocket = class extends WebSocket {
+            constructor(...args) {
+                super(...args);
+                window.controlSocket ??= this;
+                this.addEventListener("message", event => {
+                    if (this === window.controlSocket && window.controlSilence) event.stopImmediatePropagation();
+                });
+                this.addEventListener("close", event => window.controlCloseCodes.push(event.code));
+            }
+        };
+    })()""")
+    try:
+        with page.expect_websocket() as opened:
+            page.goto(f"{origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
+        expect(page.locator("[data-stream] [data-item]").first).to_be_attached()
+        conn = fx.conns[-1]
+        before = len(fx.conns)
+        frame_start = len(fx.frames)
+        if mode == "quiet":
+            for i in range(4):
+                page.clock.fast_forward(15_000)
+                with opened.value.expect_event("framereceived", predicate=lambda data: '"tick"' in data):
+                    ws_send_text(conn, json.dumps({"v": 1, "type": "tick", "server_at": NOW_MS + i * 15_000}))
+            assert len(fx.conns) == before
+            assert not opened.value.is_closed()
+            return
+        with page.expect_websocket(timeout=7000):
+            if mode == "clean":
+                page.evaluate("""() => window.controlSocket.send(JSON.stringify({type: "fixture_close"}))""")
+                page.wait_for_function("() => window.controlCloseCodes[0] === 1000")
+            elif mode == "drop":
+                conn.shutdown(2)
+                page.wait_for_function("() => window.controlCloseCodes[0] === 1006")
+            elif mode == "silent":
+                page.evaluate("() => { window.controlSilence = true; window.controlSocket.close = () => {}; }")
+                page.clock.fast_forward(46_000)
+            page.clock.run_for(2_000)
+        expect(page.locator("[data-stream] [data-item]").first).to_be_attached()
+        assert len(fx.conns) == before + 1
+        def fleet_subscriptions():
+            return [frame for frame in fx.frames[frame_start:]
+                    if frame["type"] == "subscribe" and frame["scope"]["kind"] == "fleet"]
+
+        with fx.cond:
+            assert fx.cond.wait_for(fleet_subscriptions, timeout=5)
+        assert fleet_subscriptions()[0].get("cursor") == "fleet_c1", fleet_subscriptions()
+    finally:
+        context.close()
+
+
 def cell_mobile_continuity(run):
     """An archive plus conversation stays anchored across network loss and lease rotation."""
     run.fx.harness_tail = True
@@ -4414,6 +4476,10 @@ CELLS = {
     "merged-timeline": cell_merged_timeline,
     "merged-pages": cell_merged_pages,
     "anchored-history-window": cell_anchored_history_window,
+    "control-recovery-clean": lambda run: cell_control_recovery(run, "clean"),
+    "control-recovery-drop": lambda run: cell_control_recovery(run, "drop"),
+    "control-recovery-silent": lambda run: cell_control_recovery(run, "silent"),
+    "control-recovery-quiet": lambda run: cell_control_recovery(run, "quiet"),
     "mobile-continuity": cell_mobile_continuity,
     "mobile-scope-narrows": cell_mobile_scope_narrows,
     "mobile-mask-snapshot": cell_mobile_mask_snapshot,
@@ -4538,13 +4604,19 @@ MUTANTS = [
      "else outside.add(key);", "else outside.delete(key);"),
     ("catch-up-tools-ungrouped", "catch-up-order", "app.tsx",
      "(rawTrace ? items : groupToolRows(items)).map", "items.map"),
+
+    ("control-terminal-clean-close", "control-recovery-clean", "client.ts",
+     "      } else {\n        if (hadAdmission) this.reconnectSoon();",
+     "      } else if (code !== 1000) {\n        if (hadAdmission) this.reconnectSoon();"),
+    ("control-no-liveness", "control-recovery-silent", "../../mc-roster/src/socket-retry.ts",
+     'timeout("heartbeat timeout")', 'void socket'),
     ("mobile-keep-unproven-outgoing", "mobile-unproven-outgoing", "client.ts",
-     "private hideUnprovenReads(): void {\n    this.clearSends();", "private hideUnprovenReads(): void {"),
+ "private hideUnprovenReads(): void {\n    this.clearSends();", "private hideUnprovenReads(): void {"),
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
      "      this.suspendReads();", "      this.suspendReads();\n      this.harness = null;"),
     ("mobile-clear-on-lease-rotation", "mobile-continuity", "client.ts",
-     '        if (hadAdmission && ev.reason === "lease_expired") {\n          if (this.readmit()) return;',
-     '        if (hadAdmission && ev.reason === "lease_expired") {\n          this.dropProtected("lease_expired");\n          if (this.readmit()) return;'),
+     '        if (hadAdmission && reason === "lease_expired") {\n          if (this.readmit()) return;',
+     '        if (hadAdmission && reason === "lease_expired") {\n          this.dropProtected("lease_expired");\n          if (this.readmit()) return;'),
     ("mobile-ignore-narrowed-scope", "mobile-scope-narrows", "client.ts",
      '    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, (receipt) =>\n'
      '      caps.includes("recipient_body") && witnessed(\n'
@@ -4555,7 +4627,7 @@ MUTANTS = [
      "const complete = confirmed || legacySnapshot;",
      'const complete = confirmed || legacySnapshot || (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume");'),
     ("mobile-retain-invalid-credentials", "mobile-nonlease-expiry", "client.ts",
-     'if (hadAdmission && ev.reason === "lease_expired")', 'if (hadAdmission)'),
+     'if (hadAdmission && reason === "lease_expired")', 'if (hadAdmission)'),
     ("mobile-treat-partial-inventory-as-terminal", "mobile-live-lane-continuity", "client.ts",
      'const canRetryBinding = msg.code === "not_found_or_denied" && view.checkpoint !== undefined;', "const canRetryBinding = false;"),
     ("mobile-ignore-admission-denial", "mobile-admission-refusal", "client.ts",
@@ -4644,7 +4716,7 @@ MUTANTS = [
      "      } else {\n        this.scrollToAnchor(anchor);\n      }",
      "      } else {\n        this.scrollToAnchor(null);\n      }"),
     ("revoke-as-reconnect", "revoke", "client.ts",
-     "      } else if (ev.code === 4403) {", "      } else if (false) {"),
+     "      } else if (code === 4403) {", "      } else if (false) {"),
     ("revoke-keeps-bodies", "scope-reset", "../../mc-roster/src/projection.ts",
      "    this.clearGrantScoped();\n    this.nodes.clear();\n", "    this.nodes.clear();\n"),
     ("restore-unchecked", "replacement", "app.tsx",
