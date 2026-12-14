@@ -1,0 +1,26 @@
+import { CLIENT_DEFAULTS } from "./projection.ts";
+
+export function reconnectDelay(attempt: number): number {
+  const cap = Math.min(CLIENT_DEFAULTS.reconnect_cap_ms, CLIENT_DEFAULTS.reconnect_base_ms * 2 ** attempt);
+  return Math.floor(cap / 2 + Math.random() * cap / 2);
+}
+
+export function watchControlSocket(socket: WebSocket) {
+  const admission = window.setTimeout(() => socket.close(4000, "admission timeout"), 30_000);
+  let liveness: number | undefined;
+  let ready = false;
+  socket.addEventListener("close", () => {
+    window.clearTimeout(admission);
+    window.clearTimeout(liveness);
+  }, { once: true });
+  return (tickIntervalMs: number, fleetReady = false): void => {
+    if (fleetReady) {
+      ready = true;
+      window.clearTimeout(admission);
+    }
+    if (!ready) return;
+    window.clearTimeout(liveness);
+    liveness = window.setTimeout(() => socket.close(4000, "heartbeat timeout"),
+      Math.max(5_000, 3 * tickIntervalMs));
+  };
+}

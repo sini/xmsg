@@ -3711,6 +3711,43 @@ def cell_anchored_history_window(run):
             BODIES.pop(f"window-{n}", None)
 
 
+def cell_control_recovery(run, mode):
+    browser, origin, fx = run.browser, run.origin, run.fx
+    context = browser.new_context()
+    page = context.new_page()
+    page.clock.install()
+    try:
+        with page.expect_websocket() as opened:
+            page.goto(f"{origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
+        expect(page.locator("[data-stream] [data-item]").first).to_be_attached()
+        conn = fx.conns[-1]
+        before = len(fx.conns)
+        frame_start = len(fx.frames)
+        if mode == "clean":
+            ws_send_close(conn, 1000, "idle")
+        elif mode == "drop":
+            conn.shutdown(2)
+        elif mode == "quiet":
+            for i in range(4):
+                page.clock.fast_forward(15_000)
+                with opened.value.expect_event("framereceived", predicate=lambda data: '"tick"' in data):
+                    ws_send_text(conn, json.dumps({"v": 1, "type": "tick", "server_at": NOW_MS + i * 15_000}))
+            assert len(fx.conns) == before
+            assert not opened.value.is_closed()
+            return
+        elif mode == "silent":
+            page.clock.fast_forward(46_000)
+        with page.expect_websocket(timeout=7000):
+            page.clock.run_for(2_000)
+        expect(page.locator("[data-stream] [data-item]").first).to_be_attached()
+        assert len(fx.conns) == before + 1
+        fleet = next(frame for frame in fx.frames[frame_start:]
+                     if frame["type"] == "subscribe" and frame["scope"]["kind"] == "fleet")
+        assert fleet.get("cursor") == "fleet_c1", fleet
+    finally:
+        context.close()
+
+
 def cell_mobile_continuity(run):
     """An archive plus conversation stays anchored across network loss and lease rotation."""
     run.fx.harness_tail = True
@@ -4383,6 +4420,10 @@ CELLS = {
     "merged-timeline": cell_merged_timeline,
     "merged-pages": cell_merged_pages,
     "anchored-history-window": cell_anchored_history_window,
+    "control-recovery-clean": lambda run: cell_control_recovery(run, "clean"),
+    "control-recovery-drop": lambda run: cell_control_recovery(run, "drop"),
+    "control-recovery-silent": lambda run: cell_control_recovery(run, "silent"),
+    "control-recovery-quiet": lambda run: cell_control_recovery(run, "quiet"),
     "mobile-continuity": cell_mobile_continuity,
     "mobile-scope-narrows": cell_mobile_scope_narrows,
     "mobile-mask-snapshot": cell_mobile_mask_snapshot,
@@ -4507,8 +4548,14 @@ MUTANTS = [
      "else outside.add(key);", "else outside.delete(key);"),
     ("catch-up-tools-ungrouped", "catch-up-order", "app.tsx",
      "(rawTrace ? items : groupToolRows(items)).map", "items.map"),
+
+    ("control-terminal-clean-close", "control-recovery-clean", "client.ts",
+     "      } else {\n        if (hadAdmission) this.reconnectSoon();",
+     "      } else if (ev.code !== 1000) {\n        if (hadAdmission) this.reconnectSoon();"),
+    ("control-no-liveness", "control-recovery-silent", "../../mc-roster/src/socket-retry.ts",
+     'socket.close(4000, "heartbeat timeout")', 'void socket'),
     ("mobile-keep-unproven-outgoing", "mobile-unproven-outgoing", "client.ts",
-     "private hideUnprovenReads(): void {\n    this.clearSends();", "private hideUnprovenReads(): void {"),
+ "private hideUnprovenReads(): void {\n    this.clearSends();", "private hideUnprovenReads(): void {"),
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
      "      this.suspendReads();", "      this.suspendReads();\n      this.harness = null;"),
     ("mobile-clear-on-lease-rotation", "mobile-continuity", "client.ts",
