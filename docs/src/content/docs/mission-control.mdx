@@ -353,6 +353,9 @@ In this first version you can:
   takes you to it without moving the timeline before you select it. Use **Actions** to review Stop or Interrupt and see why an action
   is unavailable. The composer starts at one line and grows with the draft.
 
+Mission Control retries temporary executor subscription failures with backoff. A denied
+subscription is retried on a new connection.
+
 ### Reconnecting while reading
 
 <Status id="mc.mobile-read-continuity" />. A network interruption, app sleep, or

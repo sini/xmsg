@@ -1896,3 +1896,47 @@ test("Current and Next group live sessions by registration independently of acti
   const replaced = pickerGroups(store, listConversations(store), new Set(), now);
   assert.deepEqual(replaced.active.filter((session) => session.id === "idle").map((session) => session.generation), [2]);
 });
+
+test("temporary executor subscription refusals back off and stop at four retries", async () => {
+  const { ExecutorRetry } = await import("../web/mc-roster/src/executor-retry.ts");
+  const saved = globalThis.window;
+  let next = 0;
+  const callbacks = new Map();
+  globalThis.window = {
+    setTimeout(callback, delay) { callbacks.set(++next, { callback, delay }); return next; },
+    clearTimeout(id) { callbacks.delete(id); },
+  };
+  try {
+    const rejections = new Map();
+    const retry = new ExecutorRetry();
+    let attempts = 0;
+    const refuse = (node, code) => retry.refuse(rejections, node, code, () => attempts++);
+    for (const delay of [1000, 2000, 4000, 8000]) {
+      refuse("busy", "rate_limited");
+      const [[id, pending]] = callbacks;
+      assert.equal(pending.delay, delay);
+      assert.equal(rejections.get("busy"), "rate_limited");
+      callbacks.delete(id);
+      pending.callback();
+      assert.equal(rejections.has("busy"), false);
+    }
+    refuse("busy", "unavailable");
+    refuse("denied", "not_found_or_denied");
+    refuse("forbidden", "forbidden");
+    assert.equal(callbacks.size, 0);
+    assert.equal(attempts, 4);
+    retry.reset("busy");
+    refuse("busy", "unavailable");
+    const [[id, pending]] = callbacks;
+    assert.equal(pending.delay, 1000);
+    rejections.delete("busy");
+    callbacks.delete(id);
+    pending.callback();
+    assert.equal(attempts, 4);
+    refuse("busy", "unavailable");
+    retry.clear();
+    assert.equal(callbacks.size, 0);
+  } finally {
+    globalThis.window = saved;
+  }
+});

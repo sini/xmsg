@@ -1,3 +1,4 @@
+import { ExecutorRetry } from "./executor-retry.ts";
 import { harnessRowTop, prependHarnessPage, retryableHarnessPageError } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
@@ -63,6 +64,7 @@ class MissionControlClient {
   private pendingRoute: Route | null = null;
   /** The hash this client last read or wrote; any other route in the URL is a pending user navigation. */
   private routeHash = "";
+  private readonly executorRetry = new ExecutorRetry();
   private readonly executorSubs = new Map<string, string>();
   private readonly pendingSubscriptions = new Map<number, string>();
   private readonly pendingLegacyText = new Map<number, LegacyTextTarget>();
@@ -1066,14 +1068,20 @@ class MissionControlClient {
     const record = this.store.subs.get(sub);
     if (!record?.node) return false;
     if (msg.type === "subscribed") {
-      if (record.kind === "executor") this.store.executorRejections.delete(record.node);
+      if (record.kind === "executor" && this.executorSubs.get(record.node) === sub) {
+        this.executorRetry.reset(record.node);
+        this.store.executorRejections.delete(record.node);
+      }
       return false;
     }
     this.store.subs.delete(sub);
     if (record.kind === "executor" && this.executorSubs.get(record.node) === sub) {
       this.executorSubs.delete(record.node);
       this.store.executors.delete(record.node);
-      this.store.executorRejections.set(record.node, msg.code);
+      this.executorRetry.refuse(this.store.executorRejections, record.node, msg.code, () => {
+        this.syncExecutorSubs();
+        this.renderNow();
+      });
     } else if (this.store.selectedDetailSub === sub) {
       this.store.selectedDetailSub = null;
       this.store.selectedNode = null;
@@ -1695,6 +1703,7 @@ class MissionControlClient {
           this.textReads.clear();
           this.clearSends();
           this.clearRequestControls();
+          this.executorRetry.clear();
         }
         if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") {
           this.backoffAttempt = 0;
@@ -1752,6 +1761,7 @@ class MissionControlClient {
       this.paneNodes.clear();
       this.paneInFlight = null;
       for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
+      this.executorRetry.clear();
       this.executorSubs.clear();
       this.pendingSubscriptions.clear();
       this.retireTextFrames();

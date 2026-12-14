@@ -1,3 +1,4 @@
+import { ExecutorRetry } from "../../mc-roster/src/executor-retry.ts";
 import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/src/harness-pages.ts";
 /**
  * The preview client's connection: the existing Mission Control WebSocket protocol, decoded by the
@@ -186,6 +187,7 @@ export class Client {
    */
   readonly bindings = new Map<string, Map<string, number>>();
   /** Executor subscriptions on this connection, by node; and subscribe ids awaiting an answer. */
+  private readonly executorRetry = new ExecutorRetry();
   private executorSubs = new Map<string, string>();
   private pendingSubs = new Map<number, string>();
   private subscriptionLimit = 16;
@@ -602,6 +604,7 @@ export class Client {
    */
   private forgetExecutors(): void {
     for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
+    this.executorRetry.clear();
     this.executorSubs.clear();
     this.pendingSubs.clear();
     this.decideById.clear();
@@ -617,6 +620,7 @@ export class Client {
    * them go. Reads continue on this connection.
    */
   private resetScope(): void {
+    this.executorRetry.clear();
     this.epoch++;
     this.queue = [];
     this.inFlight = null;
@@ -852,6 +856,7 @@ export class Client {
    */
   private closeExecutors(): void {
     for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
+    this.executorRetry.clear();
     this.executorSubs.clear();
     this.pendingSubs.clear();
     this.store.executors.clear();
@@ -1066,11 +1071,19 @@ export class Client {
       const sub = this.pendingSubs.get(msg.re)!;
       this.pendingSubs.delete(msg.re);
       const rec = this.store.subs.get(sub);
-      if (msg.type === "subscribed" || !rec?.node) return msg.type !== "subscribed";
+      if (!rec?.node) return msg.type !== "subscribed";
+      if (this.executorSubs.get(rec.node) !== sub) return true;
+      if (msg.type === "subscribed") {
+        this.executorRetry.reset(rec.node);
+        return false;
+      }
       this.store.subs.delete(sub);
       if (this.executorSubs.get(rec.node) === sub) this.executorSubs.delete(rec.node);
       this.store.executors.delete(rec.node);
-      this.store.executorRejections.set(rec.node, msg.code);
+      this.executorRetry.refuse(this.store.executorRejections, rec.node, msg.code, () => {
+        this.syncExecutors();
+        this.emit("data");
+      });
       this.emit("data");
       return true;
     }

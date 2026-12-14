@@ -136,6 +136,7 @@ class Fixture:
         self.css = next(p.name for p in assets.iterdir() if p.name.endswith(".css"))
         self.conns = []
         self.frames = []
+        self.executor_errors = {}
         self.seq = 100
         self.cond = threading.Condition()
         # Browser send: None offers no `send`; "admit" and "refuse" answer a commit that way.
@@ -257,6 +258,12 @@ class Fixture:
 
     def reply(self, conn, msg):
         t = msg.get("type")
+        if t == "subscribe" and msg["scope"]["kind"] == "executor":
+            errors = self.executor_errors.get(msg["scope"]["node"], [])
+            if errors:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                                               "fatal": False, "code": errors.pop(0)}))
+                return
         if t == "hello":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1,
@@ -671,6 +678,23 @@ def cell_restart(browser, origin, fx):
     finally:
         context.close()
         EXECUTOR["commands"], EXECUTOR["sessions"] = saved
+
+
+def cell_executor_subscription_retry(browser, origin, fx):
+    fx.executor_errors = {BOX: ["rate_limited"], WS1: ["forbidden"]}
+    start = len(fx.frames)
+    context, page = open_page(browser, origin, fx)
+    try:
+        page.get_by_role("button", name="Requests", exact=True).click()
+        def requests(node):
+            return [f for f in fx.frames[start:] if f["type"] == "subscribe" and
+                    f["scope"] == {"kind": "executor", "node": node}]
+        wait_for(lambda: len(requests(BOX)) >= 2, ms=6000, what="executor subscription retry")
+        assert len(requests(BOX)) == 2
+        assert len(requests(WS1)) == 1
+    finally:
+        context.close()
+        fx.executor_errors.clear()
 
 
 def reconnect_request(fx, start):
@@ -1977,6 +2001,7 @@ CELLS = [
     ("reconnect: a submitted decision looks up its original request", cell_decision_reconnect),
     ("reconnect: pending answers and decisions stop auto-checking at the original deadline", cell_request_lookup_budget),
     ("reconnect: an interrupted text read restarts after admission", cell_text_reconnect),
+    ("executor subscriptions retry transient refusals", cell_executor_subscription_retry),
     ("choose: Requests renders the read form, waits for required picks and the confirm click", cell_choose),
     ("reduced motion disables animation", cell_motion),
     ("messages are in order and the history cutoff agrees with them", cell_chronology),
