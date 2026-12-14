@@ -1165,6 +1165,83 @@ impl Journal {
         tx.commit().map_err(storage)?;
         Err(ErrorCode::ResourceLimit)
     }
+
+    pub(crate) fn settle_refused_operation(
+        &mut self,
+        id: i64,
+        error: ErrorCode,
+        clock: &dyn Fn() -> Result<i64, ErrorCode>,
+    ) -> Result<(), ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let at = clock().unwrap_or(0);
+        let evidence = serde_json::to_string(&error).map_err(storage)?;
+        let updated = tx
+            .execute(
+                "UPDATE native_operations SET state='refused',command=?1 WHERE admission_id=?2 AND state='queued'",
+                params![evidence, id],
+            )
+            .map_err(journal::metadata_error)?;
+        let settled_rows = if updated > 0 {
+            updated
+        } else {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM native_operations WHERE admission_id=?1)",
+                    [id],
+                    |r| r.get(0),
+                )
+                .map_err(journal::metadata_error)?;
+            if !exists {
+                let row: Option<(String, String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT target,session_id FROM admissions WHERE id=?1",
+                        [id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+                    )
+                    .optional()
+                    .map_err(journal::metadata_error)?
+                    .map(|(target, sid)| (target, sid.unwrap_or_default(), None));
+                let (session_id, generation, transport_epoch) =
+                    if let Some((raw_target, fallback_sid, _)) = row {
+                        if let Ok(target) =
+                            serde_json::from_str::<crate::protocol::Target>(&raw_target)
+                        {
+                            match addressed(&target) {
+                                Ok((s, g)) => {
+                                    let epoch = binding(&tx, s, g)
+                                        .map(|b| b.transport_epoch)
+                                        .unwrap_or_default();
+                                    (s.to_string(), integer(g).unwrap_or(0), epoch)
+                                }
+                                Err(_) => (fallback_sid, 0, String::new()),
+                            }
+                        } else {
+                            (fallback_sid, 0, String::new())
+                        }
+                    } else {
+                        (String::new(), 0, String::new())
+                    };
+                tx.execute(
+                    "INSERT OR IGNORE INTO native_operations VALUES(?1,?2,?3,?4,0,'refused',?5,NULL)",
+                    params![id, session_id, generation, transport_epoch, evidence],
+                )
+                .map_err(journal::metadata_error)?
+            } else {
+                0
+            }
+        };
+        if settled_rows > 0 {
+            tx.execute(
+                "INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1",
+                params![id, format!("operation_refused:{error}"), at],
+            )
+            .map_err(journal::metadata_error)?;
+        }
+        tx.commit().map_err(journal::metadata_error)
+    }
 }
 
 fn mark_unknown(tx: &rusqlite::Transaction<'_>, native: &NativeBinding) -> Result<(), ErrorCode> {

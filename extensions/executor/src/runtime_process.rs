@@ -1959,14 +1959,30 @@ impl Session {
             journal.db.query_row("SELECT a.id FROM admissions a LEFT JOIN native_operations n ON n.admission_id=a.id WHERE n.admission_id IS NULL AND (a.session_id=?1 OR json_extract(a.target,'$.session_id')=?1) AND ((a.verb IN('\"dispatch\"','\"replace\"') AND EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id AND e.session_id=?1 AND e.generation=?2)) OR a.verb IN('\"send\"','\"steer\"','\"interrupt\"')) ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,a.id LIMIT 1",rusqlite::params![&identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
         })?;
         if let Some(id) = next {
-            let _ = self.journal.queue_native(id, &unix_now);
+            if let Err(err) = self.journal.queue_native(id, &unix_now) {
+                if !matches!(err, ErrorCode::JournalBusy | ErrorCode::Storage) {
+                    retry_metadata(&mut self.journal, deadline, |journal| {
+                        journal.settle_refused_operation(id, err, &unix_now)
+                    })?;
+                }
+            }
         }
         let queued: Option<i64> = retry_metadata(&mut self.journal, deadline, |journal| {
             journal.db.query_row("SELECT n.admission_id FROM native_operations n JOIN admissions a ON a.id=n.admission_id WHERE n.session_id=?1 AND n.generation=?2 AND n.transport_epoch=?3 AND n.state='queued' ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,n.admission_id LIMIT 1",rusqlite::params![identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?,epoch],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
         })?;
         if let Some(id) = queued {
-            if let Err(SupervisorError::Journal(ErrorCode::ResourceLimit)) = self.submit(id) {
-                self.stop_for_prompt_limit()?;
+            match self.submit(id) {
+                Err(SupervisorError::Journal(ErrorCode::ResourceLimit)) => {
+                    self.stop_for_prompt_limit()?;
+                }
+                Err(SupervisorError::Journal(err))
+                    if !matches!(err, ErrorCode::JournalBusy | ErrorCode::Storage) =>
+                {
+                    retry_metadata(&mut self.journal, deadline, |journal| {
+                        journal.settle_refused_operation(id, err, &unix_now)
+                    })?;
+                }
+                _ => {}
             }
         }
         if self

@@ -8393,3 +8393,531 @@ fn s12_f6_same_profile_revocation_wins_over_historical_receipt_revision() {
         "current revocation of the same profile must beat the receipt's historical revision"
     );
 }
+
+#[test]
+fn s11_f3_resume_process_one_settles_refused_reconnect_and_advances() {
+    let mut f = fixture();
+    f.record
+        .capabilities
+        .push(crate::capability::Capability::Reconnect);
+    let policy = replace_adapter_policy(&f);
+    f.service.journal.lock().unwrap().runtime_policy = Some(policy);
+    let r1 = admit_reconnect(
+        &f,
+        "resume-refused-1",
+        crate::protocol::ResumeKind::Reconnect,
+    );
+    assert!(matches!(
+        r1.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    let r2 = admit_reconnect(&f, "resume-ok-2", crate::protocol::ResumeKind::Reconnect);
+    assert!(matches!(
+        r2.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+
+    // Force first execution non-running so first process_one hits UnknownTarget.
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET state='stopped' WHERE session_id='session-1'",
+            [],
+        )
+        .unwrap();
+    let err = crate::resume::process_one(&f.service, &f.configuration, &|| Ok(104)).unwrap_err();
+    assert_eq!(err, ErrorCode::UnknownTarget);
+    let first_state: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT state FROM native_operations WHERE admission_id=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(first_state, "refused");
+
+    // Restore running; next process_one must advance to admission_id=3 instead of spinning on 2.
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE executions SET state='running' WHERE session_id='session-1'",
+            [],
+        )
+        .unwrap();
+    crate::resume::process_one(&f.service, &f.configuration, &|| Ok(105)).unwrap();
+    let second_state: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT state FROM native_operations WHERE admission_id=3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(second_state, "refused");
+}
+
+#[test]
+fn s11_f3_schedule_refusal_settles_native_operation_and_advances() {
+    let mut f = fixture();
+    // Start a turn so Steer is admitted at lifecycle().
+    let prompt_id = queue(&f);
+    let (res, wire) = submit(&mut f, prompt_id, EPOCH);
+    assert!(res.unwrap());
+    let Frame::Request(_prompt_req) = serde_json::from_slice::<Frame>(&wire).unwrap() else {
+        panic!("initial prompt expected");
+    };
+    let turn_id = f.driver.active_turn_id().unwrap().to_owned();
+    let _native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+
+    // Admitted Steer on the active turn, queued, then the turn finishes before Steer submits.
+    let steer_req = ControlRequest {
+        version: 1,
+        request_id: "steer-stale-1".into(),
+        target: Some(Target::Turn {
+            session_id: "session-1".into(),
+            generation: 1,
+            turn_id,
+        }),
+        action: Action::Steer(crate::protocol::SteerArgs {
+            text: "late steer".into(),
+        }),
+        deadline: Some(170),
+    };
+    let steer_reply = f.service.lifecycle(peer(), steer_req, 102).unwrap();
+    assert!(matches!(
+        steer_reply.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    let steer_id: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT id FROM admissions WHERE request_id='steer-stale-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(steer_id, &|| Ok(102))
+        .unwrap();
+
+    // Next Send queued after Steer.
+    let send_req = ControlRequest {
+        version: 1,
+        request_id: "send-after-steer-2".into(),
+        target: Some(Target::Execution {
+            session_id: "session-1".into(),
+            generation: 1,
+        }),
+        action: Action::Send(crate::protocol::SendArgs {
+            text: "next prompt".into(),
+            prefer_live: None,
+        }),
+        deadline: Some(170),
+    };
+    let send_reply = f.service.lifecycle(peer(), send_req, 103).unwrap();
+    assert!(matches!(
+        send_reply.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    let send_id: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT id FROM admissions WHERE request_id='send-after-steer-2'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(send_id, &|| Ok(103))
+        .unwrap();
+
+    // Clear active_turn so submitting Steer hits StaleTurn; settle_refused_operation moves it out of 'queued'.
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "UPDATE sessions SET active_turn=NULL WHERE id='session-1'",
+            [],
+        )
+        .unwrap();
+    let (mut writer_end, _reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut writer = crate::supervisor::DeadlineIo::new(
+        &mut writer_end,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    let err = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .submit_native(steer_id, &mut f.driver, EPOCH, &|| Ok(104), &mut writer)
+        .unwrap_err();
+    assert_eq!(err, ErrorCode::StaleTurn);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .settle_refused_operation(steer_id, err, &|| Ok(104))
+        .unwrap();
+
+    // Queued query no longer sees steer_id; it picks send_id.
+    let next_queued: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT n.admission_id FROM native_operations n JOIN admissions a ON a.id=n.admission_id WHERE n.session_id='session-1' AND n.generation=1 AND n.transport_epoch=?1 AND n.state='queued' ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,n.admission_id LIMIT 1",
+            [EPOCH],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(next_queued, send_id);
+    let steer_state: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT state FROM native_operations WHERE admission_id=?1",
+            [steer_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(steer_state, "refused");
+}
+
+fn admit_test_action(
+    f: &mut Fixture,
+    request_id: &str,
+    target: Target,
+    action: Action,
+    now: i64,
+) -> i64 {
+    let req = ControlRequest {
+        version: 1,
+        request_id: request_id.into(),
+        target: Some(target),
+        action,
+        deadline: Some(now + 70),
+    };
+    let reply = f.service.lifecycle(peer(), req, now).unwrap();
+    assert!(matches!(
+        reply.receipt.authorization,
+        crate::protocol::Authorization::Allowed { .. }
+    ));
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT id FROM admissions WHERE request_id=?1",
+            [request_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn admit_steer(f: &mut Fixture, request_id: &str, turn_id: &str, now: i64) -> i64 {
+    admit_test_action(
+        f,
+        request_id,
+        Target::Turn {
+            session_id: "session-1".into(),
+            generation: 1,
+            turn_id: turn_id.into(),
+        },
+        Action::Steer(crate::protocol::SteerArgs {
+            text: "steer".into(),
+        }),
+        now,
+    )
+}
+
+fn admit_send(f: &mut Fixture, request_id: &str, now: i64) -> i64 {
+    admit_test_action(
+        f,
+        request_id,
+        Target::Execution {
+            session_id: "session-1".into(),
+            generation: 1,
+        },
+        Action::Send(crate::protocol::SendArgs {
+            text: "send".into(),
+            prefer_live: None,
+        }),
+        now,
+    )
+}
+
+#[test]
+fn s11_f3_duplicate_settle_refused_operation_audits_once() {
+    let mut f = fixture();
+    let prompt_id = queue(&f);
+    let (res, wire) = submit(&mut f, prompt_id, EPOCH);
+    assert!(res.unwrap());
+    let Frame::Request(_prompt_req) = serde_json::from_slice::<Frame>(&wire).unwrap() else {
+        panic!("initial prompt expected");
+    };
+    let turn_id = f.driver.active_turn_id().unwrap().to_owned();
+    let _native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+
+    // Case 1: unqueued admission settled twice -> 1 refused row, 1 audit row.
+    let unqueued_id = admit_steer(&mut f, "req-dup-unqueued", &turn_id, 102);
+    for _ in 0..2 {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .settle_refused_operation(unqueued_id, ErrorCode::StaleTurn, &|| Ok(103))
+            .unwrap();
+    }
+    let (ops_count, audit_count): (i64, i64) = {
+        let j = f.service.journal.lock().unwrap();
+        let ops =
+            j.db.query_row(
+                "SELECT COUNT(*) FROM native_operations WHERE admission_id=?1 AND state='refused'",
+                [unqueued_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let aud = j
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE request_id='req-dup-unqueued' AND event LIKE 'operation_refused:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (ops, aud)
+    };
+    assert_eq!((ops_count, audit_count), (1, 1));
+
+    // Case 2: queued operation settled twice -> 1 refused row, 1 audit row.
+    let queued_id = admit_steer(&mut f, "req-dup-queued", &turn_id, 104);
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(queued_id, &|| Ok(105))
+        .unwrap();
+    for _ in 0..2 {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .settle_refused_operation(queued_id, ErrorCode::StaleTurn, &|| Ok(106))
+            .unwrap();
+    }
+    let (ops_count2, audit_count2): (i64, i64) = {
+        let j = f.service.journal.lock().unwrap();
+        let ops =
+            j.db.query_row(
+                "SELECT COUNT(*) FROM native_operations WHERE admission_id=?1 AND state='refused'",
+                [queued_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let aud = j
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE request_id='req-dup-queued' AND event LIKE 'operation_refused:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (ops, aud)
+    };
+    assert_eq!((ops_count2, audit_count2), (1, 1));
+}
+
+#[test]
+fn s11_f3_settle_refused_retries_transient_journal_busy_and_later_work_runs() {
+    let mut f = fixture();
+    let prompt_id = queue(&f);
+    let (res, wire) = submit(&mut f, prompt_id, EPOCH);
+    assert!(res.unwrap());
+    let Frame::Request(_prompt_req) = serde_json::from_slice::<Frame>(&wire).unwrap() else {
+        panic!("initial prompt expected");
+    };
+    let turn_id = f.driver.active_turn_id().unwrap().to_owned();
+    let _native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+
+    let steer_id = admit_steer(&mut f, "req-busy-steer", &turn_id, 102);
+    let send_id = admit_send(&mut f, "req-busy-send", 103);
+    {
+        let mut j = f.service.journal.lock().unwrap();
+        j.queue_native(steer_id, &|| Ok(102)).unwrap();
+        j.queue_native(send_id, &|| Ok(103)).unwrap();
+    }
+
+    type BusyHook = Box<dyn FnMut(i32) -> bool>;
+    thread_local! {
+        static BUSY_HOOK: std::cell::RefCell<Option<BusyHook>> =
+            std::cell::RefCell::new(None);
+    }
+    fn busy_dispatch(attempts: i32) -> bool {
+        BUSY_HOOK.with(|cell| cell.borrow_mut().as_mut().is_some_and(|cb| cb(attempts)))
+    }
+    struct BusyHookGuard;
+    impl Drop for BusyHookGuard {
+        fn drop(&mut self) {
+            BUSY_HOOK.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+    let _hook_guard = BusyHookGuard;
+
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    let triggered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let triggered_cb = std::sync::Arc::clone(&triggered);
+    let released_cb = std::sync::Arc::clone(&released);
+    BUSY_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |_attempts| {
+            if !triggered_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _ = busy_tx.send(());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !released_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            true
+        }));
+    });
+
+    let journal_path = {
+        let j = f.service.journal.lock().unwrap();
+        j.db.busy_handler(Some(busy_dispatch)).unwrap();
+        j.db.path().unwrap().to_owned()
+    };
+
+    let locker = rusqlite::Connection::open(&journal_path).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let released_thread = std::sync::Arc::clone(&released);
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(move || {
+            busy_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("expected sqlite busy hook on settle_refused_operation");
+            locker.execute_batch("ROLLBACK").unwrap();
+            released_thread.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut j = f.service.journal.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        crate::runtime_process::retry_metadata(&mut j, deadline, |journal| {
+            journal.settle_refused_operation(steer_id, ErrorCode::StaleTurn, &|| Ok(104))
+        })
+        .unwrap();
+        handle.join().unwrap();
+    });
+    assert!(triggered.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Later work (`send_id`) runs and submits cleanly, while `steer_id` is settled & audited once.
+    let end_events = f
+        .driver
+        .observe(Frame::Success(Success {
+            jsonrpc: "2.0".into(),
+            id: _prompt_req.id.clone(),
+            result: serde_json::json!({"stopReason": "end_turn"}),
+        }))
+        .unwrap();
+    for event in &end_events {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .observe_native(&_native, &f.driver, event, Some(&_prompt_req.id), &|| {
+                Ok(104)
+            })
+            .unwrap();
+    }
+    let (mut writer_end, mut reader_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut writer = crate::supervisor::DeadlineIo::new(
+        &mut writer_end,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+    let sent = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .submit_native(send_id, &mut f.driver, EPOCH, &|| Ok(105), &mut writer)
+        .unwrap();
+    assert!(sent);
+    drop(writer);
+    drop(writer_end);
+    let mut wire = Vec::new();
+    std::io::Read::read_to_end(&mut reader_end, &mut wire).unwrap();
+    assert!(!wire.is_empty());
+
+    let (steer_state, audit_count, send_state): (String, i64, String) = {
+        let j = f.service.journal.lock().unwrap();
+        let st: String =
+            j.db.query_row(
+                "SELECT state FROM native_operations WHERE admission_id=?1",
+                [steer_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let aud: i64 = j
+            .db
+            .query_row(
+                "SELECT COUNT(*) FROM audit WHERE request_id='req-busy-steer' AND event LIKE 'operation_refused:%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ss: String =
+            j.db.query_row(
+                "SELECT state FROM native_operations WHERE admission_id=?1",
+                [send_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        (st, aud, ss)
+    };
+    assert_eq!(
+        (steer_state.as_str(), audit_count, send_state.as_str()),
+        ("refused", 1, "submitted")
+    );
+}

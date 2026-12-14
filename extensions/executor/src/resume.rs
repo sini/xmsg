@@ -142,13 +142,26 @@ pub(crate) fn process_one(
         journal.db.query_row("SELECT a.id FROM admissions a WHERE a.verb='\"resume\"' AND NOT EXISTS(SELECT 1 FROM native_operations n WHERE n.admission_id=a.id) ORDER BY a.id LIMIT 1",[],|r|r.get(0)).optional().map_err(storage)?
     };
     let Some(id) = id else { return Ok(()) };
-    let Some(native) = service
-        .journal
-        .lock()
-        .map_err(storage)?
-        .reserve_reconnect(id, clock)?
-    else {
-        return Ok(());
+    let reserved = {
+        service
+            .journal
+            .lock()
+            .map_err(storage)?
+            .reserve_reconnect(id, clock)
+    };
+    let native = match reserved {
+        Ok(Some(native)) => native,
+        Ok(None) => return Ok(()),
+        Err(err) => {
+            if !matches!(err, ErrorCode::JournalBusy | ErrorCode::Storage) {
+                service
+                    .journal
+                    .lock()
+                    .map_err(storage)?
+                    .settle_refused_operation(id, err, clock)?;
+            }
+            return Err(err);
+        }
     };
     let live =
         crate::supervisor::attach_existing(&configuration.paths.runtime_root, &native.identity)
