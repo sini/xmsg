@@ -839,6 +839,7 @@ def make_handler(state: FixtureState):
                     for seq, sender, recipient in [
                         (1, f"claude-1@{node_name}", "matching-peer@remote"),
                         (2, "elsewhere@remote", "unrelated-peer@remote"),
+                        (3, f"claude-1@{node_name}", "another-peer@remote"),
                     ]:
                         exchanges.append({"event": {"sequence": seq, "observed_at": 1795000000000,
                             "persisted_at": 1795000000000, "kind": "message_recorded", "from": sender,
@@ -1899,6 +1900,8 @@ def main():
                     endpoint.click()
                     panel = page.locator("[data-session-panel='endpoint']")
                     expect(panel).to_contain_text("matching-peer@remote")
+                    expect(panel.locator('.mc-exchanges [data-keep^="ex:1:"]')).to_have_count(1)
+                    expect(panel.locator('.mc-exchanges [data-keep^="ex:3:"]')).to_have_count(1)
                     expect(panel).not_to_contain_text("unrelated-peer@remote")
                     expect(panel).to_contain_text("javascript:alert(1)")
                     expect(panel).to_contain_text("Needs approval")

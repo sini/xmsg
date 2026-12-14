@@ -789,7 +789,7 @@ function decodeHarnessLive(raw: unknown): HarnessLiveFrame {
     const kind = asString(item?.kind, "live harness kind");
     if (kind === "message") {
       const value = asObject(item, "live harness message", new Set(["kind", "role", "content"]));
-      const role = asEnum(value.role, new Set(["user", "assistant"] as const), "live harness role");
+      const role = asEnum<"user" | "assistant">(value.role, new Set(["user", "assistant"]), "live harness role");
       return { offset, timestamp, display: { kind, role, content: decodeHarnessText(value.content) } };
     }
     if (kind === "turn_completed") {
@@ -1805,7 +1805,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
     case "choice_view": {
       if (!commands) throw new DecodeError("unsolicited choice view");
       asObject(o, "choice_view", new Set(["v", "type", "re", "node", "session_id", "generation", "turn_id", "choice_id", "outcome", "code", "choice"]));
-      const outcome = asEnum(o.outcome, new Set(["pending", "closed", "unavailable"] as const), "choice_view.outcome");
+      const outcome = asEnum<"pending" | "closed" | "unavailable">(o.outcome, new Set(["pending", "closed", "unavailable"]), "choice_view.outcome");
       let choice: ChoiceForm | undefined;
       if (outcome === "pending") {
         const c = asObject(o.choice, "choice_view.choice", new Set(["choice_id", "expires_at", "message", "selects"]));

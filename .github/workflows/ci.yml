@@ -34,6 +34,7 @@ env:
     fleet
     hermes-endpoints
     mdformat-plugins
+    mission-control-types
     opencode-endpoints
     pi-extension
     pi-paths
