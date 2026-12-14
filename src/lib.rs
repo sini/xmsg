@@ -15,6 +15,8 @@ pub mod attachments;
 #[cfg(feature = "daemon")]
 pub mod awaited_reply;
 #[cfg(feature = "daemon")]
+pub mod backoff;
+#[cfg(feature = "daemon")]
 pub mod backup;
 #[cfg(feature = "daemon")]
 pub mod build_meta;

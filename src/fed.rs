@@ -7359,9 +7359,15 @@ pub async fn poll_federated_replies(
             if let Ok(err) = err_resp {
                 match status {
                     StatusCode::NOT_FOUND => Err(AppError::NotFoundDetail(err.detail)),
-                    StatusCode::FORBIDDEN => Err(AppError::OpDenied(err.detail)),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                        Err(AppError::OpDenied(err.detail))
+                    }
                     _ => Err(AppError::ServiceUnavailable(err.detail)),
                 }
+            } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                Err(AppError::OpDenied(format!(
+                    "Remote returned status {status}"
+                )))
             } else {
                 Err(AppError::ServiceUnavailable(format!(
                     "Remote returned status {status}"
@@ -7642,9 +7648,15 @@ async fn get_federated_inbox_witnessed_with_strict(
             if let Ok(err) = err_resp {
                 match status {
                     StatusCode::NOT_FOUND => Err(AppError::NotFoundDetail(err.detail)),
-                    StatusCode::FORBIDDEN => Err(AppError::OpDenied(err.detail)),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                        Err(AppError::OpDenied(err.detail))
+                    }
                     _ => Err(AppError::ServiceUnavailable(err.detail)),
                 }
+            } else if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+                Err(AppError::OpDenied(format!(
+                    "Remote returned status {status}"
+                )))
             } else {
                 Err(AppError::ServiceUnavailable(format!(
                     "Remote returned status {status}"
@@ -7804,8 +7816,8 @@ pub fn spawn_outbound_reply_poller(
 ) {
     tokio::spawn(async move {
         let mut after_seq = 0i64;
-        let mut backoff_millis = 100u64;
-        let max_backoff_millis = 2000u64;
+        let mut backoff =
+            crate::backoff::Backoff::new(Duration::from_millis(100), Duration::from_millis(2000));
         let wait_secs = 5u64;
         let max_iterations = 60;
 
@@ -7814,7 +7826,7 @@ pub fn spawn_outbound_reply_poller(
                 .await
             {
                 Ok(replies) => {
-                    backoff_millis = 100;
+                    backoff.reset();
                     let mut should_stop = false;
 
                     for r in replies {
@@ -7947,12 +7959,14 @@ pub fn spawn_outbound_reply_poller(
                         break;
                     }
                 }
+                Err(AppError::OpDenied(_) | AppError::Denied(_) | AppError::UnknownPeer(_)) => {
+                    break
+                }
                 Err(e) => {
                     tracing::debug!(
                         "Outbound reply poller error for message {message_id} on {peer_name}: {e}"
                     );
-                    tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
-                    backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                    tokio::time::sleep(backoff.delay()).await;
                 }
             }
         }
@@ -7961,8 +7975,8 @@ pub fn spawn_outbound_reply_poller(
 
 pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: String) {
     info!(peer = %peer_name, "starting outbound link pull loop");
-    let mut backoff_millis = 100u64;
-    let max_backoff_millis = 5000u64;
+    let mut backoff =
+        crate::backoff::Backoff::new(Duration::from_millis(100), Duration::from_millis(5000));
     let wait_secs = 30u64;
     let control_worker = spawn_control_worker(fed_state.clone(), peer_name.clone());
 
@@ -8009,7 +8023,7 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 origin,
                 filter,
             })) => {
-                backoff_millis = 100;
+                backoff.reset();
                 answer_list_query_mode(
                     &fed_state,
                     &peer_name,
@@ -8044,15 +8058,14 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                             peer = %peer_name,
                             "could not check pulled attachment refs: {error}; backing off without acking hub"
                         );
-                        tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
-                        backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                        tokio::time::sleep(backoff.delay()).await;
                         continue;
                     }
                     tracing::warn!(peer=%peer_name,"refusing pulled attachment refs: {error}");
                     let _ = ack_federated_inbox(&fed_state, &peer_name, &msg.id).await;
                     continue;
                 }
-                backoff_millis = 100;
+                backoff.reset();
 
                 let target_ref = msg.to.as_deref().unwrap_or("");
                 let authorization = authorize_pulled_relay(&pull_peers, &peer_name, &msg);
@@ -8410,15 +8423,12 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 }
             }
             Ok(None) => {
-                backoff_millis = 100;
+                backoff.reset();
             }
+            Err(AppError::OpDenied(_) | AppError::Denied(_) | AppError::UnknownPeer(_)) => break,
             Err(e) => {
-                tracing::warn!(
-                    "Outbound pull loop error from hub {}: {e}, retrying in {backoff_millis}ms",
-                    peer_name
-                );
-                tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
-                backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                tracing::warn!("Outbound pull loop error from hub {}: {e}", peer_name);
+                tokio::time::sleep(backoff.delay()).await;
             }
         }
     }
@@ -10705,12 +10715,15 @@ pub(crate) fn spawn_control_worker(fs: Arc<FedState>, peer: String) -> ControlWo
     let task = tokio::spawn(async move {
         let read_slots = crate::observe_fed::read_slots(&fs);
         let _scheduler = crate::observe_relay::keep_scheduler(&fs);
+        let mut backoff =
+            crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
         loop {
             let peers = fs.current_peers();
             let advertise = peers.reverse_observe.leaf_enabled;
             match get_federated_inbox_witnessed(&fs, &peers, &peer, 30, Some(true), advertise).await
             {
                 Ok((Some(FedInboxItem::Observe { request }), Some(witness))) => {
+                    backoff.reset();
                     crate::observe_relay::spawn_answer(
                         &fs,
                         &peer,
@@ -10727,14 +10740,18 @@ pub(crate) fn spawn_control_worker(fs: Arc<FedState>, peer: String) -> ControlWo
                         tracing::debug!(peer=%peer,"peer returned a message to control-only inbox; use legacy inbox");
                         return;
                     }
+                    backoff.reset();
                     spawn_control_answer(&fs, &peer, item);
                 }
-                Ok((None, _)) => {}
+                Ok((None, _)) => backoff.reset(),
                 Err(AppError::BadRequest(_)) => {
                     legacy_task.store(true, Ordering::Relaxed);
                     return;
                 }
-                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                Err(AppError::OpDenied(_) | AppError::Denied(_) | AppError::UnknownPeer(_)) => {
+                    return
+                }
+                Err(_) => tokio::time::sleep(backoff.delay()).await,
             }
         }
     });

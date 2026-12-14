@@ -1046,8 +1046,8 @@ pub async fn run_leaf_inbox_task(
     db: Arc<Mutex<rusqlite::Connection>>,
     svc_notify_tx: broadcast::Sender<String>,
 ) {
-    let mut backoff_millis = 100u64;
-    let max_backoff_millis = 5000u64;
+    let mut backoff =
+        crate::backoff::Backoff::new(Duration::from_millis(100), Duration::from_millis(5000));
     let wait_secs = 30u64;
     let control_worker = crate::fed::spawn_control_worker(fed_state.clone(), peer_name.clone());
 
@@ -1085,7 +1085,7 @@ pub async fn run_leaf_inbox_task(
                 origin,
                 filter,
             })) => {
-                backoff_millis = 100;
+                backoff.reset();
                 crate::fed::answer_list_query_mode(
                     &fed_state,
                     &peer_name,
@@ -1106,8 +1106,7 @@ pub async fn run_leaf_inbox_task(
                             peer = %peer_name,
                             "could not check pulled attachment refs: {e}; backing off without acking hub"
                         );
-                        tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
-                        backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                        tokio::time::sleep(backoff.delay()).await;
                         continue;
                     }
                     tracing::warn!(
@@ -1126,7 +1125,7 @@ pub async fn run_leaf_inbox_task(
                     continue;
                 }
 
-                backoff_millis = 100;
+                backoff.reset();
 
                 let service_only = msg.v == Some(crate::fed::SERVICE_ONLY_WIRE_VERSION);
                 let leaf_name = crate::surface::leaf_service_name(&leaf_principal);
@@ -1358,8 +1357,7 @@ pub async fn run_leaf_inbox_task(
                             "Failed to store message {} locally: {e}; backing off without acking hub",
                             msg.id
                         );
-                        tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
-                        backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                        tokio::time::sleep(backoff.delay()).await;
                         continue;
                     }
                 };
@@ -1409,12 +1407,12 @@ pub async fn run_leaf_inbox_task(
                 }
             }
             Ok(None) => {
-                backoff_millis = 100;
+                backoff.reset();
             }
+            Err(AppError::OpDenied(_) | AppError::Denied(_) | AppError::UnknownPeer(_)) => return,
             Err(e) => {
                 tracing::warn!("Leaf inbox poll error for peer {}: {e}", peer_name);
-                tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
-                backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                tokio::time::sleep(backoff.delay()).await;
             }
         }
     }

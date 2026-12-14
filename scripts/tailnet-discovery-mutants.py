@@ -162,8 +162,8 @@ CASES = {
     "m24-poll-interval-in-milliseconds": (
         DIAL + "tailnet_poll_loop_uses_seconds_between_real_socket_queries",
         "tailnet polled before four of the configured five seconds elapsed",
-        [("table", "sleep(Duration::from_secs(config.poll_interval_secs))",
-          "sleep(Duration::from_millis(config.poll_interval_secs))")],
+        [("table", "let interval = Duration::from_secs(config.poll_interval_secs);",
+          "let interval = Duration::from_millis(config.poll_interval_secs);")],
     ),
     "m20-log-peer-inventory": (
         TABLE + "tailnet_snapshot_reconciler_does_not_log_peer_inventory",

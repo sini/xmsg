@@ -1000,6 +1000,7 @@ async fn apply_event_stream(
     state: &State,
     index: usize,
     mut cursor: crate::observe_collector_store::Cursor,
+    backoff: &mut crate::backoff::Backoff,
 ) -> Result<(), EventStreamError> {
     let node = &client.sources[index].node;
     let mut stream = client.event_stream(index, &cursor).await?;
@@ -1040,6 +1041,7 @@ async fn apply_event_stream(
                             return Err(net::Error::Malformed.into());
                         }
                         accepted_scope(state, node, through.scope.ok_or(net::Error::Malformed)?);
+                        backoff.reset();
                         publish_poll_view(state, node).await;
                     }
                     net::StreamUpdate::Page(page, boundary) => {
@@ -1079,6 +1081,7 @@ async fn apply_event_stream(
                             move |store| store.ingest_decoded_page(&name, &previous, page),
                         ).await?;
                         cursor = applied;
+                        backoff.reset();
                         if let Some(snapshot) = snapshot {
                             store_stream_snapshot(state, node, snapshot).await?;
                             inventory_at = tokio::time::Instant::now() + cadence;
@@ -1098,37 +1101,36 @@ async fn apply_event_stream(
 
 async fn stream_source(client: Arc<Client>, state: Arc<State>, index: usize) {
     let node = &client.sources[index].node;
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
     loop {
-        let started = tokio::time::Instant::now();
         let failure = match stream_cursor(&state, node).await {
-            Ok(cursor) => apply_event_stream(&client, &state, index, cursor).await,
+            Ok(cursor) => apply_event_stream(&client, &state, index, cursor, &mut backoff).await,
             Err(error) => Err(error.into()),
         };
-        if started.elapsed() >= FRESH {
-            backoff = Duration::from_secs(1);
-        }
         let delay = match failure {
             Err(EventStreamError::Network(net::Error::Unsupported)) => return,
             Err(EventStreamError::Network(error)) => {
-                let delay = match error {
-                    net::Error::RateLimited(seconds) => backoff.max(Duration::from_secs(seconds)),
-                    _ => backoff,
-                };
                 if error != net::Error::Pending {
                     mark_error(&state, node.clone(), error).await;
                     publish_poll_view(&state, node).await;
                 }
-                delay
+                if error == net::Error::Denied {
+                    return;
+                }
+                match error {
+                    net::Error::RateLimited(seconds) => {
+                        backoff.delay().max(Duration::from_secs(seconds))
+                    }
+                    _ => backoff.delay(),
+                }
             }
             Err(EventStreamError::Storage(error)) => {
                 mark_storage_error(&state, node.clone(), error).await;
-                backoff
+                backoff.delay()
             }
-            Ok(()) => backoff,
+            Ok(()) => backoff.delay(),
         };
         tokio::time::sleep(delay).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
     }
 }
 

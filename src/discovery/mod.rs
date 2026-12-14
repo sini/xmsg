@@ -621,6 +621,8 @@ async fn poll_tailnet(fs: Arc<crate::fed::FedState>) {
     use std::time::Duration;
     use tailnet::{TailnetPeerSource, TailscaleLocalSource};
 
+    let mut backoff =
+        crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(300));
     loop {
         let reload = fs.discovery.tailnet_reload.notified();
         let policy = fs.current_peers();
@@ -630,6 +632,7 @@ async fn poll_tailnet(fs: Arc<crate::fed::FedState>) {
             .as_ref()
             .filter(|config| config.enabled)
         else {
+            backoff.reset();
             reload.await;
             continue;
         };
@@ -644,10 +647,23 @@ async fn poll_tailnet(fs: Arc<crate::fed::FedState>) {
             }
         });
         let result = TailscaleLocalSource::from_config(config).poll_peers().await;
+        let denied = matches!(&result, Err(tailnet::TailnetError::Denied));
+        let interval = Duration::from_secs(config.poll_interval_secs);
+        let delay = if result.is_ok() {
+            backoff.reset();
+            interval
+        } else {
+            backoff.delay().max(interval)
+        };
         commit_tailnet_poll(&fs, &policy, config, result, Instant::now());
+        if denied {
+            reload.await;
+            backoff.reset();
+            continue;
+        }
         tokio::select! {
-            () = reload => {}
-            () = tokio::time::sleep(Duration::from_secs(config.poll_interval_secs)) => {}
+            () = reload => backoff.reset(),
+            () = tokio::time::sleep(delay) => {}
         }
     }
 }

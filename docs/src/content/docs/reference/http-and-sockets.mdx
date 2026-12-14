@@ -430,6 +430,10 @@ relays keep paced event polling. After an explicit unsupported response, a
 direct node stays on paced polling for at least one inventory interval. The
 collector probes streaming again only after accepting a fresh authenticated
 snapshot that advertises support.
+When the event stream is interrupted, the collector reconnects with capped
+exponential backoff and jitter, starting from the last durably accepted cursor.
+A verified heartbeat or a committed page resets the backoff. If a cursor has
+passed retention, the source reports a gap.
 A peer reload that preserves the same verified observation grant keeps the
 stream and retained history. When the source needs a new handshake, the
 collector reconnects from its last committed cursor. A definitive denial
