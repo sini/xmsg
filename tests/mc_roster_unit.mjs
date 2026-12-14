@@ -2059,7 +2059,8 @@ test("mc-roster bounds pending sends across reconnects, keeps request id, and se
   const sockets = [];
   const restore = installClientGlobals(sockets);
   try {
-    const { MissionControlClient } = await import("../web/mc-roster/src/main.ts");
+    await import("../web/mc-roster/src/main.ts");
+    const MissionControlClient = globalThis.__MissionControlClient;
     const liveRoot = { dataset: {}, style: {}, children: [], childNodes: [], setAttribute: () => {}, appendChild: () => {}, replaceChildren: () => {}, querySelectorAll: () => [], querySelector: () => null };
     const client = new MissionControlClient(liveRoot, null, 10_000);
     client.start();
