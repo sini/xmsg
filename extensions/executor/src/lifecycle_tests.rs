@@ -2860,7 +2860,7 @@ fn crash_after_nth_frame_keeps_charge() {
     };
     assert_eq!(
         counter(&reopened.db),
-        (2, "submitting".into()),
+        (2, "unknown".into()),
         "N's frame did not retain its durable charge"
     );
     // Row-level observation-path check. It does not claim that the killed
@@ -2871,7 +2871,7 @@ fn crash_after_nth_frame_keeps_charge() {
         .unwrap();
     assert_eq!(
         counter(&reopened.db),
-        (2, "submitting".into()),
+        (2, "unknown".into()),
         "observation reset the charged sequence"
     );
 }

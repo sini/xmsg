@@ -566,7 +566,7 @@ impl Journal {
                 check_owned_prompt_write(&tx, &submission.binding)?;
             }
             tx.execute(
-                "UPDATE native_operations SET state='unknown' WHERE admission_id=?1 AND state='submitting' AND transport_epoch=?2",
+                "UPDATE native_operations SET state='unknown' WHERE admission_id=?1 AND state IN ('submitting','unknown') AND transport_epoch=?2",
                 params![id, epoch],
             )
             .map_err(journal::metadata_error)?;
@@ -612,7 +612,7 @@ impl Journal {
         }
         let changed = tx
             .execute(
-                "UPDATE native_operations SET state='unknown' WHERE admission_id=?1 AND state='submitting' AND transport_epoch=?2",
+                "UPDATE native_operations SET state='unknown' WHERE admission_id=?1 AND state IN ('submitting','unknown') AND transport_epoch=?2",
                 params![submission.admission_id, submission.binding.transport_epoch],
             )
             .map_err(journal::metadata_error)?;
