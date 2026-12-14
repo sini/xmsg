@@ -245,19 +245,34 @@ impl Journal {
         }
         let configuration = journal::config(&tx)?;
         let original:i64=tx.query_row("SELECT admission_id FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3",params![native.identity.session_id,generation,serde_json::to_string(&native.identity).map_err(storage)?],|r|r.get(0)).optional().map_err(storage)?.ok_or(ErrorCode::StaleGeneration)?;
-        let qualified = policy.as_deref().is_some_and(|p| {
-            p.require_at(
-                &selected,
-                configuration.revision,
-                clock,
-                journal::runtime_disabled(&tx).unwrap_or(true),
+        let profile_id: String = tx
+            .query_row(
+                "SELECT profile_id FROM sessions WHERE id=?1",
+                [&native.identity.session_id],
+                |r| r.get(0),
             )
-            .and_then(|()| {
-                p.callers
-                    .require(&tx, original, configuration.revision, clock()?)
-            })
-            .is_ok()
-        });
+            .map_err(journal::metadata_error)?;
+        let runtime_disabled = journal::runtime_disabled(&tx).unwrap_or(true);
+        let profile_enabled = journal::profile(&configuration, &profile_id).is_ok();
+        let qualified = profile_enabled
+            && policy.as_deref().is_some_and(|p| {
+                let caller_revision = if !runtime_disabled {
+                    p.callers
+                        .admission_policy_revision(&tx, original)
+                        .unwrap_or(configuration.revision)
+                } else {
+                    configuration.revision
+                };
+                let elig_revision = if !runtime_disabled {
+                    p.current_owner_eligibility_revision()
+                        .unwrap_or(caller_revision)
+                } else {
+                    configuration.revision
+                };
+                p.require_at(&selected, elig_revision, clock, runtime_disabled)
+                    .and_then(|()| p.callers.require(&tx, original, caller_revision, clock()?))
+                    .is_ok()
+            });
         let inventory = command_inventory(event);
         let mut replace_inventory_cursor: Option<i64> = None;
         if inventory {

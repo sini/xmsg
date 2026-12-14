@@ -60,6 +60,10 @@ impl RuntimePolicy {
         })
     }
 
+    pub(crate) fn current_owner_eligibility_revision(&self) -> Option<u64> {
+        self.eligibility.current_owner_revision()
+    }
+
     pub(crate) fn advance_owner_eligibility_revision(&self, previous: u64, next: u64) {
         self.eligibility.advance_owner_revision(previous, next);
     }

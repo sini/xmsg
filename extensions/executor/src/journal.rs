@@ -904,7 +904,7 @@ impl Journal {
                 profile.enabled = false;
                 configuration.revision += 1;
                 tx.execute(
-                    "UPDATE sessions SET state='unknown' WHERE profile_id=?1",
+                    "UPDATE sessions SET state='unknown' WHERE profile_id=?1 AND state NOT IN('ended','failed')",
                     [profile_id],
                 )
                 .map_err(storage)?;

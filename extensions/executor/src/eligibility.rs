@@ -58,6 +58,12 @@ impl Eligibility {
         }
     }
 
+    pub(crate) fn current_owner_revision(&self) -> Option<u64> {
+        self.owner_revision
+            .as_ref()
+            .map(|revision| revision.load(Ordering::Acquire))
+    }
+
     pub(crate) fn advance_owner_revision(&self, previous: u64, next: u64) {
         if let Some(revision) = &self.owner_revision {
             // A profile revocation can advance current records, but cannot revive a stale cache.

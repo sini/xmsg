@@ -10936,3 +10936,99 @@ fn stall_notice_bounds_default_serialize_unchanged_and_refuse_out_of_range() {
         );
     }
 }
+
+#[test]
+fn s12_f1_revoke_profile_keeps_ended_and_failed_sessions_and_frees_slots() {
+    let mut f = fixture();
+    let mut revoked_profile = f.config.profiles[0].clone();
+    revoked_profile.id = "p-revoked".into();
+    f.config.revision = 2;
+    f.config.profiles.push(revoked_profile);
+    f.config.defaults[0].resolved.budget.worker_slots = 1;
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            crate::control::AdminCommand::ReplacePolicy {
+                request_id: "add-p-revoked".into(),
+                expected_revision: 1,
+                configuration: f.config.clone(),
+            },
+            101,
+        )
+        .unwrap();
+    {
+        let j = f.service.journal.lock().unwrap();
+        for (sid, state) in [("sess-ended", "ended"), ("sess-failed", "failed")] {
+            j.db.execute(
+                "INSERT INTO sessions(id,generation,team_id,profile_id,state) VALUES(?1,1,'team-a','p-revoked',?2)",
+                rusqlite::params![sid, state],
+            )
+            .unwrap();
+        }
+    }
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            crate::control::AdminCommand::RevokeProfile {
+                request_id: "revoke-p-revoked".into(),
+                expected_revision: 2,
+                profile_id: "p-revoked".into(),
+            },
+            102,
+        )
+        .unwrap();
+    {
+        let j = f.service.journal.lock().unwrap();
+        for (sid, expected) in [("sess-ended", "ended"), ("sess-failed", "failed")] {
+            let got: String =
+                j.db.query_row("SELECT state FROM sessions WHERE id=?1", [sid], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(got, expected, "{sid} must stay {expected}");
+        }
+    }
+    // With worker_slots=1 and no leaked `unknown` rows, a new dispatch on team-a is admitted.
+    let req = ControlRequest::dispatch("disp-after-revoke".into(), "fixture".into());
+    let reply = f.service.lifecycle(peer(), req, 103).unwrap();
+    assert!(reply.dispatch.is_some());
+}
+
+#[test]
+fn s11_f1_unknown_execution_settles_stopped_when_owned_exit_and_group_absence_proven() {
+    let f = fixture();
+    admit(&f);
+    let dead_pid = 999_991_u32;
+    {
+        let mut j = f.service.journal.lock().unwrap();
+        let lease = j.reserve_launch(1, 100).unwrap();
+        j.commit_spawn_intent(&lease, 100).unwrap();
+        j.db.execute(
+            "UPDATE executions SET state='unknown',diagnostic_pid=?1 WHERE session_id='session-1' AND generation=1",
+            [i64::from(dead_pid)],
+        )
+        .unwrap();
+        j.db.execute(
+            "UPDATE sessions SET state='unknown' WHERE id='session-1'",
+            [],
+        )
+        .unwrap();
+    }
+    let settled = settle_runtime_exit(&f.service, dead_pid, Some(0), 200)
+        .unwrap()
+        .expect("unknown execution with gone group must settle");
+    assert_eq!(settled.state, ExecutionState::Stopped);
+    let (exec_state, sess_state): (String, String) = {
+        let j = f.service.journal.lock().unwrap();
+        j.db.query_row(
+            "SELECT e.state, s.state FROM executions e JOIN sessions s ON s.id=e.session_id WHERE e.session_id='session-1' AND e.generation=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(exec_state, "stopped");
+    assert_eq!(sess_state, "ended");
+}

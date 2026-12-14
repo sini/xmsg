@@ -8191,3 +8191,126 @@ fn f4_expire_native_pending_reports_busy_and_recovers_without_reviving() {
     assert_eq!(expired.len(), 1);
     assert_eq!(expired[0].approval_id, approval_id);
 }
+
+#[test]
+fn s12_f6_scoped_revoke_and_replace_policy_spare_running_session_while_disable_stops() {
+    let mut f = fixture();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(1, &|| Ok(101))
+        .unwrap();
+    let (res, wire) = submit(&mut f, 1, EPOCH);
+    assert!(res.unwrap());
+    let Frame::Request(request) = serde_json::from_slice::<Frame>(&wire).unwrap() else {
+        panic!("initial prompt expected");
+    };
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+
+    // Add an unrelated second profile so we can revoke it while `default` stays enabled.
+    let mut second_profile = f.configuration.control.profiles[0].clone();
+    second_profile.id = "profile-b".into();
+    f.configuration.control.revision = 2;
+    f.configuration.control.profiles.push(second_profile);
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            AdminCommand::ReplacePolicy {
+                request_id: "add-profile-b".into(),
+                expected_revision: 1,
+                configuration: f.configuration.control.clone(),
+            },
+            105,
+        )
+        .unwrap();
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            AdminCommand::RevokeProfile {
+                request_id: "revoke-profile-b".into(),
+                expected_revision: 2,
+                profile_id: "profile-b".into(),
+            },
+            106,
+        )
+        .unwrap();
+
+    // Drive turn end on the session running on `default`: scoped revoke & ReplacePolicy must spare it.
+    let events = f
+        .driver
+        .observe(Frame::Success(Success {
+            jsonrpc: "2.0".into(),
+            id: request.id.clone(),
+            result: serde_json::json!({"stopReason": "end_turn"}),
+        }))
+        .unwrap();
+    for event in &events {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .observe_native(&native, &f.driver, event, Some(&request.id), &|| Ok(108))
+            .unwrap();
+    }
+    let sess_state: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(sess_state, "background");
+
+    // Negative control: global DisableRuntime still stops the running session at turn end.
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            AdminCommand::DisableRuntime {
+                request_id: "disable-global".into(),
+                expected_revision: 3,
+            },
+            109,
+        )
+        .unwrap();
+    let turn_id = events
+        .iter()
+        .find_map(|e| match e {
+            crate::acp::Event::PromptFinished { turn_id, .. } => Some(turn_id.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    let _ = f.service.journal.lock().unwrap().db.execute(
+        "UPDATE sessions SET state='running', active_turn=?1 WHERE id='session-1'",
+        [turn_id],
+    );
+    let _ = f.service.journal.lock().unwrap().db.execute(
+        "UPDATE native_operations SET state='submitted' WHERE admission_id=1",
+        [],
+    );
+    for event in &events {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .observe_native(&native, &f.driver, event, Some(&request.id), &|| Ok(110))
+            .unwrap();
+    }
+    let sess_state2: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(sess_state2, "unknown");
+}

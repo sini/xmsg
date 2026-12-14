@@ -110,6 +110,21 @@ impl CallerAuthority {
             state.references.remove(&id);
         }
     }
+    pub(crate) fn admission_policy_revision(
+        &self,
+        db: &rusqlite::Connection,
+        id: i64,
+    ) -> Option<u64> {
+        let receipt: String = db
+            .query_row(
+                "SELECT receipt FROM caller_receipts WHERE admission_id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&receipt).ok()?;
+        parsed["policy_revision"].as_u64()
+    }
     pub(crate) fn require(
         &self,
         db: &rusqlite::Connection,
