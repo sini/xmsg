@@ -222,8 +222,26 @@ export class Client {
     return () => this.listeners.delete(listener);
   }
 
-  private emit(change: Change): void {
-    for (const l of this.listeners) l(change);
+  private dataTimer: number | null = null;
+
+  private emit(change: Change, immediate = false): void {
+    if (change !== "data") {
+      for (const l of this.listeners) l(change);
+      return;
+    }
+    if (immediate || this.halted) {
+      if (this.dataTimer !== null) {
+        window.clearTimeout(this.dataTimer);
+        this.dataTimer = null;
+      }
+      for (const l of this.listeners) l("data");
+      return;
+    }
+    if (this.dataTimer !== null) return;
+    this.dataTimer = window.setTimeout(() => {
+      this.dataTimer = null;
+      for (const l of this.listeners) l("data");
+    }, 16);
   }
 
   has(capability: string): boolean {
@@ -776,7 +794,8 @@ export class Client {
           this.reconcileSends();
           this.pump();
         }
-        this.emit(changed || complete || msg.type === "hello" || msg.type === "snapshot" ? "data" : "status");
+        const immediate = complete || msg.type === "hello" || msg.type === "snapshot";
+        this.emit(changed || immediate ? "data" : "status", immediate);
       } catch (err) {
         this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
         ws.close(4400, "decode error");
@@ -818,7 +837,7 @@ export class Client {
           void this.confirmUpgradeFailure();
         }
       }
-      this.emit("data");
+      this.emit("data", true);
     });
   }
 
