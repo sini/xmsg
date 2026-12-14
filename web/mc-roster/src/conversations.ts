@@ -106,7 +106,11 @@ const SHOW_UNAVAILABLE = "mc-show-unavailable";
 
 /** Whether this tab shows unavailable agents; the choice lasts for the tab, not the browser. */
 export function showUnavailable(): boolean {
-  return sessionStorage.getItem(SHOW_UNAVAILABLE) === "1";
+  try {
+    return sessionStorage.getItem(SHOW_UNAVAILABLE) === "1";
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -138,7 +142,11 @@ export function unavailableToggle(count: number, rerender: () => void): HTMLElem
   b.dataset.railKey = "unavailable-toggle";
   b.setAttribute("aria-expanded", String(open));
   b.addEventListener("click", () => {
-    sessionStorage.setItem(SHOW_UNAVAILABLE, showUnavailable() ? "0" : "1");
+    try {
+      sessionStorage.setItem(SHOW_UNAVAILABLE, showUnavailable() ? "0" : "1");
+    } catch {
+      // Blocked sessionStorage must not break toggling or rendering.
+    }
     rerender();
   });
   return b;

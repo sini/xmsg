@@ -2031,6 +2031,27 @@ def cell_unavailable_toggle(browser, origin, fx):
         context.close()
 
 
+def cell_unavailable_blocked_session_storage(browser, origin, fx):
+    """Blocked sessionStorage does not crash rendering or clicking the unavailable toggle."""
+    context = browser.new_context()
+    context.add_init_script(
+        "Object.defineProperty(window, 'sessionStorage', { get() { throw new DOMException('blocked', 'SecurityError'); } });"
+    )
+    page = context.new_page()
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    try:
+        page.goto(f"{origin}/", wait_until="domcontentloaded")
+        page.wait_for_selector("[data-mc-conversations] [data-thread]", timeout=8000)
+        rail = page.locator(".mc-convo-rail")
+        expect(rail.locator("[data-unavailable-toggle]")).to_have_text("2 unavailable (show)")
+        rail.locator("[data-unavailable-toggle]").click()
+        expect(rail.locator("[data-unavailable-toggle]")).to_have_text("2 unavailable (show)")
+        assert not errors, f"unexpected pageerrors with blocked sessionStorage: {errors}"
+    finally:
+        context.close()
+
+
 def cell_unavailable_held(browser, origin, fx):
     """An unavailable agent that holds a pending request is never hidden."""
     fx.extra_attention = [{"id": "att-travel", "kind": "blocked_input", "node": LAP, "endpoint": TRAVEL,
@@ -2133,6 +2154,7 @@ CELLS = [
     ("stable: fleet focus and scroll persist across ticks", cell_fleet_stable_focus_scroll),
     ("unavailable: hidden by default and counted", cell_unavailable_hidden),
     ("unavailable: the toggle shows them, for this tab", cell_unavailable_toggle),
+    ("unavailable: blocked sessionStorage does not crash render or toggle", cell_unavailable_blocked_session_storage),
     ("unavailable: one with a pending request stays visible", cell_unavailable_held),
     ("unavailable: active sessions first, most recent activity first", cell_unavailable_order),
     ("unavailable: the host filter narrows both groups", cell_unavailable_host),
