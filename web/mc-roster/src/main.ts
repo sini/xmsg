@@ -42,7 +42,7 @@ function sameApprovalFields(echo: unknown, shown: object | undefined): boolean {
     fields.every(([name, value]) => Object.hasOwn(echo, name) && (echo as Record<string, unknown>)[name] === value);
 }
 
-export class MissionControlClient {
+class MissionControlClient {
   private readonly store = new RosterStore();
   private readonly renderer: RosterRenderer;
   private readonly viewer: boolean;
@@ -1991,6 +1991,9 @@ export class MissionControlClient {
   }
 }
 
+if (typeof process !== "undefined" && (process as { versions?: { node?: string } }).versions?.node) {
+  (globalThis as Record<string, unknown>).__MissionControlClient = MissionControlClient;
+}
 if (typeof window !== "undefined") {
   window.addEventListener("DOMContentLoaded", () => {
     const liveRoot = document.getElementById("mc-live");
