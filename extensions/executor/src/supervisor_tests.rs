@@ -11217,3 +11217,91 @@ fn s11_f2_stop_never_signals_when_identity_mismatch_or_grant_revoked() {
     let _ = dummy.kill();
     let _ = dummy.wait();
 }
+
+#[test]
+fn s11_f2_stop_never_signals_when_deadline_expires_during_grace() {
+    let f = fixture();
+    let mut dummy =
+        spawn_isolated_dummy_group("trap 'exit 0' TERM; while true; do sleep 0.1; done");
+    let pid = dummy.id();
+    let start = process_start(pid).map(|t| i64::try_from(t).unwrap());
+    let boot = boot_id();
+    let (_identity, stop_id) = setup_dummy_stop_execution(&f, pid, start, boot);
+
+    let ticks = std::sync::atomic::AtomicUsize::new(0);
+    let obs = stop_admitted_with_clock(&f.runtime.root, &f.service, stop_id, &|| {
+        if ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            101
+        } else {
+            600
+        }
+    })
+    .unwrap();
+    assert_eq!(obs.state, ExecutionState::Unknown);
+    assert!(
+        dummy.try_wait().unwrap().is_none(),
+        "SIGTERM must not be sent when deadline expires during the 3s grace"
+    );
+    let attempted: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT stop_sigterm_attempted FROM executions WHERE session_id='session-1' AND generation=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempted, 0);
+
+    let _ = dummy.kill();
+    let _ = dummy.wait();
+}
+
+#[test]
+fn s11_f2_stop_never_signals_when_journal_lock_contended_past_deadline() {
+    let f = fixture();
+    let mut dummy =
+        spawn_isolated_dummy_group("trap 'exit 0' TERM; while true; do sleep 0.1; done");
+    let pid = dummy.id();
+    let start = process_start(pid).map(|t| i64::try_from(t).unwrap());
+    let boot = boot_id();
+    let (_identity, stop_id) = setup_dummy_stop_execution(&f, pid, start, boot);
+
+    let ticks = std::sync::atomic::AtomicUsize::new(0);
+    let obs = stop_admitted_with_clock(&f.runtime.root, &f.service, stop_id, &|| {
+        if ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            101
+        } else {
+            assert!(
+                f.service.journal.try_lock().is_err(),
+                "fresh clock for reserve_stop_sigterm must be read after acquiring journal lock"
+            );
+            600
+        }
+    })
+    .unwrap();
+    assert_eq!(obs.state, ExecutionState::Unknown);
+    assert!(
+        dummy.try_wait().unwrap().is_none(),
+        "SIGTERM must not be sent when journal lock contention pushes past deadline"
+    );
+    let attempted: i64 = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT stop_sigterm_attempted FROM executions WHERE session_id='session-1' AND generation=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(attempted, 0);
+
+    let _ = dummy.kill();
+    let _ = dummy.wait();
+}

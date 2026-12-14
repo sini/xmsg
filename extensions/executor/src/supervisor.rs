@@ -2042,7 +2042,24 @@ pub(crate) fn stop_admitted(
     admission_id: i64,
     now: i64,
 ) -> Result<ExecutionObservation, SupervisorError> {
-    stop_admitted_inner(root, service, admission_id, now, false)
+    let started = std::time::Instant::now();
+    stop_admitted_inner(
+        root,
+        service,
+        admission_id,
+        &|| now.saturating_add(i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX)),
+        false,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn stop_admitted_with_clock(
+    root: &Path,
+    service: &ControlService,
+    admission_id: i64,
+    clock: &dyn Fn() -> i64,
+) -> Result<ExecutionObservation, SupervisorError> {
+    stop_admitted_inner(root, service, admission_id, clock, false)
 }
 
 pub(crate) fn stop_for_replace(
@@ -2051,17 +2068,18 @@ pub(crate) fn stop_for_replace(
     admission_id: i64,
     now: i64,
 ) -> Result<ExecutionObservation, SupervisorError> {
-    stop_admitted_inner(root, service, admission_id, now, true)
+    stop_admitted_inner(root, service, admission_id, &|| now, true)
 }
 
 fn stop_admitted_inner(
     root: &Path,
     service: &ControlService,
     admission_id: i64,
-    now: i64,
+    clock: &dyn Fn() -> i64,
     for_replace: bool,
 ) -> Result<ExecutionObservation, SupervisorError> {
-    let observation = stop_owned_at_inner(root, service, admission_id, now, for_replace)?;
+    let initial_now = clock();
+    let observation = stop_owned_at_inner(root, service, admission_id, initial_now, for_replace)?;
     let Some(pid) = observation.diagnostic_pid else {
         return Ok(observation);
     };
@@ -2069,7 +2087,8 @@ fn stop_admitted_inner(
     if !gone && !for_replace {
         let reserved = {
             let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
-            journal.reserve_stop_sigterm(admission_id, now, for_replace, pid)?
+            let sigterm_now = clock();
+            journal.reserve_stop_sigterm(admission_id, sigterm_now, for_replace, pid)?
         };
         if let Some((recorded, boot)) = reserved {
             if let Some(leader) = verify_recorded_group(pid, recorded, boot)? {
