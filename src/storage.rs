@@ -4384,7 +4384,7 @@ mod queue_tests {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO subagents (parent, agent_id, name, created_at, last_active) VALUES (?1, ?2, 'child', ?3, ?3)",
+            "INSERT INTO subagents (parent, agent_id, name, bound_at, last_active) VALUES (?1, ?2, 'child', ?3, ?3)",
             params![root_id, agent_id, now],
         )
         .unwrap();
@@ -4547,7 +4547,7 @@ mod queue_tests {
         // Claim sweep for pi parent with child message + mid-move failure/retry
         mark_live(&c, "pi-parent", "pi", now).unwrap();
         c.execute(
-            "INSERT INTO subagents (parent, agent_id, name, created_at, last_active) VALUES ('pi-parent', 'sub1', 'sub1', ?1, ?1)",
+            "INSERT INTO subagents (parent, agent_id, name, bound_at, last_active) VALUES ('pi-parent', 'sub1', 'sub1', ?1, ?1)",
             [now],
         )
         .unwrap();
