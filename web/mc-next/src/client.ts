@@ -262,6 +262,11 @@ export class Client {
   /** Ask for a row's text. Newest asks go first: they are what the reader is looking at. */
   want(job: FetchJob): void {
     if (this.viewer || (job.legacy && this.store.legacyTextState(job)?.error !== "unsupported")) return;
+    if (!job.legacy && job.kind === "body") {
+      const cached = this.store.messageBodies.get(bodyTextKey(job.node, job.messageId, job.receipt));
+      // An observer callback can outlive the pending row that scheduled it.
+      if (cached && !cached.loading && "body" in cached) return;
+    }
     const key = jobKey(job);
     if ((this.inFlight && jobKey(this.inFlight.job) === key) || this.batch?.jobs.has(key)) return;
     this.queue = [job, ...this.queue.filter((j) => jobKey(j) !== key)];
