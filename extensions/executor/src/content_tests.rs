@@ -589,3 +589,140 @@ fn tools_list_marks_only_list_read_only() {
     assert!(find("send").get("annotations").is_none());
     assert!(find("reply").get("annotations").is_none());
 }
+
+#[test]
+fn retry_backoff_caps_jitters_and_resets_after_recovery() {
+    let mut b = RetryBackoff::new(Duration::from_millis(250), Duration::from_secs(2));
+    for expected_base in [
+        Duration::from_millis(250),
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    ] {
+        let d = b.next_delay();
+        assert!(
+            d >= expected_base / 2 && d <= expected_base,
+            "d={d:?} base={expected_base:?}"
+        );
+    }
+    b.reset();
+    let d = b.next_delay();
+    assert!(
+        d >= Duration::from_millis(125) && d <= Duration::from_millis(250),
+        "after reset d={d:?}"
+    );
+}
+
+#[test]
+fn content_registration_recovers_after_daemon_socket_restart() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let reg_sock = dir.path().join("register.sock");
+    let agent_sock = dir.path().join("agent.sock");
+    let content_sock = dir.path().join("content.sock");
+
+    fn spawn_mock_reg(reg_sock: PathBuf) -> (mpsc::Sender<()>, thread::JoinHandle<()>) {
+        use std::os::unix::fs::PermissionsExt;
+        let listener = StdUnixListener::bind(&reg_sock).unwrap();
+        std::fs::set_permissions(&reg_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        listener.set_nonblocking(true).unwrap();
+        let handle = thread::spawn(move || {
+            let mut held_conn = None;
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line);
+                        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                        let name = req["name"].as_str().unwrap();
+                        let resp = format!(
+                            "{{\"status\":\"ok\",\"address\":\"{name}@n1\",\"node\":\"n1\"}}\n"
+                        );
+                        let mut writer = stream;
+                        let _ = writer.write_all(resp.as_bytes());
+                        let _ = writer.flush();
+                        held_conn = Some((reader, writer));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::yield_now();
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held_conn);
+        });
+        (stop_tx, handle)
+    }
+
+    let _agent_listener = StdUnixListener::bind(&agent_sock).unwrap();
+    std::fs::set_permissions(&agent_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (stop1, h1) = spawn_mock_reg(reg_sock.clone());
+    let bus = BusConfig {
+        node: "n1".into(),
+        register_socket: reg_sock.clone(),
+        agent_socket: agent_sock,
+        xmsg_executable: None,
+        list_socket: None,
+        auto_input: false,
+    };
+    let binding = ProxyBinding::new("session-a".into(), 1, [7; 16], 4096).unwrap();
+    let listener = StdUnixListener::bind(&content_sock).unwrap();
+    std::fs::set_permissions(&content_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let handle = start_content_service(bus, binding, PermitStore::default(), listener).unwrap();
+
+    // Wait for initial registration via tokio watch channel (no sleep).
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut rx = handle.registration.clone();
+    rt.block_on(async {
+        if tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|r| r.is_some()))
+            .await
+            .is_err()
+        {
+            panic!(
+                "registration timed out; refusal={:?}",
+                *handle.refusal.borrow()
+            );
+        }
+    });
+
+    // Drop daemon socket and confirm registration clears to None.
+    let _ = stop1.send(());
+    h1.join().unwrap();
+    let _ = std::fs::remove_file(&reg_sock);
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|r| r.is_none()))
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    // Restart mock daemon on register.sock and confirm executor recovers automatically.
+    let (stop2, h2) = spawn_mock_reg(reg_sock);
+    rt.block_on(async {
+        if tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|r| r.is_some()))
+            .await
+            .is_err()
+        {
+            panic!(
+                "registration timed out; refusal={:?}",
+                *handle.refusal.borrow()
+            );
+        }
+    });
+    let _ = stop2.send(());
+    h2.join().unwrap();
+    handle.request_stop();
+}

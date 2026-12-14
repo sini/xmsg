@@ -25,8 +25,51 @@ use tokio::{
 use xmsg::client::{AgentClient, ClientError, ClientOptions, ListQuery};
 
 const PREAMBLE: &[u8] = b"XMSG-EXECUTOR-CONTENT/1\n";
-const REGISTRATION_RETRY: Duration = Duration::from_millis(250);
+const REGISTRATION_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
+const REGISTRATION_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const SDK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Capped exponential backoff with half-to-full jitter, reset after a useful recovery.
+pub(crate) struct RetryBackoff {
+    initial: Duration,
+    max: Duration,
+    current: Duration,
+    seq: u64,
+}
+
+impl RetryBackoff {
+    pub(crate) fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            initial,
+            max: max.max(initial),
+            current: initial,
+            seq: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.current = self.initial;
+    }
+
+    pub(crate) fn next_delay(&mut self) -> Duration {
+        let base = self.current;
+        self.current = self.current.saturating_mul(2).min(self.max);
+        self.seq = self.seq.wrapping_add(1);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() as u64);
+        let entropy = nanos
+            ^ (u64::from(std::process::id()).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ self.seq.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        // Equal jitter in [base / 2, base] so retries spread without exceeding the cap.
+        let half = base / 2;
+        let span_ns = u64::try_from((base - half).as_nanos()).unwrap_or(0);
+        if span_ns == 0 {
+            return base;
+        }
+        half + Duration::from_nanos(entropy % (span_ns + 1))
+    }
+}
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_WORKERS: usize = 4;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -235,12 +278,14 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
 ) -> Result<(), ContentError> {
     let store = SharedContentStore::new(store);
     let listener = UnixListener::from_std(listener)?;
+    let mut backoff = RetryBackoff::new(REGISTRATION_BACKOFF_INITIAL, REGISTRATION_BACKOFF_MAX);
     while !stop.load(Ordering::Acquire) {
         let current_config = config_rx.borrow_and_update().clone();
         let options = current_config.client_options()?;
         let attempt = ContentProxy::register(options, binding.clone()).await;
         refusal.send_replace(attempt.as_ref().err().map(registration_report));
         if let Ok(proxy) = attempt {
+            backoff.reset();
             let (notices, notice_rx) = mpsc::sync_channel(crate::approval::MAX_NOTIFY);
             registration.send_replace(Some(Registration {
                 address: proxy.address().to_owned(),
@@ -259,9 +304,12 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
             registration.send_replace(None);
         }
         if !stop.load(Ordering::Acquire) && !config_rx.has_changed().unwrap_or(false) {
+            let delay = backoff.next_delay();
             tokio::select! {
-                _ = tokio::time::sleep(REGISTRATION_RETRY) => {}
-                _ = config_rx.changed() => {}
+                _ = tokio::time::sleep(delay) => {}
+                _ = config_rx.changed() => {
+                    backoff.reset();
+                }
             }
         }
     }

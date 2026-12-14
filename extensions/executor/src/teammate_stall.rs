@@ -515,11 +515,15 @@ pub(crate) fn run_notices(
     };
     use std::time::{Duration, Instant};
 
+    const NOTICE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
     let mut retry_at = Instant::now();
-    let mut backoff = Duration::from_secs(5);
+    let mut refused_backoff =
+        crate::content::RetryBackoff::new(Duration::from_secs(5), Duration::from_secs(60));
+    let mut transport_backoff =
+        crate::content::RetryBackoff::new(Duration::from_millis(250), Duration::from_secs(30));
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         if Instant::now() < retry_at {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(100));
             continue;
         }
         let pending = service
@@ -533,14 +537,16 @@ pub(crate) fn run_notices(
             })
             .is_some();
         if !pending {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::thread::sleep(Duration::from_secs(1));
             continue;
         }
         match runtime.block_on(xmsg::client::RegisteredService::register(options.clone())) {
             Ok(client) => {
                 set_registration_refused(&service, false);
-                backoff = Duration::from_secs(5);
+                refused_backoff.reset();
+                transport_backoff.reset();
                 while !stop.load(std::sync::atomic::Ordering::Acquire) && client.health().is_ok() {
+                    let mut send_timed_out = false;
                     if let Ok(now) = crate::runtime_process::unix_now() {
                         let _ = notify_one_at_with_liveness(
                             &service,
@@ -575,24 +581,58 @@ pub(crate) fn run_notices(
                                     Some(false)
                                 }
                             },
-                            &mut |to, text, key| {
-                                runtime.block_on(client.send(to, text, Some(key))).is_ok()
+                            &mut |to, text, key| match send_notice_with_timeout(
+                                &runtime,
+                                &client,
+                                to,
+                                text,
+                                key,
+                                NOTICE_SEND_TIMEOUT,
+                            ) {
+                                Ok(()) => true,
+                                Err(timed_out) => {
+                                    send_timed_out = timed_out;
+                                    false
+                                }
                             },
                         );
                     }
+                    if send_timed_out {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_secs(1));
+                }
+                if client.health().is_err() {
+                    retry_at = Instant::now() + transport_backoff.next_delay();
                 }
             }
             Err(xmsg::client::ClientError::Refused { .. }) => {
                 if set_registration_refused(&service, true) {
                     eprintln!("xmsg-executor: stall notice registration refused; check --svc-exe executor-stall-notices");
                 }
-                retry_at = Instant::now() + backoff;
-                backoff = (backoff * 2).min(Duration::from_secs(60));
+                retry_at = Instant::now() + refused_backoff.next_delay();
             }
-            Err(_) => {}
+            Err(_) => {
+                retry_at = Instant::now() + transport_backoff.next_delay();
+            }
         }
-        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+pub(crate) fn send_notice_with_timeout(
+    runtime: &tokio::runtime::Runtime,
+    client: &xmsg::client::RegisteredService,
+    to: &str,
+    text: &str,
+    key: &str,
+    deadline: std::time::Duration,
+) -> Result<(), bool> {
+    match runtime
+        .block_on(async { tokio::time::timeout(deadline, client.send(to, text, Some(key))).await })
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(_)) => Err(false),
+        Err(_) => Err(true),
     }
 }
 
@@ -608,4 +648,103 @@ fn set_registration_refused(service: &crate::control::ControlService, refused: b
         ).ok()
         })
         .is_some_and(|changed| changed != 0)
+}
+
+#[cfg(test)]
+mod daemon_recovery_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn notice_send_times_out_on_half_open_socket_and_retries_same_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let reg_sock = dir.path().join("register.sock");
+        let agent_sock = dir.path().join("agent.sock");
+
+        let reg_listener = UnixListener::bind(&reg_sock).unwrap();
+        std::fs::set_permissions(&reg_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let reg_handle = std::thread::spawn(move || {
+            let (mut s, _) = reg_listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            let _ = s.write_all(
+                b"{\"status\":\"ok\",\"address\":\"executor-stall-notices@n1\",\"node\":\"n1\"}\n",
+            );
+            let _ = s.flush();
+            s
+        });
+
+        // First agent.sock accepts send and holds it open without replying (half-open).
+        let agent_listener = UnixListener::bind(&agent_sock).unwrap();
+        std::fs::set_permissions(&agent_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (hold_tx, hold_rx) = std::sync::mpsc::channel();
+        let agent_handle = std::thread::spawn(move || {
+            let (s1, _) = agent_listener.accept().unwrap();
+            let mut r1 = BufReader::new(s1.try_clone().unwrap());
+            let mut line1 = String::new();
+            let _ = r1.read_line(&mut line1);
+            // Wait until test observes timeout before dropping held socket.
+            let _ = hold_rx.recv();
+            drop(s1);
+            // Second attempt gets a real reply and captures the idempotency_key.
+            let (mut s2, _) = agent_listener.accept().unwrap();
+            let mut r2 = BufReader::new(s2.try_clone().unwrap());
+            let mut line2 = String::new();
+            let _ = r2.read_line(&mut line2);
+            let req: serde_json::Value = serde_json::from_str(&line2).unwrap();
+            let _ = s2.write_all(
+                b"{\"status\":\"ok\",\"message_id\":\"m1\",\"address\":\"lead@n1\",\"outcome\":\"delivered\"}\n",
+            );
+            let _ = s2.flush();
+            req["idempotency_key"].as_str().unwrap().to_owned()
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut opts = crate::content::BusConfig {
+            node: "n1".into(),
+            register_socket: reg_sock,
+            agent_socket: agent_sock,
+            xmsg_executable: None,
+            list_socket: None,
+            auto_input: false,
+        }
+        .client_options()
+        .unwrap();
+        opts.service = "executor-stall-notices".into();
+        let client = rt
+            .block_on(xmsg::client::RegisteredService::register(opts))
+            .unwrap();
+        let _reg_conn = reg_handle.join().unwrap();
+
+        let err = send_notice_with_timeout(
+            &rt,
+            &client,
+            "lead@n1",
+            "stall notice",
+            "stall-key-1",
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap_err();
+        assert!(err, "half-open socket must hit send deadline");
+        let _ = hold_tx.send(());
+
+        send_notice_with_timeout(
+            &rt,
+            &client,
+            "lead@n1",
+            "stall notice",
+            "stall-key-1",
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        let seen_key = agent_handle.join().unwrap();
+        assert_eq!(seen_key, "stall-key-1");
+    }
 }
