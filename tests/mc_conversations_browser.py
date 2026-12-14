@@ -1310,7 +1310,9 @@ def cell_text_selection(browser, origin, fx):
         reply = page.locator(".mc-bubble[data-message='msg:m-fed:1'] .mc-body")
         expect(body).to_contain_text("federation tests")
         expect(reply).to_contain_text("Federation tests pass")
+        expect(body).to_be_visible()
         box = body.bounding_box()
+        assert box is not None, "body bounding_box must be present"
         page.evaluate("""() => {
           const t = document.querySelector(".mc-bubble[data-message='msg:m-fed:'] .mc-body").firstChild;
           getSelection().setBaseAndExtent(t, 4, t, 27);
