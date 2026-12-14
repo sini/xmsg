@@ -394,8 +394,8 @@ pub(super) async fn run(
             .ok()
             .and_then(|s| s.owner_send_identity(&record).ok().flatten());
         for item in local_misses {
-            let outcome = match &sender {
-                Some((sender_issuer, sender_subject)) => {
+            let outcome = match (&sender, mask.as_ref()) {
+                (Some((sender_issuer, sender_subject)), Ok(masked_nodes)) => {
                     match hub
                         .fetch_local_mc_message_body(
                             &record.principal,
@@ -404,7 +404,7 @@ pub(super) async fn run(
                             super::transport::grants(&record),
                             &item.node,
                             &item.message_id,
-                            &masked,
+                            masked_nodes,
                             "mc_local_batch",
                             item.receipt.as_ref().map(|r| r.recipient.as_str()),
                         )
@@ -414,7 +414,7 @@ pub(super) async fn run(
                         Err(code) => Err(code),
                     }
                 }
-                None => Err(Code::NotFoundOrDenied),
+                _ => Err(Code::NotFoundOrDenied),
             };
             now.push((item, outcome));
         }

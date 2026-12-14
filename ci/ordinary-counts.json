@@ -189,7 +189,6 @@
       {"tests": 1, "desc": "Claude harness live replay and rotation mTLS test"},
       {"tests": 4, "platforms": ["linux"], "desc": "Claude hook accept-time pinning within 450 ms cap, over-cap unverified hint, mismatched drop, and timing sanity tests"},
       {"tests": 1, "desc": "Claude hook non-blocking exit codes across all installed events"},
-      {"tests": 1, "desc": "embedded MC leaf local message body capture and read"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

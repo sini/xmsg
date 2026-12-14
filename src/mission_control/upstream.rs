@@ -750,7 +750,7 @@ impl ReadHub {
                 }
             } else {
                 let is_local_leaf = self.is_local_leaf(node);
-                if !is_local_leaf || masked(node) || !proj.node_allowed(node) {
+                if !is_local_leaf || masked.contains(node) || !proj.node_allowed(node) {
                     return Err(Code::NotFoundOrDenied);
                 }
             }
@@ -785,7 +785,7 @@ impl ReadHub {
         grants: &[super::authority::Scope],
         node: &str,
         message_id: &str,
-        masked: &(dyn Fn(&str) -> bool + Sync),
+        masked: &HashSet<String>,
         route: &str,
         expected_recipient: Option<&str>,
     ) -> Result<crate::message_body::ExportMessageBodyResponse, crate::mission_control::request::Code>
@@ -809,10 +809,10 @@ impl ReadHub {
             viewer: false,
             scope: &scope,
             grants,
-            masked,
+            masked: &|n| masked.contains(n),
             activity: false,
         };
-        if masked(node) || !proj.node_allowed(node) {
+        if masked.contains(node) || !proj.node_allowed(node) {
             return Err(Code::NotFoundOrDenied);
         }
 
@@ -860,11 +860,11 @@ impl ReadHub {
             viewer: false,
             scope: &target_scope,
             grants,
-            masked,
+            masked: &|n| masked.contains(n),
             activity: false,
         };
         let recipient_in_scope = expected_recipient.is_none_or(|r| r == rec.recipient)
-            && !masked(&rec.target_node)
+            && !masked.contains(&rec.target_node)
             && target_proj.node_allowed(&rec.target_node)
             && self
                 .with_node(&rec.target_node, |view| {
@@ -1987,7 +1987,7 @@ mod tests {
                 &grants,
                 "mc-leaf",
                 "msg-1",
-                &|_| false,
+                &HashSet::new(),
                 "mc_local",
                 None,
             )
@@ -2002,7 +2002,7 @@ mod tests {
                 &grants,
                 "mc-leaf",
                 "msg-1",
-                &|_| false,
+                &HashSet::new(),
                 "mc_local",
                 None,
             )
@@ -2034,7 +2034,7 @@ mod tests {
                 &grants,
                 "mc-leaf",
                 "msg-none",
-                &|_| false,
+                &HashSet::new(),
                 "mc_local",
                 None,
             )
@@ -2068,7 +2068,7 @@ mod tests {
                 &grants,
                 "mc-leaf",
                 "msg-expired",
-                &|_| false,
+                &HashSet::new(),
                 "mc_local",
                 None,
             )
@@ -2083,7 +2083,7 @@ mod tests {
                 &grants,
                 "mc-leaf",
                 "msg-unbound",
-                &|_| false,
+                &HashSet::new(),
                 "mc_local",
                 None,
             )
@@ -2122,7 +2122,7 @@ mod tests {
                 &grants,
                 "mc-leaf",
                 "msg-target",
-                &|_| false,
+                &HashSet::new(),
                 "mc_local_batch",
                 Some("22222222-2222-4222-8222-222222222222@laptop"),
             )
@@ -2138,7 +2138,7 @@ mod tests {
                 &grants,
                 "mc-leaf",
                 "msg-target",
-                &|n| n == "laptop",
+                &HashSet::from(["laptop".to_owned()]),
                 "mc_local",
                 None,
             )
