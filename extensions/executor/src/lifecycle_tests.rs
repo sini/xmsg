@@ -8314,3 +8314,82 @@ fn s12_f6_scoped_revoke_and_replace_policy_spare_running_session_while_disable_s
         .unwrap();
     assert_eq!(sess_state2, "unknown");
 }
+
+#[test]
+fn s12_f6_same_profile_revocation_wins_over_historical_receipt_revision() {
+    let mut f = fixture();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .queue_native(1, &|| Ok(101))
+        .unwrap();
+    let (res, wire) = submit(&mut f, 1, EPOCH);
+    assert!(res.unwrap());
+    let Frame::Request(request) = serde_json::from_slice::<Frame>(&wire).unwrap() else {
+        panic!("initial prompt expected");
+    };
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+
+    // Advance revision while keeping the active profile, then revoke that same profile.
+    let active_profile_id = f.configuration.control.profiles[0].id.clone();
+    let mut second_profile = f.configuration.control.profiles[0].clone();
+    second_profile.id = "profile-b".into();
+    f.configuration.control.revision = 2;
+    f.configuration.control.profiles.push(second_profile);
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            AdminCommand::ReplacePolicy {
+                request_id: "add-profile-b".into(),
+                expected_revision: 1,
+                configuration: f.configuration.control.clone(),
+            },
+            105,
+        )
+        .unwrap();
+    f.service
+        .admin(
+            peer(),
+            OWNER,
+            AdminCommand::RevokeProfile {
+                request_id: "revoke-active-profile".into(),
+                expected_revision: 2,
+                profile_id: active_profile_id,
+            },
+            106,
+        )
+        .unwrap();
+
+    let events = f
+        .driver
+        .observe(Frame::Success(Success {
+            jsonrpc: "2.0".into(),
+            id: request.id.clone(),
+            result: serde_json::json!({"stopReason": "end_turn"}),
+        }))
+        .unwrap();
+    for event in &events {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .observe_native(&native, &f.driver, event, Some(&request.id), &|| Ok(108))
+            .unwrap();
+    }
+    let sess_state: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        sess_state, "unknown",
+        "current revocation of the same profile must beat the receipt's historical revision"
+    );
+}

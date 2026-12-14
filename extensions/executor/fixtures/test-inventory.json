@@ -375,6 +375,7 @@
   "lifecycle::tests::requested_budget_cannot_erase_cap",
   "lifecycle::tests::revoking_only_dispatcher_refuses_a_second_current_callers_queued_send",
   "lifecycle::tests::ruling_c_unreadable_proc_mid_ancestry_walk_returns_attestation_unavailable",
+  "lifecycle::tests::s12_f6_same_profile_revocation_wins_over_historical_receipt_revision",
   "lifecycle::tests::s12_f6_scoped_revoke_and_replace_policy_spare_running_session_while_disable_stops",
   "lifecycle::tests::same_lease_reconnect_keeps_cap",
   "lifecycle::tests::status_attention_follows_the_persisted_stop_reason",
