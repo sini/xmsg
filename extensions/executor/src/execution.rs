@@ -1108,8 +1108,8 @@ impl Journal {
         if row.request.deadline.is_some_and(|d| d <= at) {
             return Err(ErrorCode::DeadlineExpired);
         }
-        crate::framing::write_frame(writer, frame).map_err(|_| ErrorCode::Storage)?;
-        tx.commit().map_err(storage)
+        tx.commit().map_err(storage)?;
+        crate::framing::write_frame(writer, frame).map_err(|_| ErrorCode::Storage)
     }
     pub(crate) fn dispatch_identity(
         &mut self,

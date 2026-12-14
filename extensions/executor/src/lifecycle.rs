@@ -565,6 +565,12 @@ impl Journal {
             if matches!(submission.command, Command::Prompt { .. }) {
                 check_owned_prompt_write(&tx, &submission.binding)?;
             }
+            tx.execute(
+                "UPDATE native_operations SET state='unknown' WHERE admission_id=?1 AND state='submitting' AND transport_epoch=?2",
+                params![id, epoch],
+            )
+            .map_err(journal::metadata_error)?;
+            tx.commit().map_err(journal::metadata_error)?;
             write_attempted = true;
             for frame in &frames {
                 crate::framing::write_frame(writer, frame).map_err(|_| ErrorCode::Storage)?;
@@ -575,8 +581,12 @@ impl Journal {
                 }
                 _ => None,
             };
-            tx.execute("UPDATE native_operations SET state='submitted',rpc_id=?1 WHERE admission_id=?2 AND state='submitting' AND transport_epoch=?3",params![rpc,id,epoch]).map_err(journal::metadata_error)?;
-            tx.commit().map_err(journal::metadata_error)
+            let tx2 = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(journal::metadata_error)?;
+            tx2.execute("UPDATE native_operations SET state='submitted',rpc_id=?1 WHERE admission_id=?2 AND state='unknown' AND transport_epoch=?3",params![rpc,id,epoch]).map_err(journal::metadata_error)?;
+            tx2.commit().map_err(journal::metadata_error)
         })();
         if let Err(error) = result {
             if write_attempted || error != ErrorCode::JournalBusy {

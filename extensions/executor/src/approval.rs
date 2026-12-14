@@ -1039,19 +1039,15 @@ impl crate::journal::Journal {
                     return Err(ErrorCode::AlreadyConsumed);
                 }
                 call.response_authority(&tx, clock, policy.as_deref())?;
-                write_attempted = true;
-                crate::framing::write_frame(writer, &frame).map_err(|_| ErrorCode::Storage)?;
                 tx.execute(
-                    "UPDATE native_pending SET state='response_submitted' WHERE approval_id=?1 AND state='response_submitting'",
+                    "UPDATE native_pending SET state='unknown' WHERE approval_id=?1 AND state='response_submitting'",
                     [approval_id],
                 )
                 .map_err(crate::journal::metadata_error)?;
                 tx.commit().map_err(crate::journal::metadata_error)
             })();
             match attempt {
-                Err(ErrorCode::JournalBusy)
-                    if !write_attempted && std::time::Instant::now() < tx2_deadline =>
-                {
+                Err(ErrorCode::JournalBusy) if std::time::Instant::now() < tx2_deadline => {
                     std::thread::sleep(
                         tx2_deadline
                             .saturating_duration_since(std::time::Instant::now())
@@ -1060,6 +1056,23 @@ impl crate::journal::Journal {
                 }
                 other => break other,
             }
+        };
+        let result = match result {
+            Ok(()) => {
+                write_attempted = true;
+                crate::framing::write_frame(writer, &frame).map_err(|_| ErrorCode::Storage)?;
+                let tx3 = self
+                    .db
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(crate::journal::metadata_error)?;
+                tx3.execute(
+                    "UPDATE native_pending SET state='response_submitted' WHERE approval_id=?1 AND state='unknown'",
+                    [approval_id],
+                )
+                .map_err(crate::journal::metadata_error)?;
+                tx3.commit().map_err(crate::journal::metadata_error)
+            }
+            Err(err) => Err(err),
         };
         if let Err(error) = result {
             if write_attempted {

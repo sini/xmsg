@@ -8030,27 +8030,148 @@ fn f1_f2_commit_contention_marks_unknown_without_resending() {
     let wire = read_wire(w_end, r_end);
     assert_eq!(
         String::from_utf8_lossy(&wire).lines().count(),
-        1,
-        "commit ambiguity must not resend the frame: {wire:?}"
+        0,
+        "pre-write commit contention must not write a frame: {wire:?}"
     );
 
-    let (op_state, sess_state): (String, String) = {
+    let op_state: String = {
         let j = f.service.journal.lock().unwrap();
-        (
-            j.db.query_row(
-                "SELECT state FROM native_operations WHERE admission_id=?1",
-                [n_id],
-                |r| r.get(0),
-            )
-            .unwrap(),
-            j.db.query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
-                r.get(0)
-            })
-            .unwrap(),
+        j.db.query_row(
+            "SELECT state FROM native_operations WHERE admission_id=?1",
+            [n_id],
+            |r| r.get(0),
         )
+        .unwrap()
     };
+    assert_eq!(op_state, "submitting");
+}
+
+#[test]
+fn f7_crash_between_pre_write_commit_and_write_frame_stays_unknown_and_never_resends() {
+    let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+    let n_id = queue(&f);
+    let sub_n = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .reserve_native(n_id, &f.driver, EPOCH, &|| Ok(101))
+        .unwrap()
+        .unwrap();
+    let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
+
+    // Simulate a write failure after Tx1 committed 'unknown' (using a closed reader pipe).
+    let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(r_end);
+    let err = {
+        let mut writer = crate::supervisor::DeadlineIo::new(
+            &mut w_end,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .write_reserved_native(&sub_n, frame_n.clone(), &|| Ok(102), &mut writer)
+            .unwrap_err()
+    };
+    assert_eq!(err, ErrorCode::Storage);
+
+    let op_state: String = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT state FROM native_operations WHERE admission_id=?1",
+            [n_id],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(op_state, "unknown");
-    assert_eq!(sess_state, "unknown");
+
+    // Retrying with a live pipe must refuse (RequestConflict) and never resend.
+    let (mut w2, r2) = std::os::unix::net::UnixStream::pair().unwrap();
+    let retry_err = {
+        let mut writer = crate::supervisor::DeadlineIo::new(
+            &mut w2,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        )
+        .unwrap();
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .write_reserved_native(&sub_n, frame_n, &|| Ok(103), &mut writer)
+            .unwrap_err()
+    };
+    assert_eq!(retry_err, ErrorCode::RequestConflict);
+    let wire = read_wire(w2, r2);
+    assert!(wire.is_empty(), "unknown op must never resend: {wire:?}");
+}
+
+#[test]
+fn s12_f2_stall_notice_releases_journal_lock_and_tx_during_send() {
+    let f = fixture();
+    f.service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .execute(
+            "INSERT INTO stall_lead_bindings(session_id,generation,address) VALUES('session-1',1,'lead@local')",
+            [],
+        )
+        .unwrap();
+    let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
+    {
+        let j = f.service.journal.lock().unwrap();
+        j.db.execute("UPDATE sessions SET state='ended' WHERE id='session-1'", [])
+            .unwrap();
+        crate::teammate_stall::record(
+            &j.db,
+            &native.identity,
+            crate::teammate_stall::Reason::ProcessExit,
+            "c1",
+            100,
+        )
+        .unwrap();
+    }
+    let journal_path = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .path()
+        .unwrap()
+        .to_owned();
+    let mut saw_send = false;
+    crate::teammate_stall::notify_one_at_with_liveness(
+        &f.service,
+        10_000,
+        &mut |_| {
+            assert!(
+                f.service.journal.try_lock().is_ok(),
+                "journal mutex must not be held during is_live"
+            );
+            Some(true)
+        },
+        &mut |_, _, _| {
+            assert!(
+                f.service.journal.try_lock().is_ok(),
+                "journal mutex must not be held during send"
+            );
+            let conn = rusqlite::Connection::open(&journal_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
+            saw_send = true;
+            true
+        },
+    )
+    .unwrap();
+    assert!(saw_send);
 }
 
 #[test]

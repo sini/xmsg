@@ -408,72 +408,90 @@ pub(crate) fn notify_one_at_with_liveness(
     send: &mut impl FnMut(&str, &str, &str) -> bool,
 ) -> Result<(), ErrorCode> {
     // Commit the attempt before submission so a crash cannot reset its retry count.
+    let (id, lead, bound, session, generation, reason, at, attempt, max_attempts) = {
+        let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let tx = journal
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        let policy = journal::config(&tx)?;
+        let Some((id, lead, session, generation, reason, at, attempts)) =
+            next_notice(&tx, &policy, now)?
+        else {
+            return Ok(());
+        };
+        if attempts == 0 {
+            tx.execute(
+                "INSERT INTO stall_notice_reason_budget VALUES(?1,?2,1)
+                   ON CONFLICT(session_id,reason) DO UPDATE SET started=started+1",
+                [&session, &reason],
+            )
+            .map_err(journal::metadata_error)?;
+        }
+        let attempt = attempts + 1;
+        let backoff = 5_i64 << attempts.min(5);
+        tx.execute(
+            "UPDATE teammate_stalls SET lead=?1,attempts=?2,next_attempt=?3 WHERE id=?4",
+            params![lead, attempt, now.saturating_add(backoff), id],
+        )
+        .map_err(journal::metadata_error)?;
+        let leads = serde_json::to_string(&policy.stall_leads).map_err(|_| ErrorCode::Storage)?;
+        let current_lead: Option<(String, bool)> = tx
+            .query_row(
+                &format!(
+                    "SELECT coalesce(bound.address,l.value),bound.address IS NOT NULL FROM teammate_stalls n
+               JOIN sessions s ON s.id=n.session_id AND s.generation=n.generation
+               LEFT JOIN stall_lead_bindings bound ON bound.session_id=n.session_id AND bound.generation=n.generation
+               LEFT JOIN json_each(?2) l ON l.key=s.team_id
+              WHERE n.id=?3 AND n.attempted IS NULL AND n.attempts<=?4
+                AND coalesce(bound.address,l.value) IS NOT NULL AND {CURRENT}"
+                ),
+                params![now, leads, id, policy.stall_notice_limits.attempts],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(journal::metadata_error)?;
+        tx.commit().map_err(journal::metadata_error)?;
+        let Some((lead, bound)) = current_lead else {
+            return Ok(());
+        };
+        (
+            id,
+            lead,
+            bound,
+            session,
+            generation,
+            reason,
+            at,
+            attempt,
+            policy.stall_notice_limits.attempts,
+        )
+    };
+
+    // Perform network/liveness I/O outside both the journal mutex and any SQLite transaction.
+    let key = serde_json::to_vec(&("executor-stall-destination-v1", &id, &lead))
+        .map_err(|_| ErrorCode::Storage)?;
+    let liveness = if bound { is_live(&lead) } else { Some(true) };
+    let sent = liveness == Some(true)
+        && send(
+            &lead,
+            &format!(
+                "Executor attention: {session}#{generation} · {reason} · last activity {at}. See Mission Control."
+            ),
+            &hex::encode(Sha256::digest(key)),
+        );
+    let attempted = match liveness {
+        Some(false) => Some(NOTICE_SUPPRESSED),
+        _ => (sent || attempt >= max_attempts).then_some(i64::from(sent)),
+    };
+
     let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
     let tx = journal
         .db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(journal::metadata_error)?;
-    let policy = journal::config(&tx)?;
-    let Some((id, lead, session, generation, reason, at, attempts)) =
-        next_notice(&tx, &policy, now)?
-    else {
-        return Ok(());
-    };
-    if attempts == 0 {
-        tx.execute(
-            "INSERT INTO stall_notice_reason_budget VALUES(?1,?2,1)
-               ON CONFLICT(session_id,reason) DO UPDATE SET started=started+1",
-            [&session, &reason],
-        )
-        .map_err(journal::metadata_error)?;
-    }
-    let attempt = attempts + 1;
-    let backoff = 5_i64 << attempts.min(5);
     tx.execute(
-        "UPDATE teammate_stalls SET lead=?1,attempts=?2,next_attempt=?3 WHERE id=?4",
-        params![lead, attempt, now.saturating_add(backoff), id],
-    )
-    .map_err(journal::metadata_error)?;
-    tx.commit().map_err(journal::metadata_error)?;
-
-    // A separate runtime can adopt a newer on-disk policy. Fence that writer
-    // as well as in-process policy changes through the bounded SDK call.
-    let tx = journal
-        .db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(journal::metadata_error)?;
-    let policy = journal::config(&tx)?;
-    let leads = serde_json::to_string(&policy.stall_leads).map_err(|_| ErrorCode::Storage)?;
-    let current_lead: Option<(String, bool)> = tx
-        .query_row(
-            &format!(
-                "SELECT coalesce(bound.address,l.value),bound.address IS NOT NULL FROM teammate_stalls n
-           JOIN sessions s ON s.id=n.session_id AND s.generation=n.generation
-           LEFT JOIN stall_lead_bindings bound ON bound.session_id=n.session_id AND bound.generation=n.generation
-           LEFT JOIN json_each(?2) l ON l.key=s.team_id
-          WHERE n.id=?3 AND n.attempted IS NULL AND n.attempts<=?4
-            AND coalesce(bound.address,l.value) IS NOT NULL AND {CURRENT}"
-            ),
-            params![now, leads, id, policy.stall_notice_limits.attempts],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(journal::metadata_error)?;
-    let Some((lead, bound)) = current_lead else {
-        return Ok(());
-    };
-    let key = serde_json::to_vec(&("executor-stall-destination-v1", &id, &lead))
-        .map_err(|_| ErrorCode::Storage)?;
-    let liveness = if bound { is_live(&lead) } else { Some(true) };
-    let sent = liveness == Some(true) && send(&lead, &format!(
-        "Executor attention: {session}#{generation} · {reason} · last activity {at}. See Mission Control."
-    ), &hex::encode(Sha256::digest(key)));
-    let attempted = match liveness {
-        Some(false) => Some(NOTICE_SUPPRESSED),
-        _ => (sent || attempt >= policy.stall_notice_limits.attempts).then_some(i64::from(sent)),
-    };
-    tx.execute(
-        "UPDATE teammate_stalls SET lead=?1,attempted=?2 WHERE id=?3",
+        "UPDATE teammate_stalls SET lead=?1,attempted=?2 WHERE id=?3 AND attempted IS NULL",
         params![lead, attempted, id],
     )
     .map_err(journal::metadata_error)?;

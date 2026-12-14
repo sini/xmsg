@@ -201,14 +201,20 @@ impl Journal {
             if !still_submitting {
                 return Err(ErrorCode::RequestConflict);
             }
-            writer.limit_to(std::time::Instant::now() + std::time::Duration::from_secs(2));
             crate::lifecycle::check_owned_prompt_write(&tx, native)?;
+            tx.execute("UPDATE native_content SET state='unknown' WHERE session_id=?1 AND generation=?2 AND message_id=?3 AND state='submitting'",params![native.identity.session_id,generation(native)?,message_id]).map_err(storage)?;
+            tx.commit().map_err(storage)?;
+            writer.limit_to(std::time::Instant::now() + std::time::Duration::from_secs(2));
             crate::framing::write_frame(writer, &frame).map_err(storage)?;
             let crate::framing::Frame::Request(request) = &frame else {
                 return Err(ErrorCode::RequestConflict);
             };
-            tx.execute("UPDATE native_content SET state='submitted',rpc_id=?1 WHERE session_id=?2 AND generation=?3 AND message_id=?4 AND state='submitting'",params![serde_json::to_string(&request.id).map_err(storage)?,native.identity.session_id,generation(native)?,message_id]).map_err(storage)?;
-            tx.commit().map_err(storage)
+            let tx2 = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(storage)?;
+            tx2.execute("UPDATE native_content SET state='submitted',rpc_id=?1 WHERE session_id=?2 AND generation=?3 AND message_id=?4 AND state='unknown'",params![serde_json::to_string(&request.id).map_err(storage)?,native.identity.session_id,generation(native)?,message_id]).map_err(storage)?;
+            tx2.commit().map_err(storage)
         })();
         if let Err(error) = result {
             self.db.execute("UPDATE native_content SET state='unknown' WHERE session_id=?1 AND generation=?2 AND message_id=?3",params![native.identity.session_id,generation(native)?,message_id]).map_err(storage)?;

@@ -656,19 +656,15 @@ impl Journal {
                     return Err(ErrorCode::AlreadyConsumed);
                 }
                 require_current_choice(&tx, &record, policy.as_deref(), clock)?;
-                write_attempted = true;
-                crate::framing::write_frame(writer, &frame).map_err(storage)?;
                 tx.execute(
-                    "UPDATE native_choices SET state='response_submitted' WHERE choice_id=?1 AND state='response_submitting'",
+                    "UPDATE native_choices SET state='unknown' WHERE choice_id=?1 AND state='response_submitting'",
                     [choice_id],
                 )
                 .map_err(crate::journal::metadata_error)?;
                 tx.commit().map_err(crate::journal::metadata_error)
             })();
             match attempt {
-                Err(ErrorCode::JournalBusy)
-                    if !write_attempted && std::time::Instant::now() < tx2_deadline =>
-                {
+                Err(ErrorCode::JournalBusy) if std::time::Instant::now() < tx2_deadline => {
                     std::thread::sleep(
                         tx2_deadline
                             .saturating_duration_since(std::time::Instant::now())
@@ -677,6 +673,23 @@ impl Journal {
                 }
                 other => break other,
             }
+        };
+        let result = match result {
+            Ok(()) => {
+                write_attempted = true;
+                crate::framing::write_frame(writer, &frame).map_err(storage)?;
+                let tx3 = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(crate::journal::metadata_error)?;
+                tx3.execute(
+                    "UPDATE native_choices SET state='response_submitted' WHERE choice_id=?1 AND state='unknown'",
+                    [choice_id],
+                )
+                .map_err(crate::journal::metadata_error)?;
+                tx3.commit().map_err(crate::journal::metadata_error)
+            }
+            Err(err) => Err(err),
         };
         if let Err(error) = result {
             if write_attempted {
