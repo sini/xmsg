@@ -214,6 +214,10 @@ export function choiceReceiptLabel(
   return "Submitting…";
 }
 
+export function approvalDecisionKey(node: string, sessionId: string, generation: number, approvalRef: string): string {
+  return JSON.stringify([node, sessionId, generation, approvalRef]);
+}
+
 export function choiceKey(node: string, sessionId: string, generation: number, choiceId: string): string {
   return `${node}:${sessionId}:${generation}:${choiceId}`;
 }

@@ -1,7 +1,7 @@
 import { legacyTranscriptNotice } from "./harness-pages.ts";
 import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
 import {
-  choiceClosedLabel, choiceKey, choiceReceiptLabel, choiceSubmitReady, executorCommandEnabled, interruptReason,
+  approvalDecisionKey, choiceClosedLabel, choiceKey, choiceReceiptLabel, choiceSubmitReady, executorCommandEnabled, interruptReason,
   restartReason, reviewText, workReadiness,
 } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
@@ -1417,10 +1417,10 @@ export class RosterRenderer {
           });
           row.appendChild(detail);
           const decideKey = `${nodeName}:${sess.session_id}:${sess.generation}`;
-          const decState = store.executorDecisions.get(decideKey);
           if (store.capabilities.includes("commands") && cb.onDecideExecutor && pa && pa.approval_ref) {
             const onDecide = cb.onDecideExecutor;
             const approvalRef = pa.approval_ref;
+            const decState = store.executorDecisions.get(approvalDecisionKey(nodeName, sess.session_id, sess.generation, approvalRef));
             const busy =
               decState?.state === "preparing" ||
               decState?.state === "committing" ||

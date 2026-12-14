@@ -111,6 +111,7 @@ class FixtureState:
         self.transcript_harness = "claude"
         self.grant_harness_transcript = True
         self.next_decide_refusal = None
+        self.expected_decide_approval = ("appr-u2-1", "execute", 1795000060)
         self.next_launch_session = None
         self.next_stop_connecting = False
         self.executor_view = None
@@ -575,9 +576,8 @@ def make_handler(state: FixtureState):
                             request_id = msg["request_id"]
                             state.prepared_commands[request_id] = msg
                             if msg["verb"] == "decide":
-                                assert msg["params"]["tool_label"] == "execute", msg["params"]
-                                assert msg["params"]["expires_at"] == 1795000060, msg["params"]
-                                assert msg["params"]["approval_ref"] == "appr-u2-1", msg["params"]
+                                assert (msg["params"]["approval_ref"], msg["params"]["tool_label"],
+                                        msg["params"]["expires_at"]) == state.expected_decide_approval, msg["params"]
                                 review = {
                                     "verb": msg["verb"], "node": msg["target"]["node"],
                                     "selector": msg["target"]["selector"],
@@ -2727,6 +2727,8 @@ def main():
                         "tool_label": "execute", "expires_at": 1795000060,
                     }
                     def update_approval_row(row, seq):
+                        pending = row["attention"]["pending_approval"]
+                        state.expected_decide_approval = (pending.get("approval_ref"), pending["tool_label"], pending["expires_at"])
                         ws_send_text(
                             state.ws_conns[-1],
                             json.dumps({
@@ -2766,11 +2768,11 @@ def main():
                     # One approval sends one prepare and its correlated commit.
                     decide_start = len(state.client_frames)
                     approve = req_row.locator("[data-decide-action='approve']")
+                    retired_control = approve.element_handle()
                     approve.click()
                     expect(req_row.locator("[data-decide-status='admitted']")).to_have_text("Decision recorded", timeout=5000)
                     expect(approve).to_be_disabled()
                     expect(req_row.locator("[data-decide-action='deny']")).to_be_disabled()
-                    ctx.close()
                     decide_frames = [f for f in state.client_frames[decide_start:]
                                      if f["type"] in ("prepare", "commit")]
                     assert [f["type"] for f in decide_frames] == ["prepare", "commit"], decide_frames
@@ -2789,6 +2791,51 @@ def main():
                     assert commit["request_id"] == prepare["request_id"]
                     assert commit["intent"] == "intent_" + prepare["request_id"]
                     assert commit["digest"] == "sha256:" + "b" * 64
+
+                    # A new approval on the same generation does not inherit the settled first request.
+                    next_row = dict(u2_session)
+                    next_row["attention"] = dict(u2_session["attention"])
+                    next_row["attention"]["pending_approval"] = dict(
+                        u2_session["attention"]["pending_approval"], approval_ref="appr-u2-2")
+                    update_approval_row(next_row, 3)
+                    expect(approve).to_be_enabled()
+                    expect(req_row.locator("[data-decide-status]")).to_have_count(0)
+
+                    # A stale control cannot prepare a decision for the newly displayed approval.
+                    stale_frames = retired_control.evaluate("""button => {
+                        const types = [];
+                        const send = WebSocket.prototype.send;
+                        try {
+                            WebSocket.prototype.send = payload => types.push(JSON.parse(payload).type);
+                            button.disabled = false;
+                            button.click();
+                        } finally {
+                            WebSocket.prototype.send = send;
+                        }
+                        return types;
+                    }""")
+                    assert "prepare" not in stale_frames, stale_frames
+                    ws_send_text(state.ws_conns[-1], json.dumps({
+                        "v":1, "type":"receipt", "request_id":prepare["request_id"],
+                        "receipt_id":"replayed-first-approval", "outcome":"admitted", "at":1795000005004,
+                    }))
+                    # The changed label confirms the old receipt has already been processed.
+                    next_row["attention"]["pending_approval"]["tool_label"] = "review"
+                    update_approval_row(next_row, 4)
+                    expect(req_row).to_contain_text("needs approval (review)")
+                    expect(approve).to_be_enabled()
+                    expect(req_row.locator("[data-decide-status]")).to_have_count(0)
+                    next_start = len(state.client_frames)
+                    approve.click()
+                    expect(req_row.locator("[data-decide-status='admitted']")).to_have_text("Decision recorded")
+                    next_frames = [f for f in state.client_frames[next_start:] if f["type"] in ("prepare", "commit")]
+                    assert [f["type"] for f in next_frames] == ["prepare", "commit"], next_frames
+                    next_prepare, next_commit = next_frames
+                    assert next_prepare["target"] == prepare["target"]
+                    assert next_prepare["params"]["approval_ref"] == "appr-u2-2"
+                    assert next_prepare["request_id"] != prepare["request_id"]
+                    assert next_commit["request_id"] == next_prepare["request_id"]
+                    ctx.close()
 
                     # 4. Viewer never gets commands or decide controls.
                     state.scenario = "requests_viewer"
