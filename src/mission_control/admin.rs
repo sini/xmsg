@@ -808,15 +808,16 @@ mod tests {
         };
         let db = directory.path().join("authority.sqlite");
         let before = fs::read(&db).unwrap();
+        let alias_root = state_dir();
+        let parent_alias = alias_root.path().join("parent");
+        std::os::unix::fs::symlink(directory.path().parent().unwrap(), &parent_alias).unwrap();
+        let aliased_directory = parent_alias.join(directory.path().file_name().unwrap());
         for settings in [stale, config.clone()] {
-            let (list, offline) =
-                execute(
-                    directory.path(),
-                    Operation::List {},
-                    || Ok(settings.clone()),
-                )
-                .await
-                .unwrap();
+            let (list, offline) = execute(&aliased_directory, Operation::List {}, || {
+                Ok(settings.clone())
+            })
+            .await
+            .unwrap();
             assert!(offline);
             let Reply::Listed { records } = list else {
                 panic!("expected records")
@@ -827,9 +828,10 @@ mod tests {
                 "offline list changed authority.sqlite"
             );
 
-            let (audit, offline) = execute(directory.path(), Operation::Audit {}, || Ok(settings))
-                .await
-                .unwrap();
+            let (audit, offline) =
+                execute(&aliased_directory, Operation::Audit {}, || Ok(settings))
+                    .await
+                    .unwrap();
             assert!(offline);
             let Reply::Audited { records } = audit else {
                 panic!("expected audit")
@@ -840,6 +842,17 @@ mod tests {
                 "offline audit changed authority.sqlite"
             );
         }
+
+        let real_db = directory.path().join("relocated-authority.sqlite");
+        fs::rename(&db, &real_db).unwrap();
+        std::os::unix::fs::symlink(&real_db, &db).unwrap();
+        for operation in [Operation::List {}, Operation::Audit {}] {
+            assert!(matches!(
+                execute(&aliased_directory, operation, || unreachable!()).await,
+                Err(AdminError::Configuration)
+            ));
+        }
+        assert!(fs::read(real_db).unwrap() == before);
     }
 
     #[tokio::test]

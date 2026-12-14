@@ -623,6 +623,8 @@ pub(super) fn inspect_offline<T>(
     directory: &Path,
     read: impl FnOnce(&Connection) -> Result<T>,
 ) -> Result<T> {
+    // SQLite's no-follow flag rejects symlinks in parent components too.
+    let directory = fs::canonicalize(directory).map_err(|_| AuthorityError::Storage)?;
     let lock = inspect_private_file(&directory.join("authority.lock"))?;
     lock_authority(&lock, libc::LOCK_SH)?;
     let path = directory.join("authority.sqlite");
