@@ -190,6 +190,21 @@ user lingers) so the runtime directory is reset; a pinned start clears the manag
 record in `owner.json`, so an earlier binary refuses a leftover managed directory until the runtime
 directory is recreated cleanly. Never edit `owner.json` by hand.
 
+### Harness revocation rollback gate
+
+Persisted runtime harness revocations live in SQLite (`revoked_harnesses`), which older binaries do
+not read. Before starting an older daemon binary with `--harnesses-file`, carry forward every
+persisted revocation into the older binary's config allowlist deny field (`revoked_harnesses`):
+
+```sh
+python3 scripts/rollback-preflight-harnesses.py \
+  --db /path/to/xmsg.db \
+  --harnesses-file /path/to/harnesses.json
+```
+
+If that export cannot complete or reconcile cleanly, omit `--harnesses-file` when starting the
+older daemon so declared plugin harness registration remains disabled.
+
 ## What clients do
 
 - **Built-in CLI and `xmsg mcp`:** When `XMSG_*_SOCK` pins are set, clients use those exact paths.
