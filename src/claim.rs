@@ -433,14 +433,13 @@ pub fn sync_claims_entries_with_observation(
             e.pid == claim.pid && e.proc_start == claim.proc_start && e.session_id != claim.id
         });
 
-        let should_retire = if !in_proc_uncertain && (!dir_partial || switched_session) {
-            true
-        } else if !in_proc_uncertain
-            && matches!(
-                probe_claude_proc(proc_root, claim.pid, &claim.proc_start),
-                ProcLiveness::Gone
-            )
-        {
+        let should_retire = if !in_proc_uncertain
+            && (!dir_partial
+                || switched_session
+                || matches!(
+                    probe_claude_proc(proc_root, claim.pid, &claim.proc_start),
+                    ProcLiveness::Gone
+                )) {
             true
         } else {
             conn.execute(
