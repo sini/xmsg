@@ -4494,6 +4494,7 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
 
     const SESSION: &str = "33333333-3333-4333-8333-333333333333";
     const SIBLING: &str = "44444444-4444-4444-8444-444444444444";
+    const HISTORY: &str = "55555555-5555-4555-8555-555555555555";
     let source = crate::observe_collector_net::tests::Fixture::new().await;
     let client =
         Arc::new(crate::observe_collector_net::Client::new(&source.load().unwrap()).unwrap());
@@ -4610,6 +4611,29 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
         &metadata_reviewer.record,
         &node
     ));
+    let requests = source.requests.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        matches!(
+            capture(
+                &issuer,
+                &hub,
+                &metadata_reviewer.record,
+                lease,
+                node.clone(),
+                SESSION.to_owned(),
+                None,
+                true,
+                None
+            )
+            .await,
+            Err(request::Code::Forbidden)
+        ),
+        "a registered row cannot grant transcript access"
+    );
+    assert_eq!(
+        source.requests.load(std::sync::atomic::Ordering::SeqCst),
+        requests
+    );
     let older = mint();
     install(&"a".repeat(32), true);
     assert!(
@@ -4642,6 +4666,10 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
     let mut other = endpoints[0].clone();
     other.id = format!("{SIBLING}@{node}");
     endpoints.push(other);
+    let mut historical = endpoints[0].clone();
+    historical.id = format!("{HISTORY}@{node}");
+    historical.state = RegistrationState::Seen;
+    endpoints.push(historical);
     hub.accept_poll(with_sibling, Some(now), false, now)
         .unwrap();
     let url = format!(
@@ -4722,6 +4750,27 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
     .unwrap();
     assert_eq!(body_denied["code"], "forbidden", "{body_denied}");
     socket.close(None).await.unwrap();
+
+    let before_history = source.requests.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        capture(
+            &issuer,
+            &hub,
+            &owner.record,
+            lease,
+            node.clone(),
+            HISTORY.to_owned(),
+            None,
+            true,
+            None
+        )
+        .await,
+        Err(request::Code::NotFoundOrDenied)
+    ));
+    assert_eq!(
+        source.requests.load(std::sync::atomic::Ordering::SeqCst),
+        before_history
+    );
 
     let read = |session: &str, cursor: Option<String>| {
         capture(
