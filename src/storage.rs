@@ -4547,6 +4547,11 @@ mod queue_tests {
         // Claim sweep for pi parent with child message + mid-move failure/retry
         mark_live(&c, "pi-parent", "pi", now).unwrap();
         c.execute(
+            "UPDATE instance_seen SET reclaim_hash = 'hash' WHERE id = 'pi-parent'",
+            [],
+        )
+        .unwrap();
+        c.execute(
             "INSERT INTO subagents (parent, agent_id, name, bound_at, last_active) VALUES ('pi-parent', 'sub1', 'sub1', ?1, ?1)",
             [now],
         )
