@@ -1,3 +1,4 @@
+import { reconnectDelay, watchControlSocket } from "./socket-retry.ts";
 import { harnessRowTop, prependHarnessPage, retryableHarnessPageError } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
@@ -5,7 +6,7 @@ import { approvalDecisionKey, choiceAnswers, choiceKey, choiceSubmitReady, execu
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import type { LegacyTextTarget } from "./projection.ts";
 import { TextReadRetry } from "./text-read.ts";
-import { bodyTextKey, CLIENT_DEFAULTS, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "./projection.ts";
+import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
 import type { ExecutorSessionRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
@@ -20,8 +21,6 @@ const TEXT_BACKOFF_MS = 15_000;
 /** A text_batch names at most one page of rows, and stays well inside the 16 KiB client frame. */
 const TEXT_BATCH_ROWS = 100;
 const TEXT_BATCH_BYTES = 12 * 1024;
-const RECONNECT_BASE_MS = CLIENT_DEFAULTS.reconnect_base_ms;
-const RECONNECT_CAP_MS = CLIENT_DEFAULTS.reconnect_cap_ms;
 
 /** `#live/<node>/<session_id>/<generation>` */
 const REQUEST_OUTCOME_BUDGET_MS = 120_000;
@@ -1437,6 +1436,7 @@ class MissionControlClient {
     this.store.noteDialAttempt(Date.now());
     const ws = new WebSocket(url, "xmsg.mission-control.v1");
     this.ws = ws;
+    const progress = watchControlSocket(ws);
     this.pane = null;
     this.paneNodes.clear();
     this.paneInFlight = null;
@@ -1509,6 +1509,7 @@ class MissionControlClient {
         const msg = decodeServerMessage(
           ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
         );
+        progress(this.store.tickIntervalMs);
         if (this.authorityDropped(msg)) {
           this.dropGrantScoped();
           if (msg.type === "hello") {
@@ -1697,6 +1698,7 @@ class MissionControlClient {
           this.clearRequestControls();
         }
         if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") {
+          progress(this.store.tickIntervalMs, true);
           this.backoffAttempt = 0;
           this.readmit4401Active = false;
           this.readmit4403Active = false;
@@ -1705,6 +1707,7 @@ class MissionControlClient {
         }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.applyPendingRoute();
+          progress(this.store.tickIntervalMs, true);
           this.backoffAttempt = 0;
           this.reconcileSends();
           this.reconcileRequestControls();
@@ -1789,7 +1792,7 @@ class MissionControlClient {
 
   private async handleFailedUpgrade(): Promise<void> {
     try {
-      const res = await fetch("/v1/mission-control/snapshot/attention", { redirect: "manual" });
+      const res = await fetch("/v1/mission-control/snapshot/attention", { redirect: "manual", signal: AbortSignal.timeout(5_000) });
       if (res.type === "opaqueredirect" || res.status === 401 || res.status === 403) {
         this.stopForReauth();
         return;
@@ -1798,7 +1801,7 @@ class MissionControlClient {
     } catch {
       // Network error -> backoff.
     }
-    this.scheduleBackoff(0);
+    this.scheduleBackoff();
   }
 
   private handleOpenClose(code: number): void {
@@ -1841,13 +1844,7 @@ class MissionControlClient {
       this.connect();
       return;
     }
-    if (code === 1000) {
-      this.store.reconnecting = false;
-      this.renderNow();
-      return;
-    }
-    const extraJitter = code === 1001 ? Math.floor(Math.random() * 2000) : 0;
-    this.scheduleBackoff(extraJitter);
+    this.scheduleBackoff();
   }
 
   private stopForReauth(): void {
@@ -1864,11 +1861,9 @@ class MissionControlClient {
     this.renderNow();
   }
 
-  private scheduleBackoff(extraMs: number): void {
+  private scheduleBackoff(): void {
     this.store.reconnecting = true;
-    const cap = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * Math.pow(2, this.backoffAttempt));
-    const delay = Math.floor(Math.random() * cap) + extraMs;
-    this.backoffAttempt++;
+    const delay = reconnectDelay(this.backoffAttempt++);
     this.renderNow();
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;

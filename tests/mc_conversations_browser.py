@@ -130,6 +130,7 @@ def version_replies(mid):
 
 class Fixture:
     def __init__(self, assets: Path):
+        self.tick_interval_ms = 15000
         self.assets = assets
         self.js = next(p.name for p in assets.iterdir() if p.name.endswith(".js"))
         self.css = next(p.name for p in assets.iterdir() if p.name.endswith(".css"))
@@ -266,7 +267,7 @@ class Fixture:
                 "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser"},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
-                           "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": 15000}}))
+                           "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": self.tick_interval_ms}}))
         elif t == "history":
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000, "truncated": False,
@@ -742,6 +743,7 @@ def cell_request_lookup_budget(browser, origin, fx):
     EXECUTOR["commands"], EXECUTOR["sessions"] = ["choose", "decide"], [approval, choice]
     fx.hold_request_commit = True
     fx.requests_stay_pending = True
+    fx.tick_interval_ms = 60_000
     context, page = open_page(browser, origin, fx)
     try:
         page.get_by_role("button", name="Requests", exact=True).click()
@@ -797,6 +799,7 @@ def cell_request_lookup_budget(browser, origin, fx):
         EXECUTOR["commands"], EXECUTOR["sessions"] = saved
         fx.hold_request_commit = False
         fx.requests_stay_pending = False
+        fx.tick_interval_ms = 15_000
         fx.held_requests.clear()
         fx.committed_requests.clear()
         fx.looked_up_requests.clear()
@@ -1357,6 +1360,42 @@ def cell_text_rate_limited(browser, origin, fx):
         expect(send.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=20000)
     finally:
         fx.reset_text()
+        context.close()
+
+
+def cell_control_recovery(browser, origin, fx, mode):
+    context = browser.new_context()
+    page = context.new_page()
+    page.clock.install()
+    try:
+        with page.expect_websocket() as opened:
+            page.goto(f"{origin}/#/conversations/thread/t%3At-docs", wait_until="domcontentloaded")
+        expect(page.locator(".mc-bubble").first).to_be_attached()
+        conn = fx.conns[-1]
+        before = len(fx.conns)
+        frame_start = len(fx.frames)
+        if mode == "clean":
+            ws_send_close(conn, 1000, "idle")
+        elif mode == "drop":
+            conn.shutdown(2)
+        elif mode == "quiet":
+            for i in range(4):
+                page.clock.fast_forward(15_000)
+                with opened.value.expect_event("framereceived", predicate=lambda data: '"tick"' in data):
+                    ws_send_text(conn, json.dumps({"v": 1, "type": "tick", "server_at": NOW_MS + i * 15_000}))
+            assert len(fx.conns) == before
+            assert not opened.value.is_closed()
+            return
+        elif mode == "silent":
+            page.clock.fast_forward(46_000)
+        with page.expect_websocket(timeout=7000):
+            page.clock.run_for(2_000)
+        expect(page.locator(".mc-bubble").first).to_be_attached()
+        assert len(fx.conns) == before + 1
+        fleet = next(frame for frame in fx.frames[frame_start:]
+                     if frame["type"] == "subscribe" and frame["scope"]["kind"] == "fleet")
+        assert fleet.get("cursor") == "fleet_c1", fleet
+    finally:
         context.close()
 
 
@@ -1948,6 +1987,10 @@ CELLS = [
     ("restart: offered only after an interrupt, labelled a restart, prepared without a commit", cell_restart),
     ("reconnect: a submitted decision looks up its original request", cell_decision_reconnect),
     ("reconnect: pending answers and decisions stop auto-checking at the original deadline", cell_request_lookup_budget),
+    ("control recovery clean", lambda b, o, f: cell_control_recovery(b, o, f, "clean")),
+    ("control recovery drop", lambda b, o, f: cell_control_recovery(b, o, f, "drop")),
+    ("control recovery silent", lambda b, o, f: cell_control_recovery(b, o, f, "silent")),
+    ("control recovery quiet", lambda b, o, f: cell_control_recovery(b, o, f, "quiet")),
     ("reconnect: an interrupted text read restarts after admission", cell_text_reconnect),
     ("choose: Requests renders the read form, waits for required picks and the confirm click", cell_choose),
     ("reduced motion disables animation", cell_motion),
@@ -1996,6 +2039,10 @@ REPO = Path(__file__).resolve().parent.parent
 
 # (mutant, cell it must fail, file relative to web/mc-roster/src, exact text, replacement)
 MUTANTS = [
+    ("control-terminal-clean-close", "control recovery clean", "main.ts",
+     "    this.scheduleBackoff();\n  }\n\n  private stopForReauth", "    if (code !== 1000) this.scheduleBackoff();\n  }\n\n  private stopForReauth"),
+    ("control-no-liveness", "control recovery silent", "socket-retry.ts",
+     'socket.close(4000, "heartbeat timeout")', 'void socket'),
     ("reconnect-extends-receipt-budget", "reconnect: pending answers and decisions stop auto-checking at the original deadline", "main.ts",
      "const REQUEST_OUTCOME_BUDGET_MS = 120_000;", "const REQUEST_OUTCOME_BUDGET_MS = 3_600_000;"),
     ("reconnect-reuses-old-receipts", "reconnect: a submitted decision looks up its original request", "main.ts",

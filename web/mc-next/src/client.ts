@@ -1,3 +1,4 @@
+import { reconnectDelay, watchControlSocket } from "../../mc-roster/src/socket-retry.ts";
 import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/src/harness-pages.ts";
 /**
  * The preview client's connection: the existing Mission Control WebSocket protocol, decoded by the
@@ -546,8 +547,7 @@ export class Client {
 
   private reconnectSoon(): void {
     this.store.reconnecting = true;
-    const cap = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** this.attempt++);
-    this.timer = window.setTimeout(() => { this.timer = null; this.connect(); }, Math.floor(cap / 2 + Math.random() * cap / 2));
+    this.timer = window.setTimeout(() => { this.timer = null; this.connect(); }, reconnectDelay(this.attempt++));
   }
 
   private async confirmUpgradeFailure(): Promise<void> {
@@ -657,6 +657,7 @@ export class Client {
     const ws = new WebSocket(`${proto}//${window.location.host}/v1/mission-control/session`, "xmsg.mission-control.v1");
     this.ws = ws;
     this.store.noteDialAttempt(Date.now());
+    const progress = watchControlSocket(ws);
 
     ws.addEventListener("open", () => {
       if (this.ws !== ws) return;
@@ -683,6 +684,7 @@ export class Client {
       }
       try {
         const msg = decodeServerMessage(ev.data, this.store.maxServerMessageBytes, !this.viewer && this.has("commands"));
+        progress(this.store.tickIntervalMs);
         // Authority first: a lost grant answering an in-flight read is not a row error.
         if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
           if (msg.code === "lease_expired" && this.admitted) {
@@ -788,6 +790,7 @@ export class Client {
           } else {
             this.confirmedReadScope = undefined;
           }
+          progress(this.store.tickIntervalMs, true);
           this.attempt = 0;
           this.readmitting = false;
           this.authorityLost = null;
@@ -835,7 +838,7 @@ export class Client {
           this.stopped = "auth";
           this.store.reconnecting = false;
         }
-      } else if (ev.code !== 1000) {
+      } else {
         if (hadAdmission) this.reconnectSoon();
         else {
           this.store.reconnecting = true;
