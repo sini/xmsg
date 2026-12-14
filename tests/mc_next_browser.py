@@ -2648,24 +2648,60 @@ def cell_send_golden(run):
     assert send_presentation(msg) == g, (send_presentation(msg), g)
 
 
+def cell_message_links(run):
+    url = "https://example.test/path?q=one"
+    message = (f"See {url}. https://user@example.test/ https://:fixture@example.test/"
+               " javascript:alert(1) data:text/plain,(https://inert.test) <img src=x onerror=alert(1)>")
+    mid = f"m-{PAIRS - 1}"
+    original, BODIES[mid] = BODIES[mid], message
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        context.route(url, lambda route: route.fulfill(body="Synthetic link target"))
+        body = page.locator(f"[data-text='msg:{mid}:']")
+        expect(body).to_have_text(message)
+        expect(body.locator("img")).to_have_count(0)
+        expect(body.locator("a")).to_have_count(1)
+        link = body.get_by_role("link", name=url)
+        expect(link).to_have_attribute("href", url)
+        expect(link).to_have_attribute("target", "_blank")
+        expect(link).to_have_attribute("rel", "noopener noreferrer")
+        with page.expect_popup() as popup:
+            link.click()
+        expect(popup.value.get_by_text("Synthetic link target")).to_be_visible()
+        assert popup.value.evaluate("window.opener === null")
+    finally:
+        context.close()
+        BODIES[mid] = original
+
+
 def cell_send_receipt(run):
     """Send through the existing path: prepare, commit, and only the receipt settles it, naming the message.
-    The draft clears on that receipt and not before. Enter adds a newline, as in the current client."""
+    Shift+Enter inserts a newline, and Enter sends only outside composition."""
     run.fx.send_mode = "hold"
     context, page = open_lead(run)
     try:
         draft = page.locator("[data-draft]")
         type_draft(page, "Synthetic send: rerun module 11")
-        page.keyboard.press("Enter")
+        page.keyboard.press("Shift+Enter")
         page.keyboard.type("and report the closure size.", delay=5)
         text = "Synthetic send: rerun module 11\nand report the closure size."
+        for shortcut in ({"isComposing": True}, {"keyCode": 229}, {"ctrlKey": True},
+                         {"altKey": True}, {"metaKey": True}):
+            allowed = draft.evaluate("""(input, init) => {
+                const event = new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true, ...init});
+                if (init.keyCode) Object.defineProperty(event, 'keyCode', {value: init.keyCode});
+                return input.dispatchEvent(event);
+            }""", shortcut)
+            assert allowed, f"Composer intercepted {shortcut}"
+        draft.dispatch_event("keydown", {"key": "Enter", "repeat": True, "bubbles": True})
         page.wait_for_timeout(300)
-        assert not frames_of(run.fx, "prepare"), "Enter sent the draft"
+        assert not frames_of(run.fx, "prepare"), "newline, IME Enter, or a shortcut sent the draft"
         expect(draft).to_have_value(text)
-        page.locator("[data-send]").click()
+        page.keyboard.press("Enter")
         expect(send_state(page)).to_have_attribute("data-send-state", "committing", timeout=5000)
         expect(send_state(page)).to_contain_text("Not settled")
         expect(page.locator("[data-send]")).to_be_disabled()
+        page.keyboard.press("Enter")
         expect(draft).to_have_value(text)
         pr = frames_of(run.fx, "prepare")
         assert len(pr) == 1 and pr[0]["verb"] == "send" and pr[0]["target"] == {
@@ -4037,6 +4073,7 @@ CELLS = {
     "flag-revoke": cell_flag_revoke,
     "send-golden": cell_send_golden,
     "send-receipt": cell_send_receipt,
+    "message-links": cell_message_links,
     "send-refused": cell_send_refused,
     "send-refused-keeps-draft": cell_send_refused_keeps_draft,
     "send-drop-unknown": cell_send_drop_unknown,

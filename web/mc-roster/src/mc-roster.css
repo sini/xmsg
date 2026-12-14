@@ -629,6 +629,7 @@ main:has(.mc-convo) .mc-views { margin-bottom: 0.6rem; }
   color: var(--lane-text);
 }
 .mc-body { margin: 0; color: var(--sl-color-white); overflow-wrap: anywhere; white-space: pre-wrap; }
+.mc-body a { color: inherit; text-decoration: underline; }
 .mc-body-meta { color: var(--sl-color-gray-3); font-style: italic; }
 .mc-bubble-foot { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; font-size: 0.8rem; }
 .mc-delivery {

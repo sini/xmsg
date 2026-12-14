@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { sourceForSinkCheck } from "./sink-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../..");
@@ -31,7 +32,7 @@ function checkBannedSinks() {
   for (const name of fs.readdirSync(srcDir)) {
     if (!name.endsWith(".ts")) continue;
     const full = path.join(srcDir, name);
-    const content = fs.readFileSync(full, "utf8");
+    const content = sourceForSinkCheck(name, fs.readFileSync(full, "utf8"));
     for (const pat of BANNED_SINK_PATTERNS) {
       if (pat.test(content)) {
         throw new Error(`Banned DOM/script sink ${pat} found in ${full}`);

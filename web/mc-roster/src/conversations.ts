@@ -3,6 +3,7 @@
  * and a detail pane that always belongs to that selection. It reads the same projection as the
  * other views; it adds no data and no permission.
  */
+import { appendMessageText, submitComposerOnEnter } from "./chat-text.ts";
 import { bodyTextKey, exactReplyKey, formatAgeMs, resolveAddressName, selectReceiptBody, transcriptKey } from "./projection.ts";
 import type { ChannelMessageRow, RosterStore } from "./projection.ts";
 import type { EndpointEntry, RecipientReceipt } from "./protocol.ts";
@@ -416,6 +417,7 @@ export class ConversationsView {
       this.drafts.set(key, input.value);
       send.disabled = blocked();
     });
+    input.addEventListener("keydown", (event) => submitComposerOnEnter(event, send));
     form.addEventListener("submit", (event) => {
       event.preventDefault();
       const text = input.value.trim();
@@ -689,7 +691,11 @@ export class ConversationsView {
     li.dataset.textState = texts.length ? "text" : st?.loading ? "loading" : st ? "failed" : "waiting";
     if (texts.length) {
       if (receipt) li.appendChild(el("span", "mc-muted", "Recipient copy"));
-      for (const t of texts) li.appendChild(el("p", "mc-body", t.text + (t.truncated ? " (truncated)" : "")));
+      for (const t of texts) {
+        const body = el("p", "mc-body");
+        appendMessageText(body, t.text + (t.truncated ? " (truncated)" : ""));
+        li.appendChild(body);
+      }
       return;
     }
     const nv = store.nodes.get(node);
