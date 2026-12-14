@@ -74,6 +74,24 @@ def ws_send_close(sock, code: int, reason: str = ""):
         pass
 
 
+def graph_history_page(request):
+    start = int(request.get("before", "0"))
+    end = min(start + 200, 2001)
+    return {
+        "v": 1, "type": "history_page", "re": request["id"],
+        **({"before": str(end)} if end < 2001 else {}),
+        "truncated": end < 2001,
+        "items": [{
+            "kind": "exchange", "node": "laptop-a",
+            "event": {
+                "sequence": i, "observed_at": 1795000000, "persisted_at": 1795000000,
+                "kind": "message_recorded", "from": "agent-0@laptop-a",
+                "to": "agent-1@laptop-a", "message_id": f"big-{i}", "available": "not_recorded",
+            },
+        } for i in range(start, end)],
+    }
+
+
 class FixtureState:
     def __init__(self, assets_dir: Path, js_name: str, css_name: str):
         self.assets_dir = assets_dir
@@ -517,7 +535,7 @@ def make_handler(state: FixtureState):
                 self.wfile.write(body)
 
         def _serve_ws(self, conn):
-            conn.settimeout(10.0)
+            conn.settimeout(60.0 if state.scenario == "graph-big" else 10.0)
             try:
                 while True:
                     op, data = ws_recv_frame(conn)
@@ -670,22 +688,7 @@ def make_handler(state: FixtureState):
                                     state.ws_cond.notify_all()
                                 continue
                             if state.scenario == "graph-big":
-                                start = int(before) if before is not None else 0
-                                end = min(start + 200, 2001)
-                                ws_send_text(conn, json.dumps({
-                                    "v": 1, "type": "history_page", "re": msg["id"],
-                                    **({"before": str(end)} if end < 2001 else {}),
-                                    "truncated": end < 2001,
-                                    "items": [{
-                                        "kind": "exchange", "node": "laptop-a",
-                                        "event": {
-                                            "sequence": i, "observed_at": 1795000000, "persisted_at": 1795000000,
-                                            "kind": "message_recorded", "from": "agent-0@laptop-a",
-                                            "to": "agent-1@laptop-a", "message_id": f"big-{i}",
-                                            "available": "not_recorded",
-                                        },
-                                    } for i in range(start, end)],
-                                }))
+                                ws_send_text(conn, json.dumps(graph_history_page(msg)))
                             elif before is None:
                                 ws_send_text(conn, json.dumps({
                                     "v": 1, "type": "history_page", "re": msg["id"],
@@ -2729,8 +2732,15 @@ def main():
                     expect(retry).to_be_enabled()
                     expect(rows).to_have_count(2000)
                     assert abs(anchor.evaluate(measure) - anchor_top) <= 2
-                    state.hold_latest_history = False
+                    state.held_latest_history = None
                     retry.evaluate("button => button.click()")
+                    with state.ws_cond:
+                        assert state.ws_cond.wait_for(lambda: state.held_latest_history is not None, timeout=5)
+                    retry_conn, retry_request = state.held_latest_history
+                    assert retry_conn is conn, "fixture reconnected during latest-page retry"
+                    assert retry_request["id"] != held["id"] and "before" not in retry_request
+                    state.hold_latest_history = False
+                    ws_send_text(conn, json.dumps(graph_history_page(retry_request)))
                     expect(rows).to_have_count(200)
                     expect(anchor).to_have_count(0)
                     expect(retry).to_have_count(0)
