@@ -851,7 +851,17 @@ fn primary_mutex_contention_preserves_database_inventory() {
         [ID],
     )
     .unwrap();
-    let (records, _) = crate::observe_snapshot::collect(state);
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let scanner_state = state.clone();
+    let scanner = std::thread::spawn(move || {
+        let result = crate::observe_snapshot::collect(&scanner_state);
+        let _ = send.send(result);
+    });
+    let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+    drop(held);
+    scanner.join().unwrap();
+    let (records, partial) = result.expect("exporter blocked on the primary mutex");
+    assert!(partial);
     assert!(
         records.iter().any(|record| record.id == ID),
         "primary mutex contention dropped the database inventory"
