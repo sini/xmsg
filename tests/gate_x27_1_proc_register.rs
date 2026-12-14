@@ -204,9 +204,24 @@ fn serve_fifo(
 }
 
 fn run_hook(bin: &str, sock_path: &Path, conv_id: &str) -> (i32, Value) {
-    let mut child = spawn::command(bin)
-        .env_remove("ANTIGRAVITY_LS_ADDRESS")
-        .env_remove("ANTIGRAVITY_CSRF_TOKEN")
+    run_hook_with_managed(bin, sock_path, conv_id, false)
+}
+
+fn run_hook_with_managed(
+    bin: &str,
+    sock_path: &Path,
+    conv_id: &str,
+    managed: bool,
+) -> (i32, Value) {
+    let mut cmd = spawn::command(bin);
+    cmd.env_remove("ANTIGRAVITY_LS_ADDRESS")
+        .env_remove("ANTIGRAVITY_CSRF_TOKEN");
+    if managed {
+        cmd.env("XMSG_EXECUTOR_LAUNCH", "test-launch-nonce");
+    } else {
+        cmd.env_remove("XMSG_EXECUTOR_LAUNCH");
+    }
+    let mut child = cmd
         .args([
             "register",
             "agy",
@@ -900,6 +915,66 @@ async fn oracle_8_delayed_second_turn_watcher_success() {
     let (code3, out3) = run_hook(bin, &sock, c);
     assert_eq!(code3, 0);
     assert_eq!(out3, serde_json::json!({}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_9_managed_vs_manual_hook_json_on_timeout_and_not_ready() {
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+    let t = Tree::new();
+    let watched_conv = "0199cecf-0009-7000-8000-000000000009";
+    t.agy(watched_conv, 9000, &t.trusted_exe);
+    t.hold(watched_conv, 9000);
+    t.children(9000, 9000, &[]);
+
+    let (_dir, sock) =
+        start_server_with_timeout(t.config(), new_agy_store(), Duration::from_millis(120)).await;
+
+    // 1. Managed + not_ready (no presence lock): typed startup failure, no `register agy` text.
+    let unwatched_conv = "0199cecf-0010-7000-8000-000000000010";
+    let (code_m_nr, out_m_nr) = run_hook_with_managed(bin, &sock, unwatched_conv, true);
+    assert_eq!(code_m_nr, 0);
+    let msg_m_nr = out_m_nr["injectSteps"][0]["ephemeralMessage"]
+        .as_str()
+        .expect("managed not_ready must emit ephemeralMessage");
+    assert!(
+        msg_m_nr.contains("startup_failure") && msg_m_nr.contains("watcher_not_ready"),
+        "expected typed startup_failure(watcher_not_ready), got: {msg_m_nr}"
+    );
+    assert!(
+        !msg_m_nr.contains("register agy"),
+        "managed not_ready must not emit shell `register agy` instruction: {msg_m_nr}"
+    );
+
+    // 2. Managed + timeout: arm on turn 1 ({}), expire deadline, then assert typed startup failure with no `register agy`.
+    let (code_m_1, out_m_1) = run_hook_with_managed(bin, &sock, watched_conv, true);
+    assert_eq!(code_m_1, 0);
+    assert_eq!(out_m_1, serde_json::json!({}));
+    tokio::time::sleep(Duration::from_millis(180)).await;
+
+    let (code_m_to, out_m_to) = run_hook_with_managed(bin, &sock, watched_conv, true);
+    assert_eq!(code_m_to, 0);
+    let msg_m_to = out_m_to["injectSteps"][0]["ephemeralMessage"]
+        .as_str()
+        .expect("managed timeout must emit ephemeralMessage");
+    assert!(
+        msg_m_to.contains("startup_failure") && msg_m_to.contains("watcher_timeout"),
+        "expected typed startup_failure(watcher_timeout), got: {msg_m_to}"
+    );
+    assert!(
+        !msg_m_to.contains("register agy"),
+        "managed timeout must not emit shell `register agy` instruction: {msg_m_to}"
+    );
+
+    // 3. Manual/legacy + timeout: shell fallback (`register agy`) is still present.
+    let (code_u_to, out_u_to) = run_hook_with_managed(bin, &sock, watched_conv, false);
+    assert_eq!(code_u_to, 0);
+    let msg_u_to = out_u_to["injectSteps"][0]["ephemeralMessage"]
+        .as_str()
+        .expect("manual timeout must emit ephemeralMessage");
+    assert!(
+        msg_u_to.contains("watcher_timeout:") && msg_u_to.contains("register agy"),
+        "manual timeout must preserve typed watcher_timeout + shell `register agy` fallback: {msg_u_to}"
+    );
 }
 
 // ---------------------------------------------------------------------------

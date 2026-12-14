@@ -1799,6 +1799,7 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
     if check.has_credentials || check.stand_down {
         println!("{{}}");
     } else {
+        let is_managed = std::env::var_os("XMSG_EXECUTOR_LAUNCH").is_some_and(|v| !v.is_empty());
         let typed_detail = match check.refusal_detail.as_deref() {
             Some(detail) => Some(detail),
             None => match check.watcher_state.as_deref() {
@@ -1814,7 +1815,21 @@ fn run_hook_agy(args: RegisterAgyArgs) -> Result<(), Box<dyn std::error::Error>>
         if let Some(detail) = typed_detail {
             eprintln!("xmsg register agy notice: {detail}");
         }
-        let ephemeral = agy_registration_ephemeral(&args, typed_detail);
+        let ephemeral = if is_managed && check.refusal_detail.is_none() {
+            match check.watcher_state.as_deref() {
+                Some("timeout") => {
+                    "xmsg startup_failure (watcher_timeout): agy proc watcher deadline expired without session credentials; unattended session cannot proceed."
+                        .to_string()
+                }
+                Some("not_ready") => {
+                    "xmsg startup_failure (watcher_not_ready): agy proc watcher is not active for this session; unattended session cannot proceed."
+                        .to_string()
+                }
+                _ => agy_registration_ephemeral(&args, typed_detail),
+            }
+        } else {
+            agy_registration_ephemeral(&args, typed_detail)
+        };
         let resp = serde_json::json!({
             "injectSteps": [
                 {
