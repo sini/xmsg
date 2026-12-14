@@ -185,11 +185,13 @@ export interface RenderCallbacks {
   ) => void;
   /** Requests answers to typed choices, by `choiceKey`. */
   choices?: ReadonlyMap<string, ChoiceUi>;
+  onCheckDecision?: (requestId: string) => void;
   onChoice?: {
     open: (node: string, row: ExecutorSessionRow) => void;
     pick: (key: string, select: string, value: string, on: boolean) => void;
     submit: (key: string) => void;
     confirm: (key: string) => void;
+    check: (key: string) => void;
     dismiss: (key: string) => void;
   };
   onLoadHistory?: () => void;
@@ -1438,6 +1440,8 @@ export class RosterRenderer {
             const busy =
               decState?.state === "preparing" ||
               decState?.state === "committing" ||
+              decState?.state === "checking" ||
+              decState?.state === "effect_unknown" ||
               decState?.state === "admitted";
             const approveBtn = el("button", "mc-btn mc-btn-small", "Approve");
             approveBtn.type = "button";
@@ -1461,10 +1465,19 @@ export class RosterRenderer {
               let label = "";
               if (decState.state === "preparing" || decState.state === "committing") {
                 label = "Submitting...";
+              } else if (decState.state === "checking") {
+                label = decState.code === "pending" ? "Decision pending" : "Checking previous decision…";
               } else if (decState.state === "admitted") {
                 label = "Decision recorded";
               } else if (decState.state === "effect_unknown") {
                 label = "Decision outcome unknown";
+                if (cb.onCheckDecision) {
+                  const check = el("button", "mc-btn mc-btn-small", "Check status");
+                  check.type = "button";
+                  check.disabled = !store.wsOpen || !store.subs.get("fleet")?.synced;
+                  check.addEventListener("click", () => cb.onCheckDecision?.(decState.requestId));
+                  row.appendChild(check);
+                }
               } else {
                 switch (decState.code) {
                   case "expired":
@@ -1612,6 +1625,12 @@ export class RosterRenderer {
         button("Cancel", "dismiss", false, () => choose.dismiss(key));
       } else if (ui.stage === "preparing" || ui.stage === "committing") {
         status("Submitting…");
+      } else if (ui.stage === "checking") {
+        status(ui.pending ? "Answer pending" : "Checking previous answer…");
+      } else if (ui.stage === "unknown") {
+        status("Answer outcome unknown. Check the session.");
+        if (cb.onChoice) button("Check status", "check", !store.wsOpen || !store.subs.get("fleet")?.synced,
+          () => cb.onChoice?.check(key));
       } else if (ui.stage === "review" && cb.onChoice) {
         const choose = cb.onChoice;
         const review = el("ul", "mc-choice-review");
