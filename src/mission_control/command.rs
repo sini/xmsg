@@ -423,6 +423,11 @@ impl Commands {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_leaf_send_for_test(&mut self, config: plane_a::LeafSendConfig) {
+        self.send = Some(plane_a::SendConfig::Leaf(config));
+    }
+
     /// The collector's current node records, the one source a plane-A send binds against.
     pub(super) fn set_send_view(&self, hub: Arc<super::upstream::ReadHub>) {
         let _ = self.send_view.set(hub);
@@ -1174,6 +1179,11 @@ enum HeldDecision {
 }
 
 impl Issuer {
+    #[cfg(test)]
+    pub(crate) fn set_leaf_send_for_test(&mut self, config: plane_a::LeafSendConfig) {
+        self.commands.set_leaf_send_for_test(config);
+    }
+
     pub(super) fn command_entitled(
         &self,
         state: &State,

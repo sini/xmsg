@@ -31,11 +31,19 @@ const CACHE_TTL: Duration = Duration::from_secs(30);
 const CACHE_ENTRIES: usize = 4096;
 
 /// A frame for the WebSocket loop to send: the node it discloses (checked against the mask at
-/// handoff), or `None` for the closing `text_batch_done`.
+/// handoff), or `None` for the closing `text_batch_done`, plus any internal local-leaf target
+/// binding for the final writer fence.
 pub(super) type Frame = (
     Option<String>,
     Value,
     Option<crate::recipient_body::Receipt>,
+    Option<super::upstream::LocalTargetBinding>,
+);
+
+type BatchAnswer = (
+    TextItem,
+    Outcome,
+    Option<super::upstream::LocalTargetBinding>,
 );
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -182,7 +190,7 @@ async fn emit(
     record: &Record,
     id: u32,
     node: Option<&str>,
-    answers: Vec<(TextItem, Outcome)>,
+    answers: Vec<BatchAnswer>,
     out: &mpsc::Sender<Frame>,
 ) -> Result<(), ()> {
     if answers.is_empty() {
@@ -190,7 +198,7 @@ async fn emit(
     }
     let rows: Vec<_> = answers
         .iter()
-        .map(|(item, outcome)| TextAudit {
+        .map(|(item, outcome, _)| TextAudit {
             body: item.seq.is_none(),
             recipient_copy: item.receipt.is_some(),
             node: &item.node,
@@ -202,15 +210,20 @@ async fn emit(
         })
         .collect();
     let audited = issuer.authority.audit_text_fetches(record, &rows).is_ok();
-    for (item, outcome) in &answers {
-        let outcome = match outcome {
-            Ok(_) if !audited => Err(Code::Internal),
-            other => other.clone(),
+    for (item, outcome, binding) in &answers {
+        let (outcome, binding) = match outcome {
+            Ok(_) if !audited => (Err(Code::Internal), None),
+            other => (other.clone(), binding.clone()),
         };
         let node = node.map(str::to_owned).or_else(|| Some(item.node.clone()));
-        out.send((node, frame(id, item, &outcome), item.receipt.clone()))
-            .await
-            .map_err(|_| ())?;
+        out.send((
+            node,
+            frame(id, item, &outcome),
+            item.receipt.clone(),
+            binding,
+        ))
+        .await
+        .map_err(|_| ())?;
     }
     Ok(())
 }
@@ -221,7 +234,7 @@ async fn read_origin(
     node: String,
     items: Vec<TextItem>,
     deadline: tokio::time::Instant,
-) -> (String, Vec<(TextItem, Outcome)>) {
+) -> (String, Vec<BatchAnswer>) {
     let queries: Vec<TextQuery> = items
         .iter()
         .map(|item| TextQuery {
@@ -258,7 +271,7 @@ async fn read_origin(
                     TextStatus::CaptureDisabled => Err(Code::CaptureDisabled),
                     TextStatus::Unavailable => Err(Code::Unavailable),
                 };
-                (item, outcome)
+                (item, outcome, None)
             })
             .collect(),
         Err(error) => {
@@ -267,7 +280,10 @@ async fn read_origin(
             } else {
                 super::upstream::fetch_code(error)
             };
-            items.into_iter().map(|item| (item, Err(code))).collect()
+            items
+                .into_iter()
+                .map(|item| (item, Err(code), None))
+                .collect()
         }
     };
     (node, answers)
@@ -357,18 +373,18 @@ pub(super) async fn run(
             record.class != Class::Viewer && record.grants.allows_transcript_node(&item.node)
         };
         if !allowed {
-            now.push((item, Err(Code::Forbidden)));
+            now.push((item, Err(Code::Forbidden), None));
         } else if masked(&item.node)
             || (!is_local_body
                 && item.receipt.as_ref().is_some_and(|receipt| {
                     mask.is_err() || !recipient_current(&hub, &item.node, &item.message_id, receipt)
                 }))
         {
-            now.push((item, Err(Code::NotFoundOrDenied)));
+            now.push((item, Err(Code::NotFoundOrDenied), None));
         } else if is_local_body {
             local_misses.push(item);
         } else if let Some(text) = epoch.and_then(|epoch| hub.text_cache.get(&key(&item, epoch))) {
-            now.push((item, Ok(text)));
+            now.push((item, Ok(text), None));
         } else {
             misses.push(item);
         }
@@ -380,20 +396,23 @@ pub(super) async fn run(
             .take(&record, super::budgets::Mode::Transcript, &limits)
             .is_err()
     {
-        now.extend(misses.drain(..).map(|item| (item, Err(Code::RateLimited))));
+        now.extend(
+            misses
+                .drain(..)
+                .map(|item| (item, Err(Code::RateLimited), None)),
+        );
         now.extend(
             local_misses
                 .drain(..)
-                .map(|item| (item, Err(Code::RateLimited))),
+                .map(|item| (item, Err(Code::RateLimited), None)),
         );
     }
     let mut origins = BTreeMap::<String, Vec<TextItem>>::new();
     for item in misses {
         origins.entry(item.node.clone()).or_default().push(item);
     }
-    type OriginRead = std::pin::Pin<
-        Box<dyn std::future::Future<Output = (String, Vec<(TextItem, Outcome)>)> + Send>,
-    >;
+    type OriginRead =
+        std::pin::Pin<Box<dyn std::future::Future<Output = (String, Vec<BatchAnswer>)> + Send>>;
     let mut reads: Vec<OriginRead> = Vec::new();
     let deadline = tokio::time::Instant::now() + READ_WINDOW;
     if !local_misses.is_empty() {
@@ -414,7 +433,7 @@ pub(super) async fn run(
             let mut answers = Vec::with_capacity(local_misses.len());
             for item in local_misses {
                 let outcome = if tokio::time::Instant::now() >= deadline {
-                    Err(Code::Deferred)
+                    (Err(Code::Deferred), None)
                 } else {
                     match (&sender, &masked_local) {
                         (Some((sender_issuer, sender_subject)), Some(masked_nodes)) => {
@@ -446,18 +465,21 @@ pub(super) async fn run(
                                             item.receipt.as_ref().map(|r| r.recipient.as_str()),
                                         ) =>
                                     {
-                                        Ok(json!(local.response.body))
+                                        (
+                                            Ok(json!(local.response.body)),
+                                            Some(local.target_binding()),
+                                        )
                                     }
-                                    _ => Err(Code::NotFoundOrDenied),
+                                    _ => (Err(Code::NotFoundOrDenied), None),
                                 },
-                                Ok(Err(code)) => Err(code),
-                                Err(_) => Err(Code::Deferred),
+                                Ok(Err(code)) => (Err(code), None),
+                                Err(_) => (Err(Code::Deferred), None),
                             }
                         }
-                        _ => Err(Code::NotFoundOrDenied),
+                        _ => (Err(Code::NotFoundOrDenied), None),
                     }
                 };
-                answers.push((item, outcome));
+                answers.push((item, outcome.0, outcome.1));
             }
             (node, answers)
         }));
@@ -468,7 +490,7 @@ pub(super) async fn run(
         });
         match fetcher {
             Ok(fetcher) => reads.push(Box::pin(read_origin(fetcher, node, items, deadline))),
-            Err(code) => now.extend(items.into_iter().map(|item| (item, Err(code)))),
+            Err(code) => now.extend(items.into_iter().map(|item| (item, Err(code), None))),
         }
     }
     if emit(&issuer, &record, id, None, now, &out).await.is_err() {
@@ -478,7 +500,7 @@ pub(super) async fn run(
     while let Some((node, answers)) = reads.next().await {
         if let Some(epoch) = epoch {
             if !hub.is_local_leaf(&node) {
-                for (item, outcome) in &answers {
+                for (item, outcome, _) in &answers {
                     if let (None, Ok(text)) = (&item.receipt, outcome) {
                         hub.text_cache.put(key(item, epoch), text.clone());
                     }
@@ -496,6 +518,7 @@ pub(super) async fn run(
         .send((
             None,
             json!({"v": 1, "type": "text_batch_done", "re": id}),
+            None,
             None,
         ))
         .await;

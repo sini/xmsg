@@ -202,6 +202,14 @@ struct LocalLeafStore {
     retention_secs: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LocalTargetBinding {
+    pub(super) target_node: String,
+    pub(super) recipient: String,
+    pub(super) state_epoch: Option<String>,
+    pub(super) incarnation: Option<u64>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct McLocalBody {
     pub(super) response: crate::message_body::ExportMessageBodyResponse,
@@ -209,6 +217,17 @@ pub(super) struct McLocalBody {
     pub(super) recipient: String,
     pub(super) state_epoch: Option<String>,
     pub(super) incarnation: Option<u64>,
+}
+
+impl McLocalBody {
+    pub(super) fn target_binding(&self) -> LocalTargetBinding {
+        LocalTargetBinding {
+            target_node: self.target_node.clone(),
+            recipient: self.recipient.clone(),
+            state_epoch: self.state_epoch.clone(),
+            incarnation: self.incarnation,
+        }
+    }
 }
 
 struct ReadState {
@@ -809,6 +828,83 @@ impl ReadHub {
             .unwrap_or(false)
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_local_target_endpoint_for_test(&self, incarnation: u64) {
+        use crate::activity::model::{ActivityDescriptor, ActivityState};
+        use crate::observe_export::{EndpointDescriptor, EndpointKind, Harness, RegistrationState};
+        let now = crate::storage::now_epoch_secs();
+        let ep = Endpoint {
+            descriptor: EndpointDescriptor {
+                id: "11111111-1111-4111-8111-111111111111@laptop".to_owned(),
+                node: "laptop".to_owned(),
+                kind: EndpointKind::Instance,
+                harness: Harness::Claude,
+                state: RegistrationState::Registered,
+                source_at: Some(now),
+                label: Some("claude".to_owned()),
+                context: None,
+                activity: None,
+            },
+            activity: Some(ActivityDescriptor {
+                state: ActivityState::Idle,
+                block: None,
+                reason: None,
+                state_epoch: "epoch-1".to_owned(),
+                incarnation,
+                revision: 1,
+                changed_at: now,
+                fresh_at: now,
+            }),
+            activity_stale: Some(false),
+        };
+        let mut state = self.state.lock().unwrap();
+        Update {
+            node: Node {
+                node: "laptop".to_owned(),
+                status: Status::Healthy,
+                delivery: Delivery::Live,
+                last_success_at: Some(now),
+                last_source_at: Some(now),
+                via_hub: None,
+                history_hidden: false,
+                last_activity_at: None,
+                activity_authority: Some(ActivityAuthority::Complete),
+                endpoints_truncated: false,
+                endpoints: vec![ep],
+                exchanges: Vec::new(),
+                source_gaps: Vec::new(),
+            },
+            unreachable: false,
+            events: Vec::new(),
+        }
+        .apply(&mut state.hub, now, Instant::now())
+        .unwrap();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn local_mc_body_capture_disabled_for_test(
+        &self,
+        peer: &str,
+        sender_issuer: &str,
+        sender_subject: &str,
+        leaf_node: &str,
+        message_id: &str,
+    ) -> bool {
+        self.fetch_local_mc_message_body(
+            peer,
+            sender_issuer,
+            sender_subject,
+            &[super::authority::Scope::Fleet],
+            leaf_node,
+            message_id,
+            &HashSet::new(),
+            "mc_local",
+            None,
+        )
+        .await
+            == Err(crate::mission_control::request::Code::CaptureDisabled)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn local_recipient_still_in_scope(
         &self,
@@ -820,6 +916,28 @@ impl ReadHub {
         masked: &HashSet<String>,
         expected_recipient: Option<&str>,
     ) -> bool {
+        self.local_recipient_still_in_scope_checked(
+            target_node,
+            recipient,
+            state_epoch,
+            incarnation,
+            grants,
+            masked.contains(target_node),
+            expected_recipient,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_recipient_still_in_scope_checked(
+        &self,
+        target_node: &str,
+        recipient: &str,
+        state_epoch: Option<&str>,
+        incarnation: Option<u64>,
+        grants: &[super::authority::Scope],
+        target_masked: bool,
+        expected_recipient: Option<&str>,
+    ) -> bool {
         let target_scope = super::authority::Scope::Node {
             node: target_node.to_owned(),
         };
@@ -827,11 +945,11 @@ impl ReadHub {
             viewer: false,
             scope: &target_scope,
             grants,
-            masked: &|n| masked.contains(n),
+            masked: &|n| target_masked && n == target_node,
             activity: false,
         };
         expected_recipient.is_none_or(|r| r == recipient)
-            && !masked.contains(target_node)
+            && !target_masked
             && target_proj.node_allowed(target_node)
             && self
                 .with_node(target_node, |view| {

@@ -4567,3 +4567,73 @@ async fn projection_stream_reprobes_after_a_paced_authenticated_snapshot() {
     task.abort();
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn local_mc_body_seeded_policy_write_failure_during_collector_init_fails_closed() {
+    let oidc =
+        crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("leaf-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let cert_path = state_dir.join("leaf.crt");
+    let cert = rcgen::generate_simple_self_signed(vec!["mc-leaf".into()]).unwrap();
+    let leaf_node = crate::node::node_name_from_cert(cert.cert.der()).unwrap();
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+
+    // Seed an enabled policy and stored body, then block policy writes via SQLite triggers.
+    let db_path = state_dir.join("xmsg.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        crate::message_body::install_mc_policy(&conn, Some(3600)).unwrap();
+        assert!(crate::message_body::store_mc_sent_body(
+            &conn,
+            "msg-seeded-init",
+            &oidc.issuer(),
+            "transport-owner",
+            "fixture.node",
+            "agent@fixture.node",
+            Some("0a1b2c3d4e5f60718293a4b5c6d7e8f9"),
+            Some(3),
+            "stale seeded secret",
+            crate::storage::now_epoch_secs(),
+        )
+        .unwrap());
+        conn.execute_batch(
+            "CREATE TRIGGER block_mc_policy_insert BEFORE INSERT ON mc_body_policy
+             BEGIN SELECT RAISE(ABORT, 'forced policy write failure'); END;
+             CREATE TRIGGER block_mc_policy_update BEFORE UPDATE ON mc_body_policy
+             BEGIN SELECT RAISE(ABORT, 'forced policy write failure'); END;",
+        )
+        .unwrap();
+    }
+
+    let (mut issuer, _) =
+        crate::mission_control::tests::exact_command_transport_fixture(&oidc, &dir).await;
+    Arc::get_mut(&mut issuer).unwrap().set_leaf_send_for_test(
+        crate::mission_control::LeafSendConfig {
+            cert: cert_path,
+            key: state_dir.join("leaf.key"),
+            peers_file: state_dir.join("peers.json"),
+            state_dir: state_dir.clone(),
+            runtime_dir: state_dir.clone(),
+            capture_message_bodies: true,
+            message_body_retention_secs: Some(3600),
+        },
+    );
+
+    let hub =
+        crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits).unwrap();
+    super::attach_local_leaf(&hub, &issuer);
+
+    assert_eq!(hub.local_leaf_retention(), None);
+    assert!(
+        hub.local_mc_body_capture_disabled_for_test(
+            "owner-a",
+            &oidc.issuer(),
+            "transport-owner",
+            &leaf_node,
+            "msg-seeded-init",
+        )
+        .await
+    );
+}

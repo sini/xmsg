@@ -892,6 +892,7 @@ async fn session(
                                     }
                                     continue;
                                 }
+                                let mut local_target: Option<super::upstream::LocalTargetBinding> = None;
                                 let fetched = if body_fetch {
                                     if hub.is_local_leaf(&node) {
                                         let sender = issuer
@@ -929,6 +930,7 @@ async fn session(
                                                     ) {
                                                         return Err(Code::NotFoundOrDenied);
                                                     }
+                                                    local_target = Some(local.target_binding());
                                                     Ok(json!({
                                                         "v": 1,
                                                         "type": "message_body",
@@ -1043,9 +1045,22 @@ async fn session(
                                             continue;
                                         }
                                         if body_fetch {
-                                            match send_audited_frame(
-                                                &mut socket, &writer, &[&node], payload.to_string(), None, false,
-                                                |state, _| state.body_release_allowed(&record, &node),
+                                            match send_audited_frame_gated(
+                                                &mut socket, &writer, &[&node], payload.to_string(), None, false, local_target.is_some(),
+                                                |state, _| {
+                                                    state.body_release_allowed(&record, &node)
+                                                        && local_target.as_ref().is_none_or(|binding| {
+                                                            hub.local_recipient_still_in_scope_checked(
+                                                                &binding.target_node,
+                                                                &binding.recipient,
+                                                                binding.state_epoch.as_deref(),
+                                                                binding.incarnation,
+                                                                grants(&record),
+                                                                state.node_masked(&binding.target_node),
+                                                                None,
+                                                            )
+                                                        })
+                                                },
                                             ).await {
                                                 Ok(()) => {},
                                                 Err(WriteFailure::Ended) => break,
@@ -1256,21 +1271,32 @@ async fn session(
                 }
                 if send_value(&mut socket,&writer,json!({"v":1,"type":"tick","server_at":stamp()})).await.is_err() { break; }
             }
-            Some((node, mut payload, receipt)) = text_in.recv() => {
+            Some((node, mut payload, receipt, local_target)) = text_in.recv() => {
                 if !body_capture_reasons && payload["code"] == json!(Code::CaptureDisabled) {
                     payload["code"] = json!(Code::NotFoundOrDenied);
                 }
                 // The mask is checked again at handoff; a node masked since the read sends no text.
                 let nodes: Vec<&str> = node.as_deref().into_iter().collect();
                 let text = payload.to_string();
-                let body = payload.get("body").is_some() || receipt.is_some();
+                let body = payload.get("body").is_some() || receipt.is_some() || local_target.is_some();
                 let result = if let (true, Some(node), Some(message_id)) = (
                     body, node.as_deref(), payload["message_id"].as_str(),
                 ) {
-                    send_audited_frame(&mut socket, &writer, &nodes, text, None, false, |state, _| {
+                    send_audited_frame_gated(&mut socket, &writer, &nodes, text, None, false, local_target.is_some(), |state, _| {
                         state.body_release_allowed(&record, node)
                             && receipt.as_ref().is_none_or(|receipt| {
                                 super::text_batch::recipient_current(&hub, node, message_id, receipt)
+                            })
+                            && local_target.as_ref().is_none_or(|binding| {
+                                hub.local_recipient_still_in_scope_checked(
+                                    &binding.target_node,
+                                    &binding.recipient,
+                                    binding.state_epoch.as_deref(),
+                                    binding.incarnation,
+                                    grants(&record),
+                                    state.node_masked(&binding.target_node),
+                                    receipt.as_ref().map(|r| r.recipient.as_str()),
+                                )
                             })
                     }).await
                 } else {
@@ -1719,6 +1745,30 @@ async fn send_audited_frame(
     live_harness: bool,
     complete: impl FnOnce(&super::authority::State, usize) -> bool,
 ) -> Result<(), WriteFailure> {
+    send_audited_frame_gated(
+        socket,
+        writer,
+        nodes,
+        payload,
+        public_poll,
+        live_harness,
+        false,
+        complete,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_audited_frame_gated(
+    socket: &mut Socket,
+    writer: &SessionWriter,
+    nodes: &[&str],
+    payload: String,
+    public_poll: Option<(&ReadHub, &Arc<super::public_projection::Poll>)>,
+    live_harness: bool,
+    gate_local_target: bool,
+    complete: impl FnOnce(&super::authority::State, usize) -> bool,
+) -> Result<(), WriteFailure> {
     let bytes = payload.len();
     let limit = writer
         .limits
@@ -1728,9 +1778,11 @@ async fn send_audited_frame(
         return Err(WriteFailure::ScopeBeforeHandoff);
     }
     #[cfg(test)]
-    if public_poll.is_some() {
+    if public_poll.is_some() || gate_local_target {
         writer.queued_projection_gate(!nodes.is_empty(), true).await;
     }
+    #[cfg(not(test))]
+    let _ = gate_local_target;
     tokio::time::timeout(
         Duration::from_millis(if live_harness {
             writer.limits.slow_consumer_close_ms.min(2_000)

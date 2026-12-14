@@ -1582,14 +1582,7 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         let hub = crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits)
             .map_err(|_| Error::Storage)?;
         hub.set_history_store(store.clone());
-        if let Some((config, _)) = issuer.send_leaf() {
-            if let Ok(leaf_node) = leaf_node_name(&config.cert) {
-                let db_path = config.state_dir.join("xmsg.db");
-                let installed =
-                    apply_local_leaf_policy(&db_path, config.effective_body_retention_secs());
-                hub.set_local_leaf(leaf_node, db_path, installed);
-            }
-        }
+        attach_local_leaf(&hub, issuer);
         hub.set_transcript_fetcher(client.clone());
         hub.set_harness_transcript_client(client.clone());
         for view in store.view(None, 200)? {
@@ -1656,6 +1649,20 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         let _ = tokio::time::timeout(LEAF_DRAIN, exited).await;
     }
     result
+}
+
+pub(crate) fn attach_local_leaf(
+    hub: &crate::mission_control::upstream::ReadHub,
+    issuer: &crate::mission_control::Issuer,
+) {
+    if let Some((config, _)) = issuer.send_leaf() {
+        if let Ok(leaf_node) = leaf_node_name(&config.cert) {
+            let db_path = config.state_dir.join("xmsg.db");
+            let installed =
+                apply_local_leaf_policy(&db_path, config.effective_body_retention_secs());
+            hub.set_local_leaf(leaf_node, db_path, installed);
+        }
+    }
 }
 
 #[cfg(test)]

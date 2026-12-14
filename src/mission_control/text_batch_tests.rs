@@ -1165,3 +1165,127 @@ async fn mask_applied_during_body_fetch_prevents_both_writer_releases() {
             .unwrap();
     }
 }
+
+fn seed_local_leaf_target(h: &Harness) -> String {
+    let owner = h
+        .issuer
+        .authority
+        .login(
+            "alice@example.org",
+            &h._oidc.issuer(),
+            "transport-owner",
+            None,
+        )
+        .unwrap();
+    let (sender_issuer, sender_subject) = h
+        .issuer
+        .authority
+        .locked()
+        .unwrap()
+        .owner_send_identity(&owner.record)
+        .unwrap()
+        .unwrap();
+    let db_path = h._directory.path().join("local-leaf.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    crate::message_body::install_mc_policy(&conn, Some(3600)).unwrap();
+    assert!(crate::message_body::store_mc_sent_body(
+        &conn,
+        "msg-local-1",
+        &sender_issuer,
+        &sender_subject,
+        "laptop",
+        "11111111-1111-4111-8111-111111111111@laptop",
+        Some("epoch-1"),
+        Some(2),
+        "secret-local",
+        now_epoch_secs(),
+    )
+    .unwrap());
+    h.hub
+        .set_local_leaf("mc-leaf".to_owned(), db_path, Some(3600));
+    h.hub.seed_local_target_endpoint_for_test(2);
+    owner.handle
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mc_body_single_target_change_after_fetch_refuses_release() {
+    let h = harness(&["mc-leaf", "laptop"], Arc::new(Stub::default())).await;
+    let handle = seed_local_leaf_target(&h);
+
+    let (mut pos, _) = connect_text(&h.collector, &handle, true).await;
+    send(&mut pos, single_body(2, "mc-leaf", "msg-local-1")).await;
+    let ok = response_for(&mut pos, 2).await;
+    assert_eq!(ok["type"], "message_body", "{ok}");
+    assert_eq!(ok["body"]["text"], "secret-local", "{ok}");
+
+    // Target-only mask between fetch and writer fence, with mc-leaf still allowed.
+    let gate = h.issuer.authority.arm_projection_gate(true);
+    let (mut masked_ws, _) = connect_text(&h.collector, &handle, true).await;
+    send(&mut masked_ws, single_body(3, "mc-leaf", "msg-local-1")).await;
+    timeout(WAIT, gate.ready.notified())
+        .await
+        .expect("single body reached writer fence");
+    h.issuer.authority.set_node_masked("laptop", true).unwrap();
+    gate.release.notify_one();
+    let denied = response_for(&mut masked_ws, 3).await;
+    assert!(!has_text(&denied), "{denied}");
+    assert_eq!(denied["code"], "not_found_or_denied", "{denied}");
+
+    h.issuer.authority.set_node_masked("laptop", false).unwrap();
+
+    // Target incarnation change between fetch and writer fence, with mc-leaf still allowed.
+    let gate2 = h.issuer.authority.arm_projection_gate(true);
+    let (mut inc_ws, _) = connect_text(&h.collector, &handle, true).await;
+    send(&mut inc_ws, single_body(4, "mc-leaf", "msg-local-1")).await;
+    timeout(WAIT, gate2.ready.notified())
+        .await
+        .expect("single body reached writer fence");
+    h.hub.seed_local_target_endpoint_for_test(3);
+    gate2.release.notify_one();
+    let denied2 = response_for(&mut inc_ws, 4).await;
+    assert!(!has_text(&denied2), "{denied2}");
+    assert_eq!(denied2["code"], "not_found_or_denied", "{denied2}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_mc_body_batch_target_change_after_fetch_refuses_release() {
+    let h = harness(&["mc-leaf", "laptop"], Arc::new(Stub::default())).await;
+    let handle = seed_local_leaf_target(&h);
+
+    let (mut pos, _) = connect_text(&h.collector, &handle, true).await;
+    let ok = read_batch(&mut pos, 2, &[("mc-leaf", "msg-local-1", None)]).await;
+    assert_eq!(ok.len(), 1);
+    assert_eq!(ok[0]["body"]["text"], "secret-local", "{ok:?}");
+
+    // Target-only mask between fetch and writer fence, with mc-leaf still allowed.
+    let gate = h.issuer.authority.arm_projection_gate(true);
+    let (mut masked_ws, _) = connect_text(&h.collector, &handle, true).await;
+    send(
+        &mut masked_ws,
+        batch(3, &[("mc-leaf", "msg-local-1", None)]),
+    )
+    .await;
+    timeout(WAIT, gate.ready.notified())
+        .await
+        .expect("batch item reached writer fence");
+    h.issuer.authority.set_node_masked("laptop", true).unwrap();
+    gate.release.notify_one();
+    let denied = response_for(&mut masked_ws, 3).await;
+    assert!(!has_text(&denied), "{denied}");
+    assert_eq!(denied["code"], "not_found_or_denied", "{denied}");
+
+    h.issuer.authority.set_node_masked("laptop", false).unwrap();
+
+    // Target incarnation change between fetch and writer fence, with mc-leaf still allowed.
+    let gate2 = h.issuer.authority.arm_projection_gate(true);
+    let (mut inc_ws, _) = connect_text(&h.collector, &handle, true).await;
+    send(&mut inc_ws, batch(4, &[("mc-leaf", "msg-local-1", None)])).await;
+    timeout(WAIT, gate2.ready.notified())
+        .await
+        .expect("batch item reached writer fence");
+    h.hub.seed_local_target_endpoint_for_test(3);
+    gate2.release.notify_one();
+    let denied2 = response_for(&mut inc_ws, 4).await;
+    assert!(!has_text(&denied2), "{denied2}");
+    assert_eq!(denied2["code"], "not_found_or_denied", "{denied2}");
+}

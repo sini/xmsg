@@ -8,7 +8,7 @@
     "additions": [
       {"tests": 1, "desc": "Mission Control hello capability budget test"},
       {"tests": 1, "desc": "Mission Control outgoing actor projection binding test"},
-      {"tests": 6, "desc": "sender-bound local Mission Control leaf body capture tests"},
+      {"tests": 9, "desc": "sender-bound local Mission Control leaf body capture tests"},
       {"tests": 3, "desc": "enrolled encrypted Stop proof tests"},
       {"tests": 1, "desc": "text batch waits for local source admission"},
       {"tests": 2, "desc": "named-node owner body and release-fence tests"},
