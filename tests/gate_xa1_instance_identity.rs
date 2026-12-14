@@ -2329,7 +2329,7 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
         "verified real exit must retire even during partial sibling scan"
     );
 
-    // Cell 2c: When the process probe backend is unavailable (e.g. /proc absent),
+    // Cell 2c: When the process probe backend is genuinely unsupported (e.g. /proc absent),
     // a live claim whose session file is present falls back cleanly: it is not retired,
     // not marked uncertain, and does not permanently mark snapshots partial.
     std::fs::write(&path_b, &original_b).unwrap();
@@ -2338,7 +2338,7 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
     let (pairs_no_proc, _) = sync_claims_db(&conn, &no_proc_root, &dirs, "test-node").unwrap();
     assert!(
         pairs_no_proc.iter().any(|(c, _)| c.id == id_a),
-        "live claim must remain active when probe backend is unavailable"
+        "live claim must remain active when probe backend is unsupported"
     );
     let claim_a_no_proc = get_all_claims_for_id(&conn, id_a)
         .unwrap()
@@ -2347,4 +2347,29 @@ fn test_s04_f1_partial_observation_preserves_claims_and_recovers() {
         .expect("claim_a active without /proc");
     assert!(!xmsg::claim::is_claim_uncertain(&conn, &claim_a_no_proc).unwrap());
     assert!(!xmsg::claim::has_uncertain_claims(&conn).unwrap());
+
+    // Cell 2d: Available backend whose self-probe fails transiently (e.g. EACCES on self stat)
+    // must classify as Transient, never Unsupported: existing claims become/stay Uncertain,
+    // and stale/new session files do NOT get a fresh claim or Live status.
+    let id_d = "44444444-4444-4444-8444-444444444444";
+    let sock_d = tmp.path().join("d.sock");
+    write_claude_session_file(&sessions_dir, 8104, id_d, "delta", "104", &sock_d);
+    let self_stat = proc_root.join(self_pid.to_string()).join("stat");
+    std::fs::set_permissions(&self_stat, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (pairs_transient, _) = sync_claims_db(&conn, &proc_root, &dirs, "test-node").unwrap();
+    std::fs::set_permissions(&self_stat, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        pairs_transient.is_empty(),
+        "transient self-probe failure must not mark any entry Live"
+    );
+    let claim_a_transient = get_all_claims_for_id(&conn, id_a)
+        .unwrap()
+        .into_iter()
+        .find(|c| !c.released)
+        .expect("claim_a must remain active on transient self-probe failure");
+    assert!(xmsg::claim::is_claim_uncertain(&conn, &claim_a_transient).unwrap());
+    assert!(
+        get_all_claims_for_id(&conn, id_d).unwrap().is_empty(),
+        "stale/new session file must not receive a fresh claim during transient self-probe failure"
+    );
 }

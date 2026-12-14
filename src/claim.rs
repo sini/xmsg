@@ -255,17 +255,35 @@ enum ProcLiveness {
     Uncertain,
 }
 
-fn probe_backend_available(proc_root: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    if process::is_live(proc_root) {
-        return true;
-    }
-    process::starttime(proc_root, std::process::id()).is_ok()
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeBackend {
+    Available,
+    Transient,
+    Unsupported,
 }
 
-fn probe_claude_proc(proc_root: &Path, pid: u32, expected: &str) -> ProcLiveness {
-    if !probe_backend_available(proc_root) {
-        return ProcLiveness::Live;
+fn classify_probe_backend(proc_root: &Path) -> ProbeBackend {
+    #[cfg(target_os = "macos")]
+    if process::is_live(proc_root) {
+        return ProbeBackend::Available;
+    }
+    match process::starttime(proc_root, std::process::id()) {
+        Ok(_) => ProbeBackend::Available,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ProbeBackend::Unsupported,
+        Err(_) => ProbeBackend::Transient,
+    }
+}
+
+fn probe_claude_proc(
+    proc_root: &Path,
+    backend: ProbeBackend,
+    pid: u32,
+    expected: &str,
+) -> ProcLiveness {
+    match backend {
+        ProbeBackend::Unsupported => return ProcLiveness::Live,
+        ProbeBackend::Transient => return ProcLiveness::Uncertain,
+        ProbeBackend::Available => {}
     }
     match process::probe_starttime(proc_root, pid) {
         Ok(process::StartTimeProbe::Known(token)) => {
@@ -373,6 +391,7 @@ pub fn sync_claims_entries_with_observation(
     // Filter to live entries where process is still alive, proc_start matches, the entry passes
     // SessionFileEntry validation (XB2 F3), and the presented session_id is not already recorded
     // for a non-Claude harness (XS3).
+    let backend = classify_probe_backend(proc_root);
     let mut valid_entries = Vec::new();
     let mut live_entries = Vec::new();
     let mut proc_uncertain = std::collections::HashSet::new();
@@ -385,7 +404,7 @@ pub fn sync_claims_entries_with_observation(
         {
             continue;
         }
-        match probe_claude_proc(proc_root, e.pid, &e.proc_start) {
+        match probe_claude_proc(proc_root, backend, e.pid, &e.proc_start) {
             ProcLiveness::Live => {
                 valid_entries.push(e.clone());
                 live_entries.push(e);
@@ -445,10 +464,11 @@ pub fn sync_claims_entries_with_observation(
         });
 
         let should_retire = if !in_proc_uncertain
+            && backend != ProbeBackend::Transient
             && (!dir_partial
                 || switched_session
                 || matches!(
-                    probe_claude_proc(proc_root, claim.pid, &claim.proc_start),
+                    probe_claude_proc(proc_root, backend, claim.pid, &claim.proc_start),
                     ProcLiveness::Gone
                 )) {
             true
