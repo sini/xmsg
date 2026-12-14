@@ -199,6 +199,16 @@ pub(crate) struct ReadHub {
 struct LocalLeafStore {
     node: String,
     db_path: std::path::PathBuf,
+    retention_secs: Option<u64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct McLocalBody {
+    pub(super) response: crate::message_body::ExportMessageBodyResponse,
+    pub(super) target_node: String,
+    pub(super) recipient: String,
+    pub(super) state_epoch: Option<String>,
+    pub(super) incarnation: Option<u64>,
 }
 
 struct ReadState {
@@ -762,10 +772,33 @@ impl ReadHub {
             .ok_or(Code::Unavailable)
     }
 
-    pub(crate) fn set_local_leaf(&self, node: String, db_path: std::path::PathBuf) {
+    pub(crate) fn set_local_leaf(
+        &self,
+        node: String,
+        db_path: std::path::PathBuf,
+        retention_secs: Option<u64>,
+    ) {
         if let Ok(mut guard) = self.local_leaf.lock() {
-            *guard = Some(LocalLeafStore { node, db_path });
+            *guard = Some(LocalLeafStore {
+                node,
+                db_path,
+                retention_secs,
+            });
         }
+    }
+
+    pub(crate) fn local_leaf_retention(&self) -> Option<u64> {
+        self.local_leaf
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|leaf| leaf.retention_secs))
+    }
+
+    pub(crate) fn local_leaf_policy(&self) -> Option<(std::path::PathBuf, Option<u64>)> {
+        self.local_leaf.lock().ok().and_then(|g| {
+            g.as_ref()
+                .map(|leaf| (leaf.db_path.clone(), leaf.retention_secs))
+        })
     }
 
     pub(super) fn is_local_leaf(&self, node: &str) -> bool {
@@ -774,6 +807,49 @@ impl ReadHub {
             .ok()
             .and_then(|g| g.as_ref().map(|leaf| leaf.node == node))
             .unwrap_or(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_recipient_still_in_scope(
+        &self,
+        target_node: &str,
+        recipient: &str,
+        state_epoch: Option<&str>,
+        incarnation: Option<u64>,
+        grants: &[super::authority::Scope],
+        masked: &HashSet<String>,
+        expected_recipient: Option<&str>,
+    ) -> bool {
+        let target_scope = super::authority::Scope::Node {
+            node: target_node.to_owned(),
+        };
+        let target_proj = Projection {
+            viewer: false,
+            scope: &target_scope,
+            grants,
+            masked: &|n| masked.contains(n),
+            activity: false,
+        };
+        expected_recipient.is_none_or(|r| r == recipient)
+            && !masked.contains(target_node)
+            && target_proj.node_allowed(target_node)
+            && self
+                .with_node(target_node, |view| {
+                    view.is_some_and(|view| {
+                        view.status != Status::RemovedRetained
+                            && !view.history_hidden
+                            && view.endpoints.iter().any(|ep| {
+                                ep.descriptor.id == recipient
+                                    && ep.activity_stale == Some(false)
+                                    && (state_epoch.is_none()
+                                        || ep.activity.as_ref().is_some_and(|a| {
+                                            state_epoch == Some(a.state_epoch.as_str())
+                                                && incarnation == Some(a.incarnation)
+                                        }))
+                            })
+                    })
+                })
+                .unwrap_or(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -788,8 +864,7 @@ impl ReadHub {
         masked: &HashSet<String>,
         route: &str,
         expected_recipient: Option<&str>,
-    ) -> Result<crate::message_body::ExportMessageBodyResponse, crate::mission_control::request::Code>
-    {
+    ) -> Result<McLocalBody, crate::mission_control::request::Code> {
         use crate::message_body::{
             audit_local_mc_read, read_local_mc_message_body, ExportMessageBodyResponse, ReadError,
         };
@@ -822,10 +897,17 @@ impl ReadHub {
         let subject_read = sender_subject.to_owned();
         let peer_read = peer.to_owned();
         let route_read = route.to_owned();
+        let config_retention = leaf.retention_secs;
         let record = tokio::task::spawn_blocking(move || -> Result<Option<_>, Code> {
             let conn = rusqlite::Connection::open(&db_read).map_err(|_| Code::Unavailable)?;
             let _ = conn.busy_timeout(Duration::from_secs(5));
-            match read_local_mc_message_body(&conn, &mid_read, &issuer_read, &subject_read) {
+            match read_local_mc_message_body(
+                &conn,
+                &mid_read,
+                &issuer_read,
+                &subject_read,
+                config_retention,
+            ) {
                 Ok(Some(rec)) => Ok(Some(rec)),
                 Ok(None) => {
                     let _ =
@@ -853,39 +935,15 @@ impl ReadHub {
             return Err(Code::NotFoundOrDenied);
         };
 
-        let target_scope = super::authority::Scope::Node {
-            node: rec.target_node.clone(),
-        };
-        let target_proj = Projection {
-            viewer: false,
-            scope: &target_scope,
+        if !self.local_recipient_still_in_scope(
+            &rec.target_node,
+            &rec.recipient,
+            rec.state_epoch.as_deref(),
+            rec.incarnation,
             grants,
-            masked: &|n| masked.contains(n),
-            activity: false,
-        };
-        let recipient_in_scope = expected_recipient.is_none_or(|r| r == rec.recipient)
-            && !masked.contains(&rec.target_node)
-            && target_proj.node_allowed(&rec.target_node)
-            && self
-                .with_node(&rec.target_node, |view| {
-                    view.is_some_and(|view| {
-                        view.status != Status::RemovedRetained
-                            && !view.history_hidden
-                            && view.endpoints.iter().any(|ep| {
-                                ep.descriptor.id == rec.recipient
-                                    && ep.activity_stale == Some(false)
-                                    && (rec.state_epoch.is_none()
-                                        || ep.activity.as_ref().is_some_and(|a| {
-                                            rec.state_epoch.as_deref()
-                                                == Some(a.state_epoch.as_str())
-                                                && rec.incarnation == Some(a.incarnation)
-                                        }))
-                            })
-                    })
-                })
-                .unwrap_or(false);
-
-        if !recipient_in_scope {
+            masked,
+            expected_recipient,
+        ) {
             let db_audit = leaf.db_path.clone();
             let mid_audit = message_id.to_owned();
             let peer_audit = peer.to_owned();
@@ -937,7 +995,24 @@ impl ReadHub {
         .await
         .map_err(|_| Code::Unavailable)?;
         audited?;
-        Ok(response)
+        if !self.local_recipient_still_in_scope(
+            &rec.target_node,
+            &rec.recipient,
+            rec.state_epoch.as_deref(),
+            rec.incarnation,
+            grants,
+            masked,
+            expected_recipient,
+        ) {
+            return Err(Code::NotFoundOrDenied);
+        }
+        Ok(McLocalBody {
+            response,
+            target_node: rec.target_node,
+            recipient: rec.recipient,
+            state_epoch: rec.state_epoch,
+            incarnation: rec.incarnation,
+        })
     }
 
     #[cfg(test)]
@@ -1896,7 +1971,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         crate::message_body::install_mc_policy(&conn, retention).unwrap();
         let hub = ReadHub::new(&limits::ReadLimits::default()).unwrap();
-        hub.set_local_leaf("mc-leaf".to_owned(), db_path.clone());
+        hub.set_local_leaf("mc-leaf".to_owned(), db_path.clone(), retention);
         let ep = Endpoint {
             descriptor: EndpointDescriptor {
                 id: "11111111-1111-4111-8111-111111111111@laptop".to_owned(),
@@ -1993,7 +2068,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(ok.body.as_ref().unwrap().text, "hello from owner-a");
+        assert_eq!(
+            ok.response.body.as_ref().unwrap().text,
+            "hello from owner-a"
+        );
         let denied = hub
             .fetch_local_mc_message_body(
                 "owner-b",
@@ -2047,6 +2125,7 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             crate::message_body::install_mc_policy(&conn, Some(60)).unwrap();
+            hub.set_local_leaf("mc-leaf".to_owned(), db_path.clone(), Some(60));
             let expired_at = crate::storage::now_epoch_secs().saturating_sub(120);
             conn.execute(
                 "INSERT INTO mc_sent_message_bodies(message_id, sender_issuer, sender_subject, target_node, recipient, state_epoch, incarnation, created_at, text, truncated)
@@ -2144,6 +2223,114 @@ mod tests {
             )
             .await,
             Err(crate::mission_control::request::Code::NotFoundOrDenied)
+        );
+        // Target-only revocation or incarnation change between fetch and final write (leaf still allowed).
+        let fetched = hub
+            .fetch_local_mc_message_body(
+                "owner-a",
+                "https://iss.example",
+                "owner-a",
+                &grants,
+                "mc-leaf",
+                "msg-target",
+                &HashSet::new(),
+                "mc_local",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(hub.local_recipient_still_in_scope(
+            &fetched.target_node,
+            &fetched.recipient,
+            fetched.state_epoch.as_deref(),
+            fetched.incarnation,
+            &grants,
+            &HashSet::new(),
+            None,
+        ));
+        // Target masked between fetch and write while mc-leaf stays unmasked -> denied.
+        assert!(!hub.local_recipient_still_in_scope(
+            &fetched.target_node,
+            &fetched.recipient,
+            fetched.state_epoch.as_deref(),
+            fetched.incarnation,
+            &grants,
+            &HashSet::from(["laptop".to_owned()]),
+            None,
+        ));
+        // Incarnation changed between fetch and write -> denied.
+        assert!(!hub.local_recipient_still_in_scope(
+            &fetched.target_node,
+            &fetched.recipient,
+            fetched.state_epoch.as_deref(),
+            Some(99),
+            &grants,
+            &HashSet::new(),
+            None,
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_mc_body_off_with_seeded_prior_state_and_policy_failure_fails_closed() {
+        let (_dir, db_path, hub) = local_leaf_fixture(Some(3600));
+        let now = crate::storage::now_epoch_secs();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            assert!(crate::message_body::store_mc_sent_body(
+                &conn,
+                "msg-seeded",
+                "https://iss.example",
+                "owner-a",
+                "laptop",
+                "11111111-1111-4111-8111-111111111111@laptop",
+                Some("epoch-1"),
+                Some(2),
+                "stale seeded secret",
+                now,
+            )
+            .unwrap());
+        }
+        // Even with an enabled mc_body_policy row in SQLite, registering with retention = None
+        // (config off or policy-install failure) fails closed on both reads and writes.
+        hub.set_local_leaf("mc-leaf".to_owned(), db_path.clone(), None);
+        assert_eq!(hub.local_leaf_retention(), None);
+        assert_eq!(
+            hub.fetch_local_mc_message_body(
+                "owner-a",
+                "https://iss.example",
+                "owner-a",
+                &[Scope::Fleet],
+                "mc-leaf",
+                "msg-seeded",
+                &HashSet::new(),
+                "mc_local",
+                None,
+            )
+            .await,
+            Err(crate::mission_control::request::Code::CaptureDisabled)
+        );
+        // Forced policy-write failure on an unopenable path returns None.
+        let bad_path = std::path::PathBuf::from("/nonexistent-dir-xmsg/xmsg.db");
+        assert_eq!(
+            crate::observe_collector::apply_local_leaf_policy_for_test(&bad_path, Some(3600)),
+            None
+        );
+    }
+
+    #[test]
+    fn local_mc_body_in_process_purge_deletes_expired_rows() {
+        let (_dir, db_path, _hub) = local_leaf_fixture(Some(60));
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let expired_at = crate::storage::now_epoch_secs().saturating_sub(120);
+        conn.execute(
+            "INSERT INTO mc_sent_message_bodies(message_id, sender_issuer, sender_subject, target_node, recipient, state_epoch, incarnation, created_at, text, truncated)
+             VALUES ('msg-purge', 'https://iss.example', 'owner-a', 'laptop', '11111111-1111-4111-8111-111111111111@laptop', 'epoch-1', 2, ?1, 'old', 0)",
+            [expired_at],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::message_body::purge_mc_sent_bodies(&conn, Some(60)).unwrap(),
+            1
         );
     }
 }

@@ -2427,15 +2427,41 @@ impl Issuer {
         {
             return;
         }
-        if let (
-            Some((msg_id, recipient_addr)),
-            Some(author),
-            Some(plane_a::SendConfig::Leaf(leaf_cfg)),
-            StoredCommandRequest::Send(send),
-        ) = (admitted_body, author, self.commands.send.as_ref(), &request)
+        let capture = match (admitted_body, author, self.commands.send.as_ref(), &request) {
+            (
+                Some((msg_id, recipient_addr)),
+                Some(author),
+                Some(plane_a::SendConfig::Leaf(leaf_cfg)),
+                StoredCommandRequest::Send(send),
+            ) if leaf_cfg.effective_body_retention_secs().is_some()
+                && self
+                    .commands
+                    .send_view
+                    .get()
+                    .and_then(|hub| hub.local_leaf_retention())
+                    .is_some() =>
+            {
+                Some((
+                    leaf_cfg.state_dir.join("xmsg.db"),
+                    msg_id,
+                    author,
+                    recipient_addr,
+                    send.params.text.clone(),
+                    now / 1_000,
+                ))
+            }
+            _ => None,
+        };
+        if let Ok(Some(settled)) = store::reservation(&state.conn, &row.principal, &row.request_id)
         {
-            if leaf_cfg.effective_body_retention_secs().is_some() {
-                let db_path = leaf_cfg.state_dir.join("xmsg.db");
+            state.publish_command(
+                &row.record_id,
+                stored(&self.commands, None, &settled, false, request),
+            );
+        }
+        drop(state);
+        if let Some((db_path, msg_id, author, recipient_addr, text, created_at)) = capture {
+            tokio::task::spawn_blocking(move || {
                 if let Ok(conn) = rusqlite::Connection::open(&db_path) {
                     let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
                     let _ = crate::message_body::store_mc_sent_body(
@@ -2447,18 +2473,11 @@ impl Issuer {
                         &recipient_addr,
                         Some(author.state_epoch.as_str()),
                         Some(author.incarnation),
-                        &send.params.text,
-                        now / 1_000,
+                        &text,
+                        created_at,
                     );
                 }
-            }
-        }
-        if let Ok(Some(settled)) = store::reservation(&state.conn, &row.principal, &row.request_id)
-        {
-            state.publish_command(
-                &row.record_id,
-                stored(&self.commands, None, &settled, false, request),
-            );
+            });
         }
     }
 

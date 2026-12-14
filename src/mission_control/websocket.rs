@@ -913,14 +913,31 @@ async fn session(
                                                     None,
                                                 )
                                                 .await
-                                                .map(|resp| json!({
-                                                    "v": 1,
-                                                    "type": "message_body",
-                                                    "re": id,
-                                                    "node": resp.node,
-                                                    "message_id": resp.message_id,
-                                                    "body": resp.body,
-                                                })),
+                                                .and_then(|local| {
+                                                    let fresh_mask = issuer
+                                                        .authority
+                                                        .masked_nodes()
+                                                        .map_err(|_| Code::NotFoundOrDenied)?;
+                                                    if !hub.local_recipient_still_in_scope(
+                                                        &local.target_node,
+                                                        &local.recipient,
+                                                        local.state_epoch.as_deref(),
+                                                        local.incarnation,
+                                                        grants(&record),
+                                                        &fresh_mask,
+                                                        None,
+                                                    ) {
+                                                        return Err(Code::NotFoundOrDenied);
+                                                    }
+                                                    Ok(json!({
+                                                        "v": 1,
+                                                        "type": "message_body",
+                                                        "re": id,
+                                                        "node": local.response.node,
+                                                        "message_id": local.response.message_id,
+                                                        "body": local.response.body,
+                                                    }))
+                                                }),
                                             None => Err(Code::NotFoundOrDenied),
                                         }
                                     } else {

@@ -402,15 +402,20 @@ pub(crate) fn read_local_mc_message_body(
     message_id: &str,
     sender_issuer: &str,
     sender_subject: &str,
+    config_retention: Option<u64>,
 ) -> Result<Option<McSentBodyRecord>, ReadError> {
-    let Some(retention) = mc_retention(conn).map_err(|_| ReadError::Unavailable)? else {
+    let Some(config_ret) = config_retention.filter(|&r| r > 0) else {
         return Err(ReadError::Disabled);
     };
+    let Some(db_ret) = mc_retention(conn).map_err(|_| ReadError::Unavailable)? else {
+        return Err(ReadError::Disabled);
+    };
+    let effective = i64::try_from(config_ret).unwrap_or(i64::MAX).min(db_ret);
     conn.query_row(
         "SELECT created_at, text, truncated, target_node, recipient, state_epoch, incarnation
          FROM mc_sent_message_bodies
          WHERE message_id = ?1 AND sender_issuer = ?2 AND sender_subject = ?3 AND created_at >= ?4",
-        params![message_id, sender_issuer, sender_subject, cutoff(retention)],
+        params![message_id, sender_issuer, sender_subject, cutoff(effective)],
         |r| {
             let inc: Option<i64> = r.get(6)?;
             Ok(McSentBodyRecord {
@@ -428,6 +433,25 @@ pub(crate) fn read_local_mc_message_body(
     )
     .optional()
     .map_err(|_| ReadError::Unavailable)
+}
+
+pub(crate) fn purge_mc_sent_bodies(
+    conn: &Connection,
+    retention_secs: Option<u64>,
+) -> rusqlite::Result<usize> {
+    match retention_secs.filter(|&r| r > 0) {
+        None => {
+            conn.execute("DELETE FROM mc_body_policy", [])?;
+            conn.execute("DELETE FROM mc_sent_message_bodies", [])
+        }
+        Some(retention) => {
+            let retention_i64 = i64::try_from(retention).unwrap_or(i64::MAX);
+            conn.execute(
+                "DELETE FROM mc_sent_message_bodies WHERE created_at < ?1",
+                [cutoff(retention_i64)],
+            )
+        }
+    }
 }
 
 pub(crate) fn audit_local_mc_read(

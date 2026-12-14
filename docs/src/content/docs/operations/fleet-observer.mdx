@@ -608,7 +608,8 @@ service `mission-control`, with its own fleet identity:
   outbound Mission Control sends in `state_dir/xmsg.db` for `message_body_retention_secs` seconds
   (default `604800`, 7 days). Each stored body is bound to the sending Owner's verified OAuth
   `(issuer, subject)` and recipient scope; only that same Owner principal (while the recipient
-  remains in scope) can read it locally, and viewer and public paths never read it.
+  remains in scope) can read it locally, and viewer and public paths never read it. Expired
+  bodies are purged in-process every 300 seconds.
 - The collector starts the leaf without waiting for it, and keeps serving if it fails. While the
   leaf is starting, has failed or has stopped, the collector does not offer `send`, and a send is
   refused with `executor_unreachable`. The collector's log names the reason.

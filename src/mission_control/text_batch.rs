@@ -387,50 +387,88 @@ pub(super) async fn run(
                 .map(|item| (item, Err(Code::RateLimited))),
         );
     }
+    let mut origins = BTreeMap::<String, Vec<TextItem>>::new();
+    for item in misses {
+        origins.entry(item.node.clone()).or_default().push(item);
+    }
+    let mut reads: Vec<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = (String, Vec<(TextItem, Outcome)>)> + Send>,
+        >,
+    > = Vec::new();
+    let deadline = tokio::time::Instant::now() + READ_WINDOW;
     if !local_misses.is_empty() {
         let sender = issuer
             .authority
             .locked()
             .ok()
             .and_then(|s| s.owner_send_identity(&record).ok().flatten());
-        for item in local_misses {
-            let outcome = match (&sender, mask.as_ref()) {
-                (Some((sender_issuer, sender_subject)), Ok(masked_nodes)) => {
-                    match hub
-                        .fetch_local_mc_message_body(
-                            &record.principal,
-                            sender_issuer,
-                            sender_subject,
-                            super::transport::grants(&record),
-                            &item.node,
-                            &item.message_id,
-                            masked_nodes,
-                            "mc_local_batch",
-                            item.receipt.as_ref().map(|r| r.recipient.as_str()),
-                        )
-                        .await
-                    {
-                        Ok(resp) => Ok(json!(resp.body)),
-                        Err(code) => Err(code),
+        let hub_local = hub.clone();
+        let issuer_local = issuer.clone();
+        let record_local = record.clone();
+        let masked_local = mask.as_ref().ok().cloned();
+        reads.push(Box::pin(async move {
+            let node = local_misses
+                .first()
+                .map(|i| i.node.clone())
+                .unwrap_or_default();
+            let mut answers = Vec::with_capacity(local_misses.len());
+            for item in local_misses {
+                let outcome = if tokio::time::Instant::now() >= deadline {
+                    Err(Code::Deferred)
+                } else {
+                    match (&sender, &masked_local) {
+                        (Some((sender_issuer, sender_subject)), Some(masked_nodes)) => {
+                            match tokio::time::timeout_at(
+                                deadline,
+                                hub_local.fetch_local_mc_message_body(
+                                    &record_local.principal,
+                                    sender_issuer,
+                                    sender_subject,
+                                    super::transport::grants(&record_local),
+                                    &item.node,
+                                    &item.message_id,
+                                    masked_nodes,
+                                    "mc_local_batch",
+                                    item.receipt.as_ref().map(|r| r.recipient.as_str()),
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(local)) => match issuer_local.authority.masked_nodes() {
+                                    Ok(fresh)
+                                        if hub_local.local_recipient_still_in_scope(
+                                            &local.target_node,
+                                            &local.recipient,
+                                            local.state_epoch.as_deref(),
+                                            local.incarnation,
+                                            super::transport::grants(&record_local),
+                                            &fresh,
+                                            item.receipt.as_ref().map(|r| r.recipient.as_str()),
+                                        ) =>
+                                    {
+                                        Ok(json!(local.response.body))
+                                    }
+                                    _ => Err(Code::NotFoundOrDenied),
+                                },
+                                Ok(Err(code)) => Err(code),
+                                Err(_) => Err(Code::Deferred),
+                            }
+                        }
+                        _ => Err(Code::NotFoundOrDenied),
                     }
-                }
-                _ => Err(Code::NotFoundOrDenied),
-            };
-            now.push((item, outcome));
-        }
+                };
+                answers.push((item, outcome));
+            }
+            (node, answers)
+        }));
     }
-    let mut origins = BTreeMap::<String, Vec<TextItem>>::new();
-    for item in misses {
-        origins.entry(item.node.clone()).or_default().push(item);
-    }
-    let mut reads = Vec::new();
-    let deadline = tokio::time::Instant::now() + READ_WINDOW;
     for (node, items) in origins {
         let fetcher = mask.as_ref().map_err(|_| Code::Internal).and_then(|mask| {
             hub.transcript_fetcher_for(super::transport::grants(&record), &node, mask)
         });
         match fetcher {
-            Ok(fetcher) => reads.push(read_origin(fetcher, node, items, deadline)),
+            Ok(fetcher) => reads.push(Box::pin(read_origin(fetcher, node, items, deadline))),
             Err(code) => now.extend(items.into_iter().map(|item| (item, Err(code)))),
         }
     }
@@ -440,9 +478,11 @@ pub(super) async fn run(
     let mut reads = futures_util::stream::iter(reads).buffer_unordered(ORIGINS_AT_ONCE);
     while let Some((node, answers)) = reads.next().await {
         if let Some(epoch) = epoch {
-            for (item, outcome) in &answers {
-                if let (None, Ok(text)) = (&item.receipt, outcome) {
-                    hub.text_cache.put(key(item, epoch), text.clone());
+            if !hub.is_local_leaf(&node) {
+                for (item, outcome) in &answers {
+                    if let (None, Ok(text)) = (&item.receipt, outcome) {
+                        hub.text_cache.put(key(item, epoch), text.clone());
+                    }
                 }
             }
         }

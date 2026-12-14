@@ -1288,12 +1288,29 @@ async fn maintain_once(state: &State) {
     }
 }
 
+const MC_BODY_PURGE_INTERVAL_TICKS: u32 = 10;
+
 async fn maintain(state: Arc<State>) {
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ticks: u32 = 0;
     loop {
         interval.tick().await;
         maintain_once(&state).await;
+        ticks = ticks.wrapping_add(1);
+        if ticks % MC_BODY_PURGE_INTERVAL_TICKS == 0 {
+            if let Some((db_path, retention)) =
+                state.read_hub.as_ref().and_then(|h| h.local_leaf_policy())
+            {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(conn) = rusqlite::Connection::open(&db_path) {
+                        let _ = conn.busy_timeout(Duration::from_secs(5));
+                        let _ = crate::message_body::purge_mc_sent_bodies(&conn, retention);
+                    }
+                })
+                .await;
+            }
+        }
     }
 }
 
@@ -1568,12 +1585,9 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         if let Some((config, _)) = issuer.send_leaf() {
             if let Ok(leaf_node) = leaf_node_name(&config.cert) {
                 let db_path = config.state_dir.join("xmsg.db");
-                let retention = config.effective_body_retention_secs();
-                if let Ok(conn) = rusqlite::Connection::open(&db_path) {
-                    let _ = conn.busy_timeout(Duration::from_secs(5));
-                    let _ = crate::message_body::install_mc_policy(&conn, retention);
-                }
-                hub.set_local_leaf(leaf_node, db_path);
+                let installed =
+                    apply_local_leaf_policy(&db_path, config.effective_body_retention_secs());
+                hub.set_local_leaf(leaf_node, db_path, installed);
             }
         }
         hub.set_transcript_fetcher(client.clone());
@@ -1642,6 +1656,38 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         let _ = tokio::time::timeout(LEAF_DRAIN, exited).await;
     }
     result
+}
+
+#[cfg(test)]
+pub(crate) fn apply_local_leaf_policy_for_test(
+    db_path: &std::path::Path,
+    retention: Option<u64>,
+) -> Option<u64> {
+    apply_local_leaf_policy(db_path, retention)
+}
+
+fn apply_local_leaf_policy(db_path: &std::path::Path, retention: Option<u64>) -> Option<u64> {
+    let Some(r) = retention.filter(|&v| v > 0) else {
+        if let Ok(conn) = rusqlite::Connection::open(db_path) {
+            let _ = conn.busy_timeout(Duration::from_secs(5));
+            let _ = crate::message_body::install_mc_policy(&conn, None);
+        }
+        return None;
+    };
+    match rusqlite::Connection::open(db_path).and_then(|conn| {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        crate::message_body::install_mc_policy(&conn, Some(r))?;
+        Ok(())
+    }) {
+        Ok(()) => Some(r),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "disabling Mission Control leaf body capture: policy install failed"
+            );
+            None
+        }
+    }
 }
 
 /// Starts the embedded leaf without holding up the collector. Send is published only while the
