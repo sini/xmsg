@@ -494,41 +494,19 @@ jobs:
           ref: ${{ inputs.revision || github.sha }}
       - name: Install toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
-      - name: Preserve admission diagnostics in disposable checkout
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('src/codex.rs')
-          s = p.read_text()
-          old = 'let Ok(watch) = LockLeaseWatch::install(&canon_home, root_id) else {\n                continue;\n            };'
-          new = '''let watch = match LockLeaseWatch::install(&canon_home, root_id) {
-              Ok(watch) => watch,
-              Err(error) => { eprintln!("XF6 install root={root_id} pid={owner_pid}: {error}"); continue; }
-          };'''
-          assert s.count(old) == 1
-          s = s.replace(old, new)
-          old = '.verify_continuity(&config.proc_root, owner_pid, owner_starttime)\n                .is_err()'
-          new = '.verify_continuity(&config.proc_root, owner_pid, owner_starttime)\n                .inspect_err(|error| eprintln!("XF6 verify root={root_id} pid={owner_pid}: {error}"))\n                .is_err()'
-          assert s.count(old) == 1
-          p.write_text(s.replace(old, new))
-          PY
-      - name: Compile once
-        run: cargo +1.95.0 test --locked -j 4 --test gate_ha9_codex --no-run
-      - name: Twenty fixture-suite iterations without retries
-        shell: bash
+      - name: Profile Codex owner proof in isolation and with ordinary library tests
         env:
-          TEST_FILTER: ${{ inputs.test_filter }}
+          CARGO_BUILD_JOBS: 4
         run: |
-          failures=0
-          for iteration in $(seq 1 20); do
-            echo "XF6 iteration=$iteration begin"
-            if cargo +1.95.0 test --locked -j 4 --test gate_ha9_codex "$TEST_FILTER" -- --nocapture > "iteration-$iteration.log" 2>&1; then
-              echo "XF6 iteration=$iteration PASS"
-            else
-              failures=$((failures+1))
-              echo "XF6 iteration=$iteration FAIL"
-            fi
-            cat "iteration-$iteration.log"
-          done
-          echo "XF6 failures=$failures/20"
-          test "$failures" -eq 0
+          sw_vers
+          uname -a
+          cargo +1.95.0 test --locked --lib --no-run
+          set +e
+          cargo +1.95.0 test --locked --lib observation_proves_two_hundred_uncontended_admitted_roots -- --nocapture
+          shared=$?
+          cargo +1.95.0 test --locked --lib observation_profiles_two_hundred_native_owners -- --nocapture
+          native=$?
+          cargo +1.95.0 test --locked --lib -- --show-output > ordinary.log 2>&1
+          loaded=$?
+          rg -n 'inventory profile|200-root observation scan|observation_profiles_two_hundred|observation_proves_two_hundred|test result:' ordinary.log || grep -E 'inventory profile|200-root observation scan|test result:' ordinary.log
+          printf 'profile exits shared=%s native=%s loaded=%s\n' "$shared" "$native" "$loaded"

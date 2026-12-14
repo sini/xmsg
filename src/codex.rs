@@ -3744,6 +3744,26 @@ mod readonly_attribution_tests {
     }
     #[test]
     fn observation_proves_two_hundred_uncontended_admitted_roots() {
+        profile_inventory(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn observation_profiles_two_hundred_native_owners() {
+        profile_inventory(true);
+    }
+
+    fn profile_inventory(native: bool) {
+        struct Owners(Vec<std::process::Child>);
+        impl Drop for Owners {
+            fn drop(&mut self) {
+                for child in &mut self.0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let mut owners = Owners(Vec::new());
         let mut f = fixture();
         let ids: Vec<_> = (0..200)
             .map(|index| format!("00000000-0000-4000-8000-{index:012}"))
@@ -3751,6 +3771,50 @@ mod readonly_attribution_tests {
         for id in &ids {
             root(&mut f, id, 7);
         }
+        if native {
+            f.config.proc_root = PathBuf::from(crate::process::LIVE_PROC_ROOT);
+            for (id, lock) in ids.iter().zip(&f.locks) {
+                let owner = std::process::Command::new("/bin/sleep")
+                    .arg("90")
+                    .stdin(lock.try_clone().unwrap())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let pid = owner.id();
+                owners.0.push(owner);
+                let root = f.store.roots.get_mut(id).unwrap();
+                root.owner_pid = pid;
+                root.owner_starttime = crate::process::starttime(&f.config.proc_root, pid).unwrap();
+            }
+        }
+        let mut fd_time = std::time::Duration::ZERO;
+        let mut metadata_time = std::time::Duration::ZERO;
+        let mut fds = 0;
+        for root in f.store.roots.values() {
+            let started = std::time::Instant::now();
+            let entries = crate::process::strict_open_file_vnodes(
+                &f.config.proc_root,
+                root.owner_pid,
+                &root.owner_starttime,
+                started + std::time::Duration::from_secs(5),
+            )
+            .unwrap();
+            fd_time += started.elapsed();
+            fds += entries.len();
+            assert!(entries
+                .iter()
+                .any(|fd| fd.path == root.watch.lock_path && fd.has_flock));
+            let started = std::time::Instant::now();
+            std::fs::symlink_metadata(&root.watch.lock_path).unwrap();
+            std::fs::symlink_metadata(&root.rollout_path).unwrap();
+            root.rollout_path.canonicalize().unwrap();
+            for _ in 0..3 {
+                root.watch.readonly_watch_clear().unwrap();
+            }
+            metadata_time += started.elapsed();
+        }
+        eprintln!("inventory profile native={native} roots=200 descriptors={fds} fd={fd_time:?} metadata_watch={metadata_time:?}");
         let state = crate::observe_snapshot_tests::inventory_fixture(
             rusqlite::Connection::open(f._dir.path().join("primary.sqlite")).unwrap(),
         );
