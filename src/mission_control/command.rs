@@ -2323,7 +2323,8 @@ impl Issuer {
                         } else {
                             None
                         };
-                        Ok((resolved,
+                        Ok((
+                            resolved,
                             author,
                             plane_a::display_actor(&issuer.config, &state, &record),
                         ))
