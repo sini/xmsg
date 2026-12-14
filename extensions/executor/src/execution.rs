@@ -9,6 +9,7 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const SUPERVISOR_PROTOCOL_VERSION: u16 = 2;
+pub(crate) type StopSigtermReservation = (Option<i64>, Option<String>);
 
 pub(crate) struct HarnessAddressUpdate<'a> {
     pub(crate) state: crate::protocol::HarnessAddressState,
@@ -1711,7 +1712,7 @@ impl Journal {
         now: i64,
         for_replace: bool,
         pid: u32,
-    ) -> Result<Option<(Option<i64>, Option<String>)>, ErrorCode> {
+    ) -> Result<Option<StopSigtermReservation>, ErrorCode> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1722,7 +1723,8 @@ impl Journal {
             return Ok(None);
         };
         let gen_i64 = integer(generation)?;
-        let row: Option<(String, Option<i64>, Option<i64>, Option<String>, i64)> = tx
+        type ExecutionDiagRow = (String, Option<i64>, Option<i64>, Option<String>, i64);
+        let row: Option<ExecutionDiagRow> = tx
             .query_row(
                 "SELECT state,diagnostic_pid,diagnostic_start,diagnostic_boot,stop_sigterm_attempted
                  FROM executions WHERE session_id=?1 AND generation=?2",
