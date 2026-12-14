@@ -797,7 +797,8 @@ export class Client {
           this.reconcileSends();
           this.pump();
         }
-        this.emit(changed || complete || msg.type === "hello" || msg.type === "snapshot" ? "data" : "status");
+        const immediate = complete || msg.type === "hello" || msg.type === "snapshot";
+        this.emit(changed || immediate ? "data" : "status", immediate);
       } catch (err) {
         this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
         ws.close(4400, "decode error");

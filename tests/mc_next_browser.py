@@ -3276,6 +3276,7 @@ def cell_stop_confirm(run):
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
         stop = page.get_by_role("button", name="Review stop")
+        expect(stop).to_be_enabled()
         stop.focus()
         page.keyboard.press("Tab")
         page.keyboard.press("Shift+Tab")
