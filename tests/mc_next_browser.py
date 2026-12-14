@@ -2641,7 +2641,8 @@ def cell_send_golden(run):
 
 def cell_message_links(run):
     url = "https://example.test/path?q=one"
-    message = f"See {url}. javascript:alert(1) data:text/plain,(https://inert.test) <img src=x onerror=alert(1)>"
+    message = (f"See {url}. https://user@example.test/ https://:fixture@example.test/"
+               " javascript:alert(1) data:text/plain,(https://inert.test) <img src=x onerror=alert(1)>")
     mid = f"m-{PAIRS - 1}"
     original, BODIES[mid] = BODIES[mid], message
     context, page = run.page(conv_hash(WS1, LEAD))
@@ -2675,10 +2676,17 @@ def cell_send_receipt(run):
         page.keyboard.press("Shift+Enter")
         page.keyboard.type("and report the closure size.", delay=5)
         text = "Synthetic send: rerun module 11\nand report the closure size."
-        for ime in ({"isComposing": True}, {"keyCode": 229}):
-            draft.dispatch_event("keydown", {"key": "Enter", "bubbles": True, **ime})
+        for shortcut in ({"isComposing": True}, {"keyCode": 229}, {"ctrlKey": True},
+                         {"altKey": True}, {"metaKey": True}):
+            allowed = draft.evaluate("""(input, init) => {
+                const event = new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true, ...init});
+                if (init.keyCode) Object.defineProperty(event, 'keyCode', {value: init.keyCode});
+                return input.dispatchEvent(event);
+            }""", shortcut)
+            assert allowed, f"Composer intercepted {shortcut}"
+        draft.dispatch_event("keydown", {"key": "Enter", "repeat": True, "bubbles": True})
         page.wait_for_timeout(300)
-        assert not frames_of(run.fx, "prepare"), "newline or IME Enter sent the draft"
+        assert not frames_of(run.fx, "prepare"), "newline, IME Enter, or a shortcut sent the draft"
         expect(draft).to_have_value(text)
         page.keyboard.press("Enter")
         expect(send_state(page)).to_have_attribute("data-send-state", "committing", timeout=5000)

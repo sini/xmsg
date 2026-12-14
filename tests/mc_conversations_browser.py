@@ -953,15 +953,22 @@ def cell_send_owner(browser, origin, fx):
         draft.press("Shift+Enter")
         expect(draft).to_have_value("Status of the conversations preview?\n")
         before = len(fx.frames)
-        for ime in ({"isComposing": True}, {"keyCode": 229}):
-            draft.dispatch_event("keydown", {"key": "Enter", "bubbles": True, **ime})
+        for shortcut in ({"isComposing": True}, {"keyCode": 229}, {"ctrlKey": True},
+                         {"altKey": True}, {"metaKey": True}):
+            allowed = draft.evaluate("""(input, init) => {
+                const event = new KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true, ...init});
+                if (init.keyCode) Object.defineProperty(event, 'keyCode', {value: init.keyCode});
+                return input.dispatchEvent(event);
+            }""", shortcut)
+            assert allowed, f"Composer intercepted {shortcut}"
+        draft.dispatch_event("keydown", {"key": "Enter", "repeat": True, "bubbles": True})
         page.evaluate("""() => {
             document.body.dataset.sawUnknown = "false";
             new MutationObserver(() => {
                 if (document.querySelector('[data-send-state="unknown"]')) document.body.dataset.sawUnknown = "true";
             }).observe(document.body, {childList: true, subtree: true, attributes: true, attributeFilter: ["data-send-state"]});
         }""")
-        assert not any(f.get("verb") == "send" for f in fx.frames[before:]), "IME Enter sent the draft"
+        assert not any(f.get("verb") == "send" for f in fx.frames[before:]), "IME Enter or a shortcut sent the draft"
         draft.press("Enter")
         status = composer.locator("[data-send-state]")
         expect(status).to_have_attribute("data-send-state", "sending")
@@ -1065,7 +1072,8 @@ def wait_for(pred, ms=5000, what="condition"):
 
 def cell_message_links(browser, origin, fx):
     url = "https://example.test/path?q=one"
-    message = f"See {url}. javascript:alert(1) data:text/plain,(https://inert.test) <img src=x onerror=alert(1)>"
+    message = (f"See {url}. https://user@example.test/ https://:fixture@example.test/"
+               " javascript:alert(1) data:text/plain,(https://inert.test) <img src=x onerror=alert(1)>")
     fx.body_overrides["m-docs"] = message
     context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
     try:

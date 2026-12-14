@@ -1,5 +1,6 @@
 export function submitComposerOnEnter(event: KeyboardEvent, button: HTMLButtonElement | null): void {
-  if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+  if (event.key !== "Enter" || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey ||
+      event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
   event.preventDefault();
   if (!event.repeat) button?.click();
 }
@@ -21,7 +22,7 @@ export function messageTextParts(text: string): MessagePart[] {
     } catch {
       continue;
     }
-    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) continue;
     if (end < start) parts.push({ text: text.slice(end, start) });
     parts.push({ text: label, href: url.href });
     end = start + label.length;
