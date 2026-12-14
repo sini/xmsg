@@ -73,7 +73,7 @@ REDRIVE = """    #[cfg(test)]
 CASES = {
     "m-sc14-redrive-after-restart": (
         CRASH,
-        "first restart redrove a command",
+        "first: unexpected daemon POST",
         (
             (
                 ISSUER,
@@ -99,7 +99,7 @@ CASES = {
                 SPAWN,
                 """    #[cfg(test)]
     pub(super) fn mutant_redrive_submitting(self: &Arc<Self>) {
-        if self.commands.double.is_none() {
+        if !self.commands.submits_sends() {
             return;
         }
         let rows = {
@@ -120,7 +120,7 @@ CASES = {
     }
 
 """
-                + REDRIVE
+                + REDRIVE.replace("spawn_command_double", "spawn_send_submission")
                 + SPAWN,
             ),
         ),
