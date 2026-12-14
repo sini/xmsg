@@ -953,6 +953,7 @@ export class RosterStore {
         return false;
       }
     }
+    return false;
   }
 
   beginHistory(id: number, before?: string, jump = false): void {

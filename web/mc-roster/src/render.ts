@@ -197,7 +197,7 @@ export interface RenderCallbacks {
   onLoadHistory?: () => void;
   onJumpLatestHistory?: () => void;
   onLoadTranscript?: (node: string, messageId: string, after?: number) => void;
-  onContinueText?: (node: string, messageId: string, seq?: number) => void;
+  onContinueText?: ConversationCallbacks["onContinueText"];
   onLoadMessageBody?: (node: string, messageId: string) => void;
   sendState?: (agent: Agent) => SendView | undefined;
   onSend?: (agent: Agent, text: string) => void;
@@ -779,7 +779,7 @@ export class RosterRenderer {
         }
         wrap.append(b, note);
       } else {
-        b.addEventListener("click", run);
+        if (run) b.addEventListener("click", run);
         wrap.appendChild(b);
       }
       actions.appendChild(wrap);
@@ -1977,7 +1977,7 @@ export class RosterRenderer {
       for (const { event } of data.exchanges.slice(-10)) {
         const li = el("li", "mc-mono",
           `${event.kind}: ${event.from ?? "?"} → ${event.to ?? "?"} (${event.available})`);
-        li.dataset.keep = `ex:${event.seq}:${event.kind}:${event.message_id ?? ""}:${event.reply_id ?? ""}`;
+        li.dataset.keep = `ex:${event.sequence}:${event.kind}:${event.message_id ?? ""}:${event.reply_id ?? ""}`;
         exchanges.appendChild(li);
       }
       if (exchanges.childElementCount) {
