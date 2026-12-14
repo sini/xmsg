@@ -1050,6 +1050,7 @@ impl CommandLane {
 pub(super) struct Reply {
     pub(super) body: Value,
     pub(super) request: Option<StoredCommandRequest>,
+    commit_audited: bool,
 }
 
 impl Reply {
@@ -1058,7 +1059,11 @@ impl Reply {
         if let Some(id) = id {
             body["re"] = json!(id);
         }
-        Self { body, request }
+        Self {
+            body,
+            request,
+            commit_audited: false,
+        }
     }
 }
 
@@ -1468,12 +1473,39 @@ impl Issuer {
         } else {
             self.command_inner(record, carrier, message)
         };
+        if result.as_ref().is_ok_and(|reply| reply.commit_audited) {
+            return result;
+        }
         let state = self.authority.locked()?;
+        let grant_name = state.grant_name(&record.record_id)?;
+        self.audit_command(
+            &state.conn,
+            record,
+            action,
+            &id,
+            supplied.as_ref(),
+            &result,
+            grant_name,
+        )?;
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit_command(
+        &self,
+        conn: &rusqlite::Connection,
+        record: &Record,
+        action: &str,
+        id: &str,
+        supplied: Option<&PreparedRequest>,
+        result: &Result<Reply, Refusal>,
+        grant_name: Option<String>,
+    ) -> Result<(), Refusal> {
         let stored_req = result
             .as_ref()
             .ok()
             .and_then(|reply| reply.request.as_ref());
-        let (node, endpoint, verb) = match (stored_req, supplied.as_ref()) {
+        let (node, endpoint, verb) = match (stored_req, supplied) {
             (Some(r), _) => (Some(r.node()), r.endpoint(), Some(r.verb_str())),
             (None, Some(r)) => (Some(r.node()), r.endpoint(), Some(r.verb_str())),
             (None, None) => (None, None, None),
@@ -1482,7 +1514,7 @@ impl Issuer {
             Grants::Delegated { grant } => (grant.holder.as_str(), record.on_behalf_of.as_deref()),
             _ => (record.principal.as_str(), None),
         };
-        let outcome = match &result {
+        let outcome = match result {
             Ok(reply) => reply.body["outcome"].as_str().unwrap_or("prepared"),
             Err(refusal) if *refusal == Refusal::RATE_LIMIT => "rate_limited",
             Err(refusal) if *refusal == Refusal::UNAVAILABLE => "unavailable",
@@ -1493,7 +1525,6 @@ impl Issuer {
             .map(|r| executor_request_id(&record.principal, r.request_id()))
             .or_else(|| {
                 supplied
-                    .as_ref()
                     .filter(|r| {
                         matches!(
                             r,
@@ -1506,7 +1537,6 @@ impl Issuer {
                     })
                     .map(|r| executor_request_id(&record.principal, r.request_id()))
             });
-        let grant_name = state.grant_name(&record.record_id)?;
         let receipt_id = result
             .as_ref()
             .ok()
@@ -1515,13 +1545,13 @@ impl Issuer {
             .as_ref()
             .ok()
             .and_then(|reply| reply.body["code"].as_str());
-        state.conn.execute(
+        conn.execute(
             "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, executor_request_id, grant_name, receipt_id, code)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             rusqlite::params![self.commands.now() / 1_000, action, record.principal, record.record_id,
                 actor, owner, node, endpoint, verb, id, outcome, executor_id, grant_name, receipt_id, code],
         ).map_err(store_error)?;
-        result
+        Ok(())
     }
 
     fn command_inner(
@@ -2001,6 +2031,37 @@ impl Issuer {
                     .ok_or(Refusal::NOT_FOUND)?;
                 let request = decode(&row.request_json)?;
                 self.command_entitled_stored(&state, &record.record_id, &request)?;
+                let mut row = row;
+                if matches!(row.state, Phase::Reserved | Phase::Submitting)
+                    && self
+                        .commands
+                        .work
+                        .lock()
+                        .is_ok_and(|work| !work.contains_key(&row.record_id))
+                {
+                    let tx = state.conn.transaction().map_err(store_error)?;
+                    let recovered = store::transition(
+                        &tx,
+                        &row.principal,
+                        &row.request_id,
+                        store::Transition {
+                            from: row.state,
+                            to: Phase::EffectUnknown,
+                            code: None,
+                            now: at,
+                            held_at: None,
+                        },
+                    )
+                    .map_err(store_error)?;
+                    store::scrub_choice_answers(&tx, Some((&row.principal, &row.request_id)))
+                        .map_err(store_error)?;
+                    tx.commit().map_err(store_error)?;
+                    if recovered {
+                        row.state = Phase::EffectUnknown;
+                        row.code = None;
+                        row.at = at;
+                    }
+                }
                 Ok(stored(&self.commands, id, &row, true, request))
             }
             CommandRequest::Commit {
@@ -2135,6 +2196,9 @@ impl Issuer {
             pending_hold,
             executor_json: None,
         };
+        let grant_name = state.grant_name(&record.record_id)?;
+        let mut pending = stored(&self.commands, id, &row, false, request.clone());
+        pending.commit_audited = true;
         {
             let tx = state.conn.transaction().map_err(store_error)?;
             if !store::insert_reservation(&tx, &row).map_err(store_error)?
@@ -2142,9 +2206,39 @@ impl Issuer {
             {
                 return Err(Refusal::UNAVAILABLE);
             }
+            self.audit_command(
+                &tx,
+                record,
+                "command_commit",
+                request_id,
+                None,
+                &Ok(pending.clone()),
+                grant_name,
+            )?;
             tx.commit().map_err(store_error)?;
         }
 
+        let handoff = self.handoff_reserved(state, row, request, slot, id);
+        match handoff {
+            Ok(mut reply) => {
+                reply.commit_audited = true;
+                Ok(reply)
+            }
+            Err(error) => {
+                tracing::warn!(?error, "command handoff interrupted after reservation");
+                Ok(pending)
+            }
+        }
+    }
+
+    fn handoff_reserved(
+        self: &Arc<Self>,
+        state: std::sync::MutexGuard<'_, State>,
+        row: Reservation,
+        request: StoredCommandRequest,
+        slot: WorkSlot,
+        id: Option<u32>,
+    ) -> Result<Reply, Refusal> {
         #[cfg(test)]
         {
             self.commands.record_phase(Phase::Reserved);
@@ -2169,7 +2263,7 @@ impl Issuer {
         }
         let state = self.authority.locked()?;
         let checked = self
-            .command_entitled_stored(&state, &record.record_id, &request)
+            .command_entitled_stored(&state, &row.record_id, &request)
             .map_err(|_| "denied")
             .and_then(|_| match &request {
                 StoredCommandRequest::Decide(_) => Ok(()),
@@ -2179,7 +2273,7 @@ impl Issuer {
         let is_executor = request.is_executor();
         let (to, code) = match checked {
             Err(code) => (Phase::Refused, Some(code)),
-            Ok(()) if pending_hold => (Phase::Held, None),
+            Ok(()) if row.pending_hold => (Phase::Held, None),
             Ok(()) if is_executor || is_decide => (Phase::Submitting, None),
             #[cfg(test)]
             Ok(()) if self.commands.double.is_some() => (Phase::Submitting, None),
@@ -2192,10 +2286,10 @@ impl Issuer {
             } else {
                 None
             };
-        Self::move_reserved(&state, &row, to, code, at)?;
+        Self::move_reserved(&state, &row, to, code, row.at)?;
         #[cfg(test)]
         self.commands.record_phase(to);
-        let row = store::reservation(&state.conn, &record.principal, request_id)
+        let row = store::reservation(&state.conn, &row.principal, &row.request_id)
             .map_err(store_error)?
             .ok_or(Refusal::UNAVAILABLE)?;
         if to == Phase::Submitting && is_executor {
@@ -2999,13 +3093,15 @@ impl Issuer {
         }
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
-            {
+            let current = (|| {
                 let state = self.authority.locked()?;
                 self.command_entitled_stored(&state, &record.record_id, request)?;
-                let row = store::reservation(&state.conn, &record.principal, request.request_id())
+                store::reservation(&state.conn, &record.principal, request.request_id())
                     .map_err(store_error)?
-                    .ok_or(Refusal::NOT_FOUND)?;
-                if row.state != Phase::Submitting {
+                    .ok_or(Refusal::NOT_FOUND)
+            })();
+            match current {
+                Ok(row) if row.state != Phase::Submitting => {
                     return Ok(stored(
                         &self.commands,
                         None,
@@ -3014,6 +3110,9 @@ impl Issuer {
                         request.clone(),
                     ));
                 }
+                Ok(_) => {}
+                Err(Refusal::UNAVAILABLE) if reply.commit_audited => return Ok(reply),
+                Err(error) => return Err(error),
             }
             if tokio::time::Instant::now() >= deadline {
                 return Ok(reply);
@@ -4243,6 +4342,74 @@ pub(super) mod tests {
         );
     }
 
+    fn fail_commit_audit(issuer: &Issuer) {
+        issuer
+            .authority
+            .locked()
+            .unwrap()
+            .conn
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_commit_audit BEFORE INSERT ON audit
+             WHEN NEW.action = 'command_commit'
+             BEGIN SELECT RAISE(ABORT, 'injected commit audit failure'); END;",
+            )
+            .unwrap();
+    }
+
+    fn restore_commit_audit(issuer: &Issuer) {
+        issuer
+            .authority
+            .locked()
+            .unwrap()
+            .conn
+            .execute_batch("DROP TRIGGER fail_commit_audit")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_reservation_rolls_back_on_audit_fault_and_recovers_interrupted_handoff() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, fixture, double) =
+            super::super::tests::command_double_transport_fixture(&oidc, &dir).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        fixture.bind(target());
+        let record = &native.record;
+        let approved = prepare(&issuer, record, "http", request(1, now_ms(), "fixture")).unwrap();
+        let id = approved.body["request_id"].as_str().unwrap();
+
+        fail_commit_audit(&issuer);
+        assert_eq!(
+            commit(&issuer, record, "http", &approved).err(),
+            Some(Refusal::UNAVAILABLE)
+        );
+        assert_eq!(
+            lookup(&issuer, record, "http", id).err(),
+            Some(Refusal::NOT_FOUND)
+        );
+        assert!(double.requests.lock().unwrap().is_empty());
+        restore_commit_audit(&issuer);
+
+        {
+            let state = issuer.authority.locked().unwrap();
+            state.conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_handoff BEFORE UPDATE OF state ON command_reservations
+                 WHEN NEW.state = 'submitting'
+                 BEGIN SELECT RAISE(ABORT, 'injected handoff failure'); END;",
+            ).unwrap();
+        }
+        let pending = commit(&issuer, record, "http", &approved).unwrap();
+        assert_eq!(pending.body["request_id"], id);
+        assert_eq!(pending.body["code"], "pending");
+        let recovered = lookup(&issuer, record, "http", id).unwrap();
+        assert_eq!(recovered.body["receipt_id"], pending.body["receipt_id"]);
+        assert_eq!(recovered.body["code"], "outcome_unknown");
+        let replay = commit(&issuer, record, "http", &approved).unwrap();
+        assert_eq!(replay.body["receipt_id"], pending.body["receipt_id"]);
+        assert_eq!(replay.body["code"], "outcome_unknown");
+        assert!(double.requests.lock().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn lifecycle_real_reply_shapes_settle_and_persist_dispatch_and_stop_receipts() {
         use std::os::unix::fs::PermissionsExt;
@@ -4296,6 +4463,25 @@ pub(super) mod tests {
                 );
             } else {
                 assert_eq!(approved.body["presentation"]["template"]["backend"], "tmux");
+            }
+            if expected_verb == "dispatch" {
+                fail_commit_audit(&issuer);
+                let id = approved.body["request_id"].as_str().unwrap();
+                assert_eq!(
+                    commit(&issuer, &native.record, "http", &approved).err(),
+                    Some(Refusal::UNAVAILABLE)
+                );
+                assert_eq!(
+                    lookup(&issuer, &native.record, "http", id).err(),
+                    Some(Refusal::NOT_FOUND)
+                );
+                assert!(tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    listener.accept()
+                )
+                .await
+                .is_err());
+                restore_commit_audit(&issuer);
             }
             let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
             let (stream, _) =
@@ -6089,7 +6275,7 @@ pub(super) mod tests {
         for (id, receipt) in earlier {
             let answer = lookup(&issuer, &native.record, "http", &id).unwrap();
             assert_eq!(answer.body["receipt_id"], receipt);
-            assert_eq!(answer.body["code"], "interrupted");
+            assert_eq!(answer.body["code"], "outcome_unknown");
         }
         assert_eq!(
             commit(&issuer, &native.record, "http", &excess)

@@ -28,7 +28,7 @@ PRIORITY_TEST = "mission_control::command_priority_tests::"
 CLIENT_TEST = "mission_control_client::command_review::tests::"
 
 FRESH_AUTH = """        let checked = self
-            .command_entitled_stored(&state, &record.record_id, &request)
+            .command_entitled_stored(&state, &row.record_id, &request)
             .map_err(|_| "denied")
             .and_then(|_| match &request {
                 StoredCommandRequest::Decide(_) => Ok(()),
@@ -136,6 +136,21 @@ CASES = {
                 || !store::consume_intent(&tx, &hash).map_err(store_error)?
             {""",
                 """            if !store::insert_reservation(&tx, &row).map_err(store_error)? {""",
+            ),
+            edit(
+                COMMAND,
+                "self.handoff_reserved(state, row, request, slot, id)",
+                "self.handoff_reserved(state, row, request, slot, id, hash)",
+            ),
+            edit(
+                COMMAND,
+                """        slot: WorkSlot,
+        id: Option<u32>,
+    ) -> Result<Reply, Refusal> {""",
+                """        slot: WorkSlot,
+        id: Option<u32>,
+        hash: [u8; 32],
+    ) -> Result<Reply, Refusal> {""",
             ),
             edit(
                 COMMAND,
@@ -258,11 +273,11 @@ pub(super) struct Transition""",
             ),
             edit(
                 COMMAND,
-                """        let row = store::reservation(&state.conn, &record.principal, request_id)
+                """        let row = store::reservation(&state.conn, &row.principal, &row.request_id)
             .map_err(store_error)?
             .ok_or(Refusal::UNAVAILABLE)?;
         if to == Phase::Submitting && is_executor {""",
-                """        let row = store::reservation_with_digest(&state.conn, &record.principal, request_id, &row.digest)
+                """        let row = store::reservation_with_digest(&state.conn, &row.principal, &row.request_id, &row.digest)
             .map_err(store_error)?
             .ok_or(Refusal::UNAVAILABLE)?;
         if to == Phase::Submitting && is_executor {""",
@@ -457,7 +472,7 @@ pub(super) struct Transition""",
     "m-sc12-submit-held-immediately": (
         STATE_TEST + "sc12_held_confirm_and_decline_each_settle_once",
         'right: "held"',
-        (edit(COMMAND, "            Ok(()) if pending_hold => (Phase::Held, None),\n", ""),),
+        (edit(COMMAND, "            Ok(()) if row.pending_hold => (Phase::Held, None),\n", ""),),
     ),
     "m-sc12b-confirm-an-expired-unswept-hold": (
         STATE_TEST + "sc12_held_confirm_and_decline_each_settle_once",
@@ -660,17 +675,13 @@ pub(super) struct Transition""",
                 COMMAND,
                 """                let request = decode(&row.request_json)?;
                 self.command_entitled_stored(&state, &record.record_id, &request)?;
-                Ok(stored(&self.commands, id, &row, true, request))
-            }
-            CommandRequest::Commit {""",
+                let mut row = row;""",
                 """                let request = decode(&row.request_json)?;
                 self.command_entitled_stored(&state, &record.record_id, &request)?;
                 if self.commands.bind(&request).is_err() {
                     return Err(Refusal::NOT_FOUND);
                 }
-                Ok(stored(&self.commands, id, &row, true, request))
-            }
-            CommandRequest::Commit {""",
+                let mut row = row;""",
             ),
         ),
     ),

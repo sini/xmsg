@@ -1365,10 +1365,14 @@ stored request and works across a target rebind. The receipt excludes command
 text. An executor admission includes the executor’s receipt for its target. After a lost reply, use lookup with the original
 request ID. Command clients send no commit on reconnect.
 
-At startup, abandoned reservations settle as `refused{interrupted}`,
-and a previously submitting reservation settles as `effect_unknown`.
-Startup releases the abandoned capacity charges and never resubmits a
-request. Held requests stay eligible for their normal settlement. A silent executor connection reaches the submission timeout and
+The commit audit, receipt reservation, and intent consumption commit together
+before submission. If that transaction fails, there is no reservation or
+submission. After a reservation commits, an interrupted handoff returns the
+same request and receipt IDs. Recovery after restart, or lookup of an orphan
+with no active submitter, keeps the receipt and settles it as `effect_unknown`.
+For Send the `code` distinguishes `pending` from terminal `outcome_unknown`.
+Lookup never resubmits a request. Recovery releases abandoned capacity charges.
+Held requests stay eligible for their normal settlement. A silent executor connection reaches the submission timeout and
 settles as `effect_unknown`. Final receipts and consumed intent bindings remain recoverable
 through the configured retention window (30 days by default). Retention
 must exceed the maximum age for a new request (one day by default).

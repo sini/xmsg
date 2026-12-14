@@ -260,7 +260,7 @@ pub(super) fn transition(
 ) -> Result<bool> {
     use State::*;
     match (change.from, change.to) {
-        (Reserved, Held | Submitting | Refused)
+        (Reserved, Held | Submitting | Refused | EffectUnknown)
         | (Held, Submitting | Refused)
         | (Submitting, Admitted | Refused | EffectUnknown) => {}
         _ => return Ok(false),
@@ -372,7 +372,7 @@ pub(super) fn recover(conn: &mut Connection, now: i64) -> Result<Recovery> {
     let tx = conn.transaction()?;
     let reserved = tx.execute(
         "UPDATE command_reservations
-         SET state = 'refused', code = 'interrupted', at = ?, pending_hold = 0
+         SET state = 'effect_unknown', code = NULL, at = ?, pending_hold = 0
          WHERE state = 'reserved'",
         [now],
     )?;
@@ -582,7 +582,7 @@ mod tests {
         assert_eq!(refused.receipt_id, abandoned.receipt_id);
         assert_eq!(
             (refused.state, refused.code.as_deref(), refused.at),
-            (State::Refused, Some("interrupted"), 200)
+            (State::EffectUnknown, None, 200)
         );
         let unknown = reservation(&conn, "a", "two").unwrap().unwrap();
         assert_eq!(unknown.receipt_id, submitting.receipt_id);
