@@ -470,8 +470,8 @@ export class RosterRenderer {
     if (field) {
       const restored = Array.from(this.liveRoot.querySelectorAll<HTMLElement>("[data-executor-field]"))
         .find((candidate) => candidate.dataset.executorField === field);
-      restored?.focus({ preventScroll: true });
-      if ((focused instanceof HTMLTextAreaElement || focused instanceof HTMLInputElement) &&
+      if (restored !== focused) restored?.focus({ preventScroll: true });
+      if (restored !== focused && (focused instanceof HTMLTextAreaElement || focused instanceof HTMLInputElement) &&
           (restored instanceof HTMLTextAreaElement || restored instanceof HTMLInputElement) &&
           focused.selectionStart !== null && focused.selectionEnd !== null) {
         restored.setSelectionRange(focused.selectionStart, focused.selectionEnd);
