@@ -1991,7 +1991,7 @@ class MissionControlClient {
   }
 }
 
-if (typeof process !== "undefined" && (process as { versions?: { node?: string } }).versions?.node) {
+if ((globalThis as { process?: { versions?: { node?: string } } }).process?.versions?.node) {
   (globalThis as Record<string, unknown>).__MissionControlClient = MissionControlClient;
 }
 if (typeof window !== "undefined") {

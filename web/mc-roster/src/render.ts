@@ -201,6 +201,7 @@ export interface RenderCallbacks {
   onLoadMessageBody?: (node: string, messageId: string) => void;
   sendState?: (agent: Agent) => SendView | undefined;
   onSend?: (agent: Agent, text: string) => void;
+  onCheckStatus?: (agent: Agent) => void;
 }
 
 export class RosterRenderer {
@@ -694,6 +695,7 @@ export class RosterRenderer {
       canSend: store.capabilities.includes("send"),
       sendState: cb.sendState,
       onSend: cb.onSend,
+      onCheckStatus: cb.onCheckStatus,
     };
   }
 
