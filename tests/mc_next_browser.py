@@ -4584,8 +4584,8 @@ MUTANTS = [
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
      "      this.suspendReads();", "      this.suspendReads();\n      this.harness = null;"),
     ("mobile-clear-on-lease-rotation", "mobile-continuity", "client.ts",
-     '        if (hadAdmission && ev.reason === "lease_expired") {\n          if (this.readmit()) return;',
-     '        if (hadAdmission && ev.reason === "lease_expired") {\n          this.dropProtected("lease_expired");\n          if (this.readmit()) return;'),
+     '        if (hadAdmission && reason === "lease_expired") {\n          if (this.readmit()) return;',
+     '        if (hadAdmission && reason === "lease_expired") {\n          this.dropProtected("lease_expired");\n          if (this.readmit()) return;'),
     ("mobile-ignore-narrowed-scope", "mobile-scope-narrows", "client.ts",
      '    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, (receipt) =>\n'
      '      caps.includes("recipient_body") && witnessed(\n'
@@ -4596,7 +4596,7 @@ MUTANTS = [
      "const complete = confirmed || legacySnapshot;",
      'const complete = confirmed || legacySnapshot || (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume");'),
     ("mobile-retain-invalid-credentials", "mobile-nonlease-expiry", "client.ts",
-     'if (hadAdmission && ev.reason === "lease_expired")', 'if (hadAdmission)'),
+     'if (hadAdmission && reason === "lease_expired")', 'if (hadAdmission)'),
     ("mobile-treat-partial-inventory-as-terminal", "mobile-live-lane-continuity", "client.ts",
      'const canRetryBinding = msg.code === "not_found_or_denied" && view.checkpoint !== undefined;', "const canRetryBinding = false;"),
     ("mobile-ignore-admission-denial", "mobile-admission-refusal", "client.ts",
@@ -4685,7 +4685,7 @@ MUTANTS = [
      "      } else {\n        this.scrollToAnchor(anchor);\n      }",
      "      } else {\n        this.scrollToAnchor(null);\n      }"),
     ("revoke-as-reconnect", "revoke", "client.ts",
-     "      } else if (ev.code === 4403) {", "      } else if (false) {"),
+     "      } else if (code === 4403) {", "      } else if (false) {"),
     ("revoke-keeps-bodies", "scope-reset", "../../mc-roster/src/projection.ts",
      "    this.clearGrantScoped();\n    this.nodes.clear();\n", "    this.nodes.clear();\n"),
     ("restore-unchecked", "replacement", "app.tsx",
