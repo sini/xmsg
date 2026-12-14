@@ -2,7 +2,7 @@
 //! own rows and no control, the in-memory cache (warm reload, expiry, revocation, grant change,
 //! another principal) and the per-batch origin cap.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -213,6 +213,7 @@ struct Stub {
     peak: AtomicUsize,
     delay: Duration,
     defer_tail: bool,
+    interrupt_once: AtomicBool,
     pause: Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>,
 }
 
@@ -233,6 +234,9 @@ impl TranscriptFetcher for Stub {
             if let Some(pause) = pause {
                 pause.0.notify_one();
                 pause.1.notified().await;
+            }
+            if self.interrupt_once.swap(false, Ordering::SeqCst) {
+                return Err(crate::observe_collector_net::Error::ReadInterrupted);
             }
             let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.peak.fetch_max(now, Ordering::SeqCst);
@@ -1164,4 +1168,38 @@ async fn mask_applied_during_body_fetch_prevents_both_writer_releases() {
             .set_node_masked("fixture.node", false)
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn interrupted_text_batch_retries_only_with_the_current_grant() {
+    let source = Arc::new(Stub::default());
+    let h = harness(&["fixture.node"], source.clone()).await;
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    source.interrupt_once.store(true, Ordering::SeqCst);
+    send(&mut socket, batch(2, &[("fixture.node", "recover", None)])).await;
+    let response = response_for(&mut socket, 2).await;
+    assert!(has_text(&response), "{response}");
+    assert_eq!(source.batches(), 2);
+
+    let (mut socket, _) = h.connect(&h.native.handle).await;
+    let pause: Arc<(tokio::sync::Notify, tokio::sync::Notify)> = Arc::default();
+    *source.pause.lock().unwrap() = Some(pause.clone());
+    source.interrupt_once.store(true, Ordering::SeqCst);
+    send(
+        &mut socket,
+        batch(2, &[("fixture.node", "withdrawn", None)]),
+    )
+    .await;
+    timeout(WAIT, pause.0.notified())
+        .await
+        .expect("initial read started");
+    h.issuer
+        .authority
+        .set_node_masked("fixture.node", true)
+        .unwrap();
+    pause.1.notify_one();
+    let response = response_for(&mut socket, 2).await;
+    assert_eq!(response["code"], "not_found_or_denied", "{response}");
+    assert!(!has_text(&response), "{response}");
+    assert_eq!(source.batches(), 3, "revoked origin read was sent again");
 }

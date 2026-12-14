@@ -221,6 +221,11 @@ async fn read_origin(
     node: String,
     items: Vec<TextItem>,
     deadline: tokio::time::Instant,
+    before_retry: impl FnOnce(
+        &Arc<dyn super::upstream::TranscriptFetcher>,
+        &str,
+        &[TextItem],
+    ) -> Result<(), crate::observe_collector_net::Error>,
 ) -> (String, Vec<(TextItem, Outcome)>) {
     let queries: Vec<TextQuery> = items
         .iter()
@@ -234,7 +239,11 @@ async fn read_origin(
     let read = if tokio::time::Instant::now() >= deadline {
         Err(Error::Pending)
     } else {
-        tokio::time::timeout_at(deadline, fetcher.fetch_texts(&node, &queries))
+        let read = crate::observe_collector_net::retry_read_once(
+            || fetcher.fetch_texts(&node, &queries),
+            || before_retry(&fetcher, &node, &items),
+        );
+        tokio::time::timeout_at(deadline, read)
             .await
             .unwrap_or(Err(Error::Pending))
     }
@@ -388,7 +397,48 @@ pub(super) async fn run(
             hub.transcript_fetcher_for(super::transport::grants(&record), &node, mask)
         });
         match fetcher {
-            Ok(fetcher) => reads.push(read_origin(fetcher, node, items, deadline)),
+            Ok(fetcher) => reads.push(read_origin(
+                fetcher,
+                node,
+                items,
+                deadline,
+                |fetcher, node, items| {
+                    use crate::observe_collector_net::Error;
+                    let state = issuer.authority.locked().map_err(|_| Error::Unavailable)?;
+                    let current = state
+                        .command_record(&record.record_id)
+                        .map_err(|_| Error::Denied)?;
+                    if state.node_masked(node)
+                        || record.policy_generation != current.policy_generation
+                        || record.grants != current.grants
+                        || items.iter().any(|item| {
+                            let allowed = if item.seq.is_none() {
+                                state.allows_message_body(&current, Some(node))
+                            } else {
+                                current.class != Class::Viewer
+                                    && current.grants.allows_transcript_node(node)
+                            };
+                            !allowed
+                                || item.receipt.as_ref().is_some_and(|receipt| {
+                                    !recipient_current(&hub, node, &item.message_id, receipt)
+                                })
+                        })
+                    {
+                        return Err(Error::Denied);
+                    }
+                    let confirmed = hub
+                        .transcript_fetcher_for(
+                            super::transport::grants(&current),
+                            node,
+                            &HashSet::new(),
+                        )
+                        .map_err(|_| Error::Denied)?;
+                    if !Arc::ptr_eq(fetcher, &confirmed) {
+                        return Err(Error::Denied);
+                    }
+                    Ok(())
+                },
+            )),
             Err(code) => now.extend(items.into_iter().map(|item| (item, Err(code)))),
         }
     }
