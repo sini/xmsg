@@ -566,7 +566,7 @@ fn read_arrival(
     destination: &str,
 ) -> rusqlite::Result<Option<Arrival>> {
     let delivered_at: Option<i64> = conn.query_row(
-        "SELECT delivered_at FROM instance_queue WHERE id=?1 AND instance_id=?2 AND delivered_at IS NOT NULL",
+        "SELECT delivered_at FROM instance_queue WHERE id=?1 AND instance_id=?2 AND delivered_at IS NOT NULL AND moved_at IS NULL",
         rusqlite::params![id, recipient], |row| row.get(0),
     ).optional()?;
     delivered_at
@@ -728,7 +728,7 @@ fn read_transfer(conn: &Connection, id: &str) -> rusqlite::Result<Transfer> {
         message: read_message(conn, id)?,
         instance: conn
             .query_row(
-                "SELECT instance_id,delivered_at FROM instance_queue WHERE id=?1",
+                "SELECT instance_id, CASE WHEN moved_at IS NULL THEN delivered_at ELSE NULL END FROM instance_queue WHERE id=?1",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1458,5 +1458,45 @@ mod tests {
             sink.0.lock().unwrap().is_empty(),
             "pending queue row claimed arrival"
         );
+    }
+
+    #[test]
+    fn moved_row_does_not_emit_arrival_and_transfers_distinct_from_delivery() {
+        let (conn, sink) = fixture();
+
+        // Actually delivered row -> read_arrival returns Some, read_transfer reports instance delivered_at.
+        queued_arrival(&conn, "m-delivered");
+        storage::take_queued(&conn, "recipient", 9).unwrap();
+        assert!(
+            read_arrival(&conn, "m-delivered", "recipient", "recipient@local.example")
+                .unwrap()
+                .is_some()
+        );
+        let delivered_tx = read_transfer(&conn, "m-delivered").unwrap();
+        assert_eq!(
+            delivered_tx.instance,
+            Some(("recipient".to_owned(), Some(9)))
+        );
+
+        // Moved row (delivered_at + moved_at stamped) -> read_arrival returns None, read_transfer reports instance delivered_at = None.
+        conn.execute(
+            "INSERT INTO instance_queue(id, instance_id, from_name, body, created_at, expires_at)
+             VALUES('m-moved', 'parent/sub1', 'sender', 'hi', 1, 9999)",
+            [],
+        )
+        .unwrap();
+        storage::move_queued(&conn, "parent/sub1", 10).unwrap();
+        assert!(
+            read_arrival(&conn, "m-moved", "parent/sub1", "parent/sub1@local.example")
+                .unwrap()
+                .is_none()
+        );
+        let moved_tx = read_transfer(&conn, "m-moved").unwrap();
+        assert_eq!(moved_tx.instance, Some(("parent/sub1".to_owned(), None)));
+
+        let capture = batch(&conn, &sink);
+        inbox_arrived(&conn, "m-moved", "parent/sub1", "parent/sub1@local.example");
+        capture.settled(&conn);
+        assert!(sink.0.lock().unwrap().is_empty());
     }
 }
