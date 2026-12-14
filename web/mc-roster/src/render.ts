@@ -1424,6 +1424,7 @@ export class RosterRenderer {
             const busy =
               decState?.state === "preparing" ||
               decState?.state === "committing" ||
+              decState?.state === "checking" ||
               decState?.state === "admitted";
             const approveBtn = el("button", "mc-btn mc-btn-small", "Approve");
             approveBtn.type = "button";
@@ -1447,6 +1448,8 @@ export class RosterRenderer {
               let label = "";
               if (decState.state === "preparing" || decState.state === "committing") {
                 label = "Submitting...";
+              } else if (decState.state === "checking") {
+                label = decState.code === "pending" ? "Decision pending" : "Checking previous decision…";
               } else if (decState.state === "admitted") {
                 label = "Decision recorded";
               } else if (decState.state === "effect_unknown") {
@@ -1598,6 +1601,10 @@ export class RosterRenderer {
         button("Cancel", "dismiss", false, () => choose.dismiss(key));
       } else if (ui.stage === "preparing" || ui.stage === "committing") {
         status("Submitting…");
+      } else if (ui.stage === "checking") {
+        status(ui.pending ? "Answer pending" : "Checking previous answer…");
+      } else if (ui.stage === "unknown") {
+        status("Answer outcome unknown. Check the session.");
       } else if (ui.stage === "review" && cb.onChoice) {
         const choose = cb.onChoice;
         const review = el("ul", "mc-choice-review");

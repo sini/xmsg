@@ -139,6 +139,7 @@ class Fixture:
         self.cond = threading.Condition()
         # Browser send: None offers no `send`; "admit" and "refuse" answer a commit that way.
         self.send_mode = None
+        self.principal = "p_1"
         self.viewer = False
         # False: the hello withholds `transcript` and `message_body`, as for a grant without them.
         self.body_caps = True
@@ -147,6 +148,10 @@ class Fixture:
         self.drop_text_batch_once = False
         self.reachable_laptop = False
         self.prepared = {}
+        self.hold_request_commit = False
+        self.held_requests = set()
+        self.committed_requests = set()
+        self.looked_up_requests = set()
         # Text reads: extra history rows, held answers, a code to answer instead, and one rate limit per id.
         self.extra_history = []
         self.hold_text = False
@@ -256,7 +261,7 @@ class Fixture:
                 + (["transcript", "message_body"] if self.body_caps else [])
                 + (["text_batch"] if self.batch_caps else [])
                 + (["send"] if self.send_mode else []),
-                "connection": "c_1", "actor": {"principal": "p_1", "display": "owner", "class": "browser"},
+                "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser"},
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
                            "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": 15000}}))
@@ -281,6 +286,22 @@ class Fixture:
                 "presentation": {"verb": "send", "node": target["node"], "endpoint": target["endpoint"],
                                  "incarnation": target["incarnation"], "state_epoch": target["state_epoch"],
                                  "params": [{"name": "text", "value": msg["params"]["text"]}]}}))
+        elif t == "commit" and msg["request_id"] in self.held_requests:
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "receipt", "re": msg["id"], "request_id": msg["request_id"],
+                "receipt_id": "r_reconnected", "at": NOW_MS, "outcome": "effect_unknown", "code": "pending",
+            }))
+            self.committed_requests.add(msg["request_id"])
+        elif t == "lookup" and msg["request_id"] in self.committed_requests:
+            request = msg["request_id"]
+            pending = request not in self.looked_up_requests
+            self.looked_up_requests.add(request)
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "receipt", "re": msg["id"], "request_id": request,
+                "receipt_id": "r_reconnected", "at": NOW_MS, "lookup": True,
+                "outcome": "effect_unknown" if pending else "admitted",
+                **({"code": "pending"} if pending else {}),
+            }))
         elif t == "lookup" and self.send_mode == "lookup-denied" and msg["request_id"] in self.prepared:
             ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
                                            "code": "not_found_or_denied", "fatal": False}))
@@ -318,6 +339,8 @@ class Fixture:
                 reply.update(outcome="unavailable")
             ws_send_text(conn, json.dumps(reply))
         elif t == "prepare" and msg["verb"] == "choose":
+            if self.hold_request_commit:
+                self.held_requests.add(msg["request_id"])
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                 "intent": "intent_c", "digest": "sha256:" + "d" * 64, "expires_at": NOW_MS + 60000,
@@ -325,6 +348,8 @@ class Fixture:
                                  "params": [{"name": k, "value": v} for k, v in msg["params"]["answers"].items()],
                                  "expires_at": NOW + 600}}))
         elif t == "prepare":
+            if self.hold_request_commit and msg["verb"] == "decide":
+                self.held_requests.add(msg["request_id"])
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                 "intent": "intent_1", "digest": "sha256:" + "b" * 64, "expires_at": NOW_MS + 60000,
@@ -645,6 +670,63 @@ def cell_restart(browser, origin, fx):
         EXECUTOR["commands"], EXECUTOR["sessions"] = saved
 
 
+def reconnect_request(fx, start):
+    wait_for(lambda: any(f["type"] == "commit" for f in fx.frames[start:]), what="the original commit")
+    commit = next(f for f in fx.frames[start:] if f["type"] == "commit")
+    wait_for(lambda: commit["request_id"] in fx.committed_requests, what="the recorded request")
+    ws_send_close(fx.conns[-1], 1012, "test reconnect")
+    wait_for(lambda: sum(f["type"] == "lookup" for f in fx.frames[start:]) >= 2, ms=15000,
+             what="the same-ID lookup and its pending retry")
+    commands = [f for f in fx.frames[start:] if f["type"] in ("prepare", "commit", "lookup")]
+    assert [f["type"] for f in commands] == ["prepare", "commit", "lookup", "lookup"], commands
+    assert all(f["request_id"] == commit["request_id"] for f in commands), commands
+
+
+def cell_decision_reconnect(browser, origin, fx):
+    saved = (EXECUTOR["commands"], EXECUTOR["sessions"])
+    EXECUTOR["commands"] = ["decide"]
+    EXECUTOR["sessions"] = [{
+        "session_id": "approval-session", "generation": 1, "team_id": "ops", "harness": "claude",
+        "repo_identity": "example/fleet", "base_revision": "b" * 40, "state": "awaiting_approval",
+        "ready": True, "address": OPS, "observed_at": NOW_MS - 1000,
+        "attention": {"state": "awaiting_approval", "stop_reason": None, "not_supported": [],
+                      "refused_permissions": 0, "pending_approval": {
+                          "tool_label": "fixture command", "expires_at": NOW + 600, "approval_ref": "approval-1",
+                      }},
+    }]
+    fx.hold_request_commit = True
+    context, page = open_page(browser, origin, fx)
+    try:
+        page.get_by_role("button", name="Requests", exact=True).click()
+        start = len(fx.frames)
+        page.locator("[data-decide-action='approve']").click()
+        reconnect_request(fx, start)
+        expect(page.get_by_text("Decision recorded", exact=True)).to_be_visible(timeout=10000)
+
+        context.close()
+        context, page = open_page(browser, origin, fx)
+        page.get_by_role("button", name="Requests", exact=True).click()
+        start = len(fx.frames)
+        approve = page.locator("[data-decide-action='approve']")
+        approve.click()
+        wait_for(lambda: any(f["type"] == "commit" and f["request_id"] in fx.committed_requests
+                             for f in fx.frames[start:]), what="the recorded request under the first principal")
+        fx.principal = "p_2"
+        conns = len(fx.conns)
+        ws_send_close(fx.conns[-1], 1012, "test principal change")
+        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="a fresh connection for the second principal")
+        expect(approve).to_be_enabled(timeout=10000)
+        assert not [f for f in fx.frames[start:] if f["type"] == "lookup"], "request ID survived a principal change"
+    finally:
+        context.close()
+        EXECUTOR["commands"], EXECUTOR["sessions"] = saved
+        fx.hold_request_commit = False
+        fx.principal = "p_1"
+        fx.held_requests.clear()
+        fx.committed_requests.clear()
+        fx.looked_up_requests.clear()
+
+
 def cell_choose(browser, origin, fx):
     """Requests renders a parked choice from the read only: a radio and a checkbox group and no
     free-text input; Submit waits for the required select; the prepare carries the picks and no
@@ -665,6 +747,7 @@ def cell_choose(browser, origin, fx):
         {**row, "session_id": "closing-session", "generation": 4, "turn_id": "turn-4",
          "pending_choice": {"choice_id": "choice-live", "expires_at": NOW + 600, "selects": 2}},
     ]
+    fx.hold_request_commit = True
     context, page = open_page(browser, origin, fx)
     try:
         page.get_by_role("button", name="Requests", exact=True).click()
@@ -698,10 +781,9 @@ def cell_choose(browser, origin, fx):
                                       "answers": {"question_0": ["train"], "question_1": ["docs"]}}, prepared
         assert not [f for f in sent if f.get("type") == "commit"], "an answer committed before its confirmation"
         confirm.click()
-        deadline = time.time() + 5
-        while not [f for f in fx.frames[before:] if f.get("type") == "commit"] and time.time() < deadline:
-            time.sleep(0.05)
-        assert [f for f in fx.frames[before:] if f.get("type") == "commit"], "the confirm click sent no commit"
+        expect(live.locator('[data-choice-status="receipt"]')).to_have_text("Submitting…")
+        reconnect_request(fx, before)
+        expect(live.get_by_text("Answer recorded, not yet delivered")).to_be_visible(timeout=10000)
 
         # A form read while the choice was pending is not answerable once the choice closes.
         closing = page.locator("[data-executor-choice*='closing-session']")
@@ -730,6 +812,10 @@ def cell_choose(browser, origin, fx):
     finally:
         context.close()
         EXECUTOR["commands"], EXECUTOR["sessions"] = saved
+        fx.hold_request_commit = False
+        fx.held_requests.clear()
+        fx.committed_requests.clear()
+        fx.looked_up_requests.clear()
 
 
 def cell_chronology(browser, origin, fx):
@@ -1155,6 +1241,23 @@ def cell_text_rate_limited(browser, origin, fx):
         assert "rate" not in send.inner_text(), send.inner_text()
         assert len([r for r in reads(fx, before) if r[2] == "m-docs"]) == 1, reads(fx, before)
         expect(send.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=20000)
+    finally:
+        fx.reset_text()
+        context.close()
+
+
+def cell_text_reconnect(browser, origin, fx):
+    fx.hold_text = True
+    before = len(fx.frames)
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-docs")
+    try:
+        wait_for(lambda: any(msg["message_id"] == "m-docs" for _, msg in fx.held), what="the original read")
+        conn = fx.conns[-1]
+        fx.hold_text = False
+        ws_send_close(conn, 1012, "test reconnect")
+        body = page.locator(".mc-bubble[data-message='msg:m-docs:'] .mc-body")
+        expect(body).to_have_text("Review the docs draft before the release notes.", timeout=15000)
+        assert reads(fx, before).count(("message_body", WS1, "m-docs")) == 2
     finally:
         fx.reset_text()
         context.close()
@@ -1729,6 +1832,8 @@ CELLS = [
     ("disabled actions show a reason", cell_actions),
     ("interrupt: offered only on a headless turn, prepared without a commit, resume unsupported", cell_interrupt),
     ("restart: offered only after an interrupt, labelled a restart, prepared without a commit", cell_restart),
+    ("reconnect: a submitted decision looks up its original request", cell_decision_reconnect),
+    ("reconnect: an interrupted text read restarts after admission", cell_text_reconnect),
     ("choose: Requests renders the read form, waits for required picks and the confirm click", cell_choose),
     ("reduced motion disables animation", cell_motion),
     ("messages are in order and the history cutoff agrees with them", cell_chronology),
@@ -1775,6 +1880,9 @@ REPO = Path(__file__).resolve().parent.parent
 
 # (mutant, cell it must fail, file relative to web/mc-roster/src, exact text, replacement)
 MUTANTS = [
+    ("reconnect-reuses-old-receipts", "reconnect: a submitted decision looks up its original request", "main.ts",
+     "          if (this.sendPrincipal !== msg.actor.principal) this.clearRequestControls();",
+     "          if (false) this.clearRequestControls();"),
     ('legacy-auto-fallback', 'text: legacy reads require a click on the exact row', 'conversations.ts', '      line.append(" ", btn);', '      line.append(" ", btn);\n      if (st?.error === "unsupported") queueMicrotask(retry);'),
     ('legacy-retry-denied', 'text: legacy reads require a click on the exact row', 'projection.ts', '    if (msg.type === "error") item.code = msg.code;', '    if (msg.type === "error") item.code = "unsupported";'),
     ('legacy-wrong-reply', 'text: legacy reads require a click on the exact row', 'projection.ts', 'item.reply = msg.replies.find((reply) => reply.message_id === messageId && reply.seq === seq);', 'item.reply = msg.replies.length ? { ...msg.replies[0], seq } : undefined;'),

@@ -102,7 +102,7 @@ class MissionControlClient {
   private paneInFlight: number | null = null;
   private readonly pendingCommands = new Map<
     number,
-    { key: string; requestId: string; choice: "approve" | "deny"; phase: "prepare" | "commit" }
+    { key: string; requestId: string; choice: "approve" | "deny"; phase: "prepare" | "commit" | "lookup" }
   >();
   /** Browser sends by conversation, and the frames and requests that belong to them. */
   private readonly sends = new Map<string, SendView & {
@@ -120,6 +120,8 @@ class MissionControlClient {
   private readonly choices = new Map<string, ChoiceUi>();
   private readonly choiceFrames = new Map<number, string>();
   private readonly choiceRequests = new Map<string, string>();
+  private requestLookupTimer?: number;
+  private requestLookupDelay = 2_000;
 
   constructor(private readonly liveRoot: HTMLElement, ssrRoot: HTMLElement | null) {
     this.viewer = liveRoot.dataset.viewer === "true";
@@ -642,10 +644,95 @@ class MissionControlClient {
     this.textReads.clear();
     this.harnessView = null;
     this.pane = null;
-    // A choice's form is read under the grant too; its reads and answers are abandoned with it.
+    this.clearRequestControls();
+  }
+
+  private clearRequestControls(): void {
+    this.cancelRequestLookup();
     this.choices.clear();
     this.choiceFrames.clear();
     this.choiceRequests.clear();
+    this.pendingCommands.clear();
+    this.pendingByRequestId.clear();
+    this.store.executorDecisions.clear();
+  }
+
+  private retireRequestFrames(): void {
+    this.cancelRequestLookup();
+    this.choiceFrames.clear();
+    for (const [key, ui] of this.choices) {
+      if (ui.stage === "committing" || ui.stage === "checking" ||
+          (ui.stage === "receipt" && ui.receipt.outcome === "effect_unknown" && ui.receipt.code === "pending")) {
+        const { node, session_id, generation, turn_id, choice_id, requestId } = ui;
+        this.choices.set(key, { node, session_id, generation, turn_id, choice_id, requestId, stage: "checking" });
+      } else if (ui.stage !== "receipt" && ui.stage !== "unknown") {
+        this.choices.delete(key);
+      }
+    }
+    this.pendingCommands.clear();
+    for (const [requestId, { key }] of this.pendingByRequestId) {
+      const state = this.store.executorDecisions.get(key);
+      if (state?.requestId === requestId && (state.state === "committing" || state.state === "checking")) {
+        this.store.executorDecisions.set(key, { ...state, state: "checking", code: undefined });
+      } else {
+        this.pendingByRequestId.delete(requestId);
+        if (state?.requestId === requestId && state.state === "preparing") this.store.executorDecisions.delete(key);
+      }
+    }
+  }
+
+  private cancelRequestLookup(): void {
+    window.clearTimeout(this.requestLookupTimer);
+    this.requestLookupTimer = undefined;
+    this.requestLookupDelay = 2_000;
+  }
+
+  private scheduleRequestLookup(): void {
+    if (this.requestLookupTimer !== undefined) return;
+    this.requestLookupTimer = window.setTimeout(() => {
+      this.requestLookupTimer = undefined;
+      if (this.store.wsOpen && this.store.subs.get("fleet")?.synced) this.reconcileRequestControls();
+    }, this.requestLookupDelay);
+    this.requestLookupDelay = Math.min(30_000, this.requestLookupDelay * 2);
+  }
+
+  private reconcileRequestControls(): void {
+    if (!this.store.capabilities.includes("commands")) return;
+    const outstandingChoices = new Set(this.choiceFrames.values());
+    for (const [key, ui] of this.choices) {
+      if (ui.stage !== "checking" || outstandingChoices.has(key)) continue;
+      const id = this.nextId++;
+      this.choiceFrames.set(id, key);
+      this.sendJson({ v: 1, type: "lookup", id, request_id: ui.requestId });
+    }
+    const outstandingDecisions = new Set([...this.pendingCommands.values()].map(({ requestId }) => requestId));
+    for (const [requestId, { key, choice }] of this.pendingByRequestId) {
+      const state = this.store.executorDecisions.get(key);
+      if (state?.state !== "checking" || state.requestId !== requestId || outstandingDecisions.has(requestId)) continue;
+      const id = this.nextId++;
+      this.pendingCommands.set(id, { key, requestId, choice, phase: "lookup" });
+      this.sendJson({ v: 1, type: "lookup", id, request_id: requestId });
+    }
+  }
+
+  private retireTextFrames(): void {
+    for (const key of this.pendingMessageBodies.values()) {
+      if (this.store.messageBodies.get(key)?.loading) this.store.messageBodies.delete(key);
+    }
+    for (const target of this.pendingLegacyText.values()) {
+      if (!this.store.legacyTextState(target)?.loading) continue;
+      if (target.seq === undefined) this.store.messageBodies.delete(transcriptKey(target.node, target.messageId));
+      else this.store.exactReplies.delete(exactReplyKey(target.node, target.messageId, target.seq));
+    }
+    for (const key of this.pendingTranscripts.values()) {
+      const page = this.store.transcripts.get(key);
+      if (page?.loading) this.store.transcripts.set(key, { ...page, loading: false });
+    }
+    this.pendingLegacyText.clear();
+    this.pendingTranscripts.clear();
+    this.pendingMessageBodies.clear();
+    this.settleTextBatch("deferred");
+    this.textReads.clear();
   }
 
   private requestMessageBody(node: string, messageId: string, render = true): void {
@@ -723,6 +810,7 @@ class MissionControlClient {
       existing &&
       (existing.state === "preparing" ||
         existing.state === "committing" ||
+        existing.state === "checking" ||
         existing.state === "admitted")
     ) {
       return;
@@ -1114,6 +1202,7 @@ class MissionControlClient {
     const key = byFrame ?? (msg.type === "receipt" ? this.choiceRequests.get(msg.request_id) : undefined);
     const ui = key === undefined ? undefined : this.choices.get(key);
     if (key === undefined || !ui) return false;
+    if (msg.type === "receipt" && "requestId" in ui && ui.requestId !== msg.request_id) return true;
     if ("re" in msg && msg.re !== undefined) this.choiceFrames.delete(msg.re);
     if (msg.type === "choice_view" && ui.stage === "reading" && msg.choice_id === ui.choice_id) {
       this.choices.set(key, msg.outcome === "pending" && msg.choice
@@ -1128,11 +1217,17 @@ class MissionControlClient {
       this.choices.set(key, matches
         ? { ...ui, stage: "review", prepared: msg }
         : { ...ui, stage: "error", message: "The prepared answer did not match your choice." });
-    } else if (msg.type === "receipt" && (ui.stage === "committing" || ui.stage === "receipt") &&
+    } else if (msg.type === "receipt" && (ui.stage === "committing" || ui.stage === "checking" || ui.stage === "receipt") &&
         msg.request_id === ui.requestId) {
-      this.choices.set(key, { ...ui, stage: "receipt", receipt: msg });
+      if (ui.stage === "checking" && msg.outcome === "effect_unknown" && msg.code === "pending") {
+        this.choices.set(key, { ...ui, pending: true });
+        this.scheduleRequestLookup();
+      } else {
+        this.choices.set(key, { ...ui, stage: "receipt", receipt: ui.stage === "checking" ? { ...msg, re: undefined } : msg });
+      }
     } else if (msg.type === "error") {
-      this.choices.set(key, ui.stage === "reading" ? { ...ui, stage: "unavailable" }
+      if (ui.stage === "checking") this.choices.set(key, { ...ui, stage: "unknown" });
+      else this.choices.set(key, ui.stage === "reading" ? { ...ui, stage: "unavailable" }
         : { ...ui, stage: "error", message: `Command request error: ${msg.code}` });
     } else {
       return false;
@@ -1332,6 +1427,7 @@ class MissionControlClient {
         }
         if (this.receiveHarness(msg)) return;
         if (msg.type === "hello") {
+          if (this.sendPrincipal !== msg.actor.principal) this.clearRequestControls();
           if (this.sendPrincipal !== msg.actor.principal || !msg.capabilities.includes("send")) this.clearSends();
           this.sendPrincipal = msg.actor.principal;
           // The grant is admitted: text may be read under it.
@@ -1348,7 +1444,7 @@ class MissionControlClient {
         const detailBefore = this.store.selectedDetailSub;
         if (msg.type === "prepared" && msg.re !== undefined) {
           const pending = this.pendingCommands.get(msg.re);
-          if (pending) {
+          if (pending?.phase === "prepare" && pending.requestId === msg.request_id) {
             this.pendingCommands.delete(msg.re);
             const commitId = this.nextId++;
             this.pendingCommands.set(commitId, { ...pending, phase: "commit" });
@@ -1370,10 +1466,22 @@ class MissionControlClient {
           }
         } else if (msg.type === "receipt") {
           const fromId = msg.re !== undefined ? this.pendingCommands.get(msg.re) : undefined;
+          if (fromId && fromId.requestId !== msg.request_id) return;
           if (msg.re !== undefined) this.pendingCommands.delete(msg.re);
           const tracked = fromId ?? this.pendingByRequestId.get(msg.request_id);
           if (tracked) {
-            if (msg.re !== undefined && msg.outcome === "effect_unknown") {
+            const state = this.store.executorDecisions.get(tracked.key);
+            if (state?.requestId !== msg.request_id) return;
+            const checking = state.state === "checking";
+            if (checking && msg.outcome === "effect_unknown" && msg.code === "pending") {
+              this.store.executorDecisions.set(tracked.key, {
+                state: "checking",
+                choice: tracked.choice,
+                requestId: msg.request_id,
+                code: "pending",
+              });
+              this.scheduleRequestLookup();
+            } else if (!checking && msg.outcome === "effect_unknown" && (msg.re !== undefined || msg.code === "pending")) {
               this.store.executorDecisions.set(tracked.key, {
                 state: "committing",
                 choice: tracked.choice,
@@ -1436,7 +1544,7 @@ class MissionControlClient {
             this.pendingCommands.delete(msg.re);
             this.pendingByRequestId.delete(pending.requestId);
             this.store.executorDecisions.set(pending.key, {
-              state: "refused",
+              state: pending.phase === "lookup" ? "effect_unknown" : "refused",
               choice: pending.choice,
               code: msg.code,
               requestId: pending.requestId,
@@ -1483,17 +1591,20 @@ class MissionControlClient {
           this.textBatch = null;
           this.textReads.clear();
           this.clearSends();
+          this.clearRequestControls();
         }
         if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") {
           this.backoffAttempt = 0;
           this.readmit4401Active = false;
           this.readmit4403Active = false;
           this.reconcileSends();
+          this.reconcileRequestControls();
         }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.applyPendingRoute();
           this.backoffAttempt = 0;
           this.reconcileSends();
+          this.reconcileRequestControls();
           this.readmit4401Active = false;
           this.readmit4403Active = false;
           if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) {
@@ -1539,11 +1650,8 @@ class MissionControlClient {
       for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
       this.executorSubs.clear();
       this.pendingSubscriptions.clear();
-      this.pendingLegacyText.clear();
-      this.pendingTranscripts.clear();
-      this.pendingMessageBodies.clear();
-      this.settleTextBatch("deferred");
-      this.textReads.clear();
+      this.retireTextFrames();
+      this.retireRequestFrames();
       this.store.executors.clear();
       this.store.executorRejections.clear();
       this.store.selectedExecutorSub = null;
@@ -1611,6 +1719,7 @@ class MissionControlClient {
     }
     if (code === 4403) {
       this.clearSends();
+      this.clearRequestControls();
       this.command = null;
       this.pendingLaunch = null;
       this.launchDraft = { team: "", base: "", brief: "" };
@@ -1639,6 +1748,7 @@ class MissionControlClient {
 
   private stopForReauth(): void {
     this.clearSends();
+    this.clearRequestControls();
     this.store.stoppedAuth = true;
     // The shell's synchronizer token belongs to the dead session; offer Sign in only.
     document.querySelector("form[action='/logout']")?.setAttribute("hidden", "");
