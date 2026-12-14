@@ -325,12 +325,15 @@ In this first version you can:
   timeline. Labels distinguish xmsg messages from read-only harness transcript entries. Dated
   entries interleave by their recorded timestamps, with consistent ordering for ties. Transcript
   entries without a timestamp stay together in offset order. An address-history label identifies
-  xmsg rows whose session generation could not be verified.
-- **Filter and page back.** Choose **Both sources**, **xmsg conversation**, or **Harness transcript**
-  to control which sources are visible. The entry-kind filters further narrow the list and persist
+  xmsg rows whose session generation could not be verified. Consecutive tool calls and results
+  collapse into a summary row. Expand it to read the events in order, or select **Raw trace**
+  to show the selected tool events individually.
+- **Filter and page back.** Choose **Both**, **xmsg**, or **Transcript**
+  to control which sources are visible. Open **View** to change entry-kind filters or inspect
+  Coverage. On phones, the source choices are also under **View**. Filters persist
   across sessions and reloads. Scroll up or choose **Load earlier** to request older entries from
   each visible source with more history. The view keeps your place as pages arrive. When you are
-  away from the bottom, **New entries** takes you back to the tail. At the tab's 2,000-row xmsg
+  away from the bottom, **New messages** takes you back to the tail. At the tab's 2,000-row xmsg
   limit, loading earlier entries keeps the reading window contiguous and drops rows from its
   newest end. **Jump to latest** keeps your place until the newest xmsg page arrives.
   If that request fails, you can retry from the same window.
@@ -340,6 +343,9 @@ In this first version you can:
   <Status id="mc.harness-transcript-tail" /> <Status id="mc.harness-live-history" />.
 - **See status.** The session's status line says when Mission Control lost contact with its node.
   **Coverage** shows how many messages have text and how far back history goes.
+- **Review a decision.** A pending approval appears alongside the reading pane. **Review** reveals
+  its existing decision controls. Use **Actions** to review Stop or Interrupt and see why an action
+  is unavailable. The composer starts at one line and grows with the draft.
 
 ### Reconnecting while reading
 

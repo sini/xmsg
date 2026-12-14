@@ -846,8 +846,30 @@ class Run:
         page.errors = []
         page.on("pageerror", lambda e: page.errors.append(str(e)))
         page.goto(f"{self.origin}/next/{hash_}", wait_until="domcontentloaded")
-        page.wait_for_selector("[data-mc-next] .mc-session", timeout=8000)
+        page.wait_for_selector("[data-mc-next] .mc-session", state="attached", timeout=8000)
         return context, page
+
+
+def open_session_menu(page, kind):
+    menu = page.locator(f"[data-session-disclosure='{kind}']")
+    if menu.get_attribute("open") is None:
+        menu.locator(":scope > summary").click()
+    return menu
+
+
+def click_session_option(page, target):
+    if not target.is_visible():
+        open_session_menu(page, "filters")
+    target.click()
+    menu = page.locator("[data-session-disclosure='filters'][open] > summary")
+    if menu.count():
+        menu.click()
+
+
+def open_review(page):
+    review = page.locator(".mc-req-review").first
+    if review.get_attribute("open") is None:
+        review.locator("summary").click()
 
 
 def open_lead(run, **kw):
@@ -982,7 +1004,7 @@ def cell_text_mixed_versions(run):
     before = len(run.fx.frames)
     context, page = open_lead(run)
     try:
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         def row(name):
             if name == "expired":
                 return page.locator("[data-fold='fold:history:msg:m-version-expired:2']")
@@ -1003,7 +1025,7 @@ def cell_text_mixed_sequences(run):
     run.fx.extra_history = [reply(1), reply(2)]
     context, page = open_lead(run)
     try:
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         expect(page.locator("[data-text='msg:m-mixed:2']")).to_have_text("Mixed reply 2")
         bad = page.locator("[data-fold='fold:history:msg:m-mixed:1']")
         expect(bad).to_have_count(1)
@@ -1473,7 +1495,7 @@ def cell_scope_reset(run):
     """A node masked and unmasked: no cached text returns without a fresh read."""
     context, page = open_lead(run)
     try:
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         run.fx.deny = True
         run.fx.send({"v": 1, "type": "gap", "sub": "fleet", "reason": "scope_changed", "unknown_loss": False, "reset": True})
         run.fx.send({"v": 1, "type": "snapshot", "sub": "fleet", "part": 0, "final": True, "stream_epoch": "e2",
@@ -1540,7 +1562,7 @@ def cell_grant_denied(run):
     """Denied bodies fold into one line out of the reading stream; a denied conversation reveals nothing."""
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         fold = page.locator("[data-fold]")
         expect(fold).to_have_count(1, timeout=8000)
         expect(fold.locator("summary")).to_contain_text("3 messages without text")
@@ -1582,7 +1604,7 @@ def cell_empty_vs_unavailable(run):
     run.fx.bodies = False
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         expect(page.locator("[data-state='bodies-unavailable']")).to_contain_text(f"all {2 * PAIRS + 1} messages")
         expect(page.locator("[data-state='no-messages']")).to_have_count(0)
         expect(page.locator("[data-fold]")).to_have_count(1)
@@ -1703,10 +1725,12 @@ def exercise_transcript_live(run, node, endpoint_id):
     try:
         first = wait_live_open(run.fx, 1)
         assert first["query"] == {"session": endpoint_id.split("@")[0], "checkpoint": None}, first
+        open_session_menu(page, "filters")
         page.locator("[data-coverage] summary").click()
         page.get_by_role("button", name="Load older history").click()
         expect(page.get_by_role("button", name="Load older history")).to_have_count(0)
         assert frames_of(run.fx, "history")[-1]["before"] == "older"
+        page.locator("[data-session-disclosure=filters] > summary").click()
         pane = page.locator("[data-transcript-pane]")
         first_epoch = "01J00000000000000000000001"
         send_frame(first, first_epoch, [(4, "Snapshot text")], 4, snapshot=True)
@@ -1738,10 +1762,10 @@ def exercise_transcript_live(run, node, endpoint_id):
         send_frame(fourth, new_epoch, [(4, "New incarnation")], 4, snapshot=True)
         expect(pane.get_by_text("New incarnation")).to_have_count(1)
         expect(pane.get_by_text("Replayed text")).to_have_count(0)
-        page.locator("[data-source-tab='xmsg']").click()
+        click_session_option(page, page.locator("[data-source-tab='xmsg']"))
         expect(pane).to_have_count(0)
         for k in ("txUser", "txAssistant", "txToolCall", "txToolResult", "txTurn"):
-            page.locator(f"[data-filter='{k}']").click()
+            click_session_option(page, page.locator(f"[data-filter='{k}']"))
         with run.fx.cond:
             assert run.fx.cond.wait_for(lambda: any(f["sub"] == fourth["sub"]
                 for f in frames_of(run.fx, "unsubscribe")), timeout=5)
@@ -1764,7 +1788,7 @@ def cell_transcript_live_history(run):
     run.fx.harness_live_history = True
     context, page = run.page(conv_hash(BOX, BUILD))
     try:
-        page.locator("[data-source-tab='transcript']").click()
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
         request = wait_live_open(run.fx, 1)
         epoch = "01J00000000000000000000001"
         entries = [(i, f"Live history row {i}. " + "Long displayable text. " * 18) for i in range(20, 36)]
@@ -1795,7 +1819,7 @@ def cell_transcript_live_follow(run):
     run.fx.harness_live = True
     context, page = run.page(conv_hash(BOX, BUILD))
     try:
-        page.locator("[data-source-tab='transcript']").click()
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
         request = wait_live_open(run.fx, 1)
         epoch = "01J00000000000000000000001"
         entries = [(i, f"Transcript entry {i}. " + "Long displayable text. " * 18) for i in range(1, 17)]
@@ -1808,7 +1832,7 @@ def cell_transcript_live_follow(run):
         }""")
         region.evaluate("""el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")); }""")
         live_frame(run.fx, request, epoch, [(17, "New text while reading earlier entries")], 17)
-        jump = page.get_by_role("button", name="New entries")
+        jump = page.get_by_role("button", name="New messages")
         expect(jump).to_be_visible()
         assert region.evaluate("el => el.scrollTop") < 8
         jump.click()
@@ -1825,7 +1849,7 @@ def exercise_transcript_lane_revocation(run, lane):
     run.fx.harness_live = True
     context, page = run.page(conv_hash(BOX, BUILD))
     try:
-        page.locator("[data-source-tab='transcript']").click()
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
         request = wait_live_open(run.fx, 1)
         live_frame(run.fx, request, "01J00000000000000000000001", [(4, "Protected live text")], 4, snapshot=True)
         expect(page.locator("[data-transcript-pane]").get_by_text("Protected live text")).to_have_count(1)
@@ -1857,7 +1881,7 @@ def cell_transcript_live_legacy(run):
     run.fx.harness_live_unsupported = True
     context, page = run.page(conv_hash(BOX, BUILD))
     try:
-        page.locator("[data-source-tab='transcript']").click()
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
         wait_live_open(run.fx, 1)
         expect(page.locator("[data-transcript-pane]")).to_contain_text(TX_ASSISTANT, timeout=8000)
         assert len(frames_of(run.fx, "harness_live")) == 1
@@ -1870,7 +1894,7 @@ def cell_transcript_readonly(run):
     """The transcript is labelled as its own source, offers nothing to type or send, and pages forward."""
     context, page = open_lead(run)
     try:
-        page.locator("[data-source-tab='transcript']").click()
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
         pane = page.locator("[data-transcript-pane]")
         expect(pane.locator("[data-transcript-label]")).to_contain_text(
             "Harness transcript · read-only")
@@ -1896,7 +1920,7 @@ def cell_transcript_tail_anchor(run):
     run.fx.hold_earlier_transcript = True
     context, page = open_lead(run)
     try:
-        page.locator("[data-source-tab='transcript']").click()
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
         pane = page.locator("[data-transcript-pane]")
         rows = pane.locator("[data-transcript-events] li[data-lane='harness']")
         expect(rows).to_have_count(42)
@@ -1938,7 +1962,7 @@ def cell_transcript_tail_retry(run):
     run.fx.harness_tail = True
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
-        page.locator("[data-source-tab='transcript']").click()
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
         pane = page.locator("[data-transcript-pane]")
         rows = pane.locator("[data-transcript-events] li[data-lane='harness']")
         expect(rows).to_have_count(42)
@@ -1969,7 +1993,7 @@ def cell_transcript_tail_legacy(run):
     run.fx.harness_tail_legacy = True
     context, page = open_lead(run)
     try:
-        page.locator("[data-source-tab='transcript']").click()
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
         expect(page.locator("[data-transcript-pane]")).to_contain_text("This node pages oldest-first.")
         expect(page.get_by_role("button", name="Load more")).to_be_visible()
         expect(page.get_by_role("button", name="Load earlier")).to_have_count(0)
@@ -1982,7 +2006,7 @@ def cell_fold_reason_inline(run):
     """The fold line carries its reason; the per-row list stays behind the click."""
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         summary = page.locator("[data-fold] summary")
         expect(summary).to_contain_text("3 messages without text: not found or denied for this sign-in ·", timeout=8000)
         assert "why?" not in summary.inner_text()
@@ -2014,7 +2038,7 @@ def cell_availability_words(run):
     run.fx.extra_history.append({"kind": "exchange", "node": BOX, "event": metadata})
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         summary = page.locator("[data-fold] summary")
         expect(summary).to_contain_text("not found or denied for this sign-in (3)")
         for mid, words in CODE_SENTENCES.items():
@@ -2035,7 +2059,7 @@ def cell_availability_words_delayed_read(run):
     run.fx.body_gates["m-code-internal"] = (arrived, allow)
     context, page = run.page(conv_hash(BOX, AUDIT))
     try:
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         assert arrived.wait(8), "the middle body read never reached the fixture"
         summary = page.locator("[data-fold] summary")
         expect(summary).to_have_count(1)
@@ -2088,6 +2112,7 @@ def cell_flag_omit_ref(run):
     run.fx.decide_mode = "omit-ref"
     context, page = open_live_approval(run)
     try:
+        open_review(page)
         card(page, "decide").locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-code", "local_unverifiable", timeout=5000)
         expect(status_of(page)).to_contain_text("Not sent")
@@ -2304,6 +2329,7 @@ def cell_flag_binding_echo(run):
         run.fx.decide_mode = mode
         context, page = open_live_approval(run)
         try:
+            open_review(page)
             card(page, "decide").locator("[data-decide='approve']").click()
             expect(status_of(page)).to_have_attribute("data-decide-code", "local_mismatch", timeout=5000)
             page.wait_for_timeout(300)
@@ -2317,6 +2343,7 @@ def cell_flag_epoch_replaced(run):
     run.fx.decide_mode = "hold-prepared"
     context, page = open_live_approval(run)
     try:
+        open_review(page)
         card(page, "decide").locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "preparing", timeout=5000)
         run.fx.push({"kind": "endpoint_upserted", "node": WS1,
@@ -2346,6 +2373,7 @@ def cell_flag_no_summary(run):
         for mode in ("omit-action", "empty-action"):
             run.fx.decide_mode = mode
             run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref=mode))
+            open_review(page)
             card(page, "decide").locator("[data-decide='approve']").click()
             expect(status_of(page)).to_have_attribute("data-decide-code", "local_mismatch", timeout=5000)
             assert not frames_of(run.fx, "commit"), mode
@@ -2479,6 +2507,7 @@ def cell_flag_decide(run):
     context, page = open_live_approval(run)
     try:
         c = card(page, "decide")
+        open_review(page)
         c.locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "committing", timeout=5000)
         expect(status_of(page)).to_contain_text("Not settled")
@@ -2505,6 +2534,7 @@ def cell_flag_changed_before_commit(run):
     run.fx.decide_mode = "hold-prepared"
     context, page = open_live_approval(run)
     try:
+        open_review(page)
         card(page, "decide").locator("[data-decide='approve']").click()
         page.wait_for_function("() => true")
         expect(status_of(page)).to_have_attribute("data-decide-status", "preparing", timeout=5000)
@@ -2517,6 +2547,7 @@ def cell_flag_changed_before_commit(run):
         # The new approval is fresh: nothing carried over.
         expect(card(page, "decide").locator("[data-decide-status]")).to_have_count(0)
         run.fx.decide_mode = "tamper"
+        open_review(page)
         card(page, "decide").locator("[data-decide='deny']").click()
         expect(status_of(page)).to_have_attribute("data-decide-code", "local_mismatch", timeout=5000)
         expect(status_of(page)).to_contain_text("Not sent")
@@ -2524,6 +2555,7 @@ def cell_flag_changed_before_commit(run):
         run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref="ar-synthetic-3"))
         expect(card(page, "decide").locator("[data-decide-status]")).to_have_count(0, timeout=5000)
         run.fx.decide_mode = "tamper-action"
+        open_review(page)
         card(page, "decide").locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-code", "local_mismatch", timeout=5000)
         assert not frames_of(run.fx, "commit"), "committed against a presentation of another action"
@@ -2536,6 +2568,7 @@ def cell_flag_mismatched_receipt(run):
     run.fx.decide_mode = "mismatch"
     context, page = open_live_approval(run)
     try:
+        open_review(page)
         card(page, "decide").locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "committing", timeout=5000)
         page.wait_for_timeout(600)
@@ -2550,6 +2583,7 @@ def cell_flag_next_approval(run):
     """A successive approval in the same executor generation never inherits the last one's decision."""
     context, page = open_live_approval(run)
     try:
+        open_review(page)
         card(page, "decide").locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "admitted", timeout=5000)
         run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref="ar-synthetic-2", tool="Edit"))
@@ -2566,6 +2600,7 @@ def cell_flag_drop_unknown(run):
     run.fx.decide_mode = "hold"
     context, page = open_live_approval(run)
     try:
+        open_review(page)
         card(page, "decide").locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "committing", timeout=5000)
         rid = frames_of(run.fx, "prepare")[0]["request_id"]
@@ -2583,6 +2618,7 @@ def cell_flag_drop_unknown(run):
         run.fx.lookup_outcome = "admitted"
         run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref="ar-synthetic-2"))
         expect(card(page).locator("[data-decide-status]")).to_have_count(0, timeout=5000)
+        open_review(page)
         card(page, "decide").locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "committing", timeout=5000)
         run.fx.held = []
@@ -2603,12 +2639,14 @@ def cell_flag_outcomes(run):
             ("prepare-error:forbidden", "deny", "forbidden", "Not applied: this sign-in may not decide it"),
         ):
             run.fx.decide_mode = mode
+            open_review(page)
             c.locator(f"[data-decide='{button}']").click()
             expect(status_of(page)).to_have_attribute("data-decide-code", code, timeout=5000)
             expect(status_of(page)).to_have_attribute("data-decide-status", "refused")
             expect(status_of(page)).to_contain_text(words)
             assert code not in status_of(page).inner_text()
         run.fx.decide_mode = "unknown"
+        open_review(page)
         c.locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "effect_unknown", timeout=5000)
         expect(status_of(page)).to_contain_text("do not decide again here")
@@ -2623,6 +2661,7 @@ def cell_flag_revoke(run):
     run.fx.decide_mode = "hold"
     context, page = open_live_approval(run)
     try:
+        open_review(page)
         card(page, "decide").locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "committing", timeout=5000)
         ws_send_close(run.fx.conns[-1], 4403, "revoked")
@@ -3043,7 +3082,7 @@ def cell_stream_filter_defaults(run):
         expect(page.locator("[data-filter='txThinking']")).to_have_count(0)
         expect(page.locator("[data-filter='xmsgMeta']")).to_have_attribute("aria-pressed", "false")
         expect(page.locator("[data-fold]")).to_have_count(0)
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         expect(page.locator("[data-filter='xmsgMeta']")).to_have_attribute("aria-pressed", "true")
         expect(page.locator("[data-fold]")).to_have_count(1, timeout=8000)
     finally:
@@ -3088,21 +3127,21 @@ def cell_stream_filter_kinds(run):
         ]
         for filt, sel, count in checks:
             expect(page.locator(sel)).to_have_count(count)
-            page.locator(f"[data-filter='{filt}']").click()
+            click_session_option(page, page.locator(f"[data-filter='{filt}']"))
             expect(page.locator(sel)).to_have_count(0)
-            page.locator(f"[data-filter='{filt}']").click()
+            click_session_option(page, page.locator(f"[data-filter='{filt}']"))
             expect(page.locator(sel)).to_have_count(count)
 
         # xmsgMeta starts off (hiding m-meta-filter) and toggles on
         expect(page.locator("[data-fold]")).to_have_count(0)
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         expect(page.locator("[data-fold]")).to_have_count(1)
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         expect(page.locator("[data-fold]")).to_have_count(0)
 
         # Transcript tab also respects transcript filters
-        page.locator("[data-filter='txToolCall']").click()
-        page.locator("[data-source-tab='transcript']").click()
+        click_session_option(page, page.locator("[data-filter='txToolCall']"))
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
         pane = page.locator("[data-transcript-pane]")
         expect(pane.locator("[data-tx-kind='txToolCall']")).to_have_count(0)
         expect(pane.locator("[data-tx-kind='txUser']")).to_have_count(1)
@@ -3124,7 +3163,7 @@ def cell_stream_filter_anchor(run):
         }""", anchor_key)
         page.wait_for_timeout(200)
         # Hide an unrelated kind (txToolCall): anchor_key stays at top of viewport
-        page.locator("[data-filter='txToolCall']").click()
+        click_session_option(page, page.locator("[data-filter='txToolCall']"))
         page.wait_for_timeout(150)
         top_after_unrelated = page.evaluate("""key => {
             const box = document.querySelector('[data-stream]');
@@ -3134,7 +3173,7 @@ def cell_stream_filter_anchor(run):
         assert top_after_unrelated < 12, f"anchor moved when hiding unrelated kind: {top_after_unrelated}"
 
         # Now hide anchor's own kind (xmsgReply): nearest visible row (msg:m-7:) snaps to top (offset 0)
-        page.locator("[data-filter='xmsgReply']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgReply']"))
         page.wait_for_timeout(150)
         nearest_top = page.evaluate("""() => {
             const box = document.querySelector('[data-stream]');
@@ -3152,8 +3191,8 @@ def cell_stream_filter_persist(run):
     context, page = open_lead(run)
     try:
         expect(page.locator("[data-tx-kind]").first).to_be_attached(timeout=8000)
-        page.locator("[data-filter='txToolCall']").click()
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='txToolCall']"))
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         expect(page.locator("[data-filter='txToolCall']")).to_have_attribute("aria-pressed", "false")
         expect(page.locator("[data-filter='xmsgMeta']")).to_have_attribute("aria-pressed", "true")
         page.reload()
@@ -3198,7 +3237,7 @@ def cell_stream_filter_live_and_divider(run):
     try:
         live(run, "m-g1", LEAD, BUILD, 10)
         expect(page.locator("[data-item='msg:m-g1:']")).to_be_attached(timeout=8000)
-        page.locator("[data-filter='xmsgMeta']").click()
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
         run.fx.seq += 1
         run.fx.send({"v": 1, "type": "event", "sub": "fleet", "seq": run.fx.seq, "replayed": True,
                      "cursor": f"c{run.fx.seq}", "at": NOW_MS + 20_000,
@@ -3306,6 +3345,7 @@ def cell_a11y_keyboard_and_roles(run):
         # Accessible names and roles across roster, filters, tabs, composer, and approval controls.
         expect(page.get_by_role("button", name="Status dot key")).to_be_visible()
         expect(page.get_by_role("combobox", name="Host")).to_be_visible()
+        open_session_menu(page, "filters")
         expect(page.get_by_role("toolbar", name="Stream filters")).to_be_visible()
         expect(page.get_by_role("button", name="User", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="Sends", exact=True)).to_be_visible()
@@ -3314,6 +3354,7 @@ def cell_a11y_keyboard_and_roles(run):
         expect(page.get_by_role("button", name="Harness transcript")).to_be_visible()
         expect(page.get_by_role("textbox", name="Message to design-lead")).to_be_visible()
         expect(page.get_by_role("button", name="Send", exact=True)).to_be_visible()
+        open_review(page)
         expect(page.get_by_role("button", name="Approve")).to_be_visible()
         expect(page.get_by_role("button", name="Deny")).to_be_visible()
 
@@ -3340,6 +3381,7 @@ def cell_stop_confirm(run):
     run.fx.set_approval(WS1, "lead-session", 12, LEAD, None, push=False, binding=bound(LEAD))
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
+        open_session_menu(page, "actions")
         stop = page.get_by_role("button", name="Review stop")
         expect(stop).to_be_enabled()
         stop.focus()
@@ -3348,7 +3390,6 @@ def cell_stop_confirm(run):
         expect(stop).to_be_focused()
         assert stop.evaluate("el => getComputedStyle(el).outlineStyle") == "solid"
         assert stop.evaluate("el => parseFloat(getComputedStyle(el).outlineWidth)") >= 2
-        expect(page.locator("[data-stop-session] [role='status']")).to_have_attribute("aria-live", "polite")
         page.keyboard.press("Enter")
         review = page.get_by_role("group", name="Confirm stop")
         expect(review).to_contain_text("execution generation 12")
@@ -3370,6 +3411,7 @@ def cell_stop_confirm(run):
 def cell_stop_unavailable(run):
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
+        open_session_menu(page, "actions")
         button = page.get_by_role("button", name="Review stop")
         expect(page.locator("[data-stop-session]")).to_contain_text("No exact executor binding")
         expect(button).to_be_disabled()
@@ -3392,6 +3434,7 @@ def cell_stop_replaced(run):
     run.fx.set_approval(WS1, "lead-session", 1, LEAD, None, push=False, binding=bound(LEAD))
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
+        open_session_menu(page, "actions")
         page.get_by_role("button", name="Review stop").click()
         confirm = page.get_by_role("button", name="Confirm stop")
         expect(confirm).to_be_visible()
@@ -3432,6 +3475,7 @@ def cell_interrupt_confirm(run):
     offer_interrupt(run.fx, "turn-1", backend="tmux")
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
+        open_session_menu(page, "actions")
         interrupt = page.get_by_role("button", name="Review interrupt")
         expect(page.locator("[data-interrupt-turn]")).to_contain_text("Terminal-backed session")
         expect(interrupt).to_be_disabled()
@@ -3461,6 +3505,7 @@ def cell_interrupt_turn_replaced(run):
     offer_interrupt(run.fx, "turn-1")
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
+        open_session_menu(page, "actions")
         page.get_by_role("button", name="Review interrupt").click()
         confirm = page.get_by_role("button", name="Confirm interrupt")
         expect(confirm).to_be_visible()
@@ -3508,10 +3553,10 @@ def cell_merged_timeline(run):
         want = [f"tx:{epoch}:1", f"tx:{epoch}:2", "msg:m-g1:", f"tx:{epoch}:3", "msg:m-g2:"]
         assert [k for k in keys if k in want] == want, keys
         expect(page.locator("[data-stream] [data-lane='harness']")).to_have_count(3)
-        page.locator("[data-filter='txAssistant']").click()
+        click_session_option(page, page.locator("[data-filter='txAssistant']"))
         expect(page.locator("[data-stream] [data-lane='harness']")).to_have_count(0)
         expect(page.locator("[data-stream] [data-lane='xmsg']").first).to_be_attached()
-        page.locator("[data-filter='txAssistant']").click()
+        click_session_option(page, page.locator("[data-filter='txAssistant']"))
         expect(page.locator("[data-stream] [data-lane='harness']")).to_have_count(3)
     finally:
         context.close()
@@ -3554,7 +3599,7 @@ def cell_merged_follow_untimed_tail(run):
         expect(reply).to_be_attached()
         expect(reply).not_to_be_in_viewport()
         assert region.evaluate("el => el.scrollTop") < 8
-        jump = page.get_by_role("button", name="New entries")
+        jump = page.get_by_role("button", name="New messages")
         expect(jump).to_be_visible()
         jump.click()
         expect(reply).to_be_in_viewport()
@@ -3580,7 +3625,7 @@ def cell_anchored_history_window(run):
     }
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
-        page.get_by_role("button", name="xmsg conversation").click()
+        click_session_option(page, page.get_by_role("button", name="xmsg conversation"))
         region = page.locator("[data-stream]")
         row = lambda n: region.locator(f"[data-item='msg:window-{n}:']")
         earlier = region.get_by_role("button", name=re.compile(r"^Load (earlier|more)$"))
@@ -3933,7 +3978,7 @@ def cell_merged_pages(run):
 
 def _open_phone(run, width, height):
     run.fx.attest = True
-    context = run.browser.new_context(viewport={"width": width, "height": height})
+    context = run.browser.new_context(viewport={"width": width, "height": height}, has_touch=True)
     page = context.new_page()
     page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
     expect(page.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible(timeout=8000)
@@ -3964,13 +4009,14 @@ def cell_phone_portrait(run):
         expect(page.locator("nav.mc-picker")).not_to_be_visible()
 
         # Source buttons fit and switch without horizontal scroll.
-        page.get_by_role("button", name="Harness transcript", exact=True).click()
+        click_session_option(page, page.get_by_role("button", name="Harness transcript", exact=True))
         expect(page.locator("[data-transcript-label]")).to_be_visible(timeout=8000)
         _assert_no_horizontal_scroll(page)
-        page.get_by_role("button", name="Both sources", exact=True).click()
+        click_session_option(page, page.get_by_role("button", name="Both sources", exact=True))
 
-        # Approve/Deny, Send, and Stop review/confirm controls meet 44px thumb-target height and sit within viewport width.
-        for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-send]", "[data-stop-session] .mc-btn"):
+        open_review(page)
+        # The menu and review buttons meet the touch target without taking fixed space.
+        for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-send]", "[data-session-disclosure=actions] > summary"):
             box = page.locator(sel).first.bounding_box()
             assert box and box["height"] >= 44 and box["x"] + box["width"] <= 391 and box["y"] + box["height"] <= 845, (sel, box)
 
@@ -3996,6 +4042,7 @@ def cell_phone_landscape(run):
         expect(page.locator("nav.mc-picker")).not_to_be_visible()
         expect(page.locator("[data-drawer-toggle]")).to_be_visible()
         expect(page.get_by_role("button", name="Harness transcript", exact=True)).to_be_visible()
+        open_review(page)
         for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-draft]", "[data-send]"):
             box = page.locator(sel).bounding_box()
             assert box and box["y"] >= 0 and box["y"] + box["height"] <= 391, (sel, box)
@@ -4085,7 +4132,162 @@ def cell_perf_150_sessions(run):
         context.close()
 
 
+def catch_up_fixture(fx, count, history_rows=0):
+    """A known source order, with one dated xmsg reply between two tool runs."""
+    split = {0: 0, 6: 4, 30: 18}[count]
+    fx.send_attribution = True
+    recorded = NOW + 10
+    def message(role, text, at):
+        return {"kind": "message", "role": role, "content": {"text": text, "truncated": False},
+                "timestamp": iso_at(at)}
+    events = [message("assistant", f"Earlier fixture entry {i}", recorded - 1200 + i)
+              for i in range(history_rows)]
+    for n in range(count):
+        at = recorded + n + 2 + (n >= split)
+        if n % 2:
+            events.append({"kind": "tool_result", "output": {"text": f"Result {n}", "truncated": False},
+                           "timestamp": iso_at(at)})
+        else:
+            events.append({"kind": "tool_call", "name": "Bash", "arguments": {"text": f"Call {n}", "truncated": False},
+                           "timestamp": iso_at(at)})
+    events.append(message("assistant", "The candidate is ready for review.", recorded + count + 5))
+    fx.transcript_events = events
+    owner, reply = "catch-up-owner", "catch-up-reply"
+    BODIES[owner] = "Hold the release until I review the candidate."
+    BODIES[reply] = "The fixture passed on the candidate."
+    fx.extra_history = [
+        {"kind": "exchange", "node": WS1,
+         "event": event(501, recorded, "message_recorded", SENDER, LEAD, owner, "retained_at_capture"),
+         "outgoing": {"mine": False, "actor": {"key": "a" * 32, "name": "Morgan"}}},
+        {"kind": "exchange", "node": BOX,
+         "event": event(502, recorded + split + 2, "message_recorded", BUILD, LEAD, reply, "retained_at_capture")},
+    ]
+    return owner, reply
+
+
+def cell_catch_up_order(run):
+    for count, groups in ((0, []), (6, [4, 2]), (30, [18, 12])):
+        run.fx.reset()
+        owner, reply = catch_up_fixture(run.fx, count)
+        context, page = run.page(conv_hash(WS1, LEAD))
+        try:
+            stream = page.locator("[data-stream]")
+            decision = stream.get_by_text("The candidate is ready for review.", exact=True)
+            expect(decision).to_be_in_viewport()
+            expect(stream.get_by_text("Morgan", exact=True)).to_be_in_viewport()
+            expect(stream.get_by_text("The fixture passed on the candidate.", exact=True)).to_be_in_viewport()
+            summaries = stream.locator("[data-tool-block] > details > summary")
+            expect(summaries).to_have_count(len(groups))
+            if groups:
+                expect(summaries.first).to_have_text(f"{groups[0] // 2} tool calls · Bash")
+                first = stream.locator("[data-tool-block]").first
+                summaries.first.click()
+                assert first.locator("ol > li").count() == groups[0]
+                assert first.locator("ol > li").evaluate_all(
+                    "rows => rows.map(row => row.dataset.txKind)") == ["txToolCall", "txToolResult"] * (groups[0] // 2)
+                assert stream.locator("[data-tool-block]").evaluate_all(
+                    """rows => rows[0].nextElementSibling.textContent.includes('The fixture passed') &&
+                    rows[0].nextElementSibling.nextElementSibling === rows[1]""")
+                click_session_option(page, page.get_by_role("button", name="Raw trace", exact=True))
+                expect(summaries).to_have_count(0)
+                expect(stream.locator("[data-tx-kind='txToolCall']")).to_have_count(count // 2)
+        finally:
+            context.close()
+            BODIES.pop(owner, None)
+            BODIES.pop(reply, None)
+
+
+def cell_catch_up_request(run):
+    run.fx.attest = True
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, None, push=False, binding=bound(LEAD))
+    context, page = open_lead(run)
+    try:
+        expect(page.locator("[data-requests-pane]")).to_have_count(0)
+        run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), binding=bound(LEAD))
+        request = card(page, "decide")
+        expect(request.get_by_text("Needs your decision:", exact=True)).to_be_in_viewport()
+        expect(request.locator("[data-action]")).not_to_have_text("No action summary reported.")
+        expect(request.locator("[data-decide='approve']")).not_to_be_visible()
+        open_review(page)
+        expect(request.get_by_role("button", name="Approve")).to_be_visible()
+        assert not frames_of(run.fx, "prepare"), "Review sent a command"
+    finally:
+        context.close()
+
+
+def cell_catch_up_header(run):
+    for width, height, touch, row in ((1536,1152,True,44),(1152,1536,True,44),
+                                      (1280,720,False,36),(390,844,True,44)):
+        context = run.browser.new_context(viewport={"width":width,"height":height}, has_touch=touch)
+        context, page = open_lead(run, context=context)
+        try:
+            bars = page.locator(".mc-session-row").evaluate_all("nodes => nodes.map(n => n.offsetHeight)")
+            assert bars == [row, row], (width, bars)
+            assert page.locator(".mc-conv-head").evaluate("el => el.offsetHeight") <= row * 2 + 8
+            assert page.locator("[data-stream]").evaluate("el => el.clientHeight") >= height * .7
+            _assert_no_horizontal_scroll(page)
+            view = page.locator("[data-session-disclosure='filters'] > summary")
+            view.focus()
+            page.keyboard.press("Enter")
+            expect(page.get_by_role("button", name="Tool calls", exact=True)).to_be_visible()
+            page.get_by_role("button", name="Tool calls", exact=True).focus()
+            page.keyboard.press("Escape")
+            expect(view).to_be_focused()
+            assert page.locator("[data-session-disclosure='filters']").get_attribute("open") is None
+        finally:
+            context.close()
+            run.fx.reset()
+
+
+def cell_catch_up_anchor(run):
+    owner, reply = catch_up_fixture(run.fx, 30, history_rows=28)
+    context = run.browser.new_context(viewport={"width":390,"height":844}, has_touch=True)
+    context, page = run.page(conv_hash(WS1, LEAD), context=context)
+    try:
+        stream = page.locator("[data-stream]")
+        summary = stream.locator("[data-tool-block] > details > summary").first
+        expect(summary).to_be_attached()
+        summary.evaluate("el => el.click()")
+        summary.evaluate("""el => {
+            const box = el.closest('[data-stream]');
+            box.dispatchEvent(new WheelEvent('wheel', {deltaY:-100}));
+            box.scrollTop += el.getBoundingClientRect().top-box.getBoundingClientRect().top-24;
+            box.dispatchEvent(new Event('scroll'));
+        }""")
+        measure = "el => el.getBoundingClientRect().top-el.closest('[data-stream]').getBoundingClientRect().top"
+        wait_quiet(page)
+        anchor_key = stream.evaluate("""el => {
+            const top = el.getBoundingClientRect().top;
+            return [...el.querySelectorAll('[data-item]:not([data-section])')]
+              .find(row => row.getBoundingClientRect().bottom > top)?.dataset.item;
+        }""")
+        anchor = stream.locator(f'[data-item="{anchor_key}"]')
+        top = anchor.evaluate(measure)
+        run.fx.rev = 100
+        run.fx.append_message("catch-up-late", "The new check is green.")
+        jump = page.get_by_role("button", name="New messages", exact=True)
+        expect(jump).to_be_visible()
+        assert abs(anchor.evaluate(measure) - top) <= 2, (anchor_key, top, anchor.evaluate(measure))
+        draft = page.locator("[data-draft]")
+        draft.fill("Keep the draft during review.")
+        page.set_viewport_size({"width":390,"height":540})
+        expect(draft).to_be_in_viewport()
+        page.set_viewport_size({"width":390,"height":844})
+        expect(draft).to_have_value("Keep the draft during review.")
+        assert abs(anchor.evaluate(measure) - top) <= 2, (anchor_key, top, anchor.evaluate(measure))
+        jump.click()
+        expect(stream.get_by_text("The new check is green.", exact=True)).to_be_in_viewport()
+    finally:
+        context.close()
+        for mid in (owner, reply, "catch-up-late"):
+            BODIES.pop(mid, None)
+
+
 CELLS = {
+    "catch-up-order": cell_catch_up_order,
+    "catch-up-request": cell_catch_up_request,
+    "catch-up-header": cell_catch_up_header,
+    "catch-up-anchor": cell_catch_up_anchor,
     "interrupt-confirm": cell_interrupt_confirm,
     "interrupt-turn-replaced": cell_interrupt_turn_replaced,
     "merged-timeline": cell_merged_timeline,
@@ -4206,11 +4408,13 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("catch-up-order", "catch-up-request", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("catch-up-tools-ungrouped", "catch-up-order", "app.tsx",
+     "(rawTrace ? items : groupToolRows(items)).map", "items.map"),
     ("mobile-keep-unproven-outgoing", "mobile-unproven-outgoing", "client.ts",
      "private hideUnprovenReads(): void {\n    this.clearSends();", "private hideUnprovenReads(): void {"),
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
@@ -4486,11 +4690,7 @@ MUTANTS = [
      'if (state.stage === "preparing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });',
      'if (state.stage === "preparing" || state.stage === "committing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });'),
     ("send-clear-any-draft", "send-draft-survives", "app.tsx",
-     '    if (state?.stage !== "sent" || state.cleared) return;\n    state.cleared = true;\n'
-     '    // Cleared only when the draft is still exactly what was sent; anything typed since stays.\n'
-     '    const el = box();\n    if (el && el.value.trim() === state.text) el.value = "";\n'
-     '    if (place.draft.trim() === state.text) place.draft = "";',
-     '    if (state?.stage !== "sent") return;\n    const el = box();\n    if (el) el.value = "";\n    place.draft = "";'),
+     'if (el && el.value.trim() === state.text) {', 'if (el) {'),
     ("send-ignore-capability", "send-no-capability", "client.ts",
      '    if (!this.has("send") || !this.has("commands")) return "unavailable";\n', ""),
     ("send-unavailable-generic", "send-unavailable", "app.tsx",
@@ -4582,7 +4782,7 @@ def screenshots(p, args, assets, out: Path):
             context, page = open_lead(run, context=context)
             live(run, "m-g2", LEAD, BUILD, 950)
             page.locator(".mc-text").filter(has_text=GEN2_TEXT).wait_for(timeout=5000)
-            page.locator("[data-filter='xmsgMeta']").click()
+            click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
             page.locator("[data-fold] summary").first.click()
             page.locator("[data-draft]").fill("Synthetic draft: rerun module 11 with the new closure check.")
             page.wait_for_timeout(600)

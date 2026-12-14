@@ -78,17 +78,18 @@ function ConnectionStatus({ client }: { client: Client }) {
 }
 
 /** The selected session's live status line: its own component, so heartbeats stop here. */
-function SessionStatus({ client, node, id }: { client: Client; node: string; id: string }) {
+function SessionStatus({ client, node, id, detailed = false }: { client: Client; node: string; id: string; detailed?: boolean }) {
   const now = useNow(client);
   const store = client.store;
   const nv = store.nodes.get(node);
   const entry = nv?.endpoints.find((e) => e.descriptor.id === id);
-  if (!nv || !entry) return <span class="mc-status" data-session-status="gone">no longer reported</span>;
+  if (!nv || !entry) return <span class="mc-status" data-session-status={detailed ? undefined : "gone"}>no longer reported</span>;
   const stale = nodeIsStale(store, nv);
   const reading = endpointStatus(entry, nv, stale, store.nowServerMs(now) / 1000);
-  const text = describeStatus(reading, store.nowServerMs(now));
+  const full = describeStatus(reading, store.nowServerMs(now));
+  const text = detailed ? full : reading.label;
   return (
-    <span class={`mc-status mc-status-${reading.status}`} data-session-status={reading.status}>
+    <span class={`mc-status mc-status-${reading.status}`} data-session-status={detailed ? undefined : reading.status} title={stale ? `Lost contact: ${full}` : full}>
       {stale ? `Lost contact: ${text}` : text}
     </span>
   );
@@ -234,6 +235,41 @@ type Item =
   | { kind: "section"; scope: Scope; key: string; label: string }
   | { kind: "tx"; scope: "bound"; key: string; ev: HarnessEvent | HarnessLiveDisplay; order: DisplayKey };
 
+type ToolRow = Extract<Item, { kind: "tx" }>;
+type ToolBlock = { kind: "tools"; key: string; rows: ToolRow[] };
+
+function groupToolRows(items: Item[]): (Item | ToolBlock)[] {
+  const rows: (Item | ToolBlock)[] = [];
+  for (const item of items) {
+    if (item.kind !== "tx" || (item.ev.kind !== "tool_call" && item.ev.kind !== "tool_result")) {
+      rows.push(item);
+      continue;
+    }
+    const block = rows.at(-1);
+    const previous = block?.kind === "tools" ? block.rows.at(-1) : undefined;
+    if (block?.kind === "tools" && previous?.order[2] === item.order[2] && previous.order[3] + 1 === item.order[3]) {
+      block.rows.push(item);
+    } else {
+      rows.push({ kind: "tools", key: `tools:${item.key}`, rows: [item] });
+    }
+  }
+  return rows;
+}
+
+function ToolBlockRow({ block }: { block: ToolBlock }) {
+  const calls = block.rows.filter((row) => row.ev.kind === "tool_call").length;
+  const count = calls || block.rows.length;
+  const kind = calls ? "tool call" : "tool result";
+  const names = [...new Set(block.rows.flatMap(({ ev }) =>
+    ev.kind === "tool_call" ? [sanitize(ev.name)] : []))].slice(0, 2);
+  return <li class="mc-tx mc-tool-block" data-tool-block>
+    <details>
+      <summary data-item={block.key}>{count} {kind}{count === 1 ? "" : "s"}{names.length ? ` · ${names.join(", ")}` : ""}</summary>
+      <ol>{block.rows.map((row) => transcriptEvent(row.ev, row.order[3], row.key))}</ol>
+    </details>
+  </li>;
+}
+
 function displayKey(item: Exclude<Item, { kind: "section" }>): DisplayKey {
   if (item.kind === "tx" || item.kind === "outgoing") return item.order;
   const row = item.kind === "msg" ? item.row : item.rows[0].row;
@@ -298,7 +334,9 @@ interface ListProps {
   onPlace: () => void;
   onEarlier?: () => void;
   earlier?: ComponentChildren;
+  after?: ComponentChildren;
   live?: boolean;
+  rawTrace?: boolean;
 }
 
 function textOffset(container: Element, node: Node, offset: number): number {
@@ -414,8 +452,8 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
       this.scrollToAnchor(null);
     } else if (this.restoring) this.restore();
     else if (anchor) {
-      if (this.box && !this.box.querySelector(`[data-item="${CSS.escape(anchor.row)}"]`)) {
-        const fb = anchor.fallbacks.find((row) => this.box!.querySelector(`[data-item="${CSS.escape(row)}"]`));
+      if (this.box && !this.rowForKey(anchor.row)) {
+        const fb = anchor.fallbacks.find((row) => this.rowForKey(row));
         if (fb) this.scrollToAnchor({ row: fb, offset: 0 });
       } else {
         this.scrollToAnchor(anchor);
@@ -429,9 +467,17 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     this.observePending();
   }
 
+  private rowForKey(key: string): HTMLElement | null | undefined {
+    const row = this.box?.querySelector<HTMLElement>(`[data-item="${CSS.escape(key)}"]`);
+    if (!row && key.startsWith("tools:")) return this.rowForKey(key.slice("tools:".length));
+    const block = row?.closest<HTMLDetailsElement>("[data-tool-block] > details");
+    return block && !block.open ? block.querySelector("summary") : row;
+  }
+
   private followTop(box: HTMLElement): number {
     const limit = box.scrollHeight - box.clientHeight;
-    const row = this.followKey && box.querySelector<HTMLElement>(`[data-item="${CSS.escape(this.followKey)}"]`);
+    if (box.querySelector("[data-requests-pane]")) return limit;
+    const row = this.followKey && this.rowForKey(this.followKey);
     const outgoingText = row && row.hasAttribute("data-outgoing-send") ? row.querySelector(".mc-text") : null;
     if (!row || !outgoingText && row === row.parentElement?.lastElementChild) return limit;
     const bottom = (outgoingText ?? row).getBoundingClientRect().bottom;
@@ -459,7 +505,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
       box.scrollTop = this.followTop(box);
       return true;
     }
-    const el = box.querySelector<HTMLElement>(`[data-item="${CSS.escape(anchor.row)}"]`);
+    const el = this.rowForKey(anchor.row);
     if (!el) return false;
     box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top - anchor.offset;
     if (el.hasAttribute("data-pending")) return false;
@@ -548,7 +594,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     }
   }
 
-  render({ items, names, serverNow, folds, onWant, earlier, live }: ListProps) {
+  render({ items, names, serverNow, folds, onWant, earlier, after, live, rawTrace = false }: ListProps) {
     return (
       <div class={`mc-stream${live ? " mc-live-transcript" : ""}`} ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
         aria-label="Session timeline" data-stream>
@@ -557,9 +603,11 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
           this.followKey = this.state.newEntry;
           this.scrollToAnchor(null);
           this.setState({ newEntry: null });
-        }}>New entries</button></div> : null}
+        }}>New messages</button></div> : null}
         <ol class="mc-items" aria-live="polite" aria-relevant="additions" data-transcript-events={items.some((item) => item.kind === "tx") ? "" : undefined}>
-          {items.map((it) => it.kind === "msg"
+          {(rawTrace ? items : groupToolRows(items)).map((it) => it.kind === "tools"
+            ? <ToolBlockRow key={it.key} block={it} />
+            : it.kind === "msg"
             ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
             : it.kind === "section"
               ? <li key={it.key} class={`mc-section mc-section-${it.scope}`} data-item={it.key} data-section={it.scope}>{it.label}</li>
@@ -576,6 +624,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
                     </li>
                   : <FoldRow key={it.key} item={it} names={names} serverNow={serverNow} folds={folds} />)}
         </ol>
+        {after}
       </div>
     );
   }
@@ -663,6 +712,11 @@ function FoldRow({ item, names, serverNow, folds }: {
   );
 }
 
+function resizeDraft(input: HTMLTextAreaElement): void {
+  input.style.height = "";
+  input.style.height = `${input.scrollHeight + 2}px`;
+}
+
 interface ComposerProps {
   place: Place;
   onPlace: () => void;
@@ -677,6 +731,10 @@ interface ComposerProps {
  */
 class Composer extends Component<ComposerProps> {
   private box: HTMLTextAreaElement | null = null;
+
+  componentDidMount(): void {
+    if (this.box) resizeDraft(this.box);
+  }
 
   shouldComponentUpdate(next: ComposerProps): boolean {
     return next.place !== this.props.place || next.name !== this.props.name;
@@ -693,11 +751,11 @@ class Composer extends Component<ComposerProps> {
     return (
       <form class="mc-composer" onSubmit={this.submit} data-composer>
         <label for="mc-draft" class="mc-sr">Message to {name}</label>
-        <textarea id="mc-draft" data-draft rows={2} placeholder={`Message to ${name}`} defaultValue={place.draft}
+        <textarea id="mc-draft" data-draft rows={1} aria-describedby="mc-draft-help" placeholder={`Message to ${name}`} defaultValue={place.draft}
           ref={(el) => { this.box = el as HTMLTextAreaElement | null; }}
           onFocus={(e) => (e.currentTarget as HTMLTextAreaElement).closest("form")?.scrollIntoView({ block: "nearest" })}
           onKeyDown={(event) => submitComposerOnEnter(event, event.currentTarget.form?.querySelector<HTMLButtonElement>("[data-send]") ?? null)}
-          onInput={(e) => { place.draft = (e.currentTarget as HTMLTextAreaElement).value; onPlace(); }} />
+          onInput={(e) => { resizeDraft(e.currentTarget); place.draft = e.currentTarget.value; onPlace(); }} />
         <SendBar client={client} conv={conv} place={place} box={() => this.box} />
       </form>
     );
@@ -762,7 +820,10 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
     state.cleared = true;
     // Cleared only when the draft is still exactly what was sent; anything typed since stays.
     const el = box();
-    if (el && el.value.trim() === state.text) el.value = "";
+    if (el && el.value.trim() === state.text) {
+      el.value = "";
+      resizeDraft(el);
+    }
     if (place.draft.trim() === state.text) place.draft = "";
   });
   const blocked = client.sendBlocked(conv);
@@ -780,7 +841,7 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
       ) : null}
       {!state && sameUnknownDraft ? <p role="status">The outcome of the previous send for this draft is unknown.</p> : null}
       {blocked !== null && !busy ? <p class="mc-muted mc-note" data-send-blocked={blocked}>{CANNOT_SEND[blocked]}</p> : null}
-      <p class="mc-muted mc-note">Drafts stay in this tab and are never stored. Enter sends. Shift+Enter adds a new line.</p>
+      <p id="mc-draft-help" class="mc-sr">Drafts stay in this tab and are never stored. Enter sends. Shift+Enter adds a new line.</p>
     </div>
   );
 }
@@ -872,12 +933,21 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
         </p>
       ) : null}
       {d ? (
-        <div class="mc-req-actions">
+        <details class="mc-req-review" open={state ? true : undefined}
+          onToggle={(event) => {
+            const review = event.currentTarget;
+            if (review.open && review.querySelector("summary") === document.activeElement) {
+              review.scrollIntoView({ block: "nearest" });
+            }
+          }}>
+          <summary class="mc-btn">Review</summary>
+          <div class="mc-req-actions">
           <button type="button" class="mc-btn mc-btn-go" data-decide="approve" disabled={busy}
             onClick={() => client.decide(d, "approve")}>Approve</button>
           <button type="button" class="mc-btn" data-decide="deny" disabled={busy}
             onClick={() => client.decide(d, "deny")}>Deny</button>
-        </div>
+          </div>
+        </details>
       ) : null}
       {state ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status" aria-live="polite" aria-atomic="true">
         {decisionText(state.state, state.choice, state.code, client.wasReconciled(state.requestId))}</p> : null}
@@ -999,6 +1069,34 @@ const FOLDS = new Map<string, Map<string, boolean>>();
 
 type SourceFilter = "both" | "xmsg" | "transcript";
 
+function SessionDisclosure({ label, kind, children }: {
+  label: string; kind: string; children: ComponentChildren;
+}) {
+  const ref = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    const dismiss = (event: PointerEvent) => {
+      const menu = ref.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, []);
+  return <details ref={ref} class="mc-session-disclosure" data-session-disclosure={kind} name="mc-session-controls"
+    onKeyDown={(event) => {
+      const disclosure = event.currentTarget;
+      if (event.key !== "Escape" || !disclosure.open) return;
+      event.preventDefault();
+      event.stopPropagation();
+      disclosure.open = false;
+      disclosure.querySelector("summary")?.focus();
+    }}>
+    <summary class="mc-btn">{label}</summary>
+    <div class="mc-session-panel" role="group" aria-label={kind === "filters" ? "Timeline filters" : `Session ${kind}`}>
+      {children}
+    </div>
+  </details>;
+}
+
 function SessionActions({ client, conv }: { client: Client; conv: Conversation }) {
   if (client.viewer) return null;
   const state = client.sessionActions.get(conv.key);
@@ -1028,7 +1126,19 @@ function SessionActions({ client, conv }: { client: Client; conv: Conversation }
                 onClick={() => client.reviewSessionAction(conv, verb)}>Review {verb}</button>
             )}
             {reason ? <p class="mc-muted">{reason}</p> : null}
-            <div role="status" aria-live="polite" aria-atomic="true"
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function SessionActionStatus({ client, conv }: { client: Client; conv: Conversation }) {
+  const action = client.sessionActions.get(conv.key);
+  if (!action || action.stage === "review") return null;
+  const verb = action.target.command.verb;
+  const label = verb === "stop" ? "Stop" : "Interrupt";
+  return <div class="mc-session-action-status" role="status" aria-live="polite" aria-atomic="true"
               data-stop-state={verb === "stop" ? action?.stage : undefined}
               data-interrupt-state={verb === "interrupt" ? action?.stage : undefined}>
               {action?.stage === "preparing" ? `Preparing ${verb} for review.`
@@ -1036,12 +1146,7 @@ function SessionActions({ client, conv }: { client: Client; conv: Conversation }
                 : action?.stage === "admitted" ? (verb === "interrupt" ? "Cancel requested." : "The executor admitted the stop.")
                 : action?.stage === "unknown" ? `The ${verb} may have run. Check executor status.`
                 : action?.stage === "refused" ? `${label} refused (${action.code}).` : null}
-            </div>
-          </div>
-        );
-      })}
-    </div>
-  );
+  </div>;
 }
 
 function ConversationView({ client, conv, all, chosen, onChoose, filters, onToggleFilter }: {
@@ -1050,6 +1155,14 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   filters: StreamFilters; onToggleFilter: (key: keyof StreamFilters) => void;
 }) {
   const store = client.store;
+  const [rawTrace, setRawTrace] = useState(false);
+  const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 30rem)").matches);
+  useEffect(() => {
+    const query = window.matchMedia("(max-width: 30rem)");
+    const sync = () => setCompact(query.matches);
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  }, []);
   const epoch = useRef(client.epoch);
   // An unknown generation keeps and resumes nothing: no draft, no selection, no position.
   const unknown = conv.generation === 0;
@@ -1270,25 +1383,49 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     {earlierControl}
   </>;
 
-  return (
-    <section class="mc-conv" data-conversation={conv.key} aria-label={`Conversation with ${conv.name}`}>
-      <header class="mc-conv-head">
-        <h2>{conv.name}</h2>
-        <p class="mc-conv-meta">
-          <span>{conv.harness} on {conv.host}</span>
-          <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
-          <SessionStatus client={client} node={conv.node} id={conv.id} />
-        </p>
-        <SessionActions client={client} conv={conv} />
+  const sources = (
         <div class="mc-sources" role="group" aria-label="Visible sources">
           {(["both", "xmsg", "transcript"] as const).map((source) => (
             <button key={source} type="button" class="mc-source" data-source-tab={source} aria-pressed={filter === source}
+              aria-label={source === "both" ? "Both sources" : source === "xmsg" ? "xmsg conversation" : "Harness transcript"}
               onClick={() => onChoose(source)}>
-              {source === "both" ? "Both sources" : source === "xmsg" ? "xmsg conversation" : "Harness transcript"}
+              {source === "both" ? "Both" : source === "xmsg" ? "xmsg" : "Transcript"}
             </button>
           ))}
         </div>
-        <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
+  );
+  const rawTraceControl = (
+          <button type="button" class="mc-btn" aria-pressed={rawTrace} onClick={() => setRawTrace((value) => !value)}>
+            Raw trace
+          </button>
+  );
+  const activeFilterCount = Number(filter !== "both") +
+    (Object.keys(DEFAULT_FILTERS) as (keyof StreamFilters)[]).filter((key) => filters[key] !== DEFAULT_FILTERS[key]).length;
+
+  return (
+    <section class="mc-conv" data-conversation={conv.key} aria-label={`Conversation with ${conv.name}`}>
+      <header class="mc-conv-head">
+        <div class="mc-session-row">
+        <div class="mc-session-identity">
+          <h2 title={conv.name}>{conv.name}</h2>
+          <span class="mc-session-origin" title={`${conv.harness} on ${conv.host}`}>{conv.harness} · {conv.host}</span>
+          <SessionStatus client={client} node={conv.node} id={conv.id} />
+        </div>
+        {!client.viewer ? <SessionDisclosure label="Actions" kind="actions">
+          <SessionActions client={client} conv={conv} />
+        </SessionDisclosure> : null}
+        </div>
+        <div class="mc-session-row mc-session-controls">
+          {!compact ? sources : null}
+          {!compact ? rawTraceControl : null}
+          <SessionDisclosure label={`View (${activeFilterCount})`} kind="filters">
+            {compact ? sources : null}
+            <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
+            {compact ? rawTraceControl : null}
+          <p class="mc-conv-meta"><span>{conv.harness} on {conv.host}</span>
+            <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
+            <SessionStatus client={client} node={conv.node} id={conv.id} detailed />
+          </p>
         <details class="mc-coverage" data-coverage>
           <summary>Coverage</summary>
           <p>{rows.length} message{rows.length === 1 ? "" : "s"} · {withText} with text · {without} without · {pending} loading</p>
@@ -1302,18 +1439,22 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
             ? <button type="button" class="mc-btn" onClick={loadEarlier}>Load older history</button>
             : null}
         </details>
+          </SessionDisclosure>
+        </div>
       </header>
-      <RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />
+      <SessionActionStatus client={client} conv={conv} />
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
         {showXmsg && store.channelNewerGap ? <p class="mc-muted" role="status">Newer xmsg messages are outside this window.{" "}
           {store.historyJumpFailed ? "Could not load the latest page. " : null}
           <button type="button" class="mc-btn" disabled={!wsOpen || store.historyLoading}
             onClick={() => client.jumpToLatestHistory()}>{store.historyJumpFailed ? "Retry jump to latest" : "Jump to latest"}</button></p> : null}
-        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
+        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
-          onPlace={save} earlier={laneStatus} onEarlier={wsOpen && !mine?.error && !client.historyError ? loadEarlier : undefined}
-          live={showHarness && !!live && typeof target !== "string" && target.live} />
+          onPlace={save} earlier={laneStatus}
+          after={<RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />}
+          onEarlier={wsOpen && !mine?.error && !client.historyError ? loadEarlier : undefined}
+          rawTrace={rawTrace} live={showHarness && !!live && typeof target !== "string" && target.live} />
       </div>
       {unknown
         ? <p class="mc-muted mc-note mc-composer" data-no-draft>This session reports no generation, so Mission Control keeps no draft or place for it.</p>
@@ -1427,7 +1568,7 @@ export function App({ client }: { client: Client }) {
   }
 
   return (
-    <div class="mc-app" data-mc-next data-renders={renders.current}>
+    <div class="mc-app" data-mc-next data-session-selected={selected ? "" : undefined} data-renders={renders.current}>
       <header class="mc-bar">
         <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean(!selected || drawerOpen)}
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
