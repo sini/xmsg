@@ -283,9 +283,10 @@ def cell_needs_jump(browser, origin, fx):
         page.wait_for_timeout(1200)  # focus survives the once-a-second re-render
         assert page.evaluate("document.activeElement.dataset.requestCard") == "", "focus is not on the request card"
         page.locator("[data-needs-jump]").click()
-        # Five listed; the stale laptop's two and the never-reporting session wait behind the unavailable line.
-        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(5)
-        expect(page.locator("[data-unavailable-toggle]")).to_have_attribute("data-unavailable-toggle", "3")
+        # The registered session without activity stays visible. Only the stale laptop folds.
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(6)
+        expect(agent(page, WS1, SILENT)).to_be_visible()
+        expect(page.locator("[data-unavailable-toggle]")).to_have_attribute("data-unavailable-toggle", "2")
     finally:
         context.close()
 
@@ -626,8 +627,9 @@ def cell_phone_back_keeps_filters(browser, origin, fx):
         expect(clear).to_be_visible()
         assert box(page, "[data-clear-filters]")["height"] >= 44
         clear.tap()
-        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(5)
-        expect(page.locator("[data-unavailable-toggle]")).to_have_attribute("data-unavailable-toggle", "3")
+        expect(page.locator(".mc-ws-groups [data-ws-agent]")).to_have_count(6)
+        expect(agent(page, WS1, SILENT)).to_be_visible()
+        expect(page.locator("[data-unavailable-toggle]")).to_have_attribute("data-unavailable-toggle", "2")
         expect(page.locator("[data-clear-filters]")).to_have_count(0)
         # Back never dropped the selection: a wider screen shows the same session.
         assert f"#/workspace/agent/{WS1}/" in page.url, page.url

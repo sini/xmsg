@@ -47,7 +47,7 @@ export function endpointStatus(entry: EndpointEntry, node: NodeView, nodeStale: 
   const act = entry.activity;
   const verifiedAt = act ? act.fresh_at * 1000 : undefined;
   if (entry.descriptor.state === "released") return { status: "offline", label: "ended", verifiedAt, detail: "session ended" };
-  if (nodeStale || node.status !== "healthy") {
+  if (nodeStale) {
     return { status: "offline", label: "stale", verifiedAt, detail: `${node.node} stopped reporting` };
   }
   if (entry.activity_stale) {
