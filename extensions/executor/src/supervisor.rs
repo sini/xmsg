@@ -1705,7 +1705,7 @@ pub(crate) fn settle_runtime_exit(
         let row: Option<(String, i64)> = journal
             .db
             .query_row(
-                "SELECT session_id,generation FROM executions WHERE diagnostic_pid=?1 AND state IN('spawn_intent','running','unknown') ORDER BY admission_id DESC LIMIT 1",
+                "SELECT e.session_id,e.generation FROM executions e JOIN sessions s ON s.id=e.session_id AND s.generation=e.generation WHERE e.diagnostic_pid=?1 AND e.state IN('spawn_intent','running','unknown') AND s.state<>'failed' ORDER BY e.admission_id DESC LIMIT 1",
                 [i64::from(pid)],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -1769,7 +1769,7 @@ pub(crate) fn settle_adopted_exits(
         let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
         let mut query = journal
             .db
-            .prepare("SELECT diagnostic_pid FROM executions WHERE state IN('running','unknown') AND diagnostic_pid IS NOT NULL")
+            .prepare("SELECT e.diagnostic_pid FROM executions e JOIN sessions s ON s.id=e.session_id AND s.generation=e.generation WHERE e.state IN('running','unknown') AND e.diagnostic_pid IS NOT NULL AND s.state<>'failed'")
             .map_err(|_| ErrorCode::Storage)?;
         let rows = query
             .query_map([], |r| r.get::<_, i64>(0))
