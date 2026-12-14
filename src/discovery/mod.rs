@@ -743,14 +743,16 @@ pub fn health(fed: Option<&crate::fed::FedState>) -> serde_json::Value {
 }
 
 /// Starts the discovery sources without waiting for a snapshot.
-pub fn spawn(fed: Option<Arc<crate::fed::FedState>>, fed_listen: Option<SocketAddr>) {
-    if let Some(fed) = fed {
-        #[cfg(feature = "mdns")]
-        mdns::spawn(fed.clone(), fed_listen);
-        tokio::spawn(poll_tailnet(fed));
-    }
+pub fn spawn(
+    fed: Option<Arc<crate::fed::FedState>>,
+    fed_listen: Option<SocketAddr>,
+) -> Option<tokio::task::JoinHandle<()>> {
     #[cfg(not(feature = "mdns"))]
     let _ = (fed_listen, Ordering::SeqCst);
+    let fed = fed?;
+    #[cfg(feature = "mdns")]
+    mdns::spawn(fed.clone(), fed_listen);
+    Some(tokio::spawn(poll_tailnet(fed)))
 }
 
 /// Local activation hook: requests a bounded 120 s announcement window when `discovery.announce`

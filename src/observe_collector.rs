@@ -1388,10 +1388,7 @@ pub type LeafStart =
 
 /// Starts Mission Control's embedded leaf. The collector closes the receiver to stop it.
 pub type LeafStarter = Box<
-    dyn FnOnce(
-            crate::mission_control::LeafSendConfig,
-            tokio::sync::oneshot::Receiver<()>,
-        ) -> LeafStart
+    dyn Fn(crate::mission_control::LeafSendConfig, tokio::sync::oneshot::Receiver<()>) -> LeafStart
         + Send,
 >;
 
@@ -1649,23 +1646,55 @@ fn start_leaf(
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let (done, exited) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        match starter(config, stopped).await {
-            Ok(LeafRunning { router, exited }) => {
-                if let Ok(mut current) = slot.write() {
-                    *current = Some(router);
+        let mut stopped = stopped;
+        let mut backoff =
+            crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
+        loop {
+            let (stop_leaf, stop_signal) = tokio::sync::oneshot::channel();
+            let mut starting = starter(config.clone(), stop_signal);
+            let started = tokio::select! {
+                biased;
+                _ = &mut stopped => {
+                    drop(stop_leaf);
+                    if let Ok(LeafRunning { exited, .. }) = starting.await {
+                        exited.await;
+                    }
+                    break;
                 }
-                exited.await;
-                if let Ok(mut current) = slot.write() {
-                    *current = None;
+                started = &mut starting => started,
+            };
+            match started {
+                Ok(LeafRunning { router, mut exited }) => {
+                    if let Ok(mut current) = slot.write() {
+                        *current = Some(router);
+                    }
+                    let ready_at = tokio::time::Instant::now();
+                    let shutting_down = tokio::select! {
+                        biased;
+                        _ = &mut stopped => true,
+                        _ = &mut exited => false,
+                    };
+                    if let Ok(mut current) = slot.write() {
+                        *current = None;
+                    }
+                    drop(stop_leaf);
+                    if shutting_down {
+                        exited.await;
+                        break;
+                    }
+                    if ready_at.elapsed() >= FRESH {
+                        backoff.reset();
+                    }
+                    tracing::warn!("Mission Control's embedded leaf exited");
                 }
-                tracing::warn!(
-                    "Mission Control's embedded leaf exited: browser send is unavailable"
-                );
+                Err(error) => {
+                    tracing::warn!(%error, "Mission Control's embedded leaf did not start")
+                }
             }
-            Err(error) => tracing::error!(
-                %error,
-                "Mission Control's embedded leaf did not start: browser send is unavailable"
-            ),
+            tokio::select! {
+                _ = &mut stopped => break,
+                _ = tokio::time::sleep(backoff.delay()) => {}
+            }
         }
         let _ = done.send(());
     });

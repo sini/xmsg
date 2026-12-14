@@ -2065,31 +2065,48 @@ fn fake_leaf(
     exit: tokio::sync::oneshot::Receiver<()>,
     calls: Arc<AtomicUsize>,
 ) -> xmsg::observe_collector::LeafStarter {
+    let attempt = std::sync::Mutex::new(Some((release, exit)));
     Box::new(move |_config, _shutdown| {
+        let attempt = attempt.lock().unwrap().take();
+        let calls = calls.clone();
         Box::pin(async move {
-            let _ = release.await;
-            let router = axum::Router::new().route(
-                "/v1/messages",
-                axum::routing::post(move |body: String| {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    let to = serde_json::from_str::<Value>(&body).unwrap()["to"].clone();
-                    async move {
-                        (
-                            axum::http::StatusCode::ACCEPTED,
-                            axum::Json(
-                                json!({"message_id":"leaf-message","address":to,"outcome":"delivered"}),
-                            ),
-                        )
-                    }
-                }),
-            );
-            Ok(xmsg::observe_collector::LeafRunning {
-                router,
-                exited: Box::pin(async move {
-                    let _ = exit.await;
-                }),
-            })
+            let (release, exit) = attempt.ok_or("fixture leaf already exited")?;
+            fake_leaf_attempt(release, exit, calls, StatusCode::ACCEPTED).await
         })
+    })
+}
+
+async fn fake_leaf_attempt(
+    release: tokio::sync::oneshot::Receiver<()>,
+    exit: tokio::sync::oneshot::Receiver<()>,
+    calls: Arc<AtomicUsize>,
+    status: StatusCode,
+) -> Result<xmsg::observe_collector::LeafRunning, String> {
+    release
+        .await
+        .map_err(|_| "fixture cancelled before start")?;
+    let router = axum::Router::new().route(
+        "/v1/messages",
+        axum::routing::post(move |body: String| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let to = serde_json::from_str::<Value>(&body).unwrap()["to"].clone();
+            async move {
+                (
+                    status,
+                    axum::Json(json!({
+                        "message_id": "leaf-message",
+                        "address": to,
+                        "outcome": "delivered",
+                    })),
+                )
+            }
+        }),
+    );
+    Ok(xmsg::observe_collector::LeafRunning {
+        router,
+        exited: Box::pin(async move {
+            let _ = exit.await;
+        }),
     })
 }
 
@@ -2154,6 +2171,76 @@ async fn l4b_leaf_starting_or_exited_refuses_executor_unreachable() {
         .await
         .unwrap();
     assert_eq!(healthz.status(), StatusCode::OK, "L4b: /healthz");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn embedded_leaf_recovers_without_redriving_an_unknown_send() {
+    let (first_ready, first_start) = tokio::sync::oneshot::channel();
+    let (first_exit, first_exited) = tokio::sync::oneshot::channel();
+    let (second_ready, second_start) = tokio::sync::oneshot::channel();
+    let (_second_exit, second_exited) = tokio::sync::oneshot::channel();
+    let attempts = std::sync::Mutex::new(std::collections::VecDeque::from([
+        (first_start, first_exited, StatusCode::GATEWAY_TIMEOUT),
+        (second_start, second_exited, StatusCode::ACCEPTED),
+    ]));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let starter = {
+        let calls = calls.clone();
+        Box::new(
+            move |_config, _shutdown| -> xmsg::observe_collector::LeafStart {
+                let attempt = attempts.lock().unwrap().pop_front();
+                let calls = calls.clone();
+                Box::pin(async move {
+                    let (release, exit, status) =
+                        attempt.ok_or("fixture ran out of leaf attempts")?;
+                    fake_leaf_attempt(release, exit, calls, status).await
+                })
+            },
+        )
+    };
+    let send = Send::start_with(Wire::InProcess(starter)).await;
+    first_ready.send(()).unwrap();
+    timeout(DEADLINE, async {
+        while !offers_send(send.address, send.owner()).await {
+            sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("initial leaf ready");
+    let (_, prepared) = send
+        .prepare(&send.handle, REQUEST_ID, &send.target(X, INCARNATION))
+        .await;
+    assert_eq!(prepared["type"], "prepared", "{prepared}");
+    let _ = send.commit(&send.handle, &prepared).await;
+    let receipt = send.wait_for_settlement(REQUEST_ID).await;
+    assert_eq!(receipt["outcome"], "effect_unknown", "{receipt}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    first_exit.send(()).unwrap();
+    timeout(DEADLINE, async {
+        while offers_send(send.address, send.owner()).await {
+            sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("old leaf unpublished");
+    let released = second_ready.send(());
+    timeout(DEADLINE, async {
+        while !offers_send(send.address, send.owner()).await {
+            sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .expect("replacement leaf ready");
+    assert!(released.is_ok());
+
+    let (_, replay) = send.commit(&send.handle, &prepared).await;
+    assert_eq!(replay["outcome"], "effect_unknown", "{replay}");
+    assert_eq!(replay["receipt_id"], receipt["receipt_id"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "replay must not redrive");
+    let fresh = send.commit_to_x("4b000000000000000000000000000004").await;
+    assert_eq!(fresh["outcome"], "admitted", "{fresh}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 /// L5 (with Fix 2's prepare cap): (c) a text whose JSON encoding passes the 32 KiB cap is refused
