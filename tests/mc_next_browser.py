@@ -3667,6 +3667,21 @@ def cell_anchored_history_window(run):
         expect(row(1)).to_be_attached()
         expect(row(2000)).to_be_attached()
         expect(row(2001)).to_have_count(0)
+        # Measure the actual first visible row once its neighbours have their final text height.
+        page.wait_for_function("""() => {
+            const stream = document.querySelector('[data-stream]');
+            const bounds = stream.getBoundingClientRect();
+            return [...stream.querySelectorAll('[data-pending]')].every(row => {
+                const rect = row.getBoundingClientRect();
+                return rect.bottom <= bounds.top || rect.top >= bounds.bottom;
+            });
+        }""", timeout=15000)
+        key = region.evaluate("""el => {
+            const top = el.getBoundingClientRect().top;
+            return [...el.querySelectorAll('[data-item]:not([data-section])')]
+                .find(row => row.getBoundingClientRect().bottom > top).dataset.item;
+        }""")
+        anchor = region.locator(f'[data-item="{key}"]')
         measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
         before = anchor.evaluate(measure)
         run.fx.hold_latest_history = True
@@ -3674,7 +3689,7 @@ def cell_anchored_history_window(run):
         jump.click()
         expect(jump).to_be_disabled()
         expect(anchor).to_be_in_viewport()
-        assert abs(anchor.evaluate(measure) - before) <= 2
+        assert abs(anchor.evaluate(measure) - before) <= 2, (key, before, anchor.evaluate(measure))
         with run.fx.cond:
             assert run.fx.cond.wait_for(lambda: len(frames_of(run.fx, "history")) > requests, timeout=5)
         held = frames_of(run.fx, "history")[-1]
