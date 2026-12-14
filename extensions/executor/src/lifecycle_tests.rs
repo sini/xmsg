@@ -7955,12 +7955,36 @@ fn f1_f2_commit_contention_marks_unknown_without_resending() {
     let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
 
     // A rollback-journal reader blocks COMMIT (EXCLUSIVE lock) without blocking BEGIN IMMEDIATE.
-    // Holding the shared lock past the 500ms busy_timeout causes tx.commit() AFTER write_frame
-    // to fail with JournalBusy; releasing at 700ms lets native_write_unknown record 'unknown'.
+    // Use SQLite's busy_handler so the test deterministically observes SQLITE_BUSY on tx.commit(),
+    // fails the commit with JournalBusy, and only then releases the reader so native_write_unknown
+    // can commit 'unknown'.
+    thread_local! {
+        static BUSY_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(i32) -> bool>>> =
+            std::cell::RefCell::new(None);
+    }
+    fn busy_dispatch(attempts: i32) -> bool {
+        BUSY_HOOK.with(|cell| cell.borrow_mut().as_mut().is_some_and(|cb| cb(attempts)))
+    }
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    let triggered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let triggered_cb = std::sync::Arc::clone(&triggered);
+    let released_cb = std::sync::Arc::clone(&released);
+    BUSY_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |_attempts| {
+            if !triggered_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _ = busy_tx.send(());
+                return false;
+            }
+            while !released_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            true
+        }));
+    });
     let journal_path = {
         let j = f.service.journal.lock().unwrap();
-        j.db.busy_timeout(std::time::Duration::from_millis(500))
-            .unwrap();
+        j.db.busy_handler(Some(busy_dispatch)).unwrap();
         j.db.path().unwrap().to_owned()
     };
     let reader = rusqlite::Connection::open(&journal_path).unwrap();
@@ -7969,8 +7993,9 @@ fn f1_f2_commit_contention_marks_unknown_without_resending() {
         .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
         .unwrap();
     let releaser = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        busy_rx.recv().unwrap();
         reader.execute_batch("ROLLBACK").unwrap();
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
     });
 
     let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -8024,19 +8049,42 @@ fn f3_submit_native_decision_tx2_busy_retries_and_writes_once() {
         .native_approval(peer(), APPROVAL_PROOF, call)
         .unwrap();
 
-    // Hold BEGIN IMMEDIATE on a separate connection for 150ms, then release so Tx 2 retries
-    // after answer_permission has already prepared the frame.
+    // Hold BEGIN IMMEDIATE on a separate connection until the writer provably observes busy,
+    // then release so the writer retries and writes once.
+    thread_local! {
+        static BUSY_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(i32) -> bool>>> =
+            std::cell::RefCell::new(None);
+    }
+    fn busy_dispatch(attempts: i32) -> bool {
+        BUSY_HOOK.with(|cell| cell.borrow_mut().as_mut().is_some_and(|cb| cb(attempts)))
+    }
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    let triggered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let triggered_cb = std::sync::Arc::clone(&triggered);
+    let released_cb = std::sync::Arc::clone(&released);
+    BUSY_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |_attempts| {
+            if !triggered_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _ = busy_tx.send(());
+            }
+            while !released_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            true
+        }));
+    });
     let journal_path = {
         let j = f.service.journal.lock().unwrap();
-        j.db.busy_timeout(std::time::Duration::from_millis(500))
-            .unwrap();
+        j.db.busy_handler(Some(busy_dispatch)).unwrap();
         j.db.path().unwrap().to_owned()
     };
     let blocker = rusqlite::Connection::open(&journal_path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let releaser = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        busy_rx.recv().unwrap();
         blocker.execute_batch("ROLLBACK").unwrap();
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
     });
 
     let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();

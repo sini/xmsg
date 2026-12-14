@@ -2595,20 +2595,40 @@ fn f3_submit_choice_tx2_busy_retries_and_writes_once() {
         None
     );
 
-    let journal_path = f
-        .service
-        .journal
-        .lock()
-        .unwrap()
-        .db
-        .path()
-        .unwrap()
-        .to_owned();
+    thread_local! {
+        static BUSY_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(i32) -> bool>>> =
+            std::cell::RefCell::new(None);
+    }
+    fn busy_dispatch(attempts: i32) -> bool {
+        BUSY_HOOK.with(|cell| cell.borrow_mut().as_mut().is_some_and(|cb| cb(attempts)))
+    }
+    let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+    let triggered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let triggered_cb = std::sync::Arc::clone(&triggered);
+    let released_cb = std::sync::Arc::clone(&released);
+    BUSY_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move |_attempts| {
+            if !triggered_cb.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let _ = busy_tx.send(());
+            }
+            while !released_cb.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            true
+        }));
+    });
+    let journal_path = {
+        let j = f.service.journal.lock().unwrap();
+        j.db.busy_handler(Some(busy_dispatch)).unwrap();
+        j.db.path().unwrap().to_owned()
+    };
     let blocker = rusqlite::Connection::open(&journal_path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let releaser = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        busy_rx.recv().unwrap();
         blocker.execute_batch("ROLLBACK").unwrap();
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
     });
 
     let (res, wire) = write_choice(&mut f, &record.choice_id, 105);
