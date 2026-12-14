@@ -1335,7 +1335,7 @@ pub struct CodexRootEntry {
     registered_at_ms: i64,
     pub rollout_dev: u64,
     pub rollout_ino: u64,
-    pub watch: LockLeaseWatch,
+    pub watch: Arc<LockLeaseWatch>,
 }
 
 impl CodexRootEntry {
@@ -1789,7 +1789,7 @@ impl CodexStore {
                     registered_at_ms: chrono::Utc::now().timestamp_millis(),
                     rollout_dev: rollout_meta.rollout_dev,
                     rollout_ino: rollout_meta.rollout_ino,
-                    watch,
+                    watch: Arc::new(watch),
                 };
                 let snap = entry.snapshot();
                 self.roots.insert(root_id.to_string(), entry);
@@ -1947,7 +1947,7 @@ impl CodexStore {
             registered_at_ms: chrono::Utc::now().timestamp_millis(),
             rollout_dev: rollout_meta.rollout_dev,
             rollout_ino: rollout_meta.rollout_ino,
-            watch,
+            watch: Arc::new(watch),
         };
         let snap = entry.snapshot();
         self.roots.insert(root_id.to_string(), entry);
@@ -2934,6 +2934,32 @@ pub fn sweep_codex_roots(db: &Arc<Mutex<rusqlite::Connection>>) -> Vec<CodexRoot
     sorted
 }
 
+#[cfg(test)]
+thread_local! {
+    static OBSERVATION_LOCK_TIMES: std::cell::Cell<(std::time::Duration, std::time::Duration)> =
+        const { std::cell::Cell::new((std::time::Duration::ZERO, std::time::Duration::ZERO)) };
+    static AFTER_OBSERVATION_IDENTITY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn inspect_observation_runtime<T>(
+    runtime: &Mutex<CodexRuntime>,
+    inspect: impl FnOnce(&CodexRuntime) -> T,
+) -> Option<T> {
+    let locked = runtime.try_lock().ok()?;
+    #[cfg(test)]
+    let start = std::time::Instant::now();
+    let result = inspect(&locked);
+    drop(locked);
+    #[cfg(test)]
+    OBSERVATION_LOCK_TIMES.with(|times| {
+        let elapsed = start.elapsed();
+        let (sum, peak) = times.get();
+        times.set((sum + elapsed, peak.max(elapsed)));
+    });
+    Some(result)
+}
+
 pub(crate) fn observe_admitted_root(
     db: &Arc<Mutex<rusqlite::Connection>>,
     root_id: &str,
@@ -2945,20 +2971,31 @@ pub(crate) fn observe_admitted_root(
     use crate::client::caller_attribution::FailureReason;
 
     let runtime = readonly_runtime_for_db(db, deadline).ok()?;
-    let runtime = runtime.try_lock().ok()?;
-    let Some(root) = runtime
-        .store
-        .admitted_root(root_id, owner_pid, owner_starttime, generation)
+    let current_root = |runtime: &CodexRuntime| {
+        runtime
+            .store
+            .admitted_root(root_id, owner_pid, owner_starttime, generation)
+            .map(|root| {
+                (
+                    runtime.config.proc_root.clone(),
+                    root.watch.clone(),
+                    root.rollout_path.clone(),
+                    (root.rollout_dev, root.rollout_ino),
+                )
+            })
+    };
+    let Some((proc_root, watch, rollout_path, inode)) =
+        inspect_observation_runtime(&runtime, current_root)?
     else {
         return Some(false);
     };
-    let continuity = root.watch.readonly_continuity(
-        &runtime.config.proc_root,
-        owner_pid,
-        owner_starttime,
-        deadline,
-    );
-    match continuity {
+    #[cfg(test)]
+    AFTER_OBSERVATION_IDENTITY.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    match watch.readonly_continuity(&proc_root, owner_pid, owner_starttime, deadline) {
         Ok(()) => {}
         Err(FailureReason::DeadPeer | FailureReason::Context | FailureReason::Changed) => {
             return Some(false)
@@ -2966,24 +3003,30 @@ pub(crate) fn observe_admitted_root(
         Err(_) => return None,
     }
     // Reuse the inode and path verified at admission, without walking the sessions tree.
-    let meta = match std::fs::symlink_metadata(&root.rollout_path) {
+    let meta = match std::fs::symlink_metadata(&rollout_path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
         Err(_) => return None,
     };
+    if !meta.is_file() || meta.uid() != effective_uid() || (meta.dev(), meta.ino()) != inode {
+        return Some(false);
+    }
     if std::time::Instant::now() >= deadline {
         return None;
     }
-    let canonical = root.rollout_path.canonicalize().ok()?;
+    if rollout_path.canonicalize().ok()? != rollout_path {
+        return Some(false);
+    }
+    watch.readonly_watch_clear().ok()?;
     if std::time::Instant::now() >= deadline {
         return None;
     }
-    Some(
-        meta.is_file()
-            && meta.uid() == effective_uid()
-            && (meta.dev(), meta.ino()) == (root.rollout_dev, root.rollout_ino)
-            && canonical == root.rollout_path,
-    )
+    inspect_observation_runtime(&runtime, |runtime| {
+        runtime
+            .store
+            .admitted_root(root_id, owner_pid, owner_starttime, generation)
+            .is_some_and(|root| Arc::ptr_eq(&root.watch, &watch))
+    })
 }
 
 /// Revalidate a single Codex root `root_id` in `for_db(db)`, syncing any lease loss (`park_codex_root`)
@@ -3677,7 +3720,7 @@ mod readonly_attribution_tests {
                 registered_at_ms: 1_000,
                 rollout_dev: dev,
                 rollout_ino: ino,
-                watch,
+                watch: Arc::new(watch),
             },
         );
         f.locks.push(file);
@@ -3705,16 +3748,15 @@ mod readonly_attribution_tests {
             .execute("DELETE FROM instance_seen", [])
             .unwrap();
         runtime.lock().unwrap().store = f.store;
+        OBSERVATION_LOCK_TIMES.with(|times| times.set(Default::default()));
         let start = std::time::Instant::now();
         let (records, partial) = crate::observe_snapshot::scan_at(&state, start);
         let current = records
             .iter()
             .filter(|row| row.state == crate::observe_export::RegistrationState::Registered)
             .count();
-        eprintln!(
-            "200-root observation scan: {current} current in {:?}",
-            start.elapsed()
-        );
+        let (lock_total, lock_peak) = OBSERVATION_LOCK_TIMES.with(|times| times.get());
+        eprintln!("200-root observation scan: {current} current in {:?}, runtime lock total {lock_total:?}, max {lock_peak:?}", start.elapsed());
         assert!(!partial);
         assert_eq!(current, 200);
     }
@@ -3745,11 +3787,27 @@ mod readonly_attribution_tests {
         assert_eq!(proof(A, "42", 7), Some(false));
         assert_eq!(proof(A, "42", 8), Some(true));
 
-        std::fs::remove_file(f.config.proc_root.join("100/fd/4")).unwrap();
+        AFTER_OBSERVATION_IDENTITY.with(|hook| {
+            let runtime = runtime.clone();
+            *hook.borrow_mut() = Some(Box::new(move || {
+                runtime
+                    .try_lock()
+                    .expect("filesystem proof held the runtime mutex")
+                    .store
+                    .roots
+                    .get_mut(A)
+                    .unwrap()
+                    .generation = 9;
+            }));
+        });
         assert_eq!(proof(A, "42", 8), Some(false));
+        assert_eq!(proof(A, "42", 9), Some(true));
+
+        std::fs::remove_file(f.config.proc_root.join("100/fd/4")).unwrap();
+        assert_eq!(proof(A, "42", 9), Some(false));
         assert_eq!(
             runtime.lock().unwrap().store.transcript_generation(A),
-            Some(8)
+            Some(9)
         );
     }
 
