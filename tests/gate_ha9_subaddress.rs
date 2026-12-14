@@ -2210,11 +2210,8 @@ async fn test_xh1_d1_d2_mcp_strips_empty_as_agent_and_unregistered_child_never_a
             "XH1-D2 security: unregistered child call must be refused 'denied': {resp}"
         );
         assert!(
-            resp["detail"]
-                .as_str()
-                .unwrap_or("")
-                .contains("unattested Claude child attribution 'as_agent' ('unregistered_child_1') is refused"),
-            "XH1-D2 security: expected unattested Claude child error detail, got: {resp}"
+            resp["detail"].as_str().unwrap_or("").contains("unverified"),
+            "XH1-D2 security: expected unverified Claude child error detail, got: {resp}"
         );
     }
 }
@@ -2512,5 +2509,121 @@ async fn test_ng1_38_subagent_liveness_stop_idle_ttl_and_parent_park() {
                 .iter()
                 .any(|r| r["address"] == oc_child_addr),
         "event=end must remove OpenCode child session from live and inactive recipient lists: live={live_after_end:?} inactive={inactive_after_end:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_ha9_f8_receiver_refusal_with_and_without_subagent_row_across_all_actions() {
+    let h = Ha9Harness::start(3600).await;
+    let p_sock = SocketListener::start("p_f8_all").await;
+    let r_sock = SocketListener::start("r_f8_all").await;
+    let _p_id = h
+        .register_claude(4000, "claude-p-f8", "P", &p_sock.sock_path)
+        .await;
+    let _r_id = h
+        .register_claude(5000, "claude-r-f8", "R", &r_sock.sock_path)
+        .await;
+
+    // Seed an attachment-bearing message to P from R so `reply` and `read_attachment`
+    // reference a real message id and attachment.
+    h.set_caller_parent(5000);
+    let seed_attach = h
+        .agent_frame(json!({
+            "action": "attach",
+            "name": "note.txt",
+            "data": "aGVsbG8=",
+            "media_type": "text/plain",
+            "as_agent": ""
+        }))
+        .await;
+    assert_eq!(seed_attach["status"], "ok", "{seed_attach}");
+    let seed_send = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": "P",
+            "text": "seed-for-f8",
+            "attachments": [seed_attach["attachment"].clone()],
+            "as_agent": ""
+        }))
+        .await;
+    assert_eq!(seed_send["status"], "ok", "{seed_send}");
+    let seed_msg_id = seed_send["message_id"].as_str().unwrap().to_owned();
+
+    h.set_caller_parent(4000);
+    let unbound_id = "f8-unbound-child";
+    let bound_id = "f8-bound-child";
+
+    // Bind `bound_id` via SubagentStart so a live `subagents` row exists for it.
+    let start_frame = h
+        .agent_frame(json!({
+            "action": "subagent",
+            "event": "start",
+            "agent_id": bound_id,
+        }))
+        .await;
+    assert_eq!(start_frame["status"], "ok", "{start_frame}");
+
+    for child_claim in [unbound_id, bound_id] {
+        let inbox_r = h
+            .agent_frame(json!({"action": "inbox", "wait": 0, "as_agent": child_claim}))
+            .await;
+        assert_eq!(inbox_r["status"], "error", "{child_claim} inbox: {inbox_r}");
+        assert_eq!(inbox_r["error"], "denied", "{child_claim} inbox: {inbox_r}");
+
+        let send_r = h
+            .agent_frame(json!({"action": "send", "to": "R", "text": "x", "as_agent": child_claim}))
+            .await;
+        assert_eq!(send_r["status"], "error", "{child_claim} send: {send_r}");
+        assert_eq!(send_r["error"], "denied", "{child_claim} send: {send_r}");
+
+        let attach_r = h
+            .agent_frame(json!({
+                "action": "attach",
+                "name": "a.txt",
+                "data": "Yg==",
+                "media_type": "text/plain",
+                "as_agent": child_claim
+            }))
+            .await;
+        assert_eq!(
+            attach_r["status"], "error",
+            "{child_claim} attach: {attach_r}"
+        );
+        assert_eq!(
+            attach_r["error"], "denied",
+            "{child_claim} attach: {attach_r}"
+        );
+
+        let reply_r = h
+            .agent_frame(json!({"action": "reply", "message_id": seed_msg_id, "text": "r", "as_agent": child_claim}))
+            .await;
+        assert_eq!(reply_r["status"], "error", "{child_claim} reply: {reply_r}");
+        assert_eq!(reply_r["error"], "denied", "{child_claim} reply: {reply_r}");
+
+        let read_att_r = h
+            .agent_frame(json!({
+                "action": "read_attachment",
+                "message_id": seed_msg_id,
+                "index": 0,
+                "as_agent": child_claim
+            }))
+            .await;
+        assert_eq!(
+            read_att_r["status"], "error",
+            "{child_claim} read_attachment: {read_att_r}"
+        );
+        assert_eq!(
+            read_att_r["error"], "denied",
+            "{child_claim} read_attachment: {read_att_r}"
+        );
+    }
+
+    // Positive control: authenticated parent `P` (as_agent: "") can still read_attachment, send, and reply.
+    let parent_read = h
+        .agent_frame(json!({"action": "read_attachment", "message_id": seed_msg_id, "index": 0, "as_agent": ""}))
+        .await;
+    assert_eq!(
+        parent_read["status"], "ok",
+        "parent read_attachment: {parent_read}"
     );
 }

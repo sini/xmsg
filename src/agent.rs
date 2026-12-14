@@ -2645,8 +2645,13 @@ pub fn resolve_as_agent(
         return Ok(parent);
     }
     if parent.harness == "claude" {
+        if require_subagent {
+            return Err(AppError::NotRecipient(format!(
+                "Claude child-only 'inbox' is unsupported because child attribution 'as_agent' ('{agent_id}') is unverified"
+            )));
+        }
         return Err(AppError::NotRecipient(format!(
-            "unattested Claude child attribution 'as_agent' ('{agent_id}') is refused; Claude child-only 'inbox' is unsupported"
+            "unverified Claude child attribution 'as_agent' ('{agent_id}') is refused; act as the parent session instead"
         )));
     }
     let db = state
