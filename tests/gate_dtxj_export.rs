@@ -2696,9 +2696,8 @@ async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
         },
     );
     let witness = json!({"state_epoch":epoch,"incarnation":17});
-    let open =
-        |checkpoint: Value, timestamps: bool| {
-            let witness = &witness;
+    let open_with_witness =
+        |checkpoint: Value, timestamps: bool, witness: Value| {
             let fixture = &f;
             async move {
                 let (mut sender, task) = fixture.connect().await;
@@ -2722,6 +2721,45 @@ async fn claude_live_replays_only_the_attested_file_and_reports_gaps() {
             .unwrap()?;
         Some(serde_json::from_slice(frame.unwrap().data_ref().unwrap()).unwrap())
     }
+
+    for _ in 0..2 {
+        let (response, task) = open_with_witness(
+            Value::Null,
+            false,
+            json!({"state_epoch":"a".repeat(32),"incarnation":17}),
+        )
+        .await;
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.headers()["x-xmsg-harness-open-refusal"],
+            "stale-witness"
+        );
+        task.abort();
+    }
+    let (replacement, task) = open_with_witness(
+        Value::Null,
+        false,
+        json!({"state_epoch":epoch,"incarnation":16}),
+    )
+    .await;
+    assert_eq!(replacement.status(), 409);
+    assert_eq!(
+        replacement.headers()["x-xmsg-harness-open-refusal"],
+        "replacement"
+    );
+    task.abort();
+    {
+        let db = f.state.db.lock().unwrap();
+        let count: i64 = db.query_row(
+            "SELECT COUNT(*) FROM harness_transcript_audit WHERE session=?1 AND disposition='live_refused_epoch'",
+            [SESSION], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            count, 1,
+            "repeat stale refusals should coalesce in the audit"
+        );
+    }
+    let open = |checkpoint, timestamps| open_with_witness(checkpoint, timestamps, witness.clone());
 
     let (response, first_task) = open(Value::Null, true).await;
     assert_eq!(response.status(), 200);

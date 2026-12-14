@@ -99,6 +99,12 @@ pub enum Error {
     EndpointNotFound,
     #[error("harness transcript cursor must be reset")]
     StaleCursor,
+    #[error("the live transcript activity witness is stale")]
+    LiveStaleWitness,
+    #[error("the session has no current live activity witness")]
+    LiveWitnessMissing,
+    #[error("the live transcript incarnation was replaced")]
+    LiveReplacement,
     #[error("observation exporter does not accept newest-first transcript requests")]
     LegacyHarnessTranscript,
     #[error("observation exporter timed out")]
@@ -1219,6 +1225,20 @@ impl Client {
                 hyper::StatusCode::NOT_FOUND => return Err(Error::Unsupported),
                 hyper::StatusCode::FORBIDDEN => return Err(Error::Denied),
                 hyper::StatusCode::TOO_MANY_REQUESTS => return Err(Error::RateLimited(2)),
+                hyper::StatusCode::CONFLICT => {
+                    return Err(
+                        match response
+                            .headers()
+                            .get(crate::observe::harness_live::OPEN_REFUSAL_HEADER)
+                            .and_then(|value| value.to_str().ok())
+                        {
+                            Some("stale-witness") => Error::LiveStaleWitness,
+                            Some("no-witness") => Error::LiveWitnessMissing,
+                            Some("replacement") => Error::LiveReplacement,
+                            _ => Error::Unavailable,
+                        },
+                    );
+                }
                 hyper::StatusCode::OK => {}
                 _ => return Err(Error::Unavailable),
             }

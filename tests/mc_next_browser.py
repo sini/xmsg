@@ -1947,7 +1947,7 @@ def cell_transcript_readonly(run):
         run.fx.harness_error = "unavailable"
         page.locator(f".mc-session[data-session='{conv_key(WS1, QUIET)}']").click()
         expect(page.locator("[data-transcript-state='error']")).to_contain_text(
-            "Harness transcript unavailable: its node did not answer, or refused the read.", timeout=5000)
+            "Harness transcript unavailable: the transcript source is unavailable.", timeout=5000)
     finally:
         context.close()
 

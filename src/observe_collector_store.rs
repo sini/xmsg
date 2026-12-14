@@ -1082,6 +1082,23 @@ impl Store {
         node: &str,
         snapshot: ExportSnapshot,
     ) -> Result<CommitOutcome, StoreError> {
+        self.ingest_snapshot_inner(node, snapshot, false)
+    }
+
+    pub(crate) fn refresh_current_snapshot(
+        &self,
+        node: &str,
+        snapshot: ExportSnapshot,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.ingest_snapshot_inner(node, snapshot, true)
+    }
+
+    fn ingest_snapshot_inner(
+        &self,
+        node: &str,
+        snapshot: ExportSnapshot,
+        require_current_scope: bool,
+    ) -> Result<CommitOutcome, StoreError> {
         let now = self.now()?;
         let mut inner = self.lock()?;
         validate_snapshot(Self::policy(&inner, node)?, &snapshot)?;
@@ -1092,6 +1109,15 @@ impl Store {
         let key = policy.storage_key();
         let origin = policy.origin_hub();
         let old = read_cursor(inner.connection.as_ref().ok_or(StoreError::Storage)?, &key)?;
+        if require_current_scope
+            && (old.scope.as_deref() != Some(snapshot.scope.as_str())
+                || !inner
+                    .nodes
+                    .get(node)
+                    .is_some_and(|state| state.validated && state.status == NodeStatus::Healthy))
+        {
+            return Err(StoreError::Cursor);
+        }
         let scope_changed = old.scope.as_deref().is_some_and(|s| s != snapshot.scope);
         if scope_changed {
             let s = inner.nodes.get_mut(node).ok_or(StoreError::Node)?;

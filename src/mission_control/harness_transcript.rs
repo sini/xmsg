@@ -746,8 +746,8 @@ pub(super) async fn open_live(
     let (client, route, registration) = hub
         .harness_source(&node, &selection.session, true)
         .ok_or(Code::NotFoundOrDenied)?;
-    let activity = registration.activity.clone().ok_or(Code::Unsupported)?;
-    let binding = LiveBinding {
+    let mut activity = registration.activity.clone().ok_or(Code::Unsupported)?;
+    let mut binding = LiveBinding {
         node,
         session: selection.session.clone(),
         route,
@@ -791,19 +791,96 @@ pub(super) async fn open_live(
         crate::observe_export::Harness::Codex => crate::observe::harness_live::Harness::Codex,
         _ => return Err(Code::Unsupported),
     };
-    let connection = binding
-        .client
-        .harness_live(
-            &binding.node,
-            harness,
-            crate::observe::harness_live::Query {
-                selection,
-                activity,
-            },
-        )
-        .await
-        .map_err(super::upstream::fetch_code)?;
-    Ok((binding, connection))
+    use crate::observe_collector_net::Error;
+
+    let mut retried = false;
+    loop {
+        let result = binding
+            .client
+            .harness_live(
+                &binding.node,
+                harness,
+                crate::observe::harness_live::Query {
+                    selection: selection.clone(),
+                    activity: activity.clone(),
+                },
+            )
+            .await;
+        let error = match result {
+            Ok(connection) => return Ok((binding, connection)),
+            Err(error) => error,
+        };
+        let refresh = matches!(error, Error::LiveStaleWitness);
+        let transient = matches!(
+            error,
+            Error::Pending | Error::RateLimited(_) | Error::Timeout
+        );
+        if retried || !(refresh || transient) {
+            return Err(match error {
+                Error::LiveStaleWitness => Code::LiveStaleWitness,
+                Error::Denied => Code::LiveDenied,
+                Error::LiveReplacement => Code::LiveReplacement,
+                Error::LiveWitnessMissing => Code::LiveNoWitness,
+                Error::Pending | Error::RateLimited(_) => Code::LiveBusy,
+                Error::Timeout => Code::LiveTimeout,
+                other => super::upstream::fetch_code(other),
+            });
+        }
+        retried = true;
+        let delay = match error {
+            Error::RateLimited(seconds) => Duration::from_secs(seconds.clamp(1, 5)),
+            _ => {
+                crate::backoff::Backoff::new(Duration::from_millis(150), Duration::from_millis(300))
+                    .delay()
+            }
+        };
+        tokio::time::sleep(delay).await;
+        {
+            let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+            if !binding.current(hub, &state, record) {
+                return Err(Code::LiveDenied);
+            }
+        }
+        if refresh {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                hub.refresh_harness_projection(&binding.node),
+            )
+            .await
+            .map_err(|_| Code::LiveTimeout)?
+            .map_err(|error| match error {
+                Error::Denied => Code::LiveDenied,
+                Error::Pending | Error::RateLimited(_) => Code::LiveBusy,
+                Error::Timeout => Code::LiveTimeout,
+                other => super::upstream::fetch_code(other),
+            })?;
+            let (client, route, registration) = hub
+                .harness_source(&binding.node, &binding.session, true)
+                .ok_or(Code::LiveDenied)?;
+            let refreshed = registration
+                .activity
+                .clone()
+                .ok_or(Code::LiveStaleWitness)?;
+            if !Arc::ptr_eq(&binding.client, &client)
+                || route != binding.route
+                || registration.harness != binding.registration.harness
+                || registration.source_at != binding.registration.source_at
+                || registration.context != binding.registration.context
+                || refreshed.incarnation != activity.incarnation
+            {
+                return Err(Code::LiveDenied);
+            }
+            binding.registration = registration;
+            let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+            if !binding.current(hub, &state, record) {
+                return Err(Code::LiveDenied);
+            }
+            if refreshed == activity {
+                return Err(Code::LiveStaleWitness);
+            }
+            activity = refreshed;
+        }
+    }
 }
 
 #[cfg(test)]

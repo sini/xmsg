@@ -163,10 +163,20 @@ fn single_text_code(error: crate::observe_collector_net::Error) -> super::reques
 #[derive(PartialEq, Eq, Clone)]
 pub(super) struct HarnessRegistration {
     pub(super) harness: crate::observe_export::Harness,
-    source_at: Option<i64>,
-    context: Option<u64>,
+    pub(super) source_at: Option<i64>,
+    pub(super) context: Option<u64>,
     pub(super) activity: Option<crate::observe::harness_live::ActivityWitness>,
 }
+
+type HarnessRefresh = dyn Fn(
+        String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<(), crate::observe_collector_net::Error>>
+                + Send,
+        >,
+    > + Send
+    + Sync;
 
 pub(crate) struct ReadHub {
     state: Mutex<ReadState>,
@@ -177,6 +187,7 @@ pub(crate) struct ReadHub {
     history_store: Mutex<Option<std::sync::Arc<crate::observe_collector_store::Store>>>,
     transcript_fetcher: Mutex<Option<std::sync::Arc<dyn TranscriptFetcher>>>,
     harness_client: Mutex<Option<std::sync::Arc<crate::observe_collector_net::Client>>>,
+    harness_refresh: Mutex<Option<std::sync::Arc<HarnessRefresh>>>,
     pub(super) harness_pages: super::harness_transcript::Pages,
     pub(crate) text_cache: super::text_batch::TextCache,
     #[cfg(test)]
@@ -204,6 +215,7 @@ impl ReadHub {
             history_store: Mutex::new(None),
             transcript_fetcher: Mutex::new(None),
             harness_client: Mutex::new(None),
+            harness_refresh: Mutex::new(None),
             harness_pages: Default::default(),
             text_cache: super::text_batch::TextCache::new(),
             #[cfg(test)]
@@ -555,6 +567,24 @@ impl ReadHub {
         &self,
     ) -> Option<std::sync::Arc<crate::observe_collector_net::Client>> {
         self.harness_client.lock().ok()?.clone()
+    }
+
+    pub(crate) fn set_harness_refresh(&self, refresh: std::sync::Arc<HarnessRefresh>) {
+        *self.harness_refresh.lock().unwrap() = Some(refresh);
+    }
+
+    pub(super) async fn refresh_harness_projection(
+        &self,
+        node: &str,
+    ) -> Result<(), crate::observe_collector_net::Error> {
+        use crate::observe_collector_net::Error;
+        let refresh = self
+            .harness_refresh
+            .lock()
+            .map_err(|_| Error::Unavailable)?
+            .clone()
+            .ok_or(Error::Unavailable)?;
+        refresh(node.to_owned()).await
     }
 
     pub(super) fn harness_source(

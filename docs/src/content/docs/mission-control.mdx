@@ -599,6 +599,11 @@ transcript**. When a source supports transcript pages only, the preview uses
 the read-only pager. Claude live is owner-only and uses the configured Claude transcript
 project and the live session registration. If the transcript file rotates, an older checkpoint shows a gap.
 
+Planned live-open recovery refreshes the activity projection once when the source reports
+a stale witness for the same incarnation. A busy source or a timed-out open gets one delayed
+retry. Permission refusal and a replaced session end the attempt. The source audit records
+a refusal reason without transcript content and coalesces repeated reasons.
+
 ### Direct node streaming
 
 <Status id="mc.direct-projection-stream" />. On capable direct nodes, the collector receives observation events through a

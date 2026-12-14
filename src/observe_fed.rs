@@ -669,20 +669,20 @@ struct HarnessStream {
 }
 
 impl HarnessStream {
+    fn authorized(&self) -> Result<(), AppError> {
+        current(&self.state, &self.admission)?;
+        self.state.fed.authorize_peer_op(
+            &self.admission.peers,
+            &self.requester,
+            crate::pairing::auth::Operation::Observe,
+            &crate::pairing::auth::Resource::default(),
+        )
+    }
+
     fn current(&self) -> bool {
         std::time::Instant::now() < self.deadline
-            && current(&self.state, &self.admission).is_ok()
+            && self.authorized().is_ok()
             && self.query.activity_current(&self.state.fed)
-            && self
-                .state
-                .fed
-                .authorize_peer_op(
-                    &self.admission.peers,
-                    &self.requester,
-                    crate::pairing::auth::Operation::Observe,
-                    &crate::pairing::auth::Resource::default(),
-                )
-                .is_ok()
     }
 
     async fn capture(
@@ -769,12 +769,29 @@ async fn harness_live_inner(
     if !scope.allows(&query.selection.session) {
         return Err(denied());
     }
-    consume_rate(&state.fed, &admission.peer, ReadBudget::OwnerText)?;
+    use crate::harness_transcript::{audit_live_refusal, LiveOpenRefusal};
+    if let Err(error) = consume_rate(&state.fed, &admission.peer, ReadBudget::OwnerText) {
+        audit_live_refusal(
+            &state.fed,
+            &admission.peer,
+            &query.selection.session,
+            LiveOpenRefusal::Busy,
+        );
+        return Err(error);
+    }
     let permit = state
         .harness_live_slots
         .clone()
         .try_acquire_owned()
-        .map_err(|_| AppError::RateLimited("harness stream busy".into()))?;
+        .map_err(|_| {
+            audit_live_refusal(
+                &state.fed,
+                &admission.peer,
+                &query.selection.session,
+                LiveOpenRefusal::Busy,
+            );
+            AppError::RateLimited("harness stream busy".into())
+        })?;
     let stream = Arc::new(HarnessStream {
         state,
         admission,
@@ -785,7 +802,66 @@ async fn harness_live_inner(
         deadline: std::time::Instant::now() + Duration::from_secs(300),
         _permit: permit,
     });
-    let first = stream.clone().capture(stream.query.clone()).await?;
+    stream.authorized()?;
+    let mismatch = if harness == crate::observe::harness_live::Harness::Claude {
+        let stream = stream.clone();
+        tokio::task::spawn_blocking(move || {
+            let actual = crate::activity::runtime_snapshot_state(
+                &stream.state.fed.db,
+                &stream.query.selection.session,
+            )
+            .as_ref()
+            .and_then(crate::observe::harness_live::ActivityWitness::from_activity);
+            match actual {
+                None => Some((LiveOpenRefusal::WitnessMissing, "no-witness")),
+                Some(actual) if actual.incarnation != stream.query.activity.incarnation => {
+                    Some((LiveOpenRefusal::Incarnation, "replacement"))
+                }
+                Some(actual) if actual.state_epoch != stream.query.activity.state_epoch => {
+                    Some((LiveOpenRefusal::Epoch, "stale-witness"))
+                }
+                Some(_) => None,
+            }
+        })
+        .await
+        .map_err(|_| unavailable())?
+    } else {
+        None
+    };
+    if let Some((reason, hint)) = mismatch {
+        stream.authorized()?;
+        audit_live_refusal(
+            &stream.state.fed,
+            &stream.admission.peer,
+            &stream.query.selection.session,
+            reason,
+        );
+        let mut response =
+            AppError::Conflict("harness live witness not current".into()).into_response();
+        response.headers_mut().insert(
+            crate::observe::harness_live::OPEN_REFUSAL_HEADER,
+            axum::http::HeaderValue::from_static(hint),
+        );
+        return Ok(response);
+    }
+    let first = match stream.clone().capture(stream.query.clone()).await {
+        Ok(first) => first,
+        Err(error) => {
+            stream.authorized()?;
+            let reason = if matches!(error, AppError::RateLimited(_)) {
+                LiveOpenRefusal::Busy
+            } else {
+                LiveOpenRefusal::Unavailable
+            };
+            audit_live_refusal(
+                &stream.state.fed,
+                &stream.admission.peer,
+                &stream.query.selection.session,
+                reason,
+            );
+            return Err(error);
+        }
+    };
     crate::harness_transcript::audit_live(
         &stream.state.fed,
         &stream.admission.peer,

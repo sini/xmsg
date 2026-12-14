@@ -886,6 +886,10 @@ fn accepted_scope(state: &State, node: &str, scope: String) {
 }
 
 async fn publish_poll_view(state: &State, node: &str) {
+    publish_poll_view_inner(state, node, true).await;
+}
+
+async fn publish_poll_view_inner(state: &State, node: &str, may_unmask: bool) {
     let Some(hub) = &state.read_hub else {
         return;
     };
@@ -927,7 +931,7 @@ async fn publish_poll_view(state: &State, node: &str) {
             tracing::warn!("Mission Control upstream update refused");
             continue;
         }
-        if unmask {
+        if may_unmask && unmask {
             if let Some(issuer) = &state.issuer {
                 issuer.set_node_masked(node, false);
                 hub.wake();
@@ -1607,6 +1611,41 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         maintenance: Mutex::new(MaintenanceState::default()),
         store_slot_refusals: Arc::new(AtomicU64::new(0)),
     });
+    if let Some(hub) = &state.read_hub {
+        let state = Arc::downgrade(&state);
+        let client = client.clone();
+        hub.set_harness_refresh(Arc::new(move |node| {
+            let state = state.clone();
+            let client = client.clone();
+            Box::pin(async move {
+                let state = state.upgrade().ok_or(net::Error::Unavailable)?;
+                let index = client
+                    .sources
+                    .iter()
+                    .position(|source| source.node == node)
+                    .ok_or(net::Error::Configuration)?;
+                let snapshot = client.revalidate_snapshot(index).await?;
+                if stream_scope_hidden(&state, &node) {
+                    return Err(net::Error::Denied);
+                }
+                let source_node = node.clone();
+                store_call_counted(
+                    state.store.clone(),
+                    state.store_slots.clone(),
+                    Some(state.store_slot_refusals.clone()),
+                    move |store| store.refresh_current_snapshot(&source_node, snapshot),
+                )
+                .await
+                .map_err(|error| match error {
+                    StoreError::Cursor => net::Error::Denied,
+                    StoreError::Busy => net::Error::Pending,
+                    _ => net::Error::Unavailable,
+                })?;
+                publish_poll_view_inner(&state, &node, false).await;
+                Ok(())
+            })
+        }));
+    }
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .map_err(|_| Error::Listener)?;

@@ -1226,7 +1226,18 @@ fn snapshot_watermark_survives_restart_and_authority_changes_reset_it() {
         NOW + TTL + 31,
         "scope change retained old snapshot receipt"
     );
+    assert!(store.refresh_current_snapshot("node", s.clone()).is_ok());
+    let mut other_scope = s.clone();
+    other_scope.scope = "c".repeat(64);
+    assert!(matches!(
+        store.refresh_current_snapshot("node", other_scope),
+        Err(StoreError::Cursor)
+    ));
     store.deny("node").unwrap();
+    assert!(matches!(
+        store.refresh_current_snapshot("node", s.clone()),
+        Err(StoreError::Cursor)
+    ));
     let count: i64 = store
         .inner
         .lock()

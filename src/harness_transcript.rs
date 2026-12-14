@@ -624,6 +624,70 @@ fn audit(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LiveOpenRefusal {
+    Epoch,
+    Incarnation,
+    WitnessMissing,
+    Busy,
+    Unavailable,
+}
+
+impl LiveOpenRefusal {
+    fn disposition(self) -> &'static str {
+        match self {
+            Self::Epoch => "live_refused_epoch",
+            Self::Incarnation => "live_refused_incarnation",
+            Self::WitnessMissing => "live_refused_witness_missing",
+            Self::Busy => "live_refused_busy",
+            Self::Unavailable => "live_refused_unavailable",
+        }
+    }
+}
+
+pub(crate) fn audit_live_refusal(
+    fs: &FedState,
+    peer: &str,
+    session: &str,
+    reason: LiveOpenRefusal,
+) {
+    let Ok(mut db) = fs.db.try_lock() else {
+        return;
+    };
+    let Ok(tx) = db.transaction() else {
+        return;
+    };
+    let now = crate::storage::now_epoch_secs();
+    let inserted = tx.execute(
+        "INSERT INTO harness_transcript_audit(at,peer,session,page,disposition,response_bytes)
+         SELECT ?1,?2,?3,0,?4,0
+         WHERE NOT EXISTS (
+            SELECT 1 FROM harness_transcript_audit
+            WHERE page=0 AND peer=?2 AND session=?3 AND disposition=?4 AND at>=?5
+         )",
+        rusqlite::params![
+            now,
+            peer,
+            session,
+            reason.disposition(),
+            now.saturating_sub(60)
+        ],
+    );
+    if inserted == Ok(1) && prune_live_audit(&tx).is_ok() {
+        let _ = tx.commit();
+    }
+}
+
+fn prune_live_audit(db: &rusqlite::Connection) -> rusqlite::Result<()> {
+    db.execute(
+        "DELETE FROM harness_transcript_audit WHERE page=0
+         AND sequence <= (SELECT sequence FROM harness_transcript_audit
+         WHERE page=0 ORDER BY sequence DESC LIMIT 1 OFFSET 4096)",
+        [],
+    )
+    .map(|_| ())
+}
+
 pub(crate) fn audit_live(
     fs: &FedState,
     peer: &str,
@@ -649,12 +713,7 @@ pub(crate) fn audit_live(
         ],
     )
     .map_err(|_| ReadError::Unavailable)?;
-    tx.execute(
-        "DELETE FROM harness_transcript_audit WHERE disposition IN ('live_open','live_released')
-         AND sequence <= (SELECT sequence FROM harness_transcript_audit
-         WHERE disposition IN ('live_open','live_released') ORDER BY sequence DESC LIMIT 1 OFFSET 4096)",
-        [],
-    ).map_err(|_| ReadError::Unavailable)?;
+    prune_live_audit(&tx).map_err(|_| ReadError::Unavailable)?;
     tx.commit().map_err(|_| ReadError::Unavailable)
 }
 

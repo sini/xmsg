@@ -4852,15 +4852,17 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
     );
     hub.set_harness_transcript_client(client);
 
-    let mut claude_view = view("a".repeat(32));
-    claude_view
-        .latest_snapshot
-        .as_mut()
-        .unwrap()
-        .snapshot
-        .endpoints[0]
-        .harness = Harness::Claude;
-    hub.accept_poll(claude_view, Some(now), false, now).unwrap();
+    let claude_view_for_recovery = |mut view: NodeView| {
+        view.latest_snapshot.as_mut().unwrap().snapshot.endpoints[0].harness = Harness::Claude;
+        view
+    };
+    hub.accept_poll(
+        claude_view_for_recovery(view("a".repeat(32))),
+        Some(now),
+        false,
+        now,
+    )
+    .unwrap();
     let claude_incarnation = ulid::Ulid::new().to_string();
     let claude_page = json!({
         "v":1, "node":node, "session":SESSION,"snapshot":true,
@@ -4916,10 +4918,45 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
         .unwrap()
         .command_record(&owner.record.record_id)
         .unwrap();
-    let (binding, mut connection) =
-        open_live(&issuer, &hub, &current_owner, node.clone(), selection)
-            .await
-            .unwrap();
+    let refreshed_view = claude_view_for_recovery(view("b".repeat(32)));
+    let refreshes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    hub.set_harness_refresh(Arc::new({
+        let hub = Arc::downgrade(&hub);
+        let refreshes = refreshes.clone();
+        move |_| {
+            let hub = hub.upgrade().unwrap();
+            let refreshed_view = refreshed_view.clone();
+            refreshes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                hub.accept_poll(refreshed_view, Some(now), false, now)
+                    .unwrap();
+                Ok(())
+            })
+        }
+    }));
+    let claude_ndjson = format!("{claude_page}\n");
+    source.set_responses(&[
+        (
+            "409 Conflict",
+            "x-xmsg-harness-open-refusal: stale-witness\r\n",
+            b"",
+        ),
+        (
+            "200 OK",
+            "Content-Type: application/x-ndjson\r\n",
+            claude_ndjson.as_bytes(),
+        ),
+    ]);
+    let posts = source.ledger.lock().unwrap().len();
+    let (binding, mut connection) = open_live(
+        &issuer,
+        &hub,
+        &current_owner,
+        node.clone(),
+        selection.clone(),
+    )
+    .await
+    .unwrap();
     assert!(connection.next().await.unwrap().is_some());
     assert!(binding.complete(
         &hub,
@@ -4935,6 +4972,49 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
         .unwrap()
         .starts_with("POST /fed/v2/observe/harness-live/claude "));
     drop(connection);
+    assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(source.ledger.lock().unwrap().len() - posts, 2);
+    for (status, headers, expected) in [
+        ("403 Forbidden", "", request::Code::LiveDenied),
+        (
+            "409 Conflict",
+            "x-xmsg-harness-open-refusal: no-witness\r\n",
+            request::Code::LiveNoWitness,
+        ),
+        (
+            "409 Conflict",
+            "x-xmsg-harness-open-refusal: replacement\r\n",
+            request::Code::LiveReplacement,
+        ),
+    ] {
+        source.set_response(status, headers, b"");
+        let posts = source.ledger.lock().unwrap().len();
+        assert!(matches!(
+            open_live(&issuer, &hub, &current_owner, node.clone(), selection.clone()).await,
+            Err(code) if code == expected
+        ));
+        assert_eq!(source.ledger.lock().unwrap().len() - posts, 1);
+    }
+    source.set_responses(&[
+        ("429 Too Many Requests", "", b""),
+        ("429 Too Many Requests", "", b""),
+    ]);
+    let posts = source.ledger.lock().unwrap().len();
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        open_live(
+            &issuer,
+            &hub,
+            &current_owner,
+            node.clone(),
+            selection.clone()
+        )
+        .await,
+        Err(request::Code::LiveBusy)
+    ));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert_eq!(source.ledger.lock().unwrap().len() - posts, 2);
+    assert_eq!(refreshes.load(std::sync::atomic::Ordering::SeqCst), 1);
     hub.accept_poll(view("a".repeat(32)), Some(now), false, now)
         .unwrap();
 
@@ -5015,4 +5095,34 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
         &expiring.record,
         body.len()
     ));
+    hub.accept_poll(
+        claude_view_for_recovery(view("a".repeat(32))),
+        Some(now),
+        false,
+        now,
+    )
+    .unwrap();
+    hub.set_harness_refresh(Arc::new({
+        let authority = issuer.clone();
+        let record_id = current_owner.record_id.clone();
+        move |_| {
+            let authority = authority.clone();
+            let record_id = record_id.clone();
+            Box::pin(async move {
+                authority.authority.revoke(&record_id).unwrap();
+                Ok(())
+            })
+        }
+    }));
+    source.set_response(
+        "409 Conflict",
+        "x-xmsg-harness-open-refusal: stale-witness\r\n",
+        b"",
+    );
+    let posts = source.ledger.lock().unwrap().len();
+    assert!(matches!(
+        open_live(&issuer, &hub, &current_owner, node.clone(), selection).await,
+        Err(request::Code::LiveDenied)
+    ));
+    assert_eq!(source.ledger.lock().unwrap().len() - posts, 1);
 }

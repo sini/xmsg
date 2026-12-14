@@ -32,11 +32,18 @@ export const CODE_WORDS: Record<string, string> = {
   internal: "Mission Control failed to read it",
   bad_message: "Mission Control refused the read as malformed",
   rate_limited: "the read limit was reached; try again shortly",
+  live_denied: "this sign-in's grant does not allow this live read",
+  live_replacement: "the session was replaced",
+  live_no_witness: "the source could not confirm a live session",
+  live_stale_witness: "the source could not confirm the current session after refresh",
+  live_busy: "the source is busy; try again shortly",
+  live_timeout: "the source did not answer in time",
   stale_cursor: "the transcript changed since its last page",
 };
 
 /** Where a read's answer means more than the code's general words. */
 const SPECIFIC_WORDS: Record<string, string> = {
+  "transcript:unavailable": "the transcript source is unavailable",
   "body:unavailable": "its node did not answer, or refused the read",
   // The node captures text now but holds none for this send.
   "body:not_recorded": "recorded before text capture was enabled at its node, or since purged",

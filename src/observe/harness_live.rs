@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS observe_harness_times (
     PRIMARY KEY (incarnation, offset)
 );";
 
+pub(crate) const OPEN_REFUSAL_HEADER: &str = "x-xmsg-harness-open-refusal";
 pub(crate) const TIMESTAMPS_HEADER: &str = "x-xmsg-harness-timestamps";
 pub(crate) const CODEX_PATH: &str = "/fed/v2/observe/harness-live";
 pub(crate) const CLAUDE_PATH: &str = "/fed/v2/observe/harness-live/claude";
