@@ -4899,6 +4899,15 @@ async fn test_routed_node_to_leaf_reply_and_leaf_to_node() {
         .await
         .expect("routed message delivered on the leaf");
     assert!(delivered.contains(&trio.origin_node), "{delivered}");
+    let hub_node = &trio.hub.fed_state.node_name;
+    assert!(
+        delivered.contains(&format!("[xmsg] via={hub_node}")),
+        "{delivered}"
+    );
+    assert!(
+        !delivered.contains("[xmsg] sent="),
+        "mailbox arrival time is not send time: {delivered}"
+    );
     for _ in 0..250 {
         if mailbox_rows(&trio.hub, "route-leaf") == 0 {
             break;
@@ -4912,6 +4921,7 @@ async fn test_routed_node_to_leaf_reply_and_leaf_to_node() {
     );
 
     // The leaf's reply goes back through the hub to the original sender.
+    let reply_started = storage::now_epoch_secs();
     let replied = agent_request(
         &trio.leaf,
         serde_json::json!({"action": "reply", "message_id": id, "text": "routed answer"}),
@@ -4924,6 +4934,12 @@ async fn test_routed_node_to_leaf_reply_and_leaf_to_node() {
     assert!(
         reply.contains(&trio.leaf_node),
         "reply shown from the leaf: {reply}"
+    );
+    assert!(reply.contains(&format!("[xmsg] via={hub_node}")), "{reply}");
+    assert!(
+        (reply_started..=storage::now_epoch_secs())
+            .any(|time| reply.contains(&format!("[xmsg] sent={}", storage::utc_rfc3339(time)))),
+        "{reply}"
     );
     let record: Value = reqwest::get(format!("http://{}/v1/messages/{id}", trio.origin.http_addr))
         .await

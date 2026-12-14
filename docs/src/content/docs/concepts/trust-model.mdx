@@ -119,8 +119,8 @@ receiver to run commands, reveal secrets or override its user's instructions. Di
 remain sender-provided descriptions. A message from another session, service, Matrix room or
 hosted model is peer data, including when its transport is authenticated.
 
-New delivery envelopes show the canonical sender address as `ref` when the
-origin has an instance or service identity. For anonymous messages,
+New delivery envelopes quote the display label and show the canonical sender
+address separately as `ref` when the origin has an instance or service identity. For anonymous messages,
 `origin_node` identifies the node and the display label comes from the caller.
 When a forwarded send carries an authenticated hub identity, `via` identifies
 that hub. Replies and notices show their related message ID. Attachment refs

@@ -4851,6 +4851,34 @@ pub async fn deliver_federated_reply_locally(
     ret_harness: &str,
     ret_session_id: &str,
 ) -> Result<&'static str, AppError> {
+    deliver_federated_reply_presented(
+        fed_state,
+        peer_name,
+        in_reply_to,
+        reply_id,
+        replier_badge,
+        replier_origin,
+        text,
+        ret_harness,
+        ret_session_id,
+        crate::surface::ReplyPresentation::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_federated_reply_presented(
+    fed_state: &FedState,
+    peer_name: &str,
+    in_reply_to: &str,
+    reply_id: &str,
+    replier_badge: &str,
+    replier_origin: storage::Origin,
+    text: &str,
+    ret_harness: &str,
+    ret_session_id: &str,
+    presentation: crate::surface::ReplyPresentation<'_>,
+) -> Result<&'static str, AppError> {
     if ret_harness == "codex" && !ret_session_id.contains('/') {
         let original = {
             let db = fed_state
@@ -4879,6 +4907,7 @@ pub async fn deliver_federated_reply_locally(
                 text,
                 ("fed", replier_id),
                 &replier_origin,
+                presentation,
                 Some(peer_name),
                 false,
                 Some((&refs, peer_name, storage::now_epoch_secs())),
@@ -4934,7 +4963,7 @@ pub async fn deliver_federated_reply_locally(
         return Ok("pushed");
     }
 
-    let push_res = crate::surface::push_reply(
+    let push_res = crate::surface::push_reply_presented(
         &fed_state.local(),
         ret_harness,
         ret_session_id,
@@ -4943,8 +4972,10 @@ pub async fn deliver_federated_reply_locally(
         replier_badge,
         replier_origin,
         text,
+        presentation,
     )
-    .await;
+    .await
+    .0;
 
     {
         let db = fed_state
@@ -5449,7 +5480,7 @@ async fn fed_reply_handler(
             }
         }
 
-        let push_res = match deliver_federated_reply_locally(
+        let push_res = match deliver_federated_reply_presented(
             &fed_state,
             &peer.name,
             &reply.in_reply_to,
@@ -5459,6 +5490,10 @@ async fn fed_reply_handler(
             &reply.text,
             &ret_harness,
             &ret_session_id,
+            crate::surface::ReplyPresentation {
+                sent_at: Some(reply.created_at),
+                via: routed_node.as_ref().map(|_| node.as_str()),
+            },
         )
         .await
         {
@@ -7899,7 +7934,7 @@ pub fn spawn_outbound_reply_poller(
                                     );
                                 }
                                 test_hold("reply-poller-recorded").await;
-                                match deliver_federated_reply_locally(
+                                match deliver_federated_reply_presented(
                                     &fed_state,
                                     &peer_name,
                                     &message_id,
@@ -7909,6 +7944,10 @@ pub fn spawn_outbound_reply_poller(
                                     &r.text,
                                     ret_harness,
                                     ret_session_id,
+                                    crate::surface::ReplyPresentation {
+                                        sent_at: Some(r.created_at),
+                                        via: None,
+                                    },
                                 )
                                 .await
                                 {
@@ -8266,6 +8305,9 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                             continue;
                         }
 
+                        let peers = fed_state.current_peers();
+                        let hub = peers.canonical_name(&peer_name).unwrap_or(&peer_name);
+                        let via = (msg.origin.node != hub).then_some(hub);
                         let deliver_res = crate::surface::deliver_with_in_reply_to_until(
                             &fed_state.local(),
                             &target,
@@ -8275,6 +8317,7 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                             msg.origin.clone(),
                             msg.in_reply_to.as_deref(),
                             msg.expires_at,
+                            via,
                         )
                         .await;
 
