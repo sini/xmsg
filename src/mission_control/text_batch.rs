@@ -391,11 +391,10 @@ pub(super) async fn run(
     for item in misses {
         origins.entry(item.node.clone()).or_default().push(item);
     }
-    let mut reads: Vec<
-        std::pin::Pin<
-            Box<dyn std::future::Future<Output = (String, Vec<(TextItem, Outcome)>)> + Send>,
-        >,
-    > = Vec::new();
+    type OriginRead = std::pin::Pin<
+        Box<dyn std::future::Future<Output = (String, Vec<(TextItem, Outcome)>)> + Send>,
+    >;
+    let mut reads: Vec<OriginRead> = Vec::new();
     let deadline = tokio::time::Instant::now() + READ_WINDOW;
     if !local_misses.is_empty() {
         let sender = issuer

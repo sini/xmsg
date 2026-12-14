@@ -1298,7 +1298,7 @@ async fn maintain(state: Arc<State>) {
         interval.tick().await;
         maintain_once(&state).await;
         ticks = ticks.wrapping_add(1);
-        if ticks % MC_BODY_PURGE_INTERVAL_TICKS == 0 {
+        if ticks.is_multiple_of(MC_BODY_PURGE_INTERVAL_TICKS) {
             if let Some((db_path, retention)) =
                 state.read_hub.as_ref().and_then(|h| h.local_leaf_policy())
             {
