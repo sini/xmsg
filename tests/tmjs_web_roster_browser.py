@@ -106,6 +106,8 @@ class FixtureState:
         self.pane_view_node = None
         self.pane_view_nodes = []
         self.graph_extended = False
+        self.hold_latest_history = False
+        self.held_latest_history = None
         self.harness_transcript = False
         self.harness_tail = False
         self.transcript_harness = "claude"
@@ -662,6 +664,11 @@ def make_handler(state: FixtureState):
                                 }))
                         elif msg.get("type") == "history":
                             before = msg.get("before")
+                            if before is None and state.hold_latest_history:
+                                with state.ws_cond:
+                                    state.held_latest_history = (conn, msg)
+                                    state.ws_cond.notify_all()
+                                continue
                             if state.scenario == "graph-big":
                                 start = int(before) if before is not None else 0
                                 end = min(start + 200, 2001)
@@ -2698,6 +2705,36 @@ def main():
                     expect(graph.locator(".mc-traffic-edge")).to_have_count(1)
                     expect(graph).to_contain_text("Diagram limited for readability")
                     expect(graph).to_contain_text("Traffic coverage is incomplete")
+                    page.locator("[data-mc-view='channel']").click()
+                    channel = page.locator("[data-mc-channel]")
+                    rows = channel.locator("[data-channel-message]")
+                    anchor = channel.locator("[data-channel-message='big-1000']")
+                    anchor.evaluate("el => el.scrollIntoView({block: 'start'})")
+                    measure = "el => el.getBoundingClientRect().top"
+                    anchor_top = anchor.evaluate(measure)
+                    state.hold_latest_history = True
+                    jump = channel.get_by_role("button", name="Jump to latest")
+                    jump.evaluate("button => button.click()")
+                    expect(jump).to_be_disabled()
+                    expect(rows).to_have_count(2000)
+                    assert abs(anchor.evaluate(measure) - anchor_top) <= 2
+                    with state.ws_cond:
+                        assert state.ws_cond.wait_for(lambda: state.held_latest_history is not None, timeout=5)
+                    conn, held = state.held_latest_history
+                    assert "before" not in held
+                    ws_send_text(conn, json.dumps({
+                        "v": 1, "type": "error", "re": held["id"], "code": "unavailable", "fatal": False,
+                    }))
+                    retry = channel.get_by_role("button", name="Retry jump to latest")
+                    expect(retry).to_be_enabled()
+                    expect(rows).to_have_count(2000)
+                    assert abs(anchor.evaluate(measure) - anchor_top) <= 2
+                    state.hold_latest_history = False
+                    retry.evaluate("button => button.click()")
+                    expect(rows).to_have_count(200)
+                    expect(anchor).to_have_count(0)
+                    expect(retry).to_have_count(0)
+                    print("X6 delayed and failed latest history preserves the roster window and anchor PASS")
                     ctx.close()
                     state.scenario = "auth_ssr_fixture"
 

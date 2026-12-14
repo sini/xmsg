@@ -250,6 +250,7 @@ class Fixture:
         self.harness_live_unsupported = False
         self.history_before = None
         self.history_pages = None
+        self.hold_latest_history = False
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
         self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
                      BOX: exec_view(BOX, [exec_row("build-session", 3, BUILD)]),
@@ -484,6 +485,8 @@ class Fixture:
                            "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": 15000}}))
         elif t == "history":
             before = msg.get("before")
+            if before is None and self.hold_latest_history:
+                return
             if self.history_pages is not None:
                 items, next_before = self.history_pages[before]
             else:
@@ -3527,7 +3530,7 @@ def cell_anchored_history_window(run):
         jump = page.get_by_role("button", name="Jump to latest")
         expect(row(2600)).to_be_attached()
         for last in range(2400, 0, -200):
-            # Place the a row near the older edge at the viewport top before requesting the prepend.
+            # Place a row near the older edge at the viewport top before requesting the prepend.
             anchor = row(last + 21)
             anchor.evaluate("""el => {
                 const stream = el.closest('[data-stream]');
@@ -3547,9 +3550,29 @@ def cell_anchored_history_window(run):
         expect(row(1)).to_be_attached()
         expect(row(2000)).to_be_attached()
         expect(row(2001)).to_have_count(0)
+        measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
+        before = anchor.evaluate(measure)
+        run.fx.hold_latest_history = True
+        requests = len(frames_of(run.fx, "history"))
         jump.click()
+        expect(jump).to_be_disabled()
+        expect(anchor).to_be_in_viewport()
+        assert abs(anchor.evaluate(measure) - before) <= 2
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: len(frames_of(run.fx, "history")) > requests, timeout=5)
+        held = frames_of(run.fx, "history")[-1]
+        assert "before" not in held
+        run.fx.send({"v": 1, "type": "error", "re": held["id"], "code": "unavailable", "fatal": False})
+        retry = page.get_by_role("button", name="Retry jump to latest")
+        expect(retry).to_be_enabled()
+        expect(anchor).to_be_in_viewport()
+        assert abs(anchor.evaluate(measure) - before) <= 2
+
+        run.fx.hold_latest_history = False
+        retry.click()
         expect(row(2600)).to_be_in_viewport()
-        expect(jump).to_have_count(0)
+        expect(row(1)).to_have_count(0)
+        expect(retry).to_have_count(0)
     finally:
         context.close()
         for n in range(1, 3001):
@@ -4146,7 +4169,7 @@ MUTANTS = [
      '      if (this.textReads.retry(jobKey(f.job), msg.code)) {',
      '      if (msg.code !== "rate_limited" && this.textReads.retry(jobKey(f.job), msg.code)) {'),
     ("remount-on-heartbeat", "drag-select", "app.tsx",
-     "<MessageList key={historyView} items={items}", "<MessageList key={Date.now()} items={items}"),
+     "<MessageList key={historyView.current} items={items}", "<MessageList key={Date.now()} items={items}"),
     ("composer-remount", "draft-focus", "app.tsx",
      "<Composer place={place}", "<Composer key={Date.now()} place={place}"),
     ("stick-to-bottom", "scroll-stable", "app.tsx",

@@ -348,9 +348,7 @@ class MissionControlClient {
         }
       },
       onJumpLatestHistory: () => {
-        if (this.viewer || !this.store.wsOpen || this.store.historyLoading) return;
-        this.store.clearChannel();
-        this.requestHistoryPage();
+        this.requestHistoryPage(undefined, true);
         this.renderNow();
       },
       onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
@@ -633,7 +631,8 @@ class MissionControlClient {
     if (msg.type !== "hello") return false;
     const before = this.grantedCapabilities;
     this.grantedCapabilities = msg.capabilities;
-    return before.some((cap) => !msg.capabilities.includes(cap));
+    return (this.sendPrincipal !== undefined && this.sendPrincipal !== msg.actor.principal) ||
+      before.some((cap) => !msg.capabilities.includes(cap));
   }
 
   /** Forget grant-scoped content and abandon every in-flight read, so nothing read under the old grant renders. */
@@ -763,13 +762,15 @@ class MissionControlClient {
     this.renderNow();
   }
 
-  private requestHistoryPage(before?: string): void {
-    if (this.viewer || !this.store.wsOpen || this.store.historyLoading) return;
-    this.store.historyLoading = true;
+  private requestHistoryPage(before?: string, jump = false): void {
+    if (this.viewer || !this.store.wsOpen || this.store.historyLoading ||
+        (jump && !this.store.subs.get("fleet")?.synced)) return;
+    const id = this.nextId++;
+    this.store.beginHistory(id, before, jump);
     const msg: Record<string, unknown> = {
       v: 1,
       type: "history",
-      id: this.nextId++,
+      id,
       scope: { kind: "fleet" },
       limit: 200,
     };
@@ -1330,10 +1331,11 @@ class MissionControlClient {
         );
         if (this.authorityDropped(msg)) {
           this.dropGrantScoped();
-          // A narrower hello may narrow which exchanges are visible too: reload the channel under the new grant.
           if (msg.type === "hello") {
             this.store.clearChannel();
             this.requestHistoryPage();
+          } else if (msg.type === "error" && msg.code !== "lease_expired") {
+            this.store.clearChannel();
           }
         }
         if (this.receiveHarness(msg)) return;
@@ -1347,6 +1349,10 @@ class MissionControlClient {
           for (const node of msg.pane_view_nodes ?? []) this.paneNodes.add(node);
           this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
+        }
+        if (msg.type === "error" && this.store.failHistory(msg.re)) {
+          this.renderNow();
+          return;
         }
         if (this.receivePane(msg)) return;
         if (this.receiveSend(msg)) return;
@@ -1531,6 +1537,7 @@ class MissionControlClient {
       if (this.ws !== ws) return;
       this.ws = null;
       this.store.wsOpen = false;
+      this.store.cancelHistory();
       this.stopSendPolls();
       this.pendingSends.clear();
       for (const [key, state] of this.sends) {

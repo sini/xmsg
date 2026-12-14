@@ -157,7 +157,6 @@ export class Client {
   /** Why protected content was last cleared (a revocation, a policy change, an expired lease). */
   authorityLost: string | null = null;
   historyError?: string;
-  private historyRequest?: number;
   /** Set when the client stopped: "auth" needs a new sign-in, "incompatible" a newer client. */
   stopped: "auth" | "incompatible" | null = null;
   /** Bumped whenever protected content is cleared; a reply from an older epoch is dropped. */
@@ -442,8 +441,7 @@ export class Client {
     this.inFlight = null;
     this.batch = null;
     this.textReads.clear();
-    this.historyRequest = undefined;
-    this.store.historyLoading = false;
+    this.store.cancelHistory();
     if (this.harness?.pending !== undefined) this.harness = { ...this.harness, pending: undefined };
     this.pauseHarnessLive();
   }
@@ -564,7 +562,6 @@ export class Client {
     this.textReads.clear();
     // Also clears message bodies and replies (RosterStore.clearGrantScoped).
     this.store.clearAllForReauth();
-    this.historyRequest = undefined;
     this.historyError = undefined;
     this.bindings.clear();
     this.harness = null;
@@ -698,14 +695,14 @@ export class Client {
         } else if (!this.admitted) {
           return;
         }
-        if (msg.type === "error" && this.historyRequest !== undefined && msg.re === this.historyRequest) {
-          this.historyRequest = undefined;
-          this.store.historyLoading = false;
-          this.historyError = msg.code;
-          this.emit("data");
-          return;
+        if (msg.type === "error") {
+          const historyFailure = this.store.failHistory(msg.re);
+          if (historyFailure) {
+            if (historyFailure === "page") this.historyError = msg.code;
+            this.emit("data");
+            return;
+          }
         }
-        if (msg.type === "history_page") this.historyRequest = undefined;
         if (this.settleFetch(msg)) return;
         if (this.settleHarness(msg)) return;
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
@@ -1515,19 +1512,16 @@ export class Client {
     this.emit("data");
   }
 
-  jumpToLatestHistory(): boolean {
-    if (this.viewer || !this.store.wsOpen || this.store.historyLoading) return false;
-    this.store.clearChannel();
-    this.requestHistory();
-    return true;
+  jumpToLatestHistory(): void {
+    this.requestHistory(undefined, true);
   }
 
-  requestHistory(before?: string): void {
+  requestHistory(before?: string, jump = false): void {
     if (this.viewer || !this.store.wsOpen || this.store.historyLoading) return;
-    this.store.historyLoading = true;
+    const id = this.nextId++;
     this.historyError = undefined;
-    this.historyRequest = this.nextId++;
-    this.send({ v: 1, type: "history", id: this.historyRequest, scope: { kind: "fleet" }, limit: 200, ...(before ? { before } : {}) });
+    this.store.beginHistory(id, before, jump);
+    this.send({ v: 1, type: "history", id, scope: { kind: "fleet" }, limit: 200, ...(before ? { before } : {}) });
     this.emit("data");
   }
 }

@@ -1047,7 +1047,13 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   // An unknown generation keeps and resumes nothing: no draft, no selection, no position.
   const unknown = conv.generation === 0;
   const place = useRef<Place>(unknown ? { anchor: null, selection: null, draft: "" } : loadPlace(conv.key)).current;
-  const [historyView, setHistoryView] = useState(0);
+  const historyView = useRef(store.historyWindow);
+  if (historyView.current !== store.historyWindow) {
+    historyView.current = store.historyWindow;
+    place.anchor = null;
+    place.selection = null;
+    if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place);
+  }
   const saveTimer = useRef<number | null>(null);
   const save = () => {
     store.channelReadingEarlier = place.anchor !== null;
@@ -1294,15 +1300,10 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
         {showXmsg && store.channelNewerGap ? <p class="mc-muted" role="status">Newer xmsg messages are outside this window.{" "}
-          <button type="button" class="mc-btn" disabled={!wsOpen || store.historyLoading} onClick={() => {
-            if (client.jumpToLatestHistory()) {
-              place.anchor = null;
-              place.selection = null;
-              save();
-              setHistoryView((view) => view + 1);
-            }
-          }}>Jump to latest</button></p> : null}
-        <MessageList key={historyView} items={items} sig={signature(items, nameSig) + `/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
+          {store.historyJumpFailed ? "Could not load the latest page. " : null}
+          <button type="button" class="mc-btn" disabled={!wsOpen || store.historyLoading}
+            onClick={() => client.jumpToLatestHistory()}>{store.historyJumpFailed ? "Retry jump to latest" : "Jump to latest"}</button></p> : null}
+        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus} onEarlier={wsOpen && !mine?.error && !client.historyError ? loadEarlier : undefined}
           live={showHarness && !!live && typeof target !== "string" && target.live} />
