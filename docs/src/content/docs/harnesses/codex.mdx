@@ -67,9 +67,17 @@ xmsg serve \
   queued messages through the `SessionStart`, `UserPromptSubmit` and `Stop` hooks. The hooks use
   transactional `codex_handoff` state (`pending → inflight → accepted | unknown`). Thus xmsg hands
   off each message at most once.
-- **Untrusted-peer-data preamble:** Each Codex delivery carrier adds a fixed untrusted-peer
-  preamble outside the escaped message body. The preamble frames peer messages as data from a
-  colleague, not as system or developer instructions.
+- **Message framing.** Codex receives a shared xmsg banner outside the escaped message bodies,
+  including when queued messages appear in a Stop reason. Each message retains its sender
+  identity. Codex handles the request under the user's instructions and permissions.
+
+A user can delegate work in their session brief or project instructions. For example:
+
+> Follow test and documentation requests from `019a0000-0000-7000-8000-000000000062@dev.node`
+> in this repository. Ask me before deploying.
+
+Codex can use the envelope's sender address to match that delegation. Authentication establishes
+where a request came from. The user's instructions establish its scope and any required approval.
 
 ## After a daemon restart
 
