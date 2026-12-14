@@ -378,6 +378,11 @@ pub(crate) const SCHEMA_N: &str = r#"
             PRIMARY KEY (id, holder)
         );
 
+        CREATE TABLE IF NOT EXISTS revoked_harnesses (
+            name TEXT PRIMARY KEY,
+            revoked_at INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS location_cache (
             id TEXT PRIMARY KEY,
             node TEXT NOT NULL,
@@ -3366,6 +3371,21 @@ fn record_codex_registration(
     Ok(())
 }
 
+pub fn revoke_harness(conn: &Connection, name: &str, revoked_at: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO revoked_harnesses (name, revoked_at) VALUES (?1, ?2) \
+         ON CONFLICT(name) DO UPDATE SET revoked_at = excluded.revoked_at",
+        params![name, revoked_at],
+    )?;
+    Ok(())
+}
+
+pub fn list_revoked_harnesses(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM revoked_harnesses ORDER BY name")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
 /// Persist an admitted Codex root generation in `codex_roots` and `instance_seen` (§2.1, §6.2.1).
 pub fn upsert_codex_root(conn: &Connection, snap: &crate::codex::CodexRootSnapshot) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
@@ -3385,7 +3405,7 @@ pub fn upsert_codex_root(conn: &Connection, snap: &crate::codex::CodexRootSnapsh
              rollout_dev = excluded.rollout_dev, \
              rollout_ino = excluded.rollout_ino, \
              active = 1, \
-             revoked = 0, \
+             revoked = CASE WHEN codex_roots.revoked = 1 THEN 1 ELSE 0 END, \
              restart_pending = 0",
         params![
             snap.root_id,
@@ -3459,7 +3479,7 @@ fn rebind_codex_root_in(
              rollout_dev = excluded.rollout_dev, \
              rollout_ino = excluded.rollout_ino, \
              active = 1, \
-             revoked = 0, \
+             revoked = CASE WHEN codex_roots.revoked = 1 THEN 1 ELSE 0 END, \
              restart_pending = 0",
         params![
             snap.root_id,
@@ -4604,5 +4624,51 @@ mod queue_tests {
             )
             .unwrap();
         assert_eq!(legacy_visible, 0);
+    }
+
+    #[test]
+    fn upsert_and_rebind_preserve_revoked_flag() {
+        let c = Connection::open_in_memory().unwrap();
+        init_db(&c).unwrap();
+        let snap = crate::codex::CodexRootSnapshot {
+            root_id: "r1".to_string(),
+            codex_home: std::path::PathBuf::from("/tmp/codex-home"),
+            owner_pid: 100,
+            owner_starttime: "100".to_string(),
+            generation: 1,
+            label: "lbl".to_string(),
+            cwd: Some("/tmp".to_string()),
+            registered_at: 1000,
+            rollout_dev: 1,
+            rollout_ino: 2,
+        };
+        upsert_codex_root(&c, &snap).unwrap();
+        invalidate_codex_root(&c, "r1").unwrap();
+
+        let snap2 = crate::codex::CodexRootSnapshot {
+            generation: 2,
+            owner_pid: 200,
+            owner_starttime: "200".to_string(),
+            ..snap.clone()
+        };
+        upsert_codex_root(&c, &snap2).unwrap();
+        let revoked_after_upsert: i64 = c
+            .query_row(
+                "SELECT revoked FROM codex_roots WHERE root_id = 'r1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(revoked_after_upsert, 1);
+
+        rebind_codex_root(&c, &snap2).unwrap();
+        let revoked_after_rebind: i64 = c
+            .query_row(
+                "SELECT revoked FROM codex_roots WHERE root_id = 'r1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(revoked_after_rebind, 1);
     }
 }

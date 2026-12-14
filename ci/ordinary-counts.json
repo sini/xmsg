@@ -201,6 +201,7 @@
       {"tests": 4, "platforms": ["linux"], "desc": "Claude hook accept-time pinning within 450 ms cap, over-cap unverified hint, mismatched drop, and timing sanity tests"},
       {"tests": 1, "desc": "Claude hook non-blocking exit codes across all installed events"},
       {"tests": 1, "desc": "claim scan partial observation preservation, bounded retirement, and recovery test"},
+      {"tests": 2, "desc": "persisted harness revocation across restart and codex_roots revoked preservation tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

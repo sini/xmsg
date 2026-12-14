@@ -563,7 +563,11 @@ async fn harnesses_revoke_handler(
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_local_non_plugin_owner(&state, &peer, "harness security revocation")?;
     let reg = crate::harnesses::for_state(&state);
-    reg.security_revoke(&name).map_err(AppError::BadRequest)?;
+    let conn = state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(format!("db lock poisoned: {e}")))?;
+    reg.security_revoke_in(&conn, &name, crate::storage::now_epoch_secs())?;
     Ok(Json(
         json!({ "status": "ok", "harness": name, "revoked": true }),
     ))

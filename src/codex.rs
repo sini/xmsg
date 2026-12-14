@@ -1432,6 +1432,7 @@ pub struct CodexStore {
     children: HashMap<(String, String), CodexChildState>,
     revoked_by_operator: HashSet<String>,
     noted_unavailable_roots: HashSet<String>,
+    load_failed: bool,
 }
 
 impl Default for CodexStore {
@@ -1515,11 +1516,16 @@ impl CodexStore {
             children: HashMap::new(),
             revoked_by_operator: initially_revoked,
             noted_unavailable_roots: HashSet::new(),
+            load_failed: false,
         }
     }
 
+    pub fn mark_load_failed(&mut self) {
+        self.load_failed = true;
+    }
+
     pub fn is_revoked(&self, root_id: &str) -> bool {
-        self.revoked_by_operator.contains(root_id)
+        self.load_failed || self.revoked_by_operator.contains(root_id)
     }
 
     pub fn is_stale(&self, root_id: &str) -> bool {
@@ -1549,7 +1555,7 @@ impl CodexStore {
         self.children.retain(|(p, _), _| p != root_id);
         if let Some(entry) = self.roots.remove(root_id) {
             let info = (entry.owner_pid, entry.generation);
-            if !self.revoked_by_operator.contains(root_id) {
+            if !self.is_revoked(root_id) {
                 self.stale_roots
                     .insert(root_id.to_string(), entry.to_stale());
             }
@@ -1652,7 +1658,7 @@ impl CodexStore {
         if !crate::claim::is_uuid_shaped(root_id) {
             return Err(format!("invalid codex root UUID: {root_id:?}"));
         }
-        if self.revoked_by_operator.contains(root_id) {
+        if self.is_revoked(root_id) {
             return Err(format!(
                 "codex root {root_id} has been revoked by operator; start a fresh codex thread"
             ));
@@ -1837,7 +1843,7 @@ impl CodexStore {
         if !crate::claim::is_uuid_shaped(root_id) {
             return Err(format!("invalid codex root UUID: {root_id:?}"));
         }
-        if self.revoked_by_operator.contains(root_id) {
+        if self.is_revoked(root_id) {
             return Err(format!(
                 "codex root {root_id} is revoked by operator; start a fresh codex thread"
             ));
@@ -1962,7 +1968,7 @@ impl CodexStore {
         if !crate::claim::is_uuid_shaped(root_id) {
             return Err(format!("invalid codex root UUID: {root_id:?}"));
         }
-        if self.revoked_by_operator.contains(root_id) {
+        if self.is_revoked(root_id) {
             return Err(format!(
                 "codex root {root_id} is revoked by operator; start a fresh codex thread"
             ));
@@ -2023,7 +2029,7 @@ impl CodexStore {
     ) -> Option<&CodexRootEntry> {
         self.roots.get(root_id).filter(|entry| {
             crate::claim::is_uuid_shaped(root_id)
-                && !self.revoked_by_operator.contains(root_id)
+                && !self.is_revoked(root_id)
                 && entry.owner_pid == owner_pid
                 && entry.owner_starttime == owner_starttime
                 && entry.generation == generation
@@ -2073,7 +2079,7 @@ impl CodexStore {
         if !crate::claim::is_uuid_shaped(root_id) {
             return Err(format!("invalid codex root UUID: {root_id:?}"));
         }
-        if self.revoked_by_operator.contains(root_id) {
+        if self.is_revoked(root_id) {
             return Err(format!(
                 "codex root {root_id} is revoked by operator; start a fresh codex thread"
             ));
@@ -2102,9 +2108,7 @@ impl CodexStore {
             match self.validate_or_retry_root(config, owner_pid, owner_starttime, root_id, false) {
                 Ok(snap) => return Ok((snap, false)),
                 Err(e) => {
-                    if self.revoked_by_operator.contains(root_id)
-                        || self.roots.contains_key(root_id)
-                    {
+                    if self.is_revoked(root_id) || self.roots.contains_key(root_id) {
                         return Err(e);
                     }
                     // Incumbent root lost its lease and was parked into `stale_roots`; fall through
@@ -2131,7 +2135,7 @@ impl CodexStore {
         root_id: &str,
         expected_generation: Option<u64>,
     ) -> std::result::Result<CodexRootSnapshot, String> {
-        if self.revoked_by_operator.contains(root_id) {
+        if self.is_revoked(root_id) {
             return Err(format!("codex root {root_id} is revoked"));
         }
         let Some(entry) = self.roots.get(root_id) else {
@@ -2691,14 +2695,21 @@ pub fn init_for_db(
     db: &Arc<Mutex<rusqlite::Connection>>,
     config: CodexConfig,
 ) -> Arc<Mutex<CodexRuntime>> {
-    let (max_gen, revoked, stale_rows) = {
+    let (max_gen, revoked, stale_rows, load_failed) = {
         let conn = db.lock().unwrap();
-        crate::observe_effects::autocommit_registered(&conn, |observed_connection| {
+        match crate::observe_effects::autocommit_registered(&conn, |observed_connection| {
             crate::storage::startup_invalidate_codex(observed_connection, |pid, starttime| {
                 is_trusted_codex_owner_step(&config, pid, starttime).is_some()
             })
-        })
-        .unwrap_or_default()
+        }) {
+            Ok((max_gen, revoked, stale_rows)) => (max_gen, revoked, stale_rows, false),
+            Err(e) => {
+                tracing::error!(
+                    "codex startup_invalidate_codex failed; failing closed on Codex root admission: {e}"
+                );
+                (0, HashSet::new(), HashMap::new(), true)
+            }
+        }
     };
     let mut stale_map = HashMap::new();
     let mut restart = HashMap::new();
@@ -2730,9 +2741,13 @@ pub fn init_for_db(
             },
         );
     }
+    let mut store = CodexStore::with_stale(max_gen, revoked, stale_map);
+    if load_failed {
+        store.mark_load_failed();
+    }
     let rt = Arc::new(Mutex::new(CodexRuntime {
         config,
-        store: CodexStore::with_stale(max_gen, revoked, stale_map),
+        store,
         restart,
         restart_cursor: 0,
     }));
