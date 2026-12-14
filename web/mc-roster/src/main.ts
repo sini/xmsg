@@ -1436,7 +1436,10 @@ class MissionControlClient {
     this.store.noteDialAttempt(Date.now());
     const ws = new WebSocket(url, "xmsg.mission-control.v1");
     this.ws = ws;
-    const progress = watchControlSocket(ws);
+    const progress = watchControlSocket(ws, (reason) => {
+      onClose(4000);
+      ws.close(4000, reason);
+    });
     this.pane = null;
     this.paneNodes.clear();
     this.paneInFlight = null;
@@ -1509,7 +1512,7 @@ class MissionControlClient {
         const msg = decodeServerMessage(
           ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
         );
-        progress(this.store.tickIntervalMs);
+        if (msg.type === "tick") progress(this.store.tickIntervalMs);
         if (this.authorityDropped(msg)) {
           this.dropGrantScoped();
           if (msg.type === "hello") {
@@ -1738,7 +1741,7 @@ class MissionControlClient {
       }
     });
 
-    ws.addEventListener("close", (ev) => {
+    const onClose = (code: number): void => {
       if (this.ws !== ws) return;
       this.ws = null;
       this.store.wsOpen = false;
@@ -1778,8 +1781,9 @@ class MissionControlClient {
         return;
       }
 
-      this.handleOpenClose(ev.code);
-    });
+      this.handleOpenClose(code);
+    };
+    ws.addEventListener("close", (event) => onClose(event.code));
   }
 
   private sendSubscribe(sub: string, scope: Record<string, unknown>, cursor?: string): void {

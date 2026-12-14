@@ -5,8 +5,8 @@ export function reconnectDelay(attempt: number): number {
   return Math.floor(cap / 2 + Math.random() * cap / 2);
 }
 
-export function watchControlSocket(socket: WebSocket) {
-  const admission = window.setTimeout(() => socket.close(4000, "admission timeout"), 30_000);
+export function watchControlSocket(socket: WebSocket, timeout: (reason: string) => void) {
+  const admission = window.setTimeout(() => timeout("admission timeout"), 30_000);
   let liveness: number | undefined;
   let ready = false;
   socket.addEventListener("close", () => {
@@ -20,7 +20,7 @@ export function watchControlSocket(socket: WebSocket) {
     }
     if (!ready) return;
     window.clearTimeout(liveness);
-    liveness = window.setTimeout(() => socket.close(4000, "heartbeat timeout"),
+    liveness = window.setTimeout(() => timeout("heartbeat timeout"),
       Math.max(5_000, 3 * tickIntervalMs));
   };
 }
