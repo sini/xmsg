@@ -782,13 +782,18 @@ def make_handler(fx: Fixture):
                 with fx.cond:
                     fx.conns.append(conn)
                     fx.cond.notify_all()
+                closing = False
                 try:
                     while True:
                         op, data = ws_recv_frame(conn)
                         if op is None or op == 0x8:
                             break
-                        if op == 0x1:
+                        if op == 0x1 and not closing:
                             msg = json.loads(data)
+                            if msg.get("type") == "fixture_close":
+                                ws_send_close(conn, 1000, "idle")
+                                closing = True
+                                continue
                             with fx.cond:
                                 fx.frames.append(msg)
                                 fx.cond.notify_all()
@@ -3746,7 +3751,7 @@ def cell_control_recovery(run, mode):
             return
         with page.expect_websocket(timeout=7000):
             if mode == "clean":
-                ws_send_close(conn, 1000, "idle")
+                page.evaluate("""() => window.controlSocket.send(JSON.stringify({type: "fixture_close"}))""")
                 page.wait_for_function("() => window.controlCloseCodes[0] === 1000")
             elif mode == "drop":
                 conn.shutdown(2)
