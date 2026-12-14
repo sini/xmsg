@@ -8934,7 +8934,9 @@ fn stall_notice_routes_to_the_current_lead_after_policy_replacement() {
 
 #[test]
 fn stall_notice_retry_changes_destination_and_exhaustion_leaves_room_for_a_distinct_stall() {
-    use crate::teammate_stall::{notify_one_at, record, status, Reason};
+    use crate::teammate_stall::{
+        notify_one_at, notify_one_at_classified, record, status, NoticeSendStatus, Reason,
+    };
     let now = crate::runtime_process::unix_now().unwrap();
     let (mut f, id) = stall_notice_fixture(now, "first@fixture.node");
     {
@@ -8944,11 +8946,11 @@ fn stall_notice_retry_changes_destination_and_exhaustion_leaves_room_for_a_disti
     let mut sends = Vec::new();
     let mut collect = |lead: &str, _: &str, key: &str| {
         sends.push((lead.to_owned(), key.to_owned()));
-        false
+        NoticeSendStatus::DefiniteNonDelivery
     };
-    notify_one_at(&f.service, now, &mut collect).unwrap();
-    notify_one_at(&f.service, now + 4, &mut collect).unwrap();
-    notify_one_at(&f.service, now + 5, &mut collect).unwrap();
+    notify_one_at_classified(&f.service, now, &mut |_| Some(true), &mut collect).unwrap();
+    notify_one_at_classified(&f.service, now + 4, &mut |_| Some(true), &mut collect).unwrap();
+    notify_one_at_classified(&f.service, now + 5, &mut |_| Some(true), &mut collect).unwrap();
     f.config.revision = 3;
     f.config
         .stall_leads
@@ -8965,8 +8967,8 @@ fn stall_notice_retry_changes_destination_and_exhaustion_leaves_room_for_a_disti
             now + 6,
         )
         .unwrap();
-    notify_one_at(&f.service, now + 14, &mut collect).unwrap();
-    notify_one_at(&f.service, now + 15, &mut collect).unwrap();
+    notify_one_at_classified(&f.service, now + 14, &mut |_| Some(true), &mut collect).unwrap();
+    notify_one_at_classified(&f.service, now + 15, &mut |_| Some(true), &mut collect).unwrap();
     assert_eq!(sends.len(), 3);
     assert_eq!(sends[0], sends[1], "same destination must reuse the key");
     assert_eq!(sends[0].0, "first@fixture.node");

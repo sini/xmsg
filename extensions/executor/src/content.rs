@@ -284,24 +284,32 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
         let options = current_config.client_options()?;
         let attempt = ContentProxy::register(options, binding.clone()).await;
         refusal.send_replace(attempt.as_ref().err().map(registration_report));
-        if let Ok(proxy) = attempt {
-            backoff.reset();
-            let (notices, notice_rx) = mpsc::sync_channel(crate::approval::MAX_NOTIFY);
-            registration.send_replace(Some(Registration {
-                address: proxy.address().to_owned(),
-                notices,
-            }));
-            serve_registration(
-                &mut config_rx,
-                &binding,
-                &store,
-                &listener,
-                &stop,
-                proxy,
-                notice_rx,
-            )
-            .await;
-            registration.send_replace(None);
+        match attempt {
+            Ok(proxy) => {
+                let (notices, notice_rx) = mpsc::sync_channel(crate::approval::MAX_NOTIFY);
+                registration.send_replace(Some(Registration {
+                    address: proxy.address().to_owned(),
+                    notices,
+                }));
+                let had_traffic = serve_registration(
+                    &mut config_rx,
+                    &binding,
+                    &store,
+                    &listener,
+                    &stop,
+                    proxy,
+                    notice_rx,
+                )
+                .await;
+                registration.send_replace(None);
+                if had_traffic {
+                    backoff.reset();
+                }
+            }
+            Err(ref error) if is_terminal_authority_registration_error(error) => {
+                break;
+            }
+            Err(_) => {}
         }
         if !stop.load(Ordering::Acquire) && !config_rx.has_changed().unwrap_or(false) {
             let delay = backoff.next_delay();
@@ -314,6 +322,55 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationRetry {
+    TerminalAuthority,
+    TransientRefused,
+    TransientTransport,
+}
+
+pub(crate) fn is_retryable_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "unavailable"
+            | "service_unavailable"
+            | "inbox_unavailable"
+            | "inbox_timeout"
+            | "peer_unreachable"
+            | "rate_limited"
+            | "peer_mailbox_full"
+            | "credentials_stale"
+            | "internal"
+            | "process_already_registered"
+    )
+}
+
+pub(crate) fn classify_client_error(error: &xmsg::client::ClientError) -> RegistrationRetry {
+    match error {
+        xmsg::client::ClientError::Configuration | xmsg::client::ClientError::Peer => {
+            RegistrationRetry::TerminalAuthority
+        }
+        xmsg::client::ClientError::Refused { code } => {
+            if is_retryable_refusal(code) {
+                RegistrationRetry::TransientRefused
+            } else {
+                RegistrationRetry::TerminalAuthority
+            }
+        }
+        _ => RegistrationRetry::TransientTransport,
+    }
+}
+
+fn is_terminal_authority_registration_error(error: &crate::membership::MembershipError) -> bool {
+    match error {
+        crate::membership::MembershipError::InvalidBinding => true,
+        crate::membership::MembershipError::Transport(client_err) => {
+            classify_client_error(client_err) == RegistrationRetry::TerminalAuthority
+        }
+        _ => false,
+    }
 }
 
 /// A failed registration as Status reports it: the daemon's own refusal code, or why it could not
@@ -354,21 +411,29 @@ async fn serve_registration<S: ContentStore + Send + 'static>(
     stop: &Arc<AtomicBool>,
     mut proxy: ContentProxy,
     notices: mpsc::Receiver<Notice>,
-) {
+) -> bool {
     let Ok(bus) = proxy.agent_client() else {
-        return;
+        return false;
     };
+    let had_traffic = Arc::new(AtomicBool::new(false));
     let mut input_task = None;
     let retained_proxy;
     if config_rx.borrow().auto_input {
         let input_stop = stop.clone();
         let mut input_store = store.clone();
+        let input_traffic = had_traffic.clone();
         input_task = Some(tokio::spawn(async move {
             while !input_stop.load(Ordering::Acquire) {
-                proxy
+                let outcome = proxy
                     .receive_once(&mut input_store, 0)
                     .await
                     .map_err(|_| ContentError::Bus)?;
+                if matches!(
+                    outcome,
+                    crate::membership::ReceiveOutcome::Acknowledged { .. }
+                ) {
+                    input_traffic.store(true, Ordering::Release);
+                }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             Ok::<(), ContentError>(())
@@ -388,6 +453,7 @@ async fn serve_registration<S: ContentStore + Send + 'static>(
         workers.retain(|worker| !worker.is_finished());
         while let Ok(notice) = notices.try_recv() {
             let client = bus.clone();
+            let notice_traffic = had_traffic.clone();
             workers.push(tokio::spawn(async move {
                 let sent = tokio::time::timeout(
                     SDK_TIMEOUT,
@@ -395,7 +461,10 @@ async fn serve_registration<S: ContentStore + Send + 'static>(
                 )
                 .await;
                 let _ = notice.outcome.try_send(match sent {
-                    Ok(Ok(_)) => crate::approval::NoticeOutcome::Sent,
+                    Ok(Ok(_)) => {
+                        notice_traffic.store(true, Ordering::Release);
+                        crate::approval::NoticeOutcome::Sent
+                    }
                     Ok(Err(ClientError::Timeout)) | Err(_) => {
                         crate::approval::NoticeOutcome::Unknown
                     }
@@ -408,12 +477,16 @@ async fn serve_registration<S: ContentStore + Send + 'static>(
                 let client = bus.clone();
                 let bound = binding.clone();
                 let mut gate = store.clone();
+                let conn_traffic = had_traffic.clone();
                 workers.push(tokio::spawn(async move {
-                    let _ = tokio::time::timeout(
+                    if let Ok(Ok(())) = tokio::time::timeout(
                         REQUEST_TIMEOUT,
                         serve_connection(stream, &client, &bound, &mut gate),
                     )
-                    .await;
+                    .await
+                    {
+                        conn_traffic.store(true, Ordering::Release);
+                    }
                 }));
             }
             Ok(Err(_)) => break,
@@ -428,6 +501,7 @@ async fn serve_registration<S: ContentStore + Send + 'static>(
         let _ = task.await;
     }
     drop(retained_proxy);
+    had_traffic.load(Ordering::Acquire)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
