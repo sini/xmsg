@@ -2970,7 +2970,24 @@ pub(crate) fn observe_admitted_root(
 ) -> Option<bool> {
     use crate::client::caller_attribution::FailureReason;
 
-    let runtime = readonly_runtime_for_db(db, deadline).ok()?;
+    if std::time::Instant::now() >= deadline {
+        return None;
+    }
+    let Some(registry) = CODEX_REGISTRY.get() else {
+        return Some(false);
+    };
+    let runtime = {
+        let registry = registry.try_lock().ok()?;
+        let db_ref = Arc::downgrade(db);
+        let key = Arc::as_ptr(db) as usize;
+        registry
+            .get(&key)
+            .filter(|slot| Weak::ptr_eq(&slot.weak_db, &db_ref))
+            .map(|slot| slot.runtime.clone())
+    };
+    let Some(runtime) = runtime else {
+        return Some(false);
+    };
     let current_root = |runtime: &CodexRuntime| {
         runtime
             .store
