@@ -2484,6 +2484,10 @@ def cell_request_heartbeat_focus(run):
         assert page.evaluate("document.activeElement && document.activeElement.hasAttribute('data-open-in-requests')"), \
             "a heartbeat took focus from the open request"
         assert card(page, "handoff").evaluate("el => el.__probe") == "kept", "the request card was rebuilt"
+        run.fx.append_message("m-request-focus-update", "A timeline update while a request is focused.")
+        expect(page.locator("[data-item='msg:m-request-focus-update:']")).to_be_attached()
+        expect(link).to_be_focused()
+        assert card(page, "handoff").evaluate("el => el.__probe") == "kept", "a timeline update rebuilt the request card"
         run.fx.set_approval(WS1, "lead-session", 1, LEAD, None)
         expect(card(page)).to_have_count(0, timeout=5000)
         draft = page.locator("[data-draft]")
@@ -2496,6 +2500,7 @@ def cell_request_heartbeat_focus(run):
             "the arriving request took focus from the draft"
         expect(draft).to_have_value("Synthetic note typed while a request arrives")
     finally:
+        BODIES.pop("m-request-focus-update", None)
         context.close()
 
 
@@ -2876,14 +2881,18 @@ def cell_send_lookup_denied(run):
 
 
 def cell_send_draft_survives(run):
-    """After a confirmed send, a new draft survives heartbeats, a host and session switch, and the back button."""
+    """A new draft survives the previous send's receipt, heartbeats, session switches and Back."""
+    run.fx.send_mode = "hold"
     context, page = open_lead(run)
     try:
         type_draft(page, "Synthetic first message.")
         page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "committing")
+        draft = page.locator("[data-draft]")
+        draft.fill("Synthetic next draft, ")
+        draft.press("End")
+        run.fx.release()
         expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
-        expect(page.locator("[data-draft]")).to_have_value("")
-        type_draft(page, "Synthetic next draft, ")
         heartbeats(run.fx, 2, 200, page)
         page.keyboard.type("typed through heartbeats.", delay=5)
         heartbeats(run.fx, 2, 200, page)
@@ -4758,7 +4767,9 @@ MUTANTS = [
      'if (state.stage === "preparing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });',
      'if (state.stage === "preparing" || state.stage === "committing") this.setSend({ ...state, stage: "refused", code: "local_connection_lost" });'),
     ("send-clear-any-draft", "send-draft-survives", "app.tsx",
-     'if (el && el.value.trim() === state.text) {', 'if (el) {'),
+     '    if (el && el.value.trim() === state.text) {\n      el.value = "";\n      resizeDraft(el);\n    }\n'
+     '    if (place.draft.trim() === state.text) place.draft = "";',
+     '    if (el) { el.value = ""; resizeDraft(el); }\n    place.draft = "";'),
     ("send-ignore-capability", "send-no-capability", "client.ts",
      '    if (!this.has("send") || !this.has("commands")) return "unavailable";\n', ""),
     ("send-unavailable-generic", "send-unavailable", "app.tsx",
