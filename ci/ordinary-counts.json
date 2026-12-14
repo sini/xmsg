@@ -12,6 +12,8 @@
       {"tests": 1, "desc": "Mission Control command receipt audit fault test"},
       {"tests": 1, "desc": "observation inventory primary mutex contention test"},
       {"tests": 3, "desc": "Codex observation registration continuity and scan budget tests"},
+      {"tests": 1, "desc": "Codex observation omits unproved shared owners after deadline"},
+      {"tests": 1, "desc": "Codex observation native Darwin owner scan stays within budget", "platforms": ["darwin"]},
       {"tests": 1, "desc": "Mission Control hello capability budget test"},
       {"tests": 1, "desc": "Mission Control outgoing actor projection binding test"},
       {"tests": 5, "desc": "atomic Codex, agy, and claim subagent queue custody move tests"},

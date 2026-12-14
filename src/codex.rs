@@ -3646,16 +3646,7 @@ mod readonly_attribution_tests {
         std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
         let home = home.canonicalize().unwrap();
         let proc_root = dir.path().join("proc");
-        std::fs::create_dir_all(proc_root.join("100/fd")).unwrap();
-        std::fs::create_dir_all(proc_root.join("100/fdinfo")).unwrap();
-        let mut fields = vec!["0"; 20];
-        fields[0] = "S";
-        fields[19] = "42";
-        std::fs::write(
-            proc_root.join("100/stat"),
-            format!("100 (fixture) {}\n", fields.join(" ")),
-        )
-        .unwrap();
+        fixture_owner(&proc_root, 100);
         let config = CodexConfig {
             proc_root,
             codex_homes: vec![home.clone()],
@@ -3669,6 +3660,19 @@ mod readonly_attribution_tests {
             locks: Vec::new(),
         }
     }
+    fn fixture_owner(proc_root: &Path, pid: u32) {
+        let owner = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(owner.join("fd")).unwrap();
+        std::fs::create_dir_all(owner.join("fdinfo")).unwrap();
+        let mut fields = vec!["0"; 20];
+        fields[0] = "S";
+        fields[19] = "42";
+        std::fs::write(
+            owner.join("stat"),
+            format!("{pid} (fixture) {}\n", fields.join(" ")),
+        )
+        .unwrap();
+    }
     fn rollout(f: &Fixture, id: &str, root: &str, parent: Option<&str>) -> (u64, u64) {
         let file_path = f.home.join("sessions").join(format!("rollout-{id}.jsonl"));
         std::fs::write(&file_path,format!("{}\n",serde_json::json!({"type":"session_meta","payload":{"id":id,"session_id":root,"parent_thread_id":parent}}))).unwrap();
@@ -3676,6 +3680,9 @@ mod readonly_attribution_tests {
         (meta.dev(), meta.ino())
     }
     fn root(f: &mut Fixture, id: &str, generation: u64) {
+        root_with_owner(f, id, generation, 100);
+    }
+    fn root_with_owner(f: &mut Fixture, id: &str, generation: u64, pid: u32) {
         let lock_path = f
             .home
             .join("thread-writer-locks")
@@ -3695,13 +3702,13 @@ mod readonly_attribution_tests {
         let number = f.locks.len() + 4;
         symlink(
             &lock_path,
-            f.config.proc_root.join(format!("100/fd/{number}")),
+            f.config.proc_root.join(format!("{pid}/fd/{number}")),
         )
         .unwrap();
         std::fs::write(
-            f.config.proc_root.join(format!("100/fdinfo/{number}")),
+            f.config.proc_root.join(format!("{pid}/fdinfo/{number}")),
             format!(
-                "lock: 1: FLOCK ADVISORY WRITE 100 {:02x}:{:02x}:{} 0 EOF\n",
+                "lock: 1: FLOCK ADVISORY WRITE {pid} {:02x}:{:02x}:{} 0 EOF\n",
                 crate::agy::dev_major(meta.dev()),
                 crate::agy::dev_minor(meta.dev()),
                 meta.ino()
@@ -3716,7 +3723,7 @@ mod readonly_attribution_tests {
                 rollout_path: f.home.join("sessions").join(format!("rollout-{id}.jsonl")),
                 root_id: id.into(),
                 codex_home: f.home.clone(),
-                owner_pid: 100,
+                owner_pid: pid,
                 owner_starttime: "42".into(),
                 generation,
                 label: "fixture".into(),
@@ -3730,15 +3737,7 @@ mod readonly_attribution_tests {
         );
         f.locks.push(file);
     }
-    #[test]
-    fn observation_proves_two_hundred_uncontended_admitted_roots() {
-        let mut f = fixture();
-        let ids: Vec<_> = (0..200)
-            .map(|index| format!("00000000-0000-4000-8000-{index:012}"))
-            .collect();
-        for id in &ids {
-            root(&mut f, id, 7);
-        }
+    fn inventory_state(f: &mut Fixture) -> Arc<crate::fed::FedState> {
         let state = crate::observe_snapshot_tests::inventory_fixture(
             rusqlite::Connection::open(f._dir.path().join("primary.sqlite")).unwrap(),
         );
@@ -3746,16 +3745,20 @@ mod readonly_attribution_tests {
         for root in f.store.roots.values() {
             crate::storage::upsert_codex_root(&state.db.lock().unwrap(), &root.snapshot()).unwrap();
         }
+        runtime.lock().unwrap().store = std::mem::take(&mut f.store);
+        state
+    }
+
+    fn assert_inventory_budget(state: &Arc<crate::fed::FedState>) {
         state
             .db
             .lock()
             .unwrap()
             .execute("DELETE FROM instance_seen", [])
             .unwrap();
-        runtime.lock().unwrap().store = f.store;
         OBSERVATION_LOCK_TIMES.with(|times| times.set(Default::default()));
         let start = std::time::Instant::now();
-        let (records, partial) = crate::observe_snapshot::scan_at(&state, start);
+        let (records, partial) = crate::observe_snapshot::scan_at(state, start);
         let current = records
             .iter()
             .filter(|row| row.state == crate::observe_export::RegistrationState::Registered)
@@ -3764,6 +3767,85 @@ mod readonly_attribution_tests {
         eprintln!("200-root observation scan: {current} current in {:?}, runtime lock total {lock_total:?}, max {lock_peak:?}", start.elapsed());
         assert!(!partial);
         assert_eq!(current, 200);
+    }
+
+    fn inventory_ids() -> impl Iterator<Item = String> {
+        (0..200).map(|index| format!("00000000-0000-4000-8000-{index:012}"))
+    }
+
+    #[test]
+    fn observation_proves_two_hundred_uncontended_admitted_roots() {
+        let mut f = fixture();
+        for (index, id) in inventory_ids().enumerate() {
+            let pid = 101 + index as u32;
+            fixture_owner(&f.config.proc_root, pid);
+            root_with_owner(&mut f, &id, 7, pid);
+        }
+        assert_inventory_budget(&inventory_state(&mut f));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn observation_proves_two_hundred_native_owner_descriptors_within_budget() {
+        struct Owners(Vec<std::process::Child>);
+        impl Drop for Owners {
+            fn drop(&mut self) {
+                for owner in &mut self.0 {
+                    let _ = owner.kill();
+                    let _ = owner.wait();
+                }
+            }
+        }
+
+        let mut f = fixture();
+        for id in inventory_ids() {
+            root(&mut f, &id, 7);
+        }
+        f.config.proc_root = PathBuf::from(crate::process::LIVE_PROC_ROOT);
+        let mut owners = Owners(Vec::new());
+        for (id, lock) in inventory_ids().zip(&f.locks) {
+            let owner = std::process::Command::new("/bin/sleep")
+                .arg("90")
+                .stdin(lock.try_clone().unwrap())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = owner.id();
+            owners.0.push(owner);
+            let root = f.store.roots.get_mut(&id).unwrap();
+            root.owner_pid = pid;
+            root.owner_starttime = crate::process::starttime(&f.config.proc_root, pid).unwrap();
+        }
+        assert_inventory_budget(&inventory_state(&mut f));
+    }
+
+    #[test]
+    fn observation_omits_unproved_shared_owner_rows_after_budget_expires() {
+        let mut f = fixture();
+        root(&mut f, A, 7);
+        root(&mut f, B, 7);
+        let state = inventory_state(&mut f);
+        let (records, partial) =
+            crate::observe_snapshot::scan_at(&state, std::time::Instant::now());
+        assert!(!partial);
+        for id in [A, B] {
+            assert!(records.iter().any(|row| {
+                row.id == id && row.state == crate::observe_export::RegistrationState::Registered
+            }));
+        }
+        AFTER_OBSERVATION_IDENTITY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }));
+        });
+        let (records, partial) =
+            crate::observe_snapshot::scan_at(&state, std::time::Instant::now());
+        assert!(partial, "expired proof must mark the snapshot partial");
+        assert!(
+            records.iter().all(|row| row.id != A && row.id != B),
+            "expired roots must not fall back to Seen or appear Registered"
+        );
     }
 
     #[test]
