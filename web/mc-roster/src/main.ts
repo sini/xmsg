@@ -1,7 +1,7 @@
 import { harnessRowTop, prependHarnessPage, retryableHarnessPageError } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
-import { choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
+import { approvalDecisionKey, choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import type { LegacyTextTarget } from "./projection.ts";
 import { TextReadRetry } from "./text-read.ts";
@@ -722,7 +722,7 @@ class MissionControlClient {
     ) {
       return;
     }
-    const key = `${nodeName}:${sessionId}:${generation}`;
+    const key = approvalDecisionKey(nodeName, sessionId, generation, approvalRef);
     const existing = this.store.executorDecisions.get(key);
     if (
       existing &&
