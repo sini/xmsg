@@ -446,6 +446,9 @@ async fn xa6_genuine_auth_failure_marks_stale_queues_records_message_rearms_watc
     let delivered_log = tmp.path().join("delivered_xa6.log");
     let fail_unauth_file = tmp.path().join("fail_unauth_xa6");
     let fail_unavail_file = tmp.path().join("fail_unavail_xa6");
+    let hold_reply = tmp.path().join("hold-reply");
+    let reply_started = tmp.path().join("reply-started");
+    fs::write(&hold_reply, "").unwrap();
 
     let script_content = format!(
         r#"#!/bin/sh
@@ -457,6 +460,12 @@ if [ -f "{}" ]; then
     printf '{{\n  "response": {{}},\n  "error": "rpc error: code = Unavailable desc = connection error: desc = \\"transport: Error while dialing: dial tcp 127.0.0.1:1: connect: connection refused\\""\n}}\n'
     exit 1
 fi
+case "$7" in
+  *"pushed reply while stale"*)
+    : > "{}"
+    while [ -f "{}" ]; do sleep 0.01; done
+    ;;
+esac
 echo "===DELIVERED===" >> "{}"
 echo "$@" >> "{}"
 escaped=$(printf '%s' "$7" | awk 'BEGIN {{ ORS="" }} {{ gsub(/\\/, "\\\\"); gsub(/"/, "\\\""); gsub(/\r/, "\\r"); if (NR > 1) printf "\\n"; printf "%s", $0 }}')
@@ -465,6 +474,8 @@ exit 0
 "#,
         fail_unauth_file.display(),
         fail_unavail_file.display(),
+        reply_started.display(),
+        hold_reply.display(),
         delivered_log.display(),
         delivered_log.display()
     );
@@ -624,12 +635,13 @@ exit 0
             .unwrap()
             .is_stale = false;
     }
+    let pushed_reply_id = "01M6XA6REPLYPUSH0000000001";
     let push_outcome = xmsg::surface::push_reply(
         &state.local(),
         "agy",
         conv_id,
         &send_m1.message_id,
-        "01M6XA6REPLYPUSH0000000001",
+        pushed_reply_id,
         "claude-orch",
         xmsg::client::Origin::anonymous("claude-orch", "test-host"),
         "pushed reply while stale",
@@ -668,35 +680,67 @@ exit 0
     .unwrap();
     fs::write(task_dir.join("children"), format!("{child_pid} ")).unwrap();
 
-    let mut flushed = false;
-    for _ in 0..40 {
-        let has_fresh = {
-            let store = agy_store.read().unwrap();
-            store.get(&initial_key).is_some_and(|info| {
-                info.has_credentials()
-                    && info
-                        .credentials
-                        .as_ref()
-                        .is_some_and(|c| !c.is_stale && c.csrf_token == "refreshed-token-xa6")
-            })
-        };
-        let undelivered = {
-            let db_lock = db.lock().unwrap();
-            xmsg::storage::fetch_undelivered_agy_messages(&db_lock, &[conv_id])
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !reply_started.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the refreshed watcher must start the held reply delivery"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    {
+        let conn = db.lock().unwrap();
+        let claimed: bool = conn
+            .query_row(
+                "SELECT attempt_claimed_at IS NOT NULL FROM agy_pending_messages WHERE id = ?1",
+                [pushed_reply_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(claimed);
+        assert!(
+            xmsg::storage::fetch_undelivered_agy_messages(&conn, &[conv_id])
                 .unwrap()
-                .len()
-        };
-        if has_fresh && undelivered == 0 {
-            flushed = true;
+                .is_empty(),
+            "the pre-spawn claim makes the in-flight reply ineligible for another attempt"
+        );
+    }
+    assert!(
+        !fs::read_to_string(&delivered_log)
+            .unwrap_or_default()
+            .contains("pushed reply while stale"),
+        "an empty eligible queue must not prove the reply was delivered"
+    );
+    fs::remove_file(&hold_reply).unwrap();
+
+    loop {
+        let has_fresh = agy_store
+            .read()
+            .unwrap()
+            .get(&initial_key)
+            .is_some_and(|info| {
+                info.credentials.as_ref().is_some_and(|credentials| {
+                    !credentials.is_stale && credentials.csrf_token == "refreshed-token-xa6"
+                })
+            });
+        let message_confirmed =
+            xmsg::storage::get_message(&db.lock().unwrap(), &send_m1.message_id)
+                .unwrap()
+                .is_some_and(|message| message.outcome == "delivered");
+        let reply_observed = fs::read_to_string(&delivered_log)
+            .unwrap_or_default()
+            .contains("pushed reply while stale");
+        if has_fresh && message_confirmed && reply_observed {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the re-armed watcher must refresh credentials and deliver both envelopes"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     watcher_handle.abort();
-    assert!(
-        flushed,
-        "run_agy_proc_watcher must re-arm on stale transition, refresh credentials, and flush agy_pending_messages"
-    );
 
     let delivered_text = fs::read_to_string(&delivered_log).unwrap_or_default();
     assert!(delivered_text.contains("message 1 on stale transition"));
