@@ -79,6 +79,7 @@ env:
     opencode-plugin
     opencode2-plugin
     package
+    xmsg-executor
     peers-render
     pre-xl1-compat
     mqsh-rollback

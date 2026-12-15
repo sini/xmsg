@@ -70,6 +70,7 @@
                 edition = "2021";
               };
               checks.package = xmsg.packages.${system}.default;
+              checks.xmsg-executor = xmsg.packages.${system}.xmsg-executor;
               checks.fleet = xmsg.checks.${system}.fleet;
             };
         }
