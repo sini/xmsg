@@ -568,6 +568,15 @@ async fn stub_peer(
     client_pin: &str,
     answer: fn(&str, &str) -> (u16, Option<Value>),
 ) -> (u16, Arc<Mutex<Vec<String>>>) {
+    stub_peer_delayed(creds, client_pin, Duration::ZERO, answer).await
+}
+
+async fn stub_peer_delayed(
+    creds: &Creds,
+    client_pin: &str,
+    delay: Duration,
+    answer: fn(&str, &str) -> (u16, Option<Value>),
+) -> (u16, Arc<Mutex<Vec<String>>>) {
     let mut peers = HashMap::new();
     peers.insert(
         "client".to_string(),
@@ -606,6 +615,9 @@ async fn stub_peer(
                         let (status, body) = answer(req.method().as_str(), req.uri().path());
                         let bytes = body.map(|b| b.to_string()).unwrap_or_default();
                         async move {
+                            if !delay.is_zero() {
+                                tokio::time::sleep(delay).await;
+                            }
                             Ok::<_, std::convert::Infallible>(
                                 hyper::Response::builder()
                                     .status(status)
@@ -1657,4 +1669,101 @@ async fn test_oracle_12b_a_redelivered_federated_reply_is_recorded_once() {
     // And it is still answerable.
     let answered = agent_reply(&p.a, &p.reply, "after redelivery").await;
     assert_eq!(answered["status"], "ok", "{answered}");
+}
+
+async fn run_cli_list_json(http_sock: &Path) -> Value {
+    for _ in 0..500 {
+        if std::os::unix::net::UnixStream::connect(http_sock).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sock = http_sock.to_path_buf();
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(BIN)
+            .args(["list", "--http-sock"])
+            .arg(&sock)
+            .arg("--json")
+            .output()
+            .expect("spawn xmsg list")
+    })
+    .await
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "xmsg list failed ({}): stdout={}, stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("xmsg list --json stdout")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_oracle_xmsg_mlbb_slow_peer_returns_partial_list_via_cli() {
+    let ca = Ca::new();
+    let (ca_a, ca_s) = (ca.issue(URI_A), ca.issue(URI_S));
+    let pa = prepare(&ca);
+    let (s_port, _) =
+        stub_peer_delayed(&ca_s, &ca_a.pin, Duration::from_secs(10), lying_lister).await;
+    let peers_a = json!({
+        "eve.s": ca_entry(s_port, &pa.ca_file(), URI_S, &["send", "reply", "list"]),
+    });
+    let a = start(pa, &ca_a, peers_a, None, None).await;
+    let _alice = claude_session(
+        &a.sessions_dir,
+        "135aa23d-60a6-5595-a42a-c0296722252e",
+        "Alice",
+    );
+
+    let t = Instant::now();
+    let listed = run_cli_list_json(&a.tmp.path().join("run/http.sock")).await;
+    let took = t.elapsed();
+    assert!(
+        took < xmsg::fed::LIST_TIMEOUT + Duration::from_secs(3),
+        "xmsg list took {took:?}: {listed}"
+    );
+    assert_eq!(node_status(&listed, "sini.a"), "ok", "{listed}");
+    assert_eq!(node_status(&listed, "eve.s"), "timeout", "{listed}");
+    let addrs = addresses(&listed);
+    assert!(
+        addrs.contains(&"135aa23d-60a6-5595-a42a-c0296722252e@sini.a".to_string()),
+        "local recipient must still be returned: {listed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_oracle_xmsg_mlbb_fast_path_control() {
+    let ca = Ca::new();
+    let (ca_a, ca_s) = (ca.issue(URI_A), ca.issue(URI_S));
+    let pa = prepare(&ca);
+    let (s_port, _) = stub_peer(&ca_s, &ca_a.pin, lying_lister).await;
+    let peers_a = json!({
+        "eve.s": ca_entry(s_port, &pa.ca_file(), URI_S, &["send", "reply", "list"]),
+    });
+    let a = start(pa, &ca_a, peers_a, None, None).await;
+    let _alice = claude_session(
+        &a.sessions_dir,
+        "135aa23d-60a6-5595-a42a-c0296722252e",
+        "Alice",
+    );
+
+    let t = Instant::now();
+    let listed = run_cli_list_json(&a.tmp.path().join("run/http.sock")).await;
+    let took = t.elapsed();
+    assert!(
+        took < Duration::from_secs(3),
+        "fast path took {took:?}: {listed}"
+    );
+    assert_eq!(node_status(&listed, "sini.a"), "ok", "{listed}");
+    assert_eq!(node_status(&listed, "eve.s"), "ok", "{listed}");
+    let addrs = addresses(&listed);
+    assert!(
+        addrs.contains(&"135aa23d-60a6-5595-a42a-c0296722252e@sini.a".to_string()),
+        "{listed}"
+    );
+    assert!(
+        addrs.contains(&"22222222-2222-4222-8222-222222222222@eve.s".to_string()),
+        "{listed}"
+    );
 }

@@ -8482,6 +8482,10 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
 /// The bound on asking one node for its `list` (D14).
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The client-side read bound for `list` over local sockets, exceeding `LIST_TIMEOUT` so one
+/// slow peer hitting `LIST_TIMEOUT` still yields partial results instead of timing out the client.
+pub const LIST_CLIENT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How one node answered a `list` (A-12): `ok`, `unreachable`, `timeout` or `error`. A
 /// node that withholds `list` counts as one that could not be asked (gate v0 C4):
 /// `unreachable`, with the detail `withholds list`. So does a dial-out client that does not

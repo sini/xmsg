@@ -1086,7 +1086,7 @@ pub fn execute_tool_with_meta(
                 return match call_agent_read(
                     &config.agent_sock,
                     &agent_payload,
-                    Duration::from_secs(10),
+                    crate::fed::LIST_CLIENT_TIMEOUT,
                 )
                 .map_err(|failure| failure.detail)
                 {
@@ -1098,8 +1098,12 @@ pub fn execute_tool_with_meta(
                 agent_payload["as_agent"] = Value::String(as_agent.to_string());
             }
             if config.agent_sock.exists() {
-                match call_agent_read(&config.agent_sock, &agent_payload, Duration::from_secs(10))
-                    .map_err(|failure| failure.detail)
+                match call_agent_read(
+                    &config.agent_sock,
+                    &agent_payload,
+                    crate::fed::LIST_CLIENT_TIMEOUT,
+                )
+                .map_err(|failure| failure.detail)
                 {
                     Ok(resp) => return format_list_response(resp),
                     Err(e)
@@ -1139,7 +1143,13 @@ pub fn execute_tool_with_meta(
                 .or_else(|| crate::http::default_http_sock_path().ok());
             if let Some(ref sock) = sock_path {
                 if sock.exists() {
-                    match crate::http::http_get_unix(sock, &path) {
+                    match crate::http::http_request_unix_within(
+                        sock,
+                        "GET",
+                        &path,
+                        None,
+                        crate::fed::LIST_CLIENT_TIMEOUT,
+                    ) {
                         Ok((status, text)) if status.is_success() => {
                             return match serde_json::from_str(&text) {
                                 Ok(value) => format_list_response(value),

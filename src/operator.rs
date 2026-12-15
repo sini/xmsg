@@ -173,7 +173,13 @@ pub fn list(args: ListArgs) -> Result<()> {
     }
     url.query_pairs_mut()
         .append_pair("limit", &args.limit.to_string());
-    let value = request(&args.options, "GET", url, None, Duration::from_secs(5))?;
+    let value = request(
+        &args.options,
+        "GET",
+        url,
+        None,
+        xmsg::fed::LIST_CLIENT_TIMEOUT,
+    )?;
     if args.options.json {
         return print_json(&value, true);
     }
