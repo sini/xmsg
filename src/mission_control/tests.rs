@@ -437,6 +437,15 @@ pub(crate) fn delay_abort_for_test(issuer: &Issuer, delay: std::time::Duration) 
     issuer.authority.delay_abort_for_test(delay);
 }
 
+pub(crate) fn abort_fired(
+    issuer: &Issuer,
+) -> (
+    Arc<tokio::sync::Notify>,
+    Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+) {
+    issuer.authority.abort_fired_for_test()
+}
+
 pub(crate) fn authority_cutoff(issuer: &Issuer) -> std::time::Duration {
     issuer.authority.cutoff()
 }
