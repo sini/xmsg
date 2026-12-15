@@ -651,6 +651,7 @@
   "supervisor::tests::hefl_dirty_untracked_and_new_commit_worktrees_are_preserved_and_reported",
   "supervisor::tests::hefl_ignored_show_untracked_no_and_scan_failure_preserved",
   "supervisor::tests::hefl_restart_after_already_removed_worktree_records_already_removed_idempotently",
+  "supervisor::tests::hefl_stale_stopped_worktrees_drain_in_bounded_passes_preserving_dirty",
   "supervisor::tests::held_backend_exit_is_observed_before_attach_can_publish_running",
   "supervisor::tests::held_journal_writer_has_bounded_unknown_without_native_replay",
   "supervisor::tests::interrupted_replacement_from_post_cancel_state_restarts_without_the_brief",
