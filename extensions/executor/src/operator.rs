@@ -677,6 +677,10 @@ fn cleanup_one_stopped_workspace(
     }
 }
 
+/// Maximum number of pending stopped worktrees swept per `serve_pass` so a large backlog
+/// drains across successive passes without stalling the serve loop.
+pub(crate) const CLEANUP_BATCH_LIMIT: i64 = 16;
+
 /// Cleans up worktrees for settled `stopped` or exited executions that are not referenced by
 /// another generation or an active replacement, removing only clean trees and preserving/reporting
 /// dirty, untracked, or new-commit trees.
@@ -701,11 +705,14 @@ pub(crate) fn cleanup_pending_stopped(service: &ControlService, configuration: &
                  WHERE r.session_id=e.session_id AND r.from_generation=e.generation
                    AND r.state != 'record_failed'
                )
-             ORDER BY e.admission_id",
+             ORDER BY e.admission_id
+             LIMIT ?1",
         ) else {
             return;
         };
-        let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))) else {
+        let Ok(rows) = stmt.query_map([CLEANUP_BATCH_LIMIT], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        }) else {
             return;
         };
         rows.filter_map(Result::ok).collect()

@@ -7563,6 +7563,156 @@ fn hefl_ignored_show_untracked_no_and_scan_failure_preserved() {
 }
 
 #[test]
+fn hefl_stale_stopped_worktrees_drain_in_bounded_passes_preserving_dirty() {
+    let mut h = replace_harness(false);
+    let ws_cfg = &h.configuration.workspaces[0];
+    let head = git(&ws_cfg.repository, &["rev-parse", "HEAD"]);
+    let owner = crate::workspace::OwnerWorkspaceBinding::new(
+        &ws_cfg.repo_id,
+        &ws_cfg.repository,
+        &ws_cfg.approved_root,
+        &head,
+        &ws_cfg.destination_selector,
+    )
+    .unwrap();
+
+    let total = 40usize;
+    let dirty_indices = [5usize, 25usize];
+    let mut worktrees = Vec::with_capacity(total);
+    let ws_spec = WorkspaceSpec {
+        repo_identity: ws_cfg.repo_id.clone(),
+        base_revision: head,
+        destination_selector: ws_cfg.destination_selector.clone(),
+        context_refs: Vec::new(),
+        patch_ref: None,
+    };
+    {
+        let j = h.service.journal.lock().unwrap();
+        for i in 0..total {
+            let session_id = format!("stale-{i:02}");
+            let comp = component(&session_id, 1);
+            let prepared = crate::workspace::WorkspacePlan::prepare(
+                &owner,
+                &ws_spec,
+                &comp,
+                &format!("nonce-{i}"),
+            )
+            .unwrap()
+            .create()
+            .unwrap();
+            let dest = prepared.path().to_path_buf();
+            if dirty_indices.contains(&i) {
+                fs::write(dest.join("untracked.txt"), b"keep dirty").unwrap();
+            }
+            let ws_json = serde_json::to_string(prepared.identity()).unwrap();
+            let id = crate::execution::ExecutionIdentity {
+                session_id: session_id.clone(),
+                generation: 1,
+                launch_nonce: format!("nonce-{i}"),
+                policy_revision: 1,
+                protocol_version: crate::protocol::CONTROL_VERSION,
+                build_version: "0.1.0".into(),
+            };
+            let admission_id = (i as i64) + 100;
+            let id_json = serde_json::to_string(&id).unwrap();
+            j.db.execute(
+                "INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state,cursor,workspace)
+                 VALUES(?1,1,?2,?3,'svc','stopped',0,?4)",
+                rusqlite::params![session_id, admission_id, id_json, ws_json],
+            )
+            .unwrap();
+            worktrees.push((session_id, dest));
+        }
+    }
+
+    let limit = usize::try_from(crate::operator::CLEANUP_BATCH_LIMIT).unwrap();
+    let count_cleanups = |service: &ControlService| -> usize {
+        let j = service.journal.lock().unwrap();
+        let n: i64 =
+            j.db.query_row("SELECT COUNT(*) FROM workspace_cleanups", [], |r| r.get(0))
+                .unwrap();
+        usize::try_from(n).unwrap()
+    };
+
+    // Pass 1: sweeps oldest `limit` (16) executions.
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    assert_eq!(count_cleanups(&h.service), limit);
+    for (i, (_, dest)) in worktrees.iter().enumerate() {
+        if i < limit && !dirty_indices.contains(&i) {
+            assert!(
+                !dest.exists(),
+                "pass 1 clean stale-{i:02} should be removed"
+            );
+        } else {
+            assert!(dest.exists(), "pass 1 stale-{i:02} should still exist");
+        }
+    }
+
+    // Pass 2: sweeps next `limit` (32 total).
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    assert_eq!(count_cleanups(&h.service), limit * 2);
+    for (i, (_, dest)) in worktrees.iter().enumerate() {
+        if i < limit * 2 && !dirty_indices.contains(&i) {
+            assert!(
+                !dest.exists(),
+                "pass 2 clean stale-{i:02} should be removed"
+            );
+        } else {
+            assert!(dest.exists(), "pass 2 stale-{i:02} should still exist");
+        }
+    }
+
+    // Pass 3: drains remaining 8 (40 total), preserving the two dirty worktrees.
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    assert_eq!(count_cleanups(&h.service), total);
+    for (i, (session_id, dest)) in worktrees.iter().enumerate() {
+        let j = h.service.journal.lock().unwrap();
+        let (outcome, reason): (String, Option<String>) = j
+            .db
+            .query_row(
+                "SELECT outcome, reason FROM workspace_cleanups WHERE session_id=?1 AND generation=1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        if dirty_indices.contains(&i) {
+            assert!(dest.exists(), "dirty stale-{i:02} must be preserved");
+            assert_eq!(outcome, "preserved");
+            assert_eq!(reason.as_deref(), Some("dirty"));
+        } else {
+            assert!(!dest.exists(), "clean stale-{i:02} must be removed");
+            assert_eq!(outcome, "removed");
+            assert_eq!(reason, None);
+        }
+    }
+
+    // Pass 4: no-op.
+    crate::operator::serve_pass_with_fixture(
+        &h.service,
+        &h.configuration,
+        &mut h.launched,
+        Some(h.fixture.clone()),
+    );
+    assert_eq!(count_cleanups(&h.service), total);
+    cleanup_launched(&mut h);
+}
+
+#[test]
 fn l1_replacement_inherits_turn_cap_and_content_budget() {
     let mut h = replace_harness(false);
     let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
