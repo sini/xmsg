@@ -205,6 +205,7 @@
       {"tests": 1, "desc": "Claude hook non-blocking exit codes across all installed events"},
       {"tests": 1, "desc": "claim scan partial observation preservation, bounded retirement, and recovery test"},
       {"tests": 2, "desc": "persisted harness revocation across restart and codex_roots revoked preservation tests"},
+      {"tests": 1, "desc": "deterministic abort deadline derived from audited T_change + SLO/2 test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

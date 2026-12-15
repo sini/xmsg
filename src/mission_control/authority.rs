@@ -834,6 +834,8 @@ pub(super) struct State {
     abort_fired: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     abort_fired_at: Arc<Mutex<Option<Instant>>>,
+    #[cfg(test)]
+    abort_armed_at: Arc<Mutex<Option<Instant>>>,
 
     masked_nodes: HashSet<String>,
     community_enabled: bool,
@@ -1278,6 +1280,8 @@ impl Authority {
                 abort_fired: Arc::default(),
                 #[cfg(test)]
                 abort_fired_at: Arc::default(),
+                #[cfg(test)]
+                abort_armed_at: Arc::default(),
 
                 masked_nodes: HashSet::new(),
                 community_enabled: config.community.enable,
@@ -2366,6 +2370,8 @@ struct Registration {
     abort_fired: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     abort_fired_at: Arc<Mutex<Option<Instant>>>,
+    #[cfg(test)]
+    abort_armed_at: Arc<Mutex<Option<Instant>>>,
 }
 
 #[allow(dead_code, reason = "Mission Control transport registration handle")]
@@ -2408,6 +2414,10 @@ impl Registration {
         let slo = change.cutoff - change.changed_at;
         // Keep half the SLO for scheduling and socket wake-up, even after a missed push.
         let abort_at = change.changed_at + slo / 2;
+        #[cfg(test)]
+        {
+            *self.abort_armed_at.lock().unwrap() = Some(abort_at);
+        }
         #[cfg(test)]
         let abort_delay = self.abort_delay;
         #[cfg(test)]
@@ -2529,6 +2539,8 @@ impl Authority {
         let abort_fired = Arc::clone(&state.abort_fired);
         #[cfg(test)]
         let abort_fired_at = Arc::clone(&state.abort_fired_at);
+        #[cfg(test)]
+        let abort_armed_at = Arc::clone(&state.abort_armed_at);
         state.live.insert(
             id,
             Registration {
@@ -2546,6 +2558,8 @@ impl Authority {
                 abort_fired,
                 #[cfg(test)]
                 abort_fired_at,
+                #[cfg(test)]
+                abort_armed_at,
             },
         );
         Ok(Live {
@@ -3236,5 +3250,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn abort_timer_is_armed_from_audited_change_not_dispatch_time() {
+        let directory = state_dir();
+        let authority = Authority::open(directory.path(), configured()).unwrap();
+        let issued = authority.login(EMAIL, ISSUER, "subject", None).unwrap();
+        let (writer, _reader) = stalled_socket();
+        let live = authority
+            .register(
+                &issued.record,
+                Instant::now() + Duration::from_secs(30),
+                writer,
+            )
+            .unwrap();
+        authority.suppress_push_for_test();
+        authority.revoke(&issued.record.record_id).unwrap();
+        let (_, change) = authority.last_revoke_for_test();
+        let slo = authority.cutoff();
+
+        // Simulate a delayed watchdog tick before dispatch() arms the abort timer.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let dispatch_time = Instant::now();
+        let armed_at_ref = {
+            let mut state = authority.locked().unwrap();
+            let reg = state.live.get_mut(&live.id).unwrap();
+            reg.dispatch();
+            Arc::clone(&reg.abort_armed_at)
+        };
+
+        let armed_at = armed_at_ref
+            .lock()
+            .unwrap()
+            .expect("abort_armed_at recorded");
+        assert_eq!(
+            armed_at,
+            change + slo / 2,
+            "abort deadline must derive from audited T_change + SLO/2"
+        );
+        assert!(
+            armed_at < dispatch_time + slo / 2,
+            "abort deadline must not be armed relative to dispatch_time"
+        );
     }
 }
