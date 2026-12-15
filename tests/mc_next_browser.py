@@ -4775,7 +4775,7 @@ MUTANTS = [
     ('live-history-uses-tail-offset', 'transcript-live-history', 'app.tsx', 'offset: live.rows[0].offset', 'offset: live.checkpoint.offset'),
     ('tail-drop-scroll-anchor', 'transcript-tail-anchor', 'app.tsx',
      'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(this.props.items.length > previous.items.length ? null : anchor);'),
-    ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> {legacyTranscriptNotice}</span>', 'null'),
+    ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> This node pages oldest-first. Opening at the newest transcript entry needs an updated node.</span>', 'null'),
     ("live-only-revoke", "transcript-live-revoked", "client.ts",
      'if (msg.code === "lease_expired") ws.close(4401, "lease_expired");\n          else this.loseAuthority(msg.code);',
      'if (msg.code === "lease_expired") ws.close(4401, "lease_expired");\n          else ws.close(1000, "transcript revoked");'),
