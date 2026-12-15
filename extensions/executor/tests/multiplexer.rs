@@ -2852,7 +2852,7 @@ fn pane_view_refuses_replaced_generation_after_capture() {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(20));
     }
-    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    let mut journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
     let pid: i32 = journal
         .query_row(
             "SELECT diagnostic_pid FROM executions WHERE session_id='session-1' AND generation=1",
@@ -2866,41 +2866,55 @@ fn pane_view_refuses_replaced_generation_after_capture() {
             unsafe { libc::kill(self.0, libc::SIGCONT) };
         }
     }
-    // Prevent stale-generation cleanup from taking the pane down before the capture recheck.
-    assert!(pid > 1);
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
-    let resume = ResumeRuntime(pid);
-    let until = Instant::now() + Duration::from_secs(3);
-    while !pane_runtime_is_suspended(pid) {
-        assert!(
-            Instant::now() < until,
-            "pane fixture runtime did not suspend"
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
     let captured = f.socket.with_extension("sock.captured");
     let release = f.socket.with_extension("sock.release");
-    std::thread::scope(|scope| {
+    let resume = std::thread::scope(|scope| {
         let read = scope.spawn(|| read_pane(&f, 1));
         let until = Instant::now() + Duration::from_secs(3);
         while !captured.exists() {
-            assert!(Instant::now() < until, "capture did not reach its barrier");
+            if read.is_finished() {
+                panic!(
+                    "capture did not reach its barrier (early reply: {})",
+                    read.join().unwrap()
+                );
+            }
+            assert!(
+                Instant::now() < until,
+                "capture did not reach its barrier (early reply: none)"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Pause only after the capture intent has committed, while no runtime
+        // transaction can hold a SQLite lock.
+        let tx = journal
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+            .unwrap();
+        assert!(pid > 1);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        let resume = ResumeRuntime(pid);
+        let until = Instant::now() + Duration::from_secs(3);
+        while !pane_runtime_is_suspended(pid) {
+            assert!(
+                Instant::now() < until,
+                "pane fixture runtime did not suspend"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
-            journal
-                .execute(
-                    "UPDATE sessions SET generation=2 WHERE id='session-1' AND generation=1",
-                    [],
-                )
-                .unwrap(),
+            tx.execute(
+                "UPDATE sessions SET generation=2 WHERE id='session-1' AND generation=1",
+                [],
+            )
+            .unwrap(),
             1
         );
+        tx.commit().unwrap();
         std::fs::write(release, []).unwrap();
         assert_eq!(
             read.join().unwrap(),
             json!({"status":"error","code":"stale_generation"})
         );
+        resume
     });
     assert_eq!(
         f.tmux(&["display-message", "-p", "-t", pane, "#{pane_dead}"])
