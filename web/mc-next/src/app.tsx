@@ -590,7 +590,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     this.props.place.anchor = this.anchorNow();
     if (this.props.place.anchor) this.followKey = null;
     else if (this.state.newEntry) this.setState({ newEntry: null });
-    if (up && top <= Math.max(32, this.box?.clientHeight ?? 0)) this.props.onEarlier?.();
+    if (up && !this.pinAnchor && top <= Math.max(32, this.box?.clientHeight ?? 0)) this.props.onEarlier?.();
     this.props.onPlace();
   }
 
@@ -1351,12 +1351,15 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const canPageXmsg = showXmsg && !!store.historyCursor;
   const paging = (canPageXmsg && store.historyLoading) || (canPageHarness && mine?.pending !== undefined);
   const reverseHarness = canPageHarness && typeof target !== "string" && (target.live || mine?.page?.newest_first);
+  const loadEarlierHarness = () => {
+    if (canPageHarness && typeof target !== "string") {
+      client.readHarness(binding, target.node, target.session, mine?.page?.next_cursor, target.live ? liveBefore : undefined);
+    }
+  };
   const loadEarlier = (automatic = false) => {
     if (paging) return;
     if (canPageXmsg) client.requestHistory(store.historyCursor);
-    if (canPageHarness && (!automatic || reverseHarness) && typeof target !== "string") {
-      client.readHarness(binding, target.node, target.session, mine?.page?.next_cursor, target.live ? liveBefore : undefined);
-    }
+    if (!automatic || reverseHarness) loadEarlierHarness();
   };
   const restartHarness = () => {
     if (typeof target === "string") return;
@@ -1576,8 +1579,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           requestShortcut={requests.length ? <RequestShortcut client={client} requests={requests} /> : null}
           onEarlier={wsOpen && !paging && !mine?.error && !client.historyError && (canPageXmsg || reverseHarness)
             ? () => loadEarlier(true) : undefined}
-          onUnderfill={wsOpen && !paging && !mine?.error && !client.historyError && reverseHarness
-            ? () => loadEarlier(true) : undefined}
+          onUnderfill={wsOpen && !paging && !mine?.error && reverseHarness ? loadEarlierHarness : undefined}
           rawTrace={rawTrace} live={showHarness && !!live && typeof target !== "string" && target.live} />
       </div>
       {unknown

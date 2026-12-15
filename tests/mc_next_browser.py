@@ -1832,6 +1832,7 @@ def cell_transcript_live_history(run):
         expect(region.locator("[data-harness-row]")).to_have_count(16)
         anchor = region.locator('[data-harness-row="20"]')
         base_top = region.evaluate("""el => {
+            el.dispatchEvent(new WheelEvent("wheel", {deltaY: -100}));
             el.scrollTop = 12;
             el.dispatchEvent(new Event("scroll"));
             return el.querySelector('[data-harness-row="20"]').getBoundingClientRect().top;
@@ -2017,6 +2018,7 @@ def cell_transcript_tail_retry(run):
         anchor = pane.locator('[data-harness-row="-42"]')
         run.fx.harness_error = "rate_limited"
         old_top = pane.locator("[data-stream]").evaluate("""el => {
+            el.dispatchEvent(new WheelEvent("wheel", {deltaY: -100}));
             el.scrollTop = 12;
             el.dispatchEvent(new Event("scroll"));
             return el.querySelector('[data-harness-row="-42"]').getBoundingClientRect().top - el.getBoundingClientRect().top;
