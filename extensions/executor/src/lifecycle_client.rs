@@ -11,6 +11,35 @@ fn decode(bytes: &[u8]) -> Result<LifecycleCall, ErrorCode> {
     serde_json::from_slice(bytes).map_err(|_| ErrorCode::MalformedFrame)
 }
 
+pub(crate) fn unknown_outcome_guidance(call: &LifecycleCall) -> String {
+    if crate::approval_operator::is_safe_read(&call.request.action) {
+        format!(
+            "no reply in time for safe read request_id={:?}: the outcome is unknown; \
+             retry the read or use Lookup with request_id {:?}",
+            call.request.request_id, call.request.request_id
+        )
+    } else {
+        format!(
+            "no reply in time: the outcome is unknown and the request may be admitted; \
+             use Lookup with request_id {:?} and never resubmit the mutation \
+             (a \"not found\" lookup is not definitive while the original may still settle)",
+            call.request.request_id
+        )
+    }
+}
+
+pub(crate) fn run_call(
+    lifecycle_socket: &std::path::Path,
+    call: &LifecycleCall,
+    err_out: &mut impl Write,
+) -> Result<crate::control::ControlReply, ErrorCode> {
+    crate::approval_operator::lifecycle_request(lifecycle_socket, call).inspect_err(|code| {
+        if *code == ErrorCode::OutcomeUnknown {
+            let _ = writeln!(err_out, "{}", unknown_outcome_guidance(call));
+        }
+    })
+}
+
 pub(crate) fn run(configuration: &std::path::Path) -> Result<(), ErrorCode> {
     let mut bytes = Vec::new();
     std::io::stdin()
@@ -19,16 +48,8 @@ pub(crate) fn run(configuration: &std::path::Path) -> Result<(), ErrorCode> {
         .map_err(|_| ErrorCode::MalformedFrame)?;
     let call = decode(&bytes)?;
     let configuration = RuntimeConfig::read(configuration)?;
-    let reply =
-        crate::approval_operator::lifecycle_request(&configuration.paths.lifecycle_socket, &call)
-            .inspect_err(|code| {
-            if *code == ErrorCode::OutcomeUnknown {
-                eprintln!(
-                    "no reply in time: the outcome is unknown and the request may be admitted; \
-                     send it again with the same request_id to read its receipt"
-                );
-            }
-        })?;
+    let mut stderr = std::io::stderr().lock();
+    let reply = run_call(&configuration.paths.lifecycle_socket, &call, &mut stderr)?;
     let output = serde_json::to_vec(&reply).map_err(|_| ErrorCode::Storage)?;
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(&output).map_err(|_| ErrorCode::Storage)?;
@@ -108,5 +129,46 @@ mod tests {
             result
         });
         assert_eq!(result.unwrap_err(), ErrorCode::AttestationUnavailable);
+    }
+
+    #[test]
+    fn unknown_dispatch_guidance_says_lookup_never_resubmit_and_not_found_is_not_definitive() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join("lifecycle");
+        let listener = crate::unix::bind_private_socket(&socket).unwrap();
+        let call = LifecycleCall {
+            request: crate::protocol::ControlRequest::dispatch(
+                "disp-unknown-1".into(),
+                "brief".into(),
+            ),
+            caller_context: None,
+        };
+        let mut stderr = Vec::new();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                drop(stream);
+            });
+            run_call(&socket, &call, &mut stderr)
+        });
+        assert_eq!(result.unwrap_err(), ErrorCode::OutcomeUnknown);
+        let guidance = String::from_utf8(stderr).unwrap();
+        assert!(guidance.contains("Lookup"), "missing Lookup: {guidance}");
+        assert!(
+            guidance.contains("disp-unknown-1"),
+            "missing original request_id: {guidance}"
+        );
+        assert!(
+            guidance.contains("never resubmit"),
+            "missing never resubmit: {guidance}"
+        );
+        assert!(
+            guidance.contains("not found") && guidance.contains("not definitive"),
+            "missing not-found caveat: {guidance}"
+        );
     }
 }

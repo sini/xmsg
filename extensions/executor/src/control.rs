@@ -82,6 +82,9 @@ pub enum ErrorCode {
     Storage,
     #[error("malformed_frame")]
     MalformedFrame,
+    /// No bytes were sent: the socket could not be opened or connected within the retry budget.
+    #[error("socket_unavailable")]
+    SocketUnavailable,
     /// The client sent the request but got no reply in time: it may or may not be admitted.
     #[error("outcome_unknown")]
     OutcomeUnknown,
