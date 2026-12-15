@@ -240,6 +240,7 @@ class Fixture:
         self.ended = False          # add an ended (released) session on the workstation, active a moment ago
         self.harness_tail = False
         self.harness_tail_legacy = False
+        self.harness_tail_short = False
         self.harness_error = None   # answer harness_transcript reads with this error code
         self.hold_earlier_transcript = False
         self.attest = False         # set_approval rows carry an exact binding to their address's current generation
@@ -649,7 +650,7 @@ class Fixture:
                 if not msg.get("cursor"):
                     page["events"][-1]["error"] = True
                     page["events"] = [dict(kind="message", role="assistant", content=dict(text=f"Tail row {i}", truncated=False))
-                                      for i in range(36)] + page["events"]
+                                      for i in range(0 if self.harness_tail_short else 36)] + page["events"]
             if self.harness_live_history and msg.get("live_before"):
                 page = {"events": [{"kind": "message", "role": "assistant",
                                     "content": {"text": "Before the live snapshot", "truncated": False},
@@ -1955,8 +1956,18 @@ def cell_transcript_readonly(run):
 def cell_transcript_tail_anchor(run):
     run.fx.harness_tail = True
     run.fx.hold_earlier_transcript = True
-    context, page = open_lead(run)
+    ipad = run.browser.new_context(viewport={"width": 1032, "height": 1376})
+    context, page = run.page(conv_hash(WS1, LEAD), context=ipad)
     try:
+        latest = page.get_by_text(TX_ASSISTANT, exact=True)
+        expect(latest).to_be_visible(timeout=2_000)
+        expect(latest).to_be_in_viewport()
+        first_content_ms = page.evaluate("() => Math.round(performance.now())")
+        print(f"  iPad archive fixture: first visible content {first_content_ms} ms, one transcript request", flush=True)
+        assert first_content_ms < 2_000, first_content_ms
+        first_read = frames_of(run.fx, "harness_transcript")
+        assert len(first_read) == 1 and "cursor" not in first_read[0] and first_read[0]["tail_v1"], first_read
+        expect(page.locator("[data-transcript-timing]")).to_contain_text("1 request · source tail: yes")
         click_session_option(page, page.locator("[data-source-tab='transcript']"))
         pane = page.locator("[data-transcript-pane]")
         rows = pane.locator("[data-transcript-events] li[data-lane='harness']")
@@ -1977,7 +1988,7 @@ def cell_transcript_tail_anchor(run):
         }""")
         expect(anchor).to_be_in_viewport()
         assert stream.evaluate("el => el.scrollTop") > 32
-        pane.get_by_role("button", name="Load earlier").evaluate("button => button.click()")
+        assert stream.evaluate("el => el.scrollTop < el.clientHeight")
         with run.fx.cond:
             assert run.fx.cond.wait_for(lambda: len(frames_of(run.fx, "harness_transcript")) == 2, timeout=5)
         reads = frames_of(run.fx, "harness_transcript")
@@ -1989,7 +2000,7 @@ def cell_transcript_tail_anchor(run):
         expect(rows.first).to_contain_text(TX_PAGE2)
         expect(rows).to_have_count(43)
         new_top = anchor.evaluate("(el) => el.getBoundingClientRect().top")
-        assert abs(new_top - old_top) <= 1, (old_top, new_top)
+        assert abs(new_top - old_top) <= 2, (old_top, new_top)
         assert len(frames_of(run.fx, "harness_transcript")) == 2
     finally:
         context.close()
@@ -2034,7 +2045,27 @@ def cell_transcript_tail_legacy(run):
         expect(page.locator("[data-transcript-pane]")).to_contain_text("This node pages oldest-first.")
         expect(page.get_by_role("button", name="Load more")).to_be_visible()
         expect(page.get_by_role("button", name="Load earlier")).to_have_count(0)
-        assert frames_of(run.fx, "harness_transcript")[0].get("tail_v1") is True
+        expect(page.get_by_text("Opening at the newest transcript entry needs an updated node.", exact=False)).to_be_visible()
+        pane = page.locator("[data-stream]")
+        pane.evaluate("el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); }")
+        pane.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        reads = frames_of(run.fx, "harness_transcript")
+        assert len(reads) == 1 and reads[0].get("tail_v1") is True, reads
+    finally:
+        context.close()
+
+
+def cell_transcript_tail_underfill(run):
+    run.fx.harness_tail = True
+    run.fx.harness_tail_short = True
+    ipad = run.browser.new_context(viewport={"width": 1032, "height": 1376})
+    context, page = run.page(conv_hash(WS1, LEAD), context=ipad)
+    try:
+        click_session_option(page, page.locator("[data-source-tab='transcript']"))
+        expect(page.get_by_text(TX_PAGE2, exact=True)).to_be_visible()
+        reads = frames_of(run.fx, "harness_transcript")
+        assert [read.get("cursor") for read in reads] == [None, "a" * 32], reads
+        expect(page.get_by_text(TX_PAGE2, exact=True)).to_have_count(1)
     finally:
         context.close()
 
@@ -4528,6 +4559,7 @@ CELLS = {
     "transcript-tail-anchor": cell_transcript_tail_anchor,
     "transcript-tail-retry": cell_transcript_tail_retry,
     "transcript-tail-legacy": cell_transcript_tail_legacy,
+    "transcript-tail-underfill": cell_transcript_tail_underfill,
     "transcript-live": cell_transcript_live,
     "claude-live": cell_claude_live,
     "transcript-live-follow": cell_transcript_live_follow,

@@ -119,7 +119,14 @@ export interface FetchJob {
 /** One session's harness transcript page, read with the existing `harness_transcript` request. */
 interface HarnessCheckpoint { incarnation: string; offset: number }
 
+interface HarnessTiming {
+  startedAt: number;
+  requests: number;
+  firstMs?: number;
+}
+
 export interface HarnessView {
+  timing: HarnessTiming;
   binding: string;
   liveBefore?: HarnessCheckpoint;
   node: string;
@@ -130,6 +137,7 @@ export interface HarnessView {
 }
 
 export interface HarnessLiveView {
+  timing: HarnessTiming;
   key: string;
   binding: string;
   node: string;
@@ -1397,8 +1405,11 @@ export class Client {
     if (this.viewer || this.halted || !this.store.wsOpen || !this.has("harness_transcript")) return;
     if (this.harness?.binding === binding && this.harness.node === node && this.harness.session === session && this.harness.pending !== undefined) return;
     const id = this.nextId++;
-    this.harness = { binding, node, session, liveBefore, pending: id,
-      page: cursor && this.harness?.binding === binding && this.harness.node === node && this.harness.session === session ? this.harness.page : undefined };
+    const previous = cursor && this.harness?.binding === binding && this.harness.node === node && this.harness.session === session
+      ? this.harness : undefined;
+    const timing = previous?.timing ?? { startedAt: performance.now(), requests: 0 };
+    timing.requests++;
+    this.harness = { binding, node, session, liveBefore, pending: id, page: previous?.page, timing };
     this.send({ v: 1, type: "harness_transcript", id, node, session, ...(cursor ? { cursor } : {}),
       ...(this.has("harness_transcript_tail") ? { tail_v1: true } : {}),
       ...(liveBefore ? { live_before: liveBefore } : {}) });
@@ -1411,10 +1422,12 @@ export class Client {
     if (!h || h.pending === undefined || !("re" in msg) || msg.re !== h.pending) return false;
     if (msg.type === "harness_transcript") {
       if (msg.node !== h.node || msg.session !== h.session) return true;
-      this.harness = { binding: h.binding, node: h.node, session: h.session, liveBefore: h.liveBefore, page: prependHarnessPage(h.page, msg.page) };
+      if (msg.page.events.length) h.timing.firstMs ??= Math.round(performance.now() - h.timing.startedAt);
+      this.harness = { binding: h.binding, node: h.node, session: h.session, liveBefore: h.liveBefore,
+        timing: h.timing, page: prependHarnessPage(h.page, msg.page) };
     } else if (msg.type === "error") {
       this.harness = {
-        binding: h.binding, node: h.node, session: h.session, liveBefore: h.liveBefore, error: msg.code,
+        binding: h.binding, node: h.node, session: h.session, liveBefore: h.liveBefore, timing: h.timing, error: msg.code,
         page: retryableHarnessPageError(msg.code) ? h.page : undefined,
       };
     } else return false;
@@ -1426,7 +1439,7 @@ export class Client {
     if (!this.admitted || this.viewer || this.halted || !this.store.wsOpen || !this.has("harness_live_lane")) return;
     if (this.harnessLive?.key !== key || this.harnessLive.binding !== binding) {
       this.closeHarnessLive();
-      this.harnessLive = { key, binding, node, session, rows: [], state: "opening" };
+      this.harnessLive = { key, binding, node, session, rows: [], state: "opening", timing: { startedAt: performance.now(), requests: 0 } };
     }
     const view = this.harnessLive!;
     if (this.harnessLiveSocket || this.harnessLiveTimer !== undefined
@@ -1460,7 +1473,8 @@ export class Client {
             return;
           }
           const id = this.nextId++;
-          view.request = { id, sub: `harness-${id}` };
+          view.timing.requests++;
+        view.request = { id, sub: `harness-${id}` };
           ws.send(JSON.stringify({ v: 1, type: "harness_live", id, sub: view.request.sub, node,
             query: { session, checkpoint: view.checkpoint ?? null, ...(this.has("harness_live_timestamps") ? { timestamps: true } : {}) } }));
         } else {
@@ -1547,6 +1561,7 @@ export class Client {
       view.checkpoint = undefined;
       ws.close(1000, "resume gap");
     } else {
+      if (fresh.length) view.timing.firstMs ??= Math.round(performance.now() - view.timing.startedAt);
       view.rows = [...view.rows, ...fresh].slice(-LIVE_HARNESS_ROWS);
       view.checkpoint = { incarnation: p.incarnation, offset: f.snapshot ? p.watermark
         : fresh[fresh.length - 1]?.offset ?? previous?.offset ?? 0 };

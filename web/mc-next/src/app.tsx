@@ -1,4 +1,3 @@
-import { legacyTranscriptNotice } from "../../mc-roster/src/harness-pages.ts";
 /**
  * The preview's views. Nothing here is rebuilt on a timer: the message list re-renders only when
  * its own rows or texts change, the clocks and status lines tick in their own small components,
@@ -340,6 +339,7 @@ interface ListProps {
   onWant: (job: FetchJob) => void;
   onPlace: () => void;
   onEarlier?: () => void;
+  onUnderfill?: () => void;
   earlier?: ComponentChildren;
   after?: ComponentChildren;
   requestShortcut?: ComponentChildren;
@@ -385,6 +385,8 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
   private restoringAnchor: { row: string; offset: number } | null = null;
   private adjusting = false;
   private unmounted = false;
+  private underfillFrame = 0;
+  private underfillPages = 0;
   private onSelection = () => this.recordSelection();
   private onScroll = () => this.recordAnchor();
   private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };
@@ -424,10 +426,12 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     this.restoringAnchor = this.props.place.anchor ? { ...this.props.place.anchor } : null;
     this.restore();
     this.observePending();
+    this.fillViewport();
   }
 
   componentWillUnmount(): void {
     this.unmounted = true;
+    cancelAnimationFrame(this.underfillFrame);
     this.observer?.disconnect();
     this.resizeObserver?.disconnect();
     document.removeEventListener("selectionchange", this.onSelection);
@@ -479,11 +483,14 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
       }
     } else {
       if (arrival) this.followKey = arrival;
+      else if (!previous.items.some((item) => item.kind === "tx") &&
+        this.props.items.some((item) => item.kind === "tx")) this.followKey = null;
       this.scrollToAnchor(null);
     }
     if (!submitted && arrival && anchor && arrival !== this.state.newEntry) this.setState({ newEntry: arrival });
     this.previousTop = this.box?.scrollTop ?? 0;
     this.observePending();
+    this.fillViewport();
   }
 
   private rowForKey(key: string): HTMLElement | null | undefined {
@@ -563,6 +570,18 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     requestAnimationFrame(() => { this.adjusting = false; });
   }
 
+  private fillViewport(): void {
+    if (this.underfillFrame || this.underfillPages >= 2 || !this.props.onUnderfill) return;
+    this.underfillFrame = requestAnimationFrame(() => {
+      this.underfillFrame = 0;
+      const box = this.box;
+      const load = this.props.onUnderfill;
+      if (!box || !box.clientHeight || !load || box.scrollHeight > box.clientHeight + 1) return;
+      this.underfillPages++;
+      load();
+    });
+  }
+
   private recordAnchor(): void {
     if (this.restoring || this.adjusting) return;
     const top = this.box?.scrollTop ?? 0;
@@ -571,7 +590,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     this.props.place.anchor = this.anchorNow();
     if (this.props.place.anchor) this.followKey = null;
     else if (this.state.newEntry) this.setState({ newEntry: null });
-    if (up && top <= 32) this.props.onEarlier?.();
+    if (up && top <= Math.max(32, this.box?.clientHeight ?? 0)) this.props.onEarlier?.();
     this.props.onPlace();
   }
 
@@ -1331,10 +1350,11 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     : !!mine?.page?.next_cursor);
   const canPageXmsg = showXmsg && !!store.historyCursor;
   const paging = (canPageXmsg && store.historyLoading) || (canPageHarness && mine?.pending !== undefined);
-  const loadEarlier = () => {
+  const reverseHarness = canPageHarness && typeof target !== "string" && (target.live || mine?.page?.newest_first);
+  const loadEarlier = (automatic = false) => {
     if (paging) return;
     if (canPageXmsg) client.requestHistory(store.historyCursor);
-    if (canPageHarness && typeof target !== "string") {
+    if (canPageHarness && (!automatic || reverseHarness) && typeof target !== "string") {
       client.readHarness(binding, target.node, target.session, mine?.page?.next_cursor, target.live ? liveBefore : undefined);
     }
   };
@@ -1383,7 +1403,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     (target.live ? live?.state !== "live" : !mine?.page?.newest_first));
   const provisional = store.reconnecting || xmsgUnresolved || harnessUnresolved;
   const earlierControl = canPageXmsg || canPageHarness ? (
-    <button type="button" class="mc-btn" disabled={!wsOpen || paging} onClick={loadEarlier}
+    <button type="button" class="mc-btn" disabled={!wsOpen || paging} onClick={() => loadEarlier()}
       data-harness-retry={mine?.error ? "" : undefined}>
       {mine?.error || client.historyError ? "Try again" : mine?.page && !mine.page.newest_first ? "Load more" : "Load earlier"}
     </button>
@@ -1445,7 +1465,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
               </span>}
           {mine?.error && mine.page ? <span> Earlier transcript could not be loaded.</span> : null}
           {mine?.page?.earlier_window_omitted ? <span> Earlier transcript omitted.</span> : null}
-          {mine?.page && !mine.page.newest_first ? <span> {legacyTranscriptNotice}</span> : null}
+          {mine?.page && !mine.page.newest_first ? <span> This node pages oldest-first. Opening at the newest transcript entry needs an updated node.</span> : null}
         </div>
       ) : null}
     {earlierControl}
@@ -1497,6 +1517,12 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         <details class="mc-coverage" data-coverage>
           <summary>Coverage</summary>
           <p>{rows.length} message{rows.length === 1 ? "" : "s"} · {withText} with text · {without} without · {pending} loading</p>
+          {showHarness && live?.timing.firstMs !== undefined ? <p data-transcript-timing>
+            Live transcript · {live.rows.length} events retained in view · first events in {live.timing.firstMs} ms · {live.timing.requests} subscription{live.timing.requests === 1 ? "" : "s"}
+          </p> : null}
+          {showHarness && mine?.page && mine.timing.firstMs !== undefined ? <p data-transcript-timing>
+            Transcript pages · {mine.page.events.length} events · first events in {mine.timing.firstMs} ms · {mine.timing.requests} request{mine.timing.requests === 1 ? "" : "s"} · source tail: {mine.page.newest_first ? "yes" : "no"}
+          </p> : null}
           <p class="mc-muted">
             {store.historyRetainedFrom !== undefined
               ? `Mission Control keeps history from ${formatWhen(store.historyRetainedFrom, serverNow)}; each node keeps its own window.`
@@ -1504,7 +1530,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
             {store.channelTruncated ? " Older rows beyond this tab's limit were dropped to keep the view responsive; load older history on the node if needed." : ""}
           </p>
           {store.historyCursor
-            ? <button type="button" class="mc-btn" onClick={loadEarlier}>Load older history</button>
+            ? <button type="button" class="mc-btn" onClick={() => loadEarlier()}>Load older history</button>
             : null}
         </details>
           </SessionDisclosure>
@@ -1517,12 +1543,15 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           {store.historyJumpFailed ? "Could not load the latest page. " : null}
           <button type="button" class="mc-btn" disabled={!wsOpen || store.historyLoading}
             onClick={() => client.jumpToLatestHistory()}>{store.historyJumpFailed ? "Retry jump to latest" : "Jump to latest"}</button></p> : null}
-        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}`}
+        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${store.historyCursor}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus}
           after={<RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />}
           requestShortcut={requests.length ? <RequestShortcut client={client} requests={requests} /> : null}
-          onEarlier={wsOpen && !mine?.error && !client.historyError ? loadEarlier : undefined}
+          onEarlier={wsOpen && !paging && !mine?.error && !client.historyError && (canPageXmsg || reverseHarness)
+            ? () => loadEarlier(true) : undefined}
+          onUnderfill={wsOpen && !paging && !mine?.error && !client.historyError && reverseHarness
+            ? () => loadEarlier(true) : undefined}
           rawTrace={rawTrace} live={showHarness && !!live && typeof target !== "string" && target.live} />
       </div>
       {unknown
