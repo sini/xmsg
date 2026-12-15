@@ -2675,26 +2675,44 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         let mut drop_marker = [0];
         dropped_signal.read_exact(&mut drop_marker).unwrap();
         assert_eq!(drop_marker, [b'O']);
-        writer.execute_batch("ROLLBACK").unwrap();
+        let observer = rusqlite::Connection::open(&configuration.paths.journal).unwrap();
+        observer.busy_timeout(Duration::ZERO).unwrap();
+        // A rollback-mode commit can briefly exclude readers. Force the first sample to
+        // see that contention, then let the runtime finish writing the drop count.
+        writer.execute_batch("ROLLBACK; BEGIN EXCLUSIVE").unwrap();
+        let mut exclusive = true;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let dropped = loop {
-            let dropped: Option<i64> = service
-                .journal
-                .lock()
-                .unwrap()
-                .db
+            let result = observer
                 .query_row(
                     "SELECT count FROM observe_drops WHERE session_id=?1 AND generation=?2",
                     rusqlite::params![started.identity.session_id, 1],
-                    |r| r.get(0),
+                    |r| r.get::<_, i64>(0),
                 )
-                .optional()
-                .unwrap();
-            if dropped.is_some() || std::time::Instant::now() >= deadline {
-                break dropped;
+                .optional();
+            match result {
+                Ok(Some(count)) => break Some(count),
+                Ok(None) => {}
+                Err(error) => {
+                    assert_eq!(
+                        crate::journal::metadata_error(error),
+                        ErrorCode::JournalBusy
+                    );
+                    if exclusive {
+                        writer.execute_batch("ROLLBACK").unwrap();
+                        exclusive = false;
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                break None;
             }
             std::thread::sleep(Duration::from_millis(50));
         };
+        assert!(
+            !exclusive,
+            "the observer must see the forced read contention"
+        );
         let result = fs::read_to_string(trace.with_extension("runtime-result")).ok();
         let shown = crate::execution::journal_reports(
             &service.journal.lock().unwrap().db,
