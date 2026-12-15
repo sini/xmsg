@@ -96,15 +96,25 @@ fn setup_presence_lock(
 }
 
 fn create_fake_agy_bin(dir: &Path, delivered_log: &Path) -> PathBuf {
+    create_fake_agy_bin_with_sleep(dir, delivered_log, 0)
+}
+
+fn create_fake_agy_bin_with_sleep(dir: &Path, delivered_log: &Path, sleep_secs: u64) -> PathBuf {
     let fake_agy_bin = dir.join("fake_agy.sh");
+    let sleep_cmd = if sleep_secs > 0 {
+        format!("sleep {sleep_secs}\n")
+    } else {
+        String::new()
+    };
     let script_content = format!(
         r#"#!/bin/sh
 echo "===DELIVERY===" >> "{}"
 echo "$@" >> "{}"
-exit 0
+{}exit 0
 "#,
         delivered_log.display(),
-        delivered_log.display()
+        delivered_log.display(),
+        sleep_cmd
     );
     write_exe::write_exe(&fake_agy_bin, script_content);
     fake_agy_bin
@@ -989,6 +999,10 @@ const XA4_PID: u32 = 7031;
 
 impl AgyBetweenTurns {
     async fn start(reply_ttl: Duration) -> AgyBetweenTurns {
+        Self::start_with_sleep(reply_ttl, 0).await
+    }
+
+    async fn start_with_sleep(reply_ttl: Duration, sleep_secs: u64) -> AgyBetweenTurns {
         let tmp = tempdir().unwrap();
         let proc_root = tmp.path().join("proc");
         let proc_locks = tmp.path().join("locks");
@@ -999,7 +1013,7 @@ impl AgyBetweenTurns {
         fs::create_dir_all(&sess_dir).unwrap();
         fs::write(&proc_locks, "").unwrap();
         let delivered_log = tmp.path().join("delivered.log");
-        let fake_agy_bin = create_fake_agy_bin(tmp.path(), &delivered_log);
+        let fake_agy_bin = create_fake_agy_bin_with_sleep(tmp.path(), &delivered_log, sleep_secs);
         setup_presence_lock(
             &presence_dir,
             &proc_locks,
@@ -1146,5 +1160,53 @@ async fn test_oracle_xa4_2_expired_agy_message_is_not_delivered() {
         c.deliveries("expired-agy"),
         0,
         "an expired agy message is dropped, not delivered"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_core_f6_queued_inbox_timeout_marks_delivery_unknown_and_does_not_resend() {
+    let ttl = Duration::from_secs(30);
+    let c = AgyBetweenTurns::start_with_sleep(ttl, 6).await;
+    c.register(ttl).await;
+    c.park();
+
+    let (status, body) = c.send("timeout-once").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["outcome"], "queued", "{body}");
+    let msg_id = body["message_id"].as_str().expect("message_id").to_string();
+
+    // First registration spawns delivery, which times out after 5s -> InboxTimeout.
+    c.register(ttl).await;
+    assert_eq!(c.deliveries("timeout-once"), 1, "spawned once");
+
+    {
+        let db = c.server.db.lock().unwrap();
+        let outcome: Option<String> = db
+            .query_row(
+                "SELECT outcome FROM messages WHERE id = ?1",
+                rusqlite::params![msg_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome.as_deref(), Some("delivery_unknown"));
+        let delivered_at: Option<i64> = db
+            .query_row(
+                "SELECT delivered_at FROM agy_pending_messages WHERE id = ?1",
+                rusqlite::params![msg_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            delivered_at.is_some(),
+            "agy_queue row must be marked delivered"
+        );
+    }
+
+    // Subsequent registration must not resend the timed-out message.
+    c.register(ttl).await;
+    assert_eq!(
+        c.deliveries("timeout-once"),
+        1,
+        "timed-out queued delivery must not be resent"
     );
 }
