@@ -42,6 +42,9 @@ on:
 
 # Cancel superseded PR runs; non-PR runs use run_id so main pushes and train calls never cancel or queue.
 # Use a hard-coded ci-train prefix when called via workflow_call because github.workflow names the caller.
+permissions:
+  contents: read
+
 concurrency:
   # Pushes share one group per branch so a newer push replaces an older queued run;
   # a running main run is never cancelled. Manual dispatches and train calls keep their own group.

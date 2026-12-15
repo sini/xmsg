@@ -1,0 +1,97 @@
+name: Docs Build
+
+# Read-only reusable Docs site build.
+# Called by ci-train.yml (shadow/read-only) and by docs-pages.yml (which adds the Pages deploy job).
+on:
+  workflow_call:
+    inputs:
+      train_sha:
+        description: "Immutable 40-hex commit SHA to build (optional for legacy wrapper calls)"
+        required: false
+        type: string
+        default: ""
+      lane:
+        description: "Train lane (shadow-train, pre-land-trust, promote-train, or empty)"
+        required: false
+        type: string
+        default: ""
+      fleet_pin_rev:
+        description: "Optional fleet pin commit SHA override"
+        required: false
+        type: string
+        default: ""
+      runner_lane:
+        description: "Runner lane: ci-pool (routine/train) or deploy-reserved (urgent/deploy)"
+        required: false
+        type: string
+        default: "ci-pool"
+      upload_pages_artifact:
+        description: "Upload Pages artifact for legacy docs-pages deploy job"
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      verified_sha:
+        description: "Verified checked-out commit SHA"
+        value: ${{ jobs.build.outputs.verified_sha }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.train_sha != '' && format('docs-pages-train-{0}', github.run_id) || format('docs-build-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: ${{ inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
+    outputs:
+      verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
+    runs-on: >-
+      ${{ vars.LINUX_RUNNER == '' && github.repository != '' &&
+          ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name != '' &&
+            github.event.pull_request.head.repo.full_name == github.repository) ||
+           github.event_name == 'workflow_dispatch' || inputs.train_sha != '' || github.event_name == 'schedule') &&
+          ((inputs.train_sha != '' && inputs.runner_lane == 'deploy-reserved' && vars.RESERVED_DEPLOY_RUNNER == 'on' && fromJSON('["self-hosted","Linux","X64","nix","deploy-reserved"]')) ||
+           (vars.CI_POOL_LABELLED == 'on' && !(inputs.train_sha != '' && inputs.runner_lane == 'deploy-reserved') && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]')) ||
+           fromJSON('["self-hosted","Linux","X64","nix"]')) || 'ubuntu-latest' }}
+    defaults:
+      run:
+        working-directory: docs
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify immutable SHA
+        id: verify_sha
+        env:
+          TRAIN_SHA: ${{ inputs.train_sha || '' }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          if [ -n "$TRAIN_SHA" ] && [ "$actual" != "$TRAIN_SHA" ]; then
+            echo "checked out SHA ($actual) != train_sha ($TRAIN_SHA)" >&2
+            exit 1
+          fi
+          echo "verified_sha=$actual" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/linux-nix
+      - name: Build with the pinned Node and project pnpm
+        run: |
+          export COREPACK_HOME="$RUNNER_TEMP/docs-corepack"
+          nix shell --inputs-from .. nixpkgs#nodejs_22 nixpkgs#corepack -c bash -euo pipefail <<'BASH'
+          corepack_js=$(command -v corepack)
+          node "$corepack_js" pnpm install --frozen-lockfile
+          node "$corepack_js" pnpm run status:test
+          node "$corepack_js" pnpm run build
+          BASH
+        env:
+          DOCS_STATUS_STRICT: "${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || inputs.train_sha != '' }}"
+          FLEET_PIN_REV: "${{ inputs.fleet_pin_rev || '' }}"
+      - uses: actions/upload-pages-artifact@v5
+        if: ${{ inputs.train_sha == '' && inputs.upload_pages_artifact == true }}
+        with:
+          path: docs/dist
+          include-hidden-files: true

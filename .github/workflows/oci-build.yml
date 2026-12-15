@@ -1,0 +1,116 @@
+name: OCI Build
+
+# Read-only reusable OCI build and image oracle check.
+# Called by ci-train.yml (shadow/read-only) and by oci.yml (which adds publish jobs).
+on:
+  workflow_call:
+    inputs:
+      train_sha:
+        description: "Immutable 40-hex commit SHA to build (optional for legacy wrapper calls)"
+        required: false
+        type: string
+        default: ""
+      lane:
+        description: "Train lane (shadow-train, pre-land-trust, promote-train, or empty)"
+        required: false
+        type: string
+        default: ""
+      upload_image_artifact:
+        description: "Upload built image tarball + attic path list as workflow artifacts for oci.yml publish"
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      verified_sha:
+        description: "Verified checked-out commit SHA"
+        value: ${{ jobs.oci.outputs.verified_sha }}
+      image_store_path:
+        description: "Built OCI image store path"
+        value: ${{ jobs.oci.outputs.image_store_path }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.train_sha != '' && format('oci-train-{0}', github.run_id) || format('oci-build-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  oci:
+    runs-on: ubuntu-latest
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.repository == 'sini/xmsg' && (inputs.train_sha != '' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false)) }}
+    outputs:
+      verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
+      image_store_path: ${{ steps.build_image.outputs.image_store_path }}
+    # An explicit `shell: bash` runs steps under `bash -eo pipefail`; the implicit default
+    # (`bash -e`) lets a failed `nix build | tee` pass.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
+
+      - name: Verify immutable SHA
+        id: verify_sha
+        env:
+          TRAIN_SHA: ${{ inputs.train_sha || '' }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          if [ -n "$TRAIN_SHA" ] && [ "$actual" != "$TRAIN_SHA" ]; then
+            echo "checked out SHA ($actual) != train_sha ($TRAIN_SHA)" >&2
+            exit 1
+          fi
+          echo "verified_sha=$actual" >> "$GITHUB_OUTPUT"
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Magic Nix Cache
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Configure Attic substituter
+        env:
+          ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
+        run: |
+          if [ -z "${ATTIC_PUBLIC_KEY:-}" ]; then
+            echo "ATTIC_PUBLIC_KEY is not set; skipping Attic substituter configuration"
+            exit 0
+          fi
+          sudo mkdir -p /etc/nix
+          {
+            echo "extra-substituters = https://attic.json64.dev/ci"
+            echo "extra-trusted-public-keys = ${ATTIC_PUBLIC_KEY}"
+            echo "fallback = true"
+          } | sudo tee -a /etc/nix/nix.conf >/dev/null
+          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nix-daemon 2>/dev/null; then
+            sudo systemctl restart nix-daemon
+          fi
+
+      - name: Build OCI image
+        id: build_image
+        run: |
+          nix build -L --no-link --print-out-paths .#packages.x86_64-linux.cargoArtifacts | tee -a /tmp/attic-paths
+          image_path=$(nix build -L .#image --out-link result-image --print-out-paths | tee -a /tmp/attic-paths | tail -n 1)
+          echo "image_store_path=$image_path" >> "$GITHUB_OUTPUT"
+
+      - name: Run image oracle check
+        run: |
+          nix build -L --no-link --print-out-paths .#checks.x86_64-linux.image | tee -a /tmp/attic-paths
+
+      - name: Stage image artifact for legacy publish wrapper
+        if: ${{ inputs.train_sha == '' && inputs.upload_image_artifact == true && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+        run: |
+          mkdir -p .artifacts/oci
+          cp -L result-image .artifacts/oci/result-image
+          cp /tmp/attic-paths .artifacts/oci/attic-paths
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ inputs.train_sha == '' && inputs.upload_image_artifact == true && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+        with:
+          name: oci-build-artifacts
+          path: .artifacts/oci
+          retention-days: 1
+          if-no-files-found: error

@@ -139,20 +139,20 @@ jobs:
 
   oci:
     needs: admit
-    uses: ./.github/workflows/oci.yml
+    uses: ./.github/workflows/oci-build.yml
     with:
       train_sha: ${{ needs.admit.outputs.sha }}
       lane: ${{ needs.admit.outputs.lane }}
-      publish_artifacts: false
+      upload_image_artifact: false
 
   docs:
     needs: admit
-    uses: ./.github/workflows/docs-pages.yml
+    uses: ./.github/workflows/docs-build.yml
     with:
       train_sha: ${{ needs.admit.outputs.sha }}
       lane: ${{ needs.admit.outputs.lane }}
-      publish_artifacts: false
       runner_lane: ${{ needs.admit.outputs.runner_lane }}
+      upload_pages_artifact: false
 
   linux-promotion-verdict:
     needs: [admit, ci, executor-contracts-linux, oci, docs]

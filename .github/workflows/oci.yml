@@ -10,134 +10,78 @@ on:
       - main
     paths-ignore: ['docs/**']
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      train_sha:
-        description: "Immutable 40-hex commit SHA frozen by the train"
-        required: true
-        type: string
-      lane:
-        description: "Train lane (shadow-train, pre-land-trust, promote-train)"
-        required: false
-        type: string
-        default: "shadow-train"
-      publish_artifacts:
-        description: "Whether to publish caches/artifacts (false in shadow & pre-land)"
-        required: false
-        type: boolean
-        default: false
-    outputs:
-      verified_sha:
-        description: "Verified checked-out commit SHA"
-        value: ${{ jobs.oci.outputs.verified_sha }}
-      image_store_path:
-        description: "Built OCI image store path"
-        value: ${{ jobs.oci.outputs.image_store_path }}
 
 permissions:
   contents: read
-  packages: write
 
-# Cancel superseded PR runs; non-PR runs use run_id so main pushes and train calls never cancel or queue.
-# Use a hard-coded oci-train prefix when called via workflow_call because github.workflow names the caller.
+# Cancel superseded PR runs; non-PR runs use run_id so main pushes never cancel or queue.
 concurrency:
-  group: ${{ inputs.train_sha != '' && format('oci-train-{0}', github.run_id) || format('{0}-{1}', github.workflow, github.event.pull_request.number || github.run_id) }}
-  cancel-in-progress: ${{ inputs.train_sha == '' && github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   oci:
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.repository == 'sini/xmsg' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false)) }}
+    uses: ./.github/workflows/oci-build.yml
+    with:
+      upload_image_artifact: true
+
+  oci-publish:
+    needs: oci
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.repository == 'sini/xmsg' && (inputs.train_sha != '' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork == false)) }}
-    outputs:
-      verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
-      image_store_path: ${{ steps.build_image.outputs.image_store_path }}
-    # An explicit `shell: bash` runs steps under `bash -eo pipefail`; the implicit default
-    # (`bash -e`) lets a failed `nix build | tee` pass.
+    permissions:
+      contents: read
+      packages: write
     defaults:
       run:
         shell: bash
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
+          persist-credentials: false
 
-      - name: Verify immutable SHA
-        id: verify_sha
-        env:
-          TRAIN_SHA: ${{ inputs.train_sha || '' }}
-        run: |
-          actual=$(git rev-parse HEAD)
-          if [ -n "$TRAIN_SHA" ] && [ "$actual" != "$TRAIN_SHA" ]; then
-            echo "checked out SHA ($actual) != train_sha ($TRAIN_SHA)" >&2
-            exit 1
-          fi
-          echo "verified_sha=$actual" >> "$GITHUB_OUTPUT"
-
-      - name: Install Nix
-        uses: DeterminateSystems/nix-installer-action@main
-
-      - name: Magic Nix Cache
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
-      - name: Configure Attic substituter
-        env:
-          ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
-        run: |
-          if [ -z "${ATTIC_PUBLIC_KEY:-}" ]; then
-            echo "ATTIC_PUBLIC_KEY is not set; skipping Attic substituter configuration"
-            exit 0
-          fi
-          sudo mkdir -p /etc/nix
-          {
-            echo "extra-substituters = https://attic.json64.dev/ci"
-            echo "extra-trusted-public-keys = ${ATTIC_PUBLIC_KEY}"
-            echo "fallback = true"
-          } | sudo tee -a /etc/nix/nix.conf >/dev/null
-          if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nix-daemon 2>/dev/null; then
-            sudo systemctl restart nix-daemon
-          fi
-
-      - name: Build OCI image
-        id: build_image
-        run: |
-          nix build -L --no-link --print-out-paths .#packages.x86_64-linux.cargoArtifacts | tee -a /tmp/attic-paths
-          image_path=$(nix build -L .#image --out-link result-image --print-out-paths | tee -a /tmp/attic-paths | tail -n 1)
-          echo "image_store_path=$image_path" >> "$GITHUB_OUTPUT"
-
-      - name: Run image oracle check
-        run: |
-          nix build -L --no-link --print-out-paths .#checks.x86_64-linux.image | tee -a /tmp/attic-paths
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: oci-build-artifacts
+          path: .artifacts/oci
 
       - name: Push to Attic cache
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
-          echo "attempts=0" >> "$GITHUB_OUTPUT"
           if [ -z "${ATTIC_TOKEN:-}" ]; then
             echo "ATTIC_TOKEN is not set; skipping Attic cache push"
+            echo "attempts=0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ ! -s /tmp/attic-paths ]; then
+          if [ ! -s .artifacts/oci/attic-paths ]; then
             echo "No paths to push; skipping Attic cache push"
+            echo "attempts=0" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           nix shell --inputs-from . nixpkgs#attic-client -c attic login ci https://attic.json64.dev "$ATTIC_TOKEN"
-          for i in 1 2 3; do echo "attempts=$i" >> "$GITHUB_OUTPUT"; nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a /tmp/attic-paths attic push ci && exit 0; echo "attic push ci failed (attempt $i)" >&2; sleep $((i * 10)); done; exit 1
+          for i in 1 2 3; do
+            echo "attempts=$i" >> "$GITHUB_OUTPUT"
+            nix shell --inputs-from . nixpkgs#attic-client -c xargs -r -a .artifacts/oci/attic-paths attic push ci && exit 0
+            echo "attic push ci failed (attempt $i)" >&2
+            sleep $((i * 10))
+          done
+          exit 1
+
       - name: Warn on Attic cache publication failure
         if: ${{ always() && steps.attic_publish.outcome == 'failure' }}
         run: |
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
       - name: Push image to GHCR
-        if: (inputs.train_sha == '' && github.ref == 'refs/heads/main' && github.event_name == 'push') || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
         run: |
           echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-          docker load < result-image
+          docker load < .artifacts/oci/result-image
           SHA_SHORT=$(git rev-parse --short HEAD)
           docker tag ghcr.io/sini/xmsg:latest "ghcr.io/sini/xmsg:sha-$SHA_SHORT"
           # GHCR sometimes rejects a manifest with "unknown blob" for a layer it has just accepted;
