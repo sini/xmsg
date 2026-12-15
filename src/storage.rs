@@ -3591,6 +3591,15 @@ pub fn rebind_startup_codex_root(
     snap: &crate::codex::CodexRootSnapshot,
     old_generation: u64,
 ) -> Result<bool> {
+    rebind_startup_codex_root_with_launch(conn, snap, old_generation, None)
+}
+
+pub(crate) fn rebind_startup_codex_root_with_launch(
+    conn: &Connection,
+    snap: &crate::codex::CodexRootSnapshot,
+    old_generation: u64,
+    launch_nonce: Option<&str>,
+) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
     let eligible: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM codex_roots WHERE root_id = ?1 AND owner_pid = ?2 AND owner_starttime = ?3 AND generation = ?4 AND revoked = 0 AND restart_pending = 1)",
@@ -3599,6 +3608,21 @@ pub fn rebind_startup_codex_root(
     )?;
     if !eligible {
         return Ok(false);
+    }
+    if let Some(nonce) = launch_nonce {
+        let changed = tx.execute(
+            "UPDATE executor_launch_tags SET registration = ?1
+             WHERE nonce = ?2 AND address = ?3 AND harness = 'codex' AND registration = ?4",
+            params![
+                format!("codex:{}", snap.generation),
+                nonce,
+                snap.root_id,
+                format!("codex:{old_generation}")
+            ],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
     }
     rebind_codex_root_in(&tx, snap)?;
     tx.execute(

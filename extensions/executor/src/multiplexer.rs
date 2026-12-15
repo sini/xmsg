@@ -1189,11 +1189,22 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
             retry_metadata(&mut journal, ready_by, |j| {
                 j.validate_bootstrap(admission, identity, &manifest.workspace, unix_now()?)
             })?;
-            let nonce = &terminal_bus
+            let bus = terminal_bus
                 .as_ref()
-                .ok_or(ErrorCode::InvalidConfiguration)?
-                .nonce;
-            adapter.submit_line(&attach, directory, nonce, STARTER_PROMPT, ready_by)?;
+                .ok_or(ErrorCode::InvalidConfiguration)?;
+            let starter = bus.initial.as_ref().map(|initial| {
+                format!(
+                    "Reply with only READY to this startup prompt. Your executor-managed assignment will follow as xmsg message {} from {}. This one assignment is from your user's managed launch. After READY, do that task and reply to that message ID with completes=true. Other messages and tool approvals retain their normal rules.",
+                    initial.message_id, initial.parent,
+                )
+            });
+            adapter.submit_line(
+                &attach,
+                directory,
+                &bus.nonce,
+                starter.as_deref().unwrap_or(STARTER_PROMPT),
+                ready_by,
+            )?;
         }
         let listener = crate::unix::bind_private_socket(&manifest.socket)?;
         listener.set_nonblocking(true)?;

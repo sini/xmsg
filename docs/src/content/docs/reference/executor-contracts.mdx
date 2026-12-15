@@ -1104,6 +1104,8 @@ configured executor executable and the current registered launch witness
 before it binds the message to the admitted execution and generation.
 When the template uses a starter turn, the executor waits for the starter’s
 `READY` answer and the idle composer before it materializes the brief.
+The managed starter names the admitted brief ID and parent address as the
+worker's assignment. It does not change approval requirements.
 The first materialization permits one terminal submission. The executor retries
 interrupted materialization calls with the same key and a bounded backoff.
 While the brief is pending, Status reports the worker as unready. A spent
@@ -1133,7 +1135,9 @@ cannot verify it is left without an initial submission.
 After a registration transport interruption, a newly published local daemon
 socket wakes the next registration attempt and resets its retry backoff. The
 attempt still verifies the socket and daemon and needs a successful registration
-reply before the worker becomes ready.
+reply before the worker becomes ready. Daemon startup also re-attests an idle
+managed Codex root from its live owner and existing launch nonce. It updates the
+launch tag with the new registration without submitting a prompt.
 
 A `StatusReport` also carries `ready` and `address`. With `bus` configured, the
 supervisor registers the teammate as an ordinary service named

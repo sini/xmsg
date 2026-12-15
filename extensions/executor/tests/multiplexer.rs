@@ -1981,7 +1981,21 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
         } else {
             String::new()
         };
-        let first_input = if starter { "Reply with only READY. Do not use tools." } else { "register" };
+        let parent_address = format!("{PARENT}@{node}");
+        let first_input = if starter {
+            format!(r#"
+case "$register" in
+  "Reply with only READY to this startup prompt. Your executor-managed assignment will follow as xmsg message "team-brief-*" from {parent_address}. This one assignment is from your user's managed launch. After READY, do that task and reply to that message ID with completes=true. Other messages and tool approvals retain their normal rules.") ;;
+  *) printf 'unexpected starter: %s\n' "$register"; exit 7 ;;
+esac
+assigned="${{register#*xmsg message }}"
+assigned="${{assigned%% *}}"
+parent='{parent_address}'
+printf '%s %s\n' "$assigned" "$parent" > '{}'
+"#, root.join("managed-assignment").display())
+        } else {
+            r#"[ "$register" = "register" ] || exit 7"#.into()
+        };
         let reply = if starter && lost_receipt.is_none() {
             format!(
                 r#"
@@ -1994,9 +2008,14 @@ case "$tools" in
   *'"name":"reply"'*) ;;
   *) exit 12 ;;
 esac
-while [ ! -f '{}' ]; do '{}' 0.02; done
 set -- $line
 [ "$1" = xmsg ] && [ "$2" = message ] || exit 9
+if [ "$3" != "$assigned" ] || [ "$5" != "$parent" ]; then
+  printf 'ignored unassigned peer message\n'
+  continue
+fi
+printf 'received: %s\n' "$line"
+while [ ! -f '{}' ]; do '{}' 0.02; done
 printf '{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"reply","arguments":{{"message_id":"%s","text":"synthetic answer","completes":true}}}}}}\n' "$3" |
   '{}' mcp --agent-sock '{}'
 "#,
@@ -2007,10 +2026,11 @@ printf '{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"reply"
         } else {
             String::new()
         };
+        let observe_input = if reply.is_empty() { r#"printf 'received: %s\n' "$line""# } else { "" };
         let script = format!(r#"#!/bin/sh
 printf 'waiting to register\n'
 {gate}IFS= read -r register
-[ "$register" = '{first_input}' ] || exit 7
+{first_input}
 printf 'registration input received\n'
 [ "${{#XMSG_EXECUTOR_LAUNCH}}" = 32 ] || exit 8
 IFS= read -r stat < /proc/$$/stat
@@ -2023,7 +2043,7 @@ set -- ${{descendant_stat##*) }}
 printf '{{"pid":%s,"sessionId":"{DESCENDANT}","name":"public-fixture-child","cwd":"%s","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$descendant" "$(pwd -P)" "${{20}}" > '{}/'$descendant.json
 '{}' mcp --agent-sock '{}' </dev/null
 {finish_starter}while IFS= read -r line; do
-  printf 'received: %s\n' "$line"
+  {observe_input}
 {reply}
 done
 "#, inbox_socket.display(), sessions.display(), find("sleep").unwrap().display(), inbox_socket.display(), sessions.display(), daemon_bin.display(), agent_socket.display());
@@ -2174,10 +2194,35 @@ done
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert_eq!(
+            std::fs::read_to_string(root.join("managed-assignment")).unwrap(),
+            format!(
+                "{} {PARENT}@{}\n",
+                initial_id.as_ref().unwrap(),
+                address.split_once('@').unwrap().1
+            ),
+        );
+        let pane = observed["attach"]["pane"].as_str().unwrap();
+        let id = initial_id.as_ref().unwrap();
+        assert!(
+            f.tmux(&[
+                "send-keys",
+                "-t",
+                pane,
+                &format!("xmsg message {id} from wrong@fixture"),
+                "Enter"
+            ])
+            .0
+        );
         std::fs::write(root.join("finish-starter"), b"").unwrap();
     }
     let ready = f.status_until("bus registration", |s| s["ready"] == true);
     assert_eq!(ready["address"], address);
+    if starter {
+        assert!(f
+            .screen(session)
+            .contains("ignored unassigned peer message"));
+    }
     let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
     let (profile_id, profile_revision, pid, start): (String, String, u32, String) = journal
         .query_row(
@@ -2247,6 +2292,11 @@ done
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    if starter {
+        assert!(f
+            .screen(session)
+            .contains("ignored unassigned peer message"));
+    }
     let expect_completion = |id: &str| {
         let reply = agent_call(
             &agent,

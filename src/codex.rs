@@ -2477,7 +2477,7 @@ fn finish_restart_recovery(
 
 pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root_id: &str) {
     let runtime = for_db(local.db);
-    let candidate = {
+    let (candidate, managed_launch) = {
         let mut rt = runtime.lock().unwrap();
         let Some(candidate) = rt.restart.get(root_id).cloned() else {
             return;
@@ -2501,8 +2501,8 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
             return;
         }
         let ttl = local.reply_ttl.as_secs();
-        // Once parked custody expires, an incoming send can no longer trigger recovery.
-        if !crate::storage::codex_startup_has_pending(&conn, root_id, ttl).unwrap_or(false)
+        let waiting_without_work = !crate::storage::codex_startup_has_pending(&conn, root_id, ttl)
+            .unwrap_or(false)
             && !matches!(
                 crate::storage::parked_codex_generation(
                     &conn,
@@ -2511,19 +2511,27 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
                     ttl.min(i64::MAX as u64) as i64,
                 ),
                 Ok(None)
-            )
-        {
+            );
+        let Ok(managed_launch) = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executor_launch_tags
+             WHERE address=?1 AND harness='codex' AND registration=?2)",
+            rusqlite::params![root_id, format!("codex:{}", candidate.generation)],
+            |row| row.get::<_, bool>(0),
+        ) else {
+            return;
+        };
+        if waiting_without_work && !managed_launch {
             return;
         }
         rt.restart.get_mut(root_id).unwrap().in_progress = true;
-        candidate
+        (candidate, managed_launch)
     };
     let mut attempt = RestartAttemptGuard {
         runtime: runtime.clone(),
         root_id: root_id.to_string(),
         armed: true,
     };
-    let result = attempt_restart_recovery(local, root_id, &candidate).await;
+    let result = attempt_restart_recovery(local, root_id, &candidate, managed_launch).await;
     attempt.armed = false;
     match result {
         Ok(()) => finish_restart_recovery(local, root_id, &candidate, "recovered", false),
@@ -2532,7 +2540,10 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
             root_id,
             &candidate,
             class,
-            matches!(class, "owner_changed" | "revoked"),
+            matches!(
+                class,
+                "owner_changed" | "revoked" | "managed_launch_changed"
+            ),
         ),
         Err((class, false)) => {
             let mut rt = runtime.lock().unwrap();
@@ -2547,6 +2558,7 @@ async fn attempt_restart_recovery(
     local: &crate::surface::Local<'_>,
     root_id: &str,
     candidate: &RestartRecovery,
+    managed_launch: bool,
 ) -> Result<(), (&'static str, bool)> {
     let runtime = for_db(local.db);
     let snap = {
@@ -2576,6 +2588,40 @@ async fn attempt_restart_recovery(
         )
         .map_err(|_| ("storage_unavailable", false))?
         .ok_or(("eligibility_changed", true))?;
+        let launch_nonce = if managed_launch {
+            let bytes = crate::process::environ(&config.proc_root, candidate.owner_pid)
+                .map_err(|_| ("managed_launch_unavailable", false))?;
+            let mut values = bytes
+                .split(|byte| *byte == 0)
+                .filter_map(|entry| entry.strip_prefix(b"XMSG_EXECUTOR_LAUNCH="));
+            let nonce = values
+                .next()
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .filter(|nonce| crate::client::valid_executor_launch_nonce(nonce))
+                .ok_or(("managed_launch_changed", true))?;
+            let matches: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM executor_launch_tags
+                 WHERE nonce=?1 AND address=?2 AND harness='codex' AND registration=?3)",
+                    rusqlite::params![nonce, root_id, format!("codex:{generation}")],
+                    |row| row.get(0),
+                )
+                .map_err(|_| ("storage_unavailable", false))?;
+            if !matches || values.next().is_some() {
+                return Err(("managed_launch_changed", true));
+            }
+            Some(nonce.to_owned())
+        } else {
+            None
+        };
+        if managed_launch
+            && crate::process::starttime(&config.proc_root, candidate.owner_pid)
+                .ok()
+                .as_deref()
+                != Some(&candidate.owner_starttime)
+        {
+            return Err(("owner_changed", true));
+        }
         let snap = rt
             .store
             .rebind_resumed_root(
@@ -2597,9 +2643,15 @@ async fn attempt_restart_recovery(
                 )
             })?;
         if snap.generation != generation
-            && !crate::storage::rebind_startup_codex_root(&conn, &snap, generation)
-                .map_err(|_| ("storage_unavailable", false))?
+            && !crate::storage::rebind_startup_codex_root_with_launch(
+                &conn,
+                &snap,
+                generation,
+                launch_nonce.as_deref(),
+            )
+            .map_err(|_| ("storage_unavailable", false))?
         {
+            rt.store.park_root_for_resume(root_id);
             return Err(("eligibility_changed", true));
         }
         if let Some(current) = rt.restart.get_mut(root_id) {

@@ -9481,6 +9481,90 @@ async fn codex_session_end_park_stays_parked_on_mcp_reconnect() {
 }
 
 #[tokio::test]
+async fn idle_managed_codex_recovers_after_restart_without_a_turn() {
+    let env = CodexTestEnv::new();
+    let mut cases = Vec::new();
+    for (index, case) in ["live", "wrong_nonce", "replacement", "ended", "revoked"]
+        .into_iter()
+        .enumerate()
+    {
+        let root = format!("019a0000-0000-7000-8000-000000000{:03}", 930 + index);
+        let pid = 7930 + index as u32;
+        let start = pid.to_string();
+        let nonce = format!("{pid:032x}");
+        env.write_fake_proc(pid, 1, &start, &env.codex_exe);
+        env.create_writer_lock(&env.codex_home, pid, &root, 3);
+        env.write_root_rollout(&env.codex_home, &root, "/workspace");
+        handle_codex_hook_frame(
+            &env.state,
+            &env.peer(pid),
+            "SessionStart",
+            None,
+            &json!({"session_id": root, "source": "startup"}),
+        )
+        .await
+        .unwrap();
+        let before = xmsg::codex::resolve_codex_root(&env.state.db, &root)
+            .unwrap()
+            .generation;
+        env.state.db.lock().unwrap().execute(
+            "INSERT INTO executor_launch_tags(nonce,address,harness,registration) VALUES (?1,?2,'codex',?3)",
+            rusqlite::params![nonce,root,format!("codex:{before}")],
+        ).unwrap();
+        let live_nonce = if case == "wrong_nonce" {
+            "b".repeat(32)
+        } else {
+            nonce.clone()
+        };
+        fs::write(
+            env.proc_root.join(pid.to_string()).join("environ"),
+            format!("XMSG_EXECUTOR_LAUNCH={live_nonce}\0"),
+        )
+        .unwrap();
+        if case == "replacement" {
+            env.write_fake_proc(pid, 1, "990000", &env.codex_exe);
+        } else if case == "ended" {
+            handle_codex_hook_frame(
+                &env.state,
+                &env.peer(pid),
+                "SessionEnd",
+                None,
+                &json!({"session_id":root, "reason":"exit"}),
+            )
+            .await
+            .unwrap();
+        } else if case == "revoked" {
+            xmsg::agent::apply_codex_revoke(&env.state, &root, true).unwrap();
+        }
+        cases.push((case, root, nonce, before));
+    }
+    restart_codex_fixture(&env);
+    assert!(xmsg::codex::awaiting_startup_recovery(&env.state.db).contains(&cases[0].1));
+    xmsg::codex::recover_restart_roots(&env.state).await;
+
+    for (case, root, nonce, before) in cases {
+        let live = xmsg::codex::resolve_codex_root(&env.state.db, &root);
+        if case == "live" {
+            let live = live.expect("idle managed root must recover without a prompt");
+            assert!(live.generation > before);
+            let tags: Vec<(String, String)> = {
+                let db = env.state.db.lock().unwrap();
+                let mut stmt = db
+                    .prepare("SELECT nonce,registration FROM executor_launch_tags WHERE address=?1")
+                    .unwrap();
+                stmt.query_map([&root], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap()
+            };
+            assert_eq!(tags, [(nonce, format!("codex:{}", live.generation))]);
+        } else {
+            assert!(live.is_none(), "{case} must not recover its managed root");
+        }
+    }
+}
+
+#[tokio::test]
 async fn codex_restart_continuity_same_owner_restart_rebind_keeps_tags() {
     let env = CodexTestEnv::new();
     let root = "019a0000-0000-7000-8000-000000000903";
