@@ -3701,6 +3701,7 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
+        resolver.options.operation_timeout = Duration::from_secs(5);
         resolver.next_check = Instant::now() - Duration::from_secs(1);
         session.harness_resolver = Some(resolver);
         session
@@ -3735,8 +3736,10 @@ mod tests {
         let backend_pid = session.backend.id();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_srv = std::sync::Arc::clone(&stop);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let srv = std::thread::spawn(move || {
             use std::io::{BufRead, BufReader, Write};
+            let _ = ready_tx.send(());
             while !stop_srv.load(std::sync::atomic::Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
@@ -3765,6 +3768,7 @@ mod tests {
                 }
             }
         });
+        ready_rx.recv().unwrap();
         session
             .refresh_harness_address(Instant::now() + Duration::from_secs(5))
             .unwrap();
@@ -3961,6 +3965,7 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
+        resolver.options.operation_timeout = Duration::from_secs(5);
         resolver.next_check = Instant::now() - Duration::from_secs(1);
         session.harness_resolver = Some(resolver);
         session
