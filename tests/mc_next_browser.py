@@ -2080,7 +2080,7 @@ def cell_transcript_tail_retry(run):
         }""")
         retry = pane.get_by_role("button", name="Try again")
         expect(retry).to_be_attached()
-        notice = page.locator(".mc-session-controls [data-source-transcript-status='older_page_failed']")
+        notice = page.locator("[data-source-transcript-status='older_page_failed']")
         expect(notice).to_contain_text("Transcript: older history unavailable")
         expect(rows).to_have_count(42)
         assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top") - old_top) <= 2
@@ -2132,6 +2132,31 @@ def cell_reply_page_overlap(run):
         context.close()
 
 
+def cell_source_reason_touch(run):
+    run.fx.harness_error = "forbidden"
+    run.fx.harness_tail = True
+    for width, height in ((390, 844), (1032, 1376)):
+        context = run.browser.new_context(viewport={"width": width, "height": height}, has_touch=True)
+        context, page = open_lead(run, context=context)
+        try:
+            notice = page.locator("[data-source-transcript-status='read_failed']")
+            expect(notice).to_contain_text(
+                "Harness transcript unavailable: this sign-in's grant does not allow this read.")
+            expect(notice).to_be_visible()
+            geometry = notice.evaluate("""el => {
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const box = el.getBoundingClientRect();
+                return [...range.getClientRects()].every(rect =>
+                    rect.left >= Math.max(0, box.left) - 1 && rect.right <= Math.min(innerWidth, box.right) + 1 &&
+                    rect.top >= -1 && rect.bottom <= innerHeight + 1);
+            }""")
+            assert geometry, f"Source reason clipped at {width}×{height}"
+            expect(page.locator(".mc-filters-toggle")).to_have_attribute("aria-expanded", "false")
+        finally:
+            context.close()
+
+
 def cell_both_source_status(run):
     run.fx.harness_tail = True
     ipad = {"width": 1032, "height": 1376}
@@ -2141,9 +2166,9 @@ def cell_both_source_status(run):
         try:
             expect(page.locator("[data-source-tab='both']")).to_have_attribute("aria-pressed", "true")
             expect(page.locator("[data-stream] [data-lane='xmsg']").first).to_be_attached()
-            notice = page.locator(".mc-session-controls [data-source-transcript-status]")
+            notice = page.locator("[data-source-transcript-status]")
             if error:
-                expect(notice).to_contain_text("Transcript: unavailable")
+                expect(notice).to_contain_text("Harness transcript unavailable")
             else:
                 expect(page.locator("[data-stream] [data-lane='harness']").first).to_be_attached()
                 expect(notice).to_have_count(0)
@@ -2166,7 +2191,7 @@ def cell_both_source_status(run):
     try:
         expect(page.locator("[data-stream] [data-lane='xmsg']").first).to_be_attached()
         expect(page.locator("[data-source-transcript-status='session_not_registered']")).to_contain_text(
-            "Transcript: unavailable — The session is not registered.")
+            "Transcript unavailable: The session is not registered.")
         assert len(frames_of(run.fx, "harness_transcript")) == before
     finally:
         run.fx.nodes = original_nodes
@@ -4810,6 +4835,7 @@ CELLS = {
     "transcript-tail-legacy": cell_transcript_tail_legacy,
     "transcript-tail-underfill": cell_transcript_tail_underfill,
     "both-source-status": cell_both_source_status,
+    "source-reason-touch": cell_source_reason_touch,
     "reply-page-overlap": cell_reply_page_overlap,
     "transcript-live": cell_transcript_live,
     "claude-live": cell_claude_live,

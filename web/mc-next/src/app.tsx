@@ -1459,47 +1459,6 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     state = <p class="mc-state" data-state="bodies-unavailable">Message text unavailable for all {rows.length} messages: {whys}. Check node capture settings or your sign-in's grant.</p>;
   }
 
-  const laneStatus = <>
-      <div role="status" aria-live="polite" data-timeline-coverage={provisional ? "provisional" : "ready"}>
-        {store.reconnecting ? "Reconnecting. Showing retained entries."
-          : provisional ? "Timeline incomplete. Available entries are provisional." : null}
-        {showXmsg && xmsgGaps ? <p>xmsg history has a gap on this node.</p> : null}
-        {xmsgUnresolved && client.historyError
-          ? <p>xmsg history unavailable. <button type="button" class="mc-btn" onClick={() => client.requestHistory(store.historyCursor)}>Retry xmsg history</button></p>
-          : null}
-      </div>
-      {showXmsg ? state : null}
-      {showXmsg && history.length ? <p class="mc-muted" data-section="history">
-        Address history · read-only. These messages have no verified conversation generation.
-      </p> : null}
-      {showHarness ? (
-        <div class="mc-tx-status" data-transcript-label>
-          {typeof target === "string" ? <p data-transcript-state="none">{HARNESS_TARGET_REASONS[target]}</p>
-            : target.live ? <span data-live-transcript-state={live?.state ?? "opening"}>
-                {live?.state === "gap" || live?.state === "error" ? <>
-                  {live.state === "gap" ? "Harness transcript gap." : `Harness transcript unavailable: ${plainWhy(`transcript:${live.error}`)}.`}
-                  {" "}<button type="button" class="mc-btn" onClick={restartHarness}>Load latest transcript</button>
-                </> : live?.state === "live" ? "Harness transcript live"
-                  : live?.state === "reconnecting" ? "Live stream disconnected; reconnecting automatically…"
-                  : "Loading the live transcript…"}
-              </span>
-            : <span data-transcript-state={mine?.error ? "error" : mine?.page ? "ready" : "loading"}>
-                {mine?.error && !mine.page ? <>
-                  {mine.error === "stale_cursor" ? "The transcript changed since its last page."
-                    : `Harness transcript unavailable: ${plainWhy(`transcript:${mine.error}`)}.`}
-                  {" "}<button type="button" class="mc-btn" onClick={restartHarness}>
-                    {mine.error === "stale_cursor" ? "Start over" : "Try again"}
-                  </button>
-                </> : mine?.page ? "Harness transcript · read-only" : "Loading the harness transcript…"}
-              </span>}
-          {mine?.error && mine.page ? <span> Earlier transcript could not be loaded.</span> : null}
-          {mine?.page?.earlier_window_omitted ? <span> Earlier transcript omitted.</span> : null}
-          {mine?.page && !mine.page.newest_first ? <span> This node pages oldest-first. Opening at the newest transcript entry needs an updated node.</span> : null}
-        </div>
-      ) : null}
-    {earlierControl}
-  </>;
-
   let transcriptSource: { code: string; label: string } | undefined;
   if (filter !== "xmsg") {
     if (!showHarness) transcriptSource = { code: "filtered", label: "filtered out" };
@@ -1523,6 +1482,54 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     : !store.historyLoaded || (rows.length === 0 && store.historyLoading) ? "loading"
       : rows.length === 0 && store.historyCursor ? "older history available"
       : rows.length === 0 ? "no entries in this window" : null;
+
+  const sourceFailure = !!transcriptSource && ((typeof target === "string" && transcriptSource.code === target)
+    || ["read_failed", "older_page_failed", "gap"].includes(transcriptSource.code));
+  const pinTranscriptNotice = sourceFailure && transcriptSource?.code !== "older_page_failed";
+  const transcriptNotice = showHarness ? (
+        <div class="mc-tx-status" data-transcript-label
+          role={pinTranscriptNotice ? "status" : undefined} data-pinned-transcript-notice={pinTranscriptNotice ? "" : undefined}
+          data-source-transcript-status={pinTranscriptNotice ? transcriptSource?.code : undefined}>
+          {typeof target === "string" ? <p data-transcript-state="none">Transcript unavailable: {HARNESS_TARGET_REASONS[target]}</p>
+            : target.live ? <span data-live-transcript-state={live?.state ?? "opening"}>
+                {live?.state === "gap" || live?.state === "error" ? <>
+                  {live.state === "gap" ? "Harness transcript gap." : `Harness transcript unavailable: ${plainWhy(`transcript:${live.error}`)}.`}
+                  {" "}<button type="button" class="mc-btn" onClick={restartHarness}>Load latest transcript</button>
+                </> : live?.state === "live" ? "Harness transcript live"
+                  : live?.state === "reconnecting" ? "Live stream disconnected; reconnecting automatically…"
+                  : "Loading the live transcript…"}
+              </span>
+            : <span data-transcript-state={mine?.error ? "error" : mine?.page ? "ready" : "loading"}>
+                {mine?.error && !mine.page ? <>
+                  {mine.error === "stale_cursor" ? "The transcript changed since its last page."
+                    : `Harness transcript unavailable: ${plainWhy(`transcript:${mine.error}`)}.`}
+                  {" "}<button type="button" class="mc-btn" onClick={restartHarness}>
+                    {mine.error === "stale_cursor" ? "Start over" : "Try again"}
+                  </button>
+                </> : mine?.page ? "Harness transcript · read-only" : "Loading the harness transcript…"}
+              </span>}
+          {mine?.error && mine.page ? <span> Earlier transcript could not be loaded.</span> : null}
+          {mine?.page?.earlier_window_omitted ? <span> Earlier transcript omitted.</span> : null}
+          {mine?.page && !mine.page.newest_first ? <span> This node pages oldest-first. Opening at the newest transcript entry needs an updated node.</span> : null}
+        </div>
+      ) : null;
+
+  const laneStatus = <>
+      <div role="status" aria-live="polite" data-timeline-coverage={provisional ? "provisional" : "ready"}>
+        {store.reconnecting ? "Reconnecting. Showing retained entries."
+          : provisional ? "Timeline incomplete. Available entries are provisional." : null}
+        {showXmsg && xmsgGaps ? <p>xmsg history has a gap on this node.</p> : null}
+        {xmsgUnresolved && client.historyError
+          ? <p>xmsg history unavailable. <button type="button" class="mc-btn" onClick={() => client.requestHistory(store.historyCursor)}>Retry xmsg history</button></p>
+          : null}
+      </div>
+      {showXmsg ? state : null}
+      {showXmsg && history.length ? <p class="mc-muted" data-section="history">
+        Address history · read-only. These messages have no verified conversation generation.
+      </p> : null}
+    {!pinTranscriptNotice ? transcriptNotice : null}
+    {earlierControl}
+  </>;
 
   const sources = (
         <div class="mc-sources" role="group" aria-label="Visible sources">
@@ -1613,7 +1620,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
               onClick={() => onToggleFilter(contextual.key)}>{contextual.label}</button> : null}
             {showHarness ? rawTraceControl : null}
           </div>
-          {transcriptSource ? <span class="mc-muted mc-source-status" role="status"
+          {transcriptSource && !sourceFailure ? <span class="mc-muted mc-source-status" role="status"
             title={`Transcript: ${transcriptSource.label}`} data-source-transcript-status={transcriptSource.code}>
             Transcript: {transcriptSource.label}
           </span> : null}
@@ -1628,7 +1635,12 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           {store.historyJumpFailed ? "Could not load the latest page. " : null}
           <button type="button" class="mc-btn" disabled={!wsOpen || store.historyLoading}
             onClick={() => client.jumpToLatestHistory()}>{store.historyJumpFailed ? "Retry jump to latest" : "Jump to latest"}</button></p> : null}
-        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${detailsOpen}/${JSON.stringify(filters)}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${store.historyCursor}`}
+        {pinTranscriptNotice ? transcriptNotice : null}
+        {transcriptSource?.code === "older_page_failed" ? <div class="mc-tx-status" role="status"
+          data-pinned-transcript-notice data-source-transcript-status={transcriptSource.code}>
+          Transcript: {transcriptSource.label}.
+        </div> : null}
+        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${store.historyCursor}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus}
           after={<RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />}
