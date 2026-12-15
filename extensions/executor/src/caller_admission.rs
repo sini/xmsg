@@ -252,7 +252,7 @@ impl CallerAuthority {
                         id
                     ],
                 )
-                .map_err(storage)?;
+                .map_err(crate::journal::metadata_error)?;
             if changed != 1 {
                 return Err(ErrorCode::CallerReferenceUnavailable);
             }
@@ -344,7 +344,7 @@ fn admission_receipt(
     db: &rusqlite::Connection,
     id: i64,
 ) -> Result<(String, serde_json::Value, String), ErrorCode> {
-    let (principal,payload,receipt):(String,String,String)=db.query_row("SELECT a.principal,a.payload,c.receipt FROM admissions a JOIN caller_receipts c ON c.admission_id=a.id WHERE a.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(storage)?.ok_or(ErrorCode::CallerReferenceUnavailable)?;
+    let (principal,payload,receipt):(String,String,String)=db.query_row("SELECT a.principal,a.payload,c.receipt FROM admissions a JOIN caller_receipts c ON c.admission_id=a.id WHERE a.id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(crate::journal::metadata_error)?.ok_or(ErrorCode::CallerReferenceUnavailable)?;
     let receipt: serde_json::Value =
         serde_json::from_str(&receipt).map_err(|_| ErrorCode::CallerQualificationUnavailable)?;
     let request: crate::protocol::ControlRequest =

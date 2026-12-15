@@ -196,7 +196,7 @@ pub(crate) fn verify_handoff_tx2(
         "INSERT INTO requests VALUES(?1,?2,?3,?4,?5)",
         params![principal.id(), request.request_id, input, fp, reply_json],
     )
-    .map_err(storage)?;
+    .map_err(metadata_error)?;
     audit(
         &tx,
         principal.id(),
@@ -218,7 +218,7 @@ fn handoff_key_exists(
         params![handoff_id, phase_str(phase)],
         |r| r.get(0),
     )
-    .map_err(storage)
+    .map_err(metadata_error)
 }
 
 fn resolved_team(tx: &Transaction<'_>, session_id: &str) -> Result<String, ErrorCode> {
@@ -228,7 +228,7 @@ fn resolved_team(tx: &Transaction<'_>, session_id: &str) -> Result<String, Error
         |r| r.get(0),
     )
     .optional()
-    .map_err(storage)?
+    .map_err(metadata_error)?
     .ok_or(ErrorCode::UnknownTarget)
 }
 
@@ -329,12 +329,12 @@ fn in_execution_lineage(
 ) -> Result<bool, ErrorCode> {
     let mut stmt = tx
         .prepare("SELECT address FROM bus_addresses WHERE session_id=?1")
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     let addresses: Vec<String> = stmt
         .query_map([&exec.session_id], |r| r.get(0))
-        .map_err(storage)?
+        .map_err(metadata_error)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     if addresses
         .iter()
         .any(|addr| principal == addr || principal.starts_with(&format!("{addr}/")))
@@ -345,12 +345,12 @@ fn in_execution_lineage(
     let gen_i64 = integer(exec.generation)?;
     let mut exec_stmt = tx
         .prepare("SELECT diagnostic_pid FROM executions WHERE session_id=?1 AND generation=?2 AND diagnostic_pid IS NOT NULL")
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     let exec_pids: Vec<i64> = exec_stmt
         .query_map(params![exec.session_id, gen_i64], |r| r.get(0))
-        .map_err(storage)?
+        .map_err(metadata_error)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     if exec_pids.is_empty() {
         return Ok(false);
     }
@@ -407,7 +407,7 @@ fn load_exec_identity(tx: &Transaction<'_>, exec: &ExecRef) -> Result<ExecIdenti
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     let Some((pid, start, boot)) = row else {
         return Ok(ExecIdentityRow::default());
     };
@@ -463,7 +463,7 @@ pub(crate) fn verify_successor_harness_address(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     let Some((state, address, pid, start, boot)) = row else {
         return Ok(None);
     };
@@ -558,7 +558,7 @@ fn evaluate_checks(
             |r| r.get(0),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     let succ_state: Option<String> = tx
         .query_row(
             "SELECT state FROM executions WHERE session_id=?1 AND generation=?2",
@@ -569,7 +569,7 @@ fn evaluate_checks(
             |r| r.get(0),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     let (Some(pred_state), Some(_succ_state)) = (pred_state, succ_state) else {
         return Ok(fail_receipt(receipt, "binding_missing_execution"));
     };
@@ -652,7 +652,7 @@ fn evaluate_checks(
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
             receipt.close_kind = Some(match close_fallback {
                 Some(0) => "graceful".to_owned(),
                 Some(_) => "fallback".to_owned(),

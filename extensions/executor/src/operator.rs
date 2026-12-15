@@ -794,7 +794,7 @@ fn mark_replacement_terminal(
             "UPDATE replacements SET state=?1 WHERE admission_id=?2 AND state IN('admitted','stopped')",
             rusqlite::params![state, admission_id],
         )
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     Ok(())
 }
 
@@ -844,7 +844,7 @@ fn replace_once_inner(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()
-            .map_err(|_| ErrorCode::Storage)?
+            .map_err(crate::journal::metadata_error)?
     };
     let Some((session_id, from_gen_i64, admission_id, reason_raw, note, initial_state)) = selected
     else {
@@ -864,7 +864,7 @@ fn replace_once_inner(
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let session_state: String = journal
             .db
             .query_row(
@@ -872,7 +872,7 @@ fn replace_once_inner(
                 [&session_id],
                 |r| r.get(0),
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         match exec_state.as_deref() {
             Some("stopped" | "ended") => true,
             None => matches!(session_state.as_str(), "ended" | "stopped" | "failed"),
@@ -907,19 +907,19 @@ fn replace_once_inner(
         let tx = journal
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let changed = tx
             .execute(
                 "UPDATE replacements SET state='stopped' WHERE admission_id=?1 AND state IN('admitted','stopped')",
                 [admission_id],
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if changed != 1 {
             return Ok(());
         }
         let _ = initial_state;
         crate::approval::disable_pending_for_execution(&tx, &session_id, from_gen)?;
-        tx.commit().map_err(|_| ErrorCode::Storage)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
     }
     #[cfg(test)]
     if stop_after_fence_commit {
@@ -937,7 +937,7 @@ fn replace_once_inner(
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let ws_fallback: Option<String> = if ws_raw.as_ref().and_then(|w| w.as_ref()).is_none()
             && from_gen > 1
         {
@@ -949,7 +949,7 @@ fn replace_once_inner(
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(|_| ErrorCode::Storage)?
+                .map_err(crate::journal::metadata_error)?
                 .flatten()
         } else {
             None
@@ -961,7 +961,7 @@ fn replace_once_inner(
                 [&session_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         (ws_raw.flatten().or(ws_fallback), payload, resolved)
     };
 
@@ -1003,7 +1003,7 @@ fn replace_once_inner(
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(|_| ErrorCode::Storage)?;
+                .map_err(crate::journal::metadata_error)?;
             prev.flatten()
                 .map(|r| serde_json::from_str::<crate::protocol::ReplacementRecord>(&r))
                 .transpose()
@@ -1034,7 +1034,7 @@ fn replace_once_inner(
                             rusqlite::params![session_id, from_gen_i64],
                             |r| r.get(0),
                         )
-                        .map_err(|_| ErrorCode::Storage)?
+                        .map_err(crate::journal::metadata_error)?
                 } else {
                     false
                 };
@@ -1088,7 +1088,7 @@ fn replace_once_inner(
     let tx = journal
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let cfg = crate::journal::config(&tx)?;
     let to_gen = from_gen + 1;
     let to_gen_i64 = i64::try_from(to_gen).map_err(|_| ErrorCode::Storage)?;
@@ -1132,14 +1132,14 @@ fn replace_once_inner(
             "UPDATE sessions SET generation=?1,state='admitted',active_turn=NULL WHERE id=?2 AND generation=?3",
             rusqlite::params![to_gen_i64, session_id, from_gen_i64],
         )
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     if bumped != 1 {
         return Err(ErrorCode::StaleGeneration.into());
     }
     let delegations: Vec<(String, String, String, String, i64, i64)> = {
         let mut q = tx
             .prepare("SELECT principal,verb,team_id,profile_id,policy_revision,dispatch_admission FROM session_delegations WHERE session_id=?1 AND generation=?2")
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let rows = q
             .query_map(rusqlite::params![session_id, from_gen_i64], |r| {
                 Ok((
@@ -1151,7 +1151,7 @@ fn replace_once_inner(
                     r.get(5)?,
                 ))
             })
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         rows.collect::<Result<_, _>>()
             .map_err(|_| ErrorCode::Storage)?
     };
@@ -1191,13 +1191,13 @@ fn replace_once_inner(
         "UPDATE admissions SET resolved=?1 WHERE id=?2",
         rusqlite::params![next_resolved_json, admission_id],
     )
-    .map_err(|_| ErrorCode::Storage)?;
+    .map_err(crate::journal::metadata_error)?;
     let rec_changed = tx
         .execute(
             "UPDATE replacements SET state='recorded',record=?1,next_workspace=?2 WHERE admission_id=?3 AND state='stopped'",
             rusqlite::params![record_json, next_ws_json, admission_id],
         )
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     if rec_changed != 1 {
         return Ok(());
     }
@@ -1205,8 +1205,8 @@ fn replace_once_inner(
         "UPDATE interrupts SET state='replaced',updated_at=?1 WHERE session_id=?2 AND generation=?3 AND state NOT IN('turn_finished','replaced')",
         rusqlite::params![now, session_id, from_gen_i64],
     )
-    .map_err(|_| ErrorCode::Storage)?;
-    tx.commit().map_err(|_| ErrorCode::Storage)?;
+    .map_err(crate::journal::metadata_error)?;
+    tx.commit().map_err(crate::journal::metadata_error)?;
     Ok(())
 }
 

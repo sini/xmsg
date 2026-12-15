@@ -89,7 +89,7 @@ pub(crate) struct NativeSubmission {
 pub(crate) fn initialize(db: &Connection) -> Result<(), ErrorCode> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS native_bindings(session_id TEXT NOT NULL,generation INTEGER NOT NULL,binding TEXT NOT NULL,turn_sequence INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(session_id,generation));
       CREATE TABLE IF NOT EXISTS native_operations(admission_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,enqueued_sequence INTEGER NOT NULL,state TEXT NOT NULL,command TEXT,rpc_id TEXT);
-      CREATE TABLE IF NOT EXISTS interrupts(session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,state TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));").map_err(storage)
+      CREATE TABLE IF NOT EXISTS interrupts(session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,state TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(session_id,generation));").map_err(crate::journal::metadata_error)
 }
 
 fn storage(_: impl std::fmt::Display) -> ErrorCode {
@@ -111,7 +111,7 @@ pub(crate) fn binding(
             |r| r.get(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .ok_or(ErrorCode::UnknownTarget)?;
     serde_json::from_str(&raw).map_err(storage)
 }
@@ -227,7 +227,7 @@ impl Journal {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?
+            .map_err(crate::journal::metadata_error)?
             .ok_or(ErrorCode::StaleGeneration)?;
         let mut selected = journal::resolved_for_target(
             &tx,
@@ -281,14 +281,14 @@ impl Journal {
                 .prepare(&format!(
                     "SELECT cursor,json_extract(event,'$.native_event') FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW} ORDER BY cursor DESC"
                 ))
-                .map_err(storage)?;
+                .map_err(crate::journal::metadata_error)?;
             let mut rows = stored
                 .query(params![native.identity.session_id, generation])
-                .map_err(storage)?;
+                .map_err(crate::journal::metadata_error)?;
             let mut is_latest = true;
-            while let Some(row) = rows.next().map_err(storage)? {
-                let row_cursor: i64 = row.get(0).map_err(storage)?;
-                let raw: String = row.get(1).map_err(storage)?;
+            while let Some(row) = rows.next().map_err(crate::journal::metadata_error)? {
+                let row_cursor: i64 = row.get(0).map_err(crate::journal::metadata_error)?;
+                let raw: String = row.get(1).map_err(crate::journal::metadata_error)?;
                 if let Ok(existing) = serde_json::from_str::<serde_json::Value>(&raw) {
                     if command_inventory_hash(&existing)? == incoming {
                         if is_latest {
@@ -306,7 +306,7 @@ impl Journal {
         let size = i64::try_from(encoded.len()).map_err(storage)?;
         if inventory && size > MAX_COMMAND_INVENTORY_BYTES {
             // A list that alone exceeds its bound is not stored; the last valid list stays.
-            tx.execute("INSERT INTO command_inventory_omissions VALUES(?1,?2,1,?3,?4) ON CONFLICT(session_id,generation) DO UPDATE SET count=count+1,bytes=excluded.bytes,last_at=excluded.last_at",params![native.identity.session_id,generation,size,at]).map_err(storage)?;
+            tx.execute("INSERT INTO command_inventory_omissions VALUES(?1,?2,1,?3,?4) ON CONFLICT(session_id,generation) DO UPDATE SET count=count+1,bytes=excluded.bytes,last_at=excluded.last_at",params![native.identity.session_id,generation,size,at]).map_err(crate::journal::metadata_error)?;
             tx.commit().map_err(journal::metadata_error)?;
             return Ok(None);
         }
@@ -315,9 +315,9 @@ impl Journal {
                 "DELETE FROM execution_events WHERE session_id=?1 AND generation=?2 AND cursor=?3",
                 params![native.identity.session_id, generation, old_cursor],
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         }
-        let bytes:i64=tx.query_row(&format!("SELECT COALESCE(SUM(length(CAST(event AS BLOB))),0) FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}=?3"),params![native.identity.session_id,generation,inventory],|r|r.get(0)).map_err(storage)?;
+        let bytes:i64=tx.query_row(&format!("SELECT COALESCE(SUM(length(CAST(event AS BLOB))),0) FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}=?3"),params![native.identity.session_id,generation,inventory],|r|r.get(0)).map_err(crate::journal::metadata_error)?;
         let limit = if inventory {
             MAX_COMMAND_INVENTORY_BYTES
         } else {
@@ -327,19 +327,19 @@ impl Journal {
             if !inventory {
                 return Err(ErrorCode::ResourceLimit);
             }
-            tx.execute(&format!("DELETE FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}"),params![native.identity.session_id,generation]).map_err(storage)?;
+            tx.execute(&format!("DELETE FROM execution_events WHERE session_id=?1 AND generation=?2 AND {COMMAND_INVENTORY_ROW}"),params![native.identity.session_id,generation]).map_err(crate::journal::metadata_error)?;
         }
-        let cursor:i64=tx.query_row("SELECT MAX(e.cursor,COALESCE((SELECT MAX(v.cursor) FROM execution_events v WHERE v.session_id=e.session_id AND v.generation=e.generation),0))+1 FROM executions e WHERE e.session_id=?1 AND e.generation=?2",params![native.identity.session_id,generation],|r|r.get(0)).map_err(storage)?;
+        let cursor:i64=tx.query_row("SELECT MAX(e.cursor,COALESCE((SELECT MAX(v.cursor) FROM execution_events v WHERE v.session_id=e.session_id AND v.generation=e.generation),0))+1 FROM executions e WHERE e.session_id=?1 AND e.generation=?2",params![native.identity.session_id,generation],|r|r.get(0)).map_err(crate::journal::metadata_error)?;
         tx.execute(
             "INSERT INTO execution_events VALUES(?1,?2,?3,?4)",
             params![native.identity.session_id, generation, cursor, encoded],
         )
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
         tx.execute(
             "UPDATE executions SET cursor=?1 WHERE session_id=?2 AND generation=?3",
             params![cursor, native.identity.session_id, generation],
         )
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
         match event {
             crate::acp::Event::PromptFinished {
                 turn_id,
@@ -351,14 +351,14 @@ impl Journal {
                 }
                 let key = serde_json::to_string(rpc.ok_or(ErrorCode::PendingMismatch)?)
                     .map_err(storage)?;
-                let changed=tx.execute("UPDATE native_operations SET state=?1 WHERE session_id=?2 AND generation=?3 AND transport_epoch=?4 AND rpc_id=?5 AND state='submitted' AND json_extract(command,'$.command')='prompt' AND json_extract(command,'$.turn_id')=?6",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,native.transport_epoch,key,turn_id]).map_err(storage)?;
-                let content_changed=tx.execute("UPDATE native_content SET state=?1 WHERE session_id=?2 AND generation=?3 AND transport_epoch=?4 AND rpc_id=?5 AND state='submitted' AND json_extract(command,'$.turn_id')=?6",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,native.transport_epoch,key,turn_id]).map_err(storage)?;
+                let changed=tx.execute("UPDATE native_operations SET state=?1 WHERE session_id=?2 AND generation=?3 AND transport_epoch=?4 AND rpc_id=?5 AND state='submitted' AND json_extract(command,'$.command')='prompt' AND json_extract(command,'$.turn_id')=?6",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,native.transport_epoch,key,turn_id]).map_err(crate::journal::metadata_error)?;
+                let content_changed=tx.execute("UPDATE native_content SET state=?1 WHERE session_id=?2 AND generation=?3 AND transport_epoch=?4 AND rpc_id=?5 AND state='submitted' AND json_extract(command,'$.turn_id')=?6",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,native.transport_epoch,key,turn_id]).map_err(crate::journal::metadata_error)?;
                 if changed + content_changed != 1 {
                     return Err(ErrorCode::PendingMismatch);
                 }
-                tx.execute("UPDATE approvals SET consumed=1 WHERE session_id=?1 AND generation=?2 AND turn_id=?3",params![native.identity.session_id,generation,turn_id]).map_err(storage)?;
-                tx.execute("UPDATE native_pending SET state=?1 WHERE session_id=?2 AND generation=?3 AND turn_id=?4 AND state IN('pending','decision_recorded')",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,turn_id]).map_err(storage)?;
-                tx.execute("UPDATE native_choices SET state=?1 WHERE session_id=?2 AND generation=?3 AND turn_id=?4 AND state IN('pending','decision_recorded')",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,turn_id]).map_err(storage)?;
+                tx.execute("UPDATE approvals SET consumed=1 WHERE session_id=?1 AND generation=?2 AND turn_id=?3",params![native.identity.session_id,generation,turn_id]).map_err(crate::journal::metadata_error)?;
+                tx.execute("UPDATE native_pending SET state=?1 WHERE session_id=?2 AND generation=?3 AND turn_id=?4 AND state IN('pending','decision_recorded')",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,turn_id]).map_err(crate::journal::metadata_error)?;
+                tx.execute("UPDATE native_choices SET state=?1 WHERE session_id=?2 AND generation=?3 AND turn_id=?4 AND state IN('pending','decision_recorded')",params![if qualified && !quiescence_unproven {"turn_ended"} else {"unknown"},native.identity.session_id,generation,turn_id]).map_err(crate::journal::metadata_error)?;
                 let interrupt = if stop_reason == "cancelled" {
                     "protocol_cancelled"
                 } else if qualified && !quiescence_unproven {
@@ -385,7 +385,7 @@ impl Journal {
                             at,
                         )?;
                     }
-                    tx.execute("UPDATE sessions SET active_turn=NULL,state='background' WHERE id=?1 AND generation=?2 AND active_turn=?3",params![native.identity.session_id,generation,turn_id]).map_err(storage)?;
+                    tx.execute("UPDATE sessions SET active_turn=NULL,state='background' WHERE id=?1 AND generation=?2 AND active_turn=?3",params![native.identity.session_id,generation,turn_id]).map_err(crate::journal::metadata_error)?;
                 } else {
                     mark_unknown(&tx, native)?;
                 }
@@ -407,7 +407,7 @@ impl Journal {
                 } else {
                     "unknown"
                 };
-                let changed=tx.execute("UPDATE native_operations SET state=?1 WHERE session_id=?2 AND generation=?3 AND transport_epoch=?4 AND rpc_id=?5 AND state='submitted' AND json_extract(command,'$.command')='steer'",params![state,native.identity.session_id,generation,native.transport_epoch,key]).map_err(storage)?;
+                let changed=tx.execute("UPDATE native_operations SET state=?1 WHERE session_id=?2 AND generation=?3 AND transport_epoch=?4 AND rpc_id=?5 AND state='submitted' AND json_extract(command,'$.command')='steer'",params![state,native.identity.session_id,generation,native.transport_epoch,key]).map_err(crate::journal::metadata_error)?;
                 if changed != 1 {
                     return Err(ErrorCode::PendingMismatch);
                 }
@@ -452,7 +452,7 @@ impl Journal {
                 integer(native.identity.generation)?
             ],
         )
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
         tx.execute("UPDATE executions SET state='unknown' WHERE session_id=?1 AND generation=?2 AND identity=?3 AND state!='stopped'",params![native.identity.session_id,integer(native.identity.generation)?,serde_json::to_string(&native.identity).map_err(storage)?]).map_err(storage)?;
         tx.execute("UPDATE native_operations SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('submitting','submitted')",params![native.identity.session_id,integer(native.identity.generation)?,native.transport_epoch]).map_err(storage)?;
         tx.execute("UPDATE native_content SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('submitting','submitted')",params![native.identity.session_id,integer(native.identity.generation)?,native.transport_epoch]).map_err(storage)?;
@@ -466,7 +466,7 @@ impl Journal {
             "transport_lost",
             crate::runtime_process::unix_now()?,
         )?;
-        tx.commit().map_err(storage)
+        tx.commit().map_err(crate::journal::metadata_error)
     }
 
     pub(crate) fn submit_native(
@@ -484,10 +484,10 @@ impl Journal {
         let frames = match driver.begin_frames(submission.command.clone()) {
             Ok(frames) => frames,
             Err(_) => {
-                self.db.execute("UPDATE native_operations SET state='not_supported' WHERE admission_id=?1 AND state='submitting'",[id]).map_err(storage)?;
+                self.db.execute("UPDATE native_operations SET state='not_supported' WHERE admission_id=?1 AND state='submitting'",[id]).map_err(crate::journal::metadata_error)?;
                 if let Command::Prompt { turn_id, .. } = &submission.command {
                     if driver.active_turn_id() != Some(turn_id.as_str()) {
-                        self.db.execute("UPDATE sessions SET active_turn=NULL WHERE id=?1 AND generation=?2 AND active_turn=?3",params![submission.binding.identity.session_id,integer(submission.binding.identity.generation)?,turn_id]).map_err(storage)?;
+                        self.db.execute("UPDATE sessions SET active_turn=NULL WHERE id=?1 AND generation=?2 AND active_turn=?3",params![submission.binding.identity.session_id,integer(submission.binding.identity.generation)?,turn_id]).map_err(crate::journal::metadata_error)?;
                     }
                 }
                 return Err(ErrorCode::NotSupported);
@@ -648,7 +648,7 @@ impl Journal {
                     params![session, integer(generation)?],
                     |r| r.get(0),
                 )
-                .map_err(storage)?;
+                .map_err(crate::journal::metadata_error)?;
             if !current {
                 return Err(ErrorCode::StaleGeneration);
             }
@@ -679,7 +679,7 @@ impl Journal {
                 params![session, integer(generation)?],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if original != admission_id {
             policy
                 .callers
@@ -754,7 +754,7 @@ impl Journal {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let raw = serde_json::to_string(native).map_err(storage)?;
         if prior.as_ref().is_some_and(|p| p != &raw) {
             return Err(ErrorCode::RequestConflict);
@@ -767,8 +767,8 @@ impl Journal {
                 raw
             ],
         )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)
+        .map_err(crate::journal::metadata_error)?;
+        tx.commit().map_err(crate::journal::metadata_error)
     }
 
     pub(crate) fn queue_native(
@@ -813,7 +813,7 @@ impl Journal {
                 [id],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if existing {
             return Ok(());
         }
@@ -835,7 +835,7 @@ impl Journal {
                 params![session, integer(generation)?],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         tx.execute(
             "INSERT INTO native_operations VALUES(?1,?2,?3,?4,?5,'queued',NULL,NULL)",
             params![
@@ -846,8 +846,8 @@ impl Journal {
                 sequence
             ],
         )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)
+        .map_err(crate::journal::metadata_error)?;
+        tx.commit().map_err(crate::journal::metadata_error)
     }
 
     pub(crate) fn reserve_native(
@@ -915,14 +915,14 @@ impl Journal {
                 params![session, integer(generation)?],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let state: String = tx
             .query_row(
                 "SELECT state FROM sessions WHERE id=?1 AND generation=?2",
                 params![session, integer(generation)?],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if state == "cancelling" && !matches!(request.action, Action::Interrupt(_)) {
             return Err(ErrorCode::StaleTurn);
         }
@@ -958,7 +958,7 @@ impl Journal {
                         [id],
                         |r| r.get(0),
                     )
-                    .map_err(storage)?;
+                    .map_err(crate::journal::metadata_error)?;
                 let record: crate::protocol::ReplacementRecord =
                     serde_json::from_str(&raw).map_err(storage)?;
                 Command::Prompt {
@@ -1043,10 +1043,10 @@ impl Journal {
                 "UPDATE sessions SET active_turn=?1,state='working' WHERE id=?2 AND generation=?3",
                 params![turn_id, session, integer(generation)?],
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         }
         tx.execute("UPDATE native_operations SET state='submitting',command=?1 WHERE admission_id=?2 AND state='queued'",params![serde_json::to_string(&command).map_err(storage)?,id]).map_err(storage)?;
-        tx.commit().map_err(storage)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
         Ok(Some(NativeSubmission {
             admission_id: id,
             binding: native,
@@ -1097,7 +1097,7 @@ pub(crate) fn reserve_prompt_turn(
         tx.execute(
             "UPDATE native_bindings SET turn_sequence=turn_sequence+1 WHERE session_id=?1 AND generation=?2",
             params![native.identity.session_id, integer(native.identity.generation)?],
-        ).map_err(storage)?;
+        ).map_err(crate::journal::metadata_error)?;
     }
     Ok(Some(used + i64::from(reserve)))
 }
@@ -1111,7 +1111,7 @@ pub(crate) fn turn_budget_fenced(
          UNION ALL SELECT 1 FROM native_content WHERE session_id=?1 AND generation=?2 AND state='turn_budget_refused')",
         params![native.identity.session_id, integer(native.identity.generation)?],
         |row| row.get(0),
-    ).map_err(storage)
+    ).map_err(crate::journal::metadata_error)
 }
 
 pub(crate) fn check_owned_prompt_write(
@@ -1125,7 +1125,7 @@ pub(crate) fn check_owned_prompt_write(
         params![native.identity.session_id, integer(native.identity.generation)?,
             serde_json::to_string(&native.identity).map_err(storage)?],
         |row| row.get(0),
-    ).map_err(storage)?;
+    ).map_err(crate::journal::metadata_error)?;
     if !running || turn_budget_fenced(db, native)? {
         return Err(ErrorCode::StaleTurn);
     }
@@ -1159,20 +1159,20 @@ impl Journal {
             PromptOrigin::Lifecycle(id) => (tx.execute(
                 "UPDATE native_operations SET state='turn_budget_refused',command=?1 WHERE admission_id=?2 AND state='queued'",
                 params![evidence,id],
-            ).map_err(storage)?, id),
+            ).map_err(crate::journal::metadata_error)?, id),
             PromptOrigin::Content { message_id, admission_id } => (tx.execute(
                 "INSERT OR IGNORE INTO native_content VALUES(?1,?2,?3,?4,?5,'turn_budget_refused',?6,NULL)",
                 params![message_id,native.identity.session_id,generation,native.transport_epoch,admission_id,evidence],
-            ).map_err(storage)?, admission_id),
+            ).map_err(crate::journal::metadata_error)?, admission_id),
         };
         if changed != 1 {
             return Err(ErrorCode::RequestConflict);
         }
         tx.execute("UPDATE sessions SET state='cancelling' WHERE id=?1 AND generation=?2 AND state NOT IN('unknown','ended','failed')",
-            params![native.identity.session_id,generation]).map_err(storage)?;
+            params![native.identity.session_id,generation]).map_err(crate::journal::metadata_error)?;
         tx.execute("INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1",
-            params![admission_id,evidence,now]).map_err(storage)?;
-        tx.commit().map_err(storage)?;
+            params![admission_id,evidence,now]).map_err(crate::journal::metadata_error)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
         Err(ErrorCode::ResourceLimit)
     }
 
@@ -1260,13 +1260,13 @@ fn mark_unknown(tx: &rusqlite::Transaction<'_>, native: &NativeBinding) -> Resul
         "UPDATE sessions SET state='unknown' WHERE id=?1 AND generation=?2",
         params![native.identity.session_id, generation],
     )
-    .map_err(storage)?;
-    tx.execute("UPDATE executions SET state='unknown' WHERE session_id=?1 AND generation=?2 AND state!='stopped'",params![native.identity.session_id,generation]).map_err(storage)?;
-    tx.execute("UPDATE native_operations SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('submitting','submitted')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(storage)?;
-    tx.execute("UPDATE native_content SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('submitting','submitted')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(storage)?;
-    tx.execute("UPDATE approvals SET consumed=1 WHERE id IN(SELECT approval_id FROM native_pending WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded'))",params![native.identity.session_id,generation,native.transport_epoch]).map_err(storage)?;
-    tx.execute("UPDATE native_pending SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(storage)?;
-    tx.execute("UPDATE native_choices SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded','response_submitting')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(storage)?;
+    .map_err(crate::journal::metadata_error)?;
+    tx.execute("UPDATE executions SET state='unknown' WHERE session_id=?1 AND generation=?2 AND state!='stopped'",params![native.identity.session_id,generation]).map_err(crate::journal::metadata_error)?;
+    tx.execute("UPDATE native_operations SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('submitting','submitted')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(crate::journal::metadata_error)?;
+    tx.execute("UPDATE native_content SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('submitting','submitted')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(crate::journal::metadata_error)?;
+    tx.execute("UPDATE approvals SET consumed=1 WHERE id IN(SELECT approval_id FROM native_pending WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded'))",params![native.identity.session_id,generation,native.transport_epoch]).map_err(crate::journal::metadata_error)?;
+    tx.execute("UPDATE native_pending SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(crate::journal::metadata_error)?;
+    tx.execute("UPDATE native_choices SET state='unknown' WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND state IN('pending','decision_recorded','response_submitting')",params![native.identity.session_id,generation,native.transport_epoch]).map_err(crate::journal::metadata_error)?;
     Ok(())
 }
 
@@ -1290,6 +1290,6 @@ fn set_interrupt(
         &format!("UPDATE interrupts SET state=?1,updated_at=?2 WHERE session_id=?3 AND generation=?4 AND (?5 IS NULL OR turn_id=?5) AND state IN({from})"),
         params![state, at, native.identity.session_id, integer(native.identity.generation)?, turn],
     )
-    .map_err(storage)?;
+    .map_err(crate::journal::metadata_error)?;
     Ok(())
 }

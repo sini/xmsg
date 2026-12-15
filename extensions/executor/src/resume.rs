@@ -19,7 +19,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let (principal, request, target) = crate::lifecycle::effect_request(&tx, id)?;
         if !matches!(
             request.action,
@@ -55,7 +55,7 @@ impl Journal {
                 [id],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if existing {
             return Ok(None);
         }
@@ -72,8 +72,8 @@ impl Journal {
                 native.transport_epoch
             ],
         )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
         Ok(Some(native))
     }
     pub(crate) fn finish_reconnect(
@@ -87,7 +87,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let (principal, request, target) = crate::lifecycle::effect_request(&tx, id)?;
         let allowed = Self::require_native_effect(
             policy.as_deref(),
@@ -127,8 +127,8 @@ impl Journal {
         if changed != 1 {
             return Err(ErrorCode::RequestConflict);
         }
-        tx.execute("INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1",params![id,if confirmed {"same_lease_reconnected"} else {"reconnect_unknown"},report.observed_at]).map_err(storage)?;
-        tx.commit().map_err(storage)
+        tx.execute("INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1",params![id,if confirmed {"same_lease_reconnected"} else {"reconnect_unknown"},report.observed_at]).map_err(crate::journal::metadata_error)?;
+        tx.commit().map_err(crate::journal::metadata_error)
     }
 }
 
@@ -139,7 +139,7 @@ pub(crate) fn process_one(
 ) -> Result<(), ErrorCode> {
     let id: Option<i64> = {
         let journal = service.journal.lock().map_err(storage)?;
-        journal.db.query_row("SELECT a.id FROM admissions a WHERE a.verb='\"resume\"' AND NOT EXISTS(SELECT 1 FROM native_operations n WHERE n.admission_id=a.id) ORDER BY a.id LIMIT 1",[],|r|r.get(0)).optional().map_err(storage)?
+        journal.db.query_row("SELECT a.id FROM admissions a WHERE a.verb='\"resume\"' AND NOT EXISTS(SELECT 1 FROM native_operations n WHERE n.admission_id=a.id) ORDER BY a.id LIMIT 1",[],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)?
     };
     let Some(id) = id else { return Ok(()) };
     let reserved = {

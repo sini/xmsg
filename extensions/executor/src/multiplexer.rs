@@ -1287,7 +1287,7 @@ fn supervise(
     journal
         .db
         .busy_timeout(JOURNAL_ATTEMPT)
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let mut busy = BusyJournal::default();
     let mut close: Option<Close> = None;
     // The pane's exit status, once its process is gone and until the journal records it.

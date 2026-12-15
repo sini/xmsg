@@ -411,7 +411,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
             [],
             |r| r.get(0),
         )
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     if !has_decider {
         // Only the approval channel existed before the column, so every older decision is approval.
         // The decision insert is positional, so a writer cannot fall back on this default.
@@ -420,7 +420,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
         db.execute_batch(&format!(
             "ALTER TABLE decisions ADD COLUMN decider TEXT NOT NULL DEFAULT '{approval}'"
         ))
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     }
     Ok(())
 }
@@ -442,7 +442,7 @@ pub(crate) fn notify_pending(
                 params![pending.approval_id, address],
                 |r| r.get(0),
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if attempted {
             continue;
         }
@@ -464,7 +464,7 @@ pub(crate) fn notify_pending(
                 outcome.as_str().ok_or(ErrorCode::Storage)?
             ],
         )
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     }
     Ok(())
 }
@@ -501,7 +501,7 @@ pub(crate) fn cancel_turn(
         "UPDATE approvals SET consumed=1 WHERE session_id=?1 AND generation=?2 AND turn_id=?3",
         params![session_id, generation, turn_id],
     )
-    .map_err(|_| ErrorCode::Storage)?;
+    .map_err(crate::journal::metadata_error)?;
     tx.execute("UPDATE native_pending SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND turn_id=?3 AND state IN('pending','decision_recorded')",params![session_id,generation,turn_id]).map_err(|_|ErrorCode::Storage)?;
     tx.execute("UPDATE native_choices SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND turn_id=?3 AND state IN('pending','decision_recorded')",params![session_id,generation,turn_id]).map_err(|_|ErrorCode::Storage)?;
     tx.execute("INSERT INTO interrupts VALUES(?1,?2,?3,'requested',?4) ON CONFLICT(session_id,generation) DO UPDATE SET turn_id=excluded.turn_id,state='requested',updated_at=excluded.updated_at",params![session_id,generation,turn_id,now]).map_err(|_|ErrorCode::Storage)?;
@@ -514,17 +514,17 @@ pub(crate) fn cancel_turn(
 
 pub(crate) fn disable_pending(tx: &Transaction<'_>) -> Result<(), ErrorCode> {
     tx.execute("UPDATE approvals SET consumed=1 WHERE consumed=0", [])
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     tx.execute(
         "UPDATE native_pending SET state='cancelled' WHERE state IN('pending','decision_recorded')",
         [],
     )
-    .map_err(|_| ErrorCode::Storage)?;
+    .map_err(crate::journal::metadata_error)?;
     tx.execute(
         "UPDATE native_choices SET state='cancelled' WHERE state IN('pending','decision_recorded')",
         [],
     )
-    .map_err(|_| ErrorCode::Storage)?;
+    .map_err(crate::journal::metadata_error)?;
     Ok(())
 }
 
@@ -538,17 +538,17 @@ pub(crate) fn disable_pending_for_execution(
         "UPDATE approvals SET consumed=1 WHERE session_id=?1 AND generation=?2 AND consumed=0",
         params![session_id, generation],
     )
-    .map_err(|_| ErrorCode::Storage)?;
+    .map_err(crate::journal::metadata_error)?;
     tx.execute(
         "UPDATE native_pending SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND state IN('pending','decision_recorded')",
         params![session_id, generation],
     )
-    .map_err(|_| ErrorCode::Storage)?;
+    .map_err(crate::journal::metadata_error)?;
     tx.execute(
         "UPDATE native_choices SET state='cancelled' WHERE session_id=?1 AND generation=?2 AND state IN('pending','decision_recorded')",
         params![session_id, generation],
     )
-    .map_err(|_| ErrorCode::Storage)?;
+    .map_err(crate::journal::metadata_error)?;
     Ok(())
 }
 
@@ -577,7 +577,7 @@ pub(crate) fn prepare_decision(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let Some((raw, state)) = stored else {
         return if matches!(authority, DecisionCallAuthority::ApprovalChannel(Some(_))) {
             Err(ErrorCode::PendingMismatch)
@@ -621,7 +621,7 @@ pub(crate) fn prepare_decision(
                         params![rec_id, rec_rev_i64],
                         |r| r.get(0),
                     )
-                    .map_err(|_| ErrorCode::Storage)?;
+                    .map_err(crate::journal::metadata_error)?;
                 if revoked {
                     return Err(ErrorCode::GrantDenied);
                 }
@@ -633,7 +633,7 @@ pub(crate) fn prepare_decision(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|_| ErrorCode::Storage)?;
+                .map_err(crate::journal::metadata_error)?;
             if let Some((cur_epoch, cur_reg)) = current_caller {
                 if cur_epoch != auth.attestor_epoch || cur_reg != auth.registration_digest {
                     return Err(ErrorCode::GrantDenied);
@@ -701,7 +701,7 @@ pub(crate) fn prepare_decision(
             "UPDATE approvals SET option_id=?1 WHERE id=?2 AND consumed=0",
             params![args.option_id, args.approval_id],
         )
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     if changed != 1 {
         return Err(ErrorCode::AlreadyConsumed);
     }
@@ -783,7 +783,7 @@ impl crate::journal::Journal {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         crate::caller_admission::require_record_not_revoked(
             &tx,
             crate::caller_policy::REMOTE_RECORD,
@@ -798,7 +798,7 @@ impl crate::journal::Journal {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let Some(raw) = raw else {
             return Ok(None);
         };
@@ -857,12 +857,12 @@ impl crate::journal::Journal {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let now = clock()?;
         let records = {
             let mut statement = tx
                 .prepare("SELECT p.record FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.state='pending' AND a.expires_at>?3 ORDER BY p.rowid ASC LIMIT 32")
-                .map_err(|_| ErrorCode::Storage)?;
+                .map_err(crate::journal::metadata_error)?;
             let records = statement
                 .query_map(
                     params![
@@ -872,9 +872,9 @@ impl crate::journal::Journal {
                     ],
                     |r| r.get::<_, String>(0),
                 )
-                .map_err(|_| ErrorCode::Storage)?
+                .map_err(crate::journal::metadata_error)?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| ErrorCode::Storage)?;
+                .map_err(crate::journal::metadata_error)?;
             records
         };
         let mut result = None;
@@ -897,7 +897,7 @@ impl crate::journal::Journal {
                 Err(code) => return Err(code),
             }
         }
-        tx.commit().map_err(|_| ErrorCode::Storage)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
         Ok(result)
     }
 }
@@ -957,15 +957,15 @@ impl crate::journal::Journal {
                             "UPDATE native_pending SET state='pending' WHERE approval_id=?1 AND state='decision_recorded'",
                             [approval_id],
                         )
-                        .map_err(|_| ErrorCode::Storage)?;
+                        .map_err(crate::journal::metadata_error)?;
                     if changed == 1 {
                         tx.execute("UPDATE approvals SET consumed=0 WHERE id=?1", [approval_id])
-                            .map_err(|_| ErrorCode::Storage)?;
+                            .map_err(crate::journal::metadata_error)?;
                         tx.execute(
                             "UPDATE decisions SET decision='\"refused\"' WHERE approval_id=?1",
                             [approval_id],
                         )
-                        .map_err(|_| ErrorCode::Storage)?;
+                        .map_err(crate::journal::metadata_error)?;
                         tx.execute(
                             "INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,?3,?4)",
                             params![
@@ -980,7 +980,7 @@ impl crate::journal::Journal {
                             ],
                         )
                         .map_err(|_| ErrorCode::Storage)?;
-                        tx.commit().map_err(|_| ErrorCode::Storage)?;
+                        tx.commit().map_err(crate::journal::metadata_error)?;
                     }
                 }
                 return Err(err);
@@ -1015,7 +1015,7 @@ impl crate::journal::Journal {
                         "UPDATE native_pending SET state='unknown' WHERE approval_id=?1",
                         [approval_id],
                     )
-                    .map_err(|_| ErrorCode::Storage)?;
+                    .map_err(crate::journal::metadata_error)?;
                 return Err(ErrorCode::PendingMismatch);
             }
         };
@@ -1186,7 +1186,7 @@ impl crate::journal::Journal {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if crate::lifecycle::binding(&tx, &native.identity.session_id, native.identity.generation)?
             != *native
         {
@@ -1201,7 +1201,7 @@ impl crate::journal::Journal {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|_| ErrorCode::Storage)?
+            .map_err(crate::journal::metadata_error)?
             .ok_or(ErrorCode::StaleGeneration)?;
         if matches!(state.as_str(), "cancelling" | "unknown" | "ended")
             || active.as_deref() != Some(turn_id.as_str())
@@ -1320,7 +1320,7 @@ impl crate::journal::Journal {
             "UPDATE sessions SET state='awaiting_approval' WHERE id=?1 AND generation=?2",
             params![native.identity.session_id, generation],
         )
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
         tx.execute("INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,'native_pending_created',?3)",params![principal,pending.approval_id,now]).map_err(|_|ErrorCode::Storage)?;
         crate::teammate_stall::record(
             &tx,
@@ -1329,7 +1329,7 @@ impl crate::journal::Journal {
             &pending.approval_id,
             now,
         )?;
-        tx.commit().map_err(|_| ErrorCode::Storage)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
         Ok(pending)
     }
 }

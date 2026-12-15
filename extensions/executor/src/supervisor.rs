@@ -263,7 +263,7 @@ impl OwnerRuntimeConfig {
         let tx = journal
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let selected = crate::execution::revalidate_dispatch(&tx, admission, now)?;
         let configuration = crate::journal::config(&tx)?;
         policy.require(
@@ -1118,7 +1118,7 @@ impl SupervisorController {
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(|_| ErrorCode::Storage)?;
+                .map_err(crate::journal::metadata_error)?;
             let active_control: Option<crate::control::OwnerConfig> = body
                 .map(|b| serde_json::from_str(&b))
                 .transpose()
@@ -1297,7 +1297,7 @@ impl SupervisorController {
                 ],
                 |r| r.get(0),
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if let Some(stored) = stored {
             let identity: OwnedWorkspaceIdentity =
                 serde_json::from_str(&stored).map_err(|_| SupervisorError::Protocol)?;
@@ -1400,7 +1400,7 @@ impl SupervisorController {
                 ],
                 |r| r.get(0),
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let shared: bool = journal
             .db
             .query_row(
@@ -1412,7 +1412,7 @@ impl SupervisorController {
                 ],
                 |r| r.get(0),
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         drop(journal);
         if shared {
             return Err(SupervisorError::Unknown);
@@ -1450,12 +1450,12 @@ pub(crate) fn reconcile_on_start_with_bus(
         let mut query = journal
             .db
             .prepare("SELECT session_id,generation FROM executions WHERE state IN('reserved','spawn_intent','running') ORDER BY admission_id")
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let rows = query
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         rows.collect::<Result<_, _>>()
-            .map_err(|_| ErrorCode::Storage)?
+            .map_err(crate::journal::metadata_error)?
     };
     pending
         .into_iter()
@@ -1669,7 +1669,7 @@ fn fence_recorded_group(
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let Some(leader) = verify_recorded_group(pid, recorded, boot)? else {
         return Ok(false);
     };
@@ -1721,7 +1721,7 @@ pub(crate) fn settle_runtime_exit(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let Some((session, generation)) = row else {
             return Ok(None);
         };
@@ -1781,12 +1781,12 @@ pub(crate) fn settle_adopted_exits(
         let mut query = journal
             .db
             .prepare("SELECT e.diagnostic_pid FROM executions e JOIN sessions s ON s.id=e.session_id AND s.generation=e.generation WHERE e.state IN('running','unknown') AND e.diagnostic_pid IS NOT NULL AND s.state<>'failed'")
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let rows = query
             .query_map([], |r| r.get::<_, i64>(0))
-            .map_err(|_| ErrorCode::Storage)?
+            .map_err(crate::journal::metadata_error)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         rows.into_iter()
             .filter_map(|pid| u32::try_from(pid).ok())
             .filter(|pid| !launched.contains(pid))

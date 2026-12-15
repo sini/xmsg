@@ -9042,3 +9042,189 @@ fn s11_f3_settle_refused_retries_transient_journal_busy_and_later_work_runs() {
         ("refused", 1, "submitted")
     );
 }
+
+#[test]
+fn f1_begin_immediate_contention_classifies_journal_busy_and_retries_pre_effect() {
+    let mut f = fixture();
+    let send_id = admit_send(&mut f, "req-f1-begin", 101);
+    let journal_path = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .path()
+        .unwrap()
+        .to_owned();
+
+    let locker = rusqlite::Connection::open(&journal_path).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let mut j = f.service.journal.lock().unwrap();
+    j.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+
+    // 1. Direct pre-effect call under BEGIN IMMEDIATE contention classifies as JournalBusy (not Storage).
+    assert_eq!(
+        j.queue_native(send_id, &|| Ok(101)),
+        Err(ErrorCode::JournalBusy)
+    );
+
+    // 2. Expired deadline does not retry and returns JournalBusy.
+    let expired = std::time::Instant::now();
+    assert_eq!(
+        crate::journal::retry_pre_effect(expired, || j.queue_native(send_id, &|| Ok(101))),
+        Err(ErrorCode::JournalBusy)
+    );
+
+    // 3. Deterministically release lock after the first JournalBusy attempt; retry_pre_effect succeeds.
+    let mut locker = Some(locker);
+    let mut attempts = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    crate::journal::retry_pre_effect(deadline, || {
+        attempts += 1;
+        let res = j.queue_native(send_id, &|| Ok(101));
+        if attempts == 1 {
+            assert_eq!(res, Err(ErrorCode::JournalBusy));
+            locker.take().unwrap().execute_batch("ROLLBACK").unwrap();
+        }
+        res
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+
+    let state: String =
+        j.db.query_row(
+            "SELECT state FROM native_operations WHERE admission_id=?1",
+            [send_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "queued");
+}
+
+#[test]
+fn f1_commit_contention_arms_keep_outcome_known_and_never_mark_committed() {
+    // Arm 1: pure pre-effect COMMIT contention under a held SHARED read lock.
+    let mut f = fixture();
+    let send_id = admit_send(&mut f, "req-f1-commit-pre", 101);
+    let journal_path = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .path()
+        .unwrap()
+        .to_owned();
+
+    let reader = rusqlite::Connection::open(&journal_path).unwrap();
+    reader
+        .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM native_operations;")
+        .unwrap();
+
+    {
+        let mut j = f.service.journal.lock().unwrap();
+        j.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let tx =
+            j.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+        tx.execute(
+            "INSERT INTO native_operations(admission_id,session_id,generation,transport_epoch,enqueued_sequence,state,command,rpc_id) VALUES(?1,'session-1',1,?2,99,'queued',NULL,NULL)",
+            rusqlite::params![send_id, EPOCH],
+        )
+        .unwrap();
+        let commit_err = tx
+            .commit()
+            .map_err(crate::journal::metadata_error)
+            .unwrap_err();
+        assert_eq!(commit_err, ErrorCode::JournalBusy);
+
+        // SQLite guarantees COMMIT BUSY leaves the tx uncommitted; Transaction::drop rolled it back.
+        let committed: bool =
+            j.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_operations WHERE admission_id=?1)",
+                [send_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!committed);
+    }
+
+    reader.execute_batch("ROLLBACK").unwrap();
+    {
+        let mut j = f.service.journal.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        crate::journal::retry_pre_effect(deadline, || j.queue_native(send_id, &|| Ok(101)))
+            .unwrap();
+    }
+
+    // Arm 2: post-effect COMMIT contention in write_reserved_frames tx2.
+    let prompt_id = queue(&f);
+    let (res, _wire) = submit(&mut f, prompt_id, EPOCH);
+    assert!(res.unwrap());
+    let turn_id = f.driver.active_turn_id().unwrap().to_owned();
+    let steer_id = admit_steer(&mut f, "req-f1-commit-post", &turn_id, 102);
+    let sub = {
+        let mut j = f.service.journal.lock().unwrap();
+        j.queue_native(steer_id, &|| Ok(102)).unwrap();
+        j.reserve_native(steer_id, &f.driver, EPOCH, &|| Ok(102))
+            .unwrap()
+            .unwrap()
+    };
+    let frames = f.driver.begin_frames(sub.command.clone()).unwrap();
+
+    struct SharedLockOnWrite {
+        stream: std::os::unix::net::UnixStream,
+        reader: rusqlite::Connection,
+        locked: bool,
+    }
+    impl std::io::Write for SharedLockOnWrite {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !self.locked {
+                self.reader
+                    .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM native_operations;")
+                    .map_err(std::io::Error::other)?;
+                self.locked = true;
+            }
+            self.stream.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.stream.flush()
+        }
+    }
+    impl std::os::fd::AsRawFd for SharedLockOnWrite {
+        fn as_raw_fd(&self) -> std::os::fd::RawFd {
+            self.stream.as_raw_fd()
+        }
+    }
+
+    let (writer_end, _reader_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut locked_stream = SharedLockOnWrite {
+        stream: writer_end,
+        reader,
+        locked: false,
+    };
+    let mut writer = crate::supervisor::DeadlineIo::new(
+        &mut locked_stream,
+        std::time::Instant::now() + std::time::Duration::from_secs(2),
+    )
+    .unwrap();
+
+    let mut j = f.service.journal.lock().unwrap();
+    j.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let err = j
+        .write_reserved_frames(&sub, frames, &|| Ok(102), &mut writer)
+        .unwrap_err();
+    assert_eq!(err, ErrorCode::JournalBusy);
+    drop(writer);
+    assert!(locked_stream.locked);
+
+    let post_state: String =
+        j.db.query_row(
+            "SELECT state FROM native_operations WHERE admission_id=?1",
+            [steer_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(post_state, "unknown");
+}

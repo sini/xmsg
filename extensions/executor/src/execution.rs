@@ -82,7 +82,7 @@ pub(crate) fn runtime_exit_cause(
             |r| r.get::<_, String>(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         // A cause this build cannot read is left out, never an error for the session.
         .and_then(|cause| serde_json::from_value(serde_json::Value::String(cause)).ok()))
 }
@@ -102,7 +102,7 @@ pub(crate) fn record_runtime_exit_cause(
             cause.as_str()
         ],
     )
-    .map_err(storage)?;
+    .map_err(crate::journal::metadata_error)?;
     Ok(())
 }
 
@@ -150,10 +150,10 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
                 [table, name],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if !present {
             db.execute(&format!("ALTER TABLE {table} ADD COLUMN {column}"), [])
-                .map_err(storage)?;
+                .map_err(crate::journal::metadata_error)?;
         }
     }
     Ok(())
@@ -180,14 +180,14 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let verb: Option<String> = tx.query_row(
             // A launch that failed after its reservation (no process left running, no startup
             // failure recorded) is recorded too, so its status never reads starting forever.
             "SELECT a.verb FROM admissions a WHERE a.id=?1 AND a.verb IN('\"dispatch\"','\"replace\"') AND NOT EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id AND (e.state NOT IN('reserved','unknown') OR EXISTS(SELECT 1 FROM startup_failures s WHERE s.session_id=e.session_id AND s.generation=e.generation)))",
             [admission],
             |r| r.get(0),
-        ).optional().map_err(storage)?;
+        ).optional().map_err(crate::journal::metadata_error)?;
         if let Some(_verb) = verb {
             let changed = tx
                 .execute(
@@ -199,15 +199,15 @@ impl Journal {
                         detail
                     ],
                 )
-                .map_err(storage)?;
+                .map_err(crate::journal::metadata_error)?;
             if changed == 1 {
-                tx.execute("INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,'pre_launch_failed',?2 FROM admissions WHERE id=?1",params![admission,now]).map_err(storage)?;
-                tx.execute("UPDATE sessions SET state='failed' WHERE id=(SELECT session_id FROM admissions WHERE id=?1)",[admission]).map_err(storage)?;
+                tx.execute("INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,'pre_launch_failed',?2 FROM admissions WHERE id=?1",params![admission,now]).map_err(crate::journal::metadata_error)?;
+                tx.execute("UPDATE sessions SET state='failed' WHERE id=(SELECT session_id FROM admissions WHERE id=?1)",[admission]).map_err(crate::journal::metadata_error)?;
                 // Never spawned: settle the reserved execution row as failed so it matches sessions.
-                tx.execute("UPDATE executions SET state='failed' WHERE admission_id=?1 AND state='reserved'",[admission]).map_err(storage)?;
+                tx.execute("UPDATE executions SET state='failed' WHERE admission_id=?1 AND state='reserved'",[admission]).map_err(crate::journal::metadata_error)?;
             }
         }
-        tx.commit().map_err(storage)
+        tx.commit().map_err(crate::journal::metadata_error)
     }
 }
 
@@ -215,7 +215,7 @@ pub(crate) fn pre_launch_failure(
     db: &rusqlite::Connection,
     session: &str,
 ) -> Result<Option<crate::control::PreLaunchFailure>, ErrorCode> {
-    let row:Option<(i64,String,Option<String>)>=db.query_row("SELECT f.admission_id,f.code,f.detail FROM pre_launch_failures f JOIN admissions a ON a.id=f.admission_id WHERE a.session_id=?1 ORDER BY f.admission_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(storage)?;
+    let row:Option<(i64,String,Option<String>)>=db.query_row("SELECT f.admission_id,f.code,f.detail FROM pre_launch_failures f JOIN admissions a ON a.id=f.admission_id WHERE a.session_id=?1 ORDER BY f.admission_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(crate::journal::metadata_error)?;
     row.map(|(admission_id, code, detail)| {
         Ok(crate::control::PreLaunchFailure::Failed {
             admission_id,
@@ -266,7 +266,7 @@ pub(crate) fn journal_reports(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .ok_or(ErrorCode::UnknownTarget)?;
     let current_generation = u64::try_from(current_generation).map_err(storage)?;
     let generation = match target {
@@ -283,7 +283,7 @@ pub(crate) fn journal_reports(
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?
+            .map_err(crate::journal::metadata_error)?
             .unwrap_or_else(|| "stopped".to_owned());
         (None, hist_state)
     } else {
@@ -296,7 +296,7 @@ pub(crate) fn journal_reports(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let (exit_code, fallback) = close.unwrap_or_default();
     let interrupt = db
         .query_row(
@@ -305,7 +305,7 @@ pub(crate) fn journal_reports(
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .map(|(turn_id, state)| {
             Ok::<_, ErrorCode>(crate::protocol::InterruptStatus {
                 turn_id,
@@ -392,7 +392,7 @@ pub(crate) fn journal_reports(
             params![session, integer(generation)?],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
     };
     let harness_address = if is_historical {
         None
@@ -411,7 +411,7 @@ pub(crate) fn journal_reports(
             },
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .and_then(|(state, addr, reason, epoch, incarnation)| {
             let state = match state.as_str() {
                 "pending" => crate::protocol::HarnessAddressState::Pending,
@@ -447,7 +447,7 @@ pub(crate) fn journal_reports(
             |r| r.get::<_, String>(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .map(|raw| serde_json::from_str(&raw).map_err(storage))
         .transpose()?
     } else {
@@ -460,7 +460,7 @@ pub(crate) fn journal_reports(
             |r| r.get::<_, String>(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         // A row this build cannot read is dropped from status, never an error for the session.
         .and_then(|raw| serde_json::from_str(&raw).ok());
     // Only a running teammate is retrying; a stopped one keeps no stale refusal.
@@ -471,7 +471,7 @@ pub(crate) fn journal_reports(
             |r| r.get::<_, String>(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         // A row this build cannot read is left out of status, never an error for the session.
         .and_then(|raw| serde_json::from_str(&raw).ok())
     } else {
@@ -484,7 +484,7 @@ pub(crate) fn journal_reports(
             |r| r.get::<_, i64>(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .and_then(|count| u64::try_from(count).ok())
         .filter(|count| *count > 0);
     let exit_cause = runtime_exit_cause(db, session, generation)?;
@@ -512,7 +512,7 @@ pub(crate) fn journal_reports(
             },
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let replacement_status: Option<(i64, i64, String, String)> = db
         .query_row(
             "SELECT admission_id,from_generation,state,reason FROM replacements WHERE session_id=?1 ORDER BY admission_id DESC LIMIT 1",
@@ -520,7 +520,7 @@ pub(crate) fn journal_reports(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let status_replacement = replacement_status
         .map(|(rep_admission_id, from_gen, st, rsn)| {
             let from_generation = u64::try_from(from_gen).map_err(storage)?;
@@ -531,7 +531,7 @@ pub(crate) fn journal_reports(
                         [rep_admission_id],
                         |r| r.get(0),
                     )
-                    .map_err(storage)?;
+                    .map_err(crate::journal::metadata_error)?;
                 if pre_launch_failed {
                     crate::protocol::ReplacementState::LaunchFailed
                 } else {
@@ -542,7 +542,7 @@ pub(crate) fn journal_reports(
                             |r| r.get(0),
                         )
                         .optional()
-                        .map_err(storage)?;
+                        .map_err(crate::journal::metadata_error)?;
                     match exec_state.as_deref() {
                         Some("unknown") => crate::protocol::ReplacementState::LaunchUnknown,
                         Some(_) => crate::protocol::ReplacementState::Launched,
@@ -568,7 +568,7 @@ pub(crate) fn journal_reports(
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         raw.flatten()
             .map(|r| normalize_replacement_record(&r))
             .transpose()?
@@ -583,7 +583,7 @@ pub(crate) fn journal_reports(
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         raw.flatten()
             .map(|r| normalize_replacement_record(&r))
             .transpose()?
@@ -595,7 +595,7 @@ pub(crate) fn journal_reports(
             |row| row.get(0),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let dispatch = dispatch
         .map(|raw| serde_json::from_str::<ResolvedDispatch>(&raw).map_err(storage))
         .transpose()?;
@@ -668,15 +668,15 @@ fn attention(
     use crate::protocol::{Attention, AttentionSignal, AttentionState};
     let generation = integer(generation)?;
     let stop_reason: Option<String> = if state == "background" {
-        db.query_row("SELECT json_extract(event,'$.native_event.stop_reason') FROM execution_events WHERE session_id=?1 AND generation=?2 AND json_extract(event,'$.native_event.event')='prompt_finished' ORDER BY cursor DESC LIMIT 1",params![session,generation],|r|r.get(0)).optional().map_err(storage)?.flatten()
+        db.query_row("SELECT json_extract(event,'$.native_event.stop_reason') FROM execution_events WHERE session_id=?1 AND generation=?2 AND json_extract(event,'$.native_event.event')='prompt_finished' ORDER BY cursor DESC LIMIT 1",params![session,generation],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)?.flatten()
     } else {
         None
     };
     let attention_state = match (state, stop_reason.as_deref()) {
         // awaiting_approval is never cleared by a decision or at expiry, so ask the pending record.
         ("awaiting_approval" | "needs_human", _) => {
-            let live: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.state='pending' AND a.expires_at>?3)",params![session,generation,now],|r|r.get(0)).map_err(storage)?;
-            let newest: Option<String> = db.query_row("SELECT state FROM native_pending WHERE session_id=?1 AND generation=?2 ORDER BY rowid DESC LIMIT 1",params![session,generation],|r|r.get(0)).optional().map_err(storage)?;
+            let live: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM native_pending p JOIN approvals a ON a.id=p.approval_id WHERE p.session_id=?1 AND p.generation=?2 AND p.state='pending' AND a.expires_at>?3)",params![session,generation,now],|r|r.get(0)).map_err(crate::journal::metadata_error)?;
+            let newest: Option<String> = db.query_row("SELECT state FROM native_pending WHERE session_id=?1 AND generation=?2 ORDER BY rowid DESC LIMIT 1",params![session,generation],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)?;
             match (live, newest.as_deref()) {
                 (true, _) => AttentionState::AwaitingApproval,
                 (
@@ -701,7 +701,7 @@ fn attention(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let (refused_permissions, last_refused_permission) = match refusals {
         Some((count, last)) => (
             u64::try_from(count).map_err(storage)?,
@@ -709,7 +709,7 @@ fn attention(
         ),
         None => (0, None),
     };
-    let last_decision = db.query_row("SELECT d.approval_id,d.decision,d.decider,(SELECT MAX(at) FROM audit WHERE request_id=d.approval_id AND event='native_decision_recorded') FROM decisions d WHERE d.session_id=?1 AND d.generation=?2 AND d.decision!='\"refused\"' ORDER BY d.rowid DESC LIMIT 1",params![session,generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?))).optional().map_err(storage)?.map(|(approval_id,decision,decider,decided_at)| -> Result<_, ErrorCode> {
+    let last_decision = db.query_row("SELECT d.approval_id,d.decision,d.decider,(SELECT MAX(at) FROM audit WHERE request_id=d.approval_id AND event='native_decision_recorded') FROM decisions d WHERE d.session_id=?1 AND d.generation=?2 AND d.decision!='\"refused\"' ORDER BY d.rowid DESC LIMIT 1",params![session,generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?))).optional().map_err(crate::journal::metadata_error)?.map(|(approval_id,decision,decider,decided_at)| -> Result<_, ErrorCode> {
         Ok(crate::approval::LastDecision {
             approval_id,
             decision: serde_json::from_str(&decision).map_err(storage)?,
@@ -725,7 +725,7 @@ fn attention(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         row.map(|(approval_id, record, expires_at)| {
             let native = serde_json::from_str::<crate::approval::NativePending>(&record).ok();
             let tool_label = native
@@ -751,7 +751,7 @@ fn attention(
             |r| r.get::<_, String>(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .map(|raw| -> Result<_, ErrorCode> {
             let record: crate::choice::ChoiceRecord =
                 serde_json::from_str(&raw).map_err(storage)?;
@@ -789,7 +789,7 @@ fn attention(
             |r| r.get::<_, String>(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         // A row this build cannot read is dropped from status, never an error for the session.
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .map(|screen| crate::protocol::AttentionBlock {
@@ -841,7 +841,7 @@ fn dispatch(tx: &Transaction<'_>, id: i64) -> Result<DispatchRecord, ErrorCode> 
             [id],
             |r| r.get(0),
         )
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     if failed {
         return Err(ErrorCode::PreLaunchFailed);
     }
@@ -852,7 +852,7 @@ fn dispatch(tx: &Transaction<'_>, id: i64) -> Result<DispatchRecord, ErrorCode> 
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     let (principal, verb, payload, resolved, session_id) = row.ok_or(ErrorCode::UnknownTarget)?;
     let resolved: ResolvedDispatch = if verb == "\"replace\"" {
         let rec_raw: Option<String> = tx
@@ -862,7 +862,7 @@ fn dispatch(tx: &Transaction<'_>, id: i64) -> Result<DispatchRecord, ErrorCode> 
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let rec_raw = rec_raw.ok_or(ErrorCode::UnknownTarget)?;
         let rec: crate::protocol::ReplacementRecord =
             serde_json::from_str(&rec_raw).map_err(storage)?;
@@ -872,7 +872,7 @@ fn dispatch(tx: &Transaction<'_>, id: i64) -> Result<DispatchRecord, ErrorCode> 
                 [&session_id],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let mut resolved: ResolvedDispatch =
             serde_json::from_str(&orig_resolved).map_err(storage)?;
         resolved.workspace.base_revision = rec.result_revision;
@@ -886,7 +886,7 @@ fn dispatch(tx: &Transaction<'_>, id: i64) -> Result<DispatchRecord, ErrorCode> 
             [&session_id],
             |r| r.get(0),
         )
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     Ok(DispatchRecord {
         admission_id: id,
         principal,
@@ -913,7 +913,7 @@ fn authorize(tx: &Transaction<'_>, record: &DispatchRecord, now: i64) -> Result<
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .ok_or(ErrorCode::StaleGeneration)?;
     let current = cfg
         .defaults
@@ -971,7 +971,7 @@ fn authorize(tx: &Transaction<'_>, record: &DispatchRecord, now: i64) -> Result<
             [],
             |r| r.get(0),
         )
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     if slots > i64::from(record.resolved.budget.worker_slots) {
         return Err(ErrorCode::ResourceLimit);
     }
@@ -1086,7 +1086,7 @@ impl Journal {
                 let pid = child.id();
                 record_public_launch(&tx, identity, pid, crate::supervisor::process_start(pid))?;
             }
-            tx.commit().map_err(storage)
+            tx.commit().map_err(crate::journal::metadata_error)
         })();
         if let Err(error) = recorded {
             let _ = child.kill();
@@ -1108,7 +1108,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let current:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM executions WHERE admission_id=?1 AND identity=?2 AND state='spawn_intent')",params![admission,serde_json::to_string(identity).map_err(storage)?],|r|r.get(0)).map_err(storage)?;
         if !current {
             return Err(ErrorCode::RequestConflict);
@@ -1129,7 +1129,7 @@ impl Journal {
         if row.request.deadline.is_some_and(|d| d <= at) {
             return Err(ErrorCode::DeadlineExpired);
         }
-        tx.commit().map_err(storage)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
         crate::framing::write_frame(writer, frame).map_err(|_| ErrorCode::Storage)
     }
     pub(crate) fn dispatch_identity(
@@ -1137,7 +1137,10 @@ impl Journal {
         id: i64,
         now: i64,
     ) -> Result<(String, u64), ErrorCode> {
-        let tx = self.db.transaction().map_err(storage)?;
+        let tx = self
+            .db
+            .transaction()
+            .map_err(crate::journal::metadata_error)?;
         let row = dispatch(&tx, id)?;
         authorize(&tx, &row, now)?;
         Ok((row.session_id, row.generation))
@@ -1147,7 +1150,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let row = dispatch(&tx, id)?;
         let revision = authorize(&tx, &row, now)?;
         require_launch_eligibility(policy.as_deref(), &tx, &row, revision, now)?;
@@ -1158,7 +1161,7 @@ impl Journal {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let (identity, service_id) = if let Some((identity, service, state)) = existing {
             if state != "reserved" {
                 return Err(ErrorCode::RequestConflict);
@@ -1192,13 +1195,13 @@ impl Journal {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?
+            .map_err(crate::journal::metadata_error)?
             .flatten()
         } else {
             None
         };
         tx.execute("INSERT INTO executions(session_id,generation,admission_id,identity,service_id,state,workspace) VALUES(?1,?2,?3,?4,?5,'reserved',?6) ON CONFLICT(session_id,generation) DO UPDATE SET identity=excluded.identity",params![identity.session_id,integer(identity.generation)?,id,serde_json::to_string(&identity).map_err(storage)?,hex::encode(service_id),next_workspace]).map_err(storage)?;
-        tx.commit().map_err(storage)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
         Ok(LaunchLease {
             admission_id: id,
             identity,
@@ -1215,7 +1218,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let row = dispatch(&tx, lease.admission_id)?;
         let revision = authorize(&tx, &row, now)?;
         require_launch_eligibility(policy.as_deref(), &tx, &row, revision, now)?;
@@ -1234,8 +1237,8 @@ impl Journal {
             "UPDATE sessions SET state='unknown' WHERE id=?1",
             [&lease.identity.session_id],
         )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)
+        .map_err(crate::journal::metadata_error)?;
+        tx.commit().map_err(crate::journal::metadata_error)
     }
     pub(crate) fn mark_running(
         &mut self,
@@ -1268,7 +1271,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let admission:i64=tx.query_row("SELECT admission_id FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3",params![id.session_id,integer(id.generation)?,serde_json::to_string(id).map_err(storage)?],|r|r.get(0)).map_err(storage)?;
         let mut record = dispatch(&tx, admission)?;
         record.request.deadline = None;
@@ -1287,8 +1290,8 @@ impl Journal {
             },
             params![id.session_id, integer(id.generation)?],
         )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)
+        .map_err(crate::journal::metadata_error)?;
+        tx.commit().map_err(crate::journal::metadata_error)
     }
     /// Records where a multiplexer launch put its session, while the launch is still the
     /// current spawn intent.
@@ -1453,7 +1456,7 @@ impl Journal {
                     serde_json::to_string(failure).map_err(storage)?
                 ],
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         Ok(())
     }
     pub(crate) fn set_bus_registration_failure(
@@ -1484,7 +1487,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         tx.execute(
             "UPDATE executions SET state=?1 WHERE session_id=?2 AND generation=?3 AND identity=?4",
             params![
@@ -1494,7 +1497,7 @@ impl Journal {
                 serde_json::to_string(id).map_err(storage)?
             ],
         )
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
         tx.execute(
             "UPDATE sessions SET state=?1 WHERE id=?2 AND generation=?3",
             params![
@@ -1503,8 +1506,8 @@ impl Journal {
                 integer(id.generation)?
             ],
         )
-        .map_err(storage)?;
-        tx.commit().map_err(storage)
+        .map_err(crate::journal::metadata_error)?;
+        tx.commit().map_err(crate::journal::metadata_error)
     }
     pub(crate) fn execution(
         &self,
@@ -1635,7 +1638,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let row = dispatch(&tx, lease.admission_id)?;
         let rev = authorize(&tx, &row, now)?;
         require_launch_eligibility(policy.as_deref(), &tx, &row, rev, now)?;
@@ -1685,7 +1688,7 @@ impl Journal {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let (principal, payload, target) = row.ok_or(ErrorCode::UnknownTarget)?;
         let request: ControlRequest = serde_json::from_str(&payload).map_err(storage)?;
         let target: Target = serde_json::from_str(&target).map_err(storage)?;
@@ -1706,7 +1709,7 @@ impl Journal {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let cfg = journal::config(tx)?;
         journal::profile(&cfg, &profile_id.ok_or(ErrorCode::StaleGeneration)?)?;
         let verb = if for_replace {
@@ -1763,7 +1766,7 @@ impl Journal {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let Some((state, diag_pid, diag_start, diag_boot, attempted)) = row else {
             return Ok(None);
         };
@@ -1779,7 +1782,7 @@ impl Journal {
                  WHERE session_id=?1 AND generation=?2 AND stop_sigterm_attempted=0",
                 params![session_id, gen_i64],
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if changed != 1 {
             return Ok(None);
         }
@@ -1820,7 +1823,7 @@ impl Journal {
                    AND execution_effects.identity=excluded.identity",
                 params![id, operation, identity],
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
             if recorded != 1 {
                 return Err(ErrorCode::RequestConflict);
             }
@@ -1829,7 +1832,7 @@ impl Journal {
                 "INSERT OR IGNORE INTO execution_effects(admission_id,operation,identity) VALUES(?1,'replace_stop',?2)",
                 params![id, identity],
             )
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         }
         tx.commit().map_err(journal::metadata_error)?;
         serde_json::from_str(&identity).map_err(storage)
@@ -1915,7 +1918,7 @@ impl Journal {
             "UPDATE sessions SET state='ended', active_turn=NULL WHERE id=?1 AND generation=?2",
             params![identity.session_id, generation],
         )
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
         tx.execute(
             "INSERT INTO execution_closes VALUES(?1,?2,?3,0)",
             params![identity.session_id, generation, exit_code],
@@ -1947,7 +1950,7 @@ impl Journal {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let profile = profile.ok_or(ErrorCode::StaleGeneration)?;
         Ok(!cfg.profiles.iter().any(|p| p.id == profile && p.enabled))
     }

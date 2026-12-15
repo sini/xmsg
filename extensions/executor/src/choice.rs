@@ -45,7 +45,7 @@ const IN_FLIGHT: &str = "'pending','decision_recorded','response_submitting'";
 
 pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS native_choices(choice_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,transport_epoch TEXT NOT NULL,turn_id TEXT NOT NULL,native_request_id TEXT NOT NULL,record TEXT NOT NULL,state TEXT NOT NULL,UNIQUE(session_id,generation,transport_epoch,turn_id,native_request_id));")
-        .map_err(|_| ErrorCode::Storage)?;
+        .map_err(crate::journal::metadata_error)?;
     // Metadata only once a choice settles: every move out of the in-flight states, at any site,
     // empties the `choose` admission's answers in the same transaction. The replay digest
     // (`requests.input_digest`) and the choice row's answer digest stay. The second statement
@@ -57,7 +57,7 @@ pub(crate) fn initialize(db: &rusqlite::Connection) -> Result<(), ErrorCode> {
            BEGIN {scrub} AND id=json_extract(NEW.record,'$.decision_admission'); END;
          {scrub} AND id IN(SELECT json_extract(record,'$.decision_admission') FROM native_choices WHERE state NOT IN({IN_FLIGHT}));"
     ))
-    .map_err(|_| ErrorCode::Storage)
+    .map_err(crate::journal::metadata_error)
 }
 
 fn storage(_: impl std::fmt::Display) -> ErrorCode {
@@ -73,7 +73,7 @@ fn require_flag(tx: &rusqlite::Connection, session: &str) -> Result<(), ErrorCod
             |r| r.get(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .ok_or(ErrorCode::UnknownTarget)?;
     let configuration = crate::journal::config(tx)?;
     if !crate::journal::profile(&configuration, &profile)?.typed_choices {
@@ -91,7 +91,7 @@ fn require_current_choice(
 ) -> Result<(), ErrorCode> {
     let session = &record.binding.identity.session_id;
     let generation = i64::try_from(record.binding.identity.generation).map_err(storage)?;
-    let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND generation=?2 AND active_turn=?3 AND state NOT IN('unknown','cancelling','ended','failed'))",params![session,generation,record.turn_id],|r|r.get(0)).map_err(storage)?;
+    let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND generation=?2 AND active_turn=?3 AND state NOT IN('unknown','cancelling','ended','failed'))",params![session,generation,record.turn_id],|r|r.get(0)).map_err(crate::journal::metadata_error)?;
     if !active {
         return Err(ErrorCode::StaleTurn);
     }
@@ -255,7 +255,7 @@ pub(crate) fn prepare_choice(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .ok_or(ErrorCode::PendingMismatch)?;
     let record: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
     require_current_choice(tx, &record, policy, clock)?;
@@ -295,7 +295,7 @@ pub(crate) fn record_choice_decision(
             |r| r.get(0),
         )
         .optional()
-        .map_err(storage)?
+        .map_err(crate::journal::metadata_error)?
         .ok_or(ErrorCode::AlreadyConsumed)?;
     let mut record: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
     record.answer_digest = Some(answer_digest);
@@ -305,7 +305,7 @@ pub(crate) fn record_choice_decision(
             "UPDATE native_choices SET state='decision_recorded',record=?1 WHERE choice_id=?2 AND state='pending'",
             params![serde_json::to_string(&record).map_err(storage)?, choice_id],
         )
-        .map_err(storage)?;
+        .map_err(crate::journal::metadata_error)?;
     if changed != 1 {
         return Err(ErrorCode::AlreadyConsumed);
     }
@@ -337,7 +337,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let configuration = crate::journal::config(&tx)?;
         if !crate::journal::has_current_grant(
             &tx,
@@ -356,7 +356,7 @@ impl Journal {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(storage)?
+            .map_err(crate::journal::metadata_error)?
             .ok_or(ErrorCode::NotFound)?;
         let record: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
         if record.binding.identity.session_id != *session_id {
@@ -453,7 +453,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         if crate::lifecycle::binding(&tx, &native.identity.session_id, native.identity.generation)?
             != *native
         {
@@ -468,7 +468,7 @@ impl Journal {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
-            .map_err(storage)?
+            .map_err(crate::journal::metadata_error)?
             .ok_or(ErrorCode::StaleGeneration)?;
         if matches!(state.as_str(), "cancelling" | "unknown" | "ended")
             || active.as_deref() != Some(turn_id.as_str())
@@ -506,7 +506,7 @@ impl Journal {
             return Err(ErrorCode::DeadlineExpired);
         }
         let rpc = serde_json::to_string(&request_id).map_err(storage)?;
-        let prior: Option<(String, String)> = tx.query_row("SELECT record,state FROM native_choices WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND turn_id=?4 AND native_request_id=?5",params![native.identity.session_id,generation,native.transport_epoch,turn_id,rpc],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage)?;
+        let prior: Option<(String, String)> = tx.query_row("SELECT record,state FROM native_choices WHERE session_id=?1 AND generation=?2 AND transport_epoch=?3 AND turn_id=?4 AND native_request_id=?5",params![native.identity.session_id,generation,native.transport_epoch,turn_id,rpc],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(crate::journal::metadata_error)?;
         if let Some((raw, state)) = prior {
             let previous: ChoiceRecord = serde_json::from_str(&raw).map_err(storage)?;
             if previous.request_digest != request_digest {
@@ -517,7 +517,7 @@ impl Journal {
             }
             return Ok(previous);
         }
-        let count: i64 = tx.query_row("SELECT COUNT(*) FROM native_choices WHERE session_id=?1 AND generation=?2 AND state IN('pending','decision_recorded')",params![native.identity.session_id,generation],|r|r.get(0)).map_err(storage)?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM native_choices WHERE session_id=?1 AND generation=?2 AND state IN('pending','decision_recorded')",params![native.identity.session_id,generation],|r|r.get(0)).map_err(crate::journal::metadata_error)?;
         if count >= MAX_PARKED_CHOICES {
             return Err(ErrorCode::ResourceLimit);
         }
@@ -550,7 +550,7 @@ impl Journal {
             ],
         )
         .map_err(storage)?;
-        tx.execute("INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,'native_choice_created',?3)",params![principal,record.choice_id,now]).map_err(storage)?;
+        tx.execute("INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,'native_choice_created',?3)",params![principal,record.choice_id,now]).map_err(crate::journal::metadata_error)?;
         crate::teammate_stall::record(
             &tx,
             &native.identity,
@@ -558,7 +558,7 @@ impl Journal {
             &record.choice_id,
             now,
         )?;
-        tx.commit().map_err(storage)?;
+        tx.commit().map_err(crate::journal::metadata_error)?;
         Ok(record)
     }
 
@@ -579,7 +579,7 @@ impl Journal {
                 "UPDATE native_choices SET state='unknown' WHERE choice_id=?1 AND state IN('decision_recorded','response_submitting')",
                 [choice_id],
             )
-            .map_err(storage)
+            .map_err(crate::journal::metadata_error)
         };
         let prepared = (|| {
             let tx = self
@@ -609,7 +609,7 @@ impl Journal {
                         .ok_or(ErrorCode::PendingMismatch)?],
                     |r| r.get(0),
                 )
-                .map_err(storage)?;
+                .map_err(crate::journal::metadata_error)?;
             let request: ControlRequest = serde_json::from_str(&payload).map_err(storage)?;
             let Action::Choose(args) = request.action else {
                 return Err(ErrorCode::PendingMismatch);

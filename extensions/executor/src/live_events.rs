@@ -176,7 +176,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let configuration = journal::config(&tx)?;
         let current = journal::session(&tx, session_id)?;
         journal::profile(&configuration, &current.2)?;
@@ -200,7 +200,7 @@ impl Journal {
         let after = i64::try_from(args.after).map_err(storage)?;
         let mut query = tx
             .prepare("SELECT cursor,event FROM execution_events WHERE session_id=?1 AND generation=?2 AND cursor>?3 ORDER BY cursor LIMIT ?4")
-            .map_err(storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let stored = query
             .query_map(
                 params![
@@ -211,7 +211,7 @@ impl Journal {
                 ],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
             )
-            .map_err(storage)?
+            .map_err(crate::journal::metadata_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(storage)?;
         let limit = ROW_TEXT_BYTES.min(args.max_text_bytes as usize);

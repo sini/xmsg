@@ -41,6 +41,29 @@ pub(crate) fn metadata_error(error: rusqlite::Error) -> ErrorCode {
         ErrorCode::Storage
     }
 }
+
+/// Retry a pure pre-effect journal operation on `JournalBusy`, bounded by `deadline`.
+///
+/// SQLite guarantees `SQLITE_BUSY` on `BEGIN IMMEDIATE` acquires no write lock and `SQLITE_BUSY` on
+/// `COMMIT` leaves the transaction open and uncommitted (`rusqlite::Transaction::drop` rolls it
+/// back). Post-effect commits MUST NOT use this helper.
+pub(crate) fn retry_pre_effect<T>(
+    deadline: std::time::Instant,
+    mut op: impl FnMut() -> Result<T, ErrorCode>,
+) -> Result<T, ErrorCode> {
+    loop {
+        match op() {
+            Err(ErrorCode::JournalBusy) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .min(std::time::Duration::from_millis(10)),
+                );
+            }
+            other => return other,
+        }
+    }
+}
 fn sql_u64(value: u64) -> Result<i64, ErrorCode> {
     i64::try_from(value).map_err(|_| ErrorCode::InvalidConfiguration)
 }
@@ -137,10 +160,11 @@ impl Journal {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(metadata_error)?;
-        db.busy_timeout(RUNTIME_BUSY_TIMEOUT).map_err(storage)?;
+        db.busy_timeout(RUNTIME_BUSY_TIMEOUT)
+            .map_err(metadata_error)?;
         // Overwritten rows (a scrubbed choice answer) leave no bytes behind in the file.
         db.pragma_update(None, "secure_delete", true)
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         let after = std::fs::symlink_metadata(&path).map_err(storage)?;
         if after.dev() != metadata.dev() || after.ino() != metadata.ino() {
             return Err(ErrorCode::InvalidConfiguration);
@@ -170,11 +194,11 @@ impl Journal {
           CREATE TABLE IF NOT EXISTS admissions(id INTEGER PRIMARY KEY AUTOINCREMENT,principal TEXT NOT NULL,request_id TEXT NOT NULL,verb TEXT NOT NULL,target TEXT NOT NULL,policy_revision INTEGER NOT NULL,payload TEXT NOT NULL,resolved TEXT NOT NULL,session_id TEXT,UNIQUE(principal,request_id));
           CREATE TABLE IF NOT EXISTS decisions(approval_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,decision TEXT NOT NULL,payload TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,principal TEXT,request_id TEXT NOT NULL,event TEXT NOT NULL,at INTEGER NOT NULL,carrier_asserted_actor TEXT);
-          CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,operation_digest TEXT NOT NULL,policy_revision TEXT NOT NULL,expires_at INTEGER NOT NULL,option_id TEXT NOT NULL,consumed INTEGER NOT NULL DEFAULT 0);").map_err(storage)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS runtime_control(singleton INTEGER PRIMARY KEY CHECK(singleton=1),disabled INTEGER NOT NULL CHECK(disabled IN(0,1))); INSERT OR IGNORE INTO runtime_control VALUES(1,0);").map_err(storage)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS caller_receipts(admission_id INTEGER PRIMARY KEY,receipt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS caller_revocations(record_id TEXT NOT NULL,record_revision INTEGER NOT NULL,revoked_at INTEGER NOT NULL,PRIMARY KEY(record_id,record_revision));").map_err(storage)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS owner_record_requests(request_id TEXT PRIMARY KEY,input_digest TEXT NOT NULL,response_revision INTEGER NOT NULL);").map_err(storage)?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS session_delegations(principal TEXT NOT NULL,session_id TEXT NOT NULL,generation INTEGER NOT NULL,verb TEXT NOT NULL,team_id TEXT NOT NULL,profile_id TEXT NOT NULL,policy_revision INTEGER NOT NULL,dispatch_admission INTEGER NOT NULL,PRIMARY KEY(principal,session_id,generation,verb));").map_err(storage)?;
+          CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,generation INTEGER NOT NULL,turn_id TEXT NOT NULL,operation_digest TEXT NOT NULL,policy_revision TEXT NOT NULL,expires_at INTEGER NOT NULL,option_id TEXT NOT NULL,consumed INTEGER NOT NULL DEFAULT 0);").map_err(metadata_error)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS runtime_control(singleton INTEGER PRIMARY KEY CHECK(singleton=1),disabled INTEGER NOT NULL CHECK(disabled IN(0,1))); INSERT OR IGNORE INTO runtime_control VALUES(1,0);").map_err(metadata_error)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS caller_receipts(admission_id INTEGER PRIMARY KEY,receipt TEXT NOT NULL); CREATE TABLE IF NOT EXISTS caller_revocations(record_id TEXT NOT NULL,record_revision INTEGER NOT NULL,revoked_at INTEGER NOT NULL,PRIMARY KEY(record_id,record_revision));").map_err(metadata_error)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS owner_record_requests(request_id TEXT PRIMARY KEY,input_digest TEXT NOT NULL,response_revision INTEGER NOT NULL);").map_err(metadata_error)?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS session_delegations(principal TEXT NOT NULL,session_id TEXT NOT NULL,generation INTEGER NOT NULL,verb TEXT NOT NULL,team_id TEXT NOT NULL,profile_id TEXT NOT NULL,policy_revision INTEGER NOT NULL,dispatch_admission INTEGER NOT NULL,PRIMARY KEY(principal,session_id,generation,verb));").map_err(metadata_error)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS public_launch_records(
                 session_id TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -183,45 +207,45 @@ impl Journal {
                 PRIMARY KEY(session_id,generation)
              );",
         )
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
         let mut db = db;
         {
             let migration = db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
             let present: bool = migration.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit') WHERE name='carrier_asserted_actor')",
                 [], |row| row.get(0),
-            ).map_err(storage)?;
+            ).map_err(metadata_error)?;
             if !present {
                 migration
                     .execute(
                         "ALTER TABLE audit ADD COLUMN carrier_asserted_actor TEXT",
                         [],
                     )
-                    .map_err(storage)?;
+                    .map_err(metadata_error)?;
             }
             let boot_column: bool = migration.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('public_launch_records') WHERE name='boot_id')",
                 [],
                 |row| row.get(0),
-            ).map_err(storage)?;
+            ).map_err(metadata_error)?;
             if !boot_column {
                 migration.execute(
                     "ALTER TABLE public_launch_records ADD COLUMN boot_id TEXT NOT NULL DEFAULT ''",
                     [],
-                ).map_err(storage)?;
+                ).map_err(metadata_error)?;
             }
             migration
                 .execute("DELETE FROM public_launch_records WHERE boot_id=''", [])
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
             if let Some(boot) = crate::supervisor::launch_boot_id() {
                 migration
                     .execute(
                         "DELETE FROM public_launch_records WHERE boot_id<>?1",
                         [boot],
                     )
-                    .map_err(storage)?;
+                    .map_err(metadata_error)?;
             }
             migration
                 .execute_batch(
@@ -229,8 +253,8 @@ impl Journal {
                  CREATE INDEX IF NOT EXISTS public_launch_boot_process
                     ON public_launch_records(boot_id,pid,proc_start);",
                 )
-                .map_err(storage)?;
-            migration.commit().map_err(storage)?;
+                .map_err(metadata_error)?;
+            migration.commit().map_err(metadata_error)?;
         }
         reconcile_control(&mut db, configuration)?;
         crate::execution::initialize(&db)?;
@@ -413,7 +437,7 @@ impl Journal {
                     "INSERT INTO verified_callers(principal,attestor_epoch,registration_digest,updated_at) VALUES(?1,?2,?3,?4) ON CONFLICT(principal) DO UPDATE SET attestor_epoch=excluded.attestor_epoch,registration_digest=excluded.registration_digest,updated_at=excluded.updated_at",
                     params![tp.id(), epoch, stamp.registration_digest, now],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
             }
         }
         let configuration = config(&tx)?;
@@ -595,12 +619,12 @@ impl Journal {
                     "INSERT INTO sessions VALUES(?1,?2,1,NULL,'admitted',?3)",
                     params![&session_id, template.team_id, template.profile_id],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
                 tx.execute(
                     "UPDATE admissions SET session_id=?1 WHERE id=?2",
                     params![session_id, id],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
                 for verb in &template.lifecycle_verbs {
                     tx.execute(
                         "INSERT INTO session_delegations VALUES(?1,?2,1,?3,?4,?5,?6,?7)",
@@ -641,7 +665,7 @@ impl Journal {
                     "UPDATE replacements SET state='cancelled' WHERE session_id=?1 AND from_generation=?2 AND state IN('admitted','stopped')",
                     params![session_id, sql_u64(*stop_gen)?],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
             }
             if let (
                 Action::Replace(args),
@@ -655,7 +679,7 @@ impl Journal {
                     "UPDATE admissions SET session_id=?1 WHERE id=?2",
                     params![session_id, id],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
                 tx.execute(
                     "INSERT INTO replacements(admission_id,session_id,from_generation,reason,note,state,record,next_workspace,created_at) VALUES(?1,?2,?3,?4,?5,'admitted',NULL,NULL,?6)",
                     params![
@@ -739,7 +763,7 @@ impl Journal {
                         "SELECT command FROM native_operations WHERE session_id=?1 AND generation=?2 AND state='turn_budget_refused'
                          UNION ALL SELECT command FROM native_content WHERE session_id=?1 AND generation=?2 AND state='turn_budget_refused' LIMIT 1",
                          params![session_id, sql_u64(*generation)?], |row| row.get(0),
-                    ).optional().map_err(storage)?;
+                    ).optional().map_err(metadata_error)?;
                     raw.map(|raw| serde_json::from_str(&raw).map_err(storage))
                         .transpose()?
                 }
@@ -776,7 +800,7 @@ impl Journal {
                 serde_json::to_string(&reply).map_err(storage)?
             ],
         )
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
         audit(
             &tx,
             principal,
@@ -796,7 +820,7 @@ impl Journal {
                     serde_json::to_string(&caller.receipt()).map_err(storage)?
                 ],
             )
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
             let policy = runtime_policy
                 .as_deref()
                 .ok_or(ErrorCode::CallerReferenceUnavailable)?;
@@ -814,7 +838,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         let mut configuration = config(&tx)?;
         let profile_revocation = matches!(command, AdminCommand::RevokeProfile { .. });
         let record_command = matches!(command, AdminCommand::RevokeCallerQualification { .. });
@@ -843,12 +867,12 @@ impl Journal {
             } => (request_id.clone(), *expected_revision),
         };
         if record_command {
-            let prior:Option<(String,i64)>=tx.query_row("SELECT input_digest,response_revision FROM owner_record_requests WHERE request_id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(storage)?;
+            let prior:Option<(String,i64)>=tx.query_row("SELECT input_digest,response_revision FROM owner_record_requests WHERE request_id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(metadata_error)?;
             if let Some((digest, revision)) = prior {
                 if digest != command_digest {
                     return Err(ErrorCode::RequestConflict);
                 }
-                tx.commit().map_err(storage)?;
+                tx.commit().map_err(metadata_error)?;
                 return u64::try_from(revision).map_err(storage);
             }
         }
@@ -875,12 +899,12 @@ impl Journal {
                     "INSERT OR IGNORE INTO caller_revocations VALUES(?1,?2,?3)",
                     params![record_id, sql_u64(record_revision)?, now],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
                 tx.execute(
                     "INSERT INTO owner_record_requests VALUES(?1,?2,?3)",
                     params![id, command_digest, sql_u64(configuration.revision)?],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
             }
             AdminCommand::DisableRuntime { .. } => {
                 crate::approval::disable_pending(&tx)?;
@@ -888,7 +912,7 @@ impl Journal {
                     "UPDATE runtime_control SET disabled=1 WHERE singleton=1",
                     [],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
                 audit(&tx, "owner-admin", &id, "runtime_disabled", now)?;
                 configuration.revision += 1;
             }
@@ -913,7 +937,7 @@ impl Journal {
                     "UPDATE sessions SET state='unknown' WHERE profile_id=?1 AND state NOT IN('ended','failed')",
                     [profile_id],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
             }
         }
         tx.execute(
@@ -923,7 +947,7 @@ impl Journal {
                 serde_json::to_string(&configuration).map_err(storage)?
             ],
         )
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
         audit(
             &tx,
             "owner-admin",
@@ -935,7 +959,7 @@ impl Journal {
             },
             now,
         )?;
-        tx.commit().map_err(storage)?;
+        tx.commit().map_err(metadata_error)?;
         if profile_revocation {
             if let Some(policy) = &self.runtime_policy {
                 policy.advance_owner_eligibility_revision(expected, configuration.revision);
@@ -978,7 +1002,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         let now = clock()?;
         let historical = match replay(&tx, "approval-channel", &request.request_id, &input)? {
             Some(reply) => Some(reply),
@@ -992,7 +1016,7 @@ impl Journal {
                 "historical_replay",
                 now,
             )?;
-            tx.commit().map_err(storage)?;
+            tx.commit().map_err(metadata_error)?;
             return Ok(reply);
         }
         let Action::Approve(args) = &request.action else {
@@ -1093,7 +1117,7 @@ impl Journal {
                 serde_json::to_string(&reply).map_err(storage)?
             ],
         )
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
         approval_audit(
             &tx,
             asserted_actor,
@@ -1105,7 +1129,7 @@ impl Journal {
             },
             at,
         )?;
-        tx.commit().map_err(storage)?;
+        tx.commit().map_err(metadata_error)?;
         Ok(reply)
     }
 
@@ -1119,7 +1143,7 @@ impl Journal {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Deferred)
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         let configuration = config(&tx)?;
         let can_dispatch_team = |team_id: &str| {
             configuration.grants.iter().any(|g| {
@@ -1130,12 +1154,12 @@ impl Journal {
         };
         let mut stmt = tx
             .prepare("SELECT id, team_id FROM sessions ORDER BY rowid DESC")
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         let rows = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(storage)?
+            .map_err(metadata_error)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         let mut sessions = Vec::new();
         let mut truncated = false;
         let limit = usize::from(args.max_sessions);
@@ -1179,7 +1203,7 @@ impl Journal {
                     [&session_id],
                     |r| r.get(0),
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
             let resolved: crate::capability::ResolvedDispatch =
                 serde_json::from_str(&resolved_raw).map_err(storage)?;
             sessions.push(crate::protocol::SessionSummary {
@@ -1309,7 +1333,7 @@ fn record_approval_decision(
             },
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     let p = pending.ok_or(ErrorCode::PendingMismatch)?;
     if p.7 {
         return Err(ErrorCode::AlreadyConsumed);
@@ -1343,14 +1367,14 @@ fn record_approval_decision(
         "UPDATE approvals SET consumed=1 WHERE id=?1",
         [&args.approval_id],
     )
-    .map_err(storage)?;
+    .map_err(metadata_error)?;
     if native {
         let changed = tx
             .execute(
                 "UPDATE native_pending SET state='decision_recorded' WHERE approval_id=?1 AND state='pending'",
                 [&args.approval_id],
             )
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         if changed != 1 {
             return Err(ErrorCode::AlreadyConsumed);
         }
@@ -1501,12 +1525,12 @@ fn same_lineage(
     {
         let mut stmt = tx
             .prepare("SELECT address FROM bus_addresses WHERE session_id=?1")
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         let addresses: Vec<String> = stmt
             .query_map([session_id], |r| r.get(0))
-            .map_err(storage)?
+            .map_err(metadata_error)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         if addresses.is_empty() {
             return Err(ErrorCode::AttestationUnavailable);
         }
@@ -1519,12 +1543,12 @@ fn same_lineage(
         let gen_i64 = sql_u64(generation)?;
         let mut exec_stmt = tx
             .prepare("SELECT diagnostic_pid FROM executions WHERE session_id=?1 AND generation=?2 AND diagnostic_pid IS NOT NULL")
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         let exec_pids: Vec<i64> = exec_stmt
             .query_map(params![session_id, gen_i64], |r| r.get(0))
-            .map_err(storage)?
+            .map_err(metadata_error)?
             .collect::<Result<Vec<_>, _>>()
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         if !exec_pids.is_empty() {
             let pid = caller_pid.ok_or(ErrorCode::AttestationUnavailable)?;
             for raw_pid in &exec_pids {
@@ -1563,7 +1587,7 @@ pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {
         [],
         |r| r.get(0),
     )
-    .map_err(storage)
+    .map_err(metadata_error)
 }
 
 /// Whether the session's dispatch selected a multiplexer environment; a session with no
@@ -1576,7 +1600,7 @@ pub(crate) fn multiplexer_session(db: &Connection, session: &str) -> Result<bool
             |r| r.get(0),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     let Some(raw) = raw else {
         return Ok(false);
     };
@@ -1599,7 +1623,7 @@ pub(crate) fn resolved_for_target(
         _ => return Err(ErrorCode::UnknownTarget),
     };
     let raw: String = db.query_row("SELECT resolved FROM admissions WHERE session_id=?1 AND verb='\"dispatch\"' ORDER BY id DESC LIMIT 1", [session], |r| r.get(0))
-        .optional().map_err(storage)?.ok_or(ErrorCode::UnknownTarget)?;
+        .optional().map_err(metadata_error)?.ok_or(ErrorCode::UnknownTarget)?;
     serde_json::from_str(&raw).map_err(storage)
 }
 
@@ -1642,7 +1666,7 @@ pub(crate) fn has_current_grant(
         } => (session_id, *generation),
         _ => return Ok(false),
     };
-    let mut query = tx.prepare("SELECT d.principal,d.generation,d.team_id,d.profile_id FROM session_delegations d JOIN sessions s ON s.id=d.session_id WHERE d.session_id=?1 AND d.verb=?2 AND s.team_id=d.team_id AND s.profile_id=d.profile_id").map_err(storage)?;
+    let mut query = tx.prepare("SELECT d.principal,d.generation,d.team_id,d.profile_id FROM session_delegations d JOIN sessions s ON s.id=d.session_id WHERE d.session_id=?1 AND d.verb=?2 AND s.team_id=d.team_id AND s.profile_id=d.profile_id").map_err(metadata_error)?;
     let rows = query
         .query_map(
             params![session_id, serde_json::to_string(&verb).map_err(storage)?],
@@ -1684,7 +1708,7 @@ pub(crate) fn config(tx: &rusqlite::Connection) -> Result<OwnerConfig, ErrorCode
             [],
             |r| r.get(0),
         )
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     serde_json::from_str(&body).map_err(storage)
 }
 fn replay_stored(
@@ -1699,12 +1723,12 @@ fn replay_stored(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     match row {
         None => Ok(None),
         Some((prior, body)) => {
             let mut reply: ControlReply = serde_json::from_str(&body).map_err(storage)?;
-            let reconnect:Option<String>=tx.query_row("SELECT n.command FROM admissions a JOIN native_operations n ON n.admission_id=a.id WHERE a.principal=?1 AND a.request_id=?2 AND a.verb='\"resume\"' AND n.state IN('reconnected','reconnect_unknown')",params![principal,id],|r|r.get(0)).optional().map_err(storage)?;
+            let reconnect:Option<String>=tx.query_row("SELECT n.command FROM admissions a JOIN native_operations n ON n.admission_id=a.id WHERE a.principal=?1 AND a.request_id=?2 AND a.verb='\"resume\"' AND n.state IN('reconnected','reconnect_unknown')",params![principal,id],|r|r.get(0)).optional().map_err(metadata_error)?;
             if let Some(raw) = reconnect {
                 reply.reconnect = Some(serde_json::from_str(&raw).map_err(storage)?);
             }
@@ -1712,7 +1736,7 @@ fn replay_stored(
                 "SELECT n.command FROM admissions a JOIN native_operations n ON a.id=n.admission_id
                  WHERE a.principal=?1 AND a.request_id=?2 AND n.state='turn_budget_refused'",
                 params![principal, id], |row| row.get(0),
-            ).optional().map_err(storage)?;
+            ).optional().map_err(metadata_error)?;
             if let Some(raw) = refusal {
                 reply.turn_budget_refusal = Some(serde_json::from_str(&raw).map_err(storage)?);
             }
@@ -1747,7 +1771,7 @@ pub(crate) fn replay(
 fn reconcile_control(db: &mut Connection, file: &OwnerConfig) -> Result<(), ErrorCode> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     let body = serde_json::to_string(file).map_err(storage)?;
     let stored: Option<(i64, String)> = tx
         .query_row(
@@ -1756,14 +1780,14 @@ fn reconcile_control(db: &mut Connection, file: &OwnerConfig) -> Result<(), Erro
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
-        .map_err(storage)?;
+        .map_err(metadata_error)?;
     match stored {
         None => {
             tx.execute(
                 "INSERT INTO configuration VALUES(1,?1,?2)",
                 params![sql_u64(file.revision)?, body],
             )
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         }
         Some((revision, stored)) => {
             let revision = u64::try_from(revision).map_err(storage)?;
@@ -1777,7 +1801,7 @@ fn reconcile_control(db: &mut Connection, file: &OwnerConfig) -> Result<(), Erro
                     "UPDATE configuration SET revision=?1,body=?2 WHERE singleton=1",
                     params![sql_u64(file.revision)?, body],
                 )
-                .map_err(storage)?;
+                .map_err(metadata_error)?;
                 audit(
                     &tx,
                     "owner-config",
@@ -1788,7 +1812,7 @@ fn reconcile_control(db: &mut Connection, file: &OwnerConfig) -> Result<(), Erro
             }
         }
     }
-    tx.commit().map_err(storage)
+    tx.commit().map_err(metadata_error)
 }
 
 /// The start-time refusal for a configuration file whose control section disagrees with the
@@ -1854,7 +1878,7 @@ pub(crate) fn audit(
         "INSERT INTO audit(principal,request_id,event,at) VALUES(?1,?2,?3,?4)",
         params![principal, id, event, now],
     )
-    .map_err(storage)?;
+    .map_err(metadata_error)?;
     Ok(())
 }
 fn approval_audit(
@@ -1869,7 +1893,7 @@ fn approval_audit(
          VALUES('approval-channel',?1,?2,?3,?4)",
         params![id, event, now, carrier_asserted_actor],
     )
-    .map_err(storage)?;
+    .map_err(metadata_error)?;
     Ok(())
 }
 
@@ -1891,7 +1915,7 @@ pub(crate) fn session(
         },
     )
     .optional()
-    .map_err(storage)?
+    .map_err(metadata_error)?
     .ok_or(ErrorCode::UnknownTarget)
 }
 pub(crate) fn profile<'a>(
@@ -2015,7 +2039,7 @@ pub(crate) fn admit_new(
                 [],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         if live >= i64::from(resolved.budget.worker_slots) {
             return Err(ErrorCode::ResourceLimit);
         }
@@ -2108,7 +2132,7 @@ pub(crate) fn admit_new(
                 params![session_id, sql_u64(*generation)?],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         if !launched {
             return Err(ErrorCode::UnknownTarget);
         }
@@ -2118,7 +2142,7 @@ pub(crate) fn admit_new(
                 [session_id],
                 |r| r.get(0),
             )
-            .map_err(storage)?;
+            .map_err(metadata_error)?;
         if exists {
             return Err(ErrorCode::RequestConflict);
         }

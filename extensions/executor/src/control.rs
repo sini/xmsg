@@ -919,7 +919,7 @@ impl ControlService {
         let old_timeout: u32 = journal
             .db
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         // A reader's lock delays the admission briefly instead of failing it, never past the call.
         journal
             .db
@@ -927,21 +927,23 @@ impl ControlService {
                 crate::journal::RUNTIME_BUSY_TIMEOUT
                     .min(deadline.saturating_duration_since(std::time::Instant::now())),
             )
-            .map_err(|_| ErrorCode::Storage)?;
+            .map_err(crate::journal::metadata_error)?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            journal.admit_attested_bound(
-                &principal,
-                &input,
-                &call.request,
-                self.clock.as_ref(),
-                deadline,
-                lead_address,
-            )
+            crate::journal::retry_pre_effect(deadline, || {
+                journal.admit_attested_bound(
+                    &principal,
+                    &input,
+                    &call.request,
+                    self.clock.as_ref(),
+                    deadline,
+                    lead_address,
+                )
+            })
         }));
         let restored = journal
             .db
             .busy_timeout(std::time::Duration::from_millis(u64::from(old_timeout)))
-            .map_err(|_| ErrorCode::Storage);
+            .map_err(crate::journal::metadata_error);
         restored?;
         match result {
             Ok(result) => result,

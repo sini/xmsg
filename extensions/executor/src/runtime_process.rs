@@ -510,7 +510,9 @@ fn run_session(
             .map_err(|_| ErrorCode::ResourceLimit)?,
         ),
     };
-    journal.bind_native(&binding, unix_now()?)?;
+    retry_metadata(&mut journal, ready_by, |j| {
+        j.bind_native(&binding, unix_now()?)
+    })?;
     let harness_resolver = if let Some((nonce, bus, _)) = claude_session_mcp_launch {
         let resolver = HarnessSessionResolver::new(&bus, nonce, ready_by)?;
         journal.set_harness_address(
@@ -1867,10 +1869,13 @@ impl Session {
         if !matches {
             return Err(ErrorCode::StaleGeneration.into());
         }
-        self.journal.queue_native(id, &unix_now)?;
+        let submit_deadline = self.expires.min(Instant::now() + Duration::from_secs(2));
+        retry_metadata(&mut self.journal, submit_deadline, |j| {
+            j.queue_native(id, &unix_now)
+        })?;
         let mut writer = DeadlineIo::new(
             self.input.as_mut().ok_or(SupervisorError::Protocol)?,
-            self.expires.min(Instant::now() + Duration::from_secs(2)),
+            submit_deadline,
         )?;
         self.journal.submit_native(
             id,
@@ -1959,7 +1964,11 @@ impl Session {
             journal.db.query_row("SELECT a.id FROM admissions a LEFT JOIN native_operations n ON n.admission_id=a.id WHERE n.admission_id IS NULL AND (a.session_id=?1 OR json_extract(a.target,'$.session_id')=?1) AND ((a.verb IN('\"dispatch\"','\"replace\"') AND EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id AND e.session_id=?1 AND e.generation=?2)) OR a.verb IN('\"send\"','\"steer\"','\"interrupt\"')) ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,a.id LIMIT 1",rusqlite::params![&identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
         })?;
         if let Some(id) = next {
-            if let Err(err) = self.journal.queue_native(id, &unix_now) {
+            if let Err(SupervisorError::Journal(err)) =
+                retry_metadata(&mut self.journal, deadline, |j| {
+                    j.queue_native(id, &unix_now)
+                })
+            {
                 if !matches!(err, ErrorCode::JournalBusy | ErrorCode::Storage) {
                     retry_metadata(&mut self.journal, deadline, |journal| {
                         journal.settle_refused_operation(id, err, &unix_now)
@@ -2090,7 +2099,7 @@ impl Session {
                         ],
                         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
                     )
-                    .map_err(|_| ErrorCode::Storage)?;
+                    .map_err(crate::journal::metadata_error)?;
                 let mut bytes = 0usize;
                 for row in rows {
                     let (cursor, raw) = row.map_err(|_| ErrorCode::Storage)?;
