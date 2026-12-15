@@ -456,6 +456,7 @@ async fn https_discovery_exchange_and_refresh_use_the_fixture_provider() {
     let pending = provider.begin(None).unwrap();
     let (code, state) = fixture.authorize(&pending.authorization_url);
     fixture.set_code_claim(&code, "iss", json!(ALIAS));
+    fixture.set_code_claim(&code, "preferred_username", Value::Null);
     let login = provider
         .exchange(pending, &code, &state, NOW)
         .await
