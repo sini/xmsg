@@ -47,6 +47,8 @@ concurrency:
   group: >-
     ${{ (github.event_name == 'workflow_dispatch' && inputs.lane == 'pre-land-trust')
         && format('train-trust-{0}', github.run_id)
+        || (github.event_name == 'push' && vars.CI_TRAIN_ON_PUSH != 'on')
+        && format('train-dormant-{0}', github.run_id)
         || 'train-main' }}
   cancel-in-progress: false
 
