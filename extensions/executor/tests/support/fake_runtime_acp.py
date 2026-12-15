@@ -40,8 +40,6 @@ import time
 if len(sys.argv) > 4 and sys.argv[3] == "slow-start":
     # A cold native start: nothing on the wire until the adapter is ready.
     time.sleep(float(sys.argv[4]))
-# Every request answered late: no single reply is slow, the whole startup is.
-slow_each = float(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[3] == "slow-each" else 0
 if len(sys.argv) > 3 and sys.argv[3] == "stderr-flood":
     # 1 MiB of stderr: more than the log keeps and the pipe holds, so only a drained pipe lets it exit.
     for _ in range(1024):
@@ -76,8 +74,6 @@ def configuration():
 for raw in sys.stdin:
     frame = json.loads(raw)
     method = frame.get("method")
-    if slow_each and method:
-        time.sleep(slow_each)
     with open(trace, "a", encoding="utf-8") as output:
         output.write(json.dumps(frame) + "\n")
         output.flush()

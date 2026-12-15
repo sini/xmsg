@@ -829,6 +829,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let stop_scenario = matches!(
         scenario,
         AcpScenario::Stop
+            | AcpScenario::StartupTotal
             | AcpScenario::Readiness
             | AcpScenario::ReadinessPrefix
             | AcpScenario::ReadinessNewSocketDir
@@ -1060,11 +1061,14 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             .push("stderr-flood".into());
     }
     if startup_total {
-        // Four replies of 1.2 s each: every one inside 3 s, the whole startup well past it.
-        configuration.startup_timeout_ms = Some(3_000);
-        configuration.programs[0]
-            .arguments
-            .extend(["slow-each".into(), "1.2".into()]);
+        fs::write(
+            configuration
+                .paths
+                .journal
+                .with_extension("startup-deadlines"),
+            [],
+        )
+        .unwrap();
     }
     if fairness {
         configuration.programs[0].arguments.extend([
@@ -1562,7 +1566,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     } else {
         controller.start_admitted_at(&service, 1, &crate::runtime_process::unix_now)
     };
-    if startup_stderr || startup_total || stderr_flood {
+    if startup_stderr || stderr_flood {
         use crate::protocol::{StartupFailureCode, StartupPhase};
         assert!(
             matches!(started, Err(SupervisorError::Unknown)),
@@ -1602,7 +1606,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
                 "the log is not bounded at the cap: {} bytes",
                 log.len()
             );
-        } else if startup_stderr {
+        } else {
             assert_eq!(failure.code, StartupFailureCode::AdapterExited);
             assert_eq!(failure.exit_status, Some(7));
             assert_eq!(failure.phase, Some(StartupPhase::Initialize));
@@ -1617,24 +1621,6 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             assert!(
                 log.contains("xmsg-executor runtime: "),
                 "the local log lost the runtime's own error: {log:?}"
-            );
-        } else {
-            assert_eq!(failure.code, StartupFailureCode::StartupTimeout);
-            assert_eq!(failure.timeout_ms, 3_000);
-            assert!(
-                (3_000..4_000).contains(&failure.elapsed_ms),
-                "the startup deadline was not one bound from the spawn: {failure:?}"
-            );
-            assert!(
-                matches!(
-                    failure.phase,
-                    Some(
-                        StartupPhase::Initialize
-                            | StartupPhase::SessionNew
-                            | StartupPhase::Configure
-                    )
-                ),
-                "the startup deadline fired before the fake adapter's first reply: {failure:?}"
             );
         }
         return;
@@ -2331,6 +2317,32 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             .unwrap();
         assert_eq!(status.state, crate::protocol::SessionState::Stopped);
         assert!(!status.ready, "a stopped teammate still reads ready");
+        if startup_total {
+            let trace = fs::read_to_string(
+                configuration
+                    .paths
+                    .journal
+                    .with_extension("startup-deadlines"),
+            )
+            .unwrap();
+            let observations: Vec<_> = trace
+                .lines()
+                .map(|line| line.split_once(' ').unwrap())
+                .collect();
+            let events: Vec<_> = observations.iter().map(|(event, _)| *event).collect();
+            assert_eq!(
+                events,
+                [
+                    "spawn", "send", "receive", "send", "receive", "send", "receive", "send",
+                    "receive"
+                ]
+            );
+            let deadline = observations[0].1;
+            assert!(
+                observations.iter().all(|(_, value)| *value == deadline),
+                "bootstrap replaced the spawn deadline: {trace}"
+            );
+        }
         service
             .lifecycle(
                 peer(),

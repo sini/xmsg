@@ -157,6 +157,8 @@ fn run_session(
     };
     // One startup deadline from the spawn: the checks, the adapter start and every bootstrap reply.
     let ready_by = expires.min(started + configuration.startup_timeout());
+    #[cfg(test)]
+    record_startup_deadline(&manifest, "spawn", ready_by)?;
     let directory = manifest
         .socket
         .parent()
@@ -405,7 +407,15 @@ fn run_session(
             },
             ready_by,
         )?;
-        finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
+        finish_initialization(
+            &mut reader,
+            &mut driver,
+            &id,
+            &mut input,
+            ready_by,
+            #[cfg(test)]
+            &manifest,
+        )?;
         let content = RuntimeContent::prepare(configuration, &manifest)?;
         let mut mcp_servers = content
             .as_ref()
@@ -435,7 +445,15 @@ fn run_session(
             session,
             ready_by,
         )?;
-        finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
+        finish_initialization(
+            &mut reader,
+            &mut driver,
+            &id,
+            &mut input,
+            ready_by,
+            #[cfg(test)]
+            &manifest,
+        )?;
         let native_session_id = driver
             .native_session_id()
             .ok_or(ErrorCode::NotSupported)?
@@ -463,7 +481,15 @@ fn run_session(
                 operation,
                 ready_by,
             )?;
-            finish_initialization(&mut reader, &mut driver, &id, &mut input, ready_by)?;
+            finish_initialization(
+                &mut reader,
+                &mut driver,
+                &id,
+                &mut input,
+                ready_by,
+                #[cfg(test)]
+                &manifest,
+            )?;
         }
         if !driver.approval_mode_observed()
             || driver.observed_model_id() != Some(program.native_model_id.as_str())
@@ -889,6 +915,35 @@ fn negative_native_reply(event: &Event) -> Option<Frame> {
     }
 }
 
+#[cfg(test)]
+fn record_startup_deadline(
+    manifest: &ChildManifest,
+    event: &str,
+    deadline: Instant,
+) -> Result<(), SupervisorError> {
+    use std::io::{ErrorKind, Write};
+    use std::sync::OnceLock;
+
+    let Backend::Acp { configuration, .. } = &manifest.backend else {
+        return Ok(());
+    };
+    let probe = configuration
+        .paths
+        .journal
+        .with_extension("startup-deadlines");
+    let mut output = match OpenOptions::new().append(true).open(probe) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let offset = deadline
+        .checked_duration_since(*ORIGIN.get_or_init(Instant::now))
+        .ok_or(SupervisorError::Protocol)?;
+    writeln!(output, "{event} {}", offset.as_nanos())?;
+    Ok(())
+}
+
 fn initialize_command(
     journal: &mut Journal,
     manifest: &ChildManifest,
@@ -929,6 +984,8 @@ fn initialize_command(
         &frame,
         &mut writer,
     )?;
+    #[cfg(test)]
+    record_startup_deadline(manifest, "send", expires)?;
     Ok(id)
 }
 
@@ -938,6 +995,7 @@ fn finish_initialization(
     expected: &RequestId,
     input: &mut ChildStdin,
     expires: Instant,
+    #[cfg(test)] manifest: &ChildManifest,
 ) -> Result<(), SupervisorError> {
     loop {
         reader.inner_mut().get_mut().set_deadline(expires);
@@ -962,6 +1020,8 @@ fn finish_initialization(
             }
         }
         if done {
+            #[cfg(test)]
+            record_startup_deadline(manifest, "receive", expires)?;
             return Ok(());
         }
     }
