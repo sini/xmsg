@@ -9234,3 +9234,50 @@ fn f1_commit_contention_arms_keep_outcome_known_and_never_mark_committed() {
         .unwrap();
     assert_eq!(post_state, "unknown");
 }
+
+#[test]
+fn f1_retry_metadata_caps_busy_timeout_to_remaining_deadline() {
+    let mut f = fixture();
+    let send_id = admit_send(&mut f, "req-f1-cap", 101);
+    let journal_path = f
+        .service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .path()
+        .unwrap()
+        .to_owned();
+
+    let locker = rusqlite::Connection::open(&journal_path).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let mut j = f.service.journal.lock().unwrap();
+    j.db.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_millis(50);
+    let res = crate::runtime_process::retry_metadata(&mut j, deadline, |journal| {
+        journal.queue_native(send_id, &|| Ok(101))
+    });
+    let elapsed = started.elapsed();
+
+    assert!(
+        matches!(
+            res,
+            Err(crate::supervisor::SupervisorError::Journal(
+                ErrorCode::JournalBusy
+            ))
+        ),
+        "expected JournalBusy under held lock, got {res:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "retry_metadata must cap SQLite busy_timeout to remaining deadline (~50ms), took {elapsed:?}"
+    );
+    let restored: u32 =
+        j.db.query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(restored, 5000);
+}

@@ -326,6 +326,7 @@
   "lifecycle::tests::f1_commit_contention_arms_keep_outcome_known_and_never_mark_committed",
   "lifecycle::tests::f1_f2_commit_contention_marks_unknown_without_resending",
   "lifecycle::tests::f1_f2_pre_write_busy_recovers_and_settled_op_is_never_clobbered",
+  "lifecycle::tests::f1_retry_metadata_caps_busy_timeout_to_remaining_deadline",
   "lifecycle::tests::f2_post_write_failure_marks_submitting_op_unknown_and_preserves_error",
   "lifecycle::tests::f3_submit_native_decision_tx2_busy_retries_and_writes_once",
   "lifecycle::tests::f4_expire_native_pending_reports_busy_and_recovers_without_reviving",
