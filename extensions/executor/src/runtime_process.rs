@@ -3701,7 +3701,6 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
-        resolver.options.operation_timeout = Duration::from_secs(5);
         resolver.next_check = Instant::now() - Duration::from_secs(1);
         session.harness_resolver = Some(resolver);
         session
@@ -3965,7 +3964,6 @@ mod tests {
             Instant::now() + Duration::from_secs(10),
         )
         .unwrap();
-        resolver.options.operation_timeout = Duration::from_secs(5);
         resolver.next_check = Instant::now() - Duration::from_secs(1);
         session.harness_resolver = Some(resolver);
         session
