@@ -117,7 +117,8 @@ jobs:
           }
           if [ "$(ulimit -n)" -lt 4096 ] 2>/dev/null; then ulimit -n 4096 2>/dev/null || true; fi
           run_captured .artifacts/executor/list cargo +1.88 test --manifest-path "$manifest" --locked -- --list
-          run_captured .artifacts/executor/tests cargo +1.88 test --manifest-path "$manifest" --locked --lib --bins --test contracts --test control_unavailable --test demo_program --doc
+          run_captured .artifacts/executor/tests cargo +1.88 test --manifest-path "$manifest" --locked --lib --bins --test contracts --test control_unavailable --test demo_program
+          run_captured --append .artifacts/executor/tests cargo +1.88 test --manifest-path "$manifest" --locked --doc
           run_captured --append .artifacts/executor/tests cargo +1.88 test --manifest-path "$manifest" --locked --test multiplexer -- --test-threads=4
           platform=linux
           if [[ "$RUNNER_OS" == macOS ]]; then platform=darwin; fi
