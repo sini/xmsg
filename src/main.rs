@@ -2468,6 +2468,27 @@ async fn run_serve(
         let act_obs = _observer.clone();
         let act_engine = engine.clone();
         bg_tasks.push(tokio::spawn(async move {
+            #[derive(Default)]
+            struct WarnRateLimiter {
+                last_logged: Option<tokio::time::Instant>,
+                suppressed: u64,
+            }
+            impl WarnRateLimiter {
+                fn check(&mut self, now: tokio::time::Instant) -> Option<u64> {
+                    const INTERVAL: Duration = Duration::from_secs(60);
+                    if self
+                        .last_logged
+                        .is_none_or(|t| now.saturating_duration_since(t) >= INTERVAL)
+                    {
+                        self.last_logged = Some(now);
+                        Some(std::mem::take(&mut self.suppressed))
+                    } else {
+                        self.suppressed += 1;
+                        None
+                    }
+                }
+            }
+            let mut warn_limiter = WarnRateLimiter::default();
             let mut queue = xmsg::activity::ActivityIngestQueue::default();
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2481,7 +2502,12 @@ async fn run_serve(
                         if let Some(dropped_key) = queue.push(key, first) {
                             if let Ok(mut conn) = act_db.lock() {
                                 if let Ok(mut eng) = act_engine.lock() {
-                                    let _ = eng.mark_evidence_lost(&mut conn, &dropped_key, storage::now_epoch_secs(), tokio::time::Instant::now());
+                                    let now_m = tokio::time::Instant::now();
+                                    if let Err(e) = eng.mark_evidence_lost(&mut conn, &dropped_key, storage::now_epoch_secs(), now_m) {
+                                        if let Some(suppressed) = warn_limiter.check(now_m) {
+                                            tracing::warn!(key = %dropped_key, suppressed, "activity mark_evidence_lost failed: {e}");
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2490,8 +2516,11 @@ async fn run_serve(
                             if let Some(dropped_key) = queue.push(key, more) {
                                 if let Ok(mut conn) = act_db.lock() {
                                     if let Ok(mut eng) = act_engine.lock() {
-                                        if let Err(e) = eng.mark_evidence_lost(&mut conn, &dropped_key, storage::now_epoch_secs(), tokio::time::Instant::now()) {
-                                            tracing::warn!(key = %dropped_key, "activity mark_evidence_lost failed: {e}");
+                                        let now_m = tokio::time::Instant::now();
+                                        if let Err(e) = eng.mark_evidence_lost(&mut conn, &dropped_key, storage::now_epoch_secs(), now_m) {
+                                            if let Some(suppressed) = warn_limiter.check(now_m) {
+                                                tracing::warn!(key = %dropped_key, suppressed, "activity mark_evidence_lost failed: {e}");
+                                            }
                                         }
                                     }
                                 }
@@ -2507,7 +2536,9 @@ async fn run_serve(
                                     Ok(Some(tr)) => transitions.push(tr),
                                     Ok(None) => {}
                                     Err(e) => {
-                                        tracing::warn!(session = %f.session, "activity engine ingest failed: {e}");
+                                        if let Some(suppressed) = warn_limiter.check(now_m) {
+                                            tracing::warn!(session = %f.session, suppressed, "activity engine ingest failed: {e}");
+                                        }
                                         ingest_error = true;
                                     }
                                 }
@@ -2556,11 +2587,17 @@ async fn run_serve(
                         let mut transitions = Vec::new();
                         if let (Ok(mut conn), Ok(mut eng)) = (act_db.lock(), act_engine.lock()) {
                             if let Err(e) = xmsg::activity::store::prune_ended_incarnations(&conn, now_s) {
-                                tracing::warn!("activity prune_ended_incarnations failed: {e}");
+                                if let Some(suppressed) = warn_limiter.check(now_m) {
+                                    tracing::warn!(suppressed, "activity prune_ended_incarnations failed: {e}");
+                                }
                             }
                             match eng.tick_aging(&mut conn, &resolver, now_s, now_m) {
                                 Ok(trs) => transitions = trs,
-                                Err(e) => tracing::warn!("activity tick_aging failed: {e}"),
+                                Err(e) => {
+                                    if let Some(suppressed) = warn_limiter.check(now_m) {
+                                        tracing::warn!(suppressed, "activity tick_aging failed: {e}");
+                                    }
+                                }
                             }
                         }
                         if !transitions.is_empty() {
