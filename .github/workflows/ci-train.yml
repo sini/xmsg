@@ -1,0 +1,278 @@
+name: CI Train (Shadow)
+
+# One non-cancellable active train plus newest-pending coalescing.
+# GitHub Actions concurrency with `cancel-in-progress: false` holds at most one
+# active run and one pending run; a newer arrival cancels and replaces the
+# pending run without cancelling the active run.
+#
+# Manual pre-land trust-gate dispatches (`lane: pre-land-trust`) use their own
+# `train-trust-<run_id>` group so they never wait for or displace `train-main`,
+# and always run with `publish_artifacts: false`.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: "Immutable 40-hex commit SHA to validate (defaults to dispatched ref SHA)"
+        required: false
+        type: string
+        default: ""
+      lane:
+        description: "Execution lane: shadow-train (main train) or pre-land-trust (isolated PR/candidate verdict)"
+        required: false
+        type: choice
+        options:
+          - shadow-train
+          - pre-land-trust
+        default: shadow-train
+      runner_lane:
+        description: "Self-hosted Linux runner lane (ci-pool for routine/train, deploy-reserved for urgent/deploy)"
+        required: false
+        type: choice
+        options:
+          - ci-pool
+          - deploy-reserved
+        default: ci-pool
+      include_macos:
+        description: "Run macOS & macOS Staging workflows for the all-platform verdict"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: >-
+    ${{ (github.event_name == 'workflow_dispatch' && inputs.lane == 'pre-land-trust')
+        && format('train-trust-{0}', github.run_id)
+        || 'train-main' }}
+  cancel-in-progress: false
+
+jobs:
+  admit:
+    # Shadow mode: `on: push` stays dormant until vars.CI_TRAIN_ON_PUSH == 'on'.
+    # Manual `workflow_dispatch` runs an off-peak shadow train or isolated pre-land verdict.
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.CI_TRAIN_ON_PUSH == 'on' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      tree: ${{ steps.resolve.outputs.tree }}
+      lane: ${{ steps.resolve.outputs.lane }}
+      runner_lane: ${{ steps.resolve.outputs.runner_lane }}
+      include_macos: ${{ steps.resolve.outputs.include_macos }}
+      publish_artifacts: ${{ steps.resolve.outputs.publish_artifacts }}
+    steps:
+      - name: Resolve immutable target SHA
+        id: resolve
+        env:
+          INPUT_SHA: ${{ inputs.target_sha || '' }}
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_LANE: ${{ inputs.lane || 'shadow-train' }}
+          INPUT_RUNNER_LANE: ${{ inputs.runner_lane || 'ci-pool' }}
+          INPUT_INCLUDE_MACOS: ${{ inputs.include_macos != false && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          target="${INPUT_SHA:-$EVENT_SHA}"
+          if [[ ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "target_sha must be a 40-hex commit SHA, got: $target" >&2
+            exit 1
+          fi
+          {
+            echo "sha=$target"
+            echo "lane=$INPUT_LANE"
+            echo "runner_lane=$INPUT_RUNNER_LANE"
+            echo "include_macos=$INPUT_INCLUDE_MACOS"
+            # Shadow mode never deploys or publishes artifacts.
+            echo "publish_artifacts=false"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify immutable checkout and record tree
+        id: tree
+        env:
+          TARGET_SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$TARGET_SHA" ]; then
+            echo "checked out SHA ($actual) != admitted SHA ($TARGET_SHA)" >&2
+            exit 1
+          fi
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "Admitted SHA=$actual tree=$tree lane=${{ steps.resolve.outputs.lane }} publish=false"
+
+  ci:
+    needs: admit
+    uses: ./.github/workflows/ci.yml
+    with:
+      train_sha: ${{ needs.admit.outputs.sha }}
+      publish_artifacts: false
+      runner_lane: ${{ needs.admit.outputs.runner_lane }}
+    secrets: inherit
+
+  executor-contracts:
+    needs: admit
+    uses: ./.github/workflows/executor-contracts.yml
+    with:
+      train_sha: ${{ needs.admit.outputs.sha }}
+      runner_lane: ${{ needs.admit.outputs.runner_lane }}
+      runtime_faults_max_parallel: 6
+
+  oci:
+    needs: admit
+    uses: ./.github/workflows/oci.yml
+    with:
+      train_sha: ${{ needs.admit.outputs.sha }}
+      publish_artifacts: false
+    secrets: inherit
+
+  docs:
+    needs: admit
+    uses: ./.github/workflows/docs-pages.yml
+    with:
+      train_sha: ${{ needs.admit.outputs.sha }}
+      publish_artifacts: false
+      runner_lane: ${{ needs.admit.outputs.runner_lane }}
+
+  linux-promotion-verdict:
+    needs: [admit, ci, executor-contracts, oci, docs]
+    if: ${{ always() && needs.admit.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify Linux promotion verdict and SHA consistency
+        env:
+          TARGET_SHA: ${{ needs.admit.outputs.sha }}
+          LANE: ${{ needs.admit.outputs.lane }}
+          CI_RESULT: ${{ needs.ci.result }}
+          CI_SHA: ${{ needs.ci.outputs.verified_sha }}
+          EXEC_RESULT: ${{ needs.executor-contracts.result }}
+          EXEC_SHA: ${{ needs.executor-contracts.outputs.verified_sha }}
+          OCI_RESULT: ${{ needs.oci.result }}
+          OCI_SHA: ${{ needs.oci.outputs.verified_sha }}
+          OCI_PATH: ${{ needs.oci.outputs.image_store_path }}
+          DOCS_RESULT: ${{ needs.docs.result }}
+          DOCS_SHA: ${{ needs.docs.outputs.verified_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          target = os.environ["TARGET_SHA"]
+          checks = {
+              "ci": (os.environ["CI_RESULT"], os.environ["CI_SHA"]),
+              "executor-contracts": (os.environ["EXEC_RESULT"], os.environ["EXEC_SHA"]),
+              "oci": (os.environ["OCI_RESULT"], os.environ["OCI_SHA"]),
+              "docs": (os.environ["DOCS_RESULT"], os.environ["DOCS_SHA"]),
+          }
+          failures = []
+          for name, (res, sha) in checks.items():
+              if res != "success":
+                  failures.append(f"{name}: result={res}")
+              if sha != target:
+                  failures.append(f"{name}: verified_sha={sha!r} != {target!r}")
+          if not os.environ["OCI_PATH"]:
+              failures.append("oci: image_store_path is empty")
+          verdict = {
+              "verdict_type": "linux-promotion",
+              "sha": target,
+              "lane": os.environ["LANE"],
+              "publish_artifacts": False,
+              "oci_image_store_path": os.environ["OCI_PATH"],
+              "checks": {k: {"result": v[0], "verified_sha": v[1]} for k, v in checks.items()},
+              "passed": len(failures) == 0,
+              "failures": failures,
+          }
+          with open(f"linux-promotion-verdict-{target}.json", "w") as f:
+              json.dump(verdict, f, indent=2)
+          print(json.dumps(verdict, indent=2))
+          if failures:
+              sys.exit(1)
+          PY
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: linux-promotion-verdict-${{ needs.admit.outputs.sha }}
+          path: linux-promotion-verdict-${{ needs.admit.outputs.sha }}.json
+          if-no-files-found: warn
+
+  macos:
+    needs: admit
+    if: ${{ needs.admit.outputs.include_macos == 'true' }}
+    uses: ./.github/workflows/macos.yml
+    with:
+      train_sha: ${{ needs.admit.outputs.sha }}
+      publish_artifacts: false
+    secrets: inherit
+
+  macos-staging:
+    needs: admit
+    if: ${{ needs.admit.outputs.include_macos == 'true' }}
+    uses: ./.github/workflows/macos-staging.yml
+    with:
+      train_sha: ${{ needs.admit.outputs.sha }}
+
+  all-platform-verdict:
+    needs: [admit, linux-promotion-verdict, macos, macos-staging]
+    if: ${{ always() && needs.admit.result == 'success' && needs.admit.outputs.include_macos == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all-platform verdict and SHA consistency
+        env:
+          TARGET_SHA: ${{ needs.admit.outputs.sha }}
+          LANE: ${{ needs.admit.outputs.lane }}
+          LINUX_RESULT: ${{ needs.linux-promotion-verdict.result }}
+          MACOS_RESULT: ${{ needs.macos.result }}
+          MACOS_SHA: ${{ needs.macos.outputs.verified_sha }}
+          STAGING_RESULT: ${{ needs.macos-staging.result }}
+          STAGING_SHA: ${{ needs.macos-staging.outputs.verified_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, sys
+          target = os.environ["TARGET_SHA"]
+          failures = []
+          if os.environ["LINUX_RESULT"] != "success":
+              failures.append(f"linux-promotion-verdict: result={os.environ['LINUX_RESULT']}")
+          for name, res, sha in [
+              ("macos", os.environ["MACOS_RESULT"], os.environ["MACOS_SHA"]),
+              ("macos-staging", os.environ["STAGING_RESULT"], os.environ["STAGING_SHA"]),
+          ]:
+              if res != "success":
+                  failures.append(f"{name}: result={res}")
+              if sha != target:
+                  failures.append(f"{name}: verified_sha={sha!r} != {target!r}")
+          verdict = {
+              "verdict_type": "all-platform",
+              "sha": target,
+              "lane": os.environ["LANE"],
+              "publish_artifacts": False,
+              "linux_promotion": os.environ["LINUX_RESULT"],
+              "macos": {"result": os.environ["MACOS_RESULT"], "verified_sha": os.environ["MACOS_SHA"]},
+              "macos_staging": {"result": os.environ["STAGING_RESULT"], "verified_sha": os.environ["STAGING_SHA"]},
+              "passed": len(failures) == 0,
+              "failures": failures,
+          }
+          with open(f"all-platform-verdict-{target}.json", "w") as f:
+              json.dump(verdict, f, indent=2)
+          print(json.dumps(verdict, indent=2))
+          if failures:
+              sys.exit(1)
+          PY
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: all-platform-verdict-${{ needs.admit.outputs.sha }}
+          path: all-platform-verdict-${{ needs.admit.outputs.sha }}.json
+          if-no-files-found: warn

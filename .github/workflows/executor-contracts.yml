@@ -7,10 +7,30 @@ on:
     branches: [main]
     paths: ['extensions/executor/**', 'src/**', 'Cargo.toml', '.github/workflows/executor-contracts.yml']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      train_sha:
+        description: "Immutable 40-hex commit SHA frozen by the train"
+        required: true
+        type: string
+      runner_lane:
+        description: "Runner lane: ci-pool (routine/train) or deploy-reserved (urgent/deploy)"
+        required: false
+        type: string
+        default: "ci-pool"
+      runtime_faults_max_parallel:
+        description: "Max parallel hosted shards for runtime-source-faults"
+        required: false
+        type: number
+        default: 2
+    outputs:
+      verified_sha:
+        description: "Verified checked-out commit SHA"
+        value: ${{ jobs.runtime-source-completion.outputs.verified_sha }}
 concurrency:
   # Pushes share one group per branch so a newer push replaces an older queued run;
-  # a running main run is never cancelled. Manual dispatches keep their own group.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
+  # a running main run is never cancelled. Manual dispatches and workflow_call keep their own group.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
@@ -27,14 +47,23 @@ jobs:
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
       - name: Install declared minimum toolchain
         run: rustup toolchain install 1.88 --profile minimal --component clippy --component rustfmt
       - name: Standalone contracts, inventory and measured census
         shell: bash
+        env:
+          TRAIN_SHA: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
         run: |
           set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [ -n "$TRAIN_SHA" ] && [ "$actual" != "$TRAIN_SHA" ]; then
+            echo "checked out SHA ($actual) != train_sha ($TRAIN_SHA)" >&2
+            exit 1
+          fi
           mkdir -p .artifacts/executor
-          XMSG_BUILD_REVISION="$GITHUB_SHA" cargo +1.88 build --locked --no-default-features --features daemon --bin xmsg
+          XMSG_BUILD_REVISION="${TRAIN_SHA:-$GITHUB_SHA}" cargo +1.88 build --locked --no-default-features --features daemon --bin xmsg
           export XMSG_EXECUTOR_FIXTURE_DAEMON="$PWD/target/debug/xmsg"
           export XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256
           XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256=$(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$XMSG_EXECUTOR_FIXTURE_DAEMON")
@@ -71,18 +100,18 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: ${{ (github.event_name == 'workflow_call' && inputs.runtime_faults_max_parallel) || 2 }}
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: 8
-      SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+      SOURCE_HEAD: ${{ github.event_name == 'workflow_call' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
       - name: Install declared minimum toolchain
         run: rustup toolchain install 1.88 --profile minimal
       - name: Prefetch public dependencies and run the reviewed fake-only source controller
@@ -166,19 +195,23 @@ jobs:
   runtime-source-completion:
     needs: runtime-source-faults
     if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always()) }}
+    outputs:
+      verified_sha: ${{ steps.verify_completion.outputs.verified_sha }}
     runs-on: >-
       ${{ vars.LINUX_RUNNER == '' && github.repository != '' &&
           ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
            (github.event_name == 'pull_request' &&
             github.event.pull_request.head.repo.full_name != '' &&
             github.event.pull_request.head.repo.full_name == github.repository) ||
-           github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
-          fromJSON('["self-hosted","Linux","X64","nix"]') || 'ubuntu-latest' }}
+           github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || github.event_name == 'schedule') &&
+          ((github.event_name == 'workflow_call' && inputs.runner_lane == 'deploy-reserved' && vars.RESERVED_DEPLOY_RUNNER == 'on' && fromJSON('["self-hosted","Linux","X64","nix","deploy-reserved"]')) ||
+           (vars.CI_POOL_LABELLED == 'on' && !(github.event_name == 'workflow_call' && inputs.runner_lane == 'deploy-reserved') && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]')) ||
+           fromJSON('["self-hosted","Linux","X64","nix"]')) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -186,13 +219,15 @@ jobs:
           pattern: executor-runtime-shard-*
           path: ${{ runner.temp }}/executor-runtime-shards
       - name: Require all registered cases and refusal controls
+        id: verify_completion
         env:
           SOURCE_RESULT: ${{ needs.runtime-source-faults.result }}
-          SOURCE_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          SOURCE_HEAD: ${{ github.event_name == 'workflow_call' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           test "$SOURCE_RESULT" = success
           test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          echo "verified_sha=$SOURCE_HEAD" >> "$GITHUB_OUTPUT"
           checkout=$(mktemp -d "$RUNNER_TEMP/executor-runtime-checkout.XXXXXX")
           git_dir=$(git rev-parse --absolute-git-dir)
           # Compare the hosted shard modes against Git's canonical checkout modes,

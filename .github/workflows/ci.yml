@@ -14,12 +14,32 @@ on:
         default: false
   schedule:
     - cron: '0 6 * * 1'
+  workflow_call:
+    inputs:
+      train_sha:
+        description: "Immutable 40-hex commit SHA frozen by the train"
+        required: true
+        type: string
+      publish_artifacts:
+        description: "Whether to publish Attic cache (false in shadow & pre-land)"
+        required: false
+        type: boolean
+        default: false
+      runner_lane:
+        description: "Runner lane: ci-pool (routine/train) or deploy-reserved (urgent/deploy)"
+        required: false
+        type: string
+        default: "ci-pool"
+    outputs:
+      verified_sha:
+        description: "Verified checked-out commit SHA"
+        value: ${{ jobs.fmt.outputs.verified_sha }}
 
-# Cancel superseded PR runs; non-PR runs use run_id so main pushes never cancel or queue.
+# Cancel superseded PR runs; non-PR runs use run_id so main pushes and workflow_call never cancel or queue.
 concurrency:
   # Pushes share one group per branch so a newer push replaces an older queued run;
-  # a running main run is never cancelled. Manual dispatches keep their own group.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
+  # a running main run is never cancelled. Manual dispatches and workflow_call keep their own group.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -72,6 +92,8 @@ jobs:
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
       - name: Install Rust toolchain and fetch locked dependencies
         run: |
           rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
@@ -95,6 +117,8 @@ jobs:
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
       - name: Install Rust toolchain, fetch locked dependencies, and pre-build test binaries
         run: |
           rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
@@ -121,12 +145,15 @@ jobs:
            (github.event_name == 'pull_request' &&
             github.event.pull_request.head.repo.full_name != '' &&
             github.event.pull_request.head.repo.full_name == github.repository) ||
-           github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') &&
-          fromJSON('["self-hosted","Linux","X64","nix"]') || 'ubuntu-latest' }}
+           github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || github.event_name == 'schedule') &&
+          ((github.event_name == 'workflow_call' && inputs.runner_lane == 'deploy-reserved' && vars.RESERVED_DEPLOY_RUNNER == 'on' && fromJSON('["self-hosted","Linux","X64","nix","deploy-reserved"]')) ||
+           (vars.CI_POOL_LABELLED == 'on' && !(github.event_name == 'workflow_call' && inputs.runner_lane == 'deploy-reserved') && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]')) ||
+           fromJSON('["self-hosted","Linux","X64","nix"]')) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - name: Require successful pairing mutant shards
@@ -152,6 +179,8 @@ jobs:
       CARGO_BUILD_JOBS: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
       - name: Install pinned Cargo and fetch dependencies
         run: |
           msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
@@ -175,6 +204,8 @@ jobs:
       CARGO_BUILD_JOBS: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
       - name: Install pinned Cargo and fetch dependencies
         run: |
           rustup toolchain install 1.95.0 --profile minimal
@@ -195,6 +226,8 @@ jobs:
       CARGO_BUILD_JOBS: 8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
       - name: Install Rust toolchain and fetch dependencies
         run: |
           rustup toolchain install 1.95.0 --profile minimal
@@ -219,6 +252,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - name: Require successful tailnet mutant shards
@@ -243,6 +277,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - name: Guard Mission Control command fixtures and private native review
@@ -264,6 +299,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -312,7 +348,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -346,6 +382,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -364,7 +401,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -398,6 +435,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -417,7 +455,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -451,6 +489,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -470,7 +509,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -508,6 +547,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -528,7 +568,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -558,6 +598,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - name: Require successful shard jobs
@@ -576,11 +617,25 @@ jobs:
 
   fmt:
     if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    outputs:
+      verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
     runs-on: *linux-runner
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
           persist-credentials: false
+      - name: Verify immutable SHA
+        id: verify_sha
+        env:
+          TRAIN_SHA: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+        run: |
+          actual=$(git rev-parse HEAD)
+          if [ -n "$TRAIN_SHA" ] && [ "$actual" != "$TRAIN_SHA" ]; then
+            echo "checked out SHA ($actual) != train_sha ($TRAIN_SHA)" >&2
+            exit 1
+          fi
+          echo "verified_sha=$actual" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/linux-nix
       - run: nix fmt -- --ci
         working-directory: ci
@@ -596,6 +651,8 @@ jobs:
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
       - name: Install toolchain
         run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
       - name: Prepare both dependency graphs in the normal Cargo target
@@ -645,6 +702,8 @@ jobs:
       CARGO_BUILD_JOBS: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
       - name: Fetch locked crates and pre-build test binary
         run: |
           rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
