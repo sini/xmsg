@@ -3851,6 +3851,56 @@ mod tests {
             "with no pin the request is refused for the missing lock, not for configuration: {err:?}"
         );
     }
+
+    #[test]
+    fn fdinfo_flock_holders_matches_ino_across_overlay_dev_mismatch() {
+        // Exact uplink-dev overlayfs values: fstat reports 00:26 (st_dev=38) while fdinfo reports 00:25.
+        let overlay_st_dev: u64 = 38;
+        assert_eq!(
+            (dev_major(overlay_st_dev), dev_minor(overlay_st_dev)),
+            (0, 0x26)
+        );
+        let info = "pos:\t0\nflags:\t0100000\nmnt_id:\t2839\nino:\t11562145\n\
+                    lock:\t1: FLOCK  ADVISORY  WRITE 6 00:25:11562145 0 EOF\n";
+        assert_eq!(
+            fdinfo_flock_holders(info, 11_562_145).collect::<Vec<_>>(),
+            vec![6]
+        );
+        assert!(fdinfo_flock_holders(info, 11_562_146).next().is_none());
+
+        // Also exercise attested_lock_holder with a mock proc_root where the file's fstat dev
+        // differs from fdinfo's lock dev (00:25 vs non-00:25).
+        use std::os::unix::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("presence.lock");
+        fs::write(&target, b"").unwrap();
+        let meta = fs::metadata(&target).unwrap();
+        let ino = meta.ino();
+        let pid_dir = root.path().join("6");
+        fs::create_dir_all(pid_dir.join("fd")).unwrap();
+        fs::create_dir_all(pid_dir.join("fdinfo")).unwrap();
+        std::os::unix::fs::symlink(&target, pid_dir.join("fd/3")).unwrap();
+        let other_maj = if dev_major(meta.dev()) == 0xfe {
+            0
+        } else {
+            0xfe
+        };
+        fs::write(
+            pid_dir.join("fdinfo/3"),
+            format!("pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 6 {other_maj:02x}:25:{ino} 0 EOF\n"),
+        )
+        .unwrap();
+        let missing_locks = root.path().join("proc_locks");
+        fs::write(&missing_locks, b"").unwrap();
+        assert_eq!(
+            attested_lock_holder(root.path(), &missing_locks, 6, meta.dev(), ino).unwrap(),
+            Some(6)
+        );
+        assert_eq!(
+            attested_lock_holder(root.path(), &missing_locks, 6, meta.dev(), ino + 1).unwrap(),
+            None
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -3961,55 +4011,5 @@ mod attribution_spawn_tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn fdinfo_flock_holders_matches_ino_across_overlay_dev_mismatch() {
-        // Exact uplink-dev overlayfs values: fstat reports 00:26 (st_dev=38) while fdinfo reports 00:25.
-        let overlay_st_dev: u64 = 38;
-        assert_eq!(
-            (dev_major(overlay_st_dev), dev_minor(overlay_st_dev)),
-            (0, 0x26)
-        );
-        let info = "pos:\t0\nflags:\t0100000\nmnt_id:\t2839\nino:\t11562145\n\
-                    lock:\t1: FLOCK  ADVISORY  WRITE 6 00:25:11562145 0 EOF\n";
-        assert_eq!(
-            fdinfo_flock_holders(info, 11_562_145).collect::<Vec<_>>(),
-            vec![6]
-        );
-        assert!(fdinfo_flock_holders(info, 11_562_146).next().is_none());
-
-        // Also exercise attested_lock_holder with a mock proc_root where the file's fstat dev
-        // differs from fdinfo's lock dev (00:25 vs non-00:25).
-        use std::os::unix::fs::MetadataExt;
-        let root = tempfile::tempdir().unwrap();
-        let target = root.path().join("presence.lock");
-        fs::write(&target, b"").unwrap();
-        let meta = fs::metadata(&target).unwrap();
-        let ino = meta.ino();
-        let pid_dir = root.path().join("6");
-        fs::create_dir_all(pid_dir.join("fd")).unwrap();
-        fs::create_dir_all(pid_dir.join("fdinfo")).unwrap();
-        std::os::unix::fs::symlink(&target, pid_dir.join("fd/3")).unwrap();
-        let other_maj = if dev_major(meta.dev()) == 0xfe {
-            0
-        } else {
-            0xfe
-        };
-        fs::write(
-            pid_dir.join("fdinfo/3"),
-            format!("pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 6 {other_maj:02x}:25:{ino} 0 EOF\n"),
-        )
-        .unwrap();
-        let missing_locks = root.path().join("proc_locks");
-        fs::write(&missing_locks, b"").unwrap();
-        assert_eq!(
-            attested_lock_holder(root.path(), &missing_locks, 6, meta.dev(), ino).unwrap(),
-            Some(6)
-        );
-        assert_eq!(
-            attested_lock_holder(root.path(), &missing_locks, 6, meta.dev(), ino + 1).unwrap(),
-            None
-        );
     }
 }
