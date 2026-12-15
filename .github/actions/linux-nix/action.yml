@@ -20,18 +20,36 @@ runs:
           ${{ inputs.package-cache == 'true' && 'fallback = true' || '' }}
     - name: Enable flake commands for this job
       shell: bash
-      env:
-        NIX_GITHUB_TOKEN: ${{ github.token }}
       run: |
         {
           echo 'NIX_CONFIG<<XMSG_NIX_CONFIG'
           printf '%s\n' "${NIX_CONFIG:-}"
           echo 'extra-experimental-features = nix-command flakes'
-          if [ -n "${NIX_GITHUB_TOKEN:-}" ]; then
-            printf 'extra-access-tokens = github.com=%s\n' "$NIX_GITHUB_TOKEN"
-          fi
           echo 'XMSG_NIX_CONFIG'
         } >> "$GITHUB_ENV"
+    - name: Hydrate locked flake inputs
+      shell: bash
+      env:
+        NIX_GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        if [ -n "${NIX_GITHUB_TOKEN:-}" ]; then
+          export NIX_CONFIG="${NIX_CONFIG:+${NIX_CONFIG}$'\n'}extra-access-tokens = github.com=${NIX_GITHUB_TOKEN}"
+        fi
+        nix flake prefetch-inputs . --no-write-lock-file >/dev/null
+        nix flake prefetch-inputs ./ci --no-write-lock-file >/dev/null
+    - name: Verify no Nix access-token in subsequent step env
+      shell: bash
+      run: |
+        case "${NIX_CONFIG:-}" in
+          *access-tokens*)
+            echo "unexpected access-tokens in NIX_CONFIG outside hydration step" >&2
+            exit 1
+            ;;
+        esac
+        if [ -n "${NIX_GITHUB_TOKEN:-}" ]; then
+          echo "unexpected NIX_GITHUB_TOKEN outside hydration step" >&2
+          exit 1
+        fi
     - name: Supply pinned CI utilities
       shell: bash
       run: |
