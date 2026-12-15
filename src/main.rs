@@ -2468,27 +2468,7 @@ async fn run_serve(
         let act_obs = _observer.clone();
         let act_engine = engine.clone();
         bg_tasks.push(tokio::spawn(async move {
-            #[derive(Default)]
-            struct WarnRateLimiter {
-                last_logged: Option<tokio::time::Instant>,
-                suppressed: u64,
-            }
-            impl WarnRateLimiter {
-                fn check(&mut self, now: tokio::time::Instant) -> Option<u64> {
-                    const INTERVAL: Duration = Duration::from_secs(60);
-                    if self
-                        .last_logged
-                        .is_none_or(|t| now.saturating_duration_since(t) >= INTERVAL)
-                    {
-                        self.last_logged = Some(now);
-                        Some(std::mem::take(&mut self.suppressed))
-                    } else {
-                        self.suppressed += 1;
-                        None
-                    }
-                }
-            }
-            let mut warn_limiter = WarnRateLimiter::default();
+            let mut warn_limiter = ActivityWarnRateLimiter::default();
             let mut queue = xmsg::activity::ActivityIngestQueue::default();
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -4418,6 +4398,40 @@ mod claude_install_cli_tests {
                 Cli::try_parse_from(arguments).is_ok(),
                 "installed harness command refused its literal database pin"
             );
+        }
+    }
+
+    #[test]
+    fn activity_warn_rate_limiter_suppresses_and_counts_within_window() {
+        let mut limiter = ActivityWarnRateLimiter::default();
+        let t0 = tokio::time::Instant::now();
+        assert_eq!(limiter.check(t0), Some(0));
+        assert_eq!(limiter.check(t0 + Duration::from_secs(10)), None);
+        assert_eq!(limiter.check(t0 + Duration::from_secs(59)), None);
+        assert_eq!(limiter.check(t0 + Duration::from_secs(60)), Some(2));
+        assert_eq!(limiter.check(t0 + Duration::from_secs(61)), None);
+        assert_eq!(limiter.check(t0 + Duration::from_secs(120)), Some(1));
+    }
+}
+
+#[derive(Default)]
+struct ActivityWarnRateLimiter {
+    last_logged: Option<tokio::time::Instant>,
+    suppressed: u64,
+}
+
+impl ActivityWarnRateLimiter {
+    fn check(&mut self, now: tokio::time::Instant) -> Option<u64> {
+        const INTERVAL: Duration = Duration::from_secs(60);
+        if self
+            .last_logged
+            .is_none_or(|t| now.saturating_duration_since(t) >= INTERVAL)
+        {
+            self.last_logged = Some(now);
+            Some(std::mem::take(&mut self.suppressed))
+        } else {
+            self.suppressed += 1;
+            None
         }
     }
 }
