@@ -475,7 +475,7 @@ class Fixture:
             if self.hold_hello:
                 return
             offered = msg.get("capabilities")
-            caps = (["harness_live"] if self.harness_live else []) if offered == ["harness_live"] else self.caps()
+            caps = (["harness_live", "harness_live_errors"] if self.harness_live else []) if "harness_live" in offered else self.caps()
             if "harness_live_timestamps" not in (offered or []):
                 caps = [cap for cap in caps if cap != "harness_live_timestamps"]
             if not self.viewer and "send_attribution" in (offered or []):
@@ -1831,6 +1831,24 @@ def cell_transcript_live(run):
 def cell_claude_live(run):
     run.fx.harness_live_claude = True
     exercise_transcript_live(run, WS1, LEAD)
+
+
+def cell_live_error_reason(run):
+    run.fx.harness_live = True
+    run.fx.harness_live_claude = True
+    for attempt, (code, text) in enumerate((
+        ("live_connect", "Mission Control could not connect to the transcript source"),
+        ("live_stale_witness", "the source could not confirm the current session after refresh"),
+        ("live_audit_unavailable", "Mission Control could not record transcript access"),
+    ), 1):
+        context, page = run.page(conv_hash(WS1, LEAD))
+        try:
+            request = wait_live_open(run.fx, attempt)
+            run.fx.send({"v": 1, "type": "error", "re": request["id"], "code": code, "fatal": False})
+            expect(page.locator("[data-live-transcript-state='error']")).to_contain_text(text)
+            assert not page.errors, page.errors
+        finally:
+            context.close()
 
 
 def cell_transcript_live_history(run):
@@ -4746,6 +4764,7 @@ CELLS = {
     "claude-live": cell_claude_live,
     "transcript-live-follow": cell_transcript_live_follow,
     "transcript-live-history": cell_transcript_live_history,
+    "live-error-reason": cell_live_error_reason,
     "transcript-live-revoked": cell_transcript_live_revoked,
     "transcript-control-revoked": cell_transcript_control_revoked,
     "transcript-live-legacy": cell_transcript_live_legacy,

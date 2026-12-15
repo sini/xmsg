@@ -60,6 +60,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "harness_transcript_tail",
     "harness_live_history",
     "harness_live",
+    "harness_live_errors",
     "harness_live_lane",
     "harness_live_claude",
     "harness_live_timestamps",
@@ -276,13 +277,11 @@ async fn session(
             .has_permission(super::authority::Permission::Transcript);
     let pane_config = super::pane_view::configured(&issuer, &record);
     let remote_pane_nodes = super::pane_view::configured_remote_nodes(&issuer, &record);
-    let mut known_offers = offered
-        .iter()
-        .filter(|name| SERVER_CAPABILITIES.contains(&name.as_str()));
-    let transcript_lane = known_offers
-        .next()
-        .is_some_and(|name| name == "harness_live")
-        && known_offers.next().is_none();
+    let transcript_lane = offered.iter().any(|name| name == "harness_live")
+        && offered
+            .iter()
+            .filter(|name| SERVER_CAPABILITIES.contains(&name.as_str()))
+            .all(|name| matches!(name.as_str(), "harness_live" | "harness_live_errors"));
     let capabilities: Vec<_> = SERVER_CAPABILITIES
         .iter()
         .copied()
@@ -323,7 +322,7 @@ async fn session(
                 || (!community && super::harness_transcript::entitled(&record, ""))
         })
         .filter(|name| match *name {
-            "harness_live" => {
+            "harness_live" | "harness_live_errors" => {
                 transcript_lane && !community && super::harness_transcript::entitled(&record, "")
             }
             "harness_live_claude" => {
@@ -348,6 +347,7 @@ async fn session(
     let harness_transcript_tail = capabilities.contains(&"harness_transcript_tail");
     let harness_live_history = capabilities.contains(&"harness_live_history");
     let harness_live = capabilities.contains(&"harness_live");
+    let harness_live_errors = capabilities.contains(&"harness_live_errors");
     let observe_activity = capabilities.contains(&"activity");
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
@@ -533,6 +533,7 @@ async fn session(
                 if harness_subscription.as_ref().is_some_and(|(active, _, _)| *active == sequence) {
                     let (_, id, sub) = harness_subscription.take().unwrap();
                     if let Err(code) = result {
+                        let code = if harness_live_errors { code } else { code.without_live_details() };
                         if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
                     } else if send_value(&mut socket, &writer, json!({"v":1,"type":"harness_live_end","sub":sub})).await.is_err() {
                         break;

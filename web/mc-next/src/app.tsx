@@ -37,6 +37,10 @@ export const CODE_WORDS: Record<string, string> = {
   live_stale_witness: "the source could not confirm the current session after refresh",
   live_busy: "the source is busy; try again shortly",
   live_timeout: "the source did not answer in time",
+  live_connect: "Mission Control could not connect to the transcript source",
+  live_source_response: "Mission Control could not read the transcript source’s response",
+  live_authority_unavailable: "Mission Control could not check transcript access",
+  live_audit_unavailable: "Mission Control could not record transcript access",
   stale_cursor: "the transcript changed since its last page",
 };
 

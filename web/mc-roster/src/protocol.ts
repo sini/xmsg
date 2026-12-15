@@ -299,6 +299,8 @@ const ERROR_CODE = new Set([
   "version_mismatch",
   "capability_unavailable",
   "not_found_or_denied", "capture_disabled", "stale_cursor",
+  "live_stale_witness", "live_denied", "live_replacement", "live_no_witness", "live_busy", "live_timeout",
+  "live_connect", "live_source_response", "live_authority_unavailable", "live_audit_unavailable",
   "duplicate_sub",
   "too_many_subscriptions",
   "rate_limited",
@@ -315,7 +317,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "read_continuity", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "read_continuity", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 

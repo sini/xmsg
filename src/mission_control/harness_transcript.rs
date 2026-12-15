@@ -800,7 +800,10 @@ pub(super) async fn open_live(
         probe.0.wait();
     }
     {
-        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
+        let state = issuer
+            .authority
+            .locked()
+            .map_err(|_| Code::LiveAuthorityUnavailable)?;
         #[cfg(test)]
         if let Some(probe) = &probe {
             probe.1.wait();
@@ -823,7 +826,7 @@ pub(super) async fn open_live(
             "harness_live_open",
             "read",
         )
-        .map_err(|_| Code::Unavailable)?;
+        .map_err(|_| Code::LiveAuditUnavailable)?;
     }
     let harness = match binding.registration.harness {
         crate::observe_export::Harness::Claude => crate::observe::harness_live::Harness::Claude,
@@ -856,6 +859,8 @@ pub(super) async fn open_live(
         );
         if retried || !(refresh || transient) {
             return Err(match error {
+                Error::LiveConnect => Code::LiveConnect,
+                Error::LiveSourceResponse => Code::LiveSourceResponse,
                 Error::LiveStaleWitness => Code::LiveStaleWitness,
                 Error::Denied => Code::LiveDenied,
                 Error::LiveReplacement => Code::LiveReplacement,

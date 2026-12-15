@@ -99,6 +99,10 @@ pub enum Error {
     EndpointNotFound,
     #[error("harness transcript cursor must be reset")]
     StaleCursor,
+    #[error("could not connect to the live transcript source")]
+    LiveConnect,
+    #[error("the live transcript response could not be read")]
+    LiveSourceResponse,
     #[error("the live transcript activity witness is stale")]
     LiveStaleWitness,
     #[error("the session has no current live activity witness")]
@@ -817,10 +821,10 @@ impl Client {
                 .map_err(|_| Error::Unavailable)?;
             match response.status() {
                 hyper::StatusCode::NOT_FOUND | hyper::StatusCode::NOT_IMPLEMENTED => {
-                    return Err(Error::Unsupported)
+                    return Err(Error::Unsupported);
                 }
                 hyper::StatusCode::FORBIDDEN | hyper::StatusCode::UNAUTHORIZED => {
-                    return Err(Error::Denied)
+                    return Err(Error::Denied);
                 }
                 hyper::StatusCode::TOO_MANY_REQUESTS => {
                     let seconds = response
@@ -1207,20 +1211,26 @@ impl Client {
             )))
             .map_err(|_| Error::Configuration)?;
         tokio::time::timeout(Duration::from_secs(5), async {
-            let (tls, leases) = connect_peer(source, leases).await?;
+            let (tls, leases) =
+                connect_peer(source, leases)
+                    .await
+                    .map_err(|error| match error {
+                        Error::Unavailable => Error::LiveConnect,
+                        other => other,
+                    })?;
             let mut builder = hyper::client::conn::http1::Builder::new();
             builder.max_buf_size(16 * 1024);
             let (mut sender, connection) = builder
                 .handshake(hyper_util::rt::TokioIo::new(tls))
                 .await
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|_| Error::LiveSourceResponse)?;
             let driver = Driver(tokio::spawn(async {
                 let _ = connection.await;
             }));
             let response = sender
                 .send_request(request)
                 .await
-                .map_err(|_| Error::Unavailable)?;
+                .map_err(|_| Error::LiveSourceResponse)?;
             match response.status() {
                 hyper::StatusCode::NOT_FOUND => return Err(Error::Unsupported),
                 hyper::StatusCode::FORBIDDEN => return Err(Error::Denied),
@@ -1235,12 +1245,12 @@ impl Client {
                             Some("stale-witness") => Error::LiveStaleWitness,
                             Some("no-witness") => Error::LiveWitnessMissing,
                             Some("replacement") => Error::LiveReplacement,
-                            _ => Error::Unavailable,
+                            _ => Error::LiveSourceResponse,
                         },
                     );
                 }
                 hyper::StatusCode::OK => {}
-                _ => return Err(Error::Unavailable),
+                _ => return Err(Error::LiveSourceResponse),
             }
             if response
                 .headers()

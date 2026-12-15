@@ -2302,3 +2302,40 @@ async fn harness_page_recovers_the_same_cursor_after_a_partial_response() {
     ));
     assert_eq!(fixture.requests.load(Ordering::SeqCst), 6);
 }
+
+#[tokio::test]
+async fn harness_live_distinguishes_connect_failure_from_source_response() {
+    use crate::observe::harness_live::{ActivityWitness, Harness, Query, Selection};
+
+    let fixture = Fixture::new().await;
+    let config = fixture.load().unwrap();
+    let client = Client::new(&config).unwrap();
+    let node = &config.sources[0].node;
+    let query = Query {
+        selection: Selection {
+            session: "33333333-3333-4333-8333-333333333333".into(),
+            checkpoint: None,
+            timestamps: false,
+        },
+        activity: ActivityWitness {
+            state_epoch: "a".repeat(32),
+            incarnation: 1,
+        },
+    };
+
+    fixture.set_response("503 Service Unavailable", "", b"");
+    assert!(matches!(
+        client
+            .harness_live(node, Harness::Claude, query.clone())
+            .await,
+        Err(Error::LiveSourceResponse)
+    ));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+
+    fixture.replace_server(rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap());
+    assert!(matches!(
+        client.harness_live(node, Harness::Claude, query).await,
+        Err(Error::LiveConnect)
+    ));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+}

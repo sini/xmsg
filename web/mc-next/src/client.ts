@@ -1452,7 +1452,7 @@ export class Client {
       if (this.harnessLiveSocket !== ws) return;
       ws.send(JSON.stringify({
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
-        capabilities: ["harness_live"], require: ["harness_live"],
+        capabilities: ["harness_live", "harness_live_errors"], require: ["harness_live"],
       }));
     });
     ws.addEventListener("message", (event) => {

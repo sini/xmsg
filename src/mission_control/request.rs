@@ -26,6 +26,10 @@ pub(super) enum Code {
     LiveNoWitness,
     LiveBusy,
     LiveTimeout,
+    LiveConnect,
+    LiveSourceResponse,
+    LiveAuthorityUnavailable,
+    LiveAuditUnavailable,
     DuplicateSub,
     TooManySubscriptions,
     RateLimited,
@@ -37,6 +41,24 @@ pub(super) enum Code {
     Unavailable,
     Deferred,
     Internal,
+}
+
+impl Code {
+    pub(super) fn without_live_details(self) -> Self {
+        match self {
+            Self::LiveStaleWitness
+            | Self::LiveDenied
+            | Self::LiveReplacement
+            | Self::LiveNoWitness
+            | Self::LiveBusy
+            | Self::LiveTimeout
+            | Self::LiveConnect
+            | Self::LiveSourceResponse
+            | Self::LiveAuthorityUnavailable
+            | Self::LiveAuditUnavailable => Self::Unavailable,
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
