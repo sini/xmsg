@@ -233,6 +233,16 @@ impl Connection {
         request: &impl Serialize,
         recover_eof: bool,
     ) -> Result<Value, ClientError> {
+        self.exchange_with_eof_into(request, recover_eof, None)
+            .await
+    }
+
+    async fn exchange_with_eof_into(
+        &mut self,
+        request: &impl Serialize,
+        recover_eof: bool,
+        detail_out: Option<&mut Option<String>>,
+    ) -> Result<Value, ClientError> {
         let mut bytes = serde_json::to_vec(request).map_err(|_| ClientError::Protocol)?;
         bytes.push(b'\n');
         if bytes.len() > self.max_frame_bytes {
@@ -264,72 +274,15 @@ impl Connection {
             if code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 return Err(ClientError::Protocol);
             }
+            if let Some(slot) = detail_out {
+                *slot = value
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+            }
             return Err(ClientError::Refused {
                 code: code.to_owned(),
             });
-        }
-        Ok(value)
-    }
-
-    async fn exchange_with_eof_detailed(
-        &mut self,
-        request: &impl Serialize,
-        recover_eof: bool,
-    ) -> Result<Value, (ClientError, Option<String>)> {
-        let mut bytes = serde_json::to_vec(request).map_err(|_| (ClientError::Protocol, None))?;
-        bytes.push(b'\n');
-        if bytes.len() > self.max_frame_bytes {
-            return Err((ClientError::Protocol, None));
-        }
-        self.stream
-            .get_mut()
-            .write_all(&bytes)
-            .await
-            .map_err(|e| (ClientError::Io(e), None))?;
-        self.stream
-            .get_mut()
-            .flush()
-            .await
-            .map_err(|e| (ClientError::Io(e), None))?;
-        let mut response = Vec::new();
-        (&mut self.stream)
-            .take(self.max_frame_bytes as u64 + 1)
-            .read_until(b'\n', &mut response)
-            .await
-            .map_err(|e| (ClientError::Io(e), None))?;
-        if response.len() > self.max_frame_bytes {
-            return Err((ClientError::Protocol, None));
-        }
-        if !response.ends_with(b"\n") {
-            return Err((
-                if recover_eof {
-                    ClientError::Disconnected
-                } else {
-                    ClientError::Protocol
-                },
-                None,
-            ));
-        }
-        let value: Value =
-            serde_json::from_slice(&response).map_err(|_| (ClientError::Protocol, None))?;
-        if value.get("status").and_then(Value::as_str) == Some("error") {
-            let code = value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("error");
-            if code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return Err((ClientError::Protocol, None));
-            }
-            let detail = value
-                .get("detail")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            return Err((
-                ClientError::Refused {
-                    code: code.to_owned(),
-                },
-                detail,
-            ));
         }
         Ok(value)
     }
@@ -385,24 +338,26 @@ pub async fn materialize_executor_brief_detailed(
     timeout(options.operation_timeout, async {
         let mut connection =
             Connection::connect(&options.register_socket, options, options.daemon_uid).await?;
+        let mut detail = None;
         let response = match connection
-            .exchange_with_eof_detailed(
+            .exchange_with_eof_into(
                 &serde_json::json!({
                     "action":"executor_initial_brief",
                     "request":request,
                 }),
                 true,
+                Some(&mut detail),
             )
             .await
         {
             Ok(value) => value,
-            Err((ClientError::Refused { code }, detail)) => {
+            Err(ClientError::Refused { code }) => {
                 return Ok(ExecutorBriefOutcome::Refused(ExecutorBriefRefusal {
                     code,
                     detail,
                 }));
             }
-            Err((err, _)) => return Err(err),
+            Err(err) => return Err(err),
         };
         if response["status"] != "ok"
             || response["node"].as_str() != options.expected_node.as_deref()
