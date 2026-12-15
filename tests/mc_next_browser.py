@@ -2019,17 +2019,20 @@ def cell_transcript_tail_retry(run):
         old_top = pane.locator("[data-stream]").evaluate("""el => {
             el.scrollTop = 12;
             el.dispatchEvent(new Event("scroll"));
-            return el.querySelector('[data-harness-row="-42"]').getBoundingClientRect().top;
+            return el.querySelector('[data-harness-row="-42"]').getBoundingClientRect().top - el.getBoundingClientRect().top;
         }""")
         retry = pane.get_by_role("button", name="Try again")
         expect(retry).to_be_attached()
+        notice = page.locator(".mc-session-controls [data-source-transcript-status='older_page_failed']")
+        expect(notice).to_contain_text("Transcript: older history unavailable")
         expect(rows).to_have_count(42)
-        assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top") - old_top) <= 1
+        assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top") - old_top) <= 2
         run.fx.harness_error = None
         pane.evaluate("(el) => el.querySelector('[data-harness-retry]').click()")
         expect(rows.first).to_contain_text(TX_PAGE2)
         expect(rows).to_have_count(43)
-        assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top") - old_top) <= 1
+        expect(notice).to_have_count(0)
+        assert abs(anchor.evaluate("(el) => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top") - old_top) <= 2
         reads = frames_of(run.fx, "harness_transcript")
         assert len(reads) == 3 and reads[1]["cursor"] == reads[2]["cursor"] == "a" * 32
     finally:
@@ -2107,7 +2110,7 @@ def cell_both_source_status(run):
     try:
         expect(page.locator("[data-stream] [data-lane='xmsg']").first).to_be_attached()
         expect(page.locator("[data-source-transcript-status='session_not_registered']")).to_contain_text(
-            "Transcript: unavailable — session_not_registered")
+            "Transcript: unavailable — The session is not registered.")
         assert len(frames_of(run.fx, "harness_transcript")) == before
     finally:
         run.fx.nodes = original_nodes

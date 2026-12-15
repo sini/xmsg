@@ -1475,11 +1475,14 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   if (filter !== "xmsg") {
     if (!showHarness) transcriptSource = { code: "filtered", label: "filtered out" };
     else if (!wsOpen && store.reconnecting) transcriptSource = { code: "reconnecting", label: "reconnecting" };
-    else if (typeof target === "string") transcriptSource = { code: target, label: `unavailable — ${target}` };
+    else if (typeof target === "string") transcriptSource = { code: target, label: `unavailable — ${HARNESS_TARGET_REASONS[target]}` };
     else {
       const error = target.live ? live?.error : mine?.error;
-      if (error) transcriptSource = { code: "read_failed", label: `unavailable — ${plainWhy(`transcript:${error}`)}` };
-      else if (target.live && live?.state === "gap") transcriptSource = { code: "gap", label: "history gap" };
+      if (mine?.error && (mine.page || (target.live && live?.state === "live" && live.checkpoint))) {
+        transcriptSource = { code: "older_page_failed", label: `older history unavailable — ${plainWhy(`transcript:${mine.error}`)}` };
+      } else if (error) {
+        transcriptSource = { code: "read_failed", label: `unavailable — ${plainWhy(`transcript:${error}`)}` };
+      } else if (target.live && live?.state === "gap") transcriptSource = { code: "gap", label: "history gap" };
       else if (target.live && live?.state === "reconnecting") transcriptSource = { code: "reconnecting", label: "reconnecting" };
       else if (target.live ? live?.state !== "live" : !mine?.page) transcriptSource = { code: "loading", label: "loading" };
       else if ((target.live ? live?.rows.length : mine?.page?.events.length) === 0) {
