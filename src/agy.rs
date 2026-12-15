@@ -2843,6 +2843,17 @@ impl ExecutorBriefRefusalLogLimiter {
     }
 }
 
+fn executor_brief_refusal_reason(error: &AppError) -> &'static str {
+    let code = error.code().1;
+    let detail = error.detail();
+    match code {
+        "denied" if detail.contains("no trusted team executor") => "no_trusted_team_executor",
+        "denied" => "denied",
+        "bad_request" | "not_found" | "not_recipient" => "binding_mismatch",
+        _ => "protocol",
+    }
+}
+
 fn log_executor_brief_refusal(
     limiter: &std::sync::Mutex<ExecutorBriefRefusalLogLimiter>,
     now: std::time::Instant,
@@ -2854,8 +2865,7 @@ fn log_executor_brief_refusal(
     };
     if let Some(suppressed) = guard.allow(now) {
         tracing::info!(
-            error = error.code().1,
-            detail = %error.detail(),
+            reason = executor_brief_refusal_reason(error),
             uid = peer.uid,
             pid = ?peer.pid,
             suppressed,
@@ -4013,10 +4023,14 @@ mod tests {
             "expected 1 initial + 1 post-window log: {logged}"
         );
         assert!(lines[0].contains("INFO"), "{}", lines[0]);
-        assert!(lines[0].contains("denied"), "{}", lines[0]);
         assert!(
-            lines[0].contains("no trusted team executor executable configured"),
+            lines[0].contains("reason=\"no_trusted_team_executor\""),
             "{}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains("no trusted team executor executable configured"),
+            "raw detail must not be logged: {}",
             lines[0]
         );
         assert!(lines[0].contains("suppressed=0"), "{}", lines[0]);
