@@ -166,13 +166,26 @@ mod tests {
 
     #[test]
     fn managed_backends_share_home_and_stop_independently() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("mcb-")
+            .tempdir_in("/tmp")
+            .unwrap();
         let home = dir.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let fake_codex = dir.path().join("codex");
+        let python = Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .unwrap();
+        assert!(python.status.success());
+        let python = String::from_utf8(python.stdout).unwrap();
         std::fs::write(
             &fake_codex,
-            include_bytes!("../../tests/support/managed-codex-fixture.py"),
+            format!(
+                "#!{}\n{}",
+                python.trim(),
+                include_str!("../../tests/support/managed-codex-fixture.py")
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -208,7 +221,15 @@ mod tests {
         let (b, run_b) = launch("worker-b", "read-only", nonce_b);
         let deadline = Instant::now() + Duration::from_secs(5);
         while !(a.join("policy").exists() && b.join("policy").exists()) {
-            assert!(Instant::now() < deadline, "both TUIs must attach");
+            if run_a.is_finished() || run_b.is_finished() || Instant::now() >= deadline {
+                std::fs::write(a.join("exit"), []).unwrap();
+                std::fs::write(b.join("exit"), []).unwrap();
+                panic!(
+                    "both TUIs must attach: A={:?}, B={:?}",
+                    run_a.join(),
+                    run_b.join()
+                );
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import os, socket, sys, time
 from pathlib import Path
 

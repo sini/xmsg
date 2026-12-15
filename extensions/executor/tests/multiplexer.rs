@@ -2439,9 +2439,14 @@ fn operator_stop_keeps_the_other_managed_codex_backend_reachable() {
         let home = root.join("codex-home");
         private_dir(&home);
         let fake_codex = root.join("codex-fixture");
+        let python = find("python3").unwrap();
         std::fs::write(
             &fake_codex,
-            include_bytes!("support/managed-codex-fixture.py"),
+            format!(
+                "#!{}\n{}",
+                python.display(),
+                include_str!("support/managed-codex-fixture.py")
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2478,7 +2483,7 @@ with os.fdopen(fd, "w") as out:
     }}, out)
 os.execv({executor:?}, [{executor:?}, "terminal-exec", "--manifest", str(manifest)])
 "#,
-            python = find("python3").unwrap().display(),
+            python = python.display(),
             root = root.to_str().unwrap(),
             pin = serde_json::to_string(&pin).unwrap(),
             search_path = std::env::var("PATH").unwrap(),
