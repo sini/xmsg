@@ -102,7 +102,7 @@
               }
               if [ "$(ulimit -n)" -lt 4096 ] 2>/dev/null; then ulimit -n 4096 2>/dev/null || true; fi
               run_captured executor-list cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked -- --list
-              run_captured executor-tests cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked --lib --bins --test contracts --test control_unavailable --test demo_program
+              run_captured executor-tests cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked --lib --bins --test contracts --test control_unavailable --test demo_program -- --test-threads=4
               run_captured --append executor-tests cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked --doc
               run_captured --append executor-tests cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked --test multiplexer -- --test-threads=4
               python3 extensions/executor/scripts/census.py --self-test

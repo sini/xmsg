@@ -15,7 +15,7 @@ printf 'fixture daemon revision=%s sha256=%s\n' "$revision" "$XMSG_EXECUTOR_FIXT
 "$XMSG_EXECUTOR_FIXTURE_PYTHON" --version
 python3 extensions/executor/scripts/control_faults.py --validate-manifests
 if [ "$(ulimit -n)" -lt 4096 ] 2>/dev/null; then ulimit -n 4096 2>/dev/null || true; fi
-cargo test --manifest-path extensions/executor/Cargo.toml --locked -j4 --lib --bins --test contracts --test control_unavailable --test demo_program
+cargo test --manifest-path extensions/executor/Cargo.toml --locked -j4 --lib --bins --test contracts --test control_unavailable --test demo_program -- --test-threads=4
 cargo test --manifest-path extensions/executor/Cargo.toml --locked -j4 --doc
 cargo test --manifest-path extensions/executor/Cargo.toml --locked -j4 --test multiplexer -- --test-threads=4
 if command -v rustup >/dev/null 2>&1; then
