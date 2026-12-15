@@ -2268,9 +2268,25 @@ pub(crate) fn retry_metadata<T>(
     #[cfg(test)]
     let mut notified = false;
     let mut was_busy = false;
-    loop {
-        if was_busy && Instant::now() >= deadline {
-            return Err(ErrorCode::JournalBusy.into());
+    let old_timeout: u32 = journal
+        .db
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .map_err(crate::journal::metadata_error)?;
+    let restored_timeout = Duration::from_millis(u64::from(old_timeout));
+    let mut active_cap = restored_timeout;
+    let result = loop {
+        let now = Instant::now();
+        if was_busy && now >= deadline {
+            break Err(ErrorCode::JournalBusy.into());
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let desired_cap = restored_timeout.min(remaining);
+        if desired_cap != active_cap {
+            journal
+                .db
+                .busy_timeout(desired_cap)
+                .map_err(crate::journal::metadata_error)?;
+            active_cap = desired_cap;
         }
         match read(journal) {
             Err(ErrorCode::JournalBusy) => {
@@ -2280,7 +2296,7 @@ pub(crate) fn retry_metadata<T>(
                     notified = fixture_metadata_busy(journal, deadline)?;
                 }
                 if Instant::now() >= deadline {
-                    return Err(ErrorCode::JournalBusy.into());
+                    break Err(ErrorCode::JournalBusy.into());
                 }
                 std::thread::sleep(
                     deadline
@@ -2288,9 +2304,13 @@ pub(crate) fn retry_metadata<T>(
                         .min(Duration::from_millis(10)),
                 );
             }
-            result => return result.map_err(Into::into),
+            result => break result.map_err(Into::into),
         }
+    };
+    if active_cap != restored_timeout {
+        let _ = journal.db.busy_timeout(restored_timeout);
     }
+    result
 }
 
 #[cfg(test)]

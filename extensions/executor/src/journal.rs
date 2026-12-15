@@ -41,30 +41,6 @@ pub(crate) fn metadata_error(error: rusqlite::Error) -> ErrorCode {
         ErrorCode::Storage
     }
 }
-
-/// Retry a pure pre-effect journal operation on `JournalBusy`, bounded by `deadline`.
-///
-/// SQLite guarantees `SQLITE_BUSY` on `BEGIN IMMEDIATE` acquires no write lock and `SQLITE_BUSY` on
-/// `COMMIT` leaves the transaction open and uncommitted (`rusqlite::Transaction::drop` rolls it
-/// back). Post-effect commits MUST NOT use this helper.
-#[cfg(test)]
-pub(crate) fn retry_pre_effect<T>(
-    deadline: std::time::Instant,
-    mut op: impl FnMut() -> Result<T, ErrorCode>,
-) -> Result<T, ErrorCode> {
-    loop {
-        match op() {
-            Err(ErrorCode::JournalBusy) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(
-                    deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .min(std::time::Duration::from_millis(10)),
-                );
-            }
-            other => return other,
-        }
-    }
-}
 fn sql_u64(value: u64) -> Result<i64, ErrorCode> {
     i64::try_from(value).map_err(|_| ErrorCode::InvalidConfiguration)
 }

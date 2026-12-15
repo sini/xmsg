@@ -9071,18 +9071,22 @@ fn f1_begin_immediate_contention_classifies_journal_busy_and_retries_pre_effect(
 
     // 2. Expired deadline does not retry and returns JournalBusy.
     let expired = std::time::Instant::now();
-    assert_eq!(
-        crate::journal::retry_pre_effect(expired, || j.queue_native(send_id, &|| Ok(101))),
-        Err(ErrorCode::JournalBusy)
-    );
+    assert!(matches!(
+        crate::runtime_process::retry_metadata(&mut j, expired, |journal| {
+            journal.queue_native(send_id, &|| Ok(101))
+        }),
+        Err(crate::supervisor::SupervisorError::Journal(
+            ErrorCode::JournalBusy
+        ))
+    ));
 
-    // 3. Deterministically release lock after the first JournalBusy attempt; retry_pre_effect succeeds.
+    // 3. Deterministically release lock after the first JournalBusy attempt; retry_metadata succeeds.
     let mut locker = Some(locker);
     let mut attempts = 0usize;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    crate::journal::retry_pre_effect(deadline, || {
+    crate::runtime_process::retry_metadata(&mut j, deadline, |journal| {
         attempts += 1;
-        let res = j.queue_native(send_id, &|| Ok(101));
+        let res = journal.queue_native(send_id, &|| Ok(101));
         if attempts == 1 {
             assert_eq!(res, Err(ErrorCode::JournalBusy));
             locker.take().unwrap().execute_batch("ROLLBACK").unwrap();
@@ -9154,8 +9158,10 @@ fn f1_commit_contention_arms_keep_outcome_known_and_never_mark_committed() {
     {
         let mut j = f.service.journal.lock().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        crate::journal::retry_pre_effect(deadline, || j.queue_native(send_id, &|| Ok(101)))
-            .unwrap();
+        crate::runtime_process::retry_metadata(&mut j, deadline, |journal| {
+            journal.queue_native(send_id, &|| Ok(101))
+        })
+        .unwrap();
     }
 
     // Arm 2: post-effect COMMIT contention in write_reserved_frames tx2.
