@@ -2785,7 +2785,12 @@ def main():
                     assert retry_conn is conn, "fixture reconnected during latest-page retry"
                     assert retry_request["id"] != held["id"] and "before" not in retry_request
                     state.hold_latest_history = False
-                    ws_send_text(conn, json.dumps(graph_history_page(retry_request)))
+                    def retry_page(payload):
+                        reply = json.loads(payload)
+                        return reply.get("type") == "history_page" and reply.get("re") == retry_request["id"]
+
+                    with channel_socket.expect_event("framereceived", predicate=retry_page):
+                        ws_send_text(conn, json.dumps(graph_history_page(retry_request)))
                     expect(rows).to_have_count(200)
                     expect(anchor).to_have_count(0)
                     expect(retry).to_have_count(0)
