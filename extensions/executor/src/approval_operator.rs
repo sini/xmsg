@@ -71,66 +71,193 @@ pub(crate) fn run(
     Ok(())
 }
 
+const REQUEST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_MAX_ATTEMPTS: usize = 3;
+
 pub(crate) fn request<B: serde::Serialize, R: serde::de::DeserializeOwned>(
     socket: &std::path::Path,
     proof: &[u8],
     body: &B,
 ) -> Result<R, ErrorCode> {
-    exchange(socket, Some(proof), body)
+    exchange(socket, Some(proof), body, false, REQUEST_ATTEMPT_TIMEOUT)
 }
 
 pub(crate) fn lifecycle_request(
     socket: &std::path::Path,
     call: &crate::control::LifecycleCall,
 ) -> Result<ControlReply, ErrorCode> {
-    exchange(socket, None, call)
+    lifecycle_request_with_timeout(socket, call, REQUEST_ATTEMPT_TIMEOUT)
+}
+
+pub(crate) fn lifecycle_request_with_timeout(
+    socket: &std::path::Path,
+    call: &crate::control::LifecycleCall,
+    timeout: Duration,
+) -> Result<ControlReply, ErrorCode> {
+    exchange(
+        socket,
+        None,
+        call,
+        is_safe_read(&call.request.action),
+        timeout,
+    )
+}
+
+fn is_safe_read(action: &crate::protocol::Action) -> bool {
+    matches!(
+        action,
+        crate::protocol::Action::Status(_)
+            | crate::protocol::Action::Result(_)
+            | crate::protocol::Action::List(_)
+            | crate::protocol::Action::Events(_)
+            | crate::protocol::Action::Lookup(_)
+    )
+}
+
+fn is_transient_io(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotFound
+    )
+}
+
+fn read_reply_line(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, ErrorCode> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take((limit + 1) as u64)
+        .read_until(b'\n', &mut bytes)
+        .map_err(|error| {
+            if is_transient_io(&error) {
+                ErrorCode::OutcomeUnknown
+            } else {
+                ErrorCode::MalformedFrame
+            }
+        })?;
+    if bytes.is_empty() {
+        return Err(ErrorCode::OutcomeUnknown);
+    }
+    if bytes.len() > limit || bytes.last() != Some(&b'\n') {
+        return Err(ErrorCode::MalformedFrame);
+    }
+    bytes.pop();
+    Ok(bytes)
 }
 
 fn exchange<B: serde::Serialize, R: serde::de::DeserializeOwned>(
     socket: &std::path::Path,
     proof: Option<&[u8]>,
     body: &B,
+    safe_read: bool,
+    timeout: Duration,
 ) -> Result<R, ErrorCode> {
     use xmsg::client::caller_attribution as wire;
     let socket = crate::unix::private_parent(socket, xmsg::client::current_uid())?;
-    wire::private_socket(&socket, xmsg::client::current_uid()).map_err(failure)?;
-    let expires = Instant::now() + Duration::from_secs(2);
-    let mut stream = wire::connect(&socket, expires).map_err(failure)?;
-    if crate::unix::peer(&stream)?.uid != xmsg::client::current_uid() {
-        return Err(ErrorCode::PeerUid);
-    }
-    let mut bounded = crate::supervisor::DeadlineIo::new(&mut stream, expires).map_err(failure)?;
-    let encoded = serde_json::to_vec(body).map_err(failure)?;
+    let encoded = serde_json::to_vec(body).map_err(|error| {
+        if proof.is_some() {
+            failure(error)
+        } else {
+            ErrorCode::MalformedFrame
+        }
+    })?;
     if encoded.len() + 1 > crate::framing::MAX_FRAME_BYTES {
         return Err(ErrorCode::MalformedFrame);
     }
-    if let Some(proof) = proof {
-        bounded.write_all(proof).map_err(failure)?;
-        bounded.write_all(b"\n").map_err(failure)?;
-    }
-    bounded.write_all(&encoded).map_err(failure)?;
-    bounded.write_all(b"\n").map_err(failure)?;
-    let mut reader = BufReader::new(bounded);
-    // No reply by the deadline is not a malformed one: the broker may still admit the request.
-    // Its outcome is unknown, and the same request_id replays the receipt.
-    if reader
-        .fill_buf()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                ErrorCode::OutcomeUnknown
+    let pre_send_error = |error: &dyn std::fmt::Display| -> ErrorCode {
+        if proof.is_some() {
+            failure(error)
+        } else {
+            ErrorCode::OutcomeUnknown
+        }
+    };
+    let mut backoff =
+        crate::content::RetryBackoff::new(Duration::from_millis(50), Duration::from_secs(1));
+    for attempt in 0..REQUEST_MAX_ATTEMPTS {
+        let expires = Instant::now() + timeout;
+        let mut stream = match wire::private_socket(&socket, xmsg::client::current_uid())
+            .and_then(|_| wire::connect(&socket, expires))
+        {
+            Ok(stream) => stream,
+            Err(error) => {
+                if attempt + 1 < REQUEST_MAX_ATTEMPTS {
+                    std::thread::sleep(backoff.next_delay());
+                    continue;
+                }
+                return Err(pre_send_error(&error));
+            }
+        };
+        if crate::unix::peer(&stream)?.uid != xmsg::client::current_uid() {
+            return Err(ErrorCode::PeerUid);
+        }
+        let mut bounded = match crate::supervisor::DeadlineIo::new(&mut stream, expires) {
+            Ok(bounded) => bounded,
+            Err(error) => return Err(pre_send_error(&error)),
+        };
+        let write_result = (|| -> std::io::Result<()> {
+            if let Some(proof) = proof {
+                bounded.write_all(proof)?;
+                bounded.write_all(b"\n")?;
+            }
+            bounded.write_all(&encoded)?;
+            bounded.write_all(b"\n")
+        })();
+        if let Err(error) = write_result {
+            if safe_read && attempt + 1 < REQUEST_MAX_ATTEMPTS && is_transient_io(&error) {
+                std::thread::sleep(backoff.next_delay());
+                continue;
+            }
+            return Err(pre_send_error(&error));
+        }
+        let mut reader = BufReader::new(bounded);
+        // No reply by the deadline is not a malformed one: the broker may still admit the request.
+        // Its outcome is unknown, and the same request_id replays the receipt.
+        match reader.fill_buf() {
+            Ok(buf) if buf.is_empty() => {
+                if safe_read && attempt + 1 < REQUEST_MAX_ATTEMPTS {
+                    std::thread::sleep(backoff.next_delay());
+                    continue;
+                }
+                return Err(ErrorCode::OutcomeUnknown);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                if is_transient_io(&error) {
+                    if safe_read && attempt + 1 < REQUEST_MAX_ATTEMPTS {
+                        std::thread::sleep(backoff.next_delay());
+                        continue;
+                    }
+                    return Err(ErrorCode::OutcomeUnknown);
+                }
+                return Err(ErrorCode::MalformedFrame);
+            }
+        }
+        let bytes = match read_reply_line(&mut reader, crate::framing::MAX_FRAME_BYTES) {
+            Ok(bytes) => bytes,
+            Err(ErrorCode::OutcomeUnknown) if safe_read && attempt + 1 < REQUEST_MAX_ATTEMPTS => {
+                std::thread::sleep(backoff.next_delay());
+                continue;
+            }
+            Err(code) => return Err(code),
+        };
+        match serde_json::from_slice::<crate::unix::WireReply<R>>(&bytes).map_err(|_| {
+            if proof.is_some() {
+                ErrorCode::ApprovalChannelRequired
             } else {
                 ErrorCode::MalformedFrame
             }
-        })?
-        .is_empty()
-    {
-        return Err(ErrorCode::MalformedFrame);
+        })? {
+            crate::unix::WireReply::Ok { result } => return Ok(result),
+            crate::unix::WireReply::Error { code } => return Err(code),
+        }
     }
-    let bytes = crate::unix::line(&mut reader, crate::framing::MAX_FRAME_BYTES)?;
-    match serde_json::from_slice::<crate::unix::WireReply<R>>(&bytes).map_err(failure)? {
-        crate::unix::WireReply::Ok { result } => Ok(result),
-        crate::unix::WireReply::Error { code } => Err(code),
-    }
+    Err(ErrorCode::OutcomeUnknown)
 }
 
 pub(crate) fn confirm(
@@ -265,7 +392,13 @@ mod tests {
             drop(stream);
         });
         let started = Instant::now();
-        let result = exchange::<_, serde_json::Value>(&socket, None, &serde_json::json!({}));
+        let result = exchange::<_, serde_json::Value>(
+            &socket,
+            None,
+            &serde_json::json!({}),
+            false,
+            Duration::from_secs(2),
+        );
         assert_eq!(result.unwrap_err(), ErrorCode::OutcomeUnknown);
         assert!(started.elapsed() < Duration::from_secs(3));
         held.join().unwrap();
@@ -453,5 +586,187 @@ mod tests {
             (args.option_id, args.decision),
             ("@cancel".into(), Decision::Deny)
         );
+    }
+
+    fn fake_control_reply(request_id: &str) -> ControlReply {
+        ControlReply {
+            request_id: request_id.into(),
+            replayed: false,
+            historical: false,
+            receipt: crate::protocol::OperationReceipt {
+                request_id: request_id.into(),
+                target: Some(Target::Session {
+                    session_id: "session-1".into(),
+                }),
+                authorization: crate::protocol::Authorization::Allowed {
+                    policy_revision: "1".into(),
+                },
+                admission: crate::protocol::Admission::NotAdmitted,
+                submission: crate::protocol::Submission::NotAttempted,
+                observed_effect: crate::protocol::ObservedEffect::NotObserved,
+            },
+            dispatch: None,
+            lead_address: None,
+            decision: None,
+            pre_launch_failure: None,
+            status: None,
+            result: None,
+            reconnect: None,
+            turn_budget_refusal: None,
+            list: None,
+            events: None,
+            handoff_receipt: None,
+            choice: None,
+        }
+    }
+
+    #[test]
+    fn lifecycle_request_retries_safe_reads_with_backoff() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join("lifecycle.sock");
+        let listener = crate::unix::bind_private_socket(&socket).unwrap();
+        let call = crate::control::LifecycleCall {
+            request: ControlRequest {
+                version: 1,
+                request_id: "safe-read".into(),
+                deadline: None,
+                target: Some(Target::Session {
+                    session_id: "session-1".into(),
+                }),
+                action: Action::Status(crate::protocol::ReadArgs {
+                    max_events: 1,
+                    max_text_bytes: 1024,
+                }),
+            },
+            caller_context: None,
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let reply = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for idx in 0..3 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    server_attempts.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 4096];
+                    let _ = std::io::Read::read(&mut stream, &mut buf);
+                    if idx < 2 {
+                        drop(stream);
+                        continue;
+                    }
+                    let mut body = serde_json::to_vec(&crate::unix::WireReply::Ok {
+                        result: fake_control_reply("safe-read"),
+                    })
+                    .unwrap();
+                    body.push(b'\n');
+                    stream.write_all(&body).unwrap();
+                }
+            });
+            lifecycle_request_with_timeout(&socket, &call, Duration::from_millis(500))
+        })
+        .unwrap();
+        assert_eq!(reply.request_id, "safe-read");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn lifecycle_request_never_replays_unconfirmed_side_effect() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join("lifecycle.sock");
+        let listener = crate::unix::bind_private_socket(&socket).unwrap();
+        let call = crate::control::LifecycleCall {
+            request: ControlRequest::dispatch("no-replay".into(), "brief".into()),
+            caller_context: None,
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let server_attempts = Arc::clone(&attempts);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                server_attempts.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                // Server read the request and closed without replying (simulating crash or timeout).
+                drop(stream);
+            });
+            lifecycle_request_with_timeout(&socket, &call, Duration::from_millis(300))
+        });
+        assert_eq!(result.unwrap_err(), ErrorCode::OutcomeUnknown);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "unconfirmed side-effecting request must never be replayed"
+        );
+    }
+
+    #[test]
+    fn lifecycle_request_retries_transient_connect_failure_before_send() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join("lifecycle.sock");
+        let call = crate::control::LifecycleCall {
+            request: ControlRequest::dispatch("connect-retry".into(), "brief".into()),
+            caller_context: None,
+        };
+        let reply = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                let listener = crate::unix::bind_private_socket(&socket).unwrap();
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let mut body = serde_json::to_vec(&crate::unix::WireReply::Ok {
+                    result: fake_control_reply("connect-retry"),
+                })
+                .unwrap();
+                body.push(b'\n');
+                stream.write_all(&body).unwrap();
+            });
+            lifecycle_request_with_timeout(&socket, &call, Duration::from_secs(2))
+        })
+        .unwrap();
+        assert_eq!(reply.request_id, "connect-retry");
+    }
+
+    #[test]
+    fn lifecycle_request_survives_slow_contended_dispatch_past_two_seconds() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = root.path().join("lifecycle.sock");
+        let listener = crate::unix::bind_private_socket(&socket).unwrap();
+        let call = crate::control::LifecycleCall {
+            request: ControlRequest::dispatch("contended-slow".into(), "brief".into()),
+            caller_context: None,
+        };
+        let reply = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                std::thread::sleep(Duration::from_millis(2_500));
+                let mut body = serde_json::to_vec(&crate::unix::WireReply::Ok {
+                    result: fake_control_reply("contended-slow"),
+                })
+                .unwrap();
+                body.push(b'\n');
+                stream.write_all(&body).unwrap();
+            });
+            lifecycle_request(&socket, &call)
+        })
+        .unwrap();
+        assert_eq!(reply.request_id, "contended-slow");
     }
 }

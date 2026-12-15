@@ -119,7 +119,11 @@ fn a_dispatch_the_client_gave_up_on_is_admitted_and_its_replay_returns_the_recei
             std::thread::sleep(std::time::Duration::from_millis(2_500));
             let _ = service.handle_lifecycle_connection(stream);
         });
-        crate::approval_operator::lifecycle_request(&socket, &call)
+        crate::approval_operator::lifecycle_request_with_timeout(
+            &socket,
+            &call,
+            std::time::Duration::from_secs(2),
+        )
     });
     assert_eq!(first.unwrap_err(), ErrorCode::OutcomeUnknown);
     let admitted: i64 = journal_db(&configuration(&f, true))
