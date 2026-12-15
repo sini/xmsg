@@ -172,33 +172,7 @@ mod tests {
         let fake_codex = dir.path().join("codex");
         std::fs::write(
             &fake_codex,
-            br#"#!/usr/bin/env python3
-import os, socket, sys, time
-from pathlib import Path
-
-args = sys.argv[1:]
-if args[0] == "app-server":
-    endpoint = args[2].removeprefix("unix://")
-    assert os.environ["XMSG_EXECUTOR_CODEX_CONTROL_SOCKET"] == endpoint
-    server = socket.socket(socket.AF_UNIX)
-    server.bind(endpoint)
-    os.chmod(endpoint, 0o600)
-    server.listen()
-    while True:
-        with server.accept()[0] as connection:
-            if connection.recv(8) == b"hello":
-                connection.sendall(os.environ["CODEX_HOME"].encode())
-else:
-    assert args[0] == "--remote" and "--no-daemon" not in args
-    assert "XMSG_EXECUTOR_CODEX_CONTROL_SOCKET" not in os.environ
-    with socket.socket(socket.AF_UNIX) as connection:
-        connection.connect(args[1].removeprefix("unix://"))
-        connection.sendall(b"hello")
-        assert connection.recv(512).decode() == os.environ["CODEX_HOME"]
-    Path("policy").write_text(args[args.index("--sandbox") + 1])
-    while not Path("exit").exists():
-        time.sleep(.02)
-"#,
+            include_bytes!("../../tests/support/managed-codex-fixture.py"),
         )
         .unwrap();
         std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();

@@ -2430,6 +2430,148 @@ fn multiplexer_starter_timeout_records_composer_phase() {
     assert!(!f.tmux(&["has-session", "-t", "=xmsg-team-session-1-g1"]).0);
 }
 
+#[test]
+fn operator_stop_keeps_the_other_managed_codex_backend_reachable() {
+    use std::io::Read;
+    let Some(fixture) = start_with(&[], |_, socket, config| {
+        config.control.defaults[0].resolved.budget.worker_slots = 2;
+        let root = socket.parent().unwrap();
+        let home = root.join("codex-home");
+        private_dir(&home);
+        let fake_codex = root.join("codex-fixture");
+        std::fs::write(
+            &fake_codex,
+            include_bytes!("support/managed-codex-fixture.py"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pin = pinned(fake_codex);
+        let native = &mut config.programs[0].native;
+        let launcher = format!(
+            r#"#!{python}
+import json, os, secrets
+from pathlib import Path
+
+root = Path({root:?})
+runtime = root / "worker-a"
+policy = "workspace-write"
+try:
+    runtime.mkdir(mode=0o700)
+except FileExistsError:
+    runtime = root / "worker-b"
+    policy = "read-only"
+    runtime.mkdir(mode=0o700)
+manifest = runtime / "terminal-exec.json"
+fd = os.open(manifest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+with os.fdopen(fd, "w") as out:
+    json.dump({{
+        "program": {pin},
+        "arguments": ["--no-daemon", "--sandbox", policy],
+        "workspace": os.getcwd(),
+        "environment": [
+            ["PATH", {search_path:?}],
+            ["HOME", str(root / "codex-home")],
+            ["CODEX_HOME", str(root / "codex-home")],
+            ["XMSG_EXECUTOR_LAUNCH", secrets.token_hex(16)],
+        ],
+        "managed_codex_timeout_ms": 5000,
+    }}, out)
+os.execv({executor:?}, [{executor:?}, "terminal-exec", "--manifest", str(manifest)])
+"#,
+            python = find("python3").unwrap().display(),
+            root = root.to_str().unwrap(),
+            pin = serde_json::to_string(&pin).unwrap(),
+            search_path = std::env::var("PATH").unwrap(),
+            executor = EXECUTOR,
+        );
+        std::fs::write(&native.path, launcher).unwrap();
+        *native = pinned(native.path.clone());
+    }) else {
+        return;
+    };
+
+    fixture.dispatch();
+    let root = fixture.socket.parent().unwrap();
+    let a = root.join("worker-a");
+    let b = root.join("worker-b");
+    let wait_for_tui = |runtime: &Path, policy: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if std::fs::read_to_string(runtime.join("policy")).is_ok_and(|actual| actual == policy)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "TUI did not attach: {runtime:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_for_tui(&a, "workspace-write");
+    let reply = fixture.call(
+        "dispatch-second-managed-worker",
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"second backend"}),
+    );
+    assert_eq!(
+        reply["receipt"]["authorization"]["state"], "allowed",
+        "{reply}"
+    );
+    let session_b = reply["dispatch"]["session_id"].as_str().unwrap().to_owned();
+    wait_for_tui(&b, "read-only");
+
+    let send = |runtime: &Path, message: &str| {
+        let mut stream =
+            std::os::unix::net::UnixStream::connect(runtime.join("codex.sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(message.as_bytes()).unwrap();
+        let mut result = String::new();
+        stream.read_to_string(&mut result).unwrap();
+        result
+    };
+    assert_eq!(send(&a, "before-a"), "worker-a:before-a");
+    assert_eq!(send(&b, "before-b"), "worker-b:before-b");
+
+    fixture.stop(json!({}));
+    fixture.status_until("first execution stopped", |status| {
+        status["state"] == "stopped"
+    });
+    assert!(std::os::unix::net::UnixStream::connect(a.join("codex.sock")).is_err());
+    assert_eq!(send(&b, "after-stop"), "worker-b:after-stop");
+    let journal = rusqlite::Connection::open(&fixture.configuration.paths.journal).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        use rusqlite::OptionalExtension;
+        let cleanup: Option<(String, String)> = journal.query_row(
+            "SELECT outcome,destination FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional().unwrap();
+        if let Some((outcome, destination)) = cleanup {
+            assert_eq!(outcome, "removed");
+            assert!(!Path::new(&destination).exists());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "first execution workspace cleanup"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(send(&b, "after-cleanup"), "worker-b:after-cleanup");
+
+    let reply = fixture.call(
+        "stop-second-managed-worker",
+        "stop",
+        json!({"kind":"execution","session_id":session_b,"generation":1}),
+        json!({}),
+    );
+    assert_eq!(
+        reply["receipt"]["authorization"]["state"], "allowed",
+        "{reply}"
+    );
+}
+
 fn read_line_with_poll(stream: std::os::unix::net::UnixStream, timeout: Duration) -> String {
     use std::{
         io::{BufRead, BufReader},

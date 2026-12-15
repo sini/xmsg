@@ -121,10 +121,12 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
            message_id TEXT PRIMARY KEY, expires INTEGER NOT NULL, binding TEXT NOT NULL,
            claim TEXT, body TEXT, completion TEXT
          );
-         CREATE INDEX IF NOT EXISTS executor_initial_briefs_worker
-           ON executor_initial_briefs(json_extract(claim, '$.worker.session'));
          CREATE INDEX IF NOT EXISTS executor_initial_briefs_expiry
-           ON executor_initial_briefs(expires);",
+           ON executor_initial_briefs(expires);
+         CREATE TABLE IF NOT EXISTS managed_codex_relay (
+           address TEXT NOT NULL, nonce TEXT NOT NULL, process TEXT NOT NULL,
+           PRIMARY KEY(address, nonce)
+         );",
     )
 }
 
@@ -134,34 +136,21 @@ pub(crate) fn permits_managed_control(
     process: &WorkerProcess,
     nonce: &str,
 ) -> rusqlite::Result<bool> {
-    let mut claims = db.prepare(
-        "SELECT claim FROM executor_initial_briefs
-         WHERE json_extract(claim, '$.worker.session')=?1 AND expires>?2
-           AND EXISTS (SELECT 1 FROM executor_launch_tags
-             WHERE nonce=?3 AND address=?1 AND harness='codex' AND registration=?4)",
-    )?;
-    let claims = claims.query_map(
-        params![
-            root.root_id,
-            crate::storage::now_epoch_secs(),
-            nonce,
-            format!("codex:{}", root.generation)
-        ],
-        |row| row.get::<_, String>(0),
-    )?;
-    for claim in claims {
-        let claim: Claim = serde_json::from_str(&claim?)
-            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-        if claim.worker.harness == "codex"
-            && claim
-                .launch
-                .as_ref()
-                .is_some_and(|launch| launch.nonce == nonce && launch.process == *process)
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let recorded: Option<String> = db
+        .query_row(
+            "SELECT r.process FROM managed_codex_relay r
+             JOIN executor_launch_tags t USING(address, nonce)
+             WHERE r.address=?1 AND r.nonce=?2 AND t.harness='codex' AND t.registration=?3",
+            params![root.root_id, nonce, format!("codex:{}", root.generation)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let recorded = recorded
+        .as_deref()
+        .map(serde_json::from_str::<WorkerProcess>)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    Ok(recorded.as_ref() == Some(process))
 }
 
 pub(crate) fn is_message(id: &str) -> bool {
@@ -312,6 +301,29 @@ pub(crate) fn materialize(
     }
     let submit = previous.is_none();
     if submit {
+        if let Some(launch) = claim
+            .launch
+            .as_ref()
+            .filter(|_| request.backend_executable.is_some())
+        {
+            tx.execute(
+                "DELETE FROM managed_codex_relay AS r WHERE NOT EXISTS (
+                   SELECT 1 FROM executor_launch_tags t
+                   WHERE t.address=r.address AND t.nonce=r.nonce AND t.harness='codex')",
+                [],
+            )
+            .map_err(storage)?;
+            tx.execute(
+                "INSERT INTO managed_codex_relay(address,nonce,process) VALUES(?1,?2,?3)
+                 ON CONFLICT(address,nonce) DO NOTHING",
+                params![
+                    claim.worker.session,
+                    launch.nonce,
+                    serde_json::to_string(&launch.process).map_err(storage)?
+                ],
+            )
+            .map_err(storage)?;
+        }
         let claim = serde_json::to_string(&claim).map_err(storage)?;
         tx.execute(
             "UPDATE executor_initial_briefs SET claim=?2 WHERE message_id=?1",
@@ -523,6 +535,32 @@ mod tests {
             rollout_ino: 2,
         };
         assert!(permits_managed_control(&db, &root, &process, nonce).unwrap());
+        prepare(
+            &mut db,
+            &scoped_request("parent@fixture", "collect-expired-briefs"),
+            Endpoint {
+                session: "parent".into(),
+                harness: "claude".into(),
+                registration: "parent-current".into(),
+            },
+            "scout".into(),
+            "new brief",
+            now + 61,
+            60,
+        )
+        .unwrap();
+        let brief_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executor_initial_briefs WHERE message_id=?1)",
+                [message_id(&request.request_id)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!brief_exists, "the prior brief must have been collected");
+        assert!(
+            permits_managed_control(&db, &root, &process, nonce).unwrap(),
+            "a live worker must remain reachable after its initial brief is collected"
+        );
         root.root_id = "worker-b".into();
         assert!(!permits_managed_control(&db, &root, &process, nonce).unwrap());
         root.root_id = "worker-a".into();
@@ -532,6 +570,15 @@ mod tests {
         replacement = process;
         replacement.executable = executable_identity(&other_exe);
         assert!(!permits_managed_control(&db, &root, &replacement, nonce).unwrap());
+        crate::storage::invalidate_codex_root(&db, "worker-a").unwrap();
+        let binding_exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_codex_relay WHERE address='worker-a')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!binding_exists, "revocation must remove the managed route");
     }
 
     #[test]

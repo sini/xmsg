@@ -67,7 +67,7 @@ xmsg serve \
   executor launch and the brief's exact registered thread. It checks that the socket
   peer still matches the live backend and waits for the exact thread to appear in
   `thread/loaded/list` before attempting delivery. If the binding cannot be verified,
-  delivery stays queued.
+  delivery stays queued. Brief retention does not end a live worker’s relay binding.
 - **Embedded (`--no-daemon`) roots (hook drain):** A session without an app-server socket gets its
   queued messages through the `SessionStart`, `UserPromptSubmit` and `Stop` hooks. The hooks use
   transactional `codex_handoff` state (`pending → inflight → accepted | unknown`). Thus xmsg hands

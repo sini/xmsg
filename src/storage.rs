@@ -136,6 +136,7 @@ const MESSAGE_STATE_TABLES: &[&str] = &[
     "codex_roots",
     "locator_metadata",
     "executor_launch_tags",
+    "managed_codex_relay",
     "session_tag",
 ];
 
@@ -3738,6 +3739,10 @@ pub fn invalidate_codex_root(conn: &Connection, root_id: &str) -> Result<()> {
          VALUES (?1, '', 0, '', 0, 'codex', NULL, ?2, 0, 0, 0, 1) \
          ON CONFLICT(root_id) DO UPDATE SET active = 0, revoked = 1, restart_pending = 0",
         params![root_id, now],
+    )?;
+    tx.execute(
+        "DELETE FROM managed_codex_relay WHERE address = ?1",
+        [root_id],
     )?;
     tx.execute("DELETE FROM subagents WHERE parent = ?1", params![root_id])?;
     tx.execute(
