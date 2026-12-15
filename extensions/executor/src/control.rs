@@ -76,6 +76,8 @@ pub enum ErrorCode {
     ChoiceWithdrawn,
     #[error("not_supported")]
     NotSupported,
+    #[error("replyable_brief_unsupported")]
+    ReplyableBriefUnsupported,
     #[error("resource_limit")]
     ResourceLimit,
     #[error("storage")]
@@ -365,6 +367,8 @@ pub struct ControlReply {
     pub dispatch: Option<AdmittedDispatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_message_id: Option<String>,
     pub decision: Option<crate::protocol::ApproveArgs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_launch_failure: Option<PreLaunchFailure>,
@@ -775,7 +779,14 @@ impl ControlService {
             if !self.owner_trust
                 || remote.is_some()
                 || call.caller_context.is_some()
-                || !matches!(call.request.action, crate::protocol::Action::Dispatch(_))
+                || !(matches!(call.request.action, crate::protocol::Action::Dispatch(_))
+                    || matches!(
+                        (&call.request.action, &call.request.target),
+                        (
+                            crate::protocol::Action::Status(_),
+                            Some(crate::protocol::Target::Execution { .. })
+                        )
+                    ))
                 || address.len() > 512
                 || address.chars().any(|c| c.is_control() || c.is_whitespace())
                 || address

@@ -216,6 +216,9 @@ pub struct DispatchOptions {
     pub template_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_message: Option<String>,
+    /// Executors without the replyable-brief contract reject this wire field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replyable_brief_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -544,6 +547,9 @@ impl ControlRequest {
         match &self.action {
             Action::Dispatch(a) => {
                 text(&a.brief)?;
+                if a.requested.replyable_brief_required && a.requested.initial_message.is_none() {
+                    return Err(ContractError::Invalid("initial_message"));
+                }
                 if let Some(id) = &a.requested.initial_message {
                     let Some(hash) = id.strip_prefix("team-brief-") else {
                         return Err(ContractError::Invalid("initial_message"));

@@ -68,15 +68,20 @@ the reason and `last_activity`:
 | `awaiting_choice` <Status id="teams.idle-choice-stalls" /> | The teammate parked a typed choice that nobody has answered past the bound. Answer it with `choose`, or tell the owner it needs a human. |
 | `notice_exhausted: true` | The lead notice exhausted its delivery attempts. Read the stall from Status or Mission Control Requests and follow up directly. |
 
-With `lead: "self"`, the executor sends a stall notice to the calling xmsg
-address. Omit it to use the owner's `control.stall_leads` mapping. If the
-explicit address is no longer live, the notice is suppressed and the stall
+MCP `spawn` binds the verified caller as the lead by default, including
+when `lead` is omitted. The executor sends a stall notice to that xmsg
+address. If the address is no longer live, the notice is suppressed and the stall
 still appears in Status. Keep checking Status even if no notice arrives. `notice_registration_refused`
 indicates the daemon refused the notice service's registration. The
 [stall notice reference](/reference/executor-contracts/#planned-teammate-stall-signals)
 describes the team's notice configuration.
 
 ## Collect the result
+
+Use the returned `initial_message_id` with `replies` to read the worker's
+marked answer. If you are the bound parent, exact-generation Status also
+returns the ID. A refusal to prepare the brief means the executor was
+never asked to launch the worker.
 
 Call `result` with a fresh request ID and the same execution reference. Read
 the normalized outcome and summary. A pending or unavailable result calls for

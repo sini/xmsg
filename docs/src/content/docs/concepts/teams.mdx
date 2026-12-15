@@ -116,9 +116,10 @@ report unsupported placement rather than switch host or harness.
 
 ### Planned initial brief handback for local tmux teams
 
-With a compatible MCP client, daemon and executor, a local MCP spawn using
-`lead: "self"` returns an `initial_message_id` for the admitted tmux execution.
-The worker sees that ID and the authenticated parent's address in its first
+Local MCP `spawn` uses the verified caller as lead, whether `lead: "self"`
+is explicit or omitted. It admits a tmux execution only once the daemon has
+prepared a durable replyable brief. The returned `initial_message_id` is also
+available to the bound parent through exact-generation Status. The worker sees that ID and the authenticated parent's address in its first
 native brief. It can answer with the existing `reply` tool and `completes: true`.
 The parent can call `replies` with the same ID to read the answer and completion.
 This path uses the launch already in progress and does not wake an idle worker

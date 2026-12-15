@@ -20,7 +20,10 @@ pub(super) fn definitions() -> impl Iterator<Item = Value> {
         let required = if name == "spawn" {
             properties["team_id"] = json!({"type":"string"});
             properties["brief"] = json!({"type":"string"});
-            properties["lead"] = json!({"type":"string","enum":["self"]});
+            properties["lead"] = json!({
+                "type":"string","enum":["self"],"default":"self",
+                "description":"Bind the verified calling session as the lead and brief reply recipient. Defaults to self."
+            });
             vec!["request_id", "team_id", "brief"]
         } else {
             properties["session_id"] = json!({"type":"string"});
@@ -28,7 +31,7 @@ pub(super) fn definitions() -> impl Iterator<Item = Value> {
             vec!["request_id", "session_id", "generation"]
         };
         let description = match name {
-            "spawn" => "Dispatch a teammate using a configured team template",
+            "spawn" => "Dispatch a teammate with a durable replyable brief. The verified caller is the lead by default.",
             "status" => "Read an exact teammate generation's status and attention",
             "stop" => "Stop an exact teammate generation",
             _ => "Read an exact teammate generation's normalized result",
@@ -93,11 +96,12 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     if args.get("executor").is_some() && string("executor").is_none() {
         return response("refused", "invalid_executor");
     }
-    let bind_lead = match args.get("lead") {
-        None => false,
-        Some(value) if name == "spawn" && value.as_str() == Some("self") => true,
-        Some(_) => return response("refused", "invalid_lead"),
-    };
+    if args
+        .get("lead")
+        .is_some_and(|value| name != "spawn" || value.as_str() != Some("self"))
+    {
+        return response("refused", "invalid_lead");
+    }
     let (verb, target, parameters) = if name == "spawn" {
         let Some(team) = string("team_id") else {
             return response("refused", "invalid_team");
@@ -156,15 +160,25 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     }
 
     let request_id = crate::team_brief::scoped_request(&caller.address, key);
-    let initial_message = if bind_lead && caller.team_brief {
+    let initial_message = if name == "spawn" {
+        if !caller.team_brief {
+            return response("refused", "replyable_brief_unsupported");
+        }
         let mut prepare = json!({
             "action":"executor_brief_prepare","schema_version":crate::surface::MCP_SCHEMA_VERSION,
             "key":key,"team":args["team_id"],"brief":args["brief"],
         });
         attach_codex_meta(&mut prepare, meta);
-        let id = exchange(&config.agent_sock, prepare, 4096)
+        let prepared = exchange(&config.agent_sock, prepare, 4096)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if prepared
+            .as_ref()
+            .is_some_and(|reply| reply["error"] == "conflict")
+        {
+            return response("refused", "request_conflict");
+        }
+        let id = prepared
             .filter(|reply| reply["status"] == "ok")
             .and_then(|reply| {
                 reply["message_id"]
@@ -182,11 +196,12 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     let mut command = json!({"request":{
         "version":1,"request_id":request_id,"verb":verb,"target":target,"args":parameters
     }});
-    if bind_lead {
+    if matches!(name, "spawn" | "status") {
         command["lead_address"] = json!(caller.address);
     }
     if let Some(id) = &initial_message {
-        command["request"]["args"]["requested"] = json!({"initial_message":id});
+        command["request"]["args"]["requested"] =
+            json!({"initial_message":id,"replyable_brief_required":true});
     }
     let effect = matches!(name, "spawn" | "stop");
     let uncertain = || {
@@ -215,6 +230,9 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
         }) else {
             return uncertain();
         };
+        if name == "spawn" && code == "malformed_frame" {
+            return response("refused", "replyable_brief_unsupported");
+        }
         return response("refused", code);
     }
     let result = &reply["result"];
@@ -241,15 +259,13 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
             "executor":caller.node,"session_id":session,"generation":generation
         });
     }
-    if output.get("execution").is_some()
-        && output["status"] == "ok"
-        && result["dispatch"]["resolved"]["environment"]["backend"]
-            .get("multiplexer")
-            .is_some()
-    {
-        if let Some(id) = initial_message {
-            output["initial_message_id"] = json!(id);
+    if name == "spawn" && output["status"] == "ok" {
+        if output.get("execution").is_none()
+            || result["initial_message_id"].as_str() != initial_message.as_deref()
+        {
+            return uncertain();
         }
+        output["initial_message_id"] = result["initial_message_id"].clone();
     }
     if let Some(address) = result["lead_address"].as_str() {
         let live = if result["replayed"] == true {
@@ -262,6 +278,14 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     if let Some(status) = result["status"].as_object() {
         let mut status = status.clone();
         status.remove("attach");
+        if name == "status" && output["status"] == "ok" {
+            if let Some(id) = result["initial_message_id"]
+                .as_str()
+                .filter(|id| crate::team_brief::is_message(id))
+            {
+                status.insert("initial_message_id".into(), json!(id));
+            }
+        }
         output["status_report"] = Value::Object(status);
     }
     if let Some(failure) = result["pre_launch_failure"].as_object() {

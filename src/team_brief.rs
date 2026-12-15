@@ -206,9 +206,12 @@ pub(crate) fn prepare(
         .optional()
         .map_err(storage)?;
     if let Some((old, expires)) = previous {
-        return (old == binding && expires > now)
-            .then_some(id)
-            .ok_or_else(denied);
+        if old != binding {
+            return Err(AppError::Conflict(
+                "executor brief request already bound".into(),
+            ));
+        }
+        return (expires > now).then_some(id).ok_or_else(denied);
     }
     tx.execute(
         "DELETE FROM executor_initial_briefs WHERE expires<=?1",

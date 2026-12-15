@@ -433,6 +433,17 @@ impl Journal {
             has_verified_attribution,
         )
         .and_then(|(target, resolved)| {
+            if matches!(&request.action, Action::Dispatch(args) if args.requested.initial_message.is_some()) {
+                let selected: crate::capability::ResolvedDispatch =
+                    serde_json::from_str(&resolved).map_err(storage)?;
+                if runtime_policy.as_ref().is_none_or(|policy| policy.configuration.bus.is_none())
+                    || selected.harness == crate::protocol::Harness::Demo
+                    || !matches!(selected.environment.backend,
+                        crate::protocol::EnvironmentBackend::Multiplexer { adapter: crate::protocol::MultiplexerKind::Tmux })
+                {
+                    return Err(ErrorCode::ReplyableBriefUnsupported);
+                }
+            }
             if let Some(policy) = &runtime_policy {
                 if !matches!(
                     request.action,
@@ -749,10 +760,36 @@ impl Journal {
         } else {
             None
         };
+        let initial_message_id = match (&request.action, &request.target, lead_address) {
+            (Action::Dispatch(args), _, _) if dispatch.is_some() => {
+                args.requested.initial_message.clone()
+            }
+            (
+                Action::Status(_),
+                Some(Target::Execution {
+                    session_id,
+                    generation: 1,
+                }),
+                Some(parent),
+            ) if status.is_some() => tx
+                .query_row(
+                    "SELECT json_extract(a.payload, '$.args.requested.initial_message')
+                     FROM admissions a JOIN stall_lead_bindings b ON b.session_id=a.session_id
+                     WHERE a.session_id=?1 AND a.verb='\"dispatch\"'
+                       AND b.generation=1 AND b.address=?2",
+                    params![session_id, parent],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map_err(metadata_error)?
+                .flatten(),
+            _ => None,
+        };
         let reply = ControlReply {
             request_id: request.request_id.clone(),
             replayed: false,
             historical: false,
+            initial_message_id,
             turn_budget_refusal,
             events: None,
             receipt,
@@ -1061,6 +1098,7 @@ impl Journal {
             historical: false,
             dispatch: None,
             lead_address: None,
+            initial_message_id: None,
             decision: Some(decision),
             pre_launch_failure: None,
             status: None,
@@ -1229,6 +1267,7 @@ impl Journal {
             },
             dispatch: None,
             lead_address: None,
+            initial_message_id: None,
             decision: None,
             pre_launch_failure: None,
             status: None,

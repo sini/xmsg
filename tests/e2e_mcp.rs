@@ -771,9 +771,25 @@ async fn teams_tools_are_discovered_only_with_the_executor_socket() {
             "MCP did not accept the executor configuration"
         );
         let reply: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        reply["result"]["tools"]
-            .as_array()
-            .unwrap()
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        if let Some(spawn) = tools.iter().find(|tool| tool["name"] == "spawn") {
+            assert!(spawn["description"]
+                .as_str()
+                .unwrap()
+                .contains("verified caller"));
+            let schema = &spawn["inputSchema"];
+            assert_eq!(schema["properties"]["lead"]["default"], "self");
+            assert!(schema["properties"]["lead"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("brief reply recipient"));
+            assert!(!schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|argument| argument == "lead"));
+        }
+        tools
             .iter()
             .map(|tool| tool["name"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>()
@@ -813,7 +829,8 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
     let caller_pid = std::process::id();
     let executor = tokio::spawn(async move {
         let mut admissions = std::collections::HashMap::new();
-        for index in 0..7 {
+        let mut stored = std::collections::HashMap::new();
+        for index in 0..8 {
             let (stream, _) = listener.accept().await.unwrap();
             assert_eq!(
                 stream.peer_cred().unwrap().uid(),
@@ -832,8 +849,29 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
                 let next = admissions.len() + 1;
                 replayed = admissions.contains_key(key);
                 let session = admissions.entry(key.to_owned()).or_insert(next);
-                dispatch = json!({"session_id":format!("session-{session}")});
+                assert_eq!(
+                    request["args"]["requested"]["replyable_brief_required"],
+                    true
+                );
+                let session_id = format!("session-{session}");
+                stored.entry(session_id.clone()).or_insert_with(|| {
+                    (
+                        frame["lead_address"].clone(),
+                        request["args"]["requested"]["initial_message"].clone(),
+                    )
+                });
+                dispatch = json!({"session_id":session_id});
             }
+            let session = if spawn {
+                &dispatch["session_id"]
+            } else {
+                &request["target"]["session_id"]
+            };
+            let initial_message_id = session
+                .as_str()
+                .and_then(|session| stored.get(session))
+                .filter(|(parent, _)| *parent == frame["lead_address"])
+                .map(|(_, message)| message.clone());
             if index == 2 {
                 write_proc_stat(&proc_root, caller_pid, 1, "200");
             }
@@ -841,7 +879,7 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
                 "request_id":key,"receipt":{"request_id":key,"target":request["target"],
                     "authorization":{"state":"allowed","policy_revision":"1"},
                     "admission":{"state":"durable","admission_id":"1","generation":1}},
-                "dispatch":dispatch,"replayed":replayed,"historical":false,"lead_address":frame["lead_address"],
+                "dispatch":dispatch,"initial_message_id":initial_message_id,"replayed":replayed,"historical":false,"lead_address":frame["lead_address"],
                 "status":{"ready":false,"attention":{"stall":{"reason":"process_exit","last_activity":1}},
                           "attach":{"socket":"/tmp/PRIVATE-CANARY"}},
                 "result":{"outcome":"completed","replacement":{
@@ -893,7 +931,9 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
         .contains("unknown argument 'lead_address'"));
     assert!(seen.try_recv().is_err());
 
-    let first = call("spawn", spawn.clone()).await.unwrap();
+    let mut implicit = spawn.clone();
+    implicit.as_object_mut().unwrap().remove("lead");
+    let first = call("spawn", implicit).await.unwrap();
     assert_eq!(
         first["result"]["structuredContent"]["execution"]["session_id"], "session-1",
         "{first}"
@@ -907,6 +947,25 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
     assert_eq!(
         stale["result"]["structuredContent"]["lead"]["state"],
         "stale"
+    );
+    let brief = first["result"]["structuredContent"]["initial_message_id"]
+        .as_str()
+        .unwrap();
+    assert!(brief.starts_with("team-brief-"));
+    assert_eq!(
+        replay["result"]["structuredContent"]["initial_message_id"],
+        brief
+    );
+    identify(5000);
+    let bound_status = call(
+        "status",
+        json!({"session_id":"session-1","generation":1,"request_id":"parent-status"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        bound_status["result"]["structuredContent"]["status_report"]["initial_message_id"],
+        brief
     );
     write_proc_stat(&f.proc_root, 5001, 1, "101");
     write_session_file(
@@ -951,6 +1010,9 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
             );
         }
         if verb == "status" {
+            assert!(reply["result"]["structuredContent"]["status_report"]
+                .get("initial_message_id")
+                .is_none());
             assert_eq!(
                 reply["result"]["structuredContent"]["status_report"]["attention"]["stall"]
                     ["reason"],
@@ -962,6 +1024,7 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
     let first = seen.recv().await.unwrap();
     let replay = seen.recv().await.unwrap();
     let stale = seen.recv().await.unwrap();
+    let parent_status = seen.recv().await.unwrap();
     let second = seen.recv().await.unwrap();
     assert_eq!(first, replay);
     assert_eq!(first, stale);
@@ -970,6 +1033,7 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
         "0199cecf-5000-7000-8000-000000005000@test-host"
     );
     assert!(first["request"]["args"].get("lead_address").is_none());
+    assert_eq!(parent_status["lead_address"], first["lead_address"]);
     assert_ne!(second["lead_address"], first["lead_address"]);
     assert_ne!(
         first["request"]["request_id"],
@@ -982,7 +1046,10 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
             frame["request"]["target"],
             json!({"kind":"execution","session_id":"session-1","generation":1})
         );
-        assert_eq!(frame.as_object().unwrap().len(), 1);
+        assert_eq!(
+            frame.as_object().unwrap().len(),
+            if verb == "status" { 2 } else { 1 }
+        );
     }
 
     for (args, code) in [

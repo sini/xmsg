@@ -249,6 +249,7 @@ impl Journal {
             },
             dispatch: None,
             lead_address: None,
+            initial_message_id: None,
             decision: None,
             pre_launch_failure: None,
             status: None,

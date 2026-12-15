@@ -2073,13 +2073,18 @@ done
             json!({"jsonrpc":"2.0","id":0,"method":"tools/list"})
         )
         .unwrap();
-        writeln!(input, "{}", json!({
-            "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-                "name":"spawn","arguments":{
-                    "request_id":"dispatch","team_id":"team","brief":"attachable teammate","lead":"self"
+        writeln!(
+            input,
+            "{}",
+            json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                    "name":"spawn","arguments":{
+                        "request_id":"dispatch","team_id":"team","brief":"attachable teammate"
+                    }
                 }
-            }
-        })).unwrap();
+            })
+        )
+        .unwrap();
         drop(input);
         let output = parent.wait_with_output().unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -3581,7 +3586,7 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
     }) else {
         return;
     };
-    let root = f.socket.parent().unwrap();
+    let root = f.socket.parent().unwrap().to_path_buf();
     let sessions = root.join("team-sessions");
     private_dir(&sessions);
     let inbox = root.join("team-inbox.sock");
@@ -3619,8 +3624,8 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
     let mut daemon = ChildGuard(
         Command::new(&binary)
             .env_clear()
-            .env("HOME", root)
-            .env("XDG_RUNTIME_DIR", root)
+            .env("HOME", &root)
+            .env("XDG_RUNTIME_DIR", &root)
             .args(["serve", "--db-path"])
             .arg(root.join("team-bus.db"))
             .arg("--sessions-dir")
@@ -3644,8 +3649,8 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
     let mut mcp = ChildGuard(
         Command::new(&binary)
             .env_clear()
-            .env("HOME", root)
-            .env("XDG_RUNTIME_DIR", root)
+            .env("HOME", &root)
+            .env("XDG_RUNTIME_DIR", &root)
             .arg("mcp")
             .arg("--agent-sock")
             .arg(&agent)
@@ -3674,13 +3679,42 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
         reply["result"]["structuredContent"].clone()
     };
     let launch = json!({"request_id":"spawn","team_id":"team","brief":"fixture"});
+    let refused = call(
+        "spawn",
+        json!({"request_id":"no-bus","team_id":"team","brief":"fixture"}),
+    );
+    assert_eq!(refused["code"], "replyable_brief_unsupported", "{refused}");
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    assert_eq!(
+        journal
+            .query_row("SELECT COUNT(*) FROM sessions", [], |row| row
+                .get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+    f.configuration.bus = Some(teams_fixture_bus(&root, "team-reg.sock", "team-agent.sock"));
+    f.config = write_config(&root, &f.configuration);
+    f.restart_serve();
     let spawned = call("spawn", launch.clone());
     assert_eq!(spawned["status"], "ok", "{spawned}");
+    let initial_message_id = spawned["initial_message_id"].as_str().unwrap();
+    assert!(initial_message_id.starts_with("team-brief-"));
+    let bus = rusqlite::Connection::open(root.join("team-bus.db")).unwrap();
+    let body: String = bus
+        .query_row(
+            "SELECT body FROM executor_initial_briefs WHERE message_id=?1",
+            [initial_message_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(body, "fixture");
     let exec = spawned["execution"].as_object().unwrap();
     assert_eq!(exec["generation"], 1);
     f.status_until("running with an attach point", |s| s["attach"].is_object());
     f.restart_serve();
-    assert_eq!(call("spawn", launch.clone())["replayed"], true);
+    let replay = call("spawn", launch.clone());
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["initial_message_id"], initial_message_id);
     let mut changed = launch;
     changed["brief"] = json!("different brief");
     let conflict = call("spawn", changed);
@@ -3706,6 +3740,10 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
         );
         if name == "status" {
             assert_eq!(reply["status_report"]["generation"], 1);
+            assert_eq!(
+                reply["status_report"]["initial_message_id"],
+                initial_message_id
+            );
             assert_eq!(reply["status_report"]["trust_profile"], "safe");
             assert!(reply["status_report"].get("attach").is_none());
         } else if name == "result" {
@@ -3762,6 +3800,21 @@ fn teams_mcp_synthetic_agy_parent() {
 }
 
 #[cfg(target_os = "linux")]
+fn teams_fixture_bus(
+    root: &Path,
+    register: &str,
+    agent: &str,
+) -> xmsg_executor::content::BusConfig {
+    xmsg_executor::content::BusConfig {
+        node: "fixture-host".into(),
+        register_socket: root.join(register),
+        agent_socket: root.join(agent),
+        auto_input: false,
+        xmsg_executable: None,
+        list_socket: None,
+    }
+}
+
 fn exercise_teams_parent(harness: &str) {
     use std::io::{BufRead, BufReader};
 
@@ -3810,7 +3863,12 @@ fn exercise_teams_parent(harness: &str) {
         }
     }
 
-    let f = start_with(&[], |_, _, config| {
+    let f = start_with(&[], |_, socket, config| {
+        config.bus = Some(teams_fixture_bus(
+            socket.parent().unwrap(),
+            "pr-reg.sock",
+            "pr-parent.sock",
+        ));
         let policy = &mut config.control.defaults[0];
         policy.lifecycle_verbs.push(Verb::Result);
         policy.resolved.budget.worker_slots = 2;
@@ -3934,8 +3992,12 @@ fn exercise_teams_parent(harness: &str) {
     assert_eq!(replay["lead"], admitted["lead"]);
     let mut changed = launch.clone();
     changed.as_object_mut().unwrap().remove("lead");
-    let conflict = first.call("spawn", changed);
-    assert_eq!(conflict["code"], "request_conflict", "{conflict}");
+    let implicit_replay = first.call("spawn", changed);
+    assert_eq!(implicit_replay["replayed"], true, "{implicit_replay}");
+    assert_eq!(
+        implicit_replay["initial_message_id"],
+        admitted["initial_message_id"]
+    );
     let distinct = second.call("spawn", launch);
     assert_eq!(distinct["status"], "ok", "{distinct}");
     assert_ne!(distinct["execution"]["session_id"], execution["session_id"]);
@@ -3960,6 +4022,10 @@ fn exercise_teams_parent(harness: &str) {
         if tool == "status" {
             assert_eq!(reply["status_report"]["generation"], 1);
             assert_eq!(reply["status_report"]["state"], "working");
+            assert_eq!(
+                reply["status_report"]["initial_message_id"],
+                admitted["initial_message_id"]
+            );
         }
         if tool == "result" {
             assert_eq!(reply["result"]["generation"], 1);
@@ -3994,17 +4060,21 @@ fn exercise_teams_parent(harness: &str) {
     let stopped = second.call("stop", Value::Object(cleanup));
     assert_eq!(stopped["status"], "ok", "{stopped}");
 
-    let unbound = second.call(
+    let implicit = second.call(
         "spawn",
         json!({
-            "request_id":"unbound","team_id":"team","brief":"no-lead control",
+            "request_id":"implicit","team_id":"team","brief":"default-lead control",
         }),
     );
-    assert_eq!(unbound["status"], "ok", "{unbound}");
-    assert!(unbound["lead"].is_null(), "{unbound}");
-    second.wait_for_working(&unbound["execution"]);
-    let mut cleanup = unbound["execution"].clone();
-    cleanup["request_id"] = json!("stop-unbound");
+    assert_eq!(implicit["status"], "ok", "{implicit}");
+    assert_eq!(implicit["lead"], distinct["lead"]);
+    assert!(implicit["initial_message_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("team-brief-"));
+    second.wait_for_working(&implicit["execution"]);
+    let mut cleanup = implicit["execution"].clone();
+    cleanup["request_id"] = json!("stop-implicit");
     let stopped = second.call("stop", cleanup);
     assert_eq!(stopped["status"], "ok", "{stopped}");
 
@@ -4050,8 +4120,8 @@ fn exercise_teams_parent(harness: &str) {
             row.get(0)
         })
         .unwrap();
-    assert_eq!(binding_count, 2);
-    for (spawn, root_id) in [(&admitted, FIRST), (&distinct, SECOND)] {
+    assert_eq!(binding_count, 3);
+    for (spawn, root_id) in [(&admitted, FIRST), (&distinct, SECOND), (&implicit, SECOND)] {
         let execution = &spawn["execution"];
         let node = execution["executor"].as_str().unwrap();
         let address = format!("{root_id}@{node}");

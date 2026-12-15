@@ -80,9 +80,11 @@ A parent agent can call `spawn` with a configured `team_id`, a `brief`, and a
 to check `status`, read `result`, or `stop` that generation. A returned spawn
 receipt can precede readiness. Status includes the journaled stall
 attention. The optional `executor` selector accepts the local node name.
-Set `lead: "self"` to receive stall notices for the admitted generation at
-your verified xmsg address. The spawn reply includes `lead.address` and
-`lead.state` (`live` or `stale`) for a bound execution.
+`lead` defaults to `"self"`. The executor binds the verified caller as the
+recipient for brief replies and stall notices. The spawn reply includes
+`lead.address`, `lead.state` (`live` or `stale`), and the durable
+`initial_message_id`. The bound parent's exact-generation Status returns
+the same ID under `status_report.initial_message_id`.
 Executor-launched teammates cannot use `spawn` through this MCP surface.
 
 A configured but unreachable socket returns `unavailable`. If a spawn or stop
@@ -1080,7 +1082,7 @@ and includes the first attempt. After exhaustion, Status sets
 `notice_exhausted` in attention and Mission Control reports it in Requests.
 A distinct stall can still send if the session has budget.
 
-A local MCP `spawn` can opt in with `lead: "self"`. xmsg binds the
+Local MCP `spawn` defaults `lead` to `"self"`. xmsg binds the
 daemon-resolved caller address to the admitted generation. If the
 address is no longer live at submission, the worker suppresses the
 notice and keeps attention visible. A session that resumes with the
@@ -1101,8 +1103,14 @@ session also has bounded storage within the retention window.
 
 ### Planned initial brief reply
 
-An MCP `spawn` using `lead: "self"` can carry a daemon-prepared message ID with
-the admitted brief. A local tmux worker gets the original brief and its
+MCP `spawn` prepares the replyable brief at the daemon before requesting
+admission. A caller whose live identity cannot be resolved receives
+`caller_unresolved`. If brief preparation fails, the tool returns
+`executor_brief_not_prepared`. A template without the local tmux and bus
+support required for handback returns `replyable_brief_unsupported` before
+worker admission. The MCP executor must also recognize the replyable-brief
+request field. Direct executor dispatch remains available for templates
+that do not use a replyable brief. A local tmux worker gets the original brief and its
 `initial_message_id` through the native bootstrap. The daemon checks the
 configured executor executable and the current registered launch witness
 before it binds the message to the admitted execution and generation.
