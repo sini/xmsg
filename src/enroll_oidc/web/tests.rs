@@ -375,14 +375,16 @@ async fn https_discovery_exchange_and_refresh_use_the_fixture_provider() {
     };
 
     fixture.set_discovery_claim("issuer", json!(OTHER_ISSUER));
-    assert!(Provider::discover_with_client(
-        config(),
-        "https://collector.example",
-        true,
-        fixture.http_client(),
-    )
-    .await
-    .is_err());
+    assert!(matches!(
+        Provider::discover_with_client(
+            config(),
+            "https://collector.example",
+            true,
+            fixture.http_client(),
+        )
+        .await,
+        Err(Error::Configuration)
+    ));
     assert_eq!(
         fixture.request_paths(),
         ["/.well-known/openid-configuration"]

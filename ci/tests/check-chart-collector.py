@@ -167,11 +167,11 @@ def main():
           {"name": "XDG_RUNTIME_DIR", "value": "/run"} in col.get("env", []),
           str(col.get("env")))
 
-    # Probes: GET /healthz over HTTPS on the listener.
-    for kind in ("readinessProbe", "livenessProbe"):
+    # HTTPS liveness and readiness are separate while the issuer starts.
+    for kind, path in (("readinessProbe", "/readyz"), ("livenessProbe", "/healthz")):
         probe = col.get(kind, {}).get("httpGet", {})
-        check(f"{kind}: GET /healthz over HTTPS on the collector port",
-              probe.get("path") == "/healthz" and probe.get("scheme") == "HTTPS"
+        check(f"{kind}: GET {path} over HTTPS on the collector port",
+              probe.get("path") == path and probe.get("scheme") == "HTTPS"
               and probe.get("port") in ("https", 9428),
               str(col.get(kind)))
 

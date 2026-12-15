@@ -87,6 +87,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 const FLOW_COOKIE: &str = "__Host-mc_flow";
@@ -896,13 +897,26 @@ impl Issuer {
             .as_deref()
             .map(key_file)
             .transpose()?;
-        let provider = Provider::discover(config.oidc(), &config.public_origin, key.is_some())
-            .await
-            .map_err(|error| {
-                Error::Configuration(format!(
-                    "mission_control.issuer: OIDC discovery failed: {error:?}"
-                ))
-            })?;
+        let mut backoff =
+            crate::backoff::Backoff::new(Duration::from_millis(250), Duration::from_secs(30));
+        let provider = loop {
+            match Provider::discover(config.oidc(), &config.public_origin, key.is_some()).await {
+                Ok(provider) => break provider,
+                Err(crate::enroll_oidc::Error::Unavailable) => {
+                    let delay = backoff.delay();
+                    tracing::warn!(
+                        ?delay,
+                        "Mission Control issuer discovery unavailable, retrying"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+                Err(error) => {
+                    return Err(Error::Configuration(format!(
+                        "mission_control.issuer: OIDC discovery failed: {error:?}"
+                    )));
+                }
+            }
+        };
         if key.is_none() {
             tracing::info!("Mission Control upstream revalidation disabled");
         }

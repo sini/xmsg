@@ -33,6 +33,8 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 struct Provider {
     issuer: String,
+    discovery_attempts: Arc<AtomicUsize>,
+    hold_discovery: Arc<AtomicBool>,
     _task: AbortTask,
 }
 
@@ -46,6 +48,10 @@ impl Drop for AbortTask {
 
 impl Provider {
     async fn start(directory: &Path) -> Self {
+        Self::start_with_discovery_hold(directory, false).await
+    }
+
+    async fn start_with_discovery_hold(directory: &Path, hold_start: bool) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
         fs::write(directory.join("fixture.pem"), cert.cert.pem()).unwrap();
@@ -74,6 +80,10 @@ impl Provider {
             "subject_types_supported":["public"],
             "id_token_signing_alg_values_supported":["ES256"]
         });
+        let discovery_attempts = Arc::new(AtomicUsize::new(0));
+        let attempts = discovery_attempts.clone();
+        let hold_discovery = Arc::new(AtomicBool::new(hold_start));
+        let held = hold_discovery.clone();
         let task = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
@@ -82,15 +92,27 @@ impl Provider {
                         let (stream, _) = result.unwrap();
                         let tls = tls.clone();
                         let metadata = metadata.clone();
+                        let attempts = attempts.clone();
+                        let held = held.clone();
                         connections.spawn(async move {
                             let Ok(stream) = tls.accept(stream).await else { return };
                             let service = service_fn(|request: Request<Incoming>| {
                                 let body = match request.uri().path() {
-                                    "/.well-known/openid-configuration" => Some(metadata.clone()),
+                                    "/.well-known/openid-configuration" => {
+                                        let waiting = held.load(Ordering::SeqCst);
+                                        attempts.fetch_add(1, Ordering::SeqCst);
+                                        if waiting {
+                                            return std::future::ready(Ok::<_, Infallible>(
+                                                Response::builder().status(StatusCode::SERVICE_UNAVAILABLE)
+                                                    .body(Full::new(Bytes::new())).unwrap(),
+                                            ));
+                                        }
+                                        Some(metadata.clone())
+                                    },
                                     "/jwks" => Some(json!({"keys":[]})),
                                     _ => None,
                                 };
-                                async move {
+                                std::future::ready({
                                     let (status, bytes) = body.map_or_else(
                                         || (StatusCode::NOT_FOUND, Bytes::new()),
                                         |body| (StatusCode::OK, Bytes::from(body.to_string())),
@@ -100,7 +122,7 @@ impl Provider {
                                         .header(header::CONTENT_TYPE, "application/json")
                                         .body(Full::new(bytes))
                                         .unwrap())
-                                }
+                                })
                             });
                             let _ = hyper::server::conn::http1::Builder::new()
                                 .serve_connection(TokioIo::new(stream), service)
@@ -113,6 +135,8 @@ impl Provider {
         });
         Self {
             issuer,
+            discovery_attempts,
+            hold_discovery,
             _task: AbortTask(task),
         }
     }
@@ -168,6 +192,22 @@ fn seed_native_session(config: &Path, state: &Path, issuer: &str) -> String {
     handle
 }
 
+fn readiness_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(500))
+        .build()
+        .unwrap()
+}
+
+async fn collector_ready(client: &reqwest::Client, address: SocketAddr) -> bool {
+    client
+        .get(format!("http://{address}/readyz"))
+        .send()
+        .await
+        .is_ok_and(|response| response.status() == StatusCode::OK)
+}
+
 async fn start_collector(directory: &Path, config: &Path, state: &Path) -> (Collector, SocketAddr) {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
@@ -199,6 +239,7 @@ async fn start_collector(directory: &Path, config: &Path, state: &Path) -> (Coll
             .spawn()
             .unwrap(),
     );
+    let client = readiness_client();
     timeout(DEADLINE, async {
         loop {
             if let Some(status) = collector.0.try_wait().unwrap() {
@@ -207,7 +248,7 @@ async fn start_collector(directory: &Path, config: &Path, state: &Path) -> (Coll
                     fs::read_to_string(&stderr).unwrap()
                 );
             }
-            if TcpStream::connect(address).await.is_ok() {
+            if collector_ready(&client, address).await {
                 break;
             }
             sleep(Duration::from_millis(10)).await;
@@ -371,7 +412,7 @@ async fn shipped_collector_withholds_all_command_carriers() {
 
 use agy_env::ScrubAgyEnv;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use xmsg::observe_export::{
     Availability, EndpointDescriptor, EndpointKind, EventKind, ExportEvent, ExportPage,
@@ -877,7 +918,10 @@ enum Wire {
     /// the fixture publishes its directory (where the hub identity is written) in the slot.
     LeafHub(SocketAddr, Arc<std::sync::OnceLock<PathBuf>>),
     /// `send.leaf`, the collector running in this process with its leaf started by `starter`.
-    InProcess(xmsg::observe_collector::LeafStarter),
+    InProcess {
+        starter: xmsg::observe_collector::LeafStarter,
+        hold_discovery: bool,
+    },
 }
 
 /// The collector under test: the shipped binary, or (L4b) `run_with` in this process.
@@ -947,7 +991,14 @@ impl Send {
     /// As `start_with`, observing `extra` more exports besides the daemon's node.
     async fn start_many(wire: Wire, extra: usize) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let provider = Provider::start(directory.path()).await;
+        let hold_discovery = matches!(
+            &wire,
+            Wire::InProcess {
+                hold_discovery: true,
+                ..
+            }
+        );
+        let provider = Provider::start_with_discovery_hold(directory.path(), hold_discovery).await;
         let export = Export::start(directory.path()).await;
         let mut extras = Vec::new();
         for n in 0..extra {
@@ -1054,8 +1105,9 @@ impl Send {
             _ => false,
         };
         let (collector, address) = match wire {
-            Wire::InProcess(starter) => {
-                start_collector_in_process(directory.path(), &config, &state, starter).await
+            Wire::InProcess { starter, .. } => {
+                start_collector_in_process(directory.path(), &config, &state, starter, &provider)
+                    .await
             }
             _ => {
                 let (collector, address) = start_collector(directory.path(), &config, &state).await;
@@ -1768,6 +1820,29 @@ async fn offers_send(address: SocketAddr, credential: (header::HeaderName, Strin
         .is_some_and(|capabilities| capabilities.contains(&json!("send")))
 }
 
+async fn run_isolated_oidc_fixture(name: &str) -> bool {
+    const CHILD_TEST: &str = "XMSG_TEST_ISOLATED_COLLECTOR";
+    if std::env::var(CHILD_TEST).as_deref() == Ok(name) {
+        return false;
+    }
+    let mut child = tokio::process::Command::from(spawn::command(std::env::current_exe().unwrap()));
+    let output = child
+        .args(["--exact", name, "--nocapture"])
+        .env(CHILD_TEST, name)
+        .env("NO_PROXY", "*")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "isolated OIDC fixture {name} failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    true
+}
+
 /// `observe_collector::run_with` in this process, its leaf started by `starter`. The collector
 /// reads its OIDC trust from `SSL_CERT_FILE`; this is the binary's one in-process collector.
 async fn start_collector_in_process(
@@ -1775,6 +1850,7 @@ async fn start_collector_in_process(
     config: &Path,
     state: &Path,
     starter: xmsg::observe_collector::LeafStarter,
+    provider: &Provider,
 ) -> (Running, SocketAddr) {
     std::env::set_var("SSL_CERT_FILE", directory.join("fixture.pem"));
     let address = SocketAddr::from(([127, 0, 0, 1], free_port()));
@@ -1789,8 +1865,28 @@ async fn start_collector_in_process(
             panic!("in-process collector stopped: {error}");
         }
     });
+    let client = readiness_client();
     timeout(DEADLINE, async {
-        while TcpStream::connect(address).await.is_err() {
+        if provider.hold_discovery.load(Ordering::SeqCst) {
+            while provider.discovery_attempts.load(Ordering::SeqCst) == 0 {
+                assert!(!task.is_finished(), "collector exited before discovery");
+                sleep(Duration::from_millis(10)).await;
+            }
+            for (path, expected) in [
+                ("/healthz", StatusCode::OK),
+                ("/readyz", StatusCode::SERVICE_UNAVAILABLE),
+                ("/", StatusCode::SERVICE_UNAVAILABLE),
+            ] {
+                let response = client
+                    .get(format!("http://{address}{path}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected, "startup {path}");
+            }
+            provider.hold_discovery.store(false, Ordering::SeqCst);
+        }
+        while !collector_ready(&client, address).await {
             assert!(!task.is_finished(), "in-process collector exited");
             sleep(Duration::from_millis(10)).await;
         }
@@ -2132,10 +2228,17 @@ async fn fake_leaf_attempt(
 /// same send is admitted. The collector keeps serving throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn l4b_leaf_starting_or_exited_refuses_executor_unreachable() {
+    if run_isolated_oidc_fixture("l4b_leaf_starting_or_exited_refuses_executor_unreachable").await {
+        return;
+    }
     let (release, released) = tokio::sync::oneshot::channel();
     let (exit, exited) = tokio::sync::oneshot::channel();
     let calls = Arc::new(AtomicUsize::new(0));
-    let send = Send::start_with(Wire::InProcess(fake_leaf(released, exited, calls.clone()))).await;
+    let send = Send::start_with(Wire::InProcess {
+        starter: fake_leaf(released, exited, calls.clone()),
+        hold_discovery: false,
+    })
+    .await;
 
     assert!(
         !offers_send(send.address, send.owner()).await,
@@ -2192,6 +2295,9 @@ async fn l4b_leaf_starting_or_exited_refuses_executor_unreachable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn embedded_leaf_recovers_without_redriving_an_unknown_send() {
+    if run_isolated_oidc_fixture("embedded_leaf_recovers_without_redriving_an_unknown_send").await {
+        return;
+    }
     let (first_ready, first_start) = tokio::sync::oneshot::channel();
     let (first_exit, first_exited) = tokio::sync::oneshot::channel();
     let (second_ready, second_start) = tokio::sync::oneshot::channel();
@@ -2215,7 +2321,12 @@ async fn embedded_leaf_recovers_without_redriving_an_unknown_send() {
             },
         )
     };
-    let send = Send::start_with(Wire::InProcess(starter)).await;
+    let send = Send::start_with(Wire::InProcess {
+        starter,
+        hold_discovery: true,
+    })
+    .await;
+    assert!(send._provider.discovery_attempts.load(Ordering::SeqCst) >= 2);
     first_ready.send(()).unwrap();
     timeout(DEADLINE, async {
         while !offers_send(send.address, send.owner()).await {

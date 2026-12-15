@@ -490,6 +490,13 @@ issuer. Keep the collector's source, TLS, and state settings. Mission Control
 selects its local credentials for the web view when configured. Omitting the
 object leaves the existing collector authentication in place.
 
+At startup, the collector retries temporary discovery failures with capped,
+jittered backoff and logs that it is waiting for the issuer. It can be stopped
+while discovery is pending. Invalid provider metadata or configuration fails
+startup. While discovery is pending, `GET /healthz` reports liveness and
+`GET /readyz` returns HTTP 503. The application starts serving once discovery
+and collector initialization finish.
+
 Register a web application with an upstream OIDC provider. The callback URL
 must be HTTPS on the configured `public_origin`. Supply the verified email
 addresses of the people who can sign in. The first successful login binds each
@@ -870,8 +877,9 @@ header limits compatible with the collector's handshake budget.
 ## Read the view
 
 Only `GET /` returns the owner view. `GET /health` without a query returns fixed
-availability text and no cached node information. The collector chart uses
-unauthenticated `GET /healthz`, which returns an empty HTTP 200 after the listener starts.
+availability text and no cached node information. The collector chart probes
+unauthenticated `GET /healthz` for liveness and `GET /readyz` for readiness.
+The readiness probe returns an empty HTTP 200 after initialization.
 The view has numeric `node` and
 `page` filters: nodes use their zero-based position in canonical-name sorted
 inventory, pages are 0–49. Unknown, duplicate or out-of-range fields are refused.

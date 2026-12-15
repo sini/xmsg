@@ -120,10 +120,10 @@ spec:
             - name: https
               containerPort: 9428
               protocol: TCP
-          # The listener binds after opening its stores.
+          # Wait for issuer discovery and collector initialization.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: https
               scheme: HTTPS
             timeoutSeconds: 5

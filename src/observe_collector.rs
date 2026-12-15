@@ -519,6 +519,54 @@ async fn serve_with_admission(
     }
 }
 
+async fn serve_starting(
+    listener: &tokio::net::TcpListener,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Result<(), Error> {
+    let connections = connection_slots();
+    let requests = request_slots();
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (tcp, _) = accepted.map_err(|_| Error::Listener)?;
+                let Ok(lease) = connections.clone().try_acquire_owned() else { continue };
+                let tls = tls.clone();
+                let requests = requests.clone();
+                tasks.spawn(async move {
+                    let _lease = lease;
+                    if let Some(tls) = tls {
+                        if let Ok(Ok(stream)) = tokio::time::timeout(WEB_BUDGET, tls.accept(tcp)).await {
+                            serve_http(stream, requests, WEB_BUDGET, starting_response).await;
+                        }
+                    } else {
+                        serve_http(tcp, requests, WEB_BUDGET, starting_response).await;
+                    }
+                });
+            }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+        }
+    }
+}
+
+fn probe(request: &Request<Incoming>, path: &str) -> bool {
+    request.method() == hyper::Method::GET
+        && request.uri().path() == path
+        && request.uri().query().is_none()
+}
+
+async fn starting_response(request: Request<Incoming>) -> Response<Full<Bytes>> {
+    if probe(&request, "/healthz") {
+        response(StatusCode::OK, Bytes::new(), false)
+    } else {
+        response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "collector starting\n",
+            false,
+        )
+    }
+}
+
 const WEB_BUDGET: Duration = Duration::from_secs(5);
 
 struct PendingAccept {
@@ -559,10 +607,7 @@ async fn serve_stream_with_socket<I>(
         Some(connection_fence),
         pending,
         move |mut request| async move {
-            if request.method() == hyper::Method::GET
-                && request.uri().path() == "/healthz"
-                && request.uri().query().is_none()
-            {
+            if probe(&request, "/healthz") || probe(&request, "/readyz") {
                 return response(StatusCode::OK, Bytes::new(), false).map(BodyExt::boxed_unsync);
             }
             if let Some(issuer) = &state.issuer {
@@ -638,7 +683,6 @@ async fn serve_stream_with_socket<I>(
     .await;
 }
 
-#[cfg(test)]
 async fn serve_http<I, F, Fut>(stream: I, requests: Arc<Semaphore>, budget: Duration, prepare: F)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1478,6 +1522,9 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         crate::install_paths::check_not_sealed_history_path(&directory, &env)
             .map_err(|e| Error::Configuration(e.to_string()))?;
     }
+    let listener = tokio::net::TcpListener::bind(args.listen)
+        .await
+        .map_err(|_| Error::Listener)?;
     let mut issuer_tasks = tokio::task::JoinSet::new();
     let issuer = if let Some(settings) = config.mission_control.take() {
         use crate::mission_control::{
@@ -1498,12 +1545,15 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
                     McError::Configuration(reason) => Error::Configuration(reason),
                     other => Error::Configuration(other.to_string()),
                 })?;
-        let prepared = Issuer::prepare(settings)
-            .await
-            .map_err(|error| match error {
+        let prepared = tokio::select! {
+            prepared = Issuer::prepare(settings) => prepared.map_err(|error| match error {
                 McError::Configuration(reason) => Error::Configuration(reason),
                 other => Error::Configuration(other.to_string()),
-            })?;
+            })?,
+            result = serve_starting(&listener, tls.clone()) => return result,
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = sigterm.recv() => return Ok(()),
+        };
         let authority =
             Authority::open(&directory, authority_config).map_err(|error| match error {
                 AuthorityError::ViewerPolicy(reason) => Error::ViewerPolicy(reason),
@@ -1646,9 +1696,6 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
             })
         }));
     }
-    let listener = tokio::net::TcpListener::bind(args.listen)
-        .await
-        .map_err(|_| Error::Listener)?;
     let leaf = state
         .issuer
         .as_ref()

@@ -241,7 +241,21 @@ impl Provider {
             .transpose()?;
         let metadata = CoreProviderMetadata::discover_async(issuer, &http)
             .await
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|error| match error {
+                openidconnect::DiscoveryError::Request(
+                    openidconnect::HttpClientError::Reqwest(error),
+                ) if error.is_request() || error.is_timeout() || error.is_body() => {
+                    Error::Unavailable
+                }
+                openidconnect::DiscoveryError::Response(status, _, _)
+                    if status.is_server_error()
+                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                        || status == reqwest::StatusCode::REQUEST_TIMEOUT =>
+                {
+                    Error::Unavailable
+                }
+                _ => Error::Configuration,
+            })?;
         if metadata.issuer().as_str() != config.issuer
             || !https_url(metadata.authorization_endpoint().url())
             || !https_url(metadata.jwks_uri().url())
