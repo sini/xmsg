@@ -1225,8 +1225,8 @@ async fn test_core_f6_failed_finalization_after_ok_spawn_and_restart_never_resen
     {
         let db = c.server.db.lock().unwrap();
         db.execute_batch(
-            "CREATE TRIGGER fail_agy_finalize BEFORE UPDATE ON agy_pending_messages
-             WHEN NEW.delivered_at IS NOT NULL
+            "CREATE TRIGGER fail_agy_finalize BEFORE UPDATE ON messages
+             WHEN NEW.outcome = 'delivered'
              BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END;",
         )
         .unwrap();
@@ -1243,8 +1243,27 @@ async fn test_core_f6_failed_finalization_after_ok_spawn_and_restart_never_resen
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert!(delivered_at.is_none());
+        assert!(
+            delivered_at.is_some(),
+            "legacy retirement stamped pre-spawn"
+        );
         assert!(claimed_at.is_some(), "pre-spawn claim must remain durable");
+        let outcome: Option<String> = db
+            .query_row(
+                "SELECT outcome FROM messages WHERE id = ?1",
+                rusqlite::params![msg_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome.as_deref(), Some("delivery_unknown"));
+        let legacy_pending: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM agy_pending_messages WHERE id = ?1 AND delivered_at IS NULL",
+                rusqlite::params![msg_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_pending, 0, "legacy delivered_at IS NULL sees 0 rows");
     }
 
     // Subsequent registration before restart must not resend.
@@ -1293,16 +1312,6 @@ async fn test_core_f6_failed_finalization_after_timeout_and_restart_never_resend
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let msg_id = body["message_id"].as_str().expect("message_id").to_string();
 
-    {
-        let db = c.server.db.lock().unwrap();
-        db.execute_batch(
-            "CREATE TRIGGER fail_agy_finalize_timeout BEFORE UPDATE ON agy_pending_messages
-             WHEN NEW.delivered_at IS NOT NULL
-             BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END;",
-        )
-        .unwrap();
-    }
-
     c.register(ttl).await;
     assert_eq!(c.deliveries("timeout-commit-fail"), 1, "spawned once");
 
@@ -1311,8 +1320,6 @@ async fn test_core_f6_failed_finalization_after_timeout_and_restart_never_resend
 
     {
         let db = c.server.db.lock().unwrap();
-        db.execute_batch("DROP TRIGGER fail_agy_finalize_timeout;")
-            .unwrap();
         storage::init_db(&db).unwrap();
         let outcome: Option<String> = db
             .query_row(
