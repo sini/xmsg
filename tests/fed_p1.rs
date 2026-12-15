@@ -5527,6 +5527,17 @@ fn spawn_list(on: &TestNode, node: &str) -> tokio::task::JoinHandle<Value> {
     })
 }
 
+async fn wait_leaf_poll(hub: &xmsg::fed::FedState, leaf: &str, expected: bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hub.leaf_poll_active(leaf) != expected {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "leaf poll active={expected} did not settle for '{leaf}'"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_routed_list_unknown_nodes_and_older_leaf() {
     let trio = routed_trio(TrioGrants {
@@ -5550,11 +5561,15 @@ async fn test_routed_list_unknown_nodes_and_older_leaf() {
     // A leaf that does not announce routed list (an older binary) would answer under its
     // entry for the hub, so the hub refuses the routed query for it.
     trio.pull.abort();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let asked = spawn_list(&trio.origin, &trio.leaf_node);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let _ = leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3", None).await;
-    let refused = asked.await.unwrap();
+    wait_leaf_poll(&trio.hub.fed_state, "route-leaf", false).await;
+    let (item, refused) = tokio::join!(
+        leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3", None),
+        async {
+            wait_leaf_poll(&trio.hub.fed_state, "route-leaf", true).await;
+            list_on(&trio.origin, Some(&trio.leaf_node)).await
+        },
+    );
+    assert!(item.is_null(), "{item}");
     let status = node_status(&refused, &trio.leaf_node);
     assert!(
         status["detail"]
@@ -5562,12 +5577,17 @@ async fn test_routed_list_unknown_nodes_and_older_leaf() {
             .is_some_and(|d| d.contains("withholds list")),
         "{refused}"
     );
+    wait_leaf_poll(&trio.hub.fed_state, "route-leaf", false).await;
 
     // A capable leaf is handed the query with the attested origin. The hub admits only the
     // answering leaf's own user's entries: a foreign-user entry is dropped.
-    let asked = spawn_list(&trio.origin, &trio.leaf_node);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let item = leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3&routed_list=1", None).await;
+    let (item, asked) = tokio::join!(
+        leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3&routed_list=1", None),
+        async {
+            wait_leaf_poll(&trio.hub.fed_state, "route-leaf", true).await;
+            spawn_list(&trio.origin, &trio.leaf_node)
+        },
+    );
     assert_eq!(item["kind"], "list", "{item}");
     assert_eq!(item["origin"], trio.origin_node.as_str(), "{item}");
     let entry = |id: &str, user: &str| serde_json::json!({"id": id, "kind": "instance", "status": "live", "user": user});

@@ -3953,6 +3953,14 @@ pub struct FedState {
 }
 
 impl FedState {
+    #[doc(hidden)]
+    pub fn leaf_poll_active(&self, peer: &str) -> bool {
+        self.list_queries
+            .polling
+            .lock()
+            .is_ok_and(|polling| polling.get(peer).is_some_and(|(active, _)| *active > 0))
+    }
+
     /// Single §5 / §5.4 authorization decision point (default DENY) for all inbound peer
     /// operations (`fed`, `surface`, `handoff`, `observe`, attachments).
     ///
