@@ -3792,6 +3792,50 @@ def cell_merged_follow_untimed_tail(run):
         context.close()
 
 
+def cell_empty_session_history(run):
+    matched = "hidden-session-message"
+    BODIES[matched] = "Synthetic retained message after the busy fleet page."
+    caps = run.fx.caps
+    run.fx.caps = lambda: [cap for cap in caps() if cap not in ("executor", "commands")]
+    def busy(start):
+        return [{"kind": "exchange", "node": BOX, "event": event(
+            seq, NOW - seq, "message_recorded", BUILD, AUDIT, f"busy-fleet-{seq}", "not_recorded")}
+            for seq in range(start, start + 200)]
+    try:
+        for found in (True, False):
+            selected = [{"kind": "exchange", "node": WS1, "event": event(
+                801, NOW - 801, "message_recorded", LEAD, BUILD, matched, "retained_at_capture")}]
+            run.fx.history_pages = {
+                None: (busy(1), "older-1"),
+                "older-1": (selected if found else busy(201), None if found else "older-2"),
+                "older-2": (busy(401), "older-3"),
+            }
+            start = len(run.fx.frames)
+            context, page = run.page(conv_hash(WS1, LEAD))
+            try:
+                if found:
+                    expect(page.locator(f"[data-item='msg:{matched}:']")).to_contain_text(BODIES[matched])
+                else:
+                    with run.fx.cond:
+                        assert run.fx.cond.wait_for(lambda: sum(f["type"] == "history"
+                                                                for f in run.fx.frames[start:]) >= 3, timeout=5)
+                    expect(page.locator("[data-state='history-incomplete']")).to_contain_text(
+                        "No messages for this session in the pages loaded so far.")
+                    expect(page.get_by_role("button", name=re.compile(r"^Load (earlier|more)$"))).to_be_enabled()
+                assert not page.get_by_text("No xmsg messages with this session yet.", exact=False).count()
+                archive_reads = [f for f in run.fx.frames[start:] if f["type"] == "harness_transcript"]
+                assert len(archive_reads) == 1 and "cursor" not in archive_reads[0], archive_reads
+                requests = [frame for frame in run.fx.frames[start:] if frame["type"] == "history"]
+                assert [frame.get("before") for frame in requests] == (
+                    [None, "older-1"] if found else [None, "older-1", "older-2"])
+                assert all(frame["scope"] == {"kind": "fleet"} and frame["limit"] == 200 for frame in requests)
+            finally:
+                context.close()
+    finally:
+        run.fx.caps = caps
+        BODIES.pop(matched, None)
+
+
 def cell_anchored_history_window(run):
     """At capacity, continue paging to the start while the live tail advances."""
     def item(n):
@@ -4610,6 +4654,7 @@ CELLS = {
     "merged-timeline": cell_merged_timeline,
     "merged-pages": cell_merged_pages,
     "anchored-history-window": cell_anchored_history_window,
+    "empty-session-history": cell_empty_session_history,
     "control-recovery-clean": lambda run: cell_control_recovery(run, "clean"),
     "control-recovery-drop": lambda run: cell_control_recovery(run, "drop"),
     "control-recovery-silent": lambda run: cell_control_recovery(run, "silent"),

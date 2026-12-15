@@ -1329,6 +1329,15 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const filter = chosen ?? "both";
   const showXmsg = filter !== "transcript";
   const showHarness = filter !== "xmsg" && hasAnyTranscriptFilter(filters);
+  const searchedHistory = useRef(new Set<string>());
+  useEffect(() => {
+    const cursor = store.historyCursor;
+    if (client.viewer || !store.wsOpen || !showXmsg || rows.length || !cursor
+      || store.historyLoading || client.historyError || searchedHistory.current.size >= 2
+      || searchedHistory.current.has(cursor)) return;
+    searchedHistory.current.add(cursor);
+    client.requestHistory(cursor);
+  }, [client, client.historyError, rows.length, showXmsg, store.wsOpen, store.historyCursor, store.historyLoading]);
   const wsOpen = store.wsOpen;
   useEffect(() => {
     if (!wsOpen) return;
@@ -1428,10 +1437,14 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   let state: ComponentChildren = null;
   if (client.viewer) state = <p class="mc-state" data-state="hidden">Observers do not receive message traffic.</p>;
   else if (rows.length === 0 && !store.historyLoaded) state = <p class="mc-state" data-state="loading">Loading message history… Reading retained messages from Mission Control; wait a moment.</p>;
-  else if (rows.length === 0) state = (
-    <p class="mc-state" data-state="no-messages">
-      No xmsg messages with this session yet.{store.historyCursor ? " Older history is not loaded; load it under Coverage." : ""}
+  else if (rows.length === 0 && store.historyCursor) state = (
+    <p class="mc-state" data-state="history-incomplete">
+      {store.historyLoading ? "Looking in older retained history for this session."
+        : "No messages for this session in the pages loaded so far. More history is available."}
     </p>
+  );
+  else if (rows.length === 0) state = (
+    <p class="mc-state" data-state="no-messages">No xmsg messages with this session yet.</p>
   );
   else if (withText === 0 && pending === 0) {
     const whys = [...new Set(texts.map((t) => (t.kind === "none" ? plainWhy(t.why) : "")))].join("; ");
@@ -1499,7 +1512,9 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     }
   }
   const messageSource = !showXmsg || client.viewer ? null : client.historyError ? "unavailable"
-    : !store.historyLoaded ? "loading" : rows.length === 0 ? "no entries in this window" : null;
+    : !store.historyLoaded || (rows.length === 0 && store.historyLoading) ? "loading"
+      : rows.length === 0 && store.historyCursor ? "older history available"
+      : rows.length === 0 ? "no entries in this window" : null;
 
   const sources = (
         <div class="mc-sources" role="group" aria-label="Visible sources">
