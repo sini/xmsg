@@ -148,6 +148,8 @@
   "content::tests::raw_duplicate_arguments_and_extra_content_methods_fail_closed",
   "content::tests::real_caller_revocation_refuses_next_call_while_adapter_remains_current",
   "content::tests::real_emergency_disable_refuses_next_call_while_adapter_remains_current",
+  "content::tests::explicit_registration_refusal_keeps_its_backoff_after_socket_replacement",
+  "content::tests::registration_retries_promptly_after_the_daemon_socket_is_replaced",
   "content::tests::retry_backoff_caps_jitters_and_resets_after_recovery",
   "content::tests::sdk_deadline_is_bounded_without_fallback",
   "content::tests::standard_meta_is_accepted_and_never_forwarded",

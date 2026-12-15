@@ -8,7 +8,10 @@ use sha2::{Digest, Sha256};
 use std::{
     future::Future,
     io::{self, BufRead, Read, Write},
-    os::unix::{fs::MetadataExt, net::UnixListener as StdListener},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixListener as StdListener,
+    },
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -27,6 +30,7 @@ use xmsg::client::{AgentClient, ClientError, ClientOptions, ListQuery};
 const PREAMBLE: &[u8] = b"XMSG-EXECUTOR-CONTENT/1\n";
 const REGISTRATION_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
 const REGISTRATION_BACKOFF_MAX: Duration = Duration::from_secs(30);
+const REGISTRATION_SOCKET_SCAN: Duration = Duration::from_millis(250);
 const SDK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Capped exponential backoff with half-to-full jitter, reset after a useful recovery.
@@ -267,6 +271,39 @@ pub(crate) fn start_content_service<S: ContentStore + Send + 'static>(
     })
 }
 
+#[derive(PartialEq, Eq)]
+struct RegistrationSocket {
+    device: u64,
+    inode: u64,
+    changed: (i64, i64),
+}
+
+impl RegistrationSocket {
+    async fn observe(path: &Path, uid: u32) -> Option<Self> {
+        let metadata = tokio::fs::symlink_metadata(path).await.ok()?;
+        if !metadata.file_type().is_socket() || metadata.uid() != uid {
+            return None;
+        }
+        Some(Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+async fn wait_for_replacement_socket(path: &Path, uid: u32, before: Option<RegistrationSocket>) {
+    loop {
+        if RegistrationSocket::observe(path, uid)
+            .await
+            .is_some_and(|current| Some(current) != before)
+        {
+            return;
+        }
+        tokio::time::sleep(REGISTRATION_SOCKET_SCAN).await;
+    }
+}
+
 async fn run_content_service<S: ContentStore + Send + 'static>(
     mut config_rx: watch::Receiver<BusConfig>,
     binding: ProxyBinding,
@@ -282,7 +319,18 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
     while !stop.load(Ordering::Acquire) {
         let current_config = config_rx.borrow_and_update().clone();
         let options = current_config.client_options()?;
+        // Sample before connecting so a replacement during the attempt still wakes recovery.
+        let socket =
+            RegistrationSocket::observe(&options.register_socket, options.daemon_uid).await;
+        let uid = options.daemon_uid;
         let attempt = ContentProxy::register(options, binding.clone()).await;
+        let watch_socket = match &attempt {
+            Ok(_) => true,
+            Err(crate::membership::MembershipError::Transport(error)) => {
+                classify_client_error(error) == RegistrationRetry::TransientTransport
+            }
+            Err(_) => false,
+        };
         refusal.send_replace(attempt.as_ref().err().map(registration_report));
         match attempt {
             Ok(proxy) => {
@@ -315,6 +363,11 @@ async fn run_content_service<S: ContentStore + Send + 'static>(
             let delay = backoff.next_delay();
             tokio::select! {
                 _ = tokio::time::sleep(delay) => {}
+                _ = wait_for_replacement_socket(&current_config.register_socket, uid, socket),
+                    if watch_socket =>
+                {
+                    backoff.reset();
+                }
                 _ = config_rx.changed() => {
                     backoff.reset();
                 }

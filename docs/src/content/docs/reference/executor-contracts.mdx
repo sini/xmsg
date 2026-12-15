@@ -1097,6 +1097,11 @@ session also has bounded storage within the retention window.
 
 ### Status readiness
 
+After a registration transport interruption, a newly published local daemon
+socket wakes the next registration attempt and resets its retry backoff. The
+attempt still verifies the socket and daemon and needs a successful registration
+reply before the worker becomes ready.
+
 A `StatusReport` also carries `ready` and `address`. With `bus` configured, the
 supervisor registers the teammate as an ordinary service named
 `team_<id>`, then journals the address the daemon assigned. `ready` is `true`

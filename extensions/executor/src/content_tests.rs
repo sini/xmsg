@@ -726,3 +726,127 @@ fn content_registration_recovers_after_daemon_socket_restart() {
     h2.join().unwrap();
     handle.request_stop();
 }
+
+#[test]
+fn registration_retries_promptly_after_the_daemon_socket_is_replaced() {
+    exercise_registration_socket_replacement(false);
+}
+
+#[test]
+fn explicit_registration_refusal_keeps_its_backoff_after_socket_replacement() {
+    exercise_registration_socket_replacement(true);
+}
+
+fn exercise_registration_socket_replacement(refused: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let register = dir.path().join("register.sock");
+    let next_register = dir.path().join("replacement.sock");
+    let agent = dir.path().join("agent.sock");
+    let _agent = StdListener::bind(&agent).unwrap();
+    let content = dir.path().join("content.sock");
+    let listener = StdListener::bind(&content).unwrap();
+    std::fs::set_permissions(&content, std::fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let binding = ProxyBinding::new("session-a".into(), 1, [7; 16], 4096).unwrap();
+    let service_name = binding.service_name();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let old = UnixListener::bind(&register).unwrap();
+        std::fs::set_permissions(&register, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let handle = start_content_service(
+            BusConfig {
+                node: "n1".into(),
+                register_socket: register.clone(),
+                agent_socket: agent,
+                xmsg_executable: None,
+                list_socket: None,
+                auto_input: false,
+            },
+            binding,
+            PermitStore::default(),
+            listener,
+        )
+        .unwrap();
+        let mut registration = handle.registration.clone();
+
+        async fn request(listener: &UnixListener) -> BufReader<UnixStream> {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut frame = String::new();
+            stream.read_line(&mut frame).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&frame).unwrap()["harness"],
+                "svc"
+            );
+            stream
+        }
+        let reply =
+            format!("{{\"status\":\"ok\",\"address\":\"{service_name}@n1\",\"node\":\"n1\"}}\n");
+        tokio::time::timeout(Duration::from_secs(75), async {
+            let mut first = request(&old).await;
+            first.write_all(reply.as_bytes()).await.unwrap();
+            registration.wait_for(Option::is_some).await.unwrap();
+            drop(first);
+            registration.wait_for(Option::is_none).await.unwrap();
+
+            // The seventh transport failure reaches the 30-second step (15 seconds minimum).
+            // Three explicit refusals reach the two-second step (one second minimum).
+            let mut attempts = Vec::new();
+            for _ in 0..if refused { 3 } else { 7 } {
+                let mut failed = request(&old).await;
+                attempts.push(std::time::Instant::now());
+                if refused {
+                    failed
+                        .write_all(b"{\"status\":\"error\",\"error\":\"service_unavailable\"}\n")
+                        .await
+                        .unwrap();
+                }
+                drop(failed);
+            }
+            eprintln!(
+                "failed registration intervals: {:?}",
+                attempts
+                    .windows(2)
+                    .map(|pair| pair[1].duration_since(pair[0]))
+                    .collect::<Vec<_>>()
+            );
+
+            let replacement = UnixListener::bind(&next_register).unwrap();
+            std::fs::set_permissions(&next_register, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            std::fs::rename(&next_register, &register).unwrap();
+            let returned = std::time::Instant::now();
+            let mut recovered = request(&replacement).await;
+            recovered.write_all(reply.as_bytes()).await.unwrap();
+            let ready = registration.wait_for(Option::is_some).await.unwrap();
+            assert_eq!(
+                ready.as_ref().unwrap().address,
+                format!("{service_name}@n1")
+            );
+            let recovery = returned.elapsed();
+            eprintln!("replacement to restored readiness: {recovery:?}");
+            if refused {
+                assert!(
+                    recovery >= Duration::from_millis(750),
+                    "replacement socket bypassed explicit refusal backoff: {recovery:?}"
+                );
+            } else {
+                assert!(
+                    recovery < Duration::from_secs(3),
+                    "replacement socket did not wake registration during backoff: {recovery:?}"
+                );
+            }
+        })
+        .await
+        .expect("registration fixture exceeded its safety bound");
+        handle.request_stop();
+    });
+}
