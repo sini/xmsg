@@ -457,6 +457,7 @@
   "multiplexer_scope_refusals_have_specific_prelaunch_reasons",
   "initial_brief_reports_unknown_after_lost_permit_receipt",
   "initial_brief_retries_transport_loss_before_permit",
+  "denied_materialization_carries_code_and_detail_into_status",
   "multiplexer_starter_timeout_records_composer_phase",
   "multiplexer_submits_the_brief_after_its_own_bus_registration",
   "multiplexer_teammate_is_readopted_by_a_restarted_serve",
