@@ -77,8 +77,6 @@ pub(super) fn display_actor(
 #[serde(deny_unknown_fields)]
 pub(super) struct SendAttribution {
     pub actor: Option<DisplayActor>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verified_actor: Option<crate::owner_attested_send::Actor>,
     pub state_epoch: String,
     pub incarnation: u64,
 }
@@ -453,7 +451,6 @@ mod tests {
         let key = actor.key.clone();
         let snapshot = serde_json::to_string(&SendAttribution {
             actor: Some(actor),
-            verified_actor: Some(verified),
             state_epoch: EPOCH.into(),
             incarnation: 4,
         })

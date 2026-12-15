@@ -58,7 +58,7 @@ pub struct ActorPresentation {
 impl Default for ActorPresentation {
     fn default() -> Self {
         Self {
-            request_profile: true,
+            request_profile: false,
             display_claims: vec!["preferred_username".into(), "name".into()],
         }
     }
@@ -382,7 +382,7 @@ impl Provider {
                 .config
                 .actor_presentation
                 .get(&self.config.issuer)
-                .is_none_or(|settings| settings.request_profile)
+                .is_some_and(|settings| settings.request_profile)
             {
                 request = request.add_scope(Scope::new("profile".into()));
             }

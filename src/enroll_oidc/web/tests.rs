@@ -443,6 +443,9 @@ async fn https_discovery_exchange_and_refresh_use_the_fixture_provider() {
     .await
     .unwrap();
     let pending = provider.begin(None).unwrap();
+    let url = reqwest::Url::parse(&pending.authorization_url).unwrap();
+    let scopes = url.query_pairs().find(|(key, _)| key == "scope").unwrap().1;
+    assert!(scopes.split_whitespace().all(|scope| scope != "profile"));
     let (code, _) = fixture.authorize(&pending.authorization_url);
     assert!(matches!(
         provider.exchange(pending, &code, "wrong-state", NOW).await,
@@ -459,6 +462,7 @@ async fn https_discovery_exchange_and_refresh_use_the_fixture_provider() {
         .unwrap();
     assert_eq!(login.claims.iss, ALIAS);
     assert_eq!(login.claims.sub, "fixture-sub");
+    assert_eq!(login.claims.display_name, None);
     let refresh = login.refresh_token.unwrap();
 
     fixture.queue_refresh_reply(503, json!({"error":"invalid_grant"}));

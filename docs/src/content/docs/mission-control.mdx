@@ -431,14 +431,15 @@ If the timeline sees the message before admission settles, it updates the same r
 when attribution arrives. The saved name survives reload and paging. Sessions
 without a saved name can pick one up at their next sign-in.
 
-By default the collector requests `profile` and reads `preferred_username` or `name`
-from the verified ID token. To customize presentation for an issuer, set its
-`mission_control.actor_presentation` entry. For example:
+The collector reads `preferred_username` or `name` by default when those claims
+are present in the verified ID token. Existing sign-in scopes are preserved.
+Set the issuer's `mission_control.actor_presentation` entry to request `profile`
+if the provider supports it, or to select different display claims. For example:
 
 ```json
 {
   "https://identity.example": {
-    "request_profile": false,
+    "request_profile": true,
     "display_claims": ["screen_name", "name"]
   }
 }

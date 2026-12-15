@@ -2410,7 +2410,6 @@ impl Issuer {
                         actor: actor
                             .as_ref()
                             .and_then(|actor| plane_a::display_actor(&row.principal, actor)),
-                        verified_actor: actor,
                         state_epoch: send.target.state_epoch.clone(),
                         incarnation: send.target.incarnation,
                     })
@@ -7723,6 +7722,254 @@ pub(super) mod tests {
         .unwrap();
         golden["params"][2]["value"] = json!(exp);
         assert_eq!(prepared.body["presentation"], golden);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the real previous xmsg binary"]
+    async fn new_send_attribution_survives_old_collector_history() {
+        use crate::observe_collector_store::{NodePolicy, Store};
+        use base64::Engine as _;
+        use futures_util::{SinkExt, StreamExt};
+        use std::time::Duration;
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let binary = std::env::var_os("XMSG_OWNER_ATTESTED_OLD_BIN").unwrap();
+        let now = crate::storage::now_epoch_secs();
+        let oidc = Fixture::new_at(now).await;
+        let source = crate::observe_collector_net::tests::Fixture::new().await;
+        let node = source.config["sources"][0]["node"].as_str().unwrap();
+        let resolved = source.load().unwrap();
+        let source_scope = crate::observe_collector_net::Client::new(&resolved)
+            .unwrap()
+            .snapshot(0)
+            .await
+            .unwrap()
+            .scope;
+        let endpoint = format!("worker@{node}");
+        let epoch = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let directory = tempfile::tempdir().unwrap();
+        let (issuer, _) = super::super::tests::transport_with_settings(
+            &oidc,
+            &directory,
+            900,
+            None,
+            None,
+            &[node],
+        )
+        .await;
+        let claims = crate::enroll_ca::VerifiedClaims {
+            provider: oidc.issuer(),
+            iss: oidc.issuer(),
+            sub: "transport-owner".into(),
+            email: Some("alice@example.org".into()),
+            email_verified: true,
+            hd: None,
+            groups: vec![],
+            preferred_username: None,
+            display_name: Some("Ada".into()),
+        };
+        let owner = issuer
+            .authority
+            .login_verified(&claims, &oidc.issuer(), None, None)
+            .unwrap();
+        let request = StoredCommandRequest::Send(serde_json::from_value(json!({
+            "request_id": "fixture-request", "requested_at": now * 1000,
+            "params": {"text": "synthetic body"},
+            "target": {"node": node, "endpoint": endpoint, "state_epoch": epoch, "incarnation": 9}
+        })).unwrap());
+        let row = Reservation {
+            principal: owner.record.principal.clone(),
+            record_id: owner.record.record_id.clone(),
+            request_id: "fixture-request".into(),
+            request_json: serde_json::to_string(&request).unwrap(),
+            digest: "fixture-digest".into(),
+            receipt_id: "fixture-receipt".into(),
+            requested_at: now * 1000,
+            state: Phase::Submitting,
+            code: None,
+            at: now * 1000,
+            held_at: None,
+            pending_hold: false,
+            executor_json: None,
+        };
+        let actor = {
+            let state = issuer.authority.locked().unwrap();
+            assert!(store::insert_reservation(&state.conn, &row).unwrap());
+            let verified = state.send_actor(&owner.record).unwrap().unwrap();
+            plane_a::display_actor(&row.principal, &verified).unwrap()
+        };
+        let snapshot = serde_json::to_string(&plane_a::SendAttribution {
+            actor: Some(plane_a::DisplayActor {
+                key: actor.key.clone(),
+                name: actor.name.clone(),
+            }),
+            state_epoch: epoch.into(),
+            incarnation: 9,
+        })
+        .unwrap();
+        let message_id = "0199cecf-0123-7000-8000-000000000123";
+        issuer.settle_send(
+            row,
+            request,
+            "fixture-key".into(),
+            SendOutcome::Admitted {
+                id: message_id.into(),
+                address: endpoint.clone(),
+            },
+            Some(snapshot),
+        );
+        drop(issuer);
+
+        let store = Store::open(
+            directory.path(),
+            vec![NodePolicy {
+                node: node.into(),
+                labels: false,
+                supported: true,
+                relay: None,
+            }],
+            Arc::new(crate::storage::now_epoch_secs),
+        )
+        .unwrap();
+        let page = serde_json::from_value(json!({
+            "v": 2, "node": node, "epoch": "fixture-epoch", "scope": source_scope,
+            "events": [{
+                "sequence": 1, "observed_at": now, "persisted_at": now,
+                "kind": "message_recorded", "available": "not_recorded",
+                "from": format!("mission-control@{node}"), "to": endpoint, "message_id": message_id
+            }],
+            "next": 1, "has_more": false, "gaps": [], "available": true
+        }))
+        .unwrap();
+        assert!(store
+            .ingest_page(node, &store.cursor(node).unwrap(), page)
+            .is_ok());
+        drop(store);
+
+        let config_path = directory.path().join("legacy-collector.json");
+        let mut config = source.config.clone();
+        config["client_cert"] = json!(resolved.client_cert);
+        config["client_key"] = json!(resolved.client_key);
+        config.as_object_mut().unwrap().remove("auth");
+        config["mission_control"] = json!({
+            "public_origin": "https://collector.example", "issuer": oidc.issuer(),
+            "client_id": "web-client",
+            "redirect_uri": "https://collector.example/login/callback",
+            "allowlist": ["alice@example.org"], "native_client_id": "tui-client"
+        });
+        std::fs::write(&config_path, config.to_string()).unwrap();
+        let certificate = directory.path().join("provider.pem");
+        std::fs::write(
+            &certificate,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                base64::engine::general_purpose::STANDARD.encode(oidc.certificate_der())
+            ),
+        )
+        .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let mut child = tokio::process::Command::new(binary)
+            .arg("observe-collector")
+            .arg("--listen")
+            .arg(address.to_string())
+            .arg("--config")
+            .arg(config_path)
+            .arg("--state-dir")
+            .arg(directory.path())
+            .env("SSL_CERT_FILE", certificate)
+            .env("NO_PROXY", "127.0.0.1")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut request = format!("ws://{address}/v1/mission-control/session")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert("Origin", "https://collector.example".parse().unwrap());
+        request.headers_mut().insert(
+            "Cookie",
+            format!("__Host-mc_session={}", owner.handle)
+                .parse()
+                .unwrap(),
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if tokio::net::TcpStream::connect(address).await.is_ok() {
+                    break;
+                }
+                assert!(child.try_wait().unwrap().is_none(), "old collector exited");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            socket
+                .send(Message::Text(
+                    json!({
+                        "v":1, "type":"hello", "id":1, "protocol":1,
+                        "capabilities":["observe", "send_attribution"]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let hello: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(hello["type"], "hello");
+            loop {
+                socket
+                    .send(Message::Text(
+                        json!({
+                            "v":1, "type":"history", "id":2, "scope":{"kind":"fleet"}
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(frame) = socket.next().await {
+                    let frame = frame.unwrap();
+                    let Ok(text) = frame.to_text() else { continue };
+                    let reply: Value = serde_json::from_str(text).unwrap();
+                    if reply["re"] != 2 {
+                        continue;
+                    }
+                    assert_eq!(reply["type"], "history_page", "{reply}");
+                    let Some(item) = reply["items"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|item| item["event"]["message_id"] == message_id)
+                    else {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        break;
+                    };
+                    assert_eq!(
+                        item["outgoing"],
+                        json!({
+                            "mine": true, "actor":{"name":"Ada", "key":actor.key},
+                            "request_id":"fixture-request", "state_epoch":epoch, "incarnation":9
+                        })
+                    );
+                    return;
+                }
+                assert!(
+                    child.try_wait().unwrap().is_none(),
+                    "old collector closed without a history page"
+                );
+            }
+        })
+        .await
+        .unwrap();
+        child.kill().await.unwrap();
     }
 
     /// The prepared presentation of a browser send: the target the current client and the preview
