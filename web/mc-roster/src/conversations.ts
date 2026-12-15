@@ -232,6 +232,7 @@ export interface ConversationCallbacks {
   onClear: () => void;
   /** Re-render after view-local state (the detail drawer) changes. */
   rerender: () => void;
+  hideProtectedText?: boolean;
   onLoadMessageBody?: (node: string, messageId: string) => void;
   onLoadTranscript?: (node: string, messageId: string) => void;
   onContinueText?: (node: string, messageId: string, seq?: number, receipt?: RecipientReceipt) => void;
@@ -282,6 +283,19 @@ export class ConversationsView {
   /** Unsent composer text per conversation, kept across the once-a-second re-render. */
   private composer?: { key: string; agent: Agent; callbacks: ConversationCallbacks };
   private readonly drafts = new Map<string, string>();
+
+  pruneDrafts(keep: (node: string, id: string) => boolean): void {
+    for (const key of this.drafts.keys()) {
+      const sep = key.indexOf("\u0000");
+      if (sep < 0 || !keep(key.slice(0, sep), key.slice(sep + 1))) {
+        this.drafts.delete(key);
+      }
+    }
+  }
+
+  clearDrafts(): void {
+    this.drafts.clear();
+  }
 
   render(store: RosterStore, cb: ConversationCallbacks): HTMLElement {
     const agents = listAgents(store);
@@ -660,7 +674,7 @@ export class ConversationsView {
     const node = known ?? row.stages[0]?.node;
     if (!cb.viewer && cb.onLoadMessageBody && store.capabilities.includes("message_body") && node && row.message_id) {
       const messageId = row.message_id;
-      const st = store.messageBodies.get(bodyTextKey(node, messageId, receipt));
+      const st = cb.hideProtectedText ? undefined : store.messageBodies.get(bodyTextKey(node, messageId, receipt));
       // Only the sender's node holds the text: a guessed node is read on Retry, never on its own.
       this.renderFetched(store, li, "body", node, messageId, st, st?.body ? [st.body] : [],
         () => store.capabilities.includes("text_batch") ? cb.onContinueText?.(node, messageId, undefined, receipt) : cb.onLoadMessageBody?.(node, messageId), known === undefined, undefined, receipt);
@@ -684,6 +698,11 @@ export class ConversationsView {
     const messageId = row.message_id;
     const seq = row.reply_id;
     const exact = seq !== undefined && store.capabilities.includes("text_batch");
+    if (cb.hideProtectedText) {
+      this.renderFetched(store, li, "reply", node, messageId, undefined, [],
+        () => exact ? cb.onContinueText?.(node, messageId, seq) : cb.onLoadTranscript?.(node, messageId), false, seq);
+      return;
+    }
     const st = exact ? store.exactReplies.get(exactReplyKey(node, messageId, seq))
       : store.transcripts.get(transcriptKey(node, messageId));
     const mine = st?.replies?.filter((r) => r.seq === seq) ?? [];

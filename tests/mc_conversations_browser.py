@@ -142,6 +142,11 @@ class Fixture:
         # Browser send: None offers no `send`; "admit" and "refuse" answer a commit that way.
         self.body_overrides = {}
         self.send_mode = None
+        self.hold_send_commit = False
+        self.read_scope = None
+        self.continuity_scope = None
+        self.hold_continuity = False
+        self.held_continuity = None
         self.principal = "p_1"
         self.viewer = False
         # False: the hello withholds `transcript` and `message_body`, as for a grant without them.
@@ -270,8 +275,12 @@ class Fixture:
                 "capabilities": ["observe", "activity", "executor", "commands"]
                 + (["transcript", "message_body"] if self.body_caps else [])
                 + (["text_batch"] if self.batch_caps else [])
+                + (["read_continuity"] if self.read_scope is not None else [])
                 + (["send"] if self.send_mode else []),
-                "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser"},
+                "connection": "c_1", "actor": {
+                    "principal": self.principal, "display": "owner", "class": "browser",
+                    **({"read_scope": self.read_scope} if self.read_scope is not None else {}),
+                },
                 "lease_expires_at": NOW_MS + 600000, "server_at": NOW_MS,
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
                            "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": self.tick_interval_ms}}))
@@ -319,6 +328,8 @@ class Fixture:
             endpoint = self.prepared[msg["request_id"]]
             receipt = {"v": 1, "type": "receipt", "request_id": msg["request_id"], "receipt_id": "r_send", "at": NOW_MS}
             ws_send_text(conn, json.dumps({**receipt, "re": msg["id"], "outcome": "effect_unknown", "code": "pending"}))
+            if self.hold_send_commit:
+                return
             if self.send_mode == "slow":
                 for _ in range(12):
                     ws_send_text(conn, json.dumps({**receipt, "outcome": "effect_unknown", "code": "pending"}))
@@ -398,6 +409,14 @@ class Fixture:
                 node = msg["scope"]["node"]
                 snap["executor"] = EXECUTOR if node == BOX else {**EXECUTOR, "node": node, "sessions": [], "commands": []}
             ws_send_text(conn, json.dumps(snap))
+            if kind == "fleet" and self.read_scope is not None:
+                if self.hold_continuity:
+                    self.held_continuity = (conn, msg["sub"])
+                else:
+                    scope = self.continuity_scope if self.continuity_scope is not None else self.read_scope
+                    ws_send_text(conn, json.dumps({
+                        "v": 1, "type": "continuity_ready", "sub": msg["sub"], "read_scope": scope,
+                    }))
 
 
 def make_handler(fx: Fixture):
@@ -1563,6 +1582,172 @@ def cell_text_grant_change(browser, origin, fx):
         context.close()
 
 
+def cell_4401_lease_continuity(browser, origin, fx):
+    """4401 lease_expired keeps rows, draft, and a settling Send when readmitted with the same grant; narrower drops uncovered."""
+    full_scope = {
+        "epoch": "e1",
+        "sources": [
+            {"node": WS1, "via_hub": None, "origin": WS1},
+            {"node": BOX, "via_hub": None, "origin": BOX},
+        ],
+        "witnesses": [
+            {"endpoint": OPS, "state_epoch": "e1", "incarnation": 1},
+            {"endpoint": REVIEW, "state_epoch": "e1", "incarnation": 1},
+            {"endpoint": QUIET, "state_epoch": "e1", "incarnation": 1},
+        ],
+        "observe": [{"kind": "fleet"}],
+        "body": [{"kind": "fleet"}],
+        "reply": [{"kind": "fleet"}],
+    }
+    narrow_scope = {
+        "epoch": "e1",
+        "sources": [
+            {"node": WS1, "via_hub": None, "origin": WS1},
+        ],
+        "witnesses": [
+            {"endpoint": REVIEW, "state_epoch": "e1", "incarnation": 1},
+            {"endpoint": QUIET, "state_epoch": "e1", "incarnation": 1},
+        ],
+        "observe": [{"kind": "node", "node": WS1}],
+        "body": [{"kind": "node", "node": WS1}],
+        "reply": [{"kind": "node", "node": WS1}],
+    }
+    # Part 1: no-prior-proof + missing-new-proof discards cached text on 4401 readmission.
+    fx.read_scope = None
+    context, page = open_page(browser, origin, fx, f"#/conversations/agent/{WS1}/{REVIEW.replace('@', '%40')}")
+    try:
+        send_row = page.locator(".mc-bubble[data-message='msg:m-docs:']")
+        expect(send_row.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=8000)
+        fx.hold_text = True
+        conns = len(fx.conns)
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="4401 unproved reconnect")
+        expect(send_row).not_to_contain_text("Review the docs draft before the release notes.", timeout=5000)
+    finally:
+        fx.reset_text()
+        context.close()
+
+    # Part 2: same-principal consistent hello, held continuity_ready intermediate render, narrower final proof, principal replacement.
+    fx.send_mode = "ok"
+    fx.hold_send_commit = True
+    fx.read_scope = full_scope
+    fx.continuity_scope = None
+    fx.hold_continuity = False
+    fx.held_continuity = None
+    fx.principal = "p_1"
+    context, page = open_page(browser, origin, fx, f"#/conversations/agent/{BOX}/{OPS.replace('@', '%40')}")
+    try:
+        box = page.get_by_label("Message to this conversation")
+        box.fill("Settling send across 4401")
+        page.locator("[data-action='Send message']").click()
+        expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute("data-send-state", "sending", timeout=5000)
+
+        agent_button(page, "docs-review-c1").click()
+        send_row = page.locator(".mc-bubble[data-message='msg:m-docs:']")
+        expect(send_row.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=8000)
+
+        agent_button(page, "release-notes-d4").click()
+        draft = page.get_by_label("Message to this conversation")
+        draft.fill("Keep this draft across 4401")
+
+        # Readmit with the SAME principal and SAME read_scope after 4401 lease_expired.
+        conns = len(fx.conns)
+        before_4401 = len(fx.frames)
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="4401 lease_expired reconnect")
+        wait_for(lambda: any(m.get("type") == "lookup" for m in fx.frames[before_4401:]), ms=15000, what="send lookup reconcile")
+        expect(draft).to_have_value("Keep this draft across 4401")
+        replayed = [m for m in fx.frames[before_4401:] if m.get("type") in ("prepare", "commit")]
+        assert not replayed, f"settling Send must not replay across 4401: {replayed}"
+        agent_button(page, "docs-review-c1").click()
+        expect(send_row.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=5000)
+        assert not [r for r in reads(fx, before_4401) if r[2] == "m-docs"], f"m-docs re-read across 4401: {reads(fx, before_4401)}"
+        agent_button(page, "fleet-ops-e2").click()
+        expect(page.locator("form[data-composer='send'] [data-send-state]")).to_have_attribute("data-send-state", "sending", timeout=5000)
+
+        # Classic surface (Channel / legacy row renderer): load m-fed reply, hold continuity_ready, assert
+        # intermediate render hides cached transcript, then release continuity_ready (same-scope WS1+BOX).
+        page.locator("button[data-mc-view='channel']").click()
+        page.wait_for_selector("[data-mc-channel='true']", timeout=5000)
+        fed_btn = page.locator("[data-transcript-load='true'][data-transcript-message='m-fed']").first
+        fed_btn.click()
+        expect(page.locator("[data-mc-channel='true']")).to_contain_text("Federation tests pass on this branch.", timeout=5000)
+        fx.hold_continuity = True
+        fx.continuity_scope = None
+        fx.held_continuity = None
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        wait_for(lambda: fx.held_continuity is not None, ms=15000, what="4401 classic intermediate snapshot")
+        expect(page.locator("[data-mc-channel='true']")).not_to_contain_text("Federation tests pass on this branch.", timeout=5000)
+        conn_ch, sub_ch = fx.held_continuity
+        fx.hold_continuity = False
+        ws_send_text(conn_ch, json.dumps({
+            "v": 1, "type": "continuity_ready", "sub": sub_ch, "read_scope": full_scope,
+        }))
+        expect(page.locator("[data-mc-channel='true']")).to_contain_text("Federation tests pass on this branch.", timeout=5000)
+        page.locator("button[data-mc-view='conversations']").click()
+
+        # Hold continuity_ready after a consistent hello (full_scope), assert intermediate render hides protected text
+        # and defers lookup, then narrow final continuity_ready to narrow_scope (BOX/OPS dropped, WS1/REVIEW+QUIET kept).
+        agent_button(page, "docs-review-c1").click()
+        expect(send_row.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=5000)
+        conns = len(fx.conns)
+        before_narrow = len(fx.frames)
+        fx.hold_continuity = True
+        fx.continuity_scope = narrow_scope
+        fx.held_continuity = None
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        wait_for(lambda: fx.held_continuity is not None, ms=15000, what="4401 intermediate snapshot before continuity_ready")
+        expect(send_row).not_to_contain_text("Review the docs draft before the release notes.", timeout=5000)
+        assert not any(m.get("type") == "lookup" for m in fx.frames[before_narrow:]), "lookup ran before continuity_ready"
+        assert not [r for r in reads(fx, before_narrow) if r[2] == "m-docs"], "read sent before continuity_ready"
+
+        conn_c, sub_c = fx.held_continuity
+        fx.hold_continuity = False
+        ws_send_text(conn_c, json.dumps({
+            "v": 1, "type": "continuity_ready", "sub": sub_c, "read_scope": narrow_scope,
+        }))
+        expect(agent_button(page, "fleet-ops-e2")).to_have_count(0, timeout=5000)
+        expect(send_row.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=5000)
+        assert not [r for r in reads(fx, before_narrow) if r[2] == "m-docs"], f"m-docs re-read across narrower 4401: {reads(fx, before_narrow)}"
+        agent_button(page, "release-notes-d4").click()
+        expect(draft).to_have_value("Keep this draft across 4401")
+
+        # Missing/null final continuity_ready proof drops unproved caches and resumes fresh reads.
+        conns = len(fx.conns)
+        before_null_final = len(fx.frames)
+        fx.hold_continuity = True
+        fx.held_continuity = None
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        wait_for(lambda: fx.held_continuity is not None, ms=15000, what="4401 before null final proof")
+        conn_nf, sub_nf = fx.held_continuity
+        fx.hold_continuity = False
+        ws_send_text(conn_nf, json.dumps({
+            "v": 1, "type": "continuity_ready", "sub": sub_nf, "read_scope": None,
+        }))
+        agent_button(page, "docs-review-c1").click()
+        expect(send_row.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=5000)
+        assert [r for r in reads(fx, before_null_final) if r[2] == "m-docs"] == [("message_body", WS1, "m-docs")], \
+            f"expected fresh body read after null final proof: {reads(fx, before_null_final)}"
+
+        # Principal replacement clears drafts.
+        conns = len(fx.conns)
+        fx.principal = "p_2"
+        fx.continuity_scope = None
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="principal replacement reconnect")
+        agent_button(page, "release-notes-d4").click()
+        expect(draft).to_have_value("", timeout=5000)
+    finally:
+        fx.send_mode = None
+        fx.hold_send_commit = False
+        fx.read_scope = None
+        fx.continuity_scope = None
+        fx.hold_continuity = False
+        fx.held_continuity = None
+        fx.principal = "p_1"
+        context.close()
+
+
 def cell_text_reasons(browser, origin, fx):
     """Unreadable text says why on one muted line; only a transient failure offers Retry."""
     fx.extra_history = [
@@ -2148,6 +2333,7 @@ CELLS = [
     ("text: a cached row is not read again", cell_text_cached),
     ("text: a rate-limited read backs off and waits, never a failure", cell_text_rate_limited),
     ("text: a grant change clears text and reads nothing until admitted", cell_text_grant_change),
+    ("lease: 4401 lease_expired keeps covered rows, draft and settling send; narrower readmit drops uncovered", cell_4401_lease_continuity),
     ("text: unreadable text gives its reason; Retry only when transient", cell_text_reasons),
     ("text: a reply row shows only its own reply", cell_text_reply_exact),
     ("text: loaded text keeps its place and the selection across re-renders", cell_text_selection),
@@ -2206,7 +2392,17 @@ MUTANTS = [
     ("no-backoff", "text: a rate-limited read backs off and waits, never a failure", "main.ts",
      "const TEXT_BACKOFF_MS = 15_000;", "const TEXT_BACKOFF_MS = 0;"),
     ("revoke-refetches", "text: a grant change clears text and reads nothing until admitted", "main.ts",
-     "    if (!keepSends) this.clearSends();\n    this.textHalted = true;\n", "    if (!keepSends) this.clearSends();\n"),
+     "  private suspendGrantScopedReads(): void {\n    this.textHalted = true;\n", "  private suspendGrantScopedReads(): void {\n"),
+    ("drop-on-4401-lease", "lease: 4401 lease_expired keeps covered rows, draft and settling send; narrower readmit drops uncovered", "main.ts",
+     "      if (reason === \"lease_expired\" && this.sendPrincipal !== undefined && this.confirmedReadScope !== undefined) {\n"
+     "        this.suspendGrantScopedReads();\n"
+     "      } else {\n"
+     "        this.dropGrantScoped(true, this.sendPrincipal !== undefined);\n"
+     "      }",
+     "      this.dropGrantScoped(true);"),
+    ("intermediate-shows-cached-text", "lease: 4401 lease_expired keeps covered rows, draft and settling send; narrower readmit drops uncovered", "main.ts",
+     "      hideProtectedText: this.continuityPending || this.textHalted,",
+     "      hideProtectedText: false,"),
     ("scope-keeps-late-read", "text: a grant change clears text and reads nothing until admitted", "main.ts",
      "          // The store dropped the text read under the old scope; reads in flight are abandoned with it.\n"
      "          this.pendingMessageBodies.clear();\n", ""),

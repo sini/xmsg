@@ -7,9 +7,9 @@ import { approvalDecisionKey, choiceAnswers, choiceKey, choiceSubmitReady, execu
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import type { LegacyTextTarget } from "./projection.ts";
 import { TextReadRetry } from "./text-read.ts";
-import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey } from "./projection.ts";
+import { bodyTextKey, exactReplyKey, legacyTextRequest, readScopeAllows, RosterStore, transcriptKey } from "./projection.ts";
 import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
-import type { ExecutorSessionRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt } from "./protocol.ts";
+import type { ExecutorSessionRow, HarnessPage, ReadContinuity, ServerMessage, TextItem, RecipientReceipt } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import type { Agent, SendView } from "./conversations.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
@@ -83,8 +83,9 @@ class MissionControlClient {
   private textBatch: { id: number; bodies: Set<string>; replies: Set<string> } | null = null;
   private textRender: number | null = null;
   private textTimer: number | null = null;
-  /** Set from a connection's open or a grant-scoped clear until a hello admits the grant: no text is read meanwhile. */
+  /** Set from a connection's open or a grant-scoped clear until a hello (and continuity_ready) admits the grant: no text is read meanwhile. */
   private textHalted = false;
+  private continuityPending = false;
   private readonly expandedNodes = new Set<string>();
   private readonly hiddenHosts = new Set<string>();
   private subscriptionLimit = 16;
@@ -101,6 +102,8 @@ class MissionControlClient {
   private offeredLive = false;
   /** The capabilities the last hello granted, across reconnects; a narrower hello is an authority drop. */
   private grantedCapabilities: string[] = [];
+  private confirmedReadScope?: ReadContinuity;
+  private helloReadScope?: ReadContinuity;
   private readonly paneNodes = new Set<string>();
   private pane: {
     key: string;
@@ -372,6 +375,7 @@ class MissionControlClient {
         this.requestHistoryPage(undefined, true);
         this.renderNow();
       },
+      hideProtectedText: this.continuityPending || this.textHalted,
       onLoadTranscript: (node, messageId, after) => this.requestTranscript(node, messageId, after),
       onLoadMessageBody: (node, messageId) => this.requestMessageBody(node, messageId),
       onContinueText: (node, messageId, seq, receipt) => {
@@ -656,10 +660,8 @@ class MissionControlClient {
       before.some((cap) => !msg.capabilities.includes(cap));
   }
 
-  /** Forget grant-scoped content and abandon every in-flight read, so nothing read under the old grant renders. */
-  private dropGrantScoped(keepSends = false): void {
-    this.store.clearGrantScoped();
-    if (!keepSends) this.clearSends();
+  /** Suspend in-flight text/panel reads across a lease_expired reconnect while retaining proven state. */
+  private suspendGrantScopedReads(): void {
     this.textHalted = true;
     this.pendingMessageBodies.clear();
     this.pendingLegacyText.clear();
@@ -668,7 +670,58 @@ class MissionControlClient {
     this.textReads.clear();
     this.harnessView = null;
     this.pane = null;
+  }
+
+  /** Forget grant-scoped content and abandon every in-flight read, so nothing read under the old grant renders. */
+  private dropGrantScoped(keepSends = false, keepDrafts = false): void {
+    this.suspendGrantScopedReads();
+    this.store.clearGrantScoped();
+    if (!keepSends) this.clearSends();
+    if (!keepDrafts) this.renderer.clearDrafts();
     this.clearRequestControls();
+  }
+
+  private pruneForReadmission(
+    proof: ReadContinuity,
+    caps: string[],
+    previous = this.confirmedReadScope,
+  ): void {
+    const masked: ReadContinuity = {
+      ...proof,
+      body: caps.includes("message_body") ? proof.body : [],
+      reply: caps.includes("transcript") ? proof.reply : [],
+    };
+    const oldSources = new Map(previous?.sources.map((source) => [source.node, source]));
+    const sources = new Map(masked.sources.map((source) => [source.node, source]));
+    const witnesses = new Map(masked.witnesses.map((witness) => [witness.endpoint, witness]));
+    const visible = (node: string) => {
+      const source = sources.get(node);
+      const old = oldSources.get(node);
+      return !!source && !!old && previous?.epoch === masked.epoch &&
+        source.via_hub === old.via_hub && source.origin === old.origin &&
+        !this.store.nodes.get(node)?.history_hidden;
+    };
+    const textSourceCurrent = (node: string) => visible(node) && !!sources.get(node)?.origin;
+    const witnessed = (node: string, endpoint: string, stateEpoch: string | undefined, incarnation: number) => {
+      const witness = witnesses.get(endpoint);
+      return textSourceCurrent(node) &&
+        witness?.state_epoch === stateEpoch && witness?.incarnation === incarnation;
+    };
+    this.store.restrictRetainedReads(masked, visible, textSourceCurrent, (receipt) =>
+      caps.includes("recipient_body") && witnessed(
+        receipt.recipient.split("@").at(-1)!,
+        receipt.recipient,
+        receipt.state_epoch,
+        receipt.incarnation,
+      ));
+    for (const [key, state] of this.sends) {
+      const [node, endpoint] = key.split("\u0000");
+      if (caps.includes("send") && witnessed(node, endpoint, state.stateEpoch, state.incarnation)) continue;
+      this.sends.delete(key);
+      this.sendByRequest.delete(state.requestId);
+    }
+    this.renderer.pruneDrafts((node, id) => visible(node) && readScopeAllows(masked.observe, node, id));
+    if (!caps.includes("commands")) this.clearRequestControls();
   }
 
   private clearRequestControls(): void {
@@ -1497,6 +1550,7 @@ class MissionControlClient {
               "text_batch",
               "body_capture_reasons",
               "recipient_body",
+              "read_continuity",
               ...(this.offeredLive ? ["live_view"] : []),
               "pane_view",
             ],
@@ -1536,23 +1590,45 @@ class MissionControlClient {
           ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
         );
         progress(this.store.tickIntervalMs);
-        if (this.authorityDropped(msg)) {
-          this.dropGrantScoped();
-          if (msg.type === "hello") {
-            this.store.clearChannel();
-            this.requestHistoryPage();
-          } else if (msg.type === "error") {
-            if (msg.code !== "lease_expired" && this.store.channelNewerGap) this.store.clearChannel();
-            this.renderNow();
+        if (msg.type === "error" && msg.code === "lease_expired" && this.sendPrincipal !== undefined) {
+          ws.close(4401, "lease_expired");
+          return;
+        }
+        if (msg.type === "hello") {
+          const samePrincipal = this.sendPrincipal !== undefined && this.sendPrincipal === msg.actor.principal;
+          const narrowedCaps = this.authorityDropped(msg);
+          this.helloReadScope = msg.actor.read_scope;
+          this.continuityPending = msg.capabilities.includes("read_continuity");
+          if (this.sendPrincipal !== undefined) {
+            if (!samePrincipal) {
+              this.dropGrantScoped();
+              this.store.clearChannel();
+              this.confirmedReadScope = undefined;
+              this.requestHistoryPage();
+            } else if (this.continuityPending && this.confirmedReadScope && this.helloReadScope &&
+                this.confirmedReadScope.epoch === this.helloReadScope.epoch) {
+              this.pruneForReadmission(this.helloReadScope, msg.capabilities);
+            } else if (this.continuityPending || this.confirmedReadScope !== undefined || narrowedCaps) {
+              // No previously confirmed read scope under read_continuity, or missing/mismatched proof on the new hello:
+              // discard grant-scoped server data before the first readmitted render (keep selection/layout).
+              this.dropGrantScoped(msg.capabilities.includes("send") && !narrowedCaps, true);
+              this.store.clearChannel();
+              this.confirmedReadScope = undefined;
+              this.requestHistoryPage();
+            }
           }
+        } else if (this.authorityDropped(msg)) {
+          this.dropGrantScoped();
+          if (this.store.channelNewerGap) this.store.clearChannel();
+          this.renderNow();
         }
         if (this.receiveHarness(msg)) return;
         if (msg.type === "hello") {
           if (this.sendPrincipal !== msg.actor.principal) this.clearRequestControls();
           if (this.sendPrincipal !== msg.actor.principal || !msg.capabilities.includes("send")) this.clearSends();
           this.sendPrincipal = msg.actor.principal;
-          // The grant is admitted: text may be read under it.
-          this.textHalted = false;
+          // Hold cached/new text until continuity_ready proves the final scope (or immediately if legacy).
+          this.textHalted = this.continuityPending;
           this.paneNodes.clear();
           if (msg.pane_view_node !== undefined) this.paneNodes.add(msg.pane_view_node);
           for (const node of msg.pane_view_nodes ?? []) this.paneNodes.add(node);
@@ -1742,6 +1818,9 @@ class MissionControlClient {
         if (msg.type === "gap" && msg.sub === "fleet" && msg.reset && msg.reason === "scope_changed") {
           // The store dropped the text read under the old scope; reads in flight are abandoned with it.
           this.pendingMessageBodies.clear();
+          this.confirmedReadScope = undefined;
+          this.helloReadScope = undefined;
+          this.continuityPending = false;
           this.pendingLegacyText.clear();
           this.pendingTranscripts.clear();
           this.textBatch = null;
@@ -1750,24 +1829,57 @@ class MissionControlClient {
           this.clearRequestControls();
           this.executorRetry.clear();
         }
+        if (msg.type === "continuity_ready" && msg.sub === "fleet") {
+          const fleet = this.store.subs.get("fleet");
+          if (fleet?.synced) {
+            this.continuityPending = false;
+            this.textHalted = false;
+            if (msg.read_scope && msg.read_scope.epoch === fleet.streamEpoch) {
+              if (this.confirmedReadScope) {
+                this.pruneForReadmission(msg.read_scope, this.store.capabilities, this.confirmedReadScope);
+              }
+              this.confirmedReadScope = msg.read_scope;
+            } else {
+              this.dropGrantScoped(false, true);
+              this.store.clearChannel();
+              this.confirmedReadScope = undefined;
+              // Drop unproved caches above, then allow fresh reads under the admitted grant.
+              this.textHalted = false;
+            }
+            progress(this.store.tickIntervalMs, true);
+            this.backoffAttempt = 0;
+            this.readmit4401Active = false;
+            this.readmit4403Active = false;
+            this.reconcileSends();
+            this.reconcileRequestControls();
+            if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) {
+              this.requestHistoryPage();
+            }
+          }
+        }
         if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") {
-          progress(this.store.tickIntervalMs, true);
-          this.backoffAttempt = 0;
-          this.readmit4401Active = false;
-          this.readmit4403Active = false;
-          this.reconcileSends();
-          this.reconcileRequestControls();
+          if (!this.continuityPending) {
+            progress(this.store.tickIntervalMs, true);
+            this.backoffAttempt = 0;
+            this.readmit4401Active = false;
+            this.readmit4403Active = false;
+            this.reconcileSends();
+            this.reconcileRequestControls();
+          }
         }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.applyPendingRoute();
-          progress(this.store.tickIntervalMs, true);
-          this.backoffAttempt = 0;
-          this.reconcileSends();
-          this.reconcileRequestControls();
-          this.readmit4401Active = false;
-          this.readmit4403Active = false;
-          if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) {
-            this.requestHistoryPage();
+          if (!this.continuityPending) {
+            this.confirmedReadScope = undefined;
+            progress(this.store.tickIntervalMs, true);
+            this.backoffAttempt = 0;
+            this.reconcileSends();
+            this.reconcileRequestControls();
+            this.readmit4401Active = false;
+            this.readmit4403Active = false;
+            if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) {
+              this.requestHistoryPage();
+            }
           }
         }
         if (detailBefore && !this.store.selectedDetailSub && !subscriptionChanged) {
@@ -1781,7 +1893,8 @@ class MissionControlClient {
           this.followHash();
         }
         const followedLaunch = this.followLaunchedSession();
-        if (changed || subscriptionChanged || commandChanged || followedLaunch || msg.type === "hello") {
+        if (changed || subscriptionChanged || commandChanged || followedLaunch ||
+            msg.type === "hello" || msg.type === "continuity_ready") {
           this.renderNow();
         }
       } catch (err) {
@@ -1791,7 +1904,7 @@ class MissionControlClient {
       }
     });
 
-    const onClose = (code: number): void => {
+    const onClose = (code: number, reason = ""): void => {
       if (this.ws !== ws) return;
       this.ws = null;
       this.store.wsOpen = false;
@@ -1832,9 +1945,9 @@ class MissionControlClient {
         return;
       }
 
-      this.handleOpenClose(code);
+      this.handleOpenClose(code, reason);
     };
-    ws.addEventListener("close", (event) => onClose(event.code));
+    ws.addEventListener("close", (event) => onClose(event.code, event.reason));
   }
 
   private sendSubscribe(sub: string, scope: Record<string, unknown>, cursor?: string): void {
@@ -1859,9 +1972,16 @@ class MissionControlClient {
     this.scheduleBackoff();
   }
 
-  private handleOpenClose(code: number): void {
-    // 4403 clears the same content through invalidateOnPolicyOrScope below.
-    if (code === 4401) this.dropGrantScoped(true);
+  private handleOpenClose(code: number, reason = ""): void {
+    // Routine lease_expired retains proven grant-scoped state until readmission's hello/continuity_ready;
+    // other 4401 closes and 4403 drop immediately before readmission.
+    if (code === 4401) {
+      if (reason === "lease_expired" && this.sendPrincipal !== undefined && this.confirmedReadScope !== undefined) {
+        this.suspendGrantScopedReads();
+      } else {
+        this.dropGrantScoped(true, this.sendPrincipal !== undefined);
+      }
+    }
     if (code === 4409) {
       this.store.stoppedIncompatible = true;
       this.store.reconnecting = false;
@@ -1880,6 +2000,10 @@ class MissionControlClient {
       return;
     }
     if (code === 4403) {
+      this.confirmedReadScope = undefined;
+      this.helloReadScope = undefined;
+      this.continuityPending = false;
+      this.renderer.clearDrafts();
       this.clearSends();
       this.clearRequestControls();
       this.command = null;
@@ -1903,6 +2027,10 @@ class MissionControlClient {
   }
 
   private stopForReauth(): void {
+    this.confirmedReadScope = undefined;
+    this.helloReadScope = undefined;
+    this.continuityPending = false;
+    this.renderer.clearDrafts();
     this.clearSends();
     this.clearRequestControls();
     this.store.stoppedAuth = true;

@@ -196,6 +196,7 @@ export interface RenderCallbacks {
   };
   onLoadHistory?: () => void;
   onJumpLatestHistory?: () => void;
+  hideProtectedText?: boolean;
   onLoadTranscript?: (node: string, messageId: string, after?: number) => void;
   onContinueText?: ConversationCallbacks["onContinueText"];
   onLoadMessageBody?: (node: string, messageId: string) => void;
@@ -213,6 +214,14 @@ export class RosterRenderer {
   view: View;
   private readonly conversations = new ConversationsView();
   private readonly workspace = new WorkspaceView(this.conversations);
+
+  pruneDrafts(keep: (node: string, id: string) => boolean): void {
+    this.conversations.pruneDrafts(keep);
+  }
+
+  clearDrafts(): void {
+    this.conversations.clearDrafts();
+  }
   private conversationFilter = "";
   private signalsOpen = false;
   /** Set when a conversation selection changes, so focus lands on the rail entry that is now current. */
@@ -690,6 +699,7 @@ export class RosterRenderer {
       onLoadMessageBody: cb.onLoadMessageBody,
       onLoadTranscript: cb.onLoadTranscript,
       onContinueText: cb.onContinueText,
+      hideProtectedText: cb.hideProtectedText,
       renderAgentDetail: (agent) => this.renderAgentDetail(store, agent, serverNow, cb),
       canSend: store.capabilities.includes("send"),
       sendState: cb.sendState,
@@ -955,7 +965,7 @@ export class RosterRenderer {
       row.reply_id === undefined &&
       bodyNode
     ) {
-      const bState = store.messageBodies.get(transcriptKey(bodyNode, row.message_id));
+      const bState = cb.hideProtectedText ? undefined : store.messageBodies.get(transcriptKey(bodyNode, row.message_id));
       if (!bState || bState.error) {
         const btn = el("button", "mc-btn mc-btn-small", "Show message");
         btn.type = "button";
@@ -998,7 +1008,7 @@ export class RosterRenderer {
       targetNode &&
       (replyStage !== undefined || row.reply_id !== undefined)
     ) {
-      const tState = store.transcripts.get(transcriptKey(targetNode, row.message_id));
+      const tState = cb.hideProtectedText ? undefined : store.transcripts.get(transcriptKey(targetNode, row.message_id));
       if (!tState || tState.error) {
         const btn = el("button", "mc-btn mc-btn-small", "Show reply");
         btn.type = "button";
