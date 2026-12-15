@@ -2488,22 +2488,30 @@ async fn run_serve(
                             if let Some(dropped_key) = queue.push(key, more) {
                                 if let Ok(mut conn) = act_db.lock() {
                                     if let Ok(mut eng) = act_engine.lock() {
-                                        let _ = eng.mark_evidence_lost(&mut conn, &dropped_key, storage::now_epoch_secs(), tokio::time::Instant::now());
+                                        if let Err(e) = eng.mark_evidence_lost(&mut conn, &dropped_key, storage::now_epoch_secs(), tokio::time::Instant::now()) {
+                                            tracing::warn!(key = %dropped_key, "activity mark_evidence_lost failed: {e}");
+                                        }
                                     }
                                 }
                             }
                         }
                         let mut transitions = Vec::new();
+                        let mut ingest_error = false;
                         if let (Ok(mut conn), Ok(mut eng)) = (act_db.lock(), act_engine.lock()) {
                             let now_s = storage::now_epoch_secs();
                             let now_m = tokio::time::Instant::now();
                             while let Some((_, f)) = queue.pop() {
-                                if let Ok(Some(tr)) = eng.ingest(&mut conn, &f, &resolver, now_s, now_m) {
-                                    transitions.push(tr);
+                                match eng.ingest(&mut conn, &f, &resolver, now_s, now_m) {
+                                    Ok(Some(tr)) => transitions.push(tr),
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        tracing::warn!(session = %f.session, "activity engine ingest failed: {e}");
+                                        ingest_error = true;
+                                    }
                                 }
                             }
                         }
-                        if !transitions.is_empty() {
+                        if !transitions.is_empty() || ingest_error {
                             let now_m = tokio::time::Instant::now();
                             let elapsed_secs = now_m.saturating_duration_since(bucket_last).as_secs() as u32;
                             if elapsed_secs > 0 {
@@ -2512,7 +2520,7 @@ async fn run_serve(
                                 bucket_last = now_m;
                             }
                             let mut out = Vec::new();
-                            let mut coalesced = false;
+                            let mut coalesced = ingest_error;
                             for tr in transitions {
                                 if bucket_tokens > 0 {
                                     bucket_tokens -= 1;
@@ -2545,9 +2553,12 @@ async fn run_serve(
                         let now_m = tokio::time::Instant::now();
                         let mut transitions = Vec::new();
                         if let (Ok(mut conn), Ok(mut eng)) = (act_db.lock(), act_engine.lock()) {
-                            let _ = xmsg::activity::store::prune_ended_incarnations(&conn, now_s);
-                            if let Ok(trs) = eng.tick_aging(&mut conn, &resolver, now_s, now_m) {
-                                transitions = trs;
+                            if let Err(e) = xmsg::activity::store::prune_ended_incarnations(&conn, now_s) {
+                                tracing::warn!("activity prune_ended_incarnations failed: {e}");
+                            }
+                            match eng.tick_aging(&mut conn, &resolver, now_s, now_m) {
+                                Ok(trs) => transitions = trs,
+                                Err(e) => tracing::warn!("activity tick_aging failed: {e}"),
                             }
                         }
                         if !transitions.is_empty() {

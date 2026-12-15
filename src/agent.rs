@@ -1010,37 +1010,62 @@ pub async fn run_agent_server_with_listener(
                                 walk.next()
                             };
 
-                            let sessions =
-                                crate::registry::read_session_entries(&state_clone.sessions_dirs);
-                            let attested = step0.and_then(|s0| {
-                                let match_entry = |(pid, st): &(u32, String)| {
-                                    sessions.iter().find_map(|entry| {
-                                        (entry.session_id == act_frame.session
-                                            && entry.pid == *pid
-                                            && crate::process::claude_start_token_matches(
-                                                proc_root,
-                                                st,
-                                                &entry.proc_start,
-                                            ))
-                                        .then_some(crate::activity::OwnerProof {
-                                            pid: *pid,
-                                            started_at: st.parse::<u64>().unwrap_or(0),
-                                        })
-                                    })
-                                };
-                                if !accept_ancestry.is_empty() {
-                                    accept_ancestry.iter().find_map(match_entry)
+                            let walk_pairs: Vec<(u32, String)> =
+                                if accept_ancestry.is_empty() {
+                                    walk.take(31).collect()
                                 } else {
-                                    std::iter::once(s0)
-                                        .chain(walk.take(31))
-                                        .find_map(|pair| match_entry(&pair))
+                                    Vec::new()
+                                };
+                            let find_attested = |sessions: &[crate::registry::SessionFileEntry]| {
+                                step0.as_ref().and_then(|s0| {
+                                    let match_entry = |(pid, st): &(u32, String)| {
+                                        sessions.iter().find_map(|entry| {
+                                            (entry.session_id == act_frame.session
+                                                && entry.pid == *pid
+                                                && crate::process::claude_start_token_matches(
+                                                    proc_root,
+                                                    st,
+                                                    &entry.proc_start,
+                                                ))
+                                            .then_some(crate::activity::OwnerProof {
+                                                pid: *pid,
+                                                started_at: st.parse::<u64>().unwrap_or(0),
+                                            })
+                                        })
+                                    };
+                                    if !accept_ancestry.is_empty() {
+                                        accept_ancestry.iter().find_map(match_entry)
+                                    } else {
+                                        std::iter::once(s0.clone())
+                                            .chain(walk_pairs.iter().cloned())
+                                            .find_map(|pair| match_entry(&pair))
+                                    }
+                                })
+                            };
+                            let mut sessions =
+                                crate::registry::read_session_entries(&state_clone.sessions_dirs);
+                            let mut attested = find_attested(&sessions);
+                            if attested.is_none() && step0.is_some() {
+                                for _ in 0..2 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                    sessions = crate::registry::read_session_entries(
+                                        &state_clone.sessions_dirs,
+                                    );
+                                    attested = find_attested(&sessions);
+                                    if attested.is_some() {
+                                        break;
+                                    }
                                 }
-                            });
+                            }
                             if !cfg!(target_os = "linux") && !accept_dead_peer {
                                 let _ = writer.write_all(b"{\"ok\":true}\n").await;
                                 let _ = writer.flush().await;
                             }
                             let Some(attested) = attested else {
+                                tracing::debug!(
+                                    session = %act_frame.session,
+                                    "activity hook attestation failed after bounded retry; recording hint/drop"
+                                );
                                 // Over-the-cap or unattested hook: only an existing, unambiguous
                                 // live Claude registration matching the session may receive an
                                 // ephemeral hint; otherwise record an unattributed drop.
@@ -1082,7 +1107,16 @@ pub async fn run_agent_server_with_listener(
                                 }
                             }
                             if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
-                                let _ = rt.tx.try_send(act_frame);
+                                if let Err(tokio::sync::mpsc::error::TrySendError::Full(dropped)) =
+                                    rt.tx.try_send(act_frame)
+                                {
+                                    tracing::warn!(
+                                        session = %dropped.session,
+                                        harness = %dropped.harness.as_str(),
+                                        "activity ingest channel full; recording evidence loss"
+                                    );
+                                    crate::activity::record_unverified_hook_drop(&state_clone.db);
+                                }
                             }
                             continue;
                         }
@@ -1093,7 +1127,16 @@ pub async fn run_agent_server_with_listener(
                         let _ = writer.write_all(b"{\"ok\":true}\n").await;
                         let _ = writer.flush().await;
                         if let Some(rt) = crate::activity::runtime_for_db(&state_clone.db) {
-                            let _ = rt.tx.try_send(act_frame);
+                            if let Err(tokio::sync::mpsc::error::TrySendError::Full(dropped)) =
+                                rt.tx.try_send(act_frame)
+                            {
+                                tracing::warn!(
+                                    session = %dropped.session,
+                                    harness = %dropped.harness.as_str(),
+                                    "activity ingest channel full; recording evidence loss"
+                                );
+                                crate::activity::record_unverified_hook_drop(&state_clone.db);
+                            }
                         }
                         continue;
                     }
