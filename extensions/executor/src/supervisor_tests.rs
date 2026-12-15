@@ -7462,6 +7462,107 @@ fn hefl_restart_after_already_removed_worktree_records_already_removed_idempoten
 }
 
 #[test]
+fn hefl_ignored_show_untracked_no_and_scan_failure_preserved() {
+    // 1. Stopped tree with only an ignored file (.git/info/exclude) is preserved and reported.
+    {
+        let mut h = replace_harness(false);
+        let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+        let repo = h._f.dir.path().join("repo");
+        let exclude = repo.join(".git").join("info").join("exclude");
+        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        fs::write(&exclude, "ignored.log\n").unwrap();
+        let wt =
+            h._f.dir
+                .path()
+                .join("worktrees")
+                .join(component("session-1", 1));
+        fs::write(wt.join("ignored.log"), "keep ignored artifact\n").unwrap();
+        stop_and_settle_gen1(&mut h, "stop-ignored");
+        assert!(wt.exists(), "worktree with ignored file must be preserved");
+        assert_eq!(
+            fs::read_to_string(wt.join("ignored.log")).unwrap(),
+            "keep ignored artifact\n"
+        );
+        let j = h.service.journal.lock().unwrap();
+        let (outcome, reason): (String, Option<String>) = j
+            .db
+            .query_row(
+                "SELECT outcome, reason FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "preserved");
+        assert_eq!(reason.as_deref(), Some("dirty"));
+        drop(j);
+        cleanup_launched(&mut h);
+    }
+
+    // 2. Repo with status.showUntrackedFiles=no plus an untracked file is preserved and reported.
+    {
+        let mut h = replace_harness(false);
+        let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+        let repo = h._f.dir.path().join("repo");
+        let _ = git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+        let wt =
+            h._f.dir
+                .path()
+                .join("worktrees")
+                .join(component("session-1", 1));
+        fs::write(wt.join("untracked.txt"), "keep despite config\n").unwrap();
+        stop_and_settle_gen1(&mut h, "stop-show-untracked-no");
+        assert!(
+            wt.exists(),
+            "worktree with untracked file must be preserved even with status.showUntrackedFiles=no"
+        );
+        let j = h.service.journal.lock().unwrap();
+        let (outcome, reason): (String, Option<String>) = j
+            .db
+            .query_row(
+                "SELECT outcome, reason FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "preserved");
+        assert_eq!(reason.as_deref(), Some("dirty"));
+        drop(j);
+        cleanup_launched(&mut h);
+    }
+
+    // 3. Pre-remove scan failure preserves the worktree and reports cleanup_error.
+    {
+        let mut h = replace_harness(false);
+        let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+        let wt =
+            h._f.dir
+                .path()
+                .join("worktrees")
+                .join(component("session-1", 1));
+        let wt_git_dir = PathBuf::from(git(&wt, &["rev-parse", "--git-dir"]));
+        fs::write(wt_git_dir.join("index"), b"CORRUPT").unwrap();
+        stop_and_settle_gen1(&mut h, "stop-scan-fail");
+        assert!(
+            wt.exists(),
+            "worktree must be preserved when pre-remove scan fails"
+        );
+        let j = h.service.journal.lock().unwrap();
+        let (outcome, reason): (String, Option<String>) = j
+            .db
+            .query_row(
+                "SELECT outcome, reason FROM workspace_cleanups WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(outcome, "preserved");
+        assert_eq!(reason.as_deref(), Some("cleanup_error"));
+        drop(j);
+        cleanup_launched(&mut h);
+    }
+}
+
+#[test]
 fn l1_replacement_inherits_turn_cap_and_content_budget() {
     let mut h = replace_harness(false);
     let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);

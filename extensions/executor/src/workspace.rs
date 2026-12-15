@@ -625,6 +625,25 @@ impl PreparedWorkspace {
     }
     pub(crate) fn cleanup(self) -> Result<(), WorkspaceError> {
         self.verify_owned()?;
+        // Pre-remove clean scan immune to repo/user `status.showUntrackedFiles=no` and
+        // catching ignored files before `git worktree remove` (which uses default status).
+        let pre_status = self.binding.text(
+            &self.identity.destination,
+            &[
+                "-c",
+                "status.showUntrackedFiles=all",
+                "status",
+                "--porcelain=v1",
+                "--ignored=matching",
+                "--untracked-files=all",
+                "-z",
+            ],
+        )?;
+        if !pre_status.is_empty() {
+            return Err(WorkspaceError::Dirty(
+                pre_status.split('\0').filter(|s| !s.is_empty()).count(),
+            ));
+        }
         let result = self.binding.git(
             &self.binding.repository,
             &[
