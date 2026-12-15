@@ -233,9 +233,42 @@ impl Connection {
         request: &impl Serialize,
         recover_eof: bool,
     ) -> Result<Value, ClientError> {
-        self.exchange_with_eof_detailed(request, recover_eof)
-            .await
-            .map_err(|(err, _)| err)
+        let mut bytes = serde_json::to_vec(request).map_err(|_| ClientError::Protocol)?;
+        bytes.push(b'\n');
+        if bytes.len() > self.max_frame_bytes {
+            return Err(ClientError::Protocol);
+        }
+        self.stream.get_mut().write_all(&bytes).await?;
+        self.stream.get_mut().flush().await?;
+        let mut response = Vec::new();
+        (&mut self.stream)
+            .take(self.max_frame_bytes as u64 + 1)
+            .read_until(b'\n', &mut response)
+            .await?;
+        if response.len() > self.max_frame_bytes {
+            return Err(ClientError::Protocol);
+        }
+        if !response.ends_with(b"\n") {
+            return Err(if recover_eof {
+                ClientError::Disconnected
+            } else {
+                ClientError::Protocol
+            });
+        }
+        let value: Value = serde_json::from_slice(&response).map_err(|_| ClientError::Protocol)?;
+        if value.get("status").and_then(Value::as_str) == Some("error") {
+            let code = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            if code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(ClientError::Protocol);
+            }
+            return Err(ClientError::Refused {
+                code: code.to_owned(),
+            });
+        }
+        Ok(value)
     }
 
     async fn exchange_with_eof_detailed(
