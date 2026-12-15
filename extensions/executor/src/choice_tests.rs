@@ -1398,7 +1398,13 @@ fn a_settled_choice_still_replays_an_exact_retry_and_refuses_changed_input() {
             .journal
             .lock()
             .unwrap()
-            .lookup_attested("worker", "canary")
+            .lookup_attested(
+                "worker",
+                &crate::protocol::LookupArgs {
+                    request_id: "canary".into(),
+                    spawn: None,
+                },
+            )
             .unwrap();
         settle(&mut f, &record, route);
         assert!(

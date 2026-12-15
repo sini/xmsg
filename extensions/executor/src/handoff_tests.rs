@@ -1567,6 +1567,7 @@ fn lookup_returns_admitted_dispatch_read_only_refuses_missing_with_not_found_and
         target: None,
         action: Action::Lookup(crate::protocol::LookupArgs {
             request_id: "disp-1".into(),
+            spawn: None,
         }),
         deadline: None,
     };
@@ -1596,6 +1597,7 @@ fn lookup_returns_admitted_dispatch_read_only_refuses_missing_with_not_found_and
         target: None,
         action: Action::Lookup(crate::protocol::LookupArgs {
             request_id: "disp-typo".into(),
+            spawn: None,
         }),
         deadline: None,
     };

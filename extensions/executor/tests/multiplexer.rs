@@ -388,7 +388,11 @@ fn start_with_budget(
 impl Fixture {
     /// Starts `serve` and waits until its lifecycle socket answers.
     fn serve(&mut self) {
-        let mut command = Command::new(EXECUTOR);
+        self.serve_with(Path::new(EXECUTOR));
+    }
+
+    fn serve_with(&mut self, executable: &Path) {
+        let mut command = Command::new(executable);
         command
             .args(["serve", "--config"])
             .arg(&self.config)
@@ -418,10 +422,14 @@ impl Fixture {
 
     /// Kills `serve` the way a service restart ends its main process, then starts it again.
     fn restart_serve(&mut self) {
+        self.restart_serve_with(Path::new(EXECUTOR));
+    }
+
+    fn restart_serve_with(&mut self, executable: &Path) {
         let mut serve = self.serve.take().unwrap();
         serve.kill().unwrap();
         serve.wait().unwrap();
-        self.serve();
+        self.serve_with(executable);
     }
 }
 
@@ -3719,6 +3727,44 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
     changed["brief"] = json!("different brief");
     let conflict = call("spawn", changed);
     assert_eq!(conflict["code"], "request_conflict", "{conflict}");
+    bus.execute(
+        "UPDATE executor_initial_briefs SET expires=0 WHERE message_id=?1",
+        [initial_message_id],
+    )
+    .unwrap();
+    let expired = call(
+        "spawn",
+        json!({"request_id":"spawn","team_id":"team","brief":"fixture"}),
+    );
+    assert_eq!(
+        expired["replayed"], true,
+        "expired brief must preserve the spawn receipt: {expired}"
+    );
+    assert_eq!(expired["initial_message_id"], initial_message_id);
+    bus.execute(
+        "DELETE FROM executor_initial_briefs WHERE message_id=?1",
+        [initial_message_id],
+    )
+    .unwrap();
+    let collected = call(
+        "spawn",
+        json!({"request_id":"spawn","team_id":"team","brief":"fixture"}),
+    );
+    assert_eq!(
+        collected["replayed"], true,
+        "collected brief must preserve the spawn receipt: {collected}"
+    );
+    assert_eq!(collected["initial_message_id"], initial_message_id);
+    assert_eq!(
+        bus.query_row(
+            "SELECT COUNT(*) FROM executor_initial_briefs WHERE message_id=?1",
+            [initial_message_id],
+            |row| row.get::<_, u32>(0)
+        )
+        .unwrap(),
+        0,
+        "replay must not recreate an expired brief"
+    );
     let denied = call(
         "spawn",
         json!({"request_id":"other","team_id":"foreign","brief":"fixture"}),
@@ -3752,6 +3798,53 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
         }
     }
     f.status_until("stopped", |s| s["state"] == "stopped");
+
+    let parent = spawned["lead"]["address"].as_str().unwrap();
+    let legacy_request = format!(
+        "mcp:{}",
+        hex(&serde_json::to_vec(&("xmsg-teams-mcp-v1", parent, "legacy-paste")).unwrap())
+    );
+    let legacy = f.call(
+        &legacy_request,
+        "dispatch",
+        json!({"kind":"team","team_id":"team"}),
+        json!({"brief":"legacy brief"}),
+    );
+    let legacy_execution = legacy["dispatch"]["session_id"].as_str().unwrap();
+    let legacy_reply = call(
+        "spawn",
+        json!({"request_id":"legacy-paste","team_id":"team","brief":"legacy brief"}),
+    );
+    assert_eq!(legacy_reply["replayed"], true, "{legacy_reply}");
+    assert_eq!(legacy_reply["execution"]["session_id"], legacy_execution);
+    assert_eq!(legacy_reply["initial_brief_state"], "legacy_unbound");
+    assert!(legacy_reply.get("initial_message_id").is_none());
+    let stopped = call(
+        "stop",
+        json!({"request_id":"stop-legacy","session_id":legacy_execution,"generation":1}),
+    );
+    assert_eq!(stopped["status"], "ok", "{stopped}");
+
+    if let Some(old) = std::env::var_os("XMSG_EXECUTOR_FIXTURE_OLD_BIN") {
+        f.restart_serve_with(Path::new(&old));
+        let status = call(
+            "status",
+            json!({"request_id":"old-status","session_id":exec["session_id"],"generation":1}),
+        );
+        assert_eq!(status["status"], "ok", "old executor Status: {status}");
+        assert_eq!(status["status_report"]["state"], "stopped");
+        assert!(status["status_report"].get("initial_message_id").is_none());
+        let old_spawn = call(
+            "spawn",
+            json!({"request_id":"old-spawn","team_id":"team","brief":"fixture"}),
+        );
+        assert_eq!(
+            old_spawn["code"], "replyable_brief_unsupported",
+            "{old_spawn}"
+        );
+        eprintln!("real old executor: Status succeeded without projection and spawn was refused");
+    }
+
     let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
     let (count, owners): (u32, u32) = journal
         .query_row(
@@ -3760,7 +3853,7 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!((count, owners), (1, 1));
+    assert_eq!((count, owners), (2, 2));
     let mut tag = std::os::unix::net::UnixStream::connect(&agent).unwrap();
     let registration =
         json!({"action":"mcp_start","executor_launch":"0123456789abcdef0123456789abcdef"});
@@ -4004,6 +4097,17 @@ fn exercise_teams_parent(harness: &str) {
     assert_ne!(
         distinct["receipt"]["request_id"],
         admitted["receipt"]["request_id"]
+    );
+
+    let mut foreign_status_args = execution.clone();
+    foreign_status_args.insert("request_id".into(), json!("foreign-status"));
+    let foreign_status = second.call("status", Value::Object(foreign_status_args));
+    assert_eq!(foreign_status["status"], "ok", "{foreign_status}");
+    assert!(
+        foreign_status["status_report"]
+            .get("initial_message_id")
+            .is_none(),
+        "{foreign_status}"
     );
 
     let mut args = execution.clone();

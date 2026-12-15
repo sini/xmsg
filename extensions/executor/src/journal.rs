@@ -340,12 +340,41 @@ impl Journal {
     pub(crate) fn lookup_attested(
         &mut self,
         principal: &str,
-        target_request_id: &str,
+        args: &crate::protocol::LookupArgs,
     ) -> Result<ControlReply, ErrorCode> {
         let tx = self.db.transaction().map_err(metadata_error)?;
-        let Some((_, reply)) = replay_stored(&tx, principal, target_request_id)? else {
+        let Some((prior, mut reply)) = replay_stored(&tx, principal, &args.request_id)? else {
             return Err(ErrorCode::NotFound);
         };
+        if let Some(spawn) = &args.spawn {
+            let mut request = spawn.dispatch(&args.request_id);
+            if prior == lead_input_digest(&request)? {
+                if reply.dispatch.is_some()
+                    && reply.initial_message_id.as_deref() != Some(&spawn.initial_message_id)
+                {
+                    return Err(ErrorCode::Storage);
+                }
+                return Ok(reply);
+            }
+            // Older MCP spawns either prepared an initial message or sent only the brief.
+            let Action::Dispatch(dispatch) = &mut request.action else {
+                return Err(ErrorCode::MalformedFrame);
+            };
+            dispatch.requested.replyable_brief_required = false;
+            if prior == lead_input_digest(&request)? {
+                if reply.dispatch.is_some() {
+                    reply.initial_message_id = Some(spawn.initial_message_id.clone());
+                }
+                return Ok(reply);
+            }
+            let Action::Dispatch(dispatch) = &mut request.action else {
+                return Err(ErrorCode::MalformedFrame);
+            };
+            dispatch.requested.initial_message = None;
+            if prior != input_digest(&request)? && prior != lead_input_digest(&request)? {
+                return Err(ErrorCode::RequestConflict);
+            }
+        }
         Ok(reply)
     }
     #[allow(clippy::too_many_arguments)]
@@ -366,7 +395,7 @@ impl Journal {
             return Err(ErrorCode::MalformedFrame);
         }
         if let Action::Lookup(args) = &request.action {
-            return self.lookup_attested(principal, &args.request_id);
+            return self.lookup_attested(principal, args);
         }
         // The `choice` read is served by the control service, which asks the live runtime; it
         // is never an admission.

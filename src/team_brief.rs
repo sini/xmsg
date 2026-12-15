@@ -163,7 +163,7 @@ pub(crate) fn scoped_request(address: &str, key: &str) -> String {
     format!("mcp:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-fn message_id(request: &str) -> String {
+pub(crate) fn message_id(request: &str) -> String {
     format!("{PREFIX}{}", hex::encode(&Sha256::digest(request)[..16]))
 }
 

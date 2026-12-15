@@ -84,13 +84,19 @@ attention. The optional `executor` selector accepts the local node name.
 recipient for brief replies and stall notices. The spawn reply includes
 `lead.address`, `lead.state` (`live` or `stale`), and the durable
 `initial_message_id`. The bound parent's exact-generation Status returns
-the same ID under `status_report.initial_message_id`.
+the same ID under `status_report.initial_message_id` when the executor
+advertises that projection. An older executor still serves ordinary Status.
 Executor-launched teammates cannot use `spawn` through this MCP surface.
 
 A configured but unreachable socket returns `unavailable`. If a spawn or stop
 reply is lost after submission, the tool reports `effect_unknown`. Retry with
 the same arguments and request ID from the same caller address to recover the
-original receipt.
+original receipt. Spawn checks that receipt before preparing a brief. It can
+return the original ID after brief expiry, and it never recreates an expired
+brief on replay. A historical plain-paste receipt reports
+`initial_brief_state: "legacy_unbound"`. A receipt with a durable ID reports
+`"recorded"`. Use Status for the submission state and `replies` for the
+worker's answer.
 
 Replacement results include the generation transition and its reason. The tool
 omits the worktree path and original brief.

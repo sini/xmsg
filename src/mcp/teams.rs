@@ -85,6 +85,15 @@ fn exchange(socket: &Path, value: Value, max_reply: usize) -> Result<Vec<u8>, Ex
     )
 }
 
+fn executor_projects_briefs(socket: &Path) -> bool {
+    exchange(socket, json!({"teams_capabilities":true}), 4096)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .is_some_and(|reply| {
+            reply["status"] == "ok" && reply["result"]["brief_status_projection"] == true
+        })
+}
+
 pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcpMeta) -> Value {
     let Some(socket) = &config.executor_lifecycle_socket else {
         return response("unavailable", "executor_not_configured");
@@ -160,49 +169,6 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     }
 
     let request_id = crate::team_brief::scoped_request(&caller.address, key);
-    let initial_message = if name == "spawn" {
-        if !caller.team_brief {
-            return response("refused", "replyable_brief_unsupported");
-        }
-        let mut prepare = json!({
-            "action":"executor_brief_prepare","schema_version":crate::surface::MCP_SCHEMA_VERSION,
-            "key":key,"team":args["team_id"],"brief":args["brief"],
-        });
-        attach_codex_meta(&mut prepare, meta);
-        let prepared = exchange(&config.agent_sock, prepare, 4096)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        if prepared
-            .as_ref()
-            .is_some_and(|reply| reply["error"] == "conflict")
-        {
-            return response("refused", "request_conflict");
-        }
-        let id = prepared
-            .filter(|reply| reply["status"] == "ok")
-            .and_then(|reply| {
-                reply["message_id"]
-                    .as_str()
-                    .filter(|id| crate::team_brief::is_message(id))
-                    .map(str::to_owned)
-            });
-        let Some(id) = id else {
-            return response("refused", "executor_brief_not_prepared");
-        };
-        Some(id)
-    } else {
-        None
-    };
-    let mut command = json!({"request":{
-        "version":1,"request_id":request_id,"verb":verb,"target":target,"args":parameters
-    }});
-    if matches!(name, "spawn" | "status") {
-        command["lead_address"] = json!(caller.address);
-    }
-    if let Some(id) = &initial_message {
-        command["request"]["args"]["requested"] =
-            json!({"initial_message":id,"replyable_brief_required":true});
-    }
     let effect = matches!(name, "spawn" | "stop");
     let uncertain = || {
         if effect {
@@ -211,16 +177,76 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
             response("unavailable", "executor_reply_unconfirmed")
         }
     };
-    let line = match exchange(socket, command, MAX_FRAME) {
-        Ok(line) => line,
+    let executor_call = |command| match exchange(socket, command, MAX_FRAME) {
+        Ok(line) => serde_json::from_slice::<Value>(&line).map_err(|_| uncertain()),
         Err(ExchangeError::Unreachable | ExchangeError::Unattested | ExchangeError::Withdrawn) => {
-            return response("unavailable", "executor_unreachable");
+            Err(response("unavailable", "executor_unreachable"))
         }
-        Err(ExchangeError::MalformedRequest) => return response("refused", "request_too_large"),
-        Err(ExchangeError::Ambiguous | ExchangeError::NodeRefused(_)) => return uncertain(),
+        Err(ExchangeError::MalformedRequest) => Err(response("refused", "request_too_large")),
+        Err(ExchangeError::Ambiguous | ExchangeError::NodeRefused(_)) => Err(uncertain()),
     };
-    let Ok(reply) = serde_json::from_slice::<Value>(&line) else {
-        return uncertain();
+    let initial_message = (name == "spawn").then(|| crate::team_brief::message_id(&request_id));
+    let previous = if let Some(id) = &initial_message {
+        let lookup = json!({"request":{
+            "version":1,"request_id":request_id,"verb":"lookup",
+            "args":{"request_id":request_id,"spawn":{
+                "team_id":args["team_id"],"brief":args["brief"],"initial_message_id":id,
+            }}
+        }});
+        let reply = match executor_call(lookup) {
+            Ok(reply) => reply,
+            Err(error) => return error,
+        };
+        if reply["status"] == "error" && reply["code"] == "not_found" {
+            if !caller.team_brief {
+                return response("refused", "replyable_brief_unsupported");
+            }
+            let mut prepare = json!({
+                "action":"executor_brief_prepare","schema_version":crate::surface::MCP_SCHEMA_VERSION,
+                "key":key,"team":args["team_id"],"brief":args["brief"],
+            });
+            attach_codex_meta(&mut prepare, meta);
+            let prepared = exchange(&config.agent_sock, prepare, 4096)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            if prepared
+                .as_ref()
+                .is_some_and(|reply| reply["error"] == "conflict")
+            {
+                return response("refused", "request_conflict");
+            }
+            if !prepared
+                .as_ref()
+                .is_some_and(|reply| reply["status"] == "ok" && reply["message_id"] == *id)
+            {
+                return response("refused", "executor_brief_not_prepared");
+            }
+            None
+        } else {
+            Some(reply)
+        }
+    } else {
+        None
+    };
+    let recovered = previous.is_some();
+    let project_status_brief = name == "status" && executor_projects_briefs(socket);
+    let reply = if let Some(reply) = previous {
+        reply
+    } else {
+        let mut command = json!({"request":{
+            "version":1,"request_id":request_id,"verb":verb,"target":target,"args":parameters
+        }});
+        if let Some(id) = &initial_message {
+            command["lead_address"] = json!(caller.address);
+            command["request"]["args"]["requested"] =
+                json!({"initial_message":id,"replyable_brief_required":true});
+        } else if project_status_brief {
+            command["lead_address"] = json!(caller.address);
+        }
+        match executor_call(command) {
+            Ok(reply) => reply,
+            Err(error) => return error,
+        }
     };
     if reply["status"] == "error" {
         let Some(code) = reply["code"].as_str().filter(|code| {
@@ -261,11 +287,20 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     }
     if name == "spawn" && output["status"] == "ok" {
         if output.get("execution").is_none()
-            || result["initial_message_id"].as_str() != initial_message.as_deref()
+            || (recovered && (result["replayed"] != true || result["historical"] != true))
         {
             return uncertain();
         }
-        output["initial_message_id"] = result["initial_message_id"].clone();
+        match result["initial_message_id"].as_str() {
+            Some(id) if Some(id) == initial_message.as_deref() => {
+                output["initial_message_id"] = json!(id);
+                output["initial_brief_state"] = json!("recorded");
+            }
+            None if recovered && result["initial_message_id"].is_null() => {
+                output["initial_brief_state"] = json!("legacy_unbound");
+            }
+            _ => return uncertain(),
+        }
     }
     if let Some(address) = result["lead_address"].as_str() {
         let live = if result["replayed"] == true {
@@ -278,7 +313,7 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     if let Some(status) = result["status"].as_object() {
         let mut status = status.clone();
         status.remove("attach");
-        if name == "status" && output["status"] == "ok" {
+        if project_status_brief && output["status"] == "ok" {
             if let Some(id) = result["initial_message_id"]
                 .as_str()
                 .filter(|id| crate::team_brief::is_message(id))

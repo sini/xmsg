@@ -220,6 +220,12 @@ fn read_two(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamsCapabilitiesFrame {
+    teams_capabilities: bool,
+}
+
 impl ControlService {
     pub fn handle_lifecycle_connection(&self, mut stream: UnixStream) -> Result<(), ErrorCode> {
         let peer = peer(&stream)?;
@@ -227,6 +233,16 @@ impl ControlService {
             Ok(body) => body,
             Err(code) => return reply::<ControlReply>(&mut stream, Err(code)),
         };
+        if let Ok(frame) = serde_json::from_slice::<TeamsCapabilitiesFrame>(&body) {
+            let result = if peer.uid != self.uid || !self.owner_trust_enabled() {
+                Err(ErrorCode::PeerUid)
+            } else if !frame.teams_capabilities {
+                Err(ErrorCode::MalformedFrame)
+            } else {
+                Ok(serde_json::json!({"brief_status_projection":true}))
+            };
+            return reply(&mut stream, result);
+        }
         if let Ok(frame) = serde_json::from_slice::<crate::pane_view::Frame>(&body) {
             let result = if peer.uid != self.uid {
                 Err(ErrorCode::PeerUid)

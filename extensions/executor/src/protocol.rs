@@ -468,6 +468,37 @@ impl Action {
 #[serde(deny_unknown_fields)]
 pub struct LookupArgs {
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<SpawnLookup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnLookup {
+    pub team_id: String,
+    pub brief: String,
+    pub initial_message_id: String,
+}
+
+impl SpawnLookup {
+    pub(crate) fn dispatch(&self, request_id: &str) -> ControlRequest {
+        ControlRequest {
+            version: 1,
+            request_id: request_id.into(),
+            target: Some(Target::Team {
+                team_id: self.team_id.clone(),
+            }),
+            action: Action::Dispatch(Box::new(DispatchArgs {
+                brief: self.brief.clone(),
+                requested: DispatchOptions {
+                    initial_message: Some(self.initial_message_id.clone()),
+                    replyable_brief_required: true,
+                    ..DispatchOptions::default()
+                },
+            })),
+            deadline: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -749,6 +780,9 @@ impl ControlRequest {
                     return Err(ContractError::Target);
                 }
                 token(&a.request_id, "request_id")?;
+                if let Some(spawn) = &a.spawn {
+                    spawn.dispatch(&a.request_id).validate()?;
+                }
             }
         }
         if let Action::Choose(a) = &self.action {

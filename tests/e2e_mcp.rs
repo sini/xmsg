@@ -824,13 +824,15 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
         .with_file_name("executor.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
-    let (seen_tx, mut seen) = tokio::sync::mpsc::channel(8);
+    let (seen_tx, mut seen) = tokio::sync::mpsc::channel(18);
     let proc_root = f.proc_root.clone();
     let caller_pid = std::process::id();
     let executor = tokio::spawn(async move {
-        let mut admissions = std::collections::HashMap::new();
+        let mut admissions = std::collections::HashMap::<String, Value>::new();
         let mut stored = std::collections::HashMap::new();
-        for index in 0..8 {
+        let mut capabilities = 0;
+        let mut statuses = 0;
+        for index in 0..18 {
             let (stream, _) = listener.accept().await.unwrap();
             assert_eq!(
                 stream.peer_cred().unwrap().uid(),
@@ -841,53 +843,86 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
             stream.read_line(&mut line).await.unwrap();
             let frame: Value = serde_json::from_str(&line).unwrap();
             let request = &frame["request"];
-            let key = request["request_id"].as_str().unwrap();
-            let spawn = request["verb"] == "dispatch";
-            let mut replayed = false;
-            let mut dispatch = Value::Null;
-            if spawn {
-                let next = admissions.len() + 1;
-                replayed = admissions.contains_key(key);
-                let session = admissions.entry(key.to_owned()).or_insert(next);
-                assert_eq!(
-                    request["args"]["requested"]["replyable_brief_required"],
-                    true
-                );
-                let session_id = format!("session-{session}");
-                stored.entry(session_id.clone()).or_insert_with(|| {
-                    (
-                        frame["lead_address"].clone(),
-                        request["args"]["requested"]["initial_message"].clone(),
-                    )
-                });
-                dispatch = json!({"session_id":session_id});
-            }
-            let session = if spawn {
-                &dispatch["session_id"]
+            let reply = if frame["teams_capabilities"] == true {
+                capabilities += 1;
+                match capabilities {
+                    2 => json!({"status":"error","code":"malformed_frame"}),
+                    4 => json!({"status":"ok","result":{}}),
+                    _ => json!({"status":"ok","result":{"brief_status_projection":true}}),
+                }
             } else {
-                &request["target"]["session_id"]
+                let key = request["request_id"].as_str().unwrap();
+                let verb = request["verb"].as_str().unwrap();
+                if verb == "lookup" {
+                    if request["args"]["spawn"]["team_id"] == "old-executor" {
+                        json!({"status":"error","code":"malformed_frame"})
+                    } else if request["args"]["spawn"]["team_id"] == "ambiguous-receipt" {
+                        json!({})
+                    } else if let Some(admitted) = admissions.get(key) {
+                        if index == 3 {
+                            write_proc_stat(&proc_root, caller_pid, 1, "200");
+                        }
+                        let mut replay = admitted.clone();
+                        replay["result"]["replayed"] = json!(true);
+                        replay["result"]["historical"] = json!(true);
+                        replay
+                    } else {
+                        json!({"status":"error","code":"not_found"})
+                    }
+                } else {
+                    if verb == "status" {
+                        statuses += 1;
+                    }
+                    let mut dispatch = Value::Null;
+                    if verb == "dispatch" {
+                        assert_eq!(
+                            request["args"]["requested"]["replyable_brief_required"],
+                            true
+                        );
+                        let session_id = format!("session-{}", admissions.len() + 1);
+                        stored.insert(
+                            session_id.clone(),
+                            (
+                                frame["lead_address"].clone(),
+                                request["args"]["requested"]["initial_message"].clone(),
+                            ),
+                        );
+                        dispatch = json!({"session_id":session_id});
+                    }
+                    let session = if verb == "dispatch" {
+                        &dispatch["session_id"]
+                    } else {
+                        &request["target"]["session_id"]
+                    };
+                    let initial_message_id = session
+                        .as_str()
+                        .and_then(|session| stored.get(session))
+                        .filter(|(parent, _)| *parent == frame["lead_address"])
+                        .map(|(_, message)| message.clone());
+                    let reply = if verb == "status" && statuses == 3 {
+                        json!({"status":"error","code":"malformed_frame","detail":"invalid generation"})
+                    } else {
+                        json!({"status":"ok","result":{
+                            "request_id":key,"receipt":{"request_id":key,"target":request["target"],
+                                "authorization":{"state":"allowed","policy_revision":"1"},
+                                "admission":{"state":"durable","admission_id":"1","generation":1}},
+                            "dispatch":dispatch,"initial_message_id":initial_message_id,
+                            "replayed":false,"historical":false,"lead_address":frame["lead_address"],
+                            "status":{"ready":false,"attention":{"stall":{"reason":"process_exit","last_activity":1}},
+                                      "attach":{"socket":"/tmp/PRIVATE-CANARY"}},
+                            "result":{"outcome":"completed","replacement":{
+                                "from_generation":1,"to_generation":2,"reason":"context_exhausted",
+                                "worktree":"/tmp/PRIVATE-CANARY","task":{"brief":"PREVIOUS-BRIEF-CANARY"},
+                                "last_result":{"replacement":{"worktree":"/tmp/PRIVATE-CANARY"}}
+                            }}
+                        }})
+                    };
+                    if verb == "dispatch" {
+                        admissions.insert(key.to_owned(), reply.clone());
+                    }
+                    reply
+                }
             };
-            let initial_message_id = session
-                .as_str()
-                .and_then(|session| stored.get(session))
-                .filter(|(parent, _)| *parent == frame["lead_address"])
-                .map(|(_, message)| message.clone());
-            if index == 2 {
-                write_proc_stat(&proc_root, caller_pid, 1, "200");
-            }
-            let reply = json!({"status":"ok","result":{
-                "request_id":key,"receipt":{"request_id":key,"target":request["target"],
-                    "authorization":{"state":"allowed","policy_revision":"1"},
-                    "admission":{"state":"durable","admission_id":"1","generation":1}},
-                "dispatch":dispatch,"initial_message_id":initial_message_id,"replayed":replayed,"historical":false,"lead_address":frame["lead_address"],
-                "status":{"ready":false,"attention":{"stall":{"reason":"process_exit","last_activity":1}},
-                          "attach":{"socket":"/tmp/PRIVATE-CANARY"}},
-                "result":{"outcome":"completed","replacement":{
-                    "from_generation":1,"to_generation":2,"reason":"context_exhausted",
-                    "worktree":"/tmp/PRIVATE-CANARY","task":{"brief":"PREVIOUS-BRIEF-CANARY"},
-                    "last_result":{"replacement":{"worktree":"/tmp/PRIVATE-CANARY"}}
-                }}
-            }});
             seen_tx.send(frame).await.unwrap();
             stream
                 .get_mut()
@@ -952,6 +987,10 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
         .as_str()
         .unwrap();
     assert!(brief.starts_with("team-brief-"));
+    assert_eq!(
+        first["result"]["structuredContent"]["initial_brief_state"],
+        "recorded"
+    );
     assert_eq!(
         replay["result"]["structuredContent"]["initial_message_id"],
         brief
@@ -1020,38 +1059,88 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
             );
         }
     }
+    let malformed = call(
+        "status",
+        json!({"session_id":"session-1","generation":1,"request_id":"bad-state"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        malformed["result"]["structuredContent"]["code"],
+        "malformed_frame"
+    );
+    let unsupported_projection = call(
+        "status",
+        json!({"session_id":"session-1","generation":1,"request_id":"unknown-projection"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unsupported_projection["result"]["structuredContent"]["status"],
+        "ok"
+    );
+    assert!(
+        unsupported_projection["result"]["structuredContent"]["status_report"]
+            .get("initial_message_id")
+            .is_none()
+    );
+    let unsupported = call(
+        "spawn",
+        json!({"team_id":"old-executor","brief":"fixture","request_id":"old"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        unsupported["result"]["structuredContent"]["code"],
+        "replyable_brief_unsupported"
+    );
+    let ambiguous = call(
+        "spawn",
+        json!({"team_id":"ambiguous-receipt","brief":"fixture","request_id":"ambiguous"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ambiguous["result"]["structuredContent"]["status"],
+        "effect_unknown"
+    );
     executor.await.unwrap();
-    let first = seen.recv().await.unwrap();
-    let replay = seen.recv().await.unwrap();
-    let stale = seen.recv().await.unwrap();
-    let parent_status = seen.recv().await.unwrap();
-    let second = seen.recv().await.unwrap();
-    assert_eq!(first, replay);
-    assert_eq!(first, stale);
+    let mut frames = Vec::new();
+    while let Some(frame) = seen.recv().await {
+        frames.push(frame);
+    }
+    let calls: Vec<_> = frames
+        .iter()
+        .filter_map(|frame| frame["request"]["verb"].as_str())
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "lookup", "dispatch", "lookup", "lookup", "status", "lookup", "dispatch", "status",
+            "result", "stop", "status", "status", "lookup", "lookup",
+        ]
+    );
+    assert_eq!(frames[0], frames[2]);
+    assert_eq!(frames[0], frames[3]);
+    let first = &frames[1];
+    let second = &frames[7];
     assert_eq!(
         first["lead_address"],
         "0199cecf-5000-7000-8000-000000005000@test-host"
     );
     assert!(first["request"]["args"].get("lead_address").is_none());
-    assert_eq!(parent_status["lead_address"], first["lead_address"]);
+    assert_eq!(frames[5]["lead_address"], first["lead_address"]);
     assert_ne!(second["lead_address"], first["lead_address"]);
     assert_ne!(
         first["request"]["request_id"],
         second["request"]["request_id"]
     );
-    for verb in ["status", "result", "stop"] {
-        let frame = seen.recv().await.unwrap();
-        assert_eq!(frame["request"]["verb"], verb);
-        assert_eq!(
-            frame["request"]["target"],
-            json!({"kind":"execution","session_id":"session-1","generation":1})
-        );
-        assert_eq!(
-            frame.as_object().unwrap().len(),
-            if verb == "status" { 2 } else { 1 }
-        );
-    }
-
+    assert!(
+        frames[9].get("lead_address").is_none(),
+        "old executor receives plain Status"
+    );
+    assert_eq!(frames[13]["lead_address"], second["lead_address"]);
+    assert!(frames[15].get("lead_address").is_none());
     for (args, code) in [
         (
             json!({"team_id":"team","brief":"ok","request_id":"one","executor":"foreign"}),

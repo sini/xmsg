@@ -888,7 +888,7 @@ impl ControlService {
             );
         }
         if let crate::protocol::Action::Lookup(args) = &call.request.action {
-            return journal.lookup_attested(principal.id(), &args.request_id);
+            return journal.lookup_attested(principal.id(), args);
         }
         if let crate::protocol::Action::VerifyHandoff(args) = &call.request.action {
             let outcome = crate::handoff::verify_handoff_tx1(
@@ -993,7 +993,7 @@ impl ControlService {
             return Err(ErrorCode::NotSupported);
         }
         if let crate::protocol::Action::Lookup(args) = &request.action {
-            return journal.lookup_attested(principal.id(), &args.request_id);
+            return journal.lookup_attested(principal.id(), args);
         }
         if let crate::protocol::Action::List(args) = &request.action {
             return journal.list_attested(principal.id(), &request.request_id, args, now);
