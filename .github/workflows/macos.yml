@@ -24,6 +24,11 @@ on:
         description: "Immutable 40-hex commit SHA frozen by the train"
         required: true
         type: string
+      lane:
+        description: "Train lane (shadow-train, pre-land-trust, promote-train)"
+        required: false
+        type: string
+        default: "shadow-train"
       publish_artifacts:
         description: "Whether to publish Attic cache (false in shadow & pre-land)"
         required: false
@@ -37,16 +42,17 @@ on:
 permissions:
   contents: read
 
-# Cancel superseded PR runs; non-PR runs use run_id so main pushes and workflow_call never cancel or queue.
+# Cancel superseded PR runs; non-PR runs use run_id so main pushes and train calls never cancel or queue.
+# Use a hard-coded macos-train prefix when called via workflow_call because github.workflow names the caller.
 concurrency:
   # Pushes share one group per branch so a newer push replaces an older queued run;
-  # a running main run is never cancelled. Manual dispatches and workflow_call keep their own group.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && github.run_id) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # a running main run is never cancelled. Manual dispatches and train calls keep their own group.
+  group: ${{ inputs.train_sha != '' && format('macos-train-{0}', github.run_id) || format('{0}-{1}', github.workflow, github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref) }}
+  cancel-in-progress: ${{ inputs.train_sha == '' && github.event_name == 'pull_request' }}
 
 jobs:
   package:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
     outputs:
       verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
     # Apple Silicon. `-latest` tracks the macOS users run and follows the
@@ -60,11 +66,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Verify immutable SHA
         id: verify_sha
         env:
-          TRAIN_SHA: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          TRAIN_SHA: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
         run: |
           actual=$(git rev-parse HEAD)
           if [ -n "$TRAIN_SHA" ] && [ "$actual" != "$TRAIN_SHA" ]; then
@@ -211,7 +217,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
+        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -232,7 +238,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   tests:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
     runs-on: macos-latest
     timeout-minutes: 90
     defaults:
@@ -241,10 +247,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Verify immutable SHA
         env:
-          TRAIN_SHA: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          TRAIN_SHA: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
         run: |
           if [ -n "$TRAIN_SHA" ] && [ "$(git rev-parse HEAD)" != "$TRAIN_SHA" ]; then
             echo "checked out SHA != train_sha ($TRAIN_SHA)" >&2
@@ -312,7 +318,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
+        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -335,7 +341,7 @@ jobs:
   # Native cargo test, outside any nix build: the runner's default TMPDIR (under the
   # /var -> private/var symlink) exposes path bugs the nix build directory hides.
   native-tests:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
     runs-on: macos-latest
     timeout-minutes: 90
     env:
@@ -343,10 +349,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Verify immutable SHA
         env:
-          TRAIN_SHA: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          TRAIN_SHA: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
         run: |
           if [ -n "$TRAIN_SHA" ] && [ "$(git rev-parse HEAD)" != "$TRAIN_SHA" ]; then
             echo "checked out SHA != train_sha ($TRAIN_SHA)" >&2
@@ -541,7 +547,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.revision || github.sha }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || inputs.revision || github.sha }}
       - name: Install toolchain
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Preserve admission diagnostics in disposable checkout

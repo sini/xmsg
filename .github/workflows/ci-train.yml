@@ -42,7 +42,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: >-
@@ -54,8 +53,13 @@ concurrency:
 jobs:
   admit:
     # Shadow mode: `on: push` stays dormant until vars.CI_TRAIN_ON_PUSH == 'on'.
-    # Manual `workflow_dispatch` runs an off-peak shadow train or isolated pre-land verdict.
-    if: ${{ github.event_name == 'workflow_dispatch' || vars.CI_TRAIN_ON_PUSH == 'on' }}
+    # Manual `workflow_dispatch` runs an off-peak shadow train (on refs/heads/main)
+    # or an isolated pre-land trust verdict in sini/xmsg.
+    if: >-
+      ${{ github.repository == 'sini/xmsg' &&
+          ((github.event_name == 'push' && vars.CI_TRAIN_ON_PUSH == 'on' && github.ref == 'refs/heads/main') ||
+           (github.event_name == 'workflow_dispatch' &&
+            ((inputs.lane || 'shadow-train') == 'pre-land-trust' || github.ref == 'refs/heads/main'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -79,6 +83,10 @@ jobs:
           target="${INPUT_SHA:-$EVENT_SHA}"
           if [[ ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
             echo "target_sha must be a 40-hex commit SHA, got: $target" >&2
+            exit 1
+          fi
+          if [[ "$INPUT_LANE" != "shadow-train" && "$INPUT_LANE" != "pre-land-trust" ]]; then
+            echo "shadow train only admits shadow-train or pre-land-trust, got: $INPUT_LANE" >&2
             exit 1
           fi
           {
@@ -115,36 +123,39 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       train_sha: ${{ needs.admit.outputs.sha }}
+      lane: ${{ needs.admit.outputs.lane }}
       publish_artifacts: false
       runner_lane: ${{ needs.admit.outputs.runner_lane }}
-    secrets: inherit
 
-  executor-contracts:
+  executor-contracts-linux:
     needs: admit
     uses: ./.github/workflows/executor-contracts.yml
     with:
       train_sha: ${{ needs.admit.outputs.sha }}
       runner_lane: ${{ needs.admit.outputs.runner_lane }}
       runtime_faults_max_parallel: 6
+      include_linux: true
+      include_macos: false
 
   oci:
     needs: admit
     uses: ./.github/workflows/oci.yml
     with:
       train_sha: ${{ needs.admit.outputs.sha }}
+      lane: ${{ needs.admit.outputs.lane }}
       publish_artifacts: false
-    secrets: inherit
 
   docs:
     needs: admit
     uses: ./.github/workflows/docs-pages.yml
     with:
       train_sha: ${{ needs.admit.outputs.sha }}
+      lane: ${{ needs.admit.outputs.lane }}
       publish_artifacts: false
       runner_lane: ${{ needs.admit.outputs.runner_lane }}
 
   linux-promotion-verdict:
-    needs: [admit, ci, executor-contracts, oci, docs]
+    needs: [admit, ci, executor-contracts-linux, oci, docs]
     if: ${{ always() && needs.admit.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -155,8 +166,8 @@ jobs:
           LANE: ${{ needs.admit.outputs.lane }}
           CI_RESULT: ${{ needs.ci.result }}
           CI_SHA: ${{ needs.ci.outputs.verified_sha }}
-          EXEC_RESULT: ${{ needs.executor-contracts.result }}
-          EXEC_SHA: ${{ needs.executor-contracts.outputs.verified_sha }}
+          EXEC_RESULT: ${{ needs.executor-contracts-linux.result }}
+          EXEC_SHA: ${{ needs.executor-contracts-linux.outputs.verified_sha }}
           OCI_RESULT: ${{ needs.oci.result }}
           OCI_SHA: ${{ needs.oci.outputs.verified_sha }}
           OCI_PATH: ${{ needs.oci.outputs.image_store_path }}
@@ -169,7 +180,7 @@ jobs:
           target = os.environ["TARGET_SHA"]
           checks = {
               "ci": (os.environ["CI_RESULT"], os.environ["CI_SHA"]),
-              "executor-contracts": (os.environ["EXEC_RESULT"], os.environ["EXEC_SHA"]),
+              "executor-contracts-linux": (os.environ["EXEC_RESULT"], os.environ["EXEC_SHA"]),
               "oci": (os.environ["OCI_RESULT"], os.environ["OCI_SHA"]),
               "docs": (os.environ["DOCS_RESULT"], os.environ["DOCS_SHA"]),
           }
@@ -205,14 +216,23 @@ jobs:
           path: linux-promotion-verdict-${{ needs.admit.outputs.sha }}.json
           if-no-files-found: warn
 
+  executor-contracts-macos:
+    needs: admit
+    if: ${{ needs.admit.outputs.include_macos == 'true' }}
+    uses: ./.github/workflows/executor-contracts.yml
+    with:
+      train_sha: ${{ needs.admit.outputs.sha }}
+      include_linux: false
+      include_macos: true
+
   macos:
     needs: admit
     if: ${{ needs.admit.outputs.include_macos == 'true' }}
     uses: ./.github/workflows/macos.yml
     with:
       train_sha: ${{ needs.admit.outputs.sha }}
+      lane: ${{ needs.admit.outputs.lane }}
       publish_artifacts: false
-    secrets: inherit
 
   macos-staging:
     needs: admit
@@ -220,9 +240,10 @@ jobs:
     uses: ./.github/workflows/macos-staging.yml
     with:
       train_sha: ${{ needs.admit.outputs.sha }}
+      lane: ${{ needs.admit.outputs.lane }}
 
   all-platform-verdict:
-    needs: [admit, linux-promotion-verdict, macos, macos-staging]
+    needs: [admit, linux-promotion-verdict, executor-contracts-macos, macos, macos-staging]
     if: ${{ always() && needs.admit.result == 'success' && needs.admit.outputs.include_macos == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -232,6 +253,8 @@ jobs:
           TARGET_SHA: ${{ needs.admit.outputs.sha }}
           LANE: ${{ needs.admit.outputs.lane }}
           LINUX_RESULT: ${{ needs.linux-promotion-verdict.result }}
+          EXEC_MACOS_RESULT: ${{ needs.executor-contracts-macos.result }}
+          EXEC_MACOS_SHA: ${{ needs.executor-contracts-macos.outputs.verified_sha }}
           MACOS_RESULT: ${{ needs.macos.result }}
           MACOS_SHA: ${{ needs.macos.outputs.verified_sha }}
           STAGING_RESULT: ${{ needs.macos-staging.result }}
@@ -245,6 +268,7 @@ jobs:
           if os.environ["LINUX_RESULT"] != "success":
               failures.append(f"linux-promotion-verdict: result={os.environ['LINUX_RESULT']}")
           for name, res, sha in [
+              ("executor-contracts-macos", os.environ["EXEC_MACOS_RESULT"], os.environ["EXEC_MACOS_SHA"]),
               ("macos", os.environ["MACOS_RESULT"], os.environ["MACOS_SHA"]),
               ("macos-staging", os.environ["STAGING_RESULT"], os.environ["STAGING_SHA"]),
           ]:
@@ -258,6 +282,7 @@ jobs:
               "lane": os.environ["LANE"],
               "publish_artifacts": False,
               "linux_promotion": os.environ["LINUX_RESULT"],
+              "executor_contracts_macos": {"result": os.environ["EXEC_MACOS_RESULT"], "verified_sha": os.environ["EXEC_MACOS_SHA"]},
               "macos": {"result": os.environ["MACOS_RESULT"], "verified_sha": os.environ["MACOS_SHA"]},
               "macos_staging": {"result": os.environ["STAGING_RESULT"], "verified_sha": os.environ["STAGING_SHA"]},
               "passed": len(failures) == 0,

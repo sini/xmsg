@@ -23,24 +23,36 @@ on:
         required: false
         type: number
         default: 2
+      include_linux:
+        description: "Run Linux contracts + runtime-source-faults"
+        required: false
+        type: boolean
+        default: true
+      include_macos:
+        description: "Run macOS contracts"
+        required: false
+        type: boolean
+        default: true
     outputs:
       verified_sha:
         description: "Verified checked-out commit SHA"
-        value: ${{ jobs.runtime-source-completion.outputs.verified_sha }}
+        value: ${{ jobs.contracts.outputs.verified_sha }}
 concurrency:
   # Pushes share one group per branch so a newer push replaces an older queued run;
-  # a running main run is never cancelled. Manual dispatches and workflow_call keep their own group.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && github.run_id) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # a running main run is never cancelled. Train calls use hard-coded per-platform prefixes.
+  group: ${{ inputs.train_sha != '' && format('executor-contracts-train-{0}-{1}-{2}', github.run_id, inputs.include_linux, inputs.include_macos) || format('{0}-{1}', github.workflow, github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref) }}
+  cancel-in-progress: ${{ inputs.train_sha == '' && github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:
   contracts:
-    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
+    if: ${{ inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
+    outputs:
+      verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ (inputs.train_sha != '' && !inputs.include_macos) && fromJSON('["ubuntu-latest"]') || (inputs.train_sha != '' && !inputs.include_linux) && fromJSON('["macos-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 60 || 20 }}
     env:
@@ -48,20 +60,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
-      - name: Install declared minimum toolchain
-        run: rustup toolchain install 1.88 --profile minimal --component clippy --component rustfmt
-      - name: Standalone contracts, inventory and measured census
-        shell: bash
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
+      - name: Verify immutable SHA
+        id: verify_sha
         env:
-          TRAIN_SHA: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          TRAIN_SHA: ${{ inputs.train_sha || '' }}
         run: |
-          set -euo pipefail
           actual=$(git rev-parse HEAD)
           if [ -n "$TRAIN_SHA" ] && [ "$actual" != "$TRAIN_SHA" ]; then
             echo "checked out SHA ($actual) != train_sha ($TRAIN_SHA)" >&2
             exit 1
           fi
+          echo "verified_sha=$actual" >> "$GITHUB_OUTPUT"
+      - name: Install declared minimum toolchain
+        run: rustup toolchain install 1.88 --profile minimal --component clippy --component rustfmt
+      - name: Standalone contracts, inventory and measured census
+        shell: bash
+        env:
+          TRAIN_SHA: ${{ inputs.train_sha || '' }}
+        run: |
+          set -euo pipefail
           mkdir -p .artifacts/executor
           XMSG_BUILD_REVISION="${TRAIN_SHA:-$GITHUB_SHA}" cargo +1.88 build --locked --no-default-features --features daemon --bin xmsg
           export XMSG_EXECUTOR_FIXTURE_DAEMON="$PWD/target/debug/xmsg"
@@ -97,21 +115,21 @@ jobs:
           path: .artifacts/executor
           if-no-files-found: error
   runtime-source-faults:
-    if: ${{ github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (inputs.train_sha == '' || inputs.include_linux) }}
     strategy:
       fail-fast: false
-      max-parallel: ${{ (github.event_name == 'workflow_call' && inputs.runtime_faults_max_parallel) || 2 }}
+      max-parallel: ${{ (inputs.train_sha != '' && inputs.runtime_faults_max_parallel) || 2 }}
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: 8
-      SOURCE_HEAD: ${{ github.event_name == 'workflow_call' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
+      SOURCE_HEAD: ${{ inputs.train_sha != '' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
       - name: Install declared minimum toolchain
         run: rustup toolchain install 1.88 --profile minimal
       - name: Prefetch public dependencies and run the reviewed fake-only source controller
@@ -194,7 +212,7 @@ jobs:
           if-no-files-found: error
   runtime-source-completion:
     needs: runtime-source-faults
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always()) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (inputs.train_sha == '' || inputs.include_linux) && (always()) }}
     outputs:
       verified_sha: ${{ steps.verify_completion.outputs.verified_sha }}
     runs-on: >-
@@ -203,15 +221,15 @@ jobs:
            (github.event_name == 'pull_request' &&
             github.event.pull_request.head.repo.full_name != '' &&
             github.event.pull_request.head.repo.full_name == github.repository) ||
-           github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || github.event_name == 'schedule') &&
-          ((github.event_name == 'workflow_call' && inputs.runner_lane == 'deploy-reserved' && vars.RESERVED_DEPLOY_RUNNER == 'on' && fromJSON('["self-hosted","Linux","X64","nix","deploy-reserved"]')) ||
-           (vars.CI_POOL_LABELLED == 'on' && !(github.event_name == 'workflow_call' && inputs.runner_lane == 'deploy-reserved') && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]')) ||
+           github.event_name == 'workflow_dispatch' || inputs.train_sha != '' || github.event_name == 'schedule') &&
+          ((inputs.train_sha != '' && inputs.runner_lane == 'deploy-reserved' && vars.RESERVED_DEPLOY_RUNNER == 'on' && fromJSON('["self-hosted","Linux","X64","nix","deploy-reserved"]')) ||
+           (vars.CI_POOL_LABELLED == 'on' && !(inputs.train_sha != '' && inputs.runner_lane == 'deploy-reserved') && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]')) ||
            fromJSON('["self-hosted","Linux","X64","nix"]')) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -222,7 +240,7 @@ jobs:
         id: verify_completion
         env:
           SOURCE_RESULT: ${{ needs.runtime-source-faults.result }}
-          SOURCE_HEAD: ${{ github.event_name == 'workflow_call' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
+          SOURCE_HEAD: ${{ inputs.train_sha != '' && inputs.train_sha || github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           test "$SOURCE_RESULT" = success

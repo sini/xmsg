@@ -20,6 +20,11 @@ on:
         description: "Immutable 40-hex commit SHA frozen by the train"
         required: true
         type: string
+      lane:
+        description: "Train lane (shadow-train, pre-land-trust, promote-train)"
+        required: false
+        type: string
+        default: "shadow-train"
       publish_artifacts:
         description: "Whether to publish Attic cache (false in shadow & pre-land)"
         required: false
@@ -35,12 +40,13 @@ on:
         description: "Verified checked-out commit SHA"
         value: ${{ jobs.fmt.outputs.verified_sha }}
 
-# Cancel superseded PR runs; non-PR runs use run_id so main pushes and workflow_call never cancel or queue.
+# Cancel superseded PR runs; non-PR runs use run_id so main pushes and train calls never cancel or queue.
+# Use a hard-coded ci-train prefix when called via workflow_call because github.workflow names the caller.
 concurrency:
   # Pushes share one group per branch so a newer push replaces an older queued run;
-  # a running main run is never cancelled. Manual dispatches and workflow_call keep their own group.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || ((github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && github.run_id) || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # a running main run is never cancelled. Manual dispatches and train calls keep their own group.
+  group: ${{ inputs.train_sha != '' && format('ci-train-{0}', github.run_id) || format('{0}-{1}', github.workflow, github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref) }}
+  cancel-in-progress: ${{ inputs.train_sha == '' && github.event_name == 'pull_request' }}
 
 env:
   FAST_CHECKS: >-
@@ -85,7 +91,7 @@ env:
 # evaluator divergence is not what its CI tests.
 jobs:
   pairing-acceptance:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -93,7 +99,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Install Rust toolchain and fetch locked dependencies
         run: |
           rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
@@ -106,7 +112,7 @@ jobs:
         run: python3 scripts/pairing-two-daemon-acceptance.py target/debug/xmsg
 
   pairing-mutants:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
@@ -118,7 +124,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Install Rust toolchain, fetch locked dependencies, and pre-build test binaries
         run: |
           rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
@@ -137,7 +143,7 @@ jobs:
           if-no-files-found: error
 
   pairing-mutants-completion:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
     needs: [pairing-mutants]
     runs-on: &linux-runner >-
       ${{ vars.LINUX_RUNNER == '' && github.repository != '' &&
@@ -145,15 +151,15 @@ jobs:
            (github.event_name == 'pull_request' &&
             github.event.pull_request.head.repo.full_name != '' &&
             github.event.pull_request.head.repo.full_name == github.repository) ||
-           github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' || github.event_name == 'schedule') &&
-          ((github.event_name == 'workflow_call' && inputs.runner_lane == 'deploy-reserved' && vars.RESERVED_DEPLOY_RUNNER == 'on' && fromJSON('["self-hosted","Linux","X64","nix","deploy-reserved"]')) ||
-           (vars.CI_POOL_LABELLED == 'on' && !(github.event_name == 'workflow_call' && inputs.runner_lane == 'deploy-reserved') && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]')) ||
+           github.event_name == 'workflow_dispatch' || inputs.train_sha != '' || github.event_name == 'schedule') &&
+          ((inputs.train_sha != '' && inputs.runner_lane == 'deploy-reserved' && vars.RESERVED_DEPLOY_RUNNER == 'on' && fromJSON('["self-hosted","Linux","X64","nix","deploy-reserved"]')) ||
+           (vars.CI_POOL_LABELLED == 'on' && !(inputs.train_sha != '' && inputs.runner_lane == 'deploy-reserved') && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]')) ||
            fromJSON('["self-hosted","Linux","X64","nix"]')) || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - name: Require successful pairing mutant shards
@@ -172,7 +178,7 @@ jobs:
             pairing-mutants-results/pairing-mutants-*/pairing-mutants-completion.json
 
   mission-control-command-mutants:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     env:
@@ -180,7 +186,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Install pinned Cargo and fetch dependencies
         run: |
           msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
@@ -193,7 +199,7 @@ jobs:
         run: python3 scripts/mission-control-recovery-mutants.py
 
   mission-control-state-mutants:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -205,7 +211,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Install pinned Cargo and fetch dependencies
         run: |
           rustup toolchain install 1.95.0 --profile minimal
@@ -215,7 +221,7 @@ jobs:
         run: python3 scripts/mission-control-state-mutants.py --shard "${{ matrix.shard }}/4"
 
   tailnet-discovery-mutants:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     strategy:
@@ -227,7 +233,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Install Rust toolchain and fetch dependencies
         run: |
           rustup toolchain install 1.95.0 --profile minimal
@@ -245,14 +251,14 @@ jobs:
           overwrite: true
 
   tailnet-discovery-mutants-completion:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe && github.event_name != 'schedule') }}
     needs: [tailnet-discovery-mutants]
     runs-on: *linux-runner
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - name: Require successful tailnet mutant shards
@@ -277,7 +283,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - name: Guard Mission Control command fixtures and private native review
@@ -291,7 +297,7 @@ jobs:
           '
 
   deps:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     runs-on: *linux-runner
     defaults:
       run:
@@ -299,7 +305,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -348,7 +354,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
+        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -372,7 +378,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   package:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
     runs-on: *linux-runner
     timeout-minutes: 180
@@ -382,7 +388,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -401,7 +407,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
+        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -425,7 +431,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
     runs-on: *linux-runner
     timeout-minutes: 180
@@ -435,7 +441,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -455,7 +461,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
+        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -479,7 +485,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   tests:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
     runs-on: *linux-runner
     timeout-minutes: 90
@@ -489,7 +495,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -509,7 +515,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
+        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -533,7 +539,7 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client-compat:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     needs: [deps]
     runs-on: *linux-runner
     timeout-minutes: 180
@@ -547,7 +553,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
         with:
@@ -568,7 +574,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.publish_artifacts)
+        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -592,13 +598,13 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   shared-client-compat-completion:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (always() && !inputs.client_build_probe) }}
     needs: [shared-client-compat]
     runs-on: *linux-runner
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - name: Require successful shard jobs
@@ -616,19 +622,19 @@ jobs:
             compat-results/shared-client-compat-1/completion.json
 
   fmt:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe) }}
     outputs:
       verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
     runs-on: *linux-runner
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
           persist-credentials: false
       - name: Verify immutable SHA
         id: verify_sha
         env:
-          TRAIN_SHA: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          TRAIN_SHA: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
         run: |
           actual=$(git rev-parse HEAD)
           if [ -n "$TRAIN_SHA" ] && [ "$actual" != "$TRAIN_SHA" ]; then
@@ -643,7 +649,7 @@ jobs:
         run: nix shell --inputs-from ./ci nixpkgs#python3 -c python3 scripts/check-mutant-anchors.py
 
   client-build-probe:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name == 'workflow_dispatch' && inputs.client_build_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name == 'workflow_dispatch' && inputs.client_build_probe) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -652,7 +658,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Install toolchain
         run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
       - name: Prepare both dependency graphs in the normal Cargo target
@@ -691,7 +697,7 @@ jobs:
           PY
 
   e2e-mutants:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.client_build_probe && github.event_name != 'schedule') }}
     needs: [deps]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -703,7 +709,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_call' && inputs.train_sha || '' }}
+          ref: ${{ inputs.train_sha != '' && inputs.train_sha || '' }}
       - name: Fetch locked crates and pre-build test binary
         run: |
           rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
