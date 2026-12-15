@@ -353,12 +353,12 @@
   "platforms": {
     "linux": {
       "failed": 0,
-      "ignored": 14,
+      "ignored": 16,
       "summaries": 135
     },
     "darwin": {
       "failed": 0,
-      "ignored": 14,
+      "ignored": 16,
       "summaries": 135
     }
   }
