@@ -44,9 +44,12 @@ struct NodeDir {
 
 impl NodeDir {
     fn new(prefix: &str) -> Self {
+        // Use the process temp dir ($TMPDIR, `/build` inside Nix sandboxes) rather than
+        // hardcoding `/tmp`: on overlay-rooted sandboxes, `/tmp` is overlayfs where `stat()` and
+        // `fdinfo` disagree on `st_dev`, and the pinned `912ca97a` binary matches `(maj, min, ino)`.
         let tmp = tempfile::Builder::new()
             .prefix(prefix)
-            .tempdir_in("/tmp")
+            .tempdir_in(std::env::temp_dir())
             .unwrap();
         let root = tmp.path().to_path_buf();
         let run = root.join("run");
