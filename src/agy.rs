@@ -1941,11 +1941,11 @@ async fn deliver_prepared_agy_queue(
     };
 
     for msg in pending_msgs {
-        let now = crate::storage::now_epoch_secs();
+        let claim_ts = crate::storage::now_epoch_secs();
         let claimed = match db.lock() {
             Ok(db_lock) => (|| -> rusqlite::Result<bool> {
                 let tx = db_lock.unchecked_transaction()?;
-                let ok = crate::storage::claim_agy_message_attempt(&tx, &msg.id, now)?;
+                let ok = crate::storage::claim_agy_message_attempt(&tx, &msg.id, claim_ts)?;
                 tx.commit()?;
                 Ok(ok)
             })(),
@@ -1977,42 +1977,41 @@ async fn deliver_prepared_agy_queue(
         )
         .await
         {
-            Ok(()) => {
-                let now = crate::storage::now_epoch_secs();
-                match db.lock() {
-                    Ok(db_lock) => {
-                        let res = (|| -> rusqlite::Result<()> {
-                            let tx = db_lock.unchecked_transaction()?;
-                            crate::storage::mark_agy_message_delivered(&tx, &msg.id, now)?;
-                            crate::storage::update_message_outcome(&tx, &msg.id, "delivered")?;
-                            tx.commit()
-                        })();
-                        if let Err(e) = res {
-                            tracing::error!(
-                                "failed to record delivery for queued agy message {}: {e}",
-                                msg.id
-                            );
-                        }
-                    }
-                    Err(e) => {
+            Ok(()) => match db.lock() {
+                Ok(db_lock) => {
+                    let res = (|| -> rusqlite::Result<()> {
+                        let tx = db_lock.unchecked_transaction()?;
+                        crate::storage::confirm_agy_message_delivered(&tx, &msg.id, claim_ts)?;
+                        tx.commit()
+                    })();
+                    if let Err(e) = res {
                         tracing::error!(
-                            "db lock poisoned recording delivery for queued agy message {}: {e}",
+                            "failed to confirm delivery for queued agy message {}: {e}",
                             msg.id
                         );
                     }
                 }
-            }
+                Err(e) => {
+                    tracing::error!(
+                        "db lock poisoned confirming delivery for queued agy message {}: {e}",
+                        msg.id
+                    );
+                }
+            },
             Err(e) if !spawned.load(std::sync::atomic::Ordering::SeqCst) => {
                 tracing::warn!(
-                    "queued agy message {} failed before spawn ({e}); releasing claim for retry",
+                    "queued agy message {} failed before spawn ({e}); restoring queued state",
                     msg.id
                 );
                 if let Ok(db_lock) = db.lock() {
-                    if let Err(rel_err) =
-                        crate::storage::release_agy_message_claim(&db_lock, &msg.id)
-                    {
+                    let res = (|| -> rusqlite::Result<()> {
+                        let tx = db_lock.unchecked_transaction()?;
+                        crate::storage::release_agy_message_claim(&tx, &msg.id, claim_ts)?;
+                        tx.commit()
+                    })();
+                    if let Err(rel_err) = res {
                         tracing::error!(
-                            "failed to release claim for queued agy message {}: {rel_err}",
+                            "failed to restore queued state for agy message {}: {rel_err}",
                             msg.id
                         );
                     }
@@ -2020,25 +2019,10 @@ async fn deliver_prepared_agy_queue(
                 break;
             }
             Err(e) => {
-                let now = crate::storage::now_epoch_secs();
                 tracing::warn!(
-                    "queued agy message {} failed or timed out after spawn ({e}); marking delivery_unknown without resend",
+                    "queued agy message {} failed or timed out after spawn ({e}); keeping retired as delivery_unknown",
                     msg.id
                 );
-                if let Ok(db_lock) = db.lock() {
-                    let res = (|| -> rusqlite::Result<()> {
-                        let tx = db_lock.unchecked_transaction()?;
-                        crate::storage::mark_agy_message_delivered(&tx, &msg.id, now)?;
-                        crate::storage::update_message_outcome(&tx, &msg.id, "delivery_unknown")?;
-                        tx.commit()
-                    })();
-                    if let Err(db_err) = res {
-                        tracing::error!(
-                            "failed to mark delivery_unknown for queued agy message {}: {db_err}",
-                            msg.id
-                        );
-                    }
-                }
                 break;
             }
         }
