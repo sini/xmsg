@@ -155,9 +155,11 @@ impl Daemon {
             ]);
         }
         cmd.args(&self.extra_args);
+        let stderr_path = self.dir.tmp.path().join("daemon.stderr.log");
+        let stderr_file = fs::File::create(&stderr_path).expect("create daemon stderr log");
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::from(stderr_file));
         let child = cmd.spawn().expect("spawn xmsg serve");
         self.child = Some(child);
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -168,10 +170,7 @@ impl Daemon {
             assert!(Instant::now() < deadline, "daemon sockets did not appear");
             if let Some(ref mut c) = self.child {
                 if let Ok(Some(st)) = c.try_wait() {
-                    let mut err = String::new();
-                    if let Some(mut s) = c.stderr.take() {
-                        let _ = std::io::Read::read_to_string(&mut s, &mut err);
-                    }
+                    let err = fs::read_to_string(&stderr_path).unwrap_or_default();
                     panic!("daemon exited early ({st}): {err}");
                 }
             }
@@ -2096,7 +2095,23 @@ fn compat_912ca97a_oracles() {
             .env("ANTIGRAVITY_CSRF_TOKEN", "csrf-old-agy")
             .output()
             .unwrap();
-        assert!(reg_agy_old.status.success(), "O5h register agy failed");
+        assert!(
+            reg_agy_old.status.success(),
+            "O5h register agy failed: status={:?} stdout={} stderr={} d_old_stderr_tail={}",
+            reg_agy_old.status,
+            String::from_utf8_lossy(&reg_agy_old.stdout),
+            String::from_utf8_lossy(&reg_agy_old.stderr),
+            fs::read_to_string(d_old.dir.tmp.path().join("daemon.stderr.log"))
+                .unwrap_or_default()
+                .lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ")
+        );
 
         let ok_before_agy = ok_count.load(Ordering::Relaxed);
         let agy_mcp_script = format!(
