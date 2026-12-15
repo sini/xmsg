@@ -1115,6 +1115,56 @@ pub enum BriefDelivery {
     BriefDeliveryFailed,
 }
 
+const BRIEF_DELIVERY_CODE_MAX_BYTES: usize = 64;
+const BRIEF_DELIVERY_DETAIL_MAX_BYTES: usize = 256;
+
+/// Bounded, sanitized refusal or failure reason for [`BriefDelivery::BriefDeliveryFailed`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BriefDeliveryFailure {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl BriefDeliveryFailure {
+    pub fn sanitized(raw_code: &str, raw_detail: Option<&str>) -> Self {
+        let mut code: String = raw_code
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(BRIEF_DELIVERY_CODE_MAX_BYTES)
+            .collect();
+        if code.is_empty() {
+            code.push_str("error");
+        }
+        let detail = raw_detail.and_then(|raw| {
+            let mut cleaned = String::with_capacity(raw.len().min(BRIEF_DELIVERY_DETAIL_MAX_BYTES));
+            let mut pending_space = false;
+            for ch in raw.chars() {
+                if ch.is_control() || ch.is_whitespace() {
+                    if !cleaned.is_empty() {
+                        pending_space = true;
+                    }
+                    continue;
+                }
+                if pending_space {
+                    if cleaned.len() + 1 > BRIEF_DELIVERY_DETAIL_MAX_BYTES {
+                        break;
+                    }
+                    cleaned.push(' ');
+                    pending_space = false;
+                }
+                if cleaned.len() + ch.len_utf8() > BRIEF_DELIVERY_DETAIL_MAX_BYTES {
+                    break;
+                }
+                cleaned.push(ch);
+            }
+            (!cleaned.is_empty()).then_some(cleaned)
+        });
+        Self { code, detail }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StatusReport {
@@ -1131,6 +1181,9 @@ pub struct StatusReport {
     pub ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief_delivery: Option<BriefDelivery>,
+    /// Why `brief_delivery` failed when materialization or submission failed; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_delivery_failure: Option<BriefDeliveryFailure>,
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
