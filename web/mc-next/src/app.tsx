@@ -1468,7 +1468,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
               </span>}
           {mine?.error && mine.page ? <span> Earlier transcript could not be loaded.</span> : null}
           {mine?.page?.earlier_window_omitted ? <span> Earlier transcript omitted.</span> : null}
-          {mine?.page && !mine.page.newest_first ? <span> This node pages oldest-first. Opening at the newest transcript entry needs an updated node.</span> : null}
+          {mine?.page && !mine.page.newest_first ? <span> This node pages oldest-first until updated.</span> : null}
         </div>
       ) : null}
     {earlierControl}

@@ -2047,10 +2047,9 @@ def cell_transcript_tail_legacy(run):
     context, page = open_lead(run)
     try:
         click_session_option(page, page.locator("[data-source-tab='transcript']"))
-        expect(page.locator("[data-transcript-pane]")).to_contain_text("This node pages oldest-first.")
+        expect(page.locator("[data-transcript-pane]")).to_contain_text("This node pages oldest-first until updated.")
         expect(page.get_by_role("button", name="Load more")).to_be_visible()
         expect(page.get_by_role("button", name="Load earlier")).to_have_count(0)
-        expect(page.get_by_text("Opening at the newest transcript entry needs an updated node.", exact=False)).to_be_visible()
         pane = page.locator("[data-stream]")
         pane.evaluate("el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); }")
         pane.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
@@ -4775,7 +4774,7 @@ MUTANTS = [
     ('live-history-uses-tail-offset', 'transcript-live-history', 'app.tsx', 'offset: live.rows[0].offset', 'offset: live.checkpoint.offset'),
     ('tail-drop-scroll-anchor', 'transcript-tail-anchor', 'app.tsx',
      'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(this.props.items.length > previous.items.length ? null : anchor);'),
-    ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> This node pages oldest-first. Opening at the newest transcript entry needs an updated node.</span>', 'null'),
+    ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> This node pages oldest-first until updated.</span>', 'null'),
     ("live-only-revoke", "transcript-live-revoked", "client.ts",
      'if (msg.code === "lease_expired") ws.close(4401, "lease_expired");\n          else this.loseAuthority(msg.code);',
      'if (msg.code === "lease_expired") ws.close(4401, "lease_expired");\n          else ws.close(1000, "transcript revoked");'),
