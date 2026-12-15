@@ -76,16 +76,34 @@
               "$XMSG_EXECUTOR_FIXTURE_DAEMON" --version
               "$XMSG_EXECUTOR_FIXTURE_PYTHON" --version
               run_captured() {
+                local append=false
+                if [[ "$1" == "--append" ]]; then
+                  append=true
+                  shift
+                fi
                 local capture_base="$1"
                 shift
                 local capture_status=0
-                "$@" > "$capture_base.log" 2> "$capture_base.stderr.log" || capture_status=$?
-                cat "$capture_base.log"
-                cat "$capture_base.stderr.log" >&2
+                local tmp_out tmp_err
+                tmp_out=$(mktemp)
+                tmp_err=$(mktemp)
+                "$@" > "$tmp_out" 2> "$tmp_err" || capture_status=$?
+                cat "$tmp_out"
+                cat "$tmp_err" >&2
+                if $append; then
+                  cat "$tmp_out" >> "$capture_base.log"
+                  cat "$tmp_err" >> "$capture_base.stderr.log"
+                else
+                  mv "$tmp_out" "$capture_base.log"
+                  mv "$tmp_err" "$capture_base.stderr.log"
+                fi
+                rm -f "$tmp_out" "$tmp_err"
                 return "$capture_status"
               }
+              if [ "$(ulimit -n)" -lt 4096 ] 2>/dev/null; then ulimit -n 4096 2>/dev/null || true; fi
               run_captured executor-list cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked -- --list
-              run_captured executor-tests cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked -- --test-threads=1
+              run_captured executor-tests cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked --lib --bins --test contracts --test control_unavailable --test demo_program --doc
+              run_captured --append executor-tests cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked --test multiplexer -- --test-threads=4
               python3 extensions/executor/scripts/census.py --self-test
               python3 extensions/executor/scripts/census.py \
                 --inventory extensions/executor/fixtures/test-inventory.json \

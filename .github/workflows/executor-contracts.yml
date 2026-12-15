@@ -91,16 +91,34 @@ jobs:
           "$XMSG_EXECUTOR_FIXTURE_PYTHON" --version
           manifest=extensions/executor/Cargo.toml
           run_captured() {
+            local append=false
+            if [[ "$1" == "--append" ]]; then
+              append=true
+              shift
+            fi
             local capture_base="$1"
             shift
             local capture_status=0
-            "$@" > "$capture_base.log" 2> "$capture_base.stderr.log" || capture_status=$?
-            cat "$capture_base.log"
-            cat "$capture_base.stderr.log" >&2
+            local tmp_out tmp_err
+            tmp_out=$(mktemp)
+            tmp_err=$(mktemp)
+            "$@" > "$tmp_out" 2> "$tmp_err" || capture_status=$?
+            cat "$tmp_out"
+            cat "$tmp_err" >&2
+            if $append; then
+              cat "$tmp_out" >> "$capture_base.log"
+              cat "$tmp_err" >> "$capture_base.stderr.log"
+            else
+              mv "$tmp_out" "$capture_base.log"
+              mv "$tmp_err" "$capture_base.stderr.log"
+            fi
+            rm -f "$tmp_out" "$tmp_err"
             return "$capture_status"
           }
+          if [ "$(ulimit -n)" -lt 4096 ] 2>/dev/null; then ulimit -n 4096 2>/dev/null || true; fi
           run_captured .artifacts/executor/list cargo +1.88 test --manifest-path "$manifest" --locked -- --list
-          run_captured .artifacts/executor/tests cargo +1.88 test --manifest-path "$manifest" --locked -- --test-threads=1
+          run_captured .artifacts/executor/tests cargo +1.88 test --manifest-path "$manifest" --locked --lib --bins --test contracts --test control_unavailable --test demo_program --doc
+          run_captured --append .artifacts/executor/tests cargo +1.88 test --manifest-path "$manifest" --locked --test multiplexer -- --test-threads=4
           platform=linux
           if [[ "$RUNNER_OS" == macOS ]]; then platform=darwin; fi
           python3 extensions/executor/scripts/control_faults.py --validate-manifests
