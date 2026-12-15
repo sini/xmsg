@@ -6,7 +6,10 @@ use crate::{
     control::ErrorCode,
     execution::ExecutionIdentity,
     journal::Journal,
-    protocol::{BriefDelivery, Harness, MultiplexerKind, OnboardingScreen, TerminalAttach},
+    protocol::{
+        BriefDelivery, BriefDeliveryFailure, Harness, MultiplexerKind, OnboardingScreen,
+        TerminalAttach,
+    },
     runtime_config::{MultiplexerConfig, PinnedExecutable, ProgramConfig, RuntimeConfig},
     runtime_process::{retry_metadata, unix_now},
     supervisor::{
@@ -686,6 +689,7 @@ struct TerminalBus {
     initial: Option<InitialBrief>,
     starter_harness: Option<Harness>,
     delivery: Option<BriefDelivery>,
+    delivery_failure: Option<BriefDeliveryFailure>,
     recorded_delivery: Option<BriefDelivery>,
     delivery_deadline: Option<Instant>,
     brief_backoff: crate::content::RetryBackoff,
@@ -715,6 +719,7 @@ impl TerminalBus {
             brief,
             delivery: initial.as_ref().map(|_| BriefDelivery::Pending),
             starter_harness,
+            delivery_failure: None,
             initial,
             recorded_delivery: None,
             delivery_deadline: None,
@@ -751,6 +756,10 @@ impl TerminalBus {
             if now >= *deadline {
                 self.brief = None;
                 self.delivery = Some(BriefDelivery::BriefDeliveryFailed);
+                self.delivery_failure = Some(BriefDeliveryFailure::sanitized(
+                    "deadline",
+                    Some("brief delivery deadline expired"),
+                ));
                 self.record_delivery(journal, identity, busy)?;
             }
         }
@@ -821,11 +830,12 @@ impl TerminalBus {
         else {
             return Ok(true);
         };
+        let delivery_failure = self.delivery_failure.as_ref();
         if busy
             .later(retry_metadata(
                 journal,
                 Instant::now() + JOURNAL_ROUND,
-                |journal| journal.set_terminal_brief_delivery(identity, delivery),
+                |journal| journal.set_terminal_brief_delivery(identity, delivery, delivery_failure),
             ))?
             .is_none()
         {
@@ -843,7 +853,7 @@ impl TerminalBus {
         directory: &Path,
     ) {
         use sha2::{Digest, Sha256};
-        use xmsg::client::ClientError;
+        use xmsg::client::{ClientError, ExecutorBriefOutcome};
         let (Some(initial), Some(brief)) = (&self.initial, &self.brief) else {
             return;
         };
@@ -863,14 +873,20 @@ impl TerminalBus {
         if remaining.is_zero() {
             self.brief = None;
             self.delivery = Some(BriefDelivery::BriefDeliveryFailed);
+            self.delivery_failure = Some(BriefDeliveryFailure::sanitized(
+                "deadline",
+                Some("brief delivery deadline expired"),
+            ));
             return;
         }
         let mut options = self.options.clone();
         options.operation_timeout = options.operation_timeout.min(remaining);
         let response = self
             .runtime
-            .block_on(xmsg::client::materialize_executor_brief(&options, &request));
-        let delivery = match response {
+            .block_on(xmsg::client::materialize_executor_brief_detailed(
+                &options, &request,
+            ));
+        let (delivery, failure) = match response {
             Err(ClientError::Io(_) | ClientError::Timeout | ClientError::Disconnected) => {
                 let next = Instant::now() + self.brief_backoff.next_delay();
                 self.next_check = self
@@ -878,7 +894,7 @@ impl TerminalBus {
                     .map_or(next, |deadline| next.min(deadline));
                 return;
             }
-            Ok(Some(receipt))
+            Ok(ExecutorBriefOutcome::Brief(Some(receipt)))
                 if receipt.message_id == initial.message_id
                     && receipt.parent == initial.parent
                     && receipt.submit =>
@@ -898,22 +914,43 @@ impl TerminalBus {
                     )
                     .is_ok()
                 {
-                    BriefDelivery::Submitted
+                    (BriefDelivery::Submitted, None)
                 } else {
-                    BriefDelivery::BriefDeliveryUnknown
+                    (BriefDelivery::BriefDeliveryUnknown, None)
                 }
             }
-            Ok(Some(receipt))
+            Ok(ExecutorBriefOutcome::Brief(Some(receipt)))
                 if receipt.message_id == initial.message_id
                     && receipt.parent == initial.parent
                     && !receipt.submit =>
             {
-                BriefDelivery::BriefDeliveryUnknown
+                (BriefDelivery::BriefDeliveryUnknown, None)
             }
-            _ => BriefDelivery::BriefDeliveryFailed,
+            Ok(ExecutorBriefOutcome::Brief(_)) => (
+                BriefDelivery::BriefDeliveryFailed,
+                Some(BriefDeliveryFailure::sanitized(
+                    "protocol",
+                    Some("unexpected executor brief receipt"),
+                )),
+            ),
+            Ok(ExecutorBriefOutcome::Refused(refusal)) => (
+                BriefDelivery::BriefDeliveryFailed,
+                Some(BriefDeliveryFailure::sanitized(
+                    &refusal.code,
+                    refusal.detail.as_deref(),
+                )),
+            ),
+            Err(err) => (
+                BriefDelivery::BriefDeliveryFailed,
+                Some(BriefDeliveryFailure::sanitized(
+                    "protocol",
+                    Some(&err.to_string()),
+                )),
+            ),
         };
         self.brief = None;
         self.delivery = Some(delivery);
+        self.delivery_failure = failure;
     }
 }
 

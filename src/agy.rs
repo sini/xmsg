@@ -2812,6 +2812,58 @@ pub async fn bind_register_listener(
     crate::agent::bind_private_socket(sock_path)
 }
 
+const EXECUTOR_BRIEF_REFUSAL_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+struct ExecutorBriefRefusalLogLimiter {
+    interval: Duration,
+    last_logged_at: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl ExecutorBriefRefusalLogLimiter {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_logged_at: None,
+            suppressed: 0,
+        }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> Option<u64> {
+        match self.last_logged_at {
+            Some(last) if now.saturating_duration_since(last) < self.interval => {
+                self.suppressed = self.suppressed.saturating_add(1);
+                None
+            }
+            _ => {
+                self.last_logged_at = Some(now);
+                Some(std::mem::take(&mut self.suppressed))
+            }
+        }
+    }
+}
+
+fn log_executor_brief_refusal(
+    limiter: &std::sync::Mutex<ExecutorBriefRefusalLogLimiter>,
+    now: std::time::Instant,
+    peer: &crate::process::PeerCred,
+    error: &AppError,
+) {
+    let Ok(mut guard) = limiter.lock() else {
+        return;
+    };
+    if let Some(suppressed) = guard.allow(now) {
+        tracing::info!(
+            error = error.code().1,
+            detail = %error.detail(),
+            uid = peer.uid,
+            pid = ?peer.pid,
+            suppressed,
+            "register.sock refused executor_initial_brief"
+        );
+    }
+}
+
 /// Runs the registration Unix domain socket server multiplexing agy and pi harnesses.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_register_server(
@@ -2864,6 +2916,9 @@ pub async fn run_register_server_with_listener_and_timeout(
         Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
     let (arm_tx, arm_rx) = tokio::sync::mpsc::unbounded_channel::<(String, Option<String>)>();
+    let refusal_log_limiter = Arc::new(std::sync::Mutex::new(ExecutorBriefRefusalLogLimiter::new(
+        EXECUTOR_BRIEF_REFUSAL_LOG_INTERVAL,
+    )));
     let watcher_config = config.clone();
     let watcher_store = store.clone();
     let watcher_db = db.clone();
@@ -2906,6 +2961,7 @@ pub async fn run_register_server_with_listener_and_timeout(
         let stand_down_counts_clone = stand_down_counts.clone();
         let stand_down_deadlines_clone = stand_down_deadlines.clone();
         let arm_tx_clone = arm_tx.clone();
+        let refusal_log_limiter_clone = refusal_log_limiter.clone();
 
         tokio::spawn(async move {
             use tokio::io::{AsyncWriteExt, BufReader};
@@ -2986,7 +3042,15 @@ pub async fn run_register_server_with_listener_and_timeout(
                             }))
                         }
                         .await
-                        .unwrap_or_else(|error| error.frame());
+                        .unwrap_or_else(|error| {
+                            log_executor_brief_refusal(
+                                &refusal_log_limiter_clone,
+                                std::time::Instant::now(),
+                                &peer,
+                                &error,
+                            );
+                            error.frame()
+                        });
                         let _ = writer.write_all(format!("{response}\n").as_bytes()).await;
                     }
                     Ok(ref v)
@@ -3850,6 +3914,64 @@ mod tests {
             matches!(err, AppError::Gone { .. }),
             "with no pin the request is refused for the missing lock, not for configuration: {err:?}"
         );
+    }
+
+    #[test]
+    fn executor_brief_refusal_log_emits_info_once_within_window() {
+        #[derive(Clone, Default)]
+        struct BufWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .finish();
+        let limiter = std::sync::Mutex::new(super::ExecutorBriefRefusalLogLimiter::new(
+            super::EXECUTOR_BRIEF_REFUSAL_LOG_INTERVAL,
+        ));
+        let peer = crate::process::PeerCred::unpinned(1000, 4242);
+        let err = AppError::Denied("no trusted team executor executable configured".into());
+        let t0 = std::time::Instant::now();
+
+        tracing::subscriber::with_default(subscriber, || {
+            super::log_executor_brief_refusal(&limiter, t0, &peer, &err);
+            super::log_executor_brief_refusal(&limiter, t0 + Duration::from_secs(10), &peer, &err);
+            super::log_executor_brief_refusal(&limiter, t0 + Duration::from_secs(59), &peer, &err);
+            super::log_executor_brief_refusal(&limiter, t0 + Duration::from_secs(60), &peer, &err);
+        });
+
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "expected 1 initial + 1 post-window log: {logged}"
+        );
+        assert!(lines[0].contains("INFO"), "{}", lines[0]);
+        assert!(lines[0].contains("denied"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("no trusted team executor executable configured"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("suppressed=0"), "{}", lines[0]);
+        assert!(lines[1].contains("suppressed=2"), "{}", lines[1]);
     }
 }
 

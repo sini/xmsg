@@ -233,43 +233,85 @@ impl Connection {
         request: &impl Serialize,
         recover_eof: bool,
     ) -> Result<Value, ClientError> {
-        let mut bytes = serde_json::to_vec(request).map_err(|_| ClientError::Protocol)?;
+        self.exchange_with_eof_detailed(request, recover_eof)
+            .await
+            .map_err(|(err, _)| err)
+    }
+
+    async fn exchange_with_eof_detailed(
+        &mut self,
+        request: &impl Serialize,
+        recover_eof: bool,
+    ) -> Result<Value, (ClientError, Option<String>)> {
+        let mut bytes = serde_json::to_vec(request).map_err(|_| (ClientError::Protocol, None))?;
         bytes.push(b'\n');
         if bytes.len() > self.max_frame_bytes {
-            return Err(ClientError::Protocol);
+            return Err((ClientError::Protocol, None));
         }
-        self.stream.get_mut().write_all(&bytes).await?;
-        self.stream.get_mut().flush().await?;
+        self.stream
+            .get_mut()
+            .write_all(&bytes)
+            .await
+            .map_err(|e| (ClientError::Io(e), None))?;
+        self.stream
+            .get_mut()
+            .flush()
+            .await
+            .map_err(|e| (ClientError::Io(e), None))?;
         let mut response = Vec::new();
         (&mut self.stream)
             .take(self.max_frame_bytes as u64 + 1)
             .read_until(b'\n', &mut response)
-            .await?;
+            .await
+            .map_err(|e| (ClientError::Io(e), None))?;
         if response.len() > self.max_frame_bytes {
-            return Err(ClientError::Protocol);
+            return Err((ClientError::Protocol, None));
         }
         if !response.ends_with(b"\n") {
-            return Err(if recover_eof {
-                ClientError::Disconnected
-            } else {
-                ClientError::Protocol
-            });
+            return Err((
+                if recover_eof {
+                    ClientError::Disconnected
+                } else {
+                    ClientError::Protocol
+                },
+                None,
+            ));
         }
-        let value: Value = serde_json::from_slice(&response).map_err(|_| ClientError::Protocol)?;
+        let value: Value =
+            serde_json::from_slice(&response).map_err(|_| (ClientError::Protocol, None))?;
         if value.get("status").and_then(Value::as_str) == Some("error") {
             let code = value
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("error");
             if code.len() > 64 || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                return Err(ClientError::Protocol);
+                return Err((ClientError::Protocol, None));
             }
-            return Err(ClientError::Refused {
-                code: code.to_owned(),
-            });
+            let detail = value
+                .get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            return Err((
+                ClientError::Refused {
+                    code: code.to_owned(),
+                },
+                detail,
+            ));
         }
         Ok(value)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutorBriefRefusal {
+    pub code: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExecutorBriefOutcome {
+    Brief(Option<ExecutorBrief>),
+    Refused(ExecutorBriefRefusal),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -297,24 +339,46 @@ pub async fn materialize_executor_brief(
     options: &ClientOptions,
     request: &ExecutorBriefRequest,
 ) -> Result<Option<ExecutorBrief>, ClientError> {
+    match materialize_executor_brief_detailed(options, request).await? {
+        ExecutorBriefOutcome::Brief(brief) => Ok(brief),
+        ExecutorBriefOutcome::Refused(refusal) => Err(ClientError::Refused { code: refusal.code }),
+    }
+}
+
+pub async fn materialize_executor_brief_detailed(
+    options: &ClientOptions,
+    request: &ExecutorBriefRequest,
+) -> Result<ExecutorBriefOutcome, ClientError> {
     timeout(options.operation_timeout, async {
         let mut connection =
             Connection::connect(&options.register_socket, options, options.daemon_uid).await?;
-        let response = connection
-            .exchange_with_eof(
+        let response = match connection
+            .exchange_with_eof_detailed(
                 &serde_json::json!({
                     "action":"executor_initial_brief",
                     "request":request,
                 }),
                 true,
             )
-            .await?;
+            .await
+        {
+            Ok(value) => value,
+            Err((ClientError::Refused { code }, detail)) => {
+                return Ok(ExecutorBriefOutcome::Refused(ExecutorBriefRefusal {
+                    code,
+                    detail,
+                }));
+            }
+            Err((err, _)) => return Err(err),
+        };
         if response["status"] != "ok"
             || response["node"].as_str() != options.expected_node.as_deref()
         {
             return Err(ClientError::Protocol);
         }
-        serde_json::from_value(response["brief"].clone()).map_err(|_| ClientError::Protocol)
+        let brief =
+            serde_json::from_value(response["brief"].clone()).map_err(|_| ClientError::Protocol)?;
+        Ok(ExecutorBriefOutcome::Brief(brief))
     })
     .await
     .map_err(|_| ClientError::Timeout)?
