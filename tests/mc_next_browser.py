@@ -3127,8 +3127,7 @@ def cell_send_revoke(run):
         context.close()
 
 
-def cell_send_timeline(run):
-    """A phone displays pending text, then reconciles an early observation on the exact receipt."""
+def check_send_timeline(run, *, attributed_first):
     run.fx.send_mode = "hold"
     run.fx.send_attribution = True
     context = run.browser.new_context(viewport={"width": 390, "height": 844})
@@ -3145,7 +3144,7 @@ def cell_send_timeline(run):
         request = frames_of(run.fx, "prepare")[-1]["request_id"]
         actor = {"mine": True, "actor": {"key": "1" * 32, "name": "Ada"},
                  "request_id": request, "state_epoch": "e1", "incarnation": 1}
-        run.fx.observe_send(SENT_MID, text)
+        run.fx.observe_send(SENT_MID, text, outgoing=actor if attributed_first else None)
         run.fx.append_message("m-mc-order-marker", "Synthetic wire ordering marker")
         expect(page.locator("[data-item='msg:m-mc-order-marker:']")).to_be_attached()
         observed = page.locator(f"[data-item='msg:{SENT_MID}:']")
@@ -3157,26 +3156,37 @@ def cell_send_timeline(run):
         expect(observed).to_contain_text("You · Ada")
         expect(observed).to_have_count(1)
         expect(outgoing).to_have_count(0)
-        run.fx.observe_send(SENT_MID, text, outgoing=actor, replayed=True)
+        if not attributed_first:
+            run.fx.observe_send(SENT_MID, text, outgoing=actor, replayed=True)
         expect(observed).to_have_attribute("data-outgoing-actor", "1" * 32)
         expect(observed).to_have_count(1)
         _assert_no_horizontal_scroll(page)
     finally:
         context.close()
 
+    return text, actor["actor"]
+
+
+def cell_send_timeline(run):
+    """A phone reconciles an already attributed exchange with the exact receipt."""
+    check_send_timeline(run, attributed_first=True)
+
+
+def cell_send_timeline_raw_first(run):
+    """A phone preserves its alias before attribution corrects the row on both views."""
+    text, actor = check_send_timeline(run, attributed_first=False)
     observer_context, observer = run.page(conv_hash(WS1, LEAD))
     try:
         run.fx.observe_send(SENT_MID, text)
         observed = observer.locator(f"[data-item='msg:{SENT_MID}:']")
         expect(observed).to_contain_text("via Mission Control")
-        other = {"actor": actor["actor"], "mine": False}
+        other = {"actor": actor, "mine": False}
         run.fx.observe_send(SENT_MID, text, outgoing=other, replayed=True)
         expect(observed).to_have_attribute("data-outgoing-actor", "1" * 32)
         expect(observed).to_contain_text("Ada")
         expect(observed).to_have_count(1)
     finally:
         observer_context.close()
-
 
 
 def cell_send_reconnect_lookup(run):
@@ -4699,6 +4709,7 @@ CELLS = {
     "send-unavailable": cell_send_unavailable,
     "send-revoke": cell_send_revoke,
     "send-timeline": cell_send_timeline,
+    "send-timeline-raw-first": cell_send_timeline_raw_first,
     "send-attribution-history": cell_send_attribution_history,
     "send-reconnect-lookup": cell_send_reconnect_lookup,
     "flag-binding-echo": cell_flag_binding_echo,
@@ -5032,6 +5043,8 @@ MUTANTS = [
     ("send-early-observation-duplicates", "send-timeline", "app.tsx",
      "if (pending && !pending.messageId && sendBusy(pending.stage)) return [];",
      "if (false) return [];"),
+    ("send-raw-row-loses-label", "send-timeline-raw-first", "app.tsx",
+     "localSendAlias: send.alias", "localSendAlias: undefined"),
     ("send-actor-key-by-name", "send-attribution-history", "app.tsx",
      "data-outgoing-actor={actor?.key}", "data-outgoing-actor={actor?.name}"),
     ("send-skip-reconnect-lookup", "send-reconnect-lookup", "client.ts",
