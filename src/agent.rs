@@ -797,6 +797,22 @@ pub async fn run_agent_server_with_listener(
     state: Arc<AppState>,
     my_uid: u32,
 ) -> io::Result<()> {
+    run_agent_listener(
+        listener,
+        state,
+        my_uid,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn run_agent_listener(
+    listener: UnixListener,
+    state: Arc<AppState>,
+    my_uid: u32,
+    #[cfg(test)] after_activity_ack: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> io::Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
 
     loop {
@@ -862,6 +878,8 @@ pub async fn run_agent_server_with_listener(
         };
 
         let state_clone = state.clone();
+        #[cfg(test)]
+        let after_activity_ack = after_activity_ack.clone();
 
         tasks.spawn(async move {
             let (reader, mut writer) = stream.into_split();
@@ -1004,7 +1022,9 @@ pub async fn run_agent_server_with_listener(
                                 let _ = writer.write_all(b"{\"ok\":true}\n").await;
                                 let _ = writer.flush().await;
                                 #[cfg(test)]
-                                tests::run_after_activity_ack_hook();
+                                if let Some(after_ack) = &after_activity_ack {
+                                    after_ack();
+                                }
                                 s0
                             } else {
                                 walk.next()
@@ -4980,15 +5000,6 @@ pub fn run_codex_revoke(
 mod tests {
     use super::*;
 
-    static AFTER_ACTIVITY_ACK_HOOK: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
-        std::sync::Mutex::new(None);
-
-    pub(super) fn run_after_activity_ack_hook() {
-        if let Some(cb) = AFTER_ACTIVITY_ACK_HOOK.lock().unwrap().take() {
-            cb();
-        }
-    }
-
     fn test_app_state() -> AppState {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         crate::storage::init_db(&connection).unwrap();
@@ -5893,10 +5904,10 @@ mod tests {
         fs::create_dir_all(&proc_root).unwrap();
 
         let my_pid = std::process::id();
-        let parent_pid: u32 = 42424;
+        let parent_pid = if my_pid == 42424 { 42425 } else { 42424 };
         let session_id = "0199cecf-5000-7000-8000-00000000d404";
 
-        // Parent (42424) holds the Claude session; peer (my_pid) has ppid=42424 in synthetic /proc.
+        // The synthetic parent holds the Claude session and the peer points to it.
         c1_proc_stat(&proc_root, parent_pid, "200");
         c1_session_file(&sessions, parent_pid, session_id, "200");
         let peer_dir = proc_root.join(my_pid.to_string());
@@ -5928,15 +5939,23 @@ mod tests {
         let my_uid = unsafe { libc::getuid() };
         let sock_path = sock_dir.join("agent.sock");
         let listener = bind_agent_listener(&sock_path, my_uid).await.unwrap();
-        let srv_state = Arc::new(state);
-        let srv = tokio::spawn(async move {
-            let _ = run_agent_server_with_listener(listener, srv_state, my_uid).await;
-        });
-
-        // Simulate the hook process being reaped the instant the ack is flushed.
-        *AFTER_ACTIVITY_ACK_HOOK.lock().unwrap() = Some(Box::new(move || {
-            let _ = fs::remove_dir_all(&peer_dir);
-        }));
+        let other_path = sock_dir.join("other.sock");
+        let other_listener = bind_agent_listener(&other_path, my_uid).await.unwrap();
+        let state = Arc::new(state);
+        let srv = tokio::spawn(run_agent_listener(
+            listener,
+            state.clone(),
+            my_uid,
+            Some({
+                let peer_dir = peer_dir.clone();
+                Arc::new(move || fs::remove_dir_all(&peer_dir).unwrap())
+            }),
+        ));
+        let other = tokio::spawn(run_agent_server_with_listener(
+            other_listener,
+            state.clone(),
+            my_uid,
+        ));
 
         let payload = serde_json::json!({
             "session_id": session_id,
@@ -5950,15 +5969,27 @@ mod tests {
             None,
         )
         .unwrap();
-        let ok = crate::activity::hook::send_frame_with_deadline(
-            &sock_path,
-            &frame,
-            std::time::Instant::now()
-                + std::time::Duration::from_millis(
-                    crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
-                ),
+        let send = |path: &Path| {
+            assert!(crate::activity::hook::send_frame_with_deadline(
+                path,
+                &frame,
+                std::time::Instant::now()
+                    + std::time::Duration::from_millis(
+                        crate::activity::model::ACTIVITY_HOOK_DEADLINE_MS,
+                    ),
+            ));
+        };
+
+        send(&other_path);
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+            .await
+            .expect("competing ACK must finish ingestion")
+            .unwrap();
+        assert!(
+            peer_dir.is_dir(),
+            "another listener must not reap this fixture's peer"
         );
-        assert!(ok);
+        send(&sock_path);
 
         let received = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
             .await
@@ -5971,6 +6002,12 @@ mod tests {
                 started_at: 200,
             })
         );
+        assert!(
+            !peer_dir.exists(),
+            "the target listener must reap the peer after ACK"
+        );
         srv.abort();
+        other.abort();
+        crate::activity::unregister_runtime(&state.db);
     }
 }
