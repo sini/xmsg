@@ -3831,6 +3831,16 @@ def cell_empty_session_history(run):
                 assert all(frame["scope"] == {"kind": "fleet"} and frame["limit"] == 200 for frame in requests)
             finally:
                 context.close()
+        run.fx.history_pages = {None: ([], None)}
+        start = len(run.fx.frames)
+        context, page = run.page(conv_hash(WS1, LEAD))
+        try:
+            expect(page.locator("[data-state='no-messages']")).to_contain_text("No xmsg messages with this session yet.")
+            expect(page.locator("[data-state='history-incomplete']")).to_have_count(0)
+            requests = [frame for frame in run.fx.frames[start:] if frame["type"] == "history"]
+            assert len(requests) == 1 and "before" not in requests[0], requests
+        finally:
+            context.close()
     finally:
         run.fx.caps = caps
         BODIES.pop(matched, None)
