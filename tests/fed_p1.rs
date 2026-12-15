@@ -5585,9 +5585,10 @@ async fn test_routed_list_unknown_nodes_and_older_leaf() {
         leaf_to_hub(&trio, "GET", "/fed/v2/inbox?wait=3&routed_list=1", None),
         async {
             wait_leaf_poll(&trio.hub.fed_state, "route-leaf", true).await;
-            spawn_list(&trio.origin, &trio.leaf_node)
+            Some(spawn_list(&trio.origin, &trio.leaf_node))
         },
     );
+    let asked = asked.unwrap();
     assert_eq!(item["kind"], "list", "{item}");
     assert_eq!(item["origin"], trio.origin_node.as_str(), "{item}");
     let entry = |id: &str, user: &str| serde_json::json!({"id": id, "kind": "instance", "status": "live", "user": user});
