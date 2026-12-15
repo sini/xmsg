@@ -289,6 +289,22 @@ let
     subject = "owner-subject";
   };
 
+  # Two owners at two different providers, plus the accept section in its list form.
+  oaOwners = [
+    {
+      issuer = "https://id.example.org";
+      subject = "owner-subject";
+    }
+    {
+      issuer = "https://accounts.example.com";
+      subject = "1234567890";
+    }
+  ];
+  oaAcceptList = {
+    inherit (oaAccept) leaf;
+    owners = oaOwners;
+  };
+
   hmOwnerAttested =
     ownerAttestedSend:
     evalHM {
@@ -639,14 +655,22 @@ let
         } == [ ];
     }
     {
-      name = "u2 green: checkFinal owner_attested_send.accept with a spiffe leaf and display_name passes OA";
+      name = "u2 green: checkFinal owner_attested_send.accept in the legacy single form passes OA";
       ok =
         cf {
           file = {
             peers = aliceLaptopGold;
-            owner_attested_send.accept = oaAccept // {
-              display_name = "Alice";
-            };
+            owner_attested_send.accept = oaAccept;
+          };
+        } == [ ];
+    }
+    {
+      name = "u2 green: checkFinal owner_attested_send.accept.owners with two providers passes OA";
+      ok =
+        cf {
+          file = {
+            peers = aliceLaptopGold;
+            owner_attested_send.accept = oaAcceptList;
           };
         } == [ ];
     }
@@ -667,10 +691,7 @@ let
       ok =
         failedMsgs (hmOwnerAttested {
           sendTo = [ "alice.laptop" ];
-          accept = {
-            inherit (oaAccept) leaf issuer subject;
-            displayName = "Alice";
-          };
+          accept = oaAcceptList;
         }) == [ ];
     }
     {
@@ -681,16 +702,13 @@ let
             builtins.readFile
               (hmOwnerAttested {
                 sendTo = [ "alice.laptop" ];
-                accept = {
-                  inherit (oaAccept) leaf issuer subject;
-                  displayName = null;
-                };
+                accept = oaAcceptList;
               }).programs.xmsg.server.federation.peersFile
           );
         in
         rendered.owner_attested_send == {
           send_to = [ "alice.laptop" ];
-          accept = oaAccept;
+          accept = oaAcceptList;
         }
         && rendered.peers == aliceHubGold;
     }
@@ -1310,6 +1328,127 @@ let
           owner_attested_send.accept = removeAttrs oaAccept [ "subject" ];
         };
       });
+    }
+    {
+      name = "u2 fault OA: empty owners";
+      ok =
+        hasInfixAny "checkFinal OA: owner_attested_send.accept.owners must be a non-empty list"
+          (cfMsgs {
+            file = {
+              peers = aliceLaptopGold;
+              owner_attested_send.accept = oaAcceptList // {
+                owners = [ ];
+              };
+            };
+          });
+    }
+    {
+      name = "u2 fault OA: owners lists a pair twice";
+      ok =
+        hasInfixAny
+          "checkFinal OA: owner_attested_send.accept.owners lists an (issuer, subject) pair more than once"
+          (cfMsgs {
+            file = {
+              peers = aliceLaptopGold;
+              owner_attested_send.accept = oaAcceptList // {
+                owners = oaOwners ++ [ (builtins.head oaOwners) ];
+              };
+            };
+          });
+    }
+    {
+      name = "u2 fault OA: an owner without subject";
+      ok = hasInfixAny "checkFinal OA: owner_attested_send.accept.owners.1.subject" (cfMsgs {
+        file = {
+          peers = aliceLaptopGold;
+          owner_attested_send.accept = oaAcceptList // {
+            owners = [
+              (builtins.head oaOwners)
+              { issuer = "https://accounts.example.com"; }
+            ];
+          };
+        };
+      });
+    }
+    {
+      name = "u2 fault OA: display_name inside an owner";
+      ok =
+        hasInfixAny "checkFinal OA: owner_attested_send.accept.owners.0: unknown key 'display_name'"
+          (cfMsgs {
+            file = {
+              peers = aliceLaptopGold;
+              owner_attested_send.accept = oaAcceptList // {
+                owners = [ ((builtins.head oaOwners) // { display_name = "Alice"; }) ];
+              };
+            };
+          });
+    }
+    {
+      name = "u2 fault OA: display_name inside accept";
+      ok = hasInfixAny "checkFinal OA: owner_attested_send.accept: unknown key 'display_name'" (cfMsgs {
+        file = {
+          peers = aliceLaptopGold;
+          owner_attested_send.accept = oaAcceptList // {
+            display_name = "Alice";
+          };
+        };
+      });
+    }
+    {
+      name = "u2 fault OA: owners together with the legacy issuer";
+      ok =
+        hasInfixAny
+          "checkFinal OA: owner_attested_send.accept: owners cannot be combined with the legacy issuer and subject"
+          (cfMsgs {
+            file = {
+              peers = aliceLaptopGold;
+              owner_attested_send.accept = oaAcceptList // {
+                inherit (oaAccept) issuer;
+              };
+            };
+          });
+    }
+    {
+      # The rendered pairs are the given bindings: neither swapped (issuer <-> subject) nor
+      # cross-producted (each issuer with the other owner's subject).
+      name = "u2 fault OA: HM ownerAttestedSend renders no swapped or crossed owner pair";
+      ok =
+        let
+          owners =
+            (builtins.fromJSON (
+              builtins.readFile
+                (hmOwnerAttested {
+                  accept = oaAcceptList;
+                }).programs.xmsg.server.federation.peersFile
+            )).owner_attested_send.accept.owners;
+          a = builtins.elemAt oaOwners 0;
+          b = builtins.elemAt oaOwners 1;
+          swapped = map (o: {
+            issuer = o.subject;
+            subject = o.issuer;
+          }) oaOwners;
+          crossed = [
+            {
+              inherit (a) issuer;
+              inherit (b) subject;
+            }
+            {
+              inherit (b) issuer;
+              inherit (a) subject;
+            }
+          ];
+        in
+        owners == oaOwners && !(lib.any (o: builtins.elem o owners) (swapped ++ crossed));
+    }
+    {
+      name = "u2 fault OA: HM ownerAttestedSend.accept with no owners";
+      ok = hasInfixAny "checkFinal OA: owner_attested_send.accept.owners must be a non-empty list" (
+        failedMsgs (hmOwnerAttested {
+          accept = oaAcceptList // {
+            owners = [ ];
+          };
+        })
+      );
     }
     {
       name = "u2 fault OA: HM ownerAttestedSend.sendTo naming a non-fleet node";

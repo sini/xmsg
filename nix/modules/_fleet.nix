@@ -1733,13 +1733,51 @@ let
               ++ map (n: msg ".send_to: '${n}' is listed more than once.") (
                 lib.unique (lib.filter (n: lib.count (m: m == n) sendTo > 1) sendTo)
               );
+          # accept = { leaf; owners = [ { issuer; subject; } ... ]; }: exact (issuer, subject)
+          # pairs, at least one, unique, at most 64. The legacy single form
+          # { leaf; issuer; subject; } (all older daemons parse) is read only without `owners`.
           acceptKeys = [
             "leaf"
+            "owners"
             "issuer"
             "subject"
-            "display_name"
+          ];
+          ownerKeys = [
+            "issuer"
+            "subject"
           ];
           accept = oa.accept or null;
+          owners = accept.owners;
+          fieldFailures =
+            path: o:
+            lib.concatMap (
+              k: lib.optional (!isField (o.${k} or null)) (msg "${path}.${k} must be a non-empty string.")
+            ) ownerKeys;
+          ownersFailures =
+            if builtins.hasAttr "issuer" accept || builtins.hasAttr "subject" accept then
+              [ (msg ".accept: owners cannot be combined with the legacy issuer and subject.") ]
+            else if !builtins.isList owners || owners == [ ] then
+              [ (msg ".accept.owners must be a non-empty list of { issuer, subject }.") ]
+            else
+              (lib.optional (builtins.length owners > 64) (msg ".accept.owners lists more than 64 owners."))
+              ++ lib.concatLists (
+                lib.imap0 (
+                  i: o:
+                  let
+                    path = ".accept.owners.${toString i}";
+                  in
+                  if !builtins.isAttrs o then
+                    [ (msg "${path} must be an attrset { issuer, subject }.") ]
+                  else
+                    map (k: msg "${path}: unknown key '${k}'.") (
+                      lib.filter (k: !(builtins.elem k ownerKeys)) (builtins.attrNames o)
+                    )
+                    ++ fieldFailures path o
+                ) owners
+              )
+              ++ lib.optional (builtins.length (lib.unique owners) != builtins.length owners) (
+                msg ".accept.owners lists an (issuer, subject) pair more than once."
+              );
           acceptFailures =
             if accept == null then
               [ ]
@@ -1749,19 +1787,10 @@ let
               map (k: msg ".accept: unknown key '${k}'.") (
                 lib.filter (k: !(builtins.elem k acceptKeys)) (builtins.attrNames accept)
               )
-              ++
-                lib.concatMap
-                  (k: lib.optional (!isField (accept.${k} or null)) (msg ".accept.${k} must be a non-empty string."))
-                  [
-                    "issuer"
-                    "subject"
-                  ]
+              ++ (if builtins.hasAttr "owners" accept then ownersFailures else fieldFailures ".accept" accept)
               ++ lib.optional (
                 !(builtins.isString (accept.leaf or null) && (isNodeUri accept.leaf || isPin accept.leaf))
-              ) (msg ".accept.leaf must be an exact spiffe:// node URI or an SPKI SHA-256 pin.")
-              ++ lib.optional (!(builtins.isString (accept.display_name or "") || accept.display_name == null)) (
-                msg ".accept.display_name must be a string or null."
-              );
+              ) (msg ".accept.leaf must be an exact spiffe:// node URI or an SPKI SHA-256 pin.");
         in
         if !isWrapped || !(builtins.hasAttr "owner_attested_send" file) then
           [ ]

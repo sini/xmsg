@@ -227,9 +227,8 @@ let
       lib.optionalAttrs (o.sendTo != [ ]) { send_to = o.sendTo; }
       // lib.optionalAttrs (o.accept != null) {
         accept = {
-          inherit (o.accept) leaf issuer subject;
-        }
-        // lib.optionalAttrs (o.accept.displayName != null) { display_name = o.accept.displayName; };
+          inherit (o.accept) leaf owners;
+        };
       };
   peerAssertions =
     prefix: p:

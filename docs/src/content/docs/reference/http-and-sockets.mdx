@@ -1482,11 +1482,15 @@ Omit `accept` to disable attribution at the recipient. Omit `send_to` to keep th
 at the sender. No hub may vouch for the mark, and the feature grants no send or approval right.
 
 With the Home Manager module, set `programs.xmsg.server.federation.ownerAttestedSend`:
-`sendTo` on the sender, and `accept = { leaf, issuer, subject, displayName }` on a receiver.
-The module wraps the rendered peers file with the `owner_attested_send` section. In fleet
-mode, `lib.fleet.checkFinal` also validates the section: every `send_to` name must be a fleet
-node, listed once, and `accept` must carry only these keys, with an exact `spiffe://` node
-URI or SPKI SHA-256 pin as `leaf`.
+`sendTo` on the sender, and `accept = { leaf, owners = [ { issuer, subject } ... ] }` on a
+receiver. The module wraps the rendered peers file with the `owner_attested_send` section and
+renders `owners` as given, one exact (issuer, subject) pair per entry. In fleet mode,
+`lib.fleet.checkFinal` also validates the section: every `send_to` name must be a fleet node,
+listed once; `leaf` must be an exact `spiffe://` node URI or SPKI SHA-256 pin; and `owners`
+must list 1 to 64 distinct pairs, each with only `issuer` and `subject`, both non-empty
+strings. `checkFinal` still accepts the legacy single form `accept = { leaf, issuer, subject }`
+when `owners` is absent, and refuses `owners` together with `issuer` or `subject`. It refuses
+`display_name`.
 
 The optional receiver-local `accept.display_name` is an alias for the exact
 issuer and subject in that acceptance entry. After the direct owner mark passes
