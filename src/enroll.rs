@@ -90,7 +90,7 @@ fn oidc_reason(error: enroll_oidc::Error) -> &'static str {
         Error::Denied => "access_denied",
         Error::UnsupportedIssuer => "unsupported_issuer",
         Error::Configuration => "provider_configuration",
-        Error::Unavailable => "provider_unavailable",
+        Error::Unavailable | Error::DiscoveryUnavailable(_) => "provider_unavailable",
         Error::State => "invalid_state",
         Error::Token => "invalid_id_token",
         Error::Audience => "aud",

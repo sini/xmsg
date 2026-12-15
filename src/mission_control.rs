@@ -902,9 +902,10 @@ impl Issuer {
         let provider = loop {
             match Provider::discover(config.oidc(), &config.public_origin, key.is_some()).await {
                 Ok(provider) => break provider,
-                Err(crate::enroll_oidc::Error::Unavailable) => {
+                Err(crate::enroll_oidc::Error::DiscoveryUnavailable(category)) => {
                     let delay = backoff.delay();
                     tracing::warn!(
+                        category,
                         ?delay,
                         "Mission Control issuer discovery unavailable, retrying"
                     );

@@ -490,9 +490,11 @@ issuer. Keep the collector's source, TLS, and state settings. Mission Control
 selects its local credentials for the web view when configured. Omitting the
 object leaves the existing collector authentication in place.
 
-At startup, the collector retries temporary discovery failures with capped,
-jittered backoff and logs that it is waiting for the issuer. It can be stopped
-while discovery is pending. Invalid provider metadata or configuration fails
+At startup, the collector retries retryable transport errors and discovery
+responses with HTTP 408, 429, or 5xx. It logs a failure category and uses capped,
+jittered backoff. A transport failure can persist, for example if the issuer's
+TLS certificate is not trusted. The collector can be stopped while discovery
+is pending. Invalid parsed provider metadata or local configuration fails
 startup. While discovery is pending, `GET /healthz` reports liveness and
 `GET /readyz` returns HTTP 503. The application starts serving once discovery
 and collector initialization finish.

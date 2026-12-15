@@ -60,6 +60,8 @@ pub enum Error {
     Configuration,
     #[error("oidc_unavailable")]
     Unavailable,
+    #[error("oidc_unavailable")]
+    DiscoveryUnavailable(&'static str),
     #[error("invalid_state")]
     State,
     #[error("invalid_token")]

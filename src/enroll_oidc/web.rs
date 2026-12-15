@@ -244,16 +244,30 @@ impl Provider {
             .map_err(|error| match error {
                 openidconnect::DiscoveryError::Request(
                     openidconnect::HttpClientError::Reqwest(error),
-                ) if error.is_request() || error.is_timeout() || error.is_body() => {
-                    Error::Unavailable
+                ) if error.is_timeout() => Error::DiscoveryUnavailable("transport_timeout"),
+                openidconnect::DiscoveryError::Request(
+                    openidconnect::HttpClientError::Reqwest(error),
+                ) if error.is_connect() => Error::DiscoveryUnavailable("transport_connect"),
+                openidconnect::DiscoveryError::Request(
+                    openidconnect::HttpClientError::Reqwest(error),
+                ) if error.is_request() || error.is_body() => {
+                    Error::DiscoveryUnavailable("transport")
                 }
                 openidconnect::DiscoveryError::Response(status, _, _)
-                    if status.is_server_error()
-                        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-                        || status == reqwest::StatusCode::REQUEST_TIMEOUT =>
+                    if status.is_server_error() =>
                 {
-                    Error::Unavailable
+                    Error::DiscoveryUnavailable("http_server_error")
                 }
+                openidconnect::DiscoveryError::Response(
+                    reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    _,
+                    _,
+                ) => Error::DiscoveryUnavailable("http_rate_limited"),
+                openidconnect::DiscoveryError::Response(
+                    reqwest::StatusCode::REQUEST_TIMEOUT,
+                    _,
+                    _,
+                ) => Error::DiscoveryUnavailable("http_request_timeout"),
                 _ => Error::Configuration,
             })?;
         if metadata.issuer().as_str() != config.issuer
