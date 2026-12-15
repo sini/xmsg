@@ -1115,8 +1115,8 @@ A handback-bound worker launches with `XMSG_REPLY_ONLY=true`. Its xmsg MCP offer
 `reply` and `replies`. The parent's tools and the tools for legacy launches
 follow their existing configuration. The worker can store one text completion through `reply` with
 `completes: true`. Retrying the same answer returns the same reply ID. Only the
-original parent registration can read it through MCP `replies`. An agy worker
-can answer after it registers again following a daemon restart if the launch
+original parent registration can read it through MCP `replies`. Codex and agy workers
+can answer after they register again following a daemon restart if the launch
 nonce, process lifetime and execution generation still match. The daemon retires
 the old launch tag when the worker registers again. A replacement process or
 execution generation cannot answer the earlier message. This uses the

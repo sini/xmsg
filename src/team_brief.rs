@@ -54,7 +54,7 @@ impl Claim {
         self.worker.session == worker.session
             && self.worker.harness == worker.harness
             && (self.worker.registration == worker.registration
-                || (worker.harness == "agy" && self.launch.is_some()))
+                || (matches!(worker.harness.as_str(), "agy" | "codex") && self.launch.is_some()))
             && self
                 .launch
                 .as_ref()

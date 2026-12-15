@@ -9160,9 +9160,18 @@ fn codex_restart_continuity_live_setup(
 
 #[cfg(target_os = "linux")]
 async fn codex_restart_continuity_send_mcp_start(agent_sock: &Path) -> Value {
+    codex_restart_continuity_agent_call(
+        agent_sock,
+        &json!({"action":"mcp_start", "schema_version":2}),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn codex_restart_continuity_agent_call(agent_sock: &Path, frame: &Value) -> Value {
     let mut stream = UnixStream::connect(agent_sock).await.unwrap();
     stream
-        .write_all(b"{\"action\":\"mcp_start\",\"schema_version\":2}\n")
+        .write_all(format!("{frame}\n").as_bytes())
         .await
         .unwrap();
     let mut reader = BufReader::new(stream);
@@ -9175,7 +9184,7 @@ async fn codex_restart_continuity_send_mcp_start(agent_sock: &Path) -> Value {
 #[tokio::test]
 async fn codex_restart_continuity_codex_root_listed_after_restart_on_mcp_reconnect_without_turn() {
     let root = "019a0000-0000-7000-8000-000000000901";
-    let (env, _sock_dir, agent_sock, _lock_file, self_pid, _) =
+    let (env, _sock_dir, agent_sock, _lock_file, self_pid, self_start) =
         codex_restart_continuity_live_setup(root);
     let peer = env.peer(self_pid);
     handle_codex_hook_frame(
@@ -9187,6 +9196,28 @@ async fn codex_restart_continuity_codex_root_listed_after_restart_on_mcp_reconne
     )
     .await
     .unwrap();
+
+    let before = xmsg::codex::resolve_codex_root(&env.state.db, root)
+        .unwrap()
+        .generation;
+    let nonce = "0".repeat(32);
+    let initial = "team-brief-0123456789abcdef0123456789abcdef";
+    let now = xmsg::storage::now_epoch_secs();
+    let claim = json!({
+        "session": "fixture-execution", "generation": 1,
+        "worker": {"session": root, "harness": "codex", "registration": format!("codex:{before}")},
+        "launch": {"nonce": nonce, "process": {
+            "pid": self_pid, "start": self_start, "boot": xmsg::process_identity::launch_boot_id().unwrap(),
+        }},
+    });
+    let binding = json!({
+        "parent": {"session":"fixture-parent","harness":"claude","registration":"fixture-owner"},
+        "team":"fixture","digest":"fixture",
+    });
+    env.state.db.lock().unwrap().execute(
+        "INSERT INTO executor_initial_briefs(message_id,expires,binding,claim) VALUES (?1,?2,?3,?4)",
+        rusqlite::params![initial, now + 120, binding.to_string(), claim.to_string()],
+    ).unwrap();
 
     // Restart daemon (sweep + codex::init_for_state) and bind agent.sock.
     {
@@ -9228,7 +9259,12 @@ async fn codex_restart_continuity_codex_root_listed_after_restart_on_mcp_reconne
     });
 
     // MCP worker reconnects with mcp_start (no turn, no hook, no tool call).
-    let resp = codex_restart_continuity_send_mcp_start(&agent_sock).await;
+    let resume = |nonce: &str| {
+        json!({
+            "action":"mcp_start", "schema_version":2, "executor_launch":nonce,
+        })
+    };
+    let resp = codex_restart_continuity_agent_call(&agent_sock, &resume(&nonce)).await;
     assert_eq!(
         resp["status"], "ok",
         "mcp_start must re-admit attested codex root: {resp}"
@@ -9249,6 +9285,67 @@ async fn codex_restart_continuity_codex_root_listed_after_restart_on_mcp_reconne
             .any(|e| e["address"].as_str().is_some_and(|a| a.starts_with(root))),
         "codex root must appear in live list immediately after mcp_start reconnect: {live_after}"
     );
+    let after = xmsg::codex::resolve_codex_root(&env.state.db, root)
+        .unwrap()
+        .generation;
+    assert!(
+        after > before,
+        "real restart recovery must rotate the Codex registration"
+    );
+    let reply =
+        serde_json::to_value(g546_reply(root, initial, "synthetic handback", true)).unwrap();
+    let replacement =
+        codex_restart_continuity_agent_call(&agent_sock, &resume(&"1".repeat(32))).await;
+    assert_eq!(replacement["status"], "ok", "{replacement}");
+    let refused = codex_restart_continuity_agent_call(&agent_sock, &reply).await;
+    assert_eq!(
+        refused["status"], "error",
+        "a different current launch nonce must be denied"
+    );
+    let resumed = codex_restart_continuity_agent_call(&agent_sock, &resume(&nonce)).await;
+    assert_eq!(resumed["status"], "ok", "{resumed}");
+    let set_claim = |claim: &Value| {
+        env.state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE executor_initial_briefs SET claim=?2 WHERE message_id=?1",
+                rusqlite::params![initial, claim.to_string()],
+            )
+            .unwrap();
+    };
+    let mut replaced_process = claim.clone();
+    replaced_process["launch"]["process"]["pid"] = json!(self_pid + 1);
+    set_claim(&replaced_process);
+    let refused = codex_restart_continuity_agent_call(&agent_sock, &reply).await;
+    assert_eq!(
+        refused["status"], "error",
+        "a different process must be denied"
+    );
+    set_claim(&claim);
+    let accepted = codex_restart_continuity_agent_call(&agent_sock, &reply).await;
+    assert_eq!(
+        accepted["status"], "ok",
+        "same worker after registration rotation: {accepted}"
+    );
+    let repeated = codex_restart_continuity_agent_call(&agent_sock, &reply).await;
+    assert_eq!(accepted["reply"]["reply_id"], repeated["reply"]["reply_id"]);
+    let completion: String = env
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT completion FROM executor_initial_briefs WHERE message_id=?1",
+            [initial],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let completion: Value = serde_json::from_str(&completion).unwrap();
+    assert_eq!(completion["completes"], true);
+    assert_eq!(completion["generation"], 1);
+    assert_eq!(completion["seq"], 1);
     srv.abort();
 }
 
