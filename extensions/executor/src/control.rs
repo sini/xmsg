@@ -929,16 +929,14 @@ impl ControlService {
             )
             .map_err(crate::journal::metadata_error)?;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::journal::retry_pre_effect(deadline, || {
-                journal.admit_attested_bound(
-                    &principal,
-                    &input,
-                    &call.request,
-                    self.clock.as_ref(),
-                    deadline,
-                    lead_address,
-                )
-            })
+            journal.admit_attested_bound(
+                &principal,
+                &input,
+                &call.request,
+                self.clock.as_ref(),
+                deadline,
+                lead_address,
+            )
         }));
         let restored = journal
             .db

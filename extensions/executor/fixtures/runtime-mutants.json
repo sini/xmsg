@@ -332,7 +332,7 @@
   {
     "id": "runtime-emergency-disable-ignored",
     "file": "extensions/executor/src/journal.rs",
-    "needle": "pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {\n    db.query_row(\n        \"SELECT disabled FROM runtime_control WHERE singleton=1\",\n        [],\n        |r| r.get(0),\n    )\n    .map_err(storage)\n}",
+    "needle": "pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {\n    db.query_row(\n        \"SELECT disabled FROM runtime_control WHERE singleton=1\",\n        [],\n        |r| r.get(0),\n    )\n    .map_err(metadata_error)\n}",
     "replacement": "pub(crate) fn runtime_disabled(db: &Connection) -> Result<bool, ErrorCode> {\n    Ok(false)\n}",
     "test": "emergency_disable_blocks_queued_native_output_even_with_current_qualification",
     "test_module": "lifecycle::tests",
@@ -482,7 +482,7 @@
   {
     "id": "pilot-budget-sequence-transaction",
     "file": "extensions/executor/src/lifecycle.rs",
-    "needle": "    if reserve {\n        tx.execute(\n            \"UPDATE native_bindings SET turn_sequence=turn_sequence+1 WHERE session_id=?1 AND generation=?2\",\n            params![native.identity.session_id, integer(native.identity.generation)?],\n        ).map_err(storage)?;\n    }",
+    "needle": "    if reserve {\n        tx.execute(\n            \"UPDATE native_bindings SET turn_sequence=turn_sequence+1 WHERE session_id=?1 AND generation=?2\",\n            params![native.identity.session_id, integer(native.identity.generation)?],\n        ).map_err(crate::journal::metadata_error)?;\n    }",
     "replacement": "    let _ = reserve;",
     "test": "crash_after_nth_frame_keeps_charge",
     "test_module": "lifecycle::tests",
@@ -552,8 +552,8 @@
   {
     "id": "pilot-budget-wall-renewed",
     "file": "extensions/executor/src/resume.rs",
-    "needle": "        tx.execute(\"INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1\",params![id,if confirmed {\"same_lease_reconnected\"} else {\"reconnect_unknown\"},report.observed_at]).map_err(storage)?;",
-    "replacement": "        tx.execute(\"UPDATE native_bindings SET binding=json_set(binding,'$.expires_at',?3) WHERE session_id=?1 AND generation=?2\",params![native.identity.session_id,i64::try_from(native.identity.generation).map_err(storage)?,clock()?+60_000]).map_err(storage)?;\n        tx.execute(\"INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1\",params![id,if confirmed {\"same_lease_reconnected\"} else {\"reconnect_unknown\"},report.observed_at]).map_err(storage)?;",
+    "needle": "        tx.execute(\"INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1\",params![id,if confirmed {\"same_lease_reconnected\"} else {\"reconnect_unknown\"},report.observed_at]).map_err(crate::journal::metadata_error)?;",
+    "replacement": "        tx.execute(\"UPDATE native_bindings SET binding=json_set(binding,'$.expires_at',?3) WHERE session_id=?1 AND generation=?2\",params![native.identity.session_id,i64::try_from(native.identity.generation).map_err(storage)?,clock()?+60_000]).map_err(crate::journal::metadata_error)?;\n        tx.execute(\"INSERT INTO audit(principal,request_id,event,at) SELECT principal,request_id,?2,?3 FROM admissions WHERE id=?1\",params![id,if confirmed {\"same_lease_reconnected\"} else {\"reconnect_unknown\"},report.observed_at]).map_err(crate::journal::metadata_error)?;",
     "test": "reconnect_cannot_renew_wall",
     "test_module": "lifecycle::tests",
     "test_file": "extensions/executor/src/lifecycle_tests.rs",
