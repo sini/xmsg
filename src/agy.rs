@@ -1944,10 +1944,50 @@ async fn deliver_prepared_agy_queue(
         match deliver_agy_envelope(config, store, &session, &msg.from_name, &msg.envelope).await {
             Ok(()) => {
                 let now = crate::storage::now_epoch_secs();
-                if let Ok(db_lock) = db.lock() {
-                    let _ = crate::storage::mark_agy_message_delivered(&db_lock, &msg.id, now);
-                    let _ = crate::storage::update_message_outcome(&db_lock, &msg.id, "delivered");
+                match db.lock() {
+                    Ok(db_lock) => {
+                        let res = (|| -> rusqlite::Result<()> {
+                            let tx = db_lock.unchecked_transaction()?;
+                            crate::storage::mark_agy_message_delivered(&tx, &msg.id, now)?;
+                            crate::storage::update_message_outcome(&tx, &msg.id, "delivered")?;
+                            tx.commit()
+                        })();
+                        if let Err(e) = res {
+                            tracing::error!(
+                                "failed to record delivery for queued agy message {}: {e}",
+                                msg.id
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            "db lock poisoned recording delivery for queued agy message {}: {e}",
+                            msg.id
+                        );
+                    }
                 }
+            }
+            Err(AppError::InboxTimeout) => {
+                let now = crate::storage::now_epoch_secs();
+                tracing::warn!(
+                    "queued agy message {} timed out after spawn; marking delivery_unknown without resend",
+                    msg.id
+                );
+                if let Ok(db_lock) = db.lock() {
+                    let res = (|| -> rusqlite::Result<()> {
+                        let tx = db_lock.unchecked_transaction()?;
+                        crate::storage::mark_agy_message_delivered(&tx, &msg.id, now)?;
+                        crate::storage::update_message_outcome(&tx, &msg.id, "delivery_unknown")?;
+                        tx.commit()
+                    })();
+                    if let Err(e) = res {
+                        tracing::error!(
+                            "failed to mark delivery_unknown for queued agy message {}: {e}",
+                            msg.id
+                        );
+                    }
+                }
+                break;
             }
             Err(e) => {
                 tracing::error!("failed to deliver queued agy message {}: {e}", msg.id);
