@@ -1736,12 +1736,16 @@ let
           # accept = { leaf; owners = [ { issuer; subject; } ... ]; }: exact (issuer, subject)
           # pairs, at least one, unique, at most 64. The legacy single form
           # { leaf; issuer; subject; } (all older daemons parse) is read only without `owners`.
+          # The legacy single form may still carry display_name (string or null); the server
+          # accepts and ignores it there. The owners form refuses it.
+          isLegacy = !(builtins.hasAttr "owners" accept);
           acceptKeys = [
             "leaf"
             "owners"
             "issuer"
             "subject"
-          ];
+          ]
+          ++ lib.optional isLegacy "display_name";
           ownerKeys = [
             "issuer"
             "subject"
@@ -1787,7 +1791,11 @@ let
               map (k: msg ".accept: unknown key '${k}'.") (
                 lib.filter (k: !(builtins.elem k acceptKeys)) (builtins.attrNames accept)
               )
-              ++ (if builtins.hasAttr "owners" accept then ownersFailures else fieldFailures ".accept" accept)
+              ++ (if isLegacy then fieldFailures ".accept" accept else ownersFailures)
+              ++ lib.optional (
+                isLegacy
+                && !(builtins.isString (accept.display_name or null) || (accept.display_name or null) == null)
+              ) (msg ".accept.display_name must be a string or null.")
               ++ lib.optional (
                 !(builtins.isString (accept.leaf or null) && (isNodeUri accept.leaf || isPin accept.leaf))
               ) (msg ".accept.leaf must be an exact spiffe:// node URI or an SPKI SHA-256 pin.");

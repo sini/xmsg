@@ -665,6 +665,30 @@ let
         } == [ ];
     }
     {
+      name = "u2 green: checkFinal legacy single accept with a string display_name passes OA";
+      ok =
+        cf {
+          file = {
+            peers = aliceLaptopGold;
+            owner_attested_send.accept = oaAccept // {
+              display_name = "Alice";
+            };
+          };
+        } == [ ];
+    }
+    {
+      name = "u2 green: checkFinal legacy single accept with a null display_name passes OA";
+      ok =
+        cf {
+          file = {
+            peers = aliceLaptopGold;
+            owner_attested_send.accept = oaAccept // {
+              display_name = null;
+            };
+          };
+        } == [ ];
+    }
+    {
       name = "u2 green: checkFinal owner_attested_send.accept.owners with two providers passes OA";
       ok =
         cf {
@@ -1393,6 +1417,19 @@ let
           };
         };
       });
+    }
+    {
+      name = "u2 fault OA: legacy single accept with a non-string display_name";
+      ok =
+        hasInfixAny "checkFinal OA: owner_attested_send.accept.display_name must be a string or null"
+          (cfMsgs {
+            file = {
+              peers = aliceLaptopGold;
+              owner_attested_send.accept = oaAccept // {
+                display_name = 5;
+              };
+            };
+          });
     }
     {
       name = "u2 fault OA: owners together with the legacy issuer";

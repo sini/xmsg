@@ -1489,8 +1489,8 @@ renders `owners` as given, one exact (issuer, subject) pair per entry. In fleet 
 listed once; `leaf` must be an exact `spiffe://` node URI or SPKI SHA-256 pin; and `owners`
 must list 1 to 64 distinct pairs, each with only `issuer` and `subject`, both non-empty
 strings. `checkFinal` still accepts the legacy single form `accept = { leaf, issuer, subject }`
-when `owners` is absent, and refuses `owners` together with `issuer` or `subject`. It refuses
-`display_name`.
+when `owners` is absent, and refuses `owners` together with `issuer` or `subject`.
+`display_name` is refused in the owners form; accepted and ignored in the legacy single form.
 
 The optional receiver-local `accept.display_name` is an alias for the exact
 issuer and subject in that acceptance entry. After the direct owner mark passes
