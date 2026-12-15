@@ -913,24 +913,28 @@ in
                           type = types.str;
                           description = "The accepted Mission Control leaf: its exact SPIFFE URI or SPKI SHA-256 pin.";
                         };
-                        issuer = mkOption {
-                          type = types.str;
-                          description = "The owner's OIDC issuer.";
-                        };
-                        subject = mkOption {
-                          type = types.str;
-                          description = "The owner's OIDC subject.";
-                        };
-                        displayName = mkOption {
-                          type = types.nullOr types.str;
-                          default = null;
-                          description = "`display_name`: the label shown on accepted messages. Null shows \"Owner\".";
+                        owners = mkOption {
+                          type = types.listOf (
+                            types.submodule {
+                              options = {
+                                issuer = mkOption {
+                                  type = types.str;
+                                  description = "The owner's OIDC issuer.";
+                                };
+                                subject = mkOption {
+                                  type = types.str;
+                                  description = "The owner's OIDC subject at that issuer.";
+                                };
+                              };
+                            }
+                          );
+                          description = "The accepted owners: exact (issuer, subject) pairs, at least one, each once.";
                         };
                       };
                     }
                   );
                   default = null;
-                  description = "`accept`: the one owner and leaf whose attested sends this node accepts.";
+                  description = "`accept`: the leaf, and the owners, whose attested sends this node accepts.";
                 };
               };
             }
