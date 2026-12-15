@@ -1210,3 +1210,189 @@ async fn test_core_f6_queued_inbox_timeout_marks_delivery_unknown_and_does_not_r
         "timed-out queued delivery must not be resent"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_core_f6_failed_finalization_after_ok_spawn_and_restart_never_resends() {
+    let ttl = Duration::from_secs(30);
+    let c = AgyBetweenTurns::start(ttl).await;
+    c.register(ttl).await;
+    c.park();
+
+    let (status, body) = c.send("ok-commit-fail").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let msg_id = body["message_id"].as_str().expect("message_id").to_string();
+
+    {
+        let db = c.server.db.lock().unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_agy_finalize BEFORE UPDATE ON agy_pending_messages
+             WHEN NEW.delivered_at IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END;",
+        )
+        .unwrap();
+    }
+
+    c.register(ttl).await;
+    assert_eq!(c.deliveries("ok-commit-fail"), 1, "spawned once");
+    {
+        let db = c.server.db.lock().unwrap();
+        let (delivered_at, claimed_at): (Option<i64>, Option<i64>) = db
+            .query_row(
+                "SELECT delivered_at, attempt_claimed_at FROM agy_pending_messages WHERE id = ?1",
+                rusqlite::params![msg_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(delivered_at.is_none());
+        assert!(claimed_at.is_some(), "pre-spawn claim must remain durable");
+    }
+
+    // Subsequent registration before restart must not resend.
+    c.register(ttl).await;
+    assert_eq!(c.deliveries("ok-commit-fail"), 1, "claimed row not resent");
+
+    // Simulate daemon restart after DB recovers.
+    {
+        let db = c.server.db.lock().unwrap();
+        db.execute_batch("DROP TRIGGER fail_agy_finalize;").unwrap();
+        storage::init_db(&db).unwrap();
+        let outcome: Option<String> = db
+            .query_row(
+                "SELECT outcome FROM messages WHERE id = ?1",
+                rusqlite::params![msg_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome.as_deref(), Some("delivery_unknown"));
+        let delivered_at: Option<i64> = db
+            .query_row(
+                "SELECT delivered_at FROM agy_pending_messages WHERE id = ?1",
+                rusqlite::params![msg_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(delivered_at.is_some());
+    }
+
+    c.register(ttl).await;
+    assert_eq!(
+        c.deliveries("ok-commit-fail"),
+        1,
+        "never resent after restart"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_core_f6_failed_finalization_after_timeout_and_restart_never_resends() {
+    let ttl = Duration::from_secs(30);
+    let c = AgyBetweenTurns::start_with_sleep(ttl, 6).await;
+    c.register(ttl).await;
+    c.park();
+
+    let (status, body) = c.send("timeout-commit-fail").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let msg_id = body["message_id"].as_str().expect("message_id").to_string();
+
+    {
+        let db = c.server.db.lock().unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_agy_finalize_timeout BEFORE UPDATE ON agy_pending_messages
+             WHEN NEW.delivered_at IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'injected finalization failure'); END;",
+        )
+        .unwrap();
+    }
+
+    c.register(ttl).await;
+    assert_eq!(c.deliveries("timeout-commit-fail"), 1, "spawned once");
+
+    c.register(ttl).await;
+    assert_eq!(c.deliveries("timeout-commit-fail"), 1, "not resent");
+
+    {
+        let db = c.server.db.lock().unwrap();
+        db.execute_batch("DROP TRIGGER fail_agy_finalize_timeout;")
+            .unwrap();
+        storage::init_db(&db).unwrap();
+        let outcome: Option<String> = db
+            .query_row(
+                "SELECT outcome FROM messages WHERE id = ?1",
+                rusqlite::params![msg_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome.as_deref(), Some("delivery_unknown"));
+    }
+
+    c.register(ttl).await;
+    assert_eq!(
+        c.deliveries("timeout-commit-fail"),
+        1,
+        "never resent after restart"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_core_f6_prespawn_failure_releases_claim_and_retries() {
+    let ttl = Duration::from_secs(30);
+    let c = AgyBetweenTurns::start(ttl).await;
+    c.register(ttl).await;
+    c.park();
+
+    let (status, body) = c.send("prespawn-retry").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let msg_id = body["message_id"].as_str().expect("message_id").to_string();
+
+    // Register with stale credentials -> proven pre-spawn failure.
+    setup_mock_process(
+        &c.proc_root,
+        XA4_PID,
+        1,
+        Some(&c.fake_agy_bin),
+        Some(&c.lock_file),
+        "100",
+    );
+    let info = AgySessionInfo::new(
+        XA4_CONV.to_string(),
+        XA4_PID,
+        "100".to_string(),
+        Some(AgyCredentials {
+            ls_address: "127.0.0.1:9999".to_string(),
+            csrf_token: "secret-token-xa4".to_string(),
+            is_stale: true,
+        }),
+    );
+    let key = info.session_key.clone();
+    c.server
+        .agy_store
+        .write()
+        .unwrap()
+        .insert(key.clone(), info);
+    flush_agy_queue(
+        &c.server.agy_config,
+        &c.server.agy_store,
+        &c.server.db,
+        &key,
+        XA4_CONV,
+        ttl,
+    )
+    .await;
+
+    assert_eq!(c.deliveries("prespawn-retry"), 0, "must not spawn");
+    {
+        let db = c.server.db.lock().unwrap();
+        let (delivered_at, claimed_at): (Option<i64>, Option<i64>) = db
+            .query_row(
+                "SELECT delivered_at, attempt_claimed_at FROM agy_pending_messages WHERE id = ?1",
+                rusqlite::params![msg_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(delivered_at.is_none());
+        assert!(claimed_at.is_none(), "pre-spawn failure must release claim");
+    }
+
+    // Valid registration retries and delivers once.
+    c.register(ttl).await;
+    assert_eq!(c.deliveries("prespawn-retry"), 1, "delivered on retry");
+}
