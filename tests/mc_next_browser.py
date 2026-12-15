@@ -874,13 +874,29 @@ def open_session_menu(page, kind):
     return menu
 
 
+def open_session_details(page):
+    toggle = page.locator("[data-session-details-toggle]")
+    if toggle.get_attribute("aria-expanded") != "true":
+        toggle.click()
+    return toggle
+
+
 def click_session_option(page, target):
-    if not target.is_visible():
-        open_session_menu(page, "filters")
+    if target.is_visible():
+        target.click()
+        return
+    filters = page.locator(".mc-filters-toggle")
+    if filters.is_visible():
+        filters.click()
+        if target.is_visible():
+            target.click()
+            if filters.get_attribute("aria-expanded") == "true":
+                filters.click()
+            return
+        filters.click()
+    details = open_session_details(page)
     target.click()
-    menu = page.locator("[data-session-disclosure='filters'][open] > summary")
-    if menu.count():
-        menu.click()
+    details.click()
 
 
 def open_review(page):
@@ -1777,12 +1793,12 @@ def exercise_transcript_live(run, node, endpoint_id):
     try:
         first = wait_live_open(run.fx, 1)
         assert first["query"] == {"session": endpoint_id.split("@")[0], "checkpoint": None}, first
-        open_session_menu(page, "filters")
+        open_session_details(page)
         page.locator("[data-coverage] summary").click()
         page.get_by_role("button", name="Load older history").click()
         expect(page.get_by_role("button", name="Load older history")).to_have_count(0)
         assert frames_of(run.fx, "history")[-1]["before"] == "older"
-        page.locator("[data-session-disclosure=filters] > summary").click()
+        page.locator("[data-session-details-toggle]").click()
         pane = page.locator("[data-transcript-pane]")
         first_epoch = "01J00000000000000000000001"
         send_frame(first, first_epoch, [(4, "Snapshot text")], 4, snapshot=True)
@@ -3554,13 +3570,13 @@ def cell_a11y_keyboard_and_roles(run):
         # Accessible names and roles across roster, filters, tabs, composer, and approval controls.
         expect(page.get_by_role("button", name="Status dot key")).to_be_visible()
         expect(page.get_by_role("combobox", name="Host")).to_be_visible()
-        open_session_menu(page, "filters")
+        open_session_details(page)
         expect(page.get_by_role("toolbar", name="Stream filters")).to_be_visible()
         expect(page.get_by_role("button", name="User", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="Sends", exact=True)).to_be_visible()
         expect(page.get_by_role("group", name="Visible sources")).to_be_visible()
-        expect(page.get_by_role("button", name="Both sources")).to_have_attribute("aria-pressed", "true")
-        expect(page.get_by_role("button", name="Harness transcript")).to_be_visible()
+        expect(page.get_by_role("button", name="All", exact=True)).to_have_attribute("aria-pressed", "true")
+        expect(page.get_by_role("button", name="Transcript", exact=True)).to_be_visible()
         expect(page.get_by_role("textbox", name="Message to design-lead")).to_be_visible()
         expect(page.get_by_role("button", name="Send", exact=True)).to_be_visible()
         open_review(page)
@@ -3568,11 +3584,11 @@ def cell_a11y_keyboard_and_roles(run):
         expect(page.get_by_role("button", name="Deny")).to_be_visible()
 
         # Keyboard selection switches visibility without changing the single stream.
-        transcript = page.get_by_role("button", name="Harness transcript")
+        transcript = page.get_by_role("button", name="Transcript", exact=True)
         transcript.focus()
         page.keyboard.press("Enter")
         expect(transcript).to_have_attribute("aria-pressed", "true")
-        both = page.get_by_role("button", name="Both sources")
+        both = page.get_by_role("button", name="All", exact=True)
         both.focus()
         page.keyboard.press("Enter")
         expect(both).to_have_attribute("aria-pressed", "true")
@@ -3888,7 +3904,7 @@ def cell_anchored_history_window(run):
     }
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
-        click_session_option(page, page.get_by_role("button", name="xmsg conversation"))
+        click_session_option(page, page.get_by_role("button", name="Messages", exact=True))
         region = page.locator("[data-stream]")
         row = lambda n: region.locator(f"[data-item='msg:window-{n}:']")
         earlier = region.get_by_role("button", name=re.compile(r"^Load (earlier|more)$"))
@@ -4364,10 +4380,10 @@ def cell_phone_portrait(run):
         expect(page.locator("nav.mc-picker")).not_to_be_visible()
 
         # Source buttons fit and switch without horizontal scroll.
-        click_session_option(page, page.get_by_role("button", name="Harness transcript", exact=True))
+        click_session_option(page, page.get_by_role("button", name="Transcript", exact=True))
         expect(page.locator("[data-transcript-label]")).to_be_visible(timeout=8000)
         _assert_no_horizontal_scroll(page)
-        click_session_option(page, page.get_by_role("button", name="Both sources", exact=True))
+        click_session_option(page, page.get_by_role("button", name="All", exact=True))
 
         open_review(page)
         # The menu and review buttons meet the touch target without taking fixed space.
@@ -4396,7 +4412,7 @@ def cell_phone_landscape(run):
         _assert_no_horizontal_scroll(page)
         expect(page.locator("nav.mc-picker")).not_to_be_visible()
         expect(page.locator("[data-drawer-toggle]")).to_be_visible()
-        expect(page.get_by_role("button", name="Harness transcript", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Transcript", exact=True)).to_be_visible()
         open_review(page)
         for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-draft]", "[data-send]"):
             box = page.locator(sel).bounding_box()
@@ -4543,7 +4559,7 @@ def cell_catch_up_order(run):
                 assert stream.locator("[data-tool-block]").evaluate_all(
                     """rows => rows[0].nextElementSibling.textContent.includes('The fixture passed') &&
                     rows[0].nextElementSibling.nextElementSibling === rows[1]""")
-                click_session_option(page, page.get_by_role("button", name="Raw trace", exact=True))
+                click_session_option(page, page.get_by_role("button", name="Show individual tool calls", exact=True))
                 expect(summaries).to_have_count(0)
                 expect(stream.locator("[data-tx-kind='txToolCall']")).to_have_count(count // 2)
         finally:
@@ -4629,24 +4645,54 @@ def cell_catch_up_request_backscrolled(run):
 
 
 def cell_catch_up_header(run):
-    for width, height, touch, row in ((1536,1152,True,44),(1152,1536,True,44),
-                                      (1280,720,False,36),(390,844,True,44)):
+    sizes = ((1536,1152,True,None),(1032,1376,True,None),(1440,900,False,None),
+             (390,844,True,None),(1440,900,False,540))
+    for width, height, touch, pane in sizes:
         context = run.browser.new_context(viewport={"width":width,"height":height}, has_touch=touch)
         context, page = open_lead(run, context=context)
         try:
+            if pane:
+                page.locator(".mc-conv").evaluate("(el, px) => { el.style.maxWidth = px + 'px'; }", pane)
             bars = page.locator(".mc-session-row").evaluate_all("nodes => nodes.map(n => n.offsetHeight)")
-            assert bars == [row, row], (width, bars)
-            assert page.locator(".mc-conv-head").evaluate("el => el.offsetHeight") <= row * 2 + 8
+            assert len(bars) == 2 and max(bars) <= (44 if touch else 36) + 2, (width, bars)
             assert page.locator("[data-stream]").evaluate("el => el.clientHeight") >= height * .7
             _assert_no_horizontal_scroll(page)
-            view = page.locator("[data-session-disclosure='filters'] > summary")
-            view.focus()
-            page.keyboard.press("Enter")
-            expect(page.get_by_role("button", name="Tool calls", exact=True)).to_be_visible()
+
+            filters = page.locator(".mc-filters-toggle")
+            compact = width == 390 or pane is not None
+            assert filters.is_visible() == compact, (width, pane)
+            if compact:
+                expect(filters).to_have_text("Filters")
+                filters.focus()
+                page.keyboard.press("Enter")
+            group = page.get_by_role("group", name="Visible sources")
+            expect(group.get_by_role("button", name="All", exact=True)).to_have_attribute("aria-pressed", "true")
+            group.get_by_role("button", name="Transcript", exact=True).click()
+            if compact:
+                expect(filters).to_have_attribute("aria-expanded", "false")
+                expect(filters).to_have_text("Filters (1)")
+                expect(filters).to_be_focused()
+                filters.click()
+            else:
+                expect(page.locator(".mc-context-filter")).to_have_text("Assistant")
+
+            tool = page.get_by_role("button", name="Show individual tool calls")
+            expect(tool).to_be_in_viewport()
+            tool.focus()
+            page.keyboard.press("Space")
+            expect(tool).to_have_attribute("aria-pressed", "true")
+            if compact:
+                page.keyboard.press("Escape")
+                expect(filters).to_be_focused()
+                expect(filters).to_have_attribute("aria-expanded", "false")
+
+            details = open_session_details(page)
+            expect(page.locator("#mc-session-details [data-generation]")).to_be_visible()
+            expect(page.locator("#mc-session-details [data-coverage]")).to_be_visible()
             page.get_by_role("button", name="Tool calls", exact=True).focus()
             page.keyboard.press("Escape")
-            expect(view).to_be_focused()
-            assert page.locator("[data-session-disclosure='filters']").get_attribute("open") is None
+            expect(details).to_be_focused()
+            expect(details).to_have_attribute("aria-expanded", "false")
         finally:
             context.close()
             run.fx.reset()

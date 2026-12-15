@@ -253,3 +253,22 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
   }
   .mc-app[data-session-selected] .mc-bar .mc-conn { margin-inline-start: auto; }
 }
+
+.mc-conv { container: mc-pane / inline-size; }
+.mc-session-controls { overflow-x: auto; }
+.mc-source-options { flex: none; display: flex; align-items: center; gap: .35rem; }
+.mc-source-options .mc-btn { white-space: nowrap; }
+.mc-session-controls .mc-filters-toggle, .mc-tool-compact { display: none; }
+.mc-source-status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mc-session-details { flex: none; max-height: 30dvh; overflow: auto; padding: .45rem .75rem; border-bottom: 1px solid var(--line); }
+.mc-session-details .mc-conv-meta, .mc-session-details .mc-coverage { display: block; }
+.mc-session-details .mc-filters { flex-wrap: wrap; }
+
+@container mc-pane (max-width: 40rem) {
+  .mc-session-controls .mc-filters-toggle { display: inline-flex; flex: none; }
+  .mc-session-controls:not([data-filters-open]) .mc-source-options { display: none; }
+  .mc-session-controls .mc-context-filter, .mc-tool-wide { display: none; }
+  .mc-tool-compact { display: inline; }
+  .mc-session-controls[data-filters-open] .mc-source-status { display: none; }
+  .mc-source-options .mc-source, .mc-source-options .mc-btn { padding-inline: .35rem; }
+}

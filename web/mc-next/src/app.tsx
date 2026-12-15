@@ -1197,11 +1197,13 @@ function SessionActions({ client, conv }: { client: Client; conv: Conversation }
   if (client.viewer) return null;
   const state = client.sessionActions.get(conv.key);
   const pendingVerb = state?.target.command.verb;
+  const reasons = { stop: client.sessionActionUnavailable(conv, "stop"), interrupt: client.sessionActionUnavailable(conv, "interrupt") };
+  const sharedReason = reasons.stop && reasons.stop === reasons.interrupt ? reasons.stop : null;
   return (
     <div>
       {(["stop", "interrupt"] as const).map((verb) => {
         const action = pendingVerb === verb ? state : undefined;
-        const reason = client.sessionActionUnavailable(conv, verb);
+        const reason = reasons[verb];
         const label = verb === "stop" ? "Stop" : "Interrupt";
         const selector = action?.target.command.target.selector;
         return (
@@ -1221,10 +1223,11 @@ function SessionActions({ client, conv }: { client: Client; conv: Conversation }
               <button type="button" class="mc-btn" disabled={reason !== null || client.sessionActionBusy(conv, verb)}
                 onClick={() => client.reviewSessionAction(conv, verb)}>Review {verb}</button>
             )}
-            {reason ? <p class="mc-muted">{reason}</p> : null}
+            {reason && !sharedReason ? <p class="mc-muted">{reason}</p> : null}
           </div>
         );
       })}
+      {sharedReason ? <p class="mc-muted">{sharedReason}</p> : null}
     </div>
   );
 }
@@ -1252,13 +1255,14 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
 }) {
   const store = client.store;
   const [rawTrace, setRawTrace] = useState(false);
-  const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 30rem)").matches);
-  useEffect(() => {
-    const query = window.matchMedia("(max-width: 30rem)");
-    const sync = () => setCompact(query.matches);
-    query.addEventListener("change", sync);
-    return () => query.removeEventListener("change", sync);
-  }, []);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const filtersButton = useRef<HTMLButtonElement>(null);
+  const detailsButton = useRef<HTMLButtonElement>(null);
+  const closeFilters = () => {
+    setFiltersOpen(false);
+    if (filtersButton.current?.offsetWidth) filtersButton.current.focus();
+  };
   const epoch = useRef(client.epoch);
   // An unknown generation keeps and resumes nothing: no draft, no selection, no position.
   const unknown = conv.generation === 0;
@@ -1524,46 +1528,34 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         <div class="mc-sources" role="group" aria-label="Visible sources">
           {(["both", "xmsg", "transcript"] as const).map((source) => (
             <button key={source} type="button" class="mc-source" data-source-tab={source} aria-pressed={filter === source}
-              aria-label={source === "both" ? "Both sources" : source === "xmsg" ? "xmsg conversation" : "Harness transcript"}
-              onClick={() => onChoose(source)}>
-              {source === "both" ? "Both" : source === "xmsg" ? "xmsg" : "Transcript"}
+              onClick={() => { onChoose(source); closeFilters(); }}>
+              {source === "both" ? "All" : source === "xmsg" ? "Messages" : "Transcript"}
             </button>
           ))}
         </div>
   );
   const rawTraceControl = (
-          <button type="button" class="mc-btn" aria-pressed={rawTrace} onClick={() => setRawTrace((value) => !value)}>
-            Raw trace
+          <button type="button" class="mc-btn mc-tool-control" aria-label="Show individual tool calls" aria-pressed={rawTrace} onClick={() => setRawTrace((value) => !value)}>
+            <span class="mc-tool-wide">Show individual tool calls</span>
+            <span class="mc-tool-compact" aria-hidden="true">Ungroup</span>
           </button>
   );
-  const activeFilterCount = Number(filter !== "both") +
+  const activeFilterCount = Number(filter !== "both") + Number(rawTrace) +
     (Object.keys(DEFAULT_FILTERS) as (keyof StreamFilters)[]).filter((key) => filters[key] !== DEFAULT_FILTERS[key]).length;
 
-  return (
-    <section class="mc-conv" data-conversation={conv.key} aria-label={`Conversation with ${conv.name}`}>
-      <header class="mc-conv-head">
-        <div class="mc-session-row">
-        <div class="mc-session-identity">
-          <h2 title={conv.name}>{conv.name}</h2>
-          <span class="mc-session-origin" title={`${conv.harness} on ${conv.host}`}>{conv.harness} · {conv.host}</span>
-          <SessionStatus client={client} node={conv.node} id={conv.id} />
-        </div>
-        {!client.viewer ? <SessionDisclosure label="Actions" kind="actions">
-          <SessionActions client={client} conv={conv} />
-        </SessionDisclosure> : null}
-        </div>
-        <div class="mc-session-row mc-session-controls">
-          {!compact ? sources : null}
-          {transcriptSource ? <span class="mc-muted mc-source-status" role="status" data-source-transcript-status={transcriptSource.code}>
-            Transcript: {transcriptSource.label}
-          </span> : null}
-          {messageSource ? <span class="mc-muted mc-source-status" role="status">Messages: {messageSource}</span> : null}
-          {!compact ? rawTraceControl : null}
-          <SessionDisclosure label={`View (${activeFilterCount})`} kind="filters">
-            {compact ? sources : null}
-            <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
-            {compact ? rawTraceControl : null}
-          <p class="mc-conv-meta"><span>{conv.harness} on {conv.host}</span>
+  const contextual: { key: keyof StreamFilters; label: string } | null = filter === "xmsg" ? { key: "xmsgReply", label: "Replies" }
+    : filter === "transcript" ? { key: "txAssistant", label: "Assistant" } : null;
+  const details = (
+    <section id="mc-session-details" class="mc-session-details" aria-label="Session details" hidden={!detailsOpen}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          setDetailsOpen(false);
+          detailsButton.current?.focus();
+        }
+      }}>
+      <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
+          <p class="mc-conv-meta">
             <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
             <SessionStatus client={client} node={conv.node} id={conv.id} detailed />
           </p>
@@ -1586,9 +1578,49 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
             ? <button type="button" class="mc-btn" onClick={() => loadEarlier()}>Load older history</button>
             : null}
         </details>
-          </SessionDisclosure>
+    </section>
+  );
+
+  return (
+    <section class="mc-conv" data-conversation={conv.key} aria-label={`Conversation with ${conv.name}`}>
+      <header class="mc-conv-head">
+        <div class="mc-session-row">
+        <div class="mc-session-identity">
+          <h2 title={conv.name}>{conv.name}</h2>
+          <span class="mc-session-origin" title={`${conv.harness} on ${conv.host}`}>{conv.harness} · {conv.host}</span>
+          <SessionStatus client={client} node={conv.node} id={conv.id} />
+        </div>
+        <button type="button" ref={detailsButton} class="mc-btn" data-session-details-toggle
+          aria-expanded={detailsOpen} aria-controls="mc-session-details" onClick={() => setDetailsOpen(!detailsOpen)}>Details</button>
+        {!client.viewer ? <SessionDisclosure label="Actions" kind="actions">
+          <SessionActions client={client} conv={conv} />
+        </SessionDisclosure> : null}
+        </div>
+        <div class="mc-session-row mc-session-controls" data-filters-open={filtersOpen ? "" : undefined}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && filtersOpen) {
+              event.stopPropagation();
+              closeFilters();
+            }
+          }}>
+          <button ref={filtersButton} class="mc-btn mc-filters-toggle" type="button"
+            aria-expanded={filtersOpen} aria-controls="mc-source-options" onClick={() => setFiltersOpen(!filtersOpen)}>
+            Filters{activeFilterCount ? ` (${activeFilterCount})` : ""}
+          </button>
+          <div id="mc-source-options" class="mc-source-options">
+            {sources}
+            {contextual ? <button class="mc-btn mc-context-filter" type="button" aria-pressed={filters[contextual.key]}
+              onClick={() => onToggleFilter(contextual.key)}>{contextual.label}</button> : null}
+            {showHarness ? rawTraceControl : null}
+          </div>
+          {transcriptSource ? <span class="mc-muted mc-source-status" role="status"
+            title={`Transcript: ${transcriptSource.label}`} data-source-transcript-status={transcriptSource.code}>
+            Transcript: {transcriptSource.label}
+          </span> : null}
+          {messageSource ? <span class="mc-muted mc-source-status" role="status">Messages: {messageSource}</span> : null}
         </div>
       </header>
+      {details}
       <SessionActionStatus client={client} conv={conv} />
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
@@ -1596,7 +1628,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           {store.historyJumpFailed ? "Could not load the latest page. " : null}
           <button type="button" class="mc-btn" disabled={!wsOpen || store.historyLoading}
             onClick={() => client.jumpToLatestHistory()}>{store.historyJumpFailed ? "Retry jump to latest" : "Jump to latest"}</button></p> : null}
-        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${store.historyCursor}`}
+        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${detailsOpen}/${JSON.stringify(filters)}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${store.historyCursor}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus}
           after={<RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />}
