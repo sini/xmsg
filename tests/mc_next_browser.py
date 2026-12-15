@@ -475,7 +475,8 @@ class Fixture:
             if self.hold_hello:
                 return
             offered = msg.get("capabilities")
-            caps = (["harness_live", "harness_live_errors"] if self.harness_live else []) if "harness_live" in offered else self.caps()
+            caps = (["harness_live"] + (["harness_live_errors"] if "harness_live_errors" in offered else [])
+                    if self.harness_live else []) if "harness_live" in offered else self.caps()
             if "harness_live_timestamps" not in (offered or []):
                 caps = [cap for cap in caps if cap != "harness_live_timestamps"]
             if not self.viewer and "send_attribution" in (offered or []):
@@ -1844,8 +1845,12 @@ def cell_live_error_reason(run):
         context, page = run.page(conv_hash(WS1, LEAD))
         try:
             request = wait_live_open(run.fx, attempt)
-            run.fx.send({"v": 1, "type": "error", "re": request["id"], "code": code, "fatal": False})
-            expect(page.locator("[data-live-transcript-state='error']")).to_contain_text(text)
+            hello = next(f for f in reversed(frames_of(run.fx, "hello")) if "harness_live" in f["capabilities"])
+            detailed = "harness_live_errors" in hello["capabilities"]
+            run.fx.send({"v": 1, "type": "error", "re": request["id"],
+                         "code": code if detailed else "unavailable", "fatal": False})
+            expect(page.locator("[data-live-transcript-state='error']")).to_contain_text(
+                text if detailed else "the transcript source is unavailable")
             assert not page.errors, page.errors
         finally:
             context.close()

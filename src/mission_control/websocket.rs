@@ -533,7 +533,7 @@ async fn session(
                 if harness_subscription.as_ref().is_some_and(|(active, _, _)| *active == sequence) {
                     let (_, id, sub) = harness_subscription.take().unwrap();
                     if let Err(code) = result {
-                        let code = if harness_live_errors { code } else { code.without_live_details() };
+                        let code = code.for_live_client(harness_live_errors);
                         if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
                     } else if send_value(&mut socket, &writer, json!({"v":1,"type":"harness_live_end","sub":sub})).await.is_err() {
                         break;

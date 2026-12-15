@@ -44,7 +44,10 @@ pub(super) enum Code {
 }
 
 impl Code {
-    pub(super) fn without_live_details(self) -> Self {
+    pub(super) fn for_live_client(self, detailed: bool) -> Self {
+        if detailed {
+            return self;
+        }
         match self {
             Self::LiveStaleWitness
             | Self::LiveDenied
@@ -588,4 +591,17 @@ fn client_vectors_hit_the_production_decoder() {
         decode(&version, 16, 4096),
         Ok(Request::Hello { protocol: 2, .. })
     ));
+}
+
+#[test]
+fn live_error_detail_uses_negotiated_browser_capability() {
+    for code in [
+        Code::LiveConnect,
+        Code::LiveAuditUnavailable,
+        Code::LiveStaleWitness,
+    ] {
+        assert_eq!(code.for_live_client(true), code);
+        assert_eq!(code.for_live_client(false), Code::Unavailable);
+    }
+    assert_eq!(Code::Forbidden.for_live_client(false), Code::Forbidden);
 }
