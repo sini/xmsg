@@ -830,6 +830,10 @@ pub(super) struct State {
     projection_gate: Option<Arc<super::writer::ProjectionGate>>,
     #[cfg(test)]
     abort_delay: Option<Duration>,
+    #[cfg(test)]
+    abort_fired: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    abort_fired_at: Arc<Mutex<Option<Instant>>>,
 
     masked_nodes: HashSet<String>,
     community_enabled: bool,
@@ -1270,6 +1274,10 @@ impl Authority {
                 projection_gate: None,
                 #[cfg(test)]
                 abort_delay: None,
+                #[cfg(test)]
+                abort_fired: Arc::default(),
+                #[cfg(test)]
+                abort_fired_at: Arc::default(),
 
                 masked_nodes: HashSet::new(),
                 community_enabled: config.community.enable,
@@ -2141,6 +2149,17 @@ impl Authority {
         self.locked().unwrap().abort_delay = Some(delay);
     }
 
+    #[cfg(test)]
+    pub(crate) fn abort_fired_for_test(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<Mutex<Option<Instant>>>) {
+        let state = self.locked().unwrap();
+        (
+            Arc::clone(&state.abort_fired),
+            Arc::clone(&state.abort_fired_at),
+        )
+    }
+
     pub(crate) fn rebind(&self, owner: &str, issuer: &str, subject: &str) -> Result<()> {
         if !bounded(issuer, 2_048) || !bounded(subject, 512) {
             return Err(AuthorityError::Invalid);
@@ -2343,6 +2362,10 @@ struct Registration {
     command_lane: Option<super::command::CommandLane>,
     #[cfg(test)]
     abort_delay: Option<Duration>,
+    #[cfg(test)]
+    abort_fired: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    abort_fired_at: Arc<Mutex<Option<Instant>>>,
 }
 
 #[allow(dead_code, reason = "Mission Control transport registration handle")]
@@ -2387,11 +2410,20 @@ impl Registration {
         let abort_at = change.changed_at + slo / 2;
         #[cfg(test)]
         let abort_delay = self.abort_delay;
+        #[cfg(test)]
+        let abort_fired = Arc::clone(&self.abort_fired);
+        #[cfg(test)]
+        let abort_fired_at = Arc::clone(&self.abort_fired_at);
         self.runtime.spawn(async move {
             tokio::time::sleep_until(abort_at.into()).await;
             #[cfg(test)]
             if let Some(delay) = abort_delay {
                 tokio::time::sleep(delay).await;
+            }
+            #[cfg(test)]
+            {
+                *abort_fired_at.lock().unwrap() = Some(Instant::now());
+                abort_fired.notify_one();
             }
             let _ = socket.shutdown(Shutdown::Both);
         });
@@ -2493,6 +2525,10 @@ impl Authority {
         state.next_live_id = id.checked_add(1).ok_or(AuthorityError::Storage)?;
         #[cfg(test)]
         let abort_delay = state.abort_delay;
+        #[cfg(test)]
+        let abort_fired = Arc::clone(&state.abort_fired);
+        #[cfg(test)]
+        let abort_fired_at = Arc::clone(&state.abort_fired_at);
         state.live.insert(
             id,
             Registration {
@@ -2506,6 +2542,10 @@ impl Authority {
                 command_lane: None,
                 #[cfg(test)]
                 abort_delay,
+                #[cfg(test)]
+                abort_fired,
+                #[cfg(test)]
+                abort_fired_at,
             },
         );
         Ok(Live {

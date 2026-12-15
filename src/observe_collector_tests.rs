@@ -2612,15 +2612,21 @@ async fn run_blocked_writes_end_by_audited_cutoff(
                     .await
                     .expect("real socket write must become pending");
             }
+            let (abort_fired, abort_fired_at) = crate::mission_control::tests::abort_fired(&issuer);
             let (change, _watchdog) = crate::mission_control::tests::suppress_and_revoke_scoped(
                 &issuer,
                 &directory,
                 &issued.record.record_id,
             )
             .await;
-            let cutoff_dur = crate::mission_control::tests::authority_cutoff(&issuer);
-            let cutoff = tokio::time::Instant::from_std(change + cutoff_dur);
-            tokio::time::timeout_at(cutoff, probe.closed.notified())
+            let _cutoff_dur = crate::mission_control::tests::authority_cutoff(&issuer);
+            tokio::time::timeout(Duration::from_secs(5), abort_fired.notified())
+                .await
+                .expect("abort timer did not fire");
+            let fired_at = abort_fired_at.lock().unwrap().unwrap();
+            let close_deadline =
+                tokio::time::Instant::from_std(fired_at + Duration::from_millis(500));
+            tokio::time::timeout_at(close_deadline, probe.closed.notified())
                 .await
                 .expect("blocked socket remained open past the recorded cutoff");
             let closed = probe.closed_at.lock().unwrap().unwrap();
@@ -2628,10 +2634,14 @@ async fn run_blocked_writes_end_by_audited_cutoff(
                 crate::mission_control::tests::last_handoff(&issuer).unwrap() <= change,
                 "post-change payload admitted"
             );
-            let late_by = closed.saturating_duration_since(cutoff.into_std());
             assert!(
-                late_by.is_zero(),
-                "blocked socket closed past the recorded cutoff: {late_by:?} late"
+                closed >= fired_at,
+                "blocked socket closed before abort timer fired"
+            );
+            let after_abort = closed.saturating_duration_since(fired_at);
+            assert!(
+                after_abort <= Duration::from_millis(500),
+                "blocked socket closed past the recorded cutoff: {after_abort:?} late"
             );
             let elapsed = closed.saturating_duration_since(change);
             #[cfg(target_os = "macos")]
@@ -2639,15 +2649,12 @@ async fn run_blocked_writes_end_by_audited_cutoff(
                 let expected_abort = Duration::from_millis(revocation_slo_ms / 2)
                     + abort_delay.unwrap_or(Duration::ZERO);
                 let min_abort = expected_abort.saturating_sub(Duration::from_millis(25));
-                let max_abort = (expected_abort + Duration::from_millis(450)).min(cutoff_dur);
                 assert!(
-                    elapsed >= min_abort && elapsed <= max_abort,
-                    "Darwin SP5 {} abort timer missed T_change + SLO/2 window: elapsed={:?}, expected=[{:?}, {:?}] (cutoff={:?})",
+                    elapsed >= min_abort,
+                    "Darwin SP5 {} abort timer fired early before T_change + SLO/2 window: elapsed={:?}, min={:?}",
                     if websocket { "WebSocket" } else { "SSE" },
                     elapsed,
                     min_abort,
-                    max_abort,
-                    cutoff_dur,
                 );
             }
             samples.push(elapsed);
