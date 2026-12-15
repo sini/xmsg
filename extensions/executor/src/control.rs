@@ -920,7 +920,8 @@ impl ControlService {
             .db
             .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
             .map_err(crate::journal::metadata_error)?;
-        // Contract: one bounded attempt (`RUNTIME_BUSY_TIMEOUT.min(remaining)`); SQLite
+        // Contract: one attempt with SQLite lock-wait (`busy_timeout`) capped to
+        // `RUNTIME_BUSY_TIMEOUT.min(remaining)` (not a hard wall-clock cap on all work inside);
         // `DatabaseBusy`/`DatabaseLocked` maps to `ErrorCode::JournalBusy` with no control retry.
         journal
             .db

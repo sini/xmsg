@@ -2279,6 +2279,8 @@ pub(crate) fn retry_metadata<T>(
         if was_busy && now >= deadline {
             break Err(ErrorCode::JournalBusy.into());
         }
+        // Cap SQLite lock-wait (`busy_timeout`) to the remaining budget; this bounds
+        // lock waiting, not total wall-clock time of all work inside `read`.
         let remaining = deadline.saturating_duration_since(now);
         let desired_cap = restored_timeout.min(remaining);
         if desired_cap != active_cap {
