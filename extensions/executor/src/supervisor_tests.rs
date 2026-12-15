@@ -501,10 +501,64 @@ fn qualified_reconnect_attaches_same_live_owned_lease_without_native_session_or_
 fn admitted_stop_is_executed_by_the_serve_pass_and_reports_stopped() {
     real_acp_fixture(AcpScenario::Stop);
 }
+fn wait_for_observe_drops(
+    observer: &rusqlite::Connection,
+    session: &str,
+    mut on_busy: impl FnMut(),
+) -> Option<i64> {
+    use rusqlite::OptionalExtension;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let result = observer
+            .query_row(
+                "SELECT count FROM observe_drops WHERE session_id=?1 AND generation=?2",
+                rusqlite::params![session, 1],
+                |row| row.get(0),
+            )
+            .optional();
+        match result {
+            Ok(Some(count)) => return Some(count),
+            Ok(None) => {}
+            Err(error) => {
+                assert_eq!(
+                    crate::journal::metadata_error(error),
+                    ErrorCode::JournalBusy
+                );
+                on_busy();
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// An idle notification arriving while another writer holds the journal is dropped and counted,
 /// and the session keeps serving; it is never a reason to end the runtime.
 #[test]
 fn a_busy_journal_drops_an_idle_notification_without_ending_the_session() {
+    // Exercise the polling race independently of the runtime's own write deadline.
+    let probe = tempfile::tempdir().unwrap();
+    let path = probe.path().join("observation.sqlite");
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "CREATE TABLE observe_drops(session_id TEXT, generation INTEGER, count INTEGER);
+         INSERT INTO observe_drops VALUES('fixture',1,1);",
+        )
+        .unwrap();
+    let observer = rusqlite::Connection::open(&path).unwrap();
+    observer.busy_timeout(Duration::ZERO).unwrap();
+    writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    let mut saw_busy = false;
+    let count = wait_for_observe_drops(&observer, "fixture", || {
+        assert!(!saw_busy, "exclusive observation probe did not release");
+        saw_busy = true;
+        writer.execute_batch("ROLLBACK").unwrap();
+    });
+    assert_eq!((count, saw_busy), (Some(1), true));
+
     real_acp_fixture(AcpScenario::IdleNotifyBusy);
 }
 #[test]
@@ -2630,7 +2684,6 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         prompt.write_all(b"R").unwrap();
     }
     if idle_busy {
-        use rusqlite::OptionalExtension;
         let mut idle = accept_fixture(&buffer_barrier, "idle turn end").unwrap();
         let mut notice = [0];
         idle.read_exact(&mut notice).unwrap();
@@ -2675,44 +2728,10 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         let mut drop_marker = [0];
         dropped_signal.read_exact(&mut drop_marker).unwrap();
         assert_eq!(drop_marker, [b'O']);
+        writer.execute_batch("ROLLBACK").unwrap();
         let observer = rusqlite::Connection::open(&configuration.paths.journal).unwrap();
         observer.busy_timeout(Duration::ZERO).unwrap();
-        // A rollback-mode commit can briefly exclude readers. Force the first sample to
-        // see that contention, then let the runtime finish writing the drop count.
-        writer.execute_batch("ROLLBACK; BEGIN EXCLUSIVE").unwrap();
-        let mut exclusive = true;
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        let dropped = loop {
-            let result = observer
-                .query_row(
-                    "SELECT count FROM observe_drops WHERE session_id=?1 AND generation=?2",
-                    rusqlite::params![started.identity.session_id, 1],
-                    |r| r.get::<_, i64>(0),
-                )
-                .optional();
-            match result {
-                Ok(Some(count)) => break Some(count),
-                Ok(None) => {}
-                Err(error) => {
-                    assert_eq!(
-                        crate::journal::metadata_error(error),
-                        ErrorCode::JournalBusy
-                    );
-                    if exclusive {
-                        writer.execute_batch("ROLLBACK").unwrap();
-                        exclusive = false;
-                    }
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        assert!(
-            !exclusive,
-            "the observer must see the forced read contention"
-        );
+        let dropped = wait_for_observe_drops(&observer, &started.identity.session_id, || {});
         let result = fs::read_to_string(trace.with_extension("runtime-result")).ok();
         let shown = crate::execution::journal_reports(
             &service.journal.lock().unwrap().db,
