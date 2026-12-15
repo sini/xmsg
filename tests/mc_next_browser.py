@@ -2055,6 +2055,65 @@ def cell_transcript_tail_legacy(run):
         context.close()
 
 
+def cell_reply_page_overlap(run):
+    original = f"m-{PAIRS - 1}"
+    other = "m-same-text-distinct-id"
+    page_reply = next(entry for entry in history() if entry["event"]["message_id"] == original
+                      and entry["event"]["kind"] == "reply_recorded")
+    REPLIES[other] = REPLIES[original]
+    context, page = open_lead(run)
+    try:
+        run.fx.push(page_reply)
+        run.fx.push({**page_reply, "event": {**page_reply["event"], "message_id": other, "sequence": 9001}})
+        stream = page.locator("[data-stream]")
+        expect(stream.locator(f"[data-item='msg:{other}:1']")).to_have_count(1)
+        expect(stream.locator(f"[data-item='msg:{original}:1']")).to_have_count(1)
+    finally:
+        REPLIES.pop(other, None)
+        context.close()
+
+
+def cell_both_source_status(run):
+    run.fx.harness_tail = True
+    ipad = {"width": 1032, "height": 1376}
+    for error in ("unavailable", None):
+        run.fx.harness_error = error
+        context, page = open_lead(run, context=run.browser.new_context(viewport=ipad))
+        try:
+            expect(page.locator("[data-source-tab='both']")).to_have_attribute("aria-pressed", "true")
+            expect(page.locator("[data-stream] [data-lane='xmsg']").first).to_be_attached()
+            notice = page.locator(".mc-session-controls [data-source-transcript-status]")
+            if error:
+                expect(notice).to_contain_text("Transcript: unavailable")
+            else:
+                expect(page.locator("[data-stream] [data-lane='harness']").first).to_be_attached()
+                expect(notice).to_have_count(0)
+        finally:
+            context.close()
+
+    original_nodes = run.fx.nodes
+
+    def unregistered_nodes():
+        nodes = original_nodes()
+        for node in nodes:
+            for endpoint in node["endpoints"]:
+                if endpoint["descriptor"]["id"] == LEAD:
+                    endpoint["descriptor"]["state"] = "seen"
+        return nodes
+
+    before = len(frames_of(run.fx, "harness_transcript"))
+    run.fx.nodes = unregistered_nodes
+    context, page = open_lead(run, context=run.browser.new_context(viewport=ipad))
+    try:
+        expect(page.locator("[data-stream] [data-lane='xmsg']").first).to_be_attached()
+        expect(page.locator("[data-source-transcript-status='session_not_registered']")).to_contain_text(
+            "Transcript: unavailable — session_not_registered")
+        assert len(frames_of(run.fx, "harness_transcript")) == before
+    finally:
+        run.fx.nodes = original_nodes
+        context.close()
+
+
 def cell_transcript_tail_underfill(run):
     run.fx.harness_tail = True
     run.fx.harness_tail_short = True
@@ -4560,6 +4619,8 @@ CELLS = {
     "transcript-tail-retry": cell_transcript_tail_retry,
     "transcript-tail-legacy": cell_transcript_tail_legacy,
     "transcript-tail-underfill": cell_transcript_tail_underfill,
+    "both-source-status": cell_both_source_status,
+    "reply-page-overlap": cell_reply_page_overlap,
     "transcript-live": cell_transcript_live,
     "claude-live": cell_claude_live,
     "transcript-live-follow": cell_transcript_live_follow,

@@ -15,7 +15,7 @@ import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
   type Access, type Conversation, DEFAULT_FILTERS, type PendingRequest, type Place, type RowText, type StreamFilters,
-  decisionKey, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, listConversations,
+  decisionKey, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
   loadFilters, loadPlace, pickerGroups, requestAtAddress, parseHash, partition, purgeObsolete, recallLast, rememberLast,
   requestCoverage, actionText, requestsFor, requestsHref, rowText, rowsFor, sanitize, saveFilters, savePlace,
   transcriptFilterKey, waitsOnPerson,
@@ -1445,7 +1445,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       </p> : null}
       {showHarness ? (
         <div class="mc-tx-status" data-transcript-label>
-          {typeof target === "string" ? <p data-transcript-state="none">{target}</p>
+          {typeof target === "string" ? <p data-transcript-state="none">{HARNESS_TARGET_REASONS[target]}</p>
             : target.live ? <span data-live-transcript-state={live?.state ?? "opening"}>
                 {live?.state === "gap" || live?.state === "error" ? <>
                   {live.state === "gap" ? "Harness transcript gap." : `Harness transcript unavailable: ${plainWhy(`transcript:${live.error}`)}.`}
@@ -1470,6 +1470,25 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       ) : null}
     {earlierControl}
   </>;
+
+  let transcriptSource: { code: string; label: string } | undefined;
+  if (filter !== "xmsg") {
+    if (!showHarness) transcriptSource = { code: "filtered", label: "filtered out" };
+    else if (!wsOpen && store.reconnecting) transcriptSource = { code: "reconnecting", label: "reconnecting" };
+    else if (typeof target === "string") transcriptSource = { code: target, label: `unavailable — ${target}` };
+    else {
+      const error = target.live ? live?.error : mine?.error;
+      if (error) transcriptSource = { code: "read_failed", label: `unavailable — ${plainWhy(`transcript:${error}`)}` };
+      else if (target.live && live?.state === "gap") transcriptSource = { code: "gap", label: "history gap" };
+      else if (target.live && live?.state === "reconnecting") transcriptSource = { code: "reconnecting", label: "reconnecting" };
+      else if (target.live ? live?.state !== "live" : !mine?.page) transcriptSource = { code: "loading", label: "loading" };
+      else if ((target.live ? live?.rows.length : mine?.page?.events.length) === 0) {
+        transcriptSource = { code: "empty", label: "no entries in this window" };
+      }
+    }
+  }
+  const messageSource = !showXmsg || client.viewer ? null : client.historyError ? "unavailable"
+    : !store.historyLoaded ? "loading" : rows.length === 0 ? "no entries in this window" : null;
 
   const sources = (
         <div class="mc-sources" role="group" aria-label="Visible sources">
@@ -1505,6 +1524,10 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         </div>
         <div class="mc-session-row mc-session-controls">
           {!compact ? sources : null}
+          {transcriptSource ? <span class="mc-muted mc-source-status" role="status" data-source-transcript-status={transcriptSource.code}>
+            Transcript: {transcriptSource.label}
+          </span> : null}
+          {messageSource ? <span class="mc-muted mc-source-status" role="status">Messages: {messageSource}</span> : null}
           {!compact ? rawTraceControl : null}
           <SessionDisclosure label={`View (${activeFilterCount})`} kind="filters">
             {compact ? sources : null}

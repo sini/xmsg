@@ -88,19 +88,31 @@ const UUID = /^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$/;
  * The `harness_transcript` target for a session, or why it has none. Mirrors what the server
  * serves (and the current view asks for): a registered Codex, Claude or agy instance on a healthy node.
  */
-export function harnessTarget(client: Client, c: Conversation, preferLive = true): { node: string; session: string; live: boolean } | string {
-  if (client.viewer) return "Observers do not receive harness transcripts.";
+export const HARNESS_TARGET_REASONS = {
+  viewer: "Observers do not receive harness transcripts.",
+  no_transcript_grant: "This sign-in has no harness transcript grant.",
+  not_instance: "Harness transcripts require a session instance.",
+  unsupported_harness: "Harness transcripts are read from Codex, Claude and agy sessions only.",
+  invalid_session_id: "Harness transcripts require a valid session ID on this host.",
+  session_not_registered: "The session is not registered.",
+  source_unhealthy: "The source host is not reporting healthy.",
+} as const;
+
+export function harnessTarget(client: Client, c: Conversation, preferLive = true):
+  { node: string; session: string; live: boolean } | keyof typeof HARNESS_TARGET_REASONS {
+  if (client.viewer) return "viewer";
   const d = c.entry.descriptor;
   const live = preferLive && client.has("harness_live_lane") &&
     (d.harness === "codex" || (d.harness === "claude" && client.has("harness_live_claude")));
-  if (!live && !client.has("harness_transcript")) return "This sign-in has no harness transcript grant.";
+  if (!live && !client.has("harness_transcript")) return "no_transcript_grant";
+  if (d.kind !== "instance") return "not_instance";
+  if (!["codex", "claude", "agy"].includes(d.harness)) return "unsupported_harness";
   const session = d.id.endsWith(`@${c.node}`) ? d.id.slice(0, -(c.node.length + 1)) : "";
-  if (d.kind !== "instance" || !["codex", "claude", "agy"].includes(d.harness) || !UUID.test(session)) {
-    return "Harness transcripts are read from Codex, Claude and agy sessions only.";
+  if (!UUID.test(session)) return "invalid_session_id";
+  if (d.state !== "registered" && !(live && d.harness === "codex" && d.state === "seen")) {
+    return "session_not_registered";
   }
-  if ((d.state !== "registered" && !(live && d.harness === "codex" && d.state === "seen")) || client.store.nodes.get(c.node)?.status !== "healthy") {
-    return "Harness transcripts are read only while the session is registered and its host is reachable.";
-  }
+  if (client.store.nodes.get(c.node)?.status !== "healthy") return "source_unhealthy";
   return { node: c.node, session, live };
 }
 

@@ -216,6 +216,7 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
 .mc-conv-head { display: grid; grid-template-rows: repeat(2, minmax(36px, auto)); gap: 0; padding-block: 3px; }
 .mc-session-row { display: flex; align-items: center; gap: .4rem; min-width: 0; }
 .mc-session-row .mc-btn, .mc-session-row .mc-source { min-height: 36px; display: inline-flex; align-items: center; }
+.mc-source-status { min-width: 0; overflow-wrap: anywhere; font-size: .8rem; }
 .mc-session-controls .mc-sources { flex-wrap: nowrap; gap: 0; box-shadow: inset 0 0 0 1px var(--line); border-radius: 6px; }
 .mc-session-controls .mc-source { border: 0; border-radius: 0; }
 .mc-session-controls .mc-source:first-child { border-start-start-radius: 6px; border-end-start-radius: 6px; }
