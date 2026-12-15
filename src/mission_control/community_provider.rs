@@ -354,6 +354,7 @@ impl Entry {
             signing_algorithms: entry.signing_algorithms.clone(),
             client_secret_file: entry.client_secret_file.clone(),
             redirect_uri: entry.redirect_uri.clone(),
+            actor_presentation: Default::default(),
             request_offline_access: false,
             provider_auth_params: BTreeMap::new(),
             clock_skew_secs: self.clock_skew_secs,

@@ -232,10 +232,12 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
 /** "history": read-only rows at the address that no generation binding ties to this conversation. */
 type Scope = "history" | "bound";
 
-type FoldRowEntry = { row: ChannelMessageRow; text: Extract<RowText, { kind: "none" | "pending" }> };
+type ReadingRow = ChannelMessageRow & { localSendAlias?: string };
+
+type FoldRowEntry = { row: ReadingRow; text: Extract<RowText, { kind: "none" | "pending" }> };
 
 type Item =
-  | { kind: "msg"; scope: Scope; row: ChannelMessageRow; text: RowText }
+  | { kind: "msg"; scope: Scope; row: ReadingRow; text: RowText }
   | { kind: "outgoing"; scope: "bound"; key: string; order: DisplayKey; send: SendState; alias?: string }
   | { kind: "fold"; scope: Scope; key: string; rows: FoldRowEntry[] }
   | { kind: "section"; scope: Scope; key: string; label: string }
@@ -285,7 +287,7 @@ function displayKey(item: Exclude<Item, { kind: "section" }>): DisplayKey {
 /** Rows with text stay in the reading stream; each non-text run with at least one settled reason
  * folds into one line so transient pending reads never split a fold. */
 export function readingItems(
-  rows: ChannelMessageRow[],
+  rows: ReadingRow[],
   texts: RowText[],
   scope: Scope,
   filters: StreamFilters = DEFAULT_FILTERS,
@@ -684,7 +686,7 @@ function MessageText({ text }: { text: string }) {
 }
 
 function MessageRow({ scope, row, text, names, serverNow, onWant }: {
-  scope: Scope; row: ChannelMessageRow; text: RowText; names: (a: string | undefined) => ResolvedAddressName; serverNow: number;
+  scope: Scope; row: ReadingRow; text: RowText; names: (a: string | undefined) => ResolvedAddressName; serverNow: number;
   onWant: (job: FetchJob) => void;
 }) {
   const at = row.first_at * 1000;
@@ -692,8 +694,9 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
   const to = names(row.to);
   const actor = row.outgoing?.actor;
   const isOutgoing = !!row.outgoing || missionControlSender(row);
+  const alias = actor?.name ?? row.localSendAlias;
   const label = row.outgoing?.mine
-    ? (actor ? `You · ${actor.name}` : "You · Mission Control")
+    ? (alias ? `You · ${alias}` : "You · Mission Control")
     : actor?.name ?? "via Mission Control";
   const hue = actor ? Number.parseInt(actor.key.slice(0, 8), 16) % 360 : undefined;
   return (
@@ -1304,7 +1307,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     if (!send) return [row];
     observed.add(send);
     localTexts.set(row.key, send.text);
-    return [{ ...row, outgoing: { ...attribution, mine: true } }];
+    return [{ ...row, localSendAlias: send.alias, outgoing: { ...attribution, mine: true } }];
   });
   const texts = rows.map((row): RowText => {
     const text = localTexts.get(row.key);
@@ -1386,7 +1389,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const items: Item[] = [
     ...(showXmsg && filters.xmsgSend ? outgoing.filter((send) => !observed.has(send)).map((send): Item => {
       const key = `send:${send.requestId}`;
-      return { kind: "outgoing", scope: "bound", key, send, alias: client.sendDisplay, order: [send.at, conv.node, "xmsg", 0, key] };
+      return { kind: "outgoing", scope: "bound", key, send, alias: send.alias, order: [send.at, conv.node, "xmsg", 0, key] };
     }) : []),    ...(showXmsg ? readingItems(history, history.map((r) => textOf.get(r.key)!), "history", filters) : []),
     ...(showXmsg ? readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters) : []),
     ...txSource.filter(({ ev }) => showHarness && filters[transcriptFilterKey(ev)]).map(({ ev, timestamp, offset, incarnation }): Item => {

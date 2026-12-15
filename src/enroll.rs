@@ -944,6 +944,7 @@ mod hub_entry_tests {
                     email_verified: false,
                     hd: None,
                     groups: vec![],
+                    display_name: None,
                     preferred_username: None,
                 },
                 &VerifiedCsr::parse_pem(&csr).unwrap(),

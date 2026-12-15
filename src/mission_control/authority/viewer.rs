@@ -485,8 +485,8 @@ impl Authority {
             return self.login_owner(
                 &mut state,
                 email.ok_or(AuthorityError::Denied)?,
-                &claims.iss,
-                &claims.sub,
+                (&claims.iss, &claims.sub),
+                claims.display_name.as_deref(),
                 refresh,
                 at,
             );

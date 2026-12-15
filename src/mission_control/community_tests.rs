@@ -92,6 +92,7 @@ async fn n6_community_record_is_refused_on_every_owner_only_route() {
         email_verified: true,
         hd: None,
         groups: Vec::new(),
+        display_name: None,
         preferred_username: None,
     };
     let issued = issuer
@@ -285,6 +286,7 @@ async fn s2_community_record_is_never_offered_send() {
         email_verified: true,
         hd: None,
         groups: Vec::new(),
+        display_name: None,
         preferred_username: None,
     };
     let community = issuer

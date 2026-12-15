@@ -384,12 +384,10 @@ async fn session(
         {
             hello["actor"]["send_scope"] = json!(hex::encode(&Sha256::digest(binding)[..16]));
         }
-        if let Some(actor) = issuer
-            .authority
-            .locked()
-            .ok()
-            .and_then(|state| super::send::display_actor(&issuer.config, &state, &record))
-        {
+        if let Some(actor) = issuer.authority.locked().ok().and_then(|state| {
+            let actor = state.send_actor(&record).ok().flatten()?;
+            super::send::display_actor(&record.principal, &actor)
+        }) {
             hello["actor"]["send_alias"] = json!(actor.name);
         }
     }
@@ -2335,7 +2333,10 @@ async fn drain(
                     }
                 }
             }
-            if state.replay_through.is_some_and(|max| event.seq <= max) {
+            if event.repeated_exchange && message["delta"].get("outgoing").is_none() {
+                continue;
+            }
+            if event.repeated_exchange || state.replay_through.is_some_and(|max| event.seq <= max) {
                 message["replayed"] = json!(true);
             }
             let nodes: Vec<_> = delta.history_nodes().collect();

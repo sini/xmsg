@@ -35,6 +35,7 @@ pub(super) struct Sequenced {
     pub seq: u64,
     pub at: i64,
     pub delta: Delta,
+    pub repeated_exchange: bool,
 }
 
 struct Entry {
@@ -234,7 +235,7 @@ impl Hub {
         self.attention.extend(next_items);
         self.nodes.insert(node.node.clone(), Arc::new(node));
         for (delta, bytes) in entries {
-            self.append_encoded(delta, bytes, at, now);
+            self.append_encoded(delta, bytes, at, now, false);
         }
         Ok(())
     }
@@ -344,11 +345,66 @@ impl Hub {
             })?;
         let bytes = serde_json::to_vec(&delta)?.len();
         debug_assert_eq!(seq, self.seq + 1);
-        self.append_encoded(delta, bytes, at, now);
+        self.append_encoded(delta, bytes, at, now, false);
         Ok(())
     }
 
-    fn append_encoded(&mut self, delta: Delta, bytes: usize, at: i64, now: Instant) {
+    pub(super) fn repeat_send_exchange(
+        &mut self,
+        message_id: &str,
+        endpoint: &str,
+        at: i64,
+        now: Instant,
+    ) -> Result<(), serde_json::Error> {
+        self.expire(now);
+        let mut nodes = std::collections::HashSet::new();
+        let corrections: Vec<_> = self
+            .replay
+            .iter()
+            .rev()
+            .filter_map(|entry| {
+                let update = &entry.update;
+                let Delta::Exchange { node, event } = &update.delta else {
+                    return None;
+                };
+                if update.repeated_exchange
+                    || !self.current(update)
+                    || event.message_id.as_deref() != Some(message_id)
+                    || event.to.as_deref() != Some(endpoint)
+                    || event.reply_id.is_some()
+                    || !event
+                        .from
+                        .as_deref()
+                        .and_then(|address| address.rsplit_once('@'))
+                        .is_some_and(|(sender, _)| {
+                            matches!(sender, super::send::SENDER | super::send::LEAF_PRINCIPAL)
+                        })
+                    || !nodes.insert(node)
+                {
+                    return None;
+                }
+                Some((update.delta.clone(), entry.bytes))
+            })
+            .collect();
+        if self.seq.saturating_add(corrections.len() as u64) > MAX_SEQUENCE {
+            return Err(<serde_json::Error as serde::ser::Error>::custom(
+                "sequence exhausted",
+            ));
+        }
+        for (delta, bytes) in corrections {
+            self.append_encoded(delta, bytes, at, now, true);
+        }
+        Ok(())
+    }
+
+    fn append_encoded(
+        &mut self,
+        delta: Delta,
+        bytes: usize,
+        at: i64,
+        now: Instant,
+        repeated_exchange: bool,
+    ) {
         self.seq += 1;
         if bytes <= self.limits.bytes {
             self.bytes += bytes;
@@ -357,6 +413,7 @@ impl Hub {
                     seq: self.seq,
                     at,
                     delta,
+                    repeated_exchange,
                 }),
                 inserted: now,
                 bytes,
@@ -473,6 +530,7 @@ impl Hub {
                 delta,
                 seq: entry.update.seq,
                 at: entry.update.at,
+                repeated_exchange: entry.update.repeated_exchange,
             });
         }
         if events.len() == retained {
@@ -522,6 +580,49 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_attribution_repeats_only_the_current_exact_exchange() {
+        let mut hub = Hub::new(ReplayLimits {
+            events: 8,
+            bytes: 32 * 1024,
+            window: Duration::from_secs(120),
+            queue_bytes: 32 * 1024,
+            queue_messages: 8,
+        })
+        .unwrap();
+        let now = Instant::now();
+        let event = serde_json::from_value(serde_json::json!({
+            "sequence": 17, "observed_at": 1, "persisted_at": 1,
+            "kind": "message_recorded", "from": "mission-control@collector",
+            "to": "session@n1", "message_id": "msg", "available": "not_recorded"
+        }))
+        .unwrap();
+        hub.append(
+            Delta::Exchange {
+                node: "n1".into(),
+                event,
+            },
+            1,
+            now,
+        )
+        .unwrap();
+        hub.repeat_send_exchange("msg", "sibling@n1", 2, now)
+            .unwrap();
+        hub.repeat_send_exchange("other", "session@n1", 2, now)
+            .unwrap();
+        assert_eq!(hub.seq, 1);
+        hub.repeat_send_exchange("msg", "session@n1", 2, now)
+            .unwrap();
+        assert_eq!(hub.seq, 2);
+        let repeated = &hub.replay.back().unwrap().update;
+        assert!(repeated.repeated_exchange);
+        assert!(matches!(&repeated.delta, Delta::Exchange { event, .. } if event.sequence == 17));
+        hub.history_barriers.insert("n1".into(), hub.seq);
+        hub.repeat_send_exchange("msg", "session@n1", 3, now)
+            .unwrap();
+        assert_eq!(hub.seq, 2);
+    }
 
     #[test]
     fn vr3_viewer_projection_filters_snapshot_attention_live_and_replay() {

@@ -13,6 +13,7 @@ fn claims(iss: &str, email: Option<&str>, sub: &str, groups: &[&str]) -> Verifie
         email_verified: email.is_some(),
         hd: None,
         groups: groups.iter().map(|group| (*group).into()).collect(),
+        display_name: None,
         preferred_username: None,
     }
 }

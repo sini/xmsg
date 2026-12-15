@@ -919,7 +919,8 @@ export class RosterStore {
           const nodeName = d.node as string;
           const nv = this.nodes.get(nodeName);
           const ev = d.event as ExportEvent;
-          if (nv && !nv.history_hidden && nv.status !== "removed_retained") {
+          if (nv && !nv.history_hidden && nv.status !== "removed_retained" &&
+              !nv.exchanges.some(({ event }) => event.sequence === ev.sequence && event.kind === ev.kind)) {
             nv.exchanges.push({ event: ev });
             if (nv.exchanges.length > 200) nv.exchanges.shift();
           }

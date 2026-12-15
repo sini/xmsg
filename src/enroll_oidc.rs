@@ -663,6 +663,7 @@ impl Provider {
             email_verified,
             hd: claims.additional_claims().hd.clone(),
             groups: claims.additional_claims().groups.clone(),
+            display_name: None,
             preferred_username: claims.preferred_username().map(|v| v.to_string()),
         })
     }

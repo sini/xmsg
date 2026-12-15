@@ -399,6 +399,7 @@ pub(crate) async fn network_server(
             email_verified: false,
             hd: None,
             groups: vec![],
+            display_name: None,
             preferred_username: None,
         };
         let issued = h

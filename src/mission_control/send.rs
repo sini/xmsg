@@ -53,14 +53,6 @@ pub(super) fn text_fits(text: &str) -> bool {
 /// The fixed sender label. It is display only: the audit row is the attribution of record.
 pub(super) const SENDER: &str = "mission-control";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct DisplayAlias {
-    pub issuer: String,
-    pub subject: String,
-    pub name: String,
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DisplayActor {
@@ -69,20 +61,15 @@ pub(super) struct DisplayActor {
 }
 
 pub(super) fn display_actor(
-    config: &super::Config,
-    state: &super::authority::State,
-    record: &super::authority::Record,
+    principal: &str,
+    actor: &crate::owner_attested_send::Actor,
 ) -> Option<DisplayActor> {
     use sha2::{Digest as _, Sha256};
-    let (issuer, subject) = state.send_display_identity(record).ok().flatten()?;
-    let alias = config
-        .send_display_aliases
-        .iter()
-        .find(|alias| alias.issuer == issuer && alias.subject == subject)?;
-    let identity = serde_json::to_vec(&(&record.principal, issuer, subject)).ok()?;
+    let name = actor.display_name.clone()?;
+    let identity = serde_json::to_vec(&(principal, &actor.issuer, &actor.subject)).ok()?;
     Some(DisplayActor {
         key: hex::encode(&Sha256::digest(identity)[..16]),
-        name: alias.name.clone(),
+        name,
     })
 }
 
@@ -90,6 +77,8 @@ pub(super) fn display_actor(
 #[serde(deny_unknown_fields)]
 pub(super) struct SendAttribution {
     pub actor: Option<DisplayActor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_actor: Option<crate::owner_attested_send::Actor>,
     pub state_epoch: String,
     pub incarnation: u64,
 }
@@ -413,18 +402,6 @@ mod tests {
     fn observed_send_attribution_is_exact_scoped_and_presentation_only() {
         let mut config = super::super::tests::config("https://issuer.example");
         config.allowlist = Some(vec!["alice@example.org".into(), "other@example.org".into()]);
-        config.send_display_aliases = vec![
-            DisplayAlias {
-                issuer: config.issuer.clone(),
-                subject: "alice-sub".into(),
-                name: "Ada".into(),
-            },
-            DisplayAlias {
-                issuer: config.issuer.clone(),
-                subject: "other-sub".into(),
-                name: "Ada".into(),
-            },
-        ];
         config.validate().unwrap();
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
@@ -434,12 +411,24 @@ mod tests {
             config.authority_config(vec!["n1".into()]).unwrap(),
         )
         .unwrap();
-        let alice = authority
-            .login("alice@example.org", &config.issuer, "alice-sub", None)
-            .unwrap();
-        let other = authority
-            .login("other@example.org", &config.issuer, "other-sub", None)
-            .unwrap();
+        let login = |email: &str, subject: &str| {
+            let claims = crate::enroll_ca::VerifiedClaims {
+                provider: config.issuer.clone(),
+                iss: config.issuer.clone(),
+                sub: subject.into(),
+                email: Some(email.into()),
+                email_verified: true,
+                hd: None,
+                groups: Vec::new(),
+                preferred_username: None,
+                display_name: Some("Ada".into()),
+            };
+            authority
+                .login_verified(&claims, &config.issuer, None, None)
+                .unwrap()
+        };
+        let alice = login("alice@example.org", "alice-sub");
+        let other = login("other@example.org", "other-sub");
         let machine = authority
             .mint_machine(
                 &alice.record.principal,
@@ -450,14 +439,21 @@ mod tests {
             )
             .unwrap();
         let state = authority.locked().unwrap();
-        let actor = display_actor(&config, &state, &alice.record).unwrap();
+        let verified = state.send_actor(&alice.record).unwrap().unwrap();
+        let actor = display_actor(&alice.record.principal, &verified).unwrap();
         assert_ne!(
             actor.key,
-            display_actor(&config, &state, &other.record).unwrap().key
+            display_actor(
+                &other.record.principal,
+                &state.send_actor(&other.record).unwrap().unwrap()
+            )
+            .unwrap()
+            .key
         );
         let key = actor.key.clone();
         let snapshot = serde_json::to_string(&SendAttribution {
             actor: Some(actor),
+            verified_actor: Some(verified),
             state_epoch: EPOCH.into(),
             incarnation: 4,
         })

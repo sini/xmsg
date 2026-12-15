@@ -273,6 +273,45 @@ async fn token_checks_bind_original_signature_issuer_and_nonce() {
     assert!(verify(&second_flow, &second_token).is_ok());
     assert!(matches!(verify(&flow, &second_token), Err(Error::Issuer)));
 
+    for (issuer, claim, request_profile) in [
+        (ISSUER, "preferred_username", true),
+        (OTHER_ISSUER, "screen_name", false),
+    ] {
+        let mut flow = provider(issuer, &key);
+        flow.config.actor_presentation.insert(
+            issuer.into(),
+            ActorPresentation {
+                request_profile,
+                display_claims: vec![claim.into()],
+            },
+        );
+        let pending = flow.begin(None).unwrap();
+        let url = reqwest::Url::parse(&pending.authorization_url).unwrap();
+        let scopes = url.query_pairs().find(|(key, _)| key == "scope").unwrap().1;
+        assert_eq!(
+            scopes.split_whitespace().any(|scope| scope == "profile"),
+            request_profile
+        );
+        for (name, expected) in [
+            (None, None),
+            (Some("Ada 团队"), Some("Ada 团队")),
+            (Some("Ada\u{202e}"), None),
+            (Some(" Ada\n "), None),
+        ] {
+            let mut payload = claims(issuer);
+            payload["name"] = json!("Unselected claim");
+            if let Some(name) = name {
+                payload[claim] = json!(name);
+            }
+            let verified = verify(&flow, &signed(header.clone(), payload, &key)).unwrap();
+            assert_eq!(
+                (verified.iss.as_str(), verified.sub.as_str()),
+                (issuer, "owner-id")
+            );
+            assert_eq!(verified.display_name.as_deref(), expected);
+        }
+    }
+
     let mut different_nonce = claims(ISSUER);
     different_nonce["nonce"] = json!("wrong-nonce");
     let replay = signed(header, different_nonce, &key);

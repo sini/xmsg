@@ -41,6 +41,7 @@ fn claims(email: &str, groups: &[&str]) -> VerifiedClaims {
         email_verified: true,
         hd: None,
         groups: groups.iter().map(|group| (*group).into()).collect(),
+        display_name: None,
         preferred_username: None,
     }
 }

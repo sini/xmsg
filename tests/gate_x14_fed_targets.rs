@@ -1033,7 +1033,10 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
             "mc-leaf":{"address":"127.0.0.1:1","pin":leaf.2,"leaf":true,"allow":["send","relayed"]},
             "other-peer":{"address":"127.0.0.1:1","pin":other.2,"leaf":true,"allow":["send"]},
         },
-        "owner_attested_send":{"accept":{"leaf":leaf.2,"issuer":"https://owner-issuer.test","subject":"owner-sub","display_name":"sini & <team>"}},
+        "owner_attested_send":{"accept":{"leaf":leaf.2,"owners":[
+            {"issuer":"https://owner-issuer.test","subject":"owner-sub"},
+            {"issuer":"https://second-issuer.test","subject":"second-sub"}
+        ]}},
     }).to_string()).unwrap();
     let node = create_fed_test_node_with_map("owner-target", peers, host, vec![], None, None).await;
     let (_socket, inbox) =
@@ -1089,8 +1092,14 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
     for (arm, marked) in [
         ("valid", true),
         ("replay", false),
+        ("second-owner", true),
+        ("legacy-v1", true),
+        ("no-name", true),
+        ("unsafe-name", true),
         ("forged-peer", false),
         ("wrong-subject", false),
+        ("swapped-pair", false),
+        ("unknown-issuer", false),
         ("stripped", false),
         ("relay", false),
         ("replacement", false),
@@ -1111,12 +1120,35 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
                 "forwarder":xmsg::node::node_name_from_pin(&leaf.2).unwrap(),
             });
         }
-        let mark = serde_json::json!({
-            "version":1,"issuer":"https://owner-issuer.test","subject":if arm == "wrong-subject" { "sini & <team>" } else { "owner-sub" },
+        let issuer = match arm {
+            "second-owner" => "https://second-issuer.test",
+            "unknown-issuer" => "https://unknown-issuer.test",
+            _ => "https://owner-issuer.test",
+        };
+        let subject = match arm {
+            "wrong-subject" => "sini & <团队>",
+            "second-owner" | "swapped-pair" => "second-sub",
+            _ => "owner-sub",
+        };
+        let mut mark = serde_json::json!({
+            "version":2,
+            "actor":{"issuer":issuer,"subject":subject},
             "node":node.name,"endpoint":format!("{ENDPOINT}@{}",node.name),"state_epoch":"epoch-fixture",
             "incarnation":1,"message_id":id,"body_sha256":hex::encode(Sha256::digest(text.as_bytes())),
             "issued_at":now,"expires_at":now+300,
         });
+        if arm == "legacy-v1" {
+            mark.as_object_mut().unwrap().remove("actor");
+            mark["version"] = serde_json::json!(1);
+            mark["issuer"] = serde_json::json!(issuer);
+            mark["subject"] = serde_json::json!(subject);
+        } else if arm != "no-name" {
+            mark["actor"]["display_name"] = serde_json::json!(if arm == "unsafe-name" {
+                "sini\u{200f}"
+            } else {
+                "sini & <团队>"
+            });
+        }
         if arm == "replacement" {
             node.db
                 .lock()
@@ -1166,10 +1198,17 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
             "{arm}"
         );
         assert_eq!(
-            content.contains("sini &amp; &lt;team&gt; via Mission Control (MC-attested)"),
-            marked,
+            content.contains("sini &amp; &lt;团队&gt; via Mission Control (MC-attested)"),
+            marked && !matches!(arm, "legacy-v1" | "no-name" | "unsafe-name"),
             "{arm}"
         );
+        if matches!(arm, "legacy-v1" | "no-name" | "unsafe-name") {
+            assert!(
+                content.contains("Owner via Mission Control (MC-attested)"),
+                "{arm}"
+            );
+        }
+        assert!(!content.contains("owner-sub"), "raw subject leaked");
         assert_eq!(line["message"]["role"], "user");
         assert!(
             content.contains(text)
@@ -1178,4 +1217,150 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
             "{arm}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "set XMSG_OWNER_ATTESTED_OLD_BIN to the previous daemon binary"]
+async fn owner_attested_v2_to_old_daemon_is_delivered_once_without_a_label() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+
+    let old = std::env::var_os("XMSG_OWNER_ATTESTED_OLD_BIN").expect("old xmsg binary");
+    let root = tempdir().unwrap();
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let sessions = root.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    const ENDPOINT: &str = "7285c7d2-0ee9-40ff-a608-20aa42032ba3";
+    let (_socket, inbox) = create_claude_session_fixture(&sessions, ENDPOINT, "old-receiver");
+    let leaf = generate_self_signed_ed25519("mc-leaf").unwrap();
+    let host = generate_self_signed_ed25519("old-target").unwrap();
+    let cert = |der: &[u8]| {
+        format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            STANDARD.encode(der)
+        )
+    };
+    let key = |der: &[u8]| {
+        format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            STANDARD.encode(der)
+        )
+    };
+    let write = |name: &str, value: String| {
+        let path = root.path().join(name);
+        fs::write(&path, value).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    };
+    let peer_config = write("peers.json", serde_json::json!({
+        "peers":{"mc-leaf":{"address":"127.0.0.1:1","pin":leaf.2,"leaf":true,"allow":["send"]}},
+        "owner_attested_send":{"accept":{"leaf":leaf.2,"issuer":"https://issuer.test","subject":"old-owner"}}
+    }).to_string());
+    let database = root.path().join("messages.db");
+    let mut daemon = tokio::process::Command::new(old)
+        .env_clear()
+        .env("HOME", root.path())
+        .env("XDG_RUNTIME_DIR", root.path())
+        .env("NO_COLOR", "1")
+        .args(["serve", "--fed-listen", "127.0.0.1:0", "--fed-cert"])
+        .arg(write("host.crt", cert(&host.0)))
+        .arg("--fed-key")
+        .arg(write("host.key", key(&host.1)))
+        .arg("--peers-file")
+        .arg(peer_config)
+        .arg("--db-path")
+        .arg(&database)
+        .arg("--sessions-dir")
+        .arg(&sessions)
+        .arg("--agent-sock")
+        .arg(root.path().join("agent.sock"))
+        .arg("--register-sock")
+        .arg(root.path().join("register.sock"))
+        .arg("--http-sock")
+        .arg(root.path().join("http.sock"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(daemon.stdout.take().unwrap()).lines();
+    let address = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let line = lines.next_line().await.unwrap().expect("old daemon exited");
+            if line.contains("starting federation mTLS listener") {
+                let address = line
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("listen="))
+                    .expect("old daemon listen address");
+                break address.parse::<std::net::SocketAddr>().unwrap();
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .identity(
+            reqwest::Identity::from_pem(format!("{}{}", cert(&leaf.0), key(&leaf.1)).as_bytes())
+                .unwrap(),
+        )
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let message_id = ulid::Ulid::new().to_string();
+    let now = storage::now_epoch_secs();
+    let node = xmsg::node::local_node_name();
+    let body = "synthetic old-receiver compatibility";
+    let packet = serde_json::json!({
+        "message":{"v":xmsg::fed::WIRE_VERSION,"id":message_id,
+            "origin":{"service":"mission-control","node":"mc-leaf"},"to":{"ref":ENDPOINT},
+            "body":body,"thread_id":message_id,"created_at":now},
+        "attestation":{"version":2,
+            "actor":{"issuer":"https://issuer.test","subject":"old-owner","display_name":"Synthetic Name"},
+            "node":node,"endpoint":format!("{ENDPOINT}@{node}"),"state_epoch":"synthetic-epoch","incarnation":1,
+            "message_id":message_id,"body_sha256":hex::encode(Sha256::digest(body.as_bytes())),
+            "issued_at":now,"expires_at":now+300}
+    });
+    for _ in 0..2 {
+        let response = client
+            .post(format!(
+                "https://{address}/fed/v2/messages/owner-attestation"
+            ))
+            .header("content-type", "application/json")
+            .body(packet.to_string())
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let receipt = response.text().await.unwrap();
+        assert!(status.is_success(), "{status} {receipt}");
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while inbox.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let lines = inbox.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains(&message_id));
+        assert!(lines[0].contains(body));
+        assert!(!lines[0].contains("Synthetic Name"));
+        assert!(!lines[0].contains("mc-attested-owner"));
+    }
+    let db =
+        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let accepted: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM owner_attested_sends WHERE message_id=?1 AND accepted=1",
+            [&message_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(accepted, 0);
+    daemon.kill().await.unwrap();
 }

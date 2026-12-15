@@ -548,7 +548,7 @@ mod tests {
             authority
                 .locked()
                 .unwrap()
-                .owner_send_identity(&reviewer.record)
+                .owner_send_actor(&reviewer.record)
                 .unwrap(),
             None,
         );

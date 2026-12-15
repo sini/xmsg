@@ -550,6 +550,14 @@ impl Authority {
                 save_general_refresh(&tx, &principal, refresh, at)?;
             }
         }
+        if chosen.preset == Some(GrantPreset::Owner) {
+            super::store_verified_send_name(
+                &tx,
+                &claims.iss,
+                &claims.sub,
+                claims.display_name.as_deref(),
+            )?;
+        }
         let issued = issue_general(&tx, &self.config, &principal, next, at, chosen, proof)?;
         let detail = serde_json::json!({
             "coalesced": decision.coalesced,
@@ -1081,6 +1089,7 @@ mod tests {
             email_verified: email.is_some(),
             hd: None,
             groups: Vec::new(),
+            display_name: None,
             preferred_username: None,
         };
         authority.login_with_grants(
@@ -1520,6 +1529,7 @@ mod lifetime_gate_probes {
             email_verified: true,
             hd: None,
             groups: Vec::new(),
+            display_name: None,
             preferred_username: None,
         };
         let fresh_login = authority

@@ -719,6 +719,12 @@ CREATE TABLE IF NOT EXISTS metadata (
     id INTEGER PRIMARY KEY CHECK(id = 1), generation INTEGER NOT NULL, allowlist TEXT NOT NULL,
     nodes TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS verified_send_names (
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY(issuer, subject)
+);
 CREATE TABLE IF NOT EXISTS owners (
     principal TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, issuer TEXT NOT NULL,
     subject TEXT NOT NULL, entitled INTEGER NOT NULL, UNIQUE(issuer, subject)
@@ -1015,11 +1021,36 @@ impl State {
             .map_err(Into::into)
     }
 
-    pub(super) fn owner_send_identity(&self, record: &Record) -> Result<Option<(String, String)>> {
+    pub(super) fn send_actor(
+        &self,
+        record: &Record,
+    ) -> Result<Option<crate::owner_attested_send::Actor>> {
+        let Some((issuer, subject)) = self.send_display_identity(record)? else {
+            return Ok(None);
+        };
+        let display_name = self
+            .conn
+            .query_row(
+                "SELECT name FROM verified_send_names WHERE issuer=?1 AND subject=?2",
+                params![issuer, subject],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(Some(crate::owner_attested_send::Actor {
+            issuer,
+            subject,
+            display_name,
+        }))
+    }
+
+    pub(super) fn owner_send_actor(
+        &self,
+        record: &Record,
+    ) -> Result<Option<crate::owner_attested_send::Actor>> {
         if record.grants != Grants::Owner {
             return Ok(None);
         }
-        self.send_display_identity(record)
+        self.send_actor(record)
     }
 
     pub(super) fn approval_decision_carrier(
@@ -1356,6 +1387,27 @@ impl State {
     }
 }
 
+fn store_verified_send_name(
+    db: &Connection,
+    issuer: &str,
+    subject: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    if let Some(name) = name.filter(|name| crate::owner_attested_send::valid_display_name(name)) {
+        db.execute(
+            "INSERT INTO verified_send_names VALUES(?1,?2,?3)
+             ON CONFLICT(issuer,subject) DO UPDATE SET name=excluded.name",
+            params![issuer, subject, name],
+        )?;
+    } else {
+        db.execute(
+            "DELETE FROM verified_send_names WHERE issuer=?1 AND subject=?2",
+            params![issuer, subject],
+        )?;
+    }
+    Ok(())
+}
+
 impl Authority {
     #[cfg(test)]
     pub(crate) fn login(
@@ -1378,18 +1430,19 @@ impl Authority {
         at: i64,
     ) -> Result<Issued> {
         let mut state = self.locked()?;
-        self.login_owner(&mut state, email, iss, sub, refresh, at)
+        self.login_owner(&mut state, email, (iss, sub), None, refresh, at)
     }
 
     fn login_owner(
         &self,
         state: &mut State,
         email: &str,
-        iss: &str,
-        sub: &str,
+        identity: (&str, &str),
+        display_name: Option<&str>,
         refresh: Option<&[u8]>,
         at: i64,
     ) -> Result<Issued> {
+        let (iss, sub) = identity;
         if !bounded(email, 320) || !bounded(iss, 2_048) || !bounded(sub, 512) {
             return Err(AuthorityError::Denied);
         }
@@ -1441,6 +1494,7 @@ impl Authority {
             audit(&tx, at, "owner_bound", Some(&principal), None)?;
             principal
         };
+        store_verified_send_name(&tx, iss, sub, display_name)?;
         if let Some(refresh) = refresh {
             save_refresh(&tx, &owner, refresh, at)?;
         }
@@ -2817,6 +2871,7 @@ mod tests {
                     email_verified: false,
                     hd: None,
                     groups: Vec::new(),
+                    display_name: None,
                     preferred_username: None,
                 },
                 ISSUER,
@@ -2829,11 +2884,14 @@ mod tests {
         {
             let state = authority.locked().unwrap();
             assert_eq!(
-                state.owner_send_identity(&owner.record).unwrap(),
+                state
+                    .owner_send_actor(&owner.record)
+                    .unwrap()
+                    .map(|actor| (actor.issuer, actor.subject)),
                 Some((ISSUER.into(), "actor-subject".into()))
             );
-            assert_eq!(state.owner_send_identity(&native.record).unwrap(), None);
-            assert_eq!(state.owner_send_identity(&grantee.record).unwrap(), None);
+            assert_eq!(state.owner_send_actor(&native.record).unwrap(), None);
+            assert_eq!(state.owner_send_actor(&grantee.record).unwrap(), None);
             assert_eq!(
                 state
                     .approval_decision_carrier(&owner.record.record_id)

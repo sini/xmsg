@@ -114,6 +114,7 @@ pub struct VerifiedClaims {
     pub hd: Option<String>,
     pub groups: Vec<String>,
     pub preferred_username: Option<String>,
+    pub display_name: Option<String>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceProjection {

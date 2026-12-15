@@ -148,6 +148,7 @@ impl Github {
             email_verified: false,
             hd: None,
             groups: Vec::new(),
+            display_name: None,
             preferred_username: user
                 .login
                 .filter(|login| token_like(login, 128))

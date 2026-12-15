@@ -1446,8 +1446,8 @@ after reconnect, without resubmitting the send. The terminal
 
 The embedded Mission Control leaf can use `POST /fed/v2/messages/owner-attestation` on a
 direct, authenticated peer connection. Ordinary sends still use `POST /fed/v2/messages`.
-The extension carries a version-1 mark for the exact owner issuer and subject, message ID,
-body digest and live endpoint incarnation. The mark expires five minutes after issuance.
+The extension carries a version-2 mark containing the verified owner issuer, subject, and optional
+display name, bound to the message ID, body digest and live endpoint incarnation. The mark expires five minutes after issuance.
 A receiver allows up to 30 seconds of future clock skew at admission and checks the same
 expiry again before handoff. This timing does not change history retention.
 
@@ -1462,7 +1462,7 @@ delivers the message without attribution.
 
 In the embedded leaf's wrapped peers file, set `owner_attested_send.send_to` to the canonical
 node names of upgraded direct receivers. In each receiver's peers file, configure the exact
-accepted leaf identity and the local owner's verified OIDC issuer and subject.
+accepted leaf identity and each authorized owner's exact OIDC issuer and subject pair.
 
 ```json
 {
@@ -1470,9 +1470,10 @@ accepted leaf identity and the local owner's verified OIDC issuer and subject.
   "owner_attested_send": {
     "accept": {
       "leaf": "spiffe://example.test/host/collector/user/owner",
-      "issuer": "https://identity.example.test",
-      "subject": "owner-subject-at-this-issuer",
-      "display_name": "sini"
+      "owners": [
+        {"issuer": "https://identity.example.test", "subject": "owner-subject-at-this-issuer"},
+        {"issuer": "https://other.example.test", "subject": "owner-subject-at-other-issuer"}
+      ]
     }
   }
 }
@@ -1483,11 +1484,17 @@ attribution settings separately. The same setting also accepts an exact SPKI SHA
 Omit `accept` to disable attribution at the recipient. Omit `send_to` to keep the legacy route
 at the sender. No hub may vouch for the mark, and the feature grants no send or approval right.
 
-The optional receiver-local `accept.display_name` is an alias for the exact
-issuer and subject in that acceptance entry. After the direct owner mark passes
-the final handoff check, the recipient sees the escaped alias, for example
-**sini via Mission Control (MC-attested)**. Missing or invalid names use
-**Owner via Mission Control (MC-attested)**. Names are bounded to 128 bytes
-after trimming and may not contain embedded controls or line breaks. The
-recipient does not see the raw OAuth claims. The alias supplies no sender proof
-and does not affect grants, warnings, or the opt-in.
+After the direct mark passes the final handoff check, the recipient sees the
+escaped name from the verified ID token, for example **Ada via Mission Control
+(MC-attested)**. Missing or unusable names and accepted version-1 marks use
+**Owner via Mission Control (MC-attested)**. Display names are bounded to 128 bytes
+and exclude controls and bidirectional formatting characters. Raw issuer and
+subject claims stay out of the rendered message. Names do not affect admission.
+
+New receivers still read the legacy single `issuer` and `subject` settings.
+Install the new receiver before writing the `owners` list or enabling version-2
+attribution at the sender. A receiver that understands the owner-attestation
+route but only supports version 1 can deliver a version-2 message as an ordinary
+send with the same message ID and no attribution. Roll back by removing the
+sender opt-in before downgrading and by restoring a compatible receiver
+configuration before starting its previous binary.

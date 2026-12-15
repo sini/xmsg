@@ -432,6 +432,25 @@ impl ReadHub {
             .is_ok_and(|state| state.hub.current(event))
     }
 
+    pub(super) fn repeat_send_exchange(&self, message_id: &str, endpoint: &str, at: i64) {
+        if let Ok(mut state) = self.state.lock() {
+            if state
+                .hub
+                .repeat_send_exchange(message_id, endpoint, at, Instant::now())
+                .is_ok()
+            {
+                self.changed.send_if_modified(|seq| {
+                    let next = state.hub.watermark();
+                    if *seq == next {
+                        return false;
+                    }
+                    *seq = next;
+                    true
+                });
+            }
+        }
+    }
+
     pub(crate) fn wake(&self) {
         self.changed.send_modify(|_| {});
     }
@@ -1466,6 +1485,7 @@ mod tests {
                             via_hub: None,
                             history_hidden: false,
                         }),
+                        repeated_exchange: false,
                     };
                     for i in 0..64 {
                         live.authorize_payload(

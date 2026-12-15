@@ -92,6 +92,7 @@ export interface SendState {
   stateEpoch: string;
   at: number;
   seenMessageKeys: Set<string>;
+  alias?: string;
   code?: string;
   messageId?: string;
   /** Set once the composer has handled a confirmed send's draft. */
@@ -1252,7 +1253,7 @@ export class Client {
     };
     const state: SendState = {
       stage: "preparing", text, requestId, conversation: conv.key,
-      stateEpoch: activity.state_epoch, at: frame.requested_at,
+      stateEpoch: activity.state_epoch, at: frame.requested_at, alias: this.sendDisplay,
       seenMessageKeys: new Set(this.store.channelRows.flatMap((row) =>
         row.rowKind === "message" && row.to === conv.id ? [row.key] : [])),
     };

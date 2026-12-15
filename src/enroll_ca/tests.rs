@@ -42,6 +42,7 @@ fn claims(sub: &str) -> VerifiedClaims {
         email_verified: false,
         hd: None,
         groups: vec![],
+        display_name: None,
         preferred_username: None,
     }
 }

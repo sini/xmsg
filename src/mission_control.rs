@@ -180,7 +180,7 @@ pub struct Config {
     #[serde(default)]
     pub preview_next: bool,
     #[serde(default)]
-    send_display_aliases: Vec<send::DisplayAlias>,
+    actor_presentation: BTreeMap<String, web::ActorPresentation>,
     #[serde(default = "slo")]
     pub revocation_slo_ms: u64,
     #[serde(default = "watchdog")]
@@ -450,24 +450,23 @@ impl Config {
             clock_skew_secs: self.clock_skew_secs,
             jwks_refresh_secs: self.jwks_refresh_secs,
             community: None,
+            actor_presentation: self.actor_presentation.clone(),
         }
     }
 
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        let mut alias_identities = std::collections::HashSet::new();
-        if self.send_display_aliases.len() > 128
-            || self.send_display_aliases.iter().any(|alias| {
-                (alias.issuer != self.issuer && !self.accepted_iss.contains(&alias.issuer))
-                    || alias.subject.is_empty()
-                    || alias.subject.len() > 1024
-                    || !crate::owner_attested_send::valid_display_name(&alias.name)
-                    || alias.name.trim() != alias.name
-                    || !alias_identities.insert((&alias.issuer, &alias.subject))
-            })
-        {
-            return Err(Error::Configuration(
-                "invalid or duplicate send display alias".into(),
-            ));
+        if self.actor_presentation.iter().any(|(issuer, settings)| {
+            (issuer != &self.issuer && !self.accepted_iss.contains(issuer))
+                || settings.display_claims.len() > 8
+                || settings.display_claims.iter().any(|claim| {
+                    claim.is_empty()
+                        || claim.len() > 128
+                        || !claim
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                })
+        }) {
+            return Err(Error::Configuration("invalid actor presentation".into()));
         }
         if !(1..=3600).contains(&self.reviewer.invite_ttl_secs)
             || self.reviewer.pending_invites == 0

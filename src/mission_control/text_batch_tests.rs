@@ -1073,6 +1073,7 @@ async fn verified_node_owner_reads_the_same_scoped_bodies_on_both_paths() {
                     email_verified: false,
                     hd: None,
                     groups: vec![],
+                    display_name: None,
                     preferred_username: None,
                 },
                 &oidc.issuer(),

@@ -417,8 +417,8 @@ preview sends only to Claude sessions.
   by request and message ID. Reloading clears unsent text held only in the tab. Observed messages
   retain their authorized sender labels when you reload or page back.
 - **Recognize who sent it.** A distinct edge and a text label identify outgoing Mission Control
-  messages. Your own messages say **You**. For other senders, the collector can show an approved
-  alias, keyed by the verified OAuth issuer and subject. Older messages without attribution say
+  messages. Your own messages say **You**. For other senders, the collector can show the display name from their verified OIDC sign-in.
+  The issuer and subject distinguish senders who share a name. Older messages without attribution say
   **via Mission Control**. These labels describe the sender and carry no permissions.
 - **The draft is cleared only by a receipt that admits it.** A refusal, an unknown outcome, a switch to
   another session or host, the back button and status updates all keep the draft. Text you type while a
@@ -426,15 +426,30 @@ preview sends only to Claude sessions.
 - When your access is revoked during a send, the send's status is cleared and a later receipt for it is
   ignored. Your draft stays, as described above.
 
-Configure approved aliases on the collector with `mission_control.send_display_aliases`.
-Each entry contains an exact `issuer`, `subject`, and display `name`. For example,
-`[{"issuer":"https://identity.example","subject":"owner-123","name":"Ada"}]`.
-Two identities may share a name and stay distinct. An unmapped identity has no name on other
-users' timelines. The collector records the display attribution in the send admission audit.
+Mission Control snapshots the verified display name in the send admission audit.
+If the timeline sees the message before admission settles, it updates the same row
+when attribution arrives. The saved name survives reload and paging. Sessions
+without a saved name can pick one up at their next sign-in.
+
+By default the collector requests `profile` and reads `preferred_username` or `name`
+from the verified ID token. To customize presentation for an issuer, set its
+`mission_control.actor_presentation` entry. For example:
+
+```json
+{
+  "https://identity.example": {
+    "request_profile": false,
+    "display_claims": ["screen_name", "name"]
+  }
+}
+```
+
+The first configured claim present must be a safe, bounded display name.
+Missing or unusable names use a generic label.
 
 ### Current owner-attributed send path
 
-The current rollout can display **Owner via Mission Control (MC-attested)**
+The current rollout can display **Ada via Mission Control (MC-attested)**, or the generic **Owner** label,
 on a direct send from the signed-in owner through the embedded leaf to an
 exact live Claude session. Those are the supported adapter and transport
 paths today. The recipient checks the configured collector identity, the

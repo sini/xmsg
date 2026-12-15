@@ -2391,27 +2391,26 @@ impl Issuer {
                     .map_err(|_| "denied")
                     .and_then(|record| {
                         let to = issuer.commands.binding(&send.target)?;
-                        let author = state.owner_send_identity(&record).ok().flatten().map(
-                            |(issuer, subject)| crate::owner_attested_send::Author {
-                                issuer,
-                                subject,
+                        let actor = state.send_actor(&record).ok().flatten();
+                        let author = state.owner_send_actor(&record).ok().flatten().map(|actor| {
+                            crate::owner_attested_send::Author {
+                                actor,
                                 node: send.target.node.clone(),
                                 endpoint: to.clone(),
                                 state_epoch: send.target.state_epoch.clone(),
                                 incarnation: send.target.incarnation,
-                            },
-                        );
-                        Ok((
-                            to,
-                            author,
-                            plane_a::display_actor(&issuer.config, &state, &record),
-                        ))
+                            }
+                        });
+                        Ok((to, author, actor))
                     })
             };
             let (to, display) = match to {
                 Ok((address, author, actor)) => {
                     let display = serde_json::to_string(&plane_a::SendAttribution {
-                        actor,
+                        actor: actor
+                            .as_ref()
+                            .and_then(|actor| plane_a::display_actor(&row.principal, actor)),
+                        verified_actor: actor,
                         state_epoch: send.target.state_epoch.clone(),
                         incarnation: send.target.incarnation,
                     })
@@ -2522,8 +2521,18 @@ impl Issuer {
         {
             state.publish_command(
                 &row.record_id,
-                stored(&self.commands, None, &settled, false, request),
+                stored(&self.commands, None, &settled, false, request.clone()),
             );
+        }
+        drop(state);
+        if let Some(((hub, id), endpoint)) = self
+            .commands
+            .send_view
+            .get()
+            .zip(message.as_ref().and_then(|message| message["id"].as_str()))
+            .zip(request.endpoint())
+        {
+            hub.repeat_send_exchange(id, endpoint, now);
         }
     }
 
@@ -7091,6 +7100,7 @@ pub(super) mod tests {
                         email_verified: true,
                         hd: None,
                         groups: Vec::new(),
+                        display_name: None,
                         preferred_username: None,
                     },
                     &oidc.issuer(),
@@ -8550,6 +8560,7 @@ pub(super) mod tests {
                     email_verified: false,
                     hd: None,
                     groups: vec![],
+                    display_name: None,
                     preferred_username: None,
                 },
                 &oidc.issuer(),

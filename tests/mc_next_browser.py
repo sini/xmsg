@@ -392,10 +392,10 @@ class Fixture:
         conn = self.conns[-1]
         ws_send_text(conn, json.dumps(obj))
 
-    def push(self, delta):
+    def push(self, delta, replayed=False):
         self.seq += 1
         self.send({"v": 1, "type": "event", "sub": "fleet", "seq": self.seq, "cursor": f"c{self.seq}",
-                   "at": NOW_MS, "delta": delta})
+                   "at": NOW_MS, "delta": delta, **({"replayed": True} if replayed else {})})
 
     def heartbeat(self):
         """What a live fleet sends constantly: a tick, fresh activity readings and node status."""
@@ -408,12 +408,12 @@ class Fixture:
         self.push({"kind": "node_status", "node": WS1, "status": "healthy", "delivery": "live",
                    "history_hidden": False, "last_source_at": NOW_MS + self.rev * 1000})
 
-    def observe_send(self, mid, text, seq=960, outgoing=None):
+    def observe_send(self, mid, text, seq=960, outgoing=None, replayed=False):
         """The sent message as Mission Control observes it: an exchange on the lead's node."""
         BODIES[mid] = text
         self.push({"kind": "exchange", "node": WS1,
                    "event": event(seq, NOW + seq, "message_recorded", SENDER, LEAD, mid, "retained_at_capture"),
-                   **({"outgoing": outgoing} if outgoing is not None else {})})
+                   **({"outgoing": outgoing} if outgoing is not None else {})}, replayed=replayed)
 
     def reply_send(self, conn, msg):
         """A browser send, answered as the server answers it: prepared, then the commit's in-flight
@@ -3145,7 +3145,7 @@ def cell_send_timeline(run):
         request = frames_of(run.fx, "prepare")[-1]["request_id"]
         actor = {"mine": True, "actor": {"key": "1" * 32, "name": "Ada"},
                  "request_id": request, "state_epoch": "e1", "incarnation": 1}
-        run.fx.observe_send(SENT_MID, text, outgoing=actor)
+        run.fx.observe_send(SENT_MID, text)
         run.fx.append_message("m-mc-order-marker", "Synthetic wire ordering marker")
         expect(page.locator("[data-item='msg:m-mc-order-marker:']")).to_be_attached()
         observed = page.locator(f"[data-item='msg:{SENT_MID}:']")
@@ -3157,9 +3157,26 @@ def cell_send_timeline(run):
         expect(observed).to_contain_text("You · Ada")
         expect(observed).to_have_count(1)
         expect(outgoing).to_have_count(0)
+        run.fx.observe_send(SENT_MID, text, outgoing=actor, replayed=True)
+        expect(observed).to_have_attribute("data-outgoing-actor", "1" * 32)
+        expect(observed).to_have_count(1)
         _assert_no_horizontal_scroll(page)
     finally:
         context.close()
+
+    observer_context, observer = run.page(conv_hash(WS1, LEAD))
+    try:
+        run.fx.observe_send(SENT_MID, text)
+        observed = observer.locator(f"[data-item='msg:{SENT_MID}:']")
+        expect(observed).to_contain_text("via Mission Control")
+        other = {"actor": actor["actor"], "mine": False}
+        run.fx.observe_send(SENT_MID, text, outgoing=other, replayed=True)
+        expect(observed).to_have_attribute("data-outgoing-actor", "1" * 32)
+        expect(observed).to_contain_text("Ada")
+        expect(observed).to_have_count(1)
+    finally:
+        observer_context.close()
+
 
 
 def cell_send_reconnect_lookup(run):

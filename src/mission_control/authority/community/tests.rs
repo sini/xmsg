@@ -49,6 +49,7 @@ fn claims(iss: &str, sub: &str, email: Option<&str>) -> VerifiedClaims {
         email_verified: email.is_some(),
         hd: None,
         groups: Vec::new(),
+        display_name: None,
         preferred_username: None,
     }
 }

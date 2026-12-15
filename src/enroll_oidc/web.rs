@@ -44,6 +44,41 @@ pub struct Config {
     /// Set for a Mission Control community provider entry; never read from configuration.
     #[serde(skip)]
     pub community: Option<Community>,
+    #[serde(default)]
+    pub actor_presentation: BTreeMap<String, ActorPresentation>,
+}
+
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActorPresentation {
+    pub request_profile: bool,
+    pub display_claims: Vec<String>,
+}
+
+impl Default for ActorPresentation {
+    fn default() -> Self {
+        Self {
+            request_profile: true,
+            display_claims: vec!["preferred_username".into(), "name".into()],
+        }
+    }
+}
+
+impl ActorPresentation {
+    fn name(&self, claims: &Claims) -> Option<String> {
+        let name = self
+            .display_claims
+            .iter()
+            .find_map(|key| claims.extra.get(key))?
+            .as_str()?;
+        let trimmed = name.trim();
+        (crate::owner_attested_send::valid_display_name(name)
+            && !trimmed.is_empty()
+            && !trimmed.contains('@')
+            && trimmed != claims.iss
+            && trimmed != claims.sub)
+            .then(|| trimmed.to_owned())
+    }
 }
 
 /// The two verifier parameters a community entry changes: its own callback path, and no
@@ -343,6 +378,14 @@ impl Provider {
             }
         } else {
             request = request.add_scope(Scope::new("email".into()));
+            if self
+                .config
+                .actor_presentation
+                .get(&self.config.issuer)
+                .is_none_or(|settings| settings.request_profile)
+            {
+                request = request.add_scope(Scope::new("profile".into()));
+            }
         }
         if self.config.community.is_none()
             && (groups_claim.is_some() || grants_groups_claim.is_some())
@@ -537,6 +580,14 @@ impl Provider {
         if !bool::from(claims.nonce.as_bytes().ct_eq(nonce.as_bytes())) {
             return Err(Error::Nonce);
         }
+        let display_name = if self.config.community.is_none() {
+            self.config.actor_presentation.get(&claims.iss).map_or_else(
+                || ActorPresentation::default().name(&claims),
+                |presentation| presentation.name(&claims),
+            )
+        } else {
+            None
+        };
         let email = claims
             .email
             .filter(|email| claims.email_verified && !email.is_empty());
@@ -566,6 +617,7 @@ impl Provider {
                 email,
                 hd: None,
                 groups,
+                display_name,
                 preferred_username: None,
             },
             grants_groups,

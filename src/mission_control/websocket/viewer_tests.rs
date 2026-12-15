@@ -271,6 +271,7 @@ async fn assert_viewer_policy_revokes_scoped_replay(entry: tests::ViewerEntry) {
             email_verified: true,
             hd: None,
             groups: vec![],
+            display_name: None,
             preferred_username: None,
         };
         let retained_grant = issuer
@@ -434,6 +435,7 @@ async fn g8_added_narrowing_grant_closes_operator_and_preserves_owner_replay() {
         email_verified: true,
         hd: None,
         groups: vec![],
+        display_name: None,
         preferred_username: None,
     };
     let operator = issuer
@@ -589,6 +591,7 @@ async fn g7b_parent_admin_revoke_closes_native_live_socket() {
                 email_verified: true,
                 hd: None,
                 groups: vec![],
+                display_name: None,
                 preferred_username: None,
             },
             &iss,

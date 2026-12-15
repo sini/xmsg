@@ -28,6 +28,7 @@ async fn a4_community_revocation_closes_the_socket_with_4403() {
         email_verified: false,
         hd: None,
         groups: Vec::new(),
+        display_name: None,
         preferred_username: None,
     };
     let issued = issuer
@@ -1515,6 +1516,7 @@ mod u5a_budgets {
             email_verified: true,
             hd: None,
             groups: Vec::new(),
+            display_name: None,
             preferred_username: None,
         }
     }
@@ -1548,6 +1550,7 @@ mod u5a_budgets {
             email_verified: false,
             hd: None,
             groups: Vec::new(),
+            display_name: None,
             preferred_username: None,
         };
         let mut cookies = Vec::new();
@@ -1610,6 +1613,7 @@ mod u5a_budgets {
             email_verified: false,
             hd: None,
             groups: Vec::new(),
+            display_name: None,
             preferred_username: None,
         };
         let cookie_b = format!(
@@ -1868,6 +1872,7 @@ mod u5a_budgets {
             email_verified: false,
             hd: None,
             groups: Vec::new(),
+            display_name: None,
             preferred_username: None,
         };
         let mut issued_list = Vec::new();
@@ -2279,6 +2284,7 @@ mod u5a_budgets {
                 email_verified: false,
                 hd: None,
                 groups: Vec::new(),
+                display_name: None,
                 preferred_username: None,
             };
             comm_records.push(
@@ -3111,6 +3117,7 @@ mod u5b_audit {
             email_verified: false,
             hd: None,
             groups: Vec::new(),
+            display_name: None,
             preferred_username: None,
         };
         let issued = issuer
@@ -3701,6 +3708,7 @@ mod u5b_audit {
             email_verified: true,
             hd: None,
             groups: Vec::new(),
+            display_name: None,
             preferred_username: None,
         };
         let record = issuer

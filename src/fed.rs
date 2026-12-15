@@ -4689,7 +4689,6 @@ async fn fed_send_message(
             .flatten()
         });
         let peers = fed_state.current_peers();
-        let policy = peers.owner_attested_send.accept.as_ref()?;
         mark.permits_handoff(
             &peers,
             &peer,
@@ -4698,7 +4697,7 @@ async fn fed_send_message(
             activity.as_ref(),
             storage::now_epoch_secs(),
         )
-        .then(|| crate::owner_attested_send::delivery_label(policy))
+        .then(|| crate::owner_attested_send::delivery_label(mark))
     };
     let marked_at_admission = checked_owner_label().is_some();
 
