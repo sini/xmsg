@@ -247,7 +247,8 @@ pub(crate) const SCHEMA_N: &str = r#"
             bytes INTEGER NOT NULL,
             text TEXT NOT NULL,
             envelope TEXT NOT NULL,
-            delivered_at INTEGER
+            delivered_at INTEGER,
+            attempt_claimed_at INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS svc_pending_messages (
@@ -656,6 +657,17 @@ pub fn init_db(conn: &Connection) -> Result<()> {
                 }
             }
         }
+        let has_agy_claim: bool = conn.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('agy_pending_messages') WHERE name = 'attempt_claimed_at'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_agy_claim {
+            conn.execute_batch(
+                "ALTER TABLE agy_pending_messages ADD COLUMN attempt_claimed_at INTEGER",
+            )?;
+        }
+        reconcile_unresolved_agy_claims(conn, now_epoch_secs())?;
         return Ok(());
     }
     if version > 0 {
@@ -1219,7 +1231,7 @@ pub fn fetch_undelivered_agy_messages(
     }
     let placeholders: Vec<String> = (1..=session_keys.len()).map(|i| format!("?{i}")).collect();
     let query_str = format!(
-        "SELECT id, session_id, created_at, from_name, bytes, text, envelope, delivered_at FROM agy_pending_messages WHERE session_id IN ({}) AND delivered_at IS NULL ORDER BY created_at ASC, rowid ASC",
+        "SELECT id, session_id, created_at, from_name, bytes, text, envelope, delivered_at FROM agy_pending_messages WHERE session_id IN ({}) AND delivered_at IS NULL AND attempt_claimed_at IS NULL ORDER BY created_at ASC, rowid ASC",
         placeholders.join(", ")
     );
     let mut stmt = conn.prepare(&query_str)?;
@@ -1244,6 +1256,50 @@ pub fn fetch_undelivered_agy_messages(
         });
     }
     Ok(result)
+}
+
+pub fn claim_agy_message_attempt(conn: &Connection, id: &str, claimed_at: i64) -> Result<bool> {
+    let count = conn.execute(
+        "UPDATE agy_pending_messages
+         SET attempt_claimed_at = ?1
+         WHERE id = ?2 AND delivered_at IS NULL AND attempt_claimed_at IS NULL",
+        params![claimed_at, id],
+    )?;
+    Ok(count > 0)
+}
+
+pub fn release_agy_message_claim(conn: &Connection, id: &str) -> Result<bool> {
+    let count = conn.execute(
+        "UPDATE agy_pending_messages
+         SET attempt_claimed_at = NULL
+         WHERE id = ?1 AND delivered_at IS NULL AND attempt_claimed_at IS NOT NULL",
+        params![id],
+    )?;
+    Ok(count > 0)
+}
+
+pub fn reconcile_unresolved_agy_claims(conn: &Connection, now: i64) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM agy_pending_messages
+         WHERE delivered_at IS NULL AND attempt_claimed_at IS NOT NULL",
+    )?;
+    let ids: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<_>>>()?;
+    drop(stmt);
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn.unchecked_transaction()?;
+    let mut reconciled = 0usize;
+    for id in &ids {
+        if mark_agy_message_delivered(&tx, id, now)? {
+            update_message_outcome(&tx, id, "delivery_unknown")?;
+            reconciled += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(reconciled)
 }
 
 pub fn mark_agy_message_delivered(conn: &Connection, id: &str, delivered_at: i64) -> Result<bool> {

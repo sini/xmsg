@@ -1941,7 +1941,42 @@ async fn deliver_prepared_agy_queue(
     };
 
     for msg in pending_msgs {
-        match deliver_agy_envelope(config, store, &session, &msg.from_name, &msg.envelope).await {
+        let now = crate::storage::now_epoch_secs();
+        let claimed = match db.lock() {
+            Ok(db_lock) => (|| -> rusqlite::Result<bool> {
+                let tx = db_lock.unchecked_transaction()?;
+                let ok = crate::storage::claim_agy_message_attempt(&tx, &msg.id, now)?;
+                tx.commit()?;
+                Ok(ok)
+            })(),
+            Err(e) => {
+                tracing::error!(
+                    "db lock poisoned claiming queued agy message {}: {e}",
+                    msg.id
+                );
+                break;
+            }
+        };
+        match claimed {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::error!("failed to claim queued agy message {}: {e}", msg.id);
+                break;
+            }
+        }
+
+        let spawned = std::sync::atomic::AtomicBool::new(false);
+        match deliver_agy_envelope_inner(
+            config,
+            store,
+            &session,
+            &msg.from_name,
+            &msg.envelope,
+            Some(&spawned),
+        )
+        .await
+        {
             Ok(()) => {
                 let now = crate::storage::now_epoch_secs();
                 match db.lock() {
@@ -1967,10 +2002,27 @@ async fn deliver_prepared_agy_queue(
                     }
                 }
             }
-            Err(AppError::InboxTimeout) => {
+            Err(e) if !spawned.load(std::sync::atomic::Ordering::SeqCst) => {
+                tracing::warn!(
+                    "queued agy message {} failed before spawn ({e}); releasing claim for retry",
+                    msg.id
+                );
+                if let Ok(db_lock) = db.lock() {
+                    if let Err(rel_err) =
+                        crate::storage::release_agy_message_claim(&db_lock, &msg.id)
+                    {
+                        tracing::error!(
+                            "failed to release claim for queued agy message {}: {rel_err}",
+                            msg.id
+                        );
+                    }
+                }
+                break;
+            }
+            Err(e) => {
                 let now = crate::storage::now_epoch_secs();
                 tracing::warn!(
-                    "queued agy message {} timed out after spawn; marking delivery_unknown without resend",
+                    "queued agy message {} failed or timed out after spawn ({e}); marking delivery_unknown without resend",
                     msg.id
                 );
                 if let Ok(db_lock) = db.lock() {
@@ -1980,17 +2032,13 @@ async fn deliver_prepared_agy_queue(
                         crate::storage::update_message_outcome(&tx, &msg.id, "delivery_unknown")?;
                         tx.commit()
                     })();
-                    if let Err(e) = res {
+                    if let Err(db_err) = res {
                         tracing::error!(
-                            "failed to mark delivery_unknown for queued agy message {}: {e}",
+                            "failed to mark delivery_unknown for queued agy message {}: {db_err}",
                             msg.id
                         );
                     }
                 }
-                break;
-            }
-            Err(e) => {
-                tracing::error!("failed to deliver queued agy message {}: {e}", msg.id);
                 break;
             }
         }
@@ -2038,6 +2086,17 @@ pub async fn deliver_agy_envelope(
     session: &Session,
     title: &str,
     envelope: &str,
+) -> Result<(), AppError> {
+    deliver_agy_envelope_inner(config, store, session, title, envelope, None).await
+}
+
+async fn deliver_agy_envelope_inner(
+    config: &AgyConfig,
+    store: &AgyStore,
+    session: &Session,
+    title: &str,
+    envelope: &str,
+    spawned: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
     // 1. Liveness check via pid + starttime (no per-message lock check)
     let (is_alive, conv_target, creds, holder_pid) = {
@@ -2116,9 +2175,22 @@ pub async fn deliver_agy_envelope(
         .env("ANTIGRAVITY_LS_ADDRESS", &creds.ls_address)
         .env("ANTIGRAVITY_CSRF_TOKEN", &creds.csrf_token);
 
-    let child = spawn_delivery(cmd);
+    let child = match spawn_delivery(cmd) {
+        Ok(c) => {
+            if let Some(flag) = spawned {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            c
+        }
+        Err(e) => {
+            return Err(AppError::InboxUnavailable(format!(
+                "failed to execute {}: {e}",
+                program.to_string_lossy()
+            )));
+        }
+    };
     let output = match tokio::time::timeout(Duration::from_secs(5), async {
-        child?.wait_with_output().await
+        child.wait_with_output().await
     })
     .await
     {
