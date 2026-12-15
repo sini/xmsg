@@ -283,6 +283,33 @@ let
 
   hasInfixAny = pat: msgs: lib.any (lib.hasInfix pat) msgs;
 
+  oaAccept = {
+    leaf = "spiffe://example.org/host/mc/user/sini";
+    issuer = "https://id.example.org";
+    subject = "owner-subject";
+  };
+
+  hmOwnerAttested =
+    ownerAttestedSend:
+    evalHM {
+      programs.xmsg = {
+        enable = true;
+        server = {
+          enable = true;
+          federation = {
+            enable = true;
+            cert = "/etc/xmsg/node.crt";
+            key = "/run/secrets/node.key";
+            fleet = {
+              value = baseFleet;
+              self = "alice.hub";
+            };
+            inherit ownerAttestedSend;
+          };
+        };
+      };
+    };
+
   natFleet = baseFleet // {
     nodes = baseFleet.nodes // {
       "bob.desk" = baseFleet.nodes."bob.desk" // {
@@ -597,6 +624,75 @@ let
             discovery = { };
           };
         } == [ ];
+    }
+    {
+      name = "u2 green: checkFinal owner_attested_send.send_to naming fleet nodes passes OA";
+      ok =
+        cf {
+          file = {
+            peers = aliceLaptopGold;
+            owner_attested_send.send_to = [
+              "alice.hub"
+              "bob.desk"
+            ];
+          };
+        } == [ ];
+    }
+    {
+      name = "u2 green: checkFinal owner_attested_send.accept with a spiffe leaf and display_name passes OA";
+      ok =
+        cf {
+          file = {
+            peers = aliceLaptopGold;
+            owner_attested_send.accept = oaAccept // {
+              display_name = "Alice";
+            };
+          };
+        } == [ ];
+    }
+    {
+      name = "u2 green: checkFinal owner_attested_send.accept with an SPKI pin leaf passes OA";
+      ok =
+        cf {
+          file = {
+            peers = aliceLaptopGold;
+            owner_attested_send.accept = oaAccept // {
+              leaf = "sha256:${lib.fixedWidthString 64 "a" ""}";
+            };
+          };
+        } == [ ];
+    }
+    {
+      name = "u2 green: HM ownerAttestedSend (sendTo and accept) passes the fleet check";
+      ok =
+        failedMsgs (hmOwnerAttested {
+          sendTo = [ "alice.laptop" ];
+          accept = {
+            inherit (oaAccept) leaf issuer subject;
+            displayName = "Alice";
+          };
+        }) == [ ];
+    }
+    {
+      name = "u2 green: HM ownerAttestedSend renders a wrapped owner_attested_send section";
+      ok =
+        let
+          rendered = builtins.fromJSON (
+            builtins.readFile
+              (hmOwnerAttested {
+                sendTo = [ "alice.laptop" ];
+                accept = {
+                  inherit (oaAccept) leaf issuer subject;
+                  displayName = null;
+                };
+              }).programs.xmsg.server.federation.peersFile
+          );
+        in
+        rendered.owner_attested_send == {
+          send_to = [ "alice.laptop" ];
+          accept = oaAccept;
+        }
+        && rendered.peers == aliceHubGold;
     }
     {
       name = "u2 green: checkFinal bare with hub and deny members classified bare";
@@ -1138,6 +1234,90 @@ let
           colour = "blue";
         };
       });
+    }
+    {
+      name = "u2 fault OA: unknown key inside accept";
+      ok = hasInfixAny "checkFinal OA: owner_attested_send.accept: unknown key 'pin'" (cfMsgs {
+        file = {
+          peers = aliceLaptopGold;
+          owner_attested_send.accept = oaAccept // {
+            pin = "x";
+          };
+        };
+      });
+    }
+    {
+      name = "u2 fault OA: unknown key in owner_attested_send";
+      ok = hasInfixAny "checkFinal OA: owner_attested_send: unknown key 'sendTo'" (cfMsgs {
+        file = {
+          peers = aliceLaptopGold;
+          owner_attested_send.sendTo = [ "alice.hub" ];
+        };
+      });
+    }
+    {
+      name = "u2 fault OA: send_to names a non-fleet node";
+      ok =
+        hasInfixAny "checkFinal OA: owner_attested_send.send_to: 'ext.host' is not a fleet node"
+          (cfMsgs {
+            file = {
+              peers = aliceLaptopGold;
+              owner_attested_send.send_to = [ "ext.host" ];
+            };
+          });
+    }
+    {
+      name = "u2 fault OA: send_to lists a node twice";
+      ok =
+        hasInfixAny "checkFinal OA: owner_attested_send.send_to: 'alice.hub' is listed more than once"
+          (cfMsgs {
+            file = {
+              peers = aliceLaptopGold;
+              owner_attested_send.send_to = [
+                "alice.hub"
+                "alice.hub"
+              ];
+            };
+          });
+    }
+    {
+      name = "u2 fault OA: non-spiffe, non-pin leaf";
+      ok = hasInfixAny "checkFinal OA: owner_attested_send.accept.leaf" (cfMsgs {
+        file = {
+          peers = aliceLaptopGold;
+          owner_attested_send.accept = oaAccept // {
+            leaf = "https://example.org/host/mc/user/sini";
+          };
+        };
+      });
+    }
+    {
+      name = "u2 fault OA: wildcard spiffe leaf";
+      ok = hasInfixAny "checkFinal OA: owner_attested_send.accept.leaf" (cfMsgs {
+        file = {
+          peers = aliceLaptopGold;
+          owner_attested_send.accept = oaAccept // {
+            leaf = "spiffe://example.org/host/*/user/sini";
+          };
+        };
+      });
+    }
+    {
+      name = "u2 fault OA: accept without subject";
+      ok = hasInfixAny "checkFinal OA: owner_attested_send.accept.subject" (cfMsgs {
+        file = {
+          peers = aliceLaptopGold;
+          owner_attested_send.accept = removeAttrs oaAccept [ "subject" ];
+        };
+      });
+    }
+    {
+      name = "u2 fault OA: HM ownerAttestedSend.sendTo naming a non-fleet node";
+      ok = hasInfixAny "checkFinal OA: owner_attested_send.send_to: 'ext.host' is not a fleet node" (
+        failedMsgs (hmOwnerAttested {
+          sendTo = [ "ext.host" ];
+        })
+      );
     }
     {
       name = "u2 fault S: array form";

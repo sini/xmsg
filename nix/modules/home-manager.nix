@@ -20,9 +20,10 @@ let
     ;
   inherit (import ./_lib.nix { inherit lib; })
     peerType
-    mkPeersFileWithReverseObserve
+    mkPeersFileWithTop
     peerAssertions
     renderPeer
+    renderOwnerAttestedSend
     ;
   fleetLib = import ./_fleet.nix { inherit lib; };
   cfg = config.programs.xmsg;
@@ -442,7 +443,12 @@ let
         self = fed.fleet.self;
       };
 
-  peersFile = mkPeersFileWithReverseObserve pkgs fed.peers fleetReverseObserve;
+  peersTop = {
+    reverse_observe = fleetReverseObserve;
+    owner_attested_send = renderOwnerAttestedSend fed.ownerAttestedSend;
+  };
+
+  peersFile = mkPeersFileWithTop pkgs fed.peers peersTop;
 
   execServices = lib.filterAttrs (_: s: s.enable) srv.execServices;
   execArgs =
@@ -890,6 +896,48 @@ in
           default = null;
           description = "Derive `federation.peers` from a fleet topology value and validate the final map.";
         };
+        ownerAttestedSend = mkOption {
+          type = types.nullOr (
+            types.submodule {
+              options = {
+                sendTo = mkOption {
+                  type = types.listOf types.str;
+                  default = [ ];
+                  description = "`send_to`: node names this node (a Mission Control leaf) sends owner-attested messages to.";
+                };
+                accept = mkOption {
+                  type = types.nullOr (
+                    types.submodule {
+                      options = {
+                        leaf = mkOption {
+                          type = types.str;
+                          description = "The accepted Mission Control leaf: its exact SPIFFE URI or SPKI SHA-256 pin.";
+                        };
+                        issuer = mkOption {
+                          type = types.str;
+                          description = "The owner's OIDC issuer.";
+                        };
+                        subject = mkOption {
+                          type = types.str;
+                          description = "The owner's OIDC subject.";
+                        };
+                        displayName = mkOption {
+                          type = types.nullOr types.str;
+                          default = null;
+                          description = "`display_name`: the label shown on accepted messages. Null shows \"Owner\".";
+                        };
+                      };
+                    }
+                  );
+                  default = null;
+                  description = "`accept`: the one owner and leaf whose attested sends this node accepts.";
+                };
+              };
+            }
+          );
+          default = null;
+          description = "The peers file's `owner_attested_send` section (direct owner-attested Mission Control sends). Null leaves it out.";
+        };
       };
     };
 
@@ -1118,14 +1166,9 @@ in
               file =
                 let
                   rendered = lib.mapAttrs renderPeer fed.peers;
+                  sections = lib.filterAttrs (_: v: v != null) peersTop;
                 in
-                if fleetReverseObserve == null then
-                  rendered
-                else
-                  {
-                    peers = rendered;
-                    reverse_observe = fleetReverseObserve;
-                  };
+                if sections == { } then rendered else sections // { peers = rendered; };
               hostOwned = fed.fleet.hostOwned;
             }
             ++ lib.optional isNode (

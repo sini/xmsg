@@ -1438,6 +1438,7 @@ let
         "deny"
         "reverse_observe"
         "discovery"
+        "owner_attested_send"
       ];
       sTopFailures =
         if !isFileAttrs then
@@ -1700,6 +1701,85 @@ let
         else
           [ ];
 
+      # OA: owner_attested_send mirrors the server's Policy/Acceptance (deny_unknown_fields) and
+      # its validate(); send_to further names fleet nodes, once each.
+      oaFailures =
+        let
+          oa = file.owner_attested_send;
+          msg = m: "checkFinal OA: owner_attested_send${m}";
+          # A server field: a non-blank string of at most 512 bytes with no control characters.
+          isField =
+            v:
+            builtins.isString v
+            && builtins.match "[[:space:]]*" v == null
+            && builtins.stringLength v <= 512
+            && builtins.match "[^[:cntrl:]]*" v != null;
+          # spiffe://<domain>/host/<host>/user/<user> or .../ns/<ns>/sa/<sa>; parts non-empty, no '.', no '*'.
+          isNodeUri = v: builtins.match "spiffe://[^/*]*/(host/[^/.*]+/user|ns/[^/.*]+/sa)/[^/.*]+" v != null;
+          isPin = v: builtins.match "[[:space:]]*(sha256:|SHA256:)?[0-9a-fA-F]{64}[[:space:]]*" v != null;
+          sendTo = oa.send_to or [ ];
+          sendToFailures =
+            if !builtins.isList sendTo then
+              [ (msg ".send_to must be a list of node names.") ]
+            else
+              (lib.optional (builtins.length sendTo > 64) (msg ".send_to names more than 64 nodes."))
+              ++ lib.concatMap (
+                n:
+                if !builtins.isString n then
+                  [ (msg ".send_to entries must be strings.") ]
+                else
+                  lib.optional (!builtins.hasAttr n f.nodes) (msg ".send_to: '${n}' is not a fleet node.")
+              ) sendTo
+              ++ map (n: msg ".send_to: '${n}' is listed more than once.") (
+                lib.unique (lib.filter (n: lib.count (m: m == n) sendTo > 1) sendTo)
+              );
+          acceptKeys = [
+            "leaf"
+            "issuer"
+            "subject"
+            "display_name"
+          ];
+          accept = oa.accept or null;
+          acceptFailures =
+            if accept == null then
+              [ ]
+            else if !builtins.isAttrs accept then
+              [ (msg ".accept must be an attrset.") ]
+            else
+              map (k: msg ".accept: unknown key '${k}'.") (
+                lib.filter (k: !(builtins.elem k acceptKeys)) (builtins.attrNames accept)
+              )
+              ++
+                lib.concatMap
+                  (k: lib.optional (!isField (accept.${k} or null)) (msg ".accept.${k} must be a non-empty string."))
+                  [
+                    "issuer"
+                    "subject"
+                  ]
+              ++ lib.optional (
+                !(builtins.isString (accept.leaf or null) && (isNodeUri accept.leaf || isPin accept.leaf))
+              ) (msg ".accept.leaf must be an exact spiffe:// node URI or an SPKI SHA-256 pin.")
+              ++ lib.optional (!(builtins.isString (accept.display_name or "") || accept.display_name == null)) (
+                msg ".accept.display_name must be a string or null."
+              );
+        in
+        if !isWrapped || !(builtins.hasAttr "owner_attested_send" file) then
+          [ ]
+        else if !builtins.isAttrs oa then
+          [ (msg " must be an attrset.") ]
+        else
+          map (k: msg ": unknown key '${k}'.") (
+            lib.filter (
+              k:
+              !(builtins.elem k [
+                "send_to"
+                "accept"
+              ])
+            ) (builtins.attrNames oa)
+          )
+          ++ sendToFailures
+          ++ acceptFailures;
+
       allMessages =
         sTopFailures
         ++ sMemberFailures
@@ -1712,7 +1792,8 @@ let
         ++ v6Failures
         ++ v7Failures
         ++ v8Failures
-        ++ revFailures;
+        ++ revFailures
+        ++ oaFailures;
     in
     (map (message: {
       assertion = false;
