@@ -499,21 +499,6 @@ pub(crate) fn journal_reports(
         .map_err(storage)?
         .map(|state| serde_json::from_str(&state).map_err(storage))
         .transpose()?;
-    let brief_delivery_failure: Option<crate::protocol::BriefDeliveryFailure> = if brief_delivery
-        == Some(crate::protocol::BriefDelivery::BriefDeliveryFailed)
-    {
-        db.query_row(
-                "SELECT failure FROM terminal_brief_delivery_failures WHERE session_id=?1 AND generation=?2",
-                params![session, integer(generation)?],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(storage)?
-            .map(|raw| serde_json::from_str(&raw).map_err(storage))
-            .transpose()?
-    } else {
-        None
-    };
     let brief_ready =
         brief_delivery.is_none_or(|state| state == crate::protocol::BriefDelivery::Submitted);
     let last_choice = db
@@ -634,7 +619,6 @@ pub(crate) fn journal_reports(
             attention,
             ready: running && alive && address.is_some() && brief_ready,
             brief_delivery,
-            brief_delivery_failure,
             ready_for_work: running
                 && alive
                 && address.is_some()
@@ -1385,40 +1369,69 @@ impl Journal {
         .map(drop)
         .map_err(journal::metadata_error)
     }
+    pub(crate) fn terminal_brief_delivery_failure(
+        db: &rusqlite::Connection,
+        session: &str,
+        generation: u64,
+    ) -> Result<Option<crate::protocol::BriefDeliveryFailureReason>, ErrorCode> {
+        let failed_state =
+            serde_json::to_string(&crate::protocol::BriefDelivery::BriefDeliveryFailed)
+                .map_err(storage)?;
+        db.query_row(
+            "SELECT f.failure
+             FROM terminal_brief_delivery_failures f
+             JOIN terminal_brief_delivery d
+               ON d.session_id = f.session_id AND d.generation = f.generation
+             WHERE f.session_id = ?1 AND f.generation = ?2 AND d.state = ?3",
+            params![session, integer(generation)?, failed_state],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(storage)?
+        .map(|raw| serde_json::from_str(&raw).map_err(storage))
+        .transpose()
+    }
+
     pub(crate) fn set_terminal_brief_delivery(
         &mut self,
         id: &ExecutionIdentity,
         state: crate::protocol::BriefDelivery,
-        failure: Option<&crate::protocol::BriefDeliveryFailure>,
+        reason: Option<crate::protocol::BriefDeliveryFailureReason>,
     ) -> Result<(), ErrorCode> {
         let identity = serde_json::to_string(id).map_err(storage)?;
         let state_json = serde_json::to_string(&state).map_err(storage)?;
         let gen_i64 = integer(id.generation)?;
-        self.db.execute(
+        let reason_json = reason
+            .filter(|_| state == crate::protocol::BriefDelivery::BriefDeliveryFailed)
+            .map(|r| serde_json::to_string(&r))
+            .transpose()
+            .map_err(storage)?;
+        let tx = self.db.transaction().map_err(journal::metadata_error)?;
+        tx.execute(
             "INSERT INTO terminal_brief_delivery SELECT ?1,?2,?3
              WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?4)
              ON CONFLICT(session_id,generation) DO UPDATE SET state=excluded.state",
-             params![id.session_id, gen_i64, state_json, identity],
-        ).map(drop).map_err(journal::metadata_error)?;
-        if let Some(failure) =
-            failure.filter(|_| state == crate::protocol::BriefDelivery::BriefDeliveryFailed)
-        {
-            let failure_json = serde_json::to_string(failure).map_err(storage)?;
-            self.db.execute(
+            params![id.session_id, gen_i64, state_json, identity],
+        )
+        .map_err(journal::metadata_error)?;
+        if let Some(reason_json) = reason_json {
+            tx.execute(
                 "INSERT INTO terminal_brief_delivery_failures SELECT ?1,?2,?3
                  WHERE EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?4)
                  ON CONFLICT(session_id,generation) DO UPDATE SET failure=excluded.failure",
-                params![id.session_id, gen_i64, failure_json, identity],
-            ).map(drop).map_err(journal::metadata_error)?;
+                params![id.session_id, gen_i64, reason_json, identity],
+            )
+            .map_err(journal::metadata_error)?;
         } else {
-            self.db.execute(
+            tx.execute(
                 "DELETE FROM terminal_brief_delivery_failures
                  WHERE session_id=?1 AND generation=?2
                    AND EXISTS(SELECT 1 FROM executions WHERE session_id=?1 AND generation=?2 AND identity=?3)",
                 params![id.session_id, gen_i64, identity],
-            ).map(drop).map_err(journal::metadata_error)?;
+            )
+            .map_err(journal::metadata_error)?;
         }
-        Ok(())
+        tx.commit().map_err(journal::metadata_error)
     }
 
     pub(crate) fn set_harness_address(

@@ -7,7 +7,7 @@ use crate::{
     execution::ExecutionIdentity,
     journal::Journal,
     protocol::{
-        BriefDelivery, BriefDeliveryFailure, Harness, MultiplexerKind, OnboardingScreen,
+        BriefDelivery, BriefDeliveryFailureReason, Harness, MultiplexerKind, OnboardingScreen,
         TerminalAttach,
     },
     runtime_config::{MultiplexerConfig, PinnedExecutable, ProgramConfig, RuntimeConfig},
@@ -689,7 +689,7 @@ struct TerminalBus {
     initial: Option<InitialBrief>,
     starter_harness: Option<Harness>,
     delivery: Option<BriefDelivery>,
-    delivery_failure: Option<BriefDeliveryFailure>,
+    delivery_failure: Option<BriefDeliveryFailureReason>,
     recorded_delivery: Option<BriefDelivery>,
     delivery_deadline: Option<Instant>,
     brief_backoff: crate::content::RetryBackoff,
@@ -756,10 +756,7 @@ impl TerminalBus {
             if now >= *deadline {
                 self.brief = None;
                 self.delivery = Some(BriefDelivery::BriefDeliveryFailed);
-                self.delivery_failure = Some(BriefDeliveryFailure::sanitized(
-                    "deadline",
-                    Some("brief delivery deadline expired"),
-                ));
+                self.delivery_failure = Some(BriefDeliveryFailureReason::Deadline);
                 self.record_delivery(journal, identity, busy)?;
             }
         }
@@ -830,7 +827,7 @@ impl TerminalBus {
         else {
             return Ok(true);
         };
-        let delivery_failure = self.delivery_failure.as_ref();
+        let delivery_failure = self.delivery_failure;
         if busy
             .later(retry_metadata(
                 journal,
@@ -873,10 +870,7 @@ impl TerminalBus {
         if remaining.is_zero() {
             self.brief = None;
             self.delivery = Some(BriefDelivery::BriefDeliveryFailed);
-            self.delivery_failure = Some(BriefDeliveryFailure::sanitized(
-                "deadline",
-                Some("brief delivery deadline expired"),
-            ));
+            self.delivery_failure = Some(BriefDeliveryFailureReason::Deadline);
             return;
         }
         let mut options = self.options.clone();
@@ -928,24 +922,18 @@ impl TerminalBus {
             }
             Ok(ExecutorBriefOutcome::Brief(_)) => (
                 BriefDelivery::BriefDeliveryFailed,
-                Some(BriefDeliveryFailure::sanitized(
-                    "protocol",
-                    Some("unexpected executor brief receipt"),
-                )),
+                Some(BriefDeliveryFailureReason::Protocol),
             ),
             Ok(ExecutorBriefOutcome::Refused(refusal)) => (
                 BriefDelivery::BriefDeliveryFailed,
-                Some(BriefDeliveryFailure::sanitized(
+                Some(BriefDeliveryFailureReason::from_refusal(
                     &refusal.code,
                     refusal.detail.as_deref(),
                 )),
             ),
-            Err(err) => (
+            Err(_) => (
                 BriefDelivery::BriefDeliveryFailed,
-                Some(BriefDeliveryFailure::sanitized(
-                    "protocol",
-                    Some(&err.to_string()),
-                )),
+                Some(BriefDeliveryFailureReason::Protocol),
             ),
         };
         self.brief = None;

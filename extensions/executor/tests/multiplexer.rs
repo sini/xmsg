@@ -2004,7 +2004,7 @@ fn exercise_multiplexer_brief(starter: bool, fault: Option<BriefFault>) {
             String::new()
         };
         let finish_starter = if starter {
-            let wait = if lost_receipt.is_none() {
+            let wait = if fault.is_none() {
                 format!(
                     "while [ ! -f '{}' ]; do '{}' 0.02; done\n",
                     root.join("finish-starter").display(),
@@ -2186,15 +2186,19 @@ done
                     s["brief_delivery"] == "brief_delivery_failed"
                 });
                 assert_eq!(status["ready"], false, "{status}");
-                assert_eq!(
-                    status["brief_delivery_failure"]["code"], "denied",
-                    "{status}"
+                assert!(
+                    status.get("brief_delivery_failure").is_none(),
+                    "Status v1 must stay unchanged: {status}"
                 );
-                assert_eq!(
-                    status["brief_delivery_failure"]["detail"],
-                    "no trusted team executor executable configured control",
-                    "{status}"
-                );
+                let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+                let recorded: String = journal
+                    .query_row(
+                        "SELECT failure FROM terminal_brief_delivery_failures WHERE session_id='session-1' AND generation=1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(recorded, "\"no_trusted_team_executor\"", "{recorded}");
                 assert!(!f.screen(session).contains(&marker));
             }
             BriefFault::LostReceipt { committed: true } => {

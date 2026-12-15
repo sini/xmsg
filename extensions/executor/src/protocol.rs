@@ -1115,53 +1115,38 @@ pub enum BriefDelivery {
     BriefDeliveryFailed,
 }
 
-const BRIEF_DELIVERY_CODE_MAX_BYTES: usize = 64;
-const BRIEF_DELIVERY_DETAIL_MAX_BYTES: usize = 256;
-
-/// Bounded, sanitized refusal or failure reason for [`BriefDelivery::BriefDeliveryFailed`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct BriefDeliveryFailure {
-    pub code: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+/// Allowlisted stable reason recorded in the executor journal when initial brief delivery fails.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefDeliveryFailureReason {
+    NoTrustedTeamExecutor,
+    BindingMismatch,
+    Denied,
+    Deadline,
+    Transport,
+    Protocol,
 }
 
-impl BriefDeliveryFailure {
-    pub fn sanitized(raw_code: &str, raw_detail: Option<&str>) -> Self {
-        let mut code: String = raw_code
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .take(BRIEF_DELIVERY_CODE_MAX_BYTES)
-            .collect();
-        if code.is_empty() {
-            code.push_str("error");
+impl BriefDeliveryFailureReason {
+    pub fn from_refusal(code: &str, detail: Option<&str>) -> Self {
+        let detail = detail.unwrap_or_default();
+        match code {
+            "denied" if detail.contains("no trusted team executor") => Self::NoTrustedTeamExecutor,
+            "denied" => Self::Denied,
+            "bad_request" | "not_found" | "not_recipient" => Self::BindingMismatch,
+            _ => Self::Protocol,
         }
-        let detail = raw_detail.and_then(|raw| {
-            let mut cleaned = String::with_capacity(raw.len().min(BRIEF_DELIVERY_DETAIL_MAX_BYTES));
-            let mut pending_space = false;
-            for ch in raw.chars() {
-                if ch.is_control() || ch.is_whitespace() {
-                    if !cleaned.is_empty() {
-                        pending_space = true;
-                    }
-                    continue;
-                }
-                if pending_space {
-                    if cleaned.len() + 1 > BRIEF_DELIVERY_DETAIL_MAX_BYTES {
-                        break;
-                    }
-                    cleaned.push(' ');
-                    pending_space = false;
-                }
-                if cleaned.len() + ch.len_utf8() > BRIEF_DELIVERY_DETAIL_MAX_BYTES {
-                    break;
-                }
-                cleaned.push(ch);
-            }
-            (!cleaned.is_empty()).then_some(cleaned)
-        });
-        Self { code, detail }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoTrustedTeamExecutor => "no_trusted_team_executor",
+            Self::BindingMismatch => "binding_mismatch",
+            Self::Denied => "denied",
+            Self::Deadline => "deadline",
+            Self::Transport => "transport",
+            Self::Protocol => "protocol",
+        }
     }
 }
 
@@ -1181,9 +1166,6 @@ pub struct StatusReport {
     pub ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief_delivery: Option<BriefDelivery>,
-    /// Why `brief_delivery` failed when materialization or submission failed; absent otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub brief_delivery_failure: Option<BriefDeliveryFailure>,
     pub address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
