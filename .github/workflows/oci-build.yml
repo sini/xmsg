@@ -112,7 +112,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: ${{ inputs.train_sha == '' && inputs.publish_attic == true && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch') }}
+        if: ${{ inputs.train_sha == '' && inputs.publish_attic == true && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |

@@ -27,7 +27,7 @@ jobs:
       upload_image_artifact: true
       publish_attic: true
     secrets:
-      ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
+      ATTIC_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.ATTIC_TOKEN || '' }}
 
   oci-publish:
     needs: oci
