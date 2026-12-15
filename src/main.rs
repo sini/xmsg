@@ -1394,10 +1394,12 @@ fn check_session_has_credentials(
     if let Ok(mut stream) = UnixStream::connect(sock_path) {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let is_managed = std::env::var_os("XMSG_EXECUTOR_LAUNCH").is_some_and(|v| !v.is_empty());
         let payload = serde_json::json!({
             "action": "check",
             "conversation_id": conv_id,
             "label": label,
+            "managed": is_managed,
         });
         if writeln!(stream, "{payload}").is_ok() && stream.flush().is_ok() {
             let mut reader = BufReader::new(stream);

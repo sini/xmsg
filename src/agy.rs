@@ -2762,6 +2762,8 @@ pub async fn run_register_server_with_listener_and_timeout(
     let pi_notify_tx = state.pi_notify_tx.clone();
     let reply_ttl = state.reply_ttl;
 
+    let stand_down_counts: Arc<tokio::sync::RwLock<HashMap<String, u32>>> =
+        Arc::new(tokio::sync::RwLock::new(HashMap::new()));
     let stand_down_deadlines: Arc<tokio::sync::RwLock<HashMap<String, tokio::time::Instant>>> =
         Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
@@ -2805,6 +2807,7 @@ pub async fn run_register_server_with_listener_and_timeout(
         let pi_notify_tx_clone = pi_notify_tx.clone();
         let state_clone = state.clone();
         let trusted_svc_exes_clone = trusted_svc_exes.clone();
+        let stand_down_counts_clone = stand_down_counts.clone();
         let stand_down_deadlines_clone = stand_down_deadlines.clone();
         let arm_tx_clone = arm_tx.clone();
 
@@ -2930,26 +2933,41 @@ pub async fn run_register_server_with_listener_and_timeout(
                             });
                             (credentialed.is_some(), needs_locator_env)
                         };
+                        let managed = v.get("managed").and_then(|m| m.as_bool()).unwrap_or(false);
                         let (watching, stand_down, watcher_state) = if has_creds {
+                            stand_down_counts_clone.write().await.remove(conv_id);
                             stand_down_deadlines_clone.write().await.remove(conv_id);
                             (false, false, "ready")
                         } else {
                             let is_watched = is_conversation_proc_watched(&config_clone, conv_id);
                             if is_watched {
-                                // Arm the watcher: stand down while within the startup deadline
-                                // so multi-turn cold starters do not inject `xmsg register agy`.
+                                // Arm the watcher: managed sessions stand down until the startup
+                                // deadline expires; manual/unmanaged sessions stand down once on
+                                // invocation 1 and fall back to shell registration on invocation 2.
                                 let _ = arm_tx_clone.send((conv_id.to_string(), raw_label));
-                                let now = tokio::time::Instant::now();
-                                let mut deadlines = stand_down_deadlines_clone.write().await;
-                                let deadline = *deadlines
-                                    .entry(conv_id.to_string())
-                                    .or_insert_with(|| now + stand_down_timeout);
-                                if now < deadline {
-                                    (true, true, "armed")
+                                if managed {
+                                    let now = tokio::time::Instant::now();
+                                    let mut deadlines = stand_down_deadlines_clone.write().await;
+                                    let deadline = *deadlines
+                                        .entry(conv_id.to_string())
+                                        .or_insert_with(|| now + stand_down_timeout);
+                                    if now < deadline {
+                                        (true, true, "armed")
+                                    } else {
+                                        (true, false, "timeout")
+                                    }
                                 } else {
-                                    (true, false, "timeout")
+                                    let mut counts = stand_down_counts_clone.write().await;
+                                    let count = counts.entry(conv_id.to_string()).or_insert(0);
+                                    *count += 1;
+                                    if *count == 1 {
+                                        (true, true, "armed")
+                                    } else {
+                                        (true, false, "fallback")
+                                    }
                                 }
                             } else {
+                                stand_down_counts_clone.write().await.remove(conv_id);
                                 stand_down_deadlines_clone.write().await.remove(conv_id);
                                 (false, false, "not_ready")
                             }
@@ -3156,6 +3174,10 @@ pub async fn run_register_server_with_listener_and_timeout(
                                         #[cfg(any(test, feature = "test-hooks"))]
                                         hook_registration_test_hold::hold().await;
                                         notify_agy_escrow();
+                                        stand_down_counts_clone
+                                            .write()
+                                            .await
+                                            .remove(&req.conversation_id);
                                         stand_down_deadlines_clone
                                             .write()
                                             .await

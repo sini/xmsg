@@ -790,18 +790,19 @@ async fn oracle_4_unreadable_environ_leaves_registration_to_the_hook() {
         "watcher must have scanned 4001 at least once"
     );
     let bin = env!("CARGO_BIN_EXE_xmsg");
-    let (code1, out1) = run_hook(bin, &sock, "0199cecf-0004-7000-8000-000000000004");
+    let (code1, out1) =
+        run_hook_with_managed(bin, &sock, "0199cecf-0004-7000-8000-000000000004", true);
     assert_eq!(code1, 0);
     assert_eq!(out1, serde_json::json!({}), "turn 1: stand-down");
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let (code2, out2) = run_hook(bin, &sock, "0199cecf-0004-7000-8000-000000000004");
+    let (code2, out2) =
+        run_hook_with_managed(bin, &sock, "0199cecf-0004-7000-8000-000000000004", true);
     assert_eq!(code2, 0);
-    assert_hook_injects(&out2, "turn 2 after expiry with environ unreadable");
+    let msg2 = out2["injectSteps"][0]["ephemeralMessage"]
+        .as_str()
+        .expect("turn 2 after expiry with environ unreadable must emit ephemeralMessage");
     assert!(
-        out2["injectSteps"][0]["ephemeralMessage"]
-            .as_str()
-            .unwrap()
-            .contains("watcher_timeout:"),
+        msg2.contains("startup_failure") && msg2.contains("watcher_timeout"),
         "expected typed watcher_timeout in {out2}"
     );
     assert!(store.read().unwrap().is_empty());
@@ -826,7 +827,8 @@ async fn oracle_5_hook_stand_down_mechanics() {
     let (_dir, sock) =
         start_server_with_timeout(t.config(), new_agy_store(), Duration::from_millis(150)).await;
 
-    let (code1, out1) = run_hook(bin, &sock, "0199cecf-0005-7000-8000-000000000005");
+    let (code1, out1) =
+        run_hook_with_managed(bin, &sock, "0199cecf-0005-7000-8000-000000000005", true);
     assert_eq!(code1, 0);
     assert_eq!(
         out1,
@@ -834,7 +836,8 @@ async fn oracle_5_hook_stand_down_mechanics() {
         "turn 1 while watched must stand down and output {{}}"
     );
 
-    let (code2, out2) = run_hook(bin, &sock, "0199cecf-0005-7000-8000-000000000005");
+    let (code2, out2) =
+        run_hook_with_managed(bin, &sock, "0199cecf-0005-7000-8000-000000000005", true);
     assert_eq!(code2, 0);
     assert_eq!(
         out2,
@@ -843,14 +846,14 @@ async fn oracle_5_hook_stand_down_mechanics() {
     );
 
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let (code3, out3) = run_hook(bin, &sock, "0199cecf-0005-7000-8000-000000000005");
+    let (code3, out3) =
+        run_hook_with_managed(bin, &sock, "0199cecf-0005-7000-8000-000000000005", true);
     assert_eq!(code3, 0);
-    assert_hook_injects(&out3, "turn 3 after watcher deadline expiry");
+    let msg3 = out3["injectSteps"][0]["ephemeralMessage"]
+        .as_str()
+        .expect("turn 3 after watcher deadline expiry must emit ephemeralMessage");
     assert!(
-        out3["injectSteps"][0]["ephemeralMessage"]
-            .as_str()
-            .unwrap()
-            .contains("watcher_timeout:"),
+        msg3.contains("startup_failure") && msg3.contains("watcher_timeout"),
         "expected typed watcher_timeout in {out3}"
     );
 
@@ -862,7 +865,7 @@ async fn oracle_5_hook_stand_down_mechanics() {
         out_unw["injectSteps"][0]["ephemeralMessage"]
             .as_str()
             .unwrap()
-            .contains("watcher_not_ready:"),
+            .contains("watcher_not_ready"),
         "expected typed watcher_not_ready in {out_unw}"
     );
 }
@@ -881,12 +884,12 @@ async fn oracle_8_delayed_second_turn_watcher_success() {
         start_server_with_timeout(t.config(), store.clone(), Duration::from_secs(3)).await;
 
     // Turn 1 (e.g. cold starter): watcher armed, stands down.
-    let (code1, out1) = run_hook(bin, &sock, c);
+    let (code1, out1) = run_hook_with_managed(bin, &sock, c, true);
     assert_eq!(code1, 0);
     assert_eq!(out1, serde_json::json!({}));
 
     // Turn 2 before descendant LS env appears, still within deadline: still stands down.
-    let (code2, out2) = run_hook(bin, &sock, c);
+    let (code2, out2) = run_hook_with_managed(bin, &sock, c, true);
     assert_eq!(code2, 0);
     assert_eq!(
         out2,
@@ -965,15 +968,18 @@ async fn oracle_9_managed_vs_manual_hook_json_on_timeout_and_not_ready() {
         "managed timeout must not emit shell `register agy` instruction: {msg_m_to}"
     );
 
-    // 3. Manual/legacy + timeout: shell fallback (`register agy`) is still present.
+    // 3. Manual/legacy: turn 1 stands down ({}), turn 2 falls back to shell (`register agy`).
+    let (code_u_1, out_u_1) = run_hook_with_managed(bin, &sock, watched_conv, false);
+    assert_eq!(code_u_1, 0);
+    assert_eq!(out_u_1, serde_json::json!({}));
     let (code_u_to, out_u_to) = run_hook_with_managed(bin, &sock, watched_conv, false);
     assert_eq!(code_u_to, 0);
     let msg_u_to = out_u_to["injectSteps"][0]["ephemeralMessage"]
         .as_str()
-        .expect("manual timeout must emit ephemeralMessage");
+        .expect("manual fallback must emit ephemeralMessage");
     assert!(
-        msg_u_to.contains("watcher_timeout:") && msg_u_to.contains("register agy"),
-        "manual timeout must preserve typed watcher_timeout + shell `register agy` fallback: {msg_u_to}"
+        msg_u_to.contains("register agy"),
+        "manual fallback must preserve shell `register agy` instruction: {msg_u_to}"
     );
 }
 
