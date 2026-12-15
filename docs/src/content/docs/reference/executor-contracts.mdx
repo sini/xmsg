@@ -787,14 +787,18 @@ What `status` cannot see in this mode. There is no ACP channel to the TUI, so:
   address when it has a live registration. The executor passes a fresh
   `XMSG_EXECUTOR_LAUNCH` value to the pane. A compatible harness hook or MCP
   startup reports it during registration. The match is available on the
-  same-UID local agent socket and must identify the pane's own process.
+  same-UID local agent socket and identifies the pane process or its executor-owned Codex backend.
   Use a direct executable or a wrapper that replaces itself with the harness.
   Ordinary rosters and federation omit the match. Status clears the address when the registration or bus is lost and reports
   it again when the registration returns. Without a compatible registration,
   `ready` remains false and `address` remains empty. A bus-enabled Codex
-  launch uses `--no-daemon` so the hooks inherit this pane's environment.
-  This mode refuses `--remote` because a shared app-server's hooks cannot
-  identify this pane by its launch environment.
+  launch with an admitted Teams brief starts a dedicated app-server inside the
+  executor-owned pane group. The backend inherits the launch identity and listens
+  on a private socket under the execution's runtime directory. The TUI attaches
+  to that endpoint, and both processes share the configured Codex home. The executor
+  verifies its backend before using the backend's hook registration.
+  Other bus-enabled Codex launches use `--no-daemon`. Template-supplied
+  `--remote` remains invalid. Stop tears down the managed pane and its backend.
 - On the first matching registration, the executor pastes the dispatch
   brief as literal text and submits it with Enter. It replaces control
   characters, including line breaks, with spaces. Registration is the

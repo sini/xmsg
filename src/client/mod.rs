@@ -31,6 +31,9 @@ pub const CAP_STRICT_SERVICE_SEND: &str = "strict_service_send";
 /// The local daemon accepts attachment references on exact service sends.
 pub const CAP_STRICT_ATTACHMENTS: &str = "strict_attachments";
 
+/// Private control endpoint passed to the executor-owned Codex backend.
+pub const MANAGED_CONTROL_SOCKET_ENV: &str = "XMSG_EXECUTOR_CODEX_CONTROL_SOCKET";
+
 /// Returns the real process UID used by the daemon's same-user service checks.
 pub fn current_uid() -> u32 {
     unsafe { libc::getuid() }
@@ -283,6 +286,8 @@ pub struct ExecutorBriefRequest {
     pub generation: u64,
     pub nonce: String,
     pub pane_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_executable: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -404,7 +409,7 @@ pub async fn lookup_executor_launch_attested(
     .map_err(|_| ClientError::Timeout)?
 }
 
-pub(crate) fn valid_executor_launch_nonce(nonce: &str) -> bool {
+pub fn valid_executor_launch_nonce(nonce: &str) -> bool {
     nonce.len() == 32
         && nonce
             .bytes()

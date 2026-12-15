@@ -1193,6 +1193,66 @@ impl Drop for CodexPushReservationGuard {
     }
 }
 
+fn managed_relay_control_socket(
+    db: &Arc<std::sync::Mutex<rusqlite::Connection>>,
+    config: &crate::codex::CodexConfig,
+    root: &crate::codex::CodexRootSnapshot,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let environment = crate::process::environ(&config.proc_root, root.owner_pid);
+    let managed_prefix = format!("{}=", crate::client::MANAGED_CONTROL_SOCKET_ENV);
+    let advertises_control = environment.as_ref().is_ok_and(|environment| {
+        environment
+            .split(|byte| *byte == 0)
+            .any(|entry| entry.starts_with(managed_prefix.as_bytes()))
+    });
+    if !advertises_control {
+        let db = db.lock().map_err(|_| "managed Codex store unavailable")?;
+        let managed: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executor_launch_tags
+             WHERE address=?1 AND harness='codex' AND registration=?2)",
+                rusqlite::params![root.root_id, format!("codex:{}", root.generation)],
+                |row| row.get(0),
+            )
+            .map_err(|_| "managed Codex binding unavailable")?;
+        return if managed {
+            Err("managed Codex control endpoint unavailable".into())
+        } else {
+            Ok(None)
+        };
+    }
+    let environment = environment.map_err(|_| "managed Codex environment unavailable")?;
+    let process = crate::team_brief::WorkerProcess::read(&config.proc_root, root.owner_pid)
+        .ok_or("Codex worker lifetime unavailable")?;
+    let socket = process
+        .control_socket
+        .as_ref()
+        .ok_or("managed Codex route unavailable")?;
+    let mut nonces = environment
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| entry.strip_prefix(b"XMSG_EXECUTOR_LAUNCH="));
+    let nonce = nonces
+        .next()
+        .and_then(|value| std::str::from_utf8(value).ok())
+        .filter(|nonce| crate::client::valid_executor_launch_nonce(nonce))
+        .ok_or("managed Codex launch identity unavailable")?;
+    if nonces.next().is_some()
+        || crate::codex_relay::managed_control_socket_from_env(&environment).as_ref()
+            != Some(socket)
+        || crate::codex::is_trusted_codex_owner_step(config, root.owner_pid, &root.owner_starttime)
+            .is_none()
+    {
+        return Err("managed Codex process identity changed".into());
+    }
+    let db = db.lock().map_err(|_| "managed Codex store unavailable")?;
+    if !crate::team_brief::permits_managed_control(&db, root, &process, nonce)
+        .map_err(|_| "managed Codex binding unavailable")?
+    {
+        return Err("managed Codex binding unavailable".into());
+    }
+    Ok(Some(socket.clone()))
+}
+
 pub(crate) async fn try_push_codex_queued_message_for_recovery(
     local: &Local<'_>,
     root_snap: &crate::codex::CodexRootSnapshot,
@@ -1200,7 +1260,7 @@ pub(crate) async fn try_push_codex_queued_message_for_recovery(
     raw_envelope: &str,
 ) -> Result<(&'static str, bool), AppError> {
     let rt_arc = crate::codex::for_db(local.db);
-    let proc_root = {
+    let codex_config = {
         let mut rt = rt_arc.lock().unwrap();
         let cfg = rt.config.clone();
         if rt
@@ -1223,8 +1283,13 @@ pub(crate) async fn try_push_codex_queued_message_for_recovery(
                 pid: root_snap.owner_pid,
             });
         }
-        cfg.proc_root.clone()
+        cfg
     };
+    let managed_control_socket =
+        match managed_relay_control_socket(local.db, &codex_config, root_snap) {
+            Ok(socket) => socket,
+            Err(_) => return Ok(("queued", false)),
+        };
 
     let reserved = {
         let db = local.db.lock().map_err(db_err)?;
@@ -1259,21 +1324,29 @@ pub(crate) async fn try_push_codex_queued_message_for_recovery(
         root_id: root_snap.root_id.clone(),
         root_generation: root_snap.generation,
         codex_home: root_snap.codex_home.clone(),
+        managed_control_socket: managed_control_socket.clone(),
         owner_pid: root_snap.owner_pid,
         owner_starttime: root_snap.owner_starttime.clone(),
         message_id: message_id.to_string(),
         rendered_envelope: raw_envelope.to_owned(),
-        proc_root,
+        proc_root: codex_config.proc_root.clone(),
     };
 
     let root_id_for_reval = root_snap.root_id.clone();
     let gen_for_reval = root_snap.generation;
     let relay_outcome = crate::codex_relay::deliver_via_codex_relay(&job, || {
-        let mut rt = rt_arc.lock().unwrap();
-        let cfg = rt.config.clone();
-        rt.store
-            .validate_root_by_id(&cfg, &root_id_for_reval, Some(gen_for_reval))
-            .map(|_| ())
+        let (cfg, current) = {
+            let mut rt = rt_arc.lock().unwrap();
+            let cfg = rt.config.clone();
+            let current =
+                rt.store
+                    .validate_root_by_id(&cfg, &root_id_for_reval, Some(gen_for_reval))?;
+            (cfg, current)
+        };
+        if managed_relay_control_socket(local.db, &cfg, &current)? != managed_control_socket {
+            return Err("managed Codex route changed".into());
+        }
+        Ok(())
     })
     .await;
     let ids = [message_id.to_string()];

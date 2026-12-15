@@ -2413,6 +2413,7 @@ async fn relay_ack_fixture_retains_peer_until_client_close() {
             root_id: "019a0000-0000-7000-8000-000000000495".into(),
             root_generation: 1,
             codex_home: env.codex_home.clone(),
+            managed_control_socket: None,
             owner_pid: pid,
             owner_starttime: start,
             message_id: "ACK_LIFETIME".into(),
@@ -2434,6 +2435,135 @@ async fn relay_ack_fixture_retains_peer_until_client_close() {
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn managed_codex_delivery_uses_its_own_control_socket() {
+    use std::process::{Command, Stdio};
+
+    let env = CodexTestEnv::new();
+    let root_a = "019a0000-0000-7000-8000-000000005880";
+    let root_b = "019a0000-0000-7000-8000-000000005881";
+    let private = env.base_dir.join("managed");
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket_a = private.join("codex.sock");
+    let actual_a = private.join("runtime");
+    let server_a = UnixListener::bind(&actual_a).unwrap();
+    fs::set_permissions(&actual_a, fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&actual_a, &socket_a).unwrap();
+
+    let global = env.codex_home.join("app-server-control");
+    fs::create_dir(&global).unwrap();
+    fs::set_permissions(&global, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket_b = global.join("app-server-control.sock");
+    let seen_by_b = env.base_dir.join("b-input");
+    let peer_b = Va41Child(
+        Command::new("python3")
+            .args([
+                "-c",
+                r#"
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.bind(sys.argv[1])
+os.chmod(sys.argv[1], 0o600)
+s.listen()
+with s.accept()[0] as stream:
+    data = stream.recv(4096)
+    if data:
+        with open(sys.argv[2], "wb") as file:
+            file.write(data)
+"#,
+            ])
+            .arg(&socket_b)
+            .arg(&seen_by_b)
+            .env("CODEX_HOME", &env.codex_home)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !socket_b.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "fixture B socket");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let pid = std::process::id();
+    assert_ne!(pid, peer_b.0.id());
+    let start = xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid).unwrap();
+    env.write_fake_proc(pid, 1, &start, &env.codex_exe);
+    let backend = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = server_a.accept().await.unwrap();
+            mock_ws_accept(&mut stream).await;
+            while let Some(message) = mock_ws_read_client_text(&mut stream).await {
+                let result = match message["method"].as_str().unwrap() {
+                    "initialize" => json!({ "userAgent": "fixture-a" }),
+                    "thread/loaded/list" => json!({ "data": [root_a] }),
+                    "turn/start" => {
+                        assert_ne!(message["params"]["threadId"], root_b);
+                        assert_eq!(message["params"]["threadId"], root_a);
+                        assert_eq!(
+                            message["params"]["input"][0]["text"],
+                            "only A receives this"
+                        );
+                        json!({ "turn": {"id": "fixture-a-turn"} })
+                    }
+                    "initialized" => continue,
+                    method => panic!("unexpected method {method}"),
+                };
+                mock_ws_write_server_text(
+                    &mut stream,
+                    &json!({"jsonrpc": "2.0", "id": message["id"], "result": result}).to_string(),
+                )
+                .await;
+            }
+        }
+        let (mut wrong_peer, _) = server_a.accept().await.unwrap();
+        let mut byte = [0];
+        assert_eq!(wrong_peer.read(&mut byte).await.unwrap(), 0);
+    });
+    let job = CodexDeliveryJob {
+        root_id: root_a.into(),
+        root_generation: 1,
+        codex_home: env.codex_home.clone(),
+        managed_control_socket: Some(socket_a),
+        owner_pid: pid,
+        owner_starttime: start,
+        message_id: "managed-shared-home".into(),
+        rendered_envelope: "only A receives this".into(),
+        proc_root: env.proc_root.clone(),
+    };
+    let outcome = deliver_via_codex_relay(&job, || Ok(())).await;
+    assert!(!seen_by_b.exists(), "B received traffic for A");
+    assert_eq!(
+        outcome,
+        RelayOutcome::Accepted {
+            turn_id: Some("fixture-a-turn".into())
+        },
+        "A must remain deliverable when B owns the shared Codex-home rendezvous",
+    );
+    let mut wrong_thread = job.clone();
+    wrong_thread.root_id = root_b.into();
+    assert!(matches!(
+        deliver_via_codex_relay(&wrong_thread, || Ok(())).await,
+        RelayOutcome::QueueOnly { reason } if reason.contains("not loaded")
+    ));
+    let mut wrong_peer = job.clone();
+    wrong_peer.owner_pid = peer_b.0.id();
+    assert!(matches!(
+        deliver_via_codex_relay(&wrong_peer, || Ok(())).await,
+        RelayOutcome::QueueOnly { reason } if reason.contains("socket peer pid")
+    ));
+    assert_eq!(
+        deliver_via_codex_relay(&job, || Err("worker ended".into())).await,
+        RelayOutcome::Rejected {
+            reason: "worker ended".into()
+        },
+    );
+    backend.await.unwrap();
+    assert!(!seen_by_b.exists(), "B received traffic for A");
 }
 
 /// C13 & C14: Restricted relay protocol, callback non-response, mismatched response ID rejection,
@@ -2491,6 +2621,7 @@ async fn c13_c14_restricted_relay_and_impostor_listener() {
         root_id: root_p.to_string(),
         root_generation: 1,
         codex_home: impostor_home.clone(),
+        managed_control_socket: None,
         owner_pid: my_pid + 999, // Does NOT match the socket peer PID!
         owner_starttime: real_starttime.clone(),
         message_id: "01J00000000000000000000080".to_string(),
@@ -2572,6 +2703,7 @@ async fn c13_c14_restricted_relay_and_impostor_listener() {
         root_id: root_p.to_string(),
         root_generation: 1,
         codex_home: unloaded_home.clone(),
+        managed_control_socket: None,
         owner_pid: my_pid,
         owner_starttime: real_starttime.clone(),
         message_id: "01J00000000000000000000082".to_string(),
@@ -2667,6 +2799,7 @@ async fn c13_c14_restricted_relay_and_impostor_listener() {
         root_id: root_p.to_string(),
         root_generation: 1,
         codex_home: env.codex_home.clone(),
+        managed_control_socket: None,
         owner_pid: my_pid,
         owner_starttime: real_starttime.clone(),
         message_id: "01J00000000000000000000081".to_string(),

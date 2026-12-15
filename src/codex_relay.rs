@@ -24,6 +24,7 @@ pub struct CodexDeliveryJob {
     pub root_id: String,
     pub root_generation: u64,
     pub codex_home: PathBuf,
+    pub managed_control_socket: Option<PathBuf>,
     pub owner_pid: u32,
     pub owner_starttime: String,
     pub message_id: String,
@@ -157,21 +158,31 @@ pub fn resolve_validated_control_socket(codex_home: &Path) -> std::result::Resul
         return Err("app-server-control escapes canonical codex home".to_string());
     }
 
-    let rendezvous_path = canon_ctrl.join("app-server-control.sock");
-    let rendezvous_meta = std::fs::symlink_metadata(&rendezvous_path)
+    resolve_control_rendezvous(&canon_ctrl.join("app-server-control.sock"))
+}
+
+fn resolve_control_rendezvous(rendezvous_path: &Path) -> Result<PathBuf, String> {
+    let euid = effective_uid();
+    let rendezvous_meta = std::fs::symlink_metadata(rendezvous_path)
         .map_err(|e| format!("app-server-control.sock missing: {e}"))?;
     if rendezvous_meta.uid() != euid {
         return Err("app-server-control.sock rendezvous is not owned by current uid".to_string());
     }
 
     let sock_path = if rendezvous_meta.file_type().is_symlink() {
-        std::fs::canonicalize(&rendezvous_path)
+        std::fs::canonicalize(rendezvous_path)
             .map_err(|e| format!("cannot canonicalize app-server-control.sock target: {e}"))?
     } else {
-        rendezvous_path
+        rendezvous_path.to_path_buf()
     };
 
-    let sock_meta = std::fs::symlink_metadata(&sock_path)
+    validate_socket_file(&sock_path)?;
+    Ok(sock_path)
+}
+
+fn validate_socket_file(sock_path: &Path) -> Result<(), String> {
+    let euid = effective_uid();
+    let sock_meta = std::fs::symlink_metadata(sock_path)
         .map_err(|e| format!("resolved app-server-control.sock missing: {e}"))?;
     if sock_meta.file_type().is_symlink() {
         return Err("resolved app-server-control.sock must not be a symlink".to_string());
@@ -207,7 +218,34 @@ pub fn resolve_validated_control_socket(codex_home: &Path) -> std::result::Resul
         ));
     }
 
-    Ok(sock_path)
+    Ok(())
+}
+
+fn resolve_managed_control_socket(socket: &Path) -> Result<PathBuf, String> {
+    let parent = socket
+        .parent()
+        .ok_or("managed Codex socket directory missing")?;
+    let meta =
+        std::fs::symlink_metadata(parent).map_err(|_| "managed Codex socket directory missing")?;
+    if !socket.is_absolute()
+        || socket.file_name().and_then(|name| name.to_str()) != Some("codex.sock")
+        || parent.canonicalize().ok().as_deref() != Some(parent)
+        || !meta.is_dir()
+        || meta.uid() != effective_uid()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err("invalid managed Codex control socket directory".into());
+    }
+    resolve_control_rendezvous(socket)
+}
+
+pub(crate) fn managed_control_socket_from_env(environment: &[u8]) -> Option<PathBuf> {
+    let mut entries = environment.split(|byte| *byte == 0).filter_map(|entry| {
+        let value = entry.strip_prefix(crate::client::MANAGED_CONTROL_SOCKET_ENV.as_bytes())?;
+        value.strip_prefix(b"=")
+    });
+    let socket = PathBuf::from(std::str::from_utf8(entries.next()?).ok()?);
+    (entries.next().is_none() && socket.is_absolute()).then_some(socket)
 }
 
 /// Verify that the connected `UnixStream` peer matches the expected owner `(pid, starttime)`
@@ -220,6 +258,15 @@ fn verify_stream_peer(
 ) -> std::result::Result<(), String> {
     let creds = crate::process::peer_cred(stream)
         .map_err(|e| format!("SO_PEERCRED failed on app-server-control.sock: {e}"))?;
+    verify_peer_identity(&creds, proc_root, expected_pid, expected_starttime)
+}
+
+fn verify_peer_identity(
+    creds: &crate::process::PeerCred,
+    proc_root: &Path,
+    expected_pid: u32,
+    expected_starttime: &str,
+) -> Result<(), String> {
     let euid = effective_uid();
     if creds.uid != euid {
         return Err(format!(
@@ -476,8 +523,12 @@ where
         };
     }
 
-    let sock_path = match resolve_validated_control_socket(&job.codex_home) {
-        Ok(p) => p,
+    let socket = match &job.managed_control_socket {
+        Some(socket) => resolve_managed_control_socket(socket),
+        None => resolve_validated_control_socket(&job.codex_home),
+    };
+    let sock_path = match socket {
+        Ok(path) => path,
         Err(reason) => return RelayOutcome::QueueOnly { reason },
     };
 
@@ -741,4 +792,23 @@ where
         .map(String::from);
 
     RelayOutcome::Accepted { turn_id }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relay_checks_peer_uid_before_backend_lifetime() {
+        let (stream, _other) = UnixStream::pair().unwrap();
+        let mut peer = crate::process::peer_cred(&stream).unwrap();
+        let pid = std::process::id();
+        let proc_root = Path::new(crate::process::LIVE_PROC_ROOT);
+        let start = crate::process::starttime(proc_root, pid).unwrap();
+        assert!(verify_peer_identity(&peer, proc_root, pid, &start).is_ok());
+        peer.uid = effective_uid().wrapping_add(1);
+        assert!(verify_peer_identity(&peer, proc_root, pid, &start)
+            .unwrap_err()
+            .contains("peer uid"));
+    }
 }

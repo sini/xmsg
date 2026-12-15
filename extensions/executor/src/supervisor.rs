@@ -366,7 +366,7 @@ fn checked_xdg_parent(root: &Path) -> Result<PathBuf, SupervisorError> {
     private_directory(root)?;
     Ok(root.canonicalize()?)
 }
-fn validate_socket_path(socket: &Path) -> Result<(), SupervisorError> {
+pub(crate) fn validate_socket_path(socket: &Path) -> Result<(), SupervisorError> {
     let capacity = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }
         .sun_path
         .len();

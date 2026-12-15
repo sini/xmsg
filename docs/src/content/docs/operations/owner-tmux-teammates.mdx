@@ -24,6 +24,12 @@ The fixture uses Codex CLI 0.169.1 with codex-acp 2.7.0 and Claude Code 2.1.327 
 
 All templates use `"backend": {"multiplexer": {"adapter": "tmux"}}` and have `stop`, `status`, and `result` as lifecycle verbs. The owner grant includes `dispatch` for each team. The prompting templates handle native approval prompts in the pane. The `-full` templates use owner-selected `unsafe` profiles and configure the harness to skip its native permission prompts.
 
+For a Codex Teams launch with an admitted initial brief, the executor starts a private
+app-server and attaches the TUI to it instead of using the template's `--no-daemon`
+flag. The sandbox and approval arguments still apply to the thread. The two processes
+use the existing Codex home, and an executor Stop closes both. Keep connection
+arguments out of the template.
+
 ## Render and validate
 
 Use a local clone of the project, a private approved worktree root, and the local xmsg daemon's socket directory. Provide a short, private runtime directory for the tmux and executor sockets. Create the execution directory at `$executor_state/runtime` with mode `0700`. The template uses a dedicated tmux socket and pinned `systemd-run` on Linux. The shared tmux server and the teammate runtimes use separate user scopes.

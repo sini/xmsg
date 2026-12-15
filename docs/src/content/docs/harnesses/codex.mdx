@@ -63,6 +63,11 @@ xmsg serve \
      pins the peer `(pid, starttime)` to the admitted owner.
   2. It checks that `P` is in `thread/loaded/list`.
   3. It sends a restricted, text-only `turn/start` request.
+- **Managed Teams roots:** The relay uses the private app-server socket attested by the
+  executor launch and the brief's exact registered thread. It checks that the socket
+  peer still matches the live backend and waits for the exact thread to appear in
+  `thread/loaded/list` before attempting delivery. If the binding cannot be verified,
+  delivery stays queued.
 - **Embedded (`--no-daemon`) roots (hook drain):** A session without an app-server socket gets its
   queued messages through the `SessionStart`, `UserPromptSubmit` and `Stop` hooks. The hooks use
   transactional `codex_handoff` state (`pending → inflight → accepted | unknown`). Thus xmsg hands

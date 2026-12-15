@@ -6,6 +6,7 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::{os::unix::fs::MetadataExt, path::Path};
 
 const PREFIX: &str = "team-brief-";
 const MAX_RECORDS: u32 = 4096;
@@ -22,15 +23,48 @@ pub(crate) struct WorkerProcess {
     pid: u32,
     start: String,
     boot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) control_socket: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    executable: Option<(u64, u64)>,
+}
+
+fn executable_identity(path: &Path) -> Option<(u64, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    metadata
+        .is_file()
+        .then_some((metadata.dev(), metadata.ino()))
 }
 
 impl WorkerProcess {
-    pub(crate) fn read(proc_root: &std::path::Path, pid: u32) -> Option<Self> {
-        Some(Self {
+    pub(crate) fn read(proc_root: &Path, pid: u32) -> Option<Self> {
+        let start = crate::process::starttime(proc_root, pid).ok()?;
+        let control_socket = crate::process::environ(proc_root, pid)
+            .ok()
+            .and_then(|environment| {
+                crate::codex_relay::managed_control_socket_from_env(&environment)
+            });
+        let executable = if control_socket.is_some() {
+            Some(executable_identity(
+                &crate::process::exe_path(proc_root, pid).ok()?,
+            )?)
+        } else {
+            None
+        };
+        (crate::process::starttime(proc_root, pid).ok()? == start).then_some(Self {
             pid,
-            start: crate::process::starttime(proc_root, pid).ok()?,
+            start,
             boot: crate::process_identity::boot_id_for_proc_root(proc_root)?,
+            control_socket,
+            executable,
         })
+    }
+
+    fn matches_configured_backend(&self, configured: &Path) -> bool {
+        configured.is_absolute()
+            && self.control_socket.is_some()
+            && self.executable.is_some()
+            && executable_identity(configured) == self.executable
     }
 }
 
@@ -87,9 +121,47 @@ pub(crate) fn init(db: &Connection) -> rusqlite::Result<()> {
            message_id TEXT PRIMARY KEY, expires INTEGER NOT NULL, binding TEXT NOT NULL,
            claim TEXT, body TEXT, completion TEXT
          );
+         CREATE INDEX IF NOT EXISTS executor_initial_briefs_worker
+           ON executor_initial_briefs(json_extract(claim, '$.worker.session'));
          CREATE INDEX IF NOT EXISTS executor_initial_briefs_expiry
            ON executor_initial_briefs(expires);",
     )
+}
+
+pub(crate) fn permits_managed_control(
+    db: &Connection,
+    root: &crate::codex::CodexRootSnapshot,
+    process: &WorkerProcess,
+    nonce: &str,
+) -> rusqlite::Result<bool> {
+    let mut claims = db.prepare(
+        "SELECT claim FROM executor_initial_briefs
+         WHERE json_extract(claim, '$.worker.session')=?1 AND expires>?2
+           AND EXISTS (SELECT 1 FROM executor_launch_tags
+             WHERE nonce=?3 AND address=?1 AND harness='codex' AND registration=?4)",
+    )?;
+    let claims = claims.query_map(
+        params![
+            root.root_id,
+            crate::storage::now_epoch_secs(),
+            nonce,
+            format!("codex:{}", root.generation)
+        ],
+        |row| row.get::<_, String>(0),
+    )?;
+    for claim in claims {
+        let claim: Claim = serde_json::from_str(&claim?)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        if claim.worker.harness == "codex"
+            && claim
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.nonce == nonce && launch.process == *process)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn is_message(id: &str) -> bool {
@@ -181,6 +253,17 @@ pub(crate) fn materialize(
     node: &str,
     now: i64,
 ) -> Result<Option<Brief>, AppError> {
+    match request.backend_executable.as_deref() {
+        Some(path)
+            if worker.harness == "codex"
+                && process
+                    .as_ref()
+                    .is_some_and(|process| process.matches_configured_backend(path)) => {}
+        None if process
+            .as_ref()
+            .is_none_or(|process| process.control_socket.is_none()) => {}
+        _ => return Err(denied()),
+    }
     let id = message_id(&request.request_id);
     let claim = Claim {
         session: request.session.clone(),
@@ -354,6 +437,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_control_requires_the_attested_backend_and_current_thread() {
+        let directory = tempfile::tempdir().unwrap();
+        let expected_exe = directory.path().join("configured-codex");
+        let other_exe = directory.path().join("other-codex");
+        std::fs::write(&expected_exe, b"configured").unwrap();
+        std::fs::write(&other_exe, b"other").unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&db).unwrap();
+        let now = crate::storage::now_epoch_secs();
+        let nonce = "012345678901234567890123456789ab";
+        let mut request: Materialize = serde_json::from_value(serde_json::json!({
+            "request_id": scoped_request("parent@fixture", "managed"),
+            "team":"scout", "brief_digest":digest("brief"), "parent":"parent@fixture",
+            "session":"session-1","generation":1,"nonce":nonce,"pane_pid":42,
+            "backend_executable":other_exe,
+        }))
+        .unwrap();
+        let parent = Endpoint {
+            session: "parent".into(),
+            harness: "claude".into(),
+            registration: "parent-current".into(),
+        };
+        let worker = Endpoint {
+            session: "worker-a".into(),
+            harness: "codex".into(),
+            registration: "codex:1".into(),
+        };
+        let process = WorkerProcess {
+            pid: 42,
+            start: "1".into(),
+            boot: "boot".into(),
+            control_socket: Some(directory.path().join("codex.sock")),
+            executable: executable_identity(&expected_exe),
+        };
+        prepare(
+            &mut db,
+            &request.request_id,
+            parent,
+            "scout".into(),
+            "brief",
+            now,
+            60,
+        )
+        .unwrap();
+        assert!(materialize(
+            &mut db,
+            &request,
+            worker.clone(),
+            Some(process.clone()),
+            "fixture",
+            now
+        )
+        .is_err());
+        request.backend_executable = Some(expected_exe);
+        assert!(
+            materialize(
+                &mut db,
+                &request,
+                worker,
+                Some(process.clone()),
+                "fixture",
+                now
+            )
+            .unwrap()
+            .unwrap()
+            .submit
+        );
+        db.execute(
+            "INSERT INTO executor_launch_tags(nonce,address,harness,registration)
+            VALUES (?1,'worker-a','codex','codex:2'), (?2,'worker-b','codex','codex:2')",
+            params![nonce, "other-nonce"],
+        )
+        .unwrap();
+        let mut root = crate::codex::CodexRootSnapshot {
+            root_id: "worker-a".into(),
+            codex_home: directory.path().into(),
+            owner_pid: 42,
+            owner_starttime: "1".into(),
+            generation: 2,
+            label: String::new(),
+            cwd: None,
+            registered_at: now,
+            rollout_dev: 1,
+            rollout_ino: 2,
+        };
+        assert!(permits_managed_control(&db, &root, &process, nonce).unwrap());
+        root.root_id = "worker-b".into();
+        assert!(!permits_managed_control(&db, &root, &process, nonce).unwrap());
+        root.root_id = "worker-a".into();
+        let mut replacement = process.clone();
+        replacement.start = "2".into();
+        assert!(!permits_managed_control(&db, &root, &replacement, nonce).unwrap());
+        replacement = process;
+        replacement.executable = executable_identity(&other_exe);
+        assert!(!permits_managed_control(&db, &root, &replacement, nonce).unwrap());
+    }
+
+    #[test]
     fn handback_replays_one_owned_brief_after_restart_and_refuses_replacements() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("bus.sqlite");
@@ -414,6 +595,7 @@ mod tests {
             generation: 1,
             nonce: "a".repeat(32),
             pane_pid: 42,
+            backend_executable: None,
         };
         assert!(materialize(&mut db, &request, worker.clone(), None, "fixture", 12).is_err());
         request.parent = "parent@fixture".into();
@@ -473,6 +655,8 @@ mod tests {
             pid: 42,
             start: "123".into(),
             boot: "boot".into(),
+            control_socket: None,
+            executable: None,
         };
         request.request_id = scoped_request("parent@fixture", "agy-attempt");
         request.generation = 1;

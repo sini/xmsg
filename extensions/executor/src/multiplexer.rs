@@ -43,6 +43,7 @@ const BRIEF_DELIVERY_WINDOW: Duration = Duration::from_secs(15);
 /// How long one journal attempt blocks inside SQLite while supervising.
 const JOURNAL_ATTEMPT: Duration = Duration::from_millis(100);
 const TERMINAL_INPUT_BOUND: Duration = Duration::from_millis(750);
+mod managed_codex;
 #[path = "terminal_trust.rs"]
 pub(crate) mod terminal_trust;
 
@@ -206,6 +207,8 @@ struct TerminalExec {
     arguments: Vec<String>,
     workspace: PathBuf,
     environment: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_codex_timeout_ms: Option<u64>,
 }
 
 /// One multiplexer's operations on the sessions this executor launches.
@@ -685,6 +688,7 @@ struct TerminalBus {
     brief: Option<String>,
     initial: Option<InitialBrief>,
     starter_harness: Option<Harness>,
+    managed_codex: Option<PathBuf>,
     delivery: Option<BriefDelivery>,
     recorded_delivery: Option<BriefDelivery>,
     delivery_deadline: Option<Instant>,
@@ -714,6 +718,7 @@ impl TerminalBus {
             nonce: hex::encode(bytes),
             brief,
             delivery: initial.as_ref().map(|_| BriefDelivery::Pending),
+            managed_codex: None,
             starter_harness,
             initial,
             recorded_delivery: None,
@@ -754,12 +759,20 @@ impl TerminalBus {
                 self.record_delivery(journal, identity, busy)?;
             }
         }
+        let worker_pid = if self.managed_codex.is_some() {
+            let Some(pid) = managed_codex::backend_pid(directory, &self.nonce) else {
+                return Ok(());
+            };
+            pid
+        } else {
+            attach.pid
+        };
         let address = self
             .runtime
             .block_on(xmsg::client::lookup_executor_launch(
                 &self.options,
                 &self.nonce,
-                attach.pid,
+                worker_pid,
             ))
             .ok()
             .flatten();
@@ -787,7 +800,7 @@ impl TerminalBus {
                     }
                     self.starter_harness = None;
                 }
-                self.submit_initial(identity, adapter, attach, directory);
+                self.submit_initial(identity, adapter, attach, directory, worker_pid);
                 self.record_delivery(journal, identity, busy)?;
             } else if let Some(brief) = self.brief.take() {
                 if adapter
@@ -841,6 +854,7 @@ impl TerminalBus {
         adapter: &dyn MultiplexerAdapter,
         attach: &TerminalAttach,
         directory: &Path,
+        worker_pid: u32,
     ) {
         use sha2::{Digest, Sha256};
         use xmsg::client::ClientError;
@@ -855,7 +869,8 @@ impl TerminalBus {
             session: identity.session_id.clone(),
             generation: identity.generation,
             nonce: self.nonce.clone(),
-            pane_pid: attach.pid,
+            pane_pid: worker_pid,
+            backend_executable: self.managed_codex.clone(),
         };
         let remaining = self.delivery_deadline.map_or(Duration::ZERO, |deadline| {
             deadline.saturating_duration_since(Instant::now())
@@ -982,8 +997,10 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         configuration.launch_environment.snapshot()?
     };
     // The reserved variable cannot be inherited or overridden through pass_env.
-    environment.retain(|(name, _)| name != "XMSG_EXECUTOR_LAUNCH");
-    let terminal_bus = if let Some(bus) = configuration
+    environment.retain(|(name, _)| {
+        name != "XMSG_EXECUTOR_LAUNCH" && name != xmsg::client::MANAGED_CONTROL_SOCKET_ENV
+    });
+    let mut terminal_bus = if let Some(bus) = configuration
         .bus
         .as_ref()
         .filter(|_| harness != Harness::Demo)
@@ -1019,6 +1036,12 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
     } else {
         None
     };
+    if let Some(bus) = terminal_bus
+        .as_mut()
+        .filter(|bus| bus.starter_harness == Some(Harness::Codex))
+    {
+        bus.managed_codex = Some(program.native.path.clone());
+    }
     if terminal_bus
         .as_ref()
         .is_some_and(|bus| bus.initial.is_some())
@@ -1077,6 +1100,17 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
             program: program.native.clone(),
             arguments,
             workspace: manifest.workspace.clone(),
+            managed_codex_timeout_ms: terminal_bus
+                .as_ref()
+                .filter(|bus| bus.managed_codex.is_some())
+                .map(|_| {
+                    u64::try_from(
+                        ready_by
+                            .saturating_duration_since(Instant::now())
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX)
+                }),
             environment: environment
                 .into_iter()
                 .map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -1675,6 +1709,18 @@ pub(crate) fn exec(manifest: &Path) -> ErrorCode {
     };
     if let Err(code) = handoff.program.verify() {
         return code;
+    }
+    if let Some(timeout_ms) = handoff.managed_codex_timeout_ms {
+        let Some(directory) = manifest.parent() else {
+            return ErrorCode::InvalidConfiguration;
+        };
+        return match managed_codex::run(handoff, directory, timeout_ms) {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("executor: managed Codex backend: {error}");
+                ErrorCode::NotSupported
+            }
+        };
     }
     let mut command = Command::new(&handoff.program.path);
     command.env_clear();

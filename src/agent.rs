@@ -597,6 +597,16 @@ fn record_codex_executor_launch(
     if let Some(root) = crate::codex::resolve_codex_root(&state.db, root_id)
         .filter(|root| root.owner_pid == owner_pid && root.owner_starttime == owner_starttime)
     {
+        if let Ok(environment) = crate::process::environ(&state.agy_config.proc_root, owner_pid) {
+            if crate::codex_relay::managed_control_socket_from_env(&environment).is_some() {
+                let mut candidates = environment
+                    .split(|byte| *byte == 0)
+                    .filter_map(|entry| entry.strip_prefix(b"XMSG_EXECUTOR_LAUNCH="));
+                if candidates.next() != Some(nonce.as_bytes()) || candidates.next().is_some() {
+                    return;
+                }
+            }
+        }
         record_executor_launch(
             state,
             Some(nonce),

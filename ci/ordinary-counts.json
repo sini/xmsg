@@ -7,6 +7,8 @@
     },
     "additions": [
       {"tests": 1, "desc": "agy fdinfo_flock_holders overlay st_dev mismatch regression test"},
+      {"tests": 1, "desc": "managed Codex relay selects its private backend with a shared home", "platforms": ["linux"]},
+      {"tests": 2, "desc": "managed Codex backend and thread admission and relay UID tests"},
       {"tests": 2, "desc": "agy watcher stand-down deadline and managed hook failure tests"},
       {"tests": 1, "desc": "executor initial message and scoped handback recovery test"},
       {"tests": 2, "desc": "shared delivery envelope provenance and body boundary tests"},
