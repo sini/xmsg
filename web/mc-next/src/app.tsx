@@ -403,17 +403,19 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
       }
     }, { root: this.box, rootMargin: "400px 0px" });
     const items = this.box?.querySelector(".mc-items");
+    const notices = this.box?.querySelector("[data-stream-notices]");
     if (typeof ResizeObserver !== "undefined" && items) {
-      this.resizeObserver = new ResizeObserver(() => {
+      this.resizeObserver = new ResizeObserver((entries) => {
         if (this.pendingSendPin && this.rowForKey(this.pendingSendPin)?.hasAttribute("data-outgoing-send")) {
           this.followKey = this.pendingSendPin;
           this.scrollToAnchor(null);
         } else {
           this.pendingSendPin = null;
-          this.repinAnchor();
+          this.repinAnchor(entries.some((entry) => entry.target === notices));
         }
       });
       this.resizeObserver.observe(items);
+      if (notices) this.resizeObserver.observe(notices);
       if (this.box) this.resizeObserver.observe(this.box);
     }
     document.fonts?.ready.then(() => { if (!this.unmounted) this.repinAnchor(); });
@@ -563,10 +565,10 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     requestAnimationFrame(() => { this.adjusting = false; });
   }
 
-  private repinAnchor(): void {
-    if (!this.pinAnchor || !this.props.place.anchor) return;
+  private repinAnchor(noticeResized = false): void {
+    if ((!this.pinAnchor && !noticeResized) || !this.props.place.anchor) return;
     this.adjusting = true;
-    this.scrollToAnchor(this.restoringAnchor ?? this.props.place.anchor);
+    this.scrollToAnchor(this.pinAnchor ? this.restoringAnchor ?? this.props.place.anchor : this.props.place.anchor);
     requestAnimationFrame(() => { this.adjusting = false; });
   }
 
@@ -636,7 +638,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     return (
       <div class={`mc-stream${live ? " mc-live-transcript" : ""}`} ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
         aria-label="Session timeline" data-stream>
-        {earlier}
+        <div data-stream-notices>{earlier}</div>
         <div class="mc-new-entries">
           {requestShortcut}
           {this.state.newEntry ? <button type="button" class="mc-btn" onClick={() => {
@@ -1468,7 +1470,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
               </span>}
           {mine?.error && mine.page ? <span> Earlier transcript could not be loaded.</span> : null}
           {mine?.page?.earlier_window_omitted ? <span> Earlier transcript omitted.</span> : null}
-          {mine?.page && !mine.page.newest_first ? <span> This node pages oldest-first until updated.</span> : null}
+          {mine?.page && !mine.page.newest_first ? <span> This node pages oldest-first. Opening at the newest transcript entry needs an updated node.</span> : null}
         </div>
       ) : null}
     {earlierControl}

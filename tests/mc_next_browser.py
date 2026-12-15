@@ -1290,12 +1290,25 @@ def cell_return_exact_delayed(run):
         # Pre-arrival: m-1 is still pending and the restored anchor already matches `place`.
         expect(again.locator("[data-item='msg:m-1:']")).to_have_attribute("data-pending", "")
         expect(again.locator("[data-item='msg:m-1:'] [data-text]")).to_have_count(0)
-        pre = again.locator("[data-stream]").evaluate(probe)
-        assert pre[0] == place[0] and abs(pre[1] - place[1]) <= 2, f"pre-arrival anchor mismatch: {place} -> {pre}"
-        # Wait for m-1 to actually populate; anchor must remain pinned within 2 px.
+        saved = again.locator(f"[data-item='{place[0]}']")
+        measure = "row => row.getBoundingClientRect().top - row.closest('[data-stream]').getBoundingClientRect().top"
+        expect(saved).to_be_attached()
+        before_notice = saved.evaluate(measure)
+        assert abs(before_notice - place[1]) <= 2, (place, before_notice)
+        growth = again.locator("[data-timeline-coverage]").evaluate("""el => {
+            const previous = el.getBoundingClientRect().height;
+            const notice = document.createElement("p");
+            notice.textContent = "Synthetic detail for an unavailable source. ".repeat(45);
+            el.append(notice);
+            return el.getBoundingClientRect().height - previous;
+        }""")
+        assert growth > 50, growth
+        again.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        after_notice = saved.evaluate(measure)
+        assert abs(after_notice - place[1]) <= 2, (place, after_notice)
         expect(again.locator("[data-item='msg:m-1:'] [data-text]")).to_have_text(send_text(1), timeout=5000)
-        post = again.locator("[data-stream]").evaluate(probe)
-        assert post[0] == place[0] and abs(post[1] - place[1]) <= 2, f"after late text above: place moved: {place} -> {post}"
+        post = saved.evaluate(measure)
+        assert abs(post - place[1]) <= 2, (place, post)
         # Deliberately scroll to a new position, then wait for a second delayed row (m-0) to arrive;
         # the view must hold the new position and not snap back to `place`.
         again.locator("[data-stream]").hover()
@@ -2047,7 +2060,7 @@ def cell_transcript_tail_legacy(run):
     context, page = open_lead(run)
     try:
         click_session_option(page, page.locator("[data-source-tab='transcript']"))
-        expect(page.locator("[data-transcript-pane]")).to_contain_text("This node pages oldest-first until updated.")
+        expect(page.locator("[data-transcript-pane]")).to_contain_text("This node pages oldest-first. Opening at the newest transcript entry needs an updated node.")
         expect(page.get_by_role("button", name="Load more")).to_be_visible()
         expect(page.get_by_role("button", name="Load earlier")).to_have_count(0)
         pane = page.locator("[data-stream]")
@@ -4774,7 +4787,7 @@ MUTANTS = [
     ('live-history-uses-tail-offset', 'transcript-live-history', 'app.tsx', 'offset: live.rows[0].offset', 'offset: live.checkpoint.offset'),
     ('tail-drop-scroll-anchor', 'transcript-tail-anchor', 'app.tsx',
      'this.scrollToAnchor(anchor);', 'this.scrollToAnchor(this.props.items.length > previous.items.length ? null : anchor);'),
-    ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> This node pages oldest-first until updated.</span>', 'null'),
+    ('tail-hide-legacy-label', 'transcript-tail-legacy', 'app.tsx', '<span> This node pages oldest-first. Opening at the newest transcript entry needs an updated node.</span>', 'null'),
     ("live-only-revoke", "transcript-live-revoked", "client.ts",
      'if (msg.code === "lease_expired") ws.close(4401, "lease_expired");\n          else this.loseAuthority(msg.code);',
      'if (msg.code === "lease_expired") ws.close(4401, "lease_expired");\n          else ws.close(1000, "transcript revoked");'),
@@ -4846,6 +4859,8 @@ MUTANTS = [
     ("fold-split-on-pending", "availability-words-delayed-read", "app.tsx",
      '    if (text.kind !== "pending") {\n      flush();\n      items.push({ kind: "msg", scope, row, text });',
      '    if (true) {\n      flush();\n      items.push({ kind: "msg", scope, row, text });'),
+    ("ignore-notice-resize", "return-exact-delayed", "app.tsx",
+     "      if (notices) this.resizeObserver.observe(notices);", ""),
     ("snap-back-after-drag", "return-exact-delayed", "app.tsx",
      "  private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };",
      "  private onReaderInput = () => { this.restoring = false; this.pendingSendPin = null; };"),
