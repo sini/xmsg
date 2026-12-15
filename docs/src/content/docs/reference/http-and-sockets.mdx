@@ -1481,6 +1481,13 @@ attribution settings separately. The same setting also accepts an exact SPKI SHA
 Omit `accept` to disable attribution at the recipient. Omit `send_to` to keep the legacy route
 at the sender. No hub may vouch for the mark, and the feature grants no send or approval right.
 
+With the Home Manager module, set `programs.xmsg.server.federation.ownerAttestedSend`:
+`sendTo` on the sender, and `accept = { leaf, issuer, subject, displayName }` on a receiver.
+The module wraps the rendered peers file with the `owner_attested_send` section. In fleet
+mode, `lib.fleet.checkFinal` also validates the section: every `send_to` name must be a fleet
+node, listed once, and `accept` must carry only these keys, with an exact `spiffe://` node
+URI or SPKI SHA-256 pin as `leaf`.
+
 The optional receiver-local `accept.display_name` is an alias for the exact
 issuer and subject in that acceptance entry. After the direct owner mark passes
 the final handoff check, the recipient sees the escaped alias, for example

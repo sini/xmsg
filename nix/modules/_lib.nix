@@ -173,20 +173,18 @@ let
     // lib.optionalAttrs (p.routed or false) { routed = true; }
     // lib.optionalAttrs (p.principals != [ ]) { inherit (p) principals; };
 
-  mkPeersFileWithReverseObserve =
-    pkgs: peers: reverseObserve:
+  # `top`: extra top-level sections of a wrapped peers file; null values are left out, and
+  # the file stays bare when none remain.
+  mkPeersFileWithTop =
+    pkgs: peers: top:
     let
       renderedPeers = lib.mapAttrs renderPeer peers;
+      sections = lib.filterAttrs (_: v: v != null) top;
+      wrapped = sections != { };
       peersJson = builtins.toJSON (
-        if reverseObserve == null then
-          renderedPeers
-        else
-          {
-            peers = renderedPeers;
-            reverse_observe = reverseObserve;
-          }
+        if wrapped then sections // { peers = renderedPeers; } else renderedPeers
       );
-      jqPinFilter = if reverseObserve == null then ".[$name].pin = $pin" else ".peers[$name].pin = $pin";
+      jqPinFilter = if wrapped then ".peers[$name].pin = $pin" else ".[$name].pin = $pin";
       pinned = lib.filterAttrs (_: p: p.pinFromCert != null) peers;
       peersBase = pkgs.writeText "xmsg-peers.json" peersJson;
     in
@@ -214,7 +212,25 @@ let
           cp peers.json $out
         '';
 
-  mkPeersFile = pkgs: peers: mkPeersFileWithReverseObserve pkgs peers null;
+  mkPeersFileWithReverseObserve =
+    pkgs: peers: reverseObserve:
+    mkPeersFileWithTop pkgs peers { reverse_observe = reverseObserve; };
+
+  mkPeersFile = pkgs: peers: mkPeersFileWithTop pkgs peers { };
+
+  # The `owner_attested_send` section for an `ownerAttestedSend` option value (null stays null).
+  renderOwnerAttestedSend =
+    o:
+    if o == null then
+      null
+    else
+      lib.optionalAttrs (o.sendTo != [ ]) { send_to = o.sendTo; }
+      // lib.optionalAttrs (o.accept != null) {
+        accept = {
+          inherit (o.accept) leaf issuer subject;
+        }
+        // lib.optionalAttrs (o.accept.displayName != null) { display_name = o.accept.displayName; };
+      };
   peerAssertions =
     prefix: p:
     let
@@ -276,7 +292,9 @@ in
     peerType
     renderPeer
     mkPeersFile
+    mkPeersFileWithTop
     mkPeersFileWithReverseObserve
+    renderOwnerAttestedSend
     peerAssertions
     ;
 }
