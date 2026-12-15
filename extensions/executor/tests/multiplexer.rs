@@ -1749,6 +1749,12 @@ fn multiplexer_records_exit_after_a_reader_blocks_commit() {
     }
 }
 
+#[derive(Clone, Copy)]
+enum BriefFault {
+    LostReceipt { committed: bool },
+    Denied,
+}
+
 #[test]
 fn multiplexer_submits_the_brief_after_its_own_bus_registration() {
     exercise_multiplexer_brief(false, None);
@@ -1761,15 +1767,20 @@ fn multiplexer_waits_for_composer_and_submits_starter_once() {
 
 #[test]
 fn initial_brief_retries_transport_loss_before_permit() {
-    exercise_multiplexer_brief(true, Some(false));
+    exercise_multiplexer_brief(true, Some(BriefFault::LostReceipt { committed: false }));
 }
 
 #[test]
 fn initial_brief_reports_unknown_after_lost_permit_receipt() {
-    exercise_multiplexer_brief(true, Some(true));
+    exercise_multiplexer_brief(true, Some(BriefFault::LostReceipt { committed: true }));
 }
 
-fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
+#[test]
+fn denied_materialization_carries_code_and_detail_into_status() {
+    exercise_multiplexer_brief(true, Some(BriefFault::Denied));
+}
+
+fn exercise_multiplexer_brief(starter: bool, fault: Option<BriefFault>) {
     if !cfg!(target_os = "linux") {
         return;
     }
@@ -1895,7 +1906,7 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
         assert_eq!(response["status"], "ok", "{response}");
         let node = response["node"].as_str().unwrap();
         address = format!("{SESSION}@{node}");
-        let register_socket = if let Some(committed) = lost_receipt {
+        let register_socket = if let Some(fault_kind) = fault {
             let path = root.join("brief-fault.sock");
             let listener = UnixListener::bind(&path).unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1923,24 +1934,49 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
                     std::io::BufRead::read_line(&mut std::io::BufReader::new(stream), &mut input).unwrap();
                     serde_json::from_str::<Value>(&input).unwrap()
                 };
-                let first = accept();
+                let mut first = accept();
                 let original = line(&first);
                 assert_eq!(original["action"], "executor_initial_brief");
-                if committed {
-                    std::fs::write(&permit, b"committed").unwrap();
+                match fault_kind {
+                    BriefFault::Denied => {
+                        writeln!(
+                            first,
+                            "{}",
+                            json!({
+                                "status": "error",
+                                "error": "denied",
+                                "detail": "no trusted team executor executable configured\n\tcontrol"
+                            })
+                        )
+                        .unwrap();
+                    }
+                    BriefFault::LostReceipt { committed } => {
+                        if committed {
+                            std::fs::write(&permit, b"committed").unwrap();
+                        }
+                        drop(first);
+                        let mut retry = accept();
+                        assert_eq!(line(&retry), original, "retry changed the materialization");
+                        let already_spent = permit.is_file();
+                        std::fs::write(&permit, b"committed").unwrap();
+                        let db = rusqlite::Connection::open(database).unwrap();
+                        let id: String = db
+                            .query_row(
+                                "SELECT message_id FROM executor_initial_briefs",
+                                [],
+                                |r| r.get(0),
+                            )
+                            .unwrap();
+                        writeln!(
+                            retry,
+                            "{}",
+                            json!({"status":"ok","node":node,"brief":{
+                                "message_id":id,"parent":original["request"]["parent"],"submit":!already_spent
+                            }})
+                        )
+                        .unwrap();
+                    }
                 }
-                drop(first);
-                let mut retry = accept();
-                assert_eq!(line(&retry), original, "retry changed the materialization");
-                let already_spent = permit.is_file();
-                std::fs::write(&permit, b"committed").unwrap();
-                let db = rusqlite::Connection::open(database).unwrap();
-                let id: String = db.query_row(
-                    "SELECT message_id FROM executor_initial_briefs", [], |r| r.get(0),
-                ).unwrap();
-                writeln!(retry, "{}", json!({"status":"ok","node":node,"brief":{
-                    "message_id":id,"parent":original["request"]["parent"],"submit":!already_spent
-                }})).unwrap();
             }));
             path
         } else {
@@ -1968,7 +2004,7 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
             String::new()
         };
         let finish_starter = if starter {
-            let wait = if lost_receipt.is_none() {
+            let wait = if fault.is_none() {
                 format!(
                     "while [ ! -f '{}' ]; do '{}' 0.02; done\n",
                     root.join("finish-starter").display(),
@@ -1996,7 +2032,7 @@ printf '%s %s\n' "$assigned" "$parent" > '{}'
         } else {
             r#"[ "$register" = "register" ] || exit 7"#.into()
         };
-        let reply = if starter && lost_receipt.is_none() {
+        let reply = if starter && fault.is_none() {
             format!(
                 r#"
 [ "${{XMSG_REPLY_ONLY:-}}" = true ] || exit 10
@@ -2142,27 +2178,50 @@ done
         assert!(!f.screen(session).contains("attachable teammate"));
         assert!(f.tmux(&["send-keys", "-t", pane, "register", "Enter"]).0);
     }
-    if let Some(committed) = lost_receipt {
+    if let Some(fault_kind) = fault {
         let marker = format!("received: xmsg message {}", initial_id.as_ref().unwrap());
-        if committed {
-            let status = f.status_until("brief delivery unknown", |s| {
-                s["brief_delivery"] == "brief_delivery_unknown"
-            });
-            assert_eq!(status["ready"], false);
-            assert!(!f.screen(session).contains(&marker));
-        } else {
-            let deadline = Instant::now() + Duration::from_secs(8);
-            loop {
-                let screen = f.screen(session);
-                if screen.contains(&marker) {
-                    assert_eq!(screen.matches(&marker).count(), 1);
-                    break;
-                }
+        match fault_kind {
+            BriefFault::Denied => {
+                let status = f.status_until("brief delivery failed", |s| {
+                    s["brief_delivery"] == "brief_delivery_failed"
+                });
+                assert_eq!(status["ready"], false, "{status}");
                 assert!(
-                    Instant::now() < deadline,
-                    "transport recovery lost the brief: {screen}"
+                    status.get("brief_delivery_failure").is_none(),
+                    "Status v1 must stay unchanged: {status}"
                 );
-                std::thread::sleep(Duration::from_millis(20));
+                let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+                let recorded: String = journal
+                    .query_row(
+                        "SELECT failure FROM terminal_brief_delivery_failures WHERE session_id='session-1' AND generation=1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(recorded, "\"no_trusted_team_executor\"", "{recorded}");
+                assert!(!f.screen(session).contains(&marker));
+            }
+            BriefFault::LostReceipt { committed: true } => {
+                let status = f.status_until("brief delivery unknown", |s| {
+                    s["brief_delivery"] == "brief_delivery_unknown"
+                });
+                assert_eq!(status["ready"], false);
+                assert!(!f.screen(session).contains(&marker));
+            }
+            BriefFault::LostReceipt { committed: false } => {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    let screen = f.screen(session);
+                    if screen.contains(&marker) {
+                        assert_eq!(screen.matches(&marker).count(), 1);
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "transport recovery lost the brief: {screen}"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         }
         fault_worker.take().unwrap().join().unwrap();

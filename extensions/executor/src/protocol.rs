@@ -1115,6 +1115,41 @@ pub enum BriefDelivery {
     BriefDeliveryFailed,
 }
 
+/// Allowlisted stable reason recorded in the executor journal when initial brief delivery fails.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BriefDeliveryFailureReason {
+    NoTrustedTeamExecutor,
+    BindingMismatch,
+    Denied,
+    Deadline,
+    Transport,
+    Protocol,
+}
+
+impl BriefDeliveryFailureReason {
+    pub fn from_refusal(code: &str, detail: Option<&str>) -> Self {
+        let detail = detail.unwrap_or_default();
+        match code {
+            "denied" if detail.contains("no trusted team executor") => Self::NoTrustedTeamExecutor,
+            "denied" => Self::Denied,
+            "bad_request" | "not_found" | "not_recipient" => Self::BindingMismatch,
+            _ => Self::Protocol,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoTrustedTeamExecutor => "no_trusted_team_executor",
+            Self::BindingMismatch => "binding_mismatch",
+            Self::Denied => "denied",
+            Self::Deadline => "deadline",
+            Self::Transport => "transport",
+            Self::Protocol => "protocol",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StatusReport {

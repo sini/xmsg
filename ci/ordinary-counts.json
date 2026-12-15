@@ -211,6 +211,7 @@
       {"tests": 3, "desc": "queued agy delivery finalization failure across restart and pre-spawn retry tests"},
       {"tests": 2, "desc": "federated List slow-peer partial result and fast-path tests"},
       {"tests": 1, "desc": "idle managed Codex registration recovery test"},
+      {"tests": 1, "desc": "register.sock executor_initial_brief refusal logs once at INFO per 60s window"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
