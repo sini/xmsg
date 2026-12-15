@@ -54,7 +54,7 @@ jobs:
       matrix:
         os: ${{ (inputs.train_sha != '' && !inputs.include_macos) && fromJSON('["ubuntu-latest"]') || (inputs.train_sha != '' && !inputs.include_linux) && fromJSON('["macos-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && 60 || 20 }}
+    timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: 4
     steps:
