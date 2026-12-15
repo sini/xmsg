@@ -459,12 +459,14 @@ def make_handler(fx: Fixture):
 SHOW_UNAVAILABLE = "sessionStorage.setItem('mc-show-unavailable', '1')"
 
 
-def open_page(browser, origin, fx, hash_="", unavailable=False, **ctx):
+def open_page(browser, origin, fx, hash_="", unavailable=False, test_clock=False, **ctx):
     """unavailable=True opens the tab with unavailable agents expanded, as a reader who chose to show them."""
     context = browser.new_context(**ctx)
     if unavailable:
         context.add_init_script(SHOW_UNAVAILABLE)
     page = context.new_page()
+    if test_clock:
+        page.clock.install()
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.goto(f"{origin}/{hash_}", wait_until="domcontentloaded")
@@ -1596,7 +1598,7 @@ def cell_text_reasons(browser, origin, fx):
 
 def cell_text_selection(browser, origin, fx):
     """Loaded text keeps its place and the reader's selection through the once-a-second re-render."""
-    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed", viewport={"width": 1440, "height": 1100})
+    context, page = open_page(browser, origin, fx, "#/conversations/thread/t%3At-fed", test_clock=True, viewport={"width": 1440, "height": 1100})
     try:
         body = page.locator(".mc-bubble[data-message='msg:m-fed:'] .mc-body")
         reply = page.locator(".mc-bubble[data-message='msg:m-fed:1'] .mc-body")
@@ -1607,20 +1609,29 @@ def cell_text_selection(browser, origin, fx):
           const t = document.querySelector(".mc-bubble[data-message='msg:m-fed:'] .mc-body").firstChild;
           getSelection().setBaseAndExtent(t, 4, t, 27);
         }""")
-        page.wait_for_timeout(2500)
+        page.clock.run_for(2500)
         assert page.evaluate("getSelection().toString()") == "the federation tests on", page.evaluate("getSelection().toString()")
         assert body.bounding_box() == box, (box, body.bounding_box())
         # A drag-select spans ticks: while a button is held the tick does not rebuild the DOM, and it resumes
         # on release. The cell counts the rebuilds; a dragged selection read back proved host-dependent.
-        page.evaluate("""() => { window.__renders = 0;
-          new MutationObserver(() => window.__renders++).observe(document.getElementById("mc-live"), { childList: true }); }""")
+        page.evaluate("""() => {
+          window.__renders = 0;
+          const observer = new MutationObserver(() => window.__renders++);
+          observer.observe(document.getElementById("mc-live"), { childList: true });
+          window.addEventListener("pointerdown", () => {
+            observer.takeRecords();
+            window.__renders = 0;
+          }, { capture: true, once: true });
+        }""")
+        page.clock.run_for(1000)
+        assert page.evaluate("window.__renders") > 0, "the pre-press tick must be observed"
         page.mouse.move(box["x"] + 2, box["y"] + box["height"] / 2)
         page.mouse.down()
         page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2, steps=4)
-        page.wait_for_timeout(2500)
+        page.clock.run_for(2500)
         held = page.evaluate("window.__renders")
         page.mouse.up()
-        page.wait_for_timeout(1500)
+        page.clock.run_for(1500)
         assert held == 0, f"{held} re-renders while the button was held"
         assert page.evaluate("window.__renders") > 0, "the tick did not resume after the release"
     finally:
