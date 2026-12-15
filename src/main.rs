@@ -3703,8 +3703,7 @@ mod claude_install_cli_tests {
             process::CommandExt,
         },
         path::Path,
-        process::{Child, Command, Output, Stdio},
-        time::Instant,
+        process::{Command, Output, Stdio},
     };
 
     #[derive(Clone)]
@@ -3717,23 +3716,6 @@ mod claude_install_cli_tests {
     }
     pub(super) fn context() -> Option<FixtureContext> {
         CONTEXT.with(|context| context.borrow().clone())
-    }
-
-    struct OwnedProcess(Option<Child>);
-    impl Drop for OwnedProcess {
-        fn drop(&mut self) {
-            if let Some(child) = self.0.as_mut() {
-                if child.try_wait().ok().flatten().is_none() {
-                    if let Ok(pid) = i32::try_from(child.id()) {
-                        if unsafe { libc::getpgid(pid) } == pid {
-                            unsafe { libc::kill(-pid, libc::SIGKILL) };
-                        }
-                    }
-                    let _ = child.kill();
-                }
-                let _ = child.wait();
-            }
-        }
     }
 
     fn fingerprint(root: &Path) -> BTreeMap<PathBuf, String> {
@@ -3793,16 +3775,7 @@ mod claude_install_cli_tests {
         if let Some(marker) = std::env::var_os("NIX_BUILD_TOP") {
             command.env("NIX_BUILD_TOP", marker);
         }
-        let mut child = OwnedProcess(Some(command.spawn().unwrap()));
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
-            assert!(
-                Instant::now() < deadline,
-                "owned CLI fixture process did not finish"
-            );
-            std::thread::yield_now();
-        }
-        child.0.take().unwrap().wait_with_output().unwrap()
+        command.spawn().unwrap().wait_with_output().unwrap()
     }
 
     fn report(output: &Output) -> serde_json::Value {
@@ -3918,13 +3891,7 @@ mod claude_install_cli_tests {
                 result => break result.unwrap(),
             }
         };
-        let mut child = OwnedProcess(Some(process));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while child.0.as_mut().unwrap().try_wait().unwrap().is_none() {
-            assert!(Instant::now() < deadline, "standalone CLI fixture stalled");
-            std::thread::yield_now();
-        }
-        child.0.take().unwrap().wait_with_output().unwrap()
+        process.wait_with_output().unwrap()
     }
 
     fn check_standalone_round_trip(
