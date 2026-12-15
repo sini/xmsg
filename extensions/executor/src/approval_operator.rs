@@ -219,7 +219,7 @@ fn exchange<B: serde::Serialize, R: serde::de::DeserializeOwned>(
         // No reply by the deadline is not a malformed one: the broker may still admit the request.
         // Its outcome is unknown, and the same request_id replays the receipt.
         match reader.fill_buf() {
-            Ok(buf) if buf.is_empty() => {
+            Ok([]) => {
                 if safe_read && attempt + 1 < REQUEST_MAX_ATTEMPTS {
                     std::thread::sleep(backoff.next_delay());
                     continue;
