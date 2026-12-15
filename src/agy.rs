@@ -2947,6 +2947,10 @@ pub async fn run_register_server_with_listener_and_timeout(
                                     "invalid dispatch binding".into(),
                                 ));
                             }
+                            let process = crate::team_brief::WorkerProcess::read(
+                                &config_clone.proc_root,
+                                request.pane_pid,
+                            );
                             let worker = crate::agent::resolve_executor_launch(
                                 &state_clone,
                                 &request.nonce,
@@ -2956,6 +2960,16 @@ pub async fn run_register_server_with_listener_and_timeout(
                             .ok_or_else(|| {
                                 AppError::NotRecipient("unverified executor worker".into())
                             })?;
+                            if process
+                                != crate::team_brief::WorkerProcess::read(
+                                    &config_clone.proc_root,
+                                    request.pane_pid,
+                                )
+                            {
+                                return Err(AppError::NotRecipient(
+                                    "executor worker changed during attestation".into(),
+                                ));
+                            }
                             let mut db = db_clone.lock().map_err(|_| {
                                 AppError::Internal("executor brief storage unavailable".into())
                             })?;
@@ -2963,6 +2977,7 @@ pub async fn run_register_server_with_listener_and_timeout(
                                 &mut db,
                                 &request,
                                 worker,
+                                process,
                                 &state_clone.node_name,
                                 crate::storage::now_epoch_secs(),
                             )?;

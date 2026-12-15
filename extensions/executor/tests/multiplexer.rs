@@ -1967,6 +1967,20 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
         } else {
             String::new()
         };
+        let finish_starter = if starter {
+            let wait = if lost_receipt.is_none() {
+                format!(
+                    "while [ ! -f '{}' ]; do '{}' 0.02; done\n",
+                    root.join("finish-starter").display(),
+                    find("sleep").unwrap().display(),
+                )
+            } else {
+                String::new()
+            };
+            format!("{wait}printf '● READY\\n❯\\n? for shortcuts\\n'\n")
+        } else {
+            String::new()
+        };
         let first_input = if starter { "Reply with only READY. Do not use tools." } else { "register" };
         let reply = if starter && lost_receipt.is_none() {
             format!(
@@ -1980,12 +1994,15 @@ case "$tools" in
   *'"name":"reply"'*) ;;
   *) exit 12 ;;
 esac
+while [ ! -f '{}' ]; do '{}' 0.02; done
 set -- $line
 [ "$1" = xmsg ] && [ "$2" = message ] || exit 9
 printf '{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"reply","arguments":{{"message_id":"%s","text":"synthetic answer","completes":true}}}}}}\n' "$3" |
   '{}' mcp --agent-sock '{}'
 "#,
-                daemon_bin.display(), agent_socket.display(), daemon_bin.display(), agent_socket.display(),
+                daemon_bin.display(), agent_socket.display(),
+                root.join("reply-after-bus-restart").display(), find("sleep").unwrap().display(),
+                daemon_bin.display(), agent_socket.display(),
             )
         } else {
             String::new()
@@ -2005,7 +2022,7 @@ IFS= read -r descendant_stat < /proc/$descendant/stat
 set -- ${{descendant_stat##*) }}
 printf '{{"pid":%s,"sessionId":"{DESCENDANT}","name":"public-fixture-child","cwd":"%s","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$descendant" "$(pwd -P)" "${{20}}" > '{}/'$descendant.json
 '{}' mcp --agent-sock '{}' </dev/null
-while IFS= read -r line; do
+{finish_starter}while IFS= read -r line; do
   printf 'received: %s\n' "$line"
 {reply}
 done
@@ -2132,6 +2149,33 @@ done
         f.stop(json!({}));
         return;
     }
+    if starter {
+        let observed = f.status_until("registered while starter is open", |s| {
+            s["address"].is_string()
+        });
+        assert_eq!(observed["address"], address);
+        let root = f.socket.parent().unwrap();
+        let bus = rusqlite::Connection::open(root.join("bus.db")).unwrap();
+        let end = Instant::now() + Duration::from_millis(500);
+        loop {
+            let claimed: bool = bus
+                .query_row(
+                    "SELECT claim IS NOT NULL FROM executor_initial_briefs WHERE message_id=?1",
+                    [initial_id.as_ref().unwrap()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                !claimed,
+                "materialized the brief while the starter turn was open"
+            );
+            if Instant::now() >= end {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(root.join("finish-starter"), b"").unwrap();
+    }
     let ready = f.status_until("bus registration", |s| s["ready"] == true);
     assert_eq!(ready["address"], address);
     let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
@@ -2219,7 +2263,6 @@ done
         assert_eq!(reply["replies"][0]["completes"], true);
         reply["replies"][0]["reply_id"].as_str().unwrap().to_owned()
     };
-    let reply_id = initial_id.as_ref().map(|id| expect_completion(id));
     let root = f.socket.parent().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -2254,7 +2297,9 @@ done
     assert_eq!(restored["address"], address);
     assert_eq!(f.screen(session).matches(&marker).count(), 1);
     if let Some(id) = &initial_id {
-        assert_eq!(Some(expect_completion(id)), reply_id);
+        std::fs::write(f.socket.with_file_name("reply-after-bus-restart"), b"").unwrap();
+        let reply_id = expect_completion(id);
+        assert_eq!(expect_completion(id), reply_id);
     }
     assert_eq!(
         f.screen(session)

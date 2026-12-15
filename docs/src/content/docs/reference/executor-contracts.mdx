@@ -1102,6 +1102,8 @@ the admitted brief. A local tmux worker gets the original brief and its
 `initial_message_id` through the native bootstrap. The daemon checks the
 configured executor executable and the current registered launch witness
 before it binds the message to the admitted execution and generation.
+When the template uses a starter turn, the executor waits for the starter’s
+`READY` answer and the idle composer before it materializes the brief.
 The first materialization permits one terminal submission. The executor retries
 interrupted materialization calls with the same key and a bounded backoff.
 While the brief is pending, Status reports the worker as unready. A spent
@@ -1113,8 +1115,11 @@ A handback-bound worker launches with `XMSG_REPLY_ONLY=true`. Its xmsg MCP offer
 `reply` and `replies`. The parent's tools and the tools for legacy launches
 follow their existing configuration. The worker can store one text completion through `reply` with
 `completes: true`. Retrying the same answer returns the same reply ID. Only the
-original parent registration can read it through MCP `replies`. A replacement
-registration cannot answer or read the earlier message. This uses the
+original parent registration can read it through MCP `replies`. An agy worker
+can answer after it registers again following a daemon restart if the launch
+nonce, process lifetime and execution generation still match. The daemon retires
+the old launch tag when the worker registers again. A replacement process or
+execution generation cannot answer the earlier message. This uses the
 existing local executor trust and supplies no additional tool grant.
 
 An older daemon does not resolve these initial message IDs through its

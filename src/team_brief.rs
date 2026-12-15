@@ -18,10 +18,48 @@ pub(crate) struct Endpoint {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct WorkerProcess {
+    pid: u32,
+    start: String,
+    boot: String,
+}
+
+impl WorkerProcess {
+    pub(crate) fn read(proc_root: &std::path::Path, pid: u32) -> Option<Self> {
+        Some(Self {
+            pid,
+            start: crate::process::starttime(proc_root, pid).ok()?,
+            boot: crate::process_identity::boot_id_for_proc_root(proc_root)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct WorkerLaunch {
+    nonce: String,
+    process: WorkerProcess,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct Claim {
     pub session: String,
     pub generation: u64,
     pub worker: Endpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch: Option<WorkerLaunch>,
+}
+
+impl Claim {
+    fn matches_worker(&self, worker: &Endpoint, process: Option<&WorkerProcess>) -> bool {
+        self.worker.session == worker.session
+            && self.worker.harness == worker.harness
+            && (self.worker.registration == worker.registration
+                || (worker.harness == "agy" && self.launch.is_some()))
+            && self
+                .launch
+                .as_ref()
+                .is_none_or(|launch| Some(&launch.process) == process)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -139,16 +177,20 @@ pub(crate) fn materialize(
     db: &mut Connection,
     request: &Materialize,
     worker: Endpoint,
+    process: Option<WorkerProcess>,
     node: &str,
     now: i64,
 ) -> Result<Option<Brief>, AppError> {
     let id = message_id(&request.request_id);
-    let claim = serde_json::to_string(&Claim {
+    let claim = Claim {
         session: request.session.clone(),
         generation: request.generation,
         worker,
-    })
-    .map_err(storage)?;
+        launch: process.map(|process| WorkerLaunch {
+            nonce: request.nonce.clone(),
+            process,
+        }),
+    };
     let tx = db.transaction().map_err(storage)?;
     let row: Option<(String, Option<String>, i64)> = tx
         .query_row(
@@ -166,12 +208,28 @@ pub(crate) fn materialize(
         || binding.team != request.team
         || binding.digest != request.brief_digest
         || format!("{}@{node}", binding.parent.session) != request.parent
-        || previous.as_ref().is_some_and(|saved| saved != &claim)
     {
         return Err(denied());
     }
+    if let Some(saved) = &previous {
+        let saved: Claim = serde_json::from_str(saved).map_err(storage)?;
+        if saved.session != claim.session
+            || saved.generation != claim.generation
+            || !saved.matches_worker(
+                &claim.worker,
+                claim.launch.as_ref().map(|launch| &launch.process),
+            )
+            || saved
+                .launch
+                .as_ref()
+                .is_some_and(|launch| launch.nonce != request.nonce)
+        {
+            return Err(denied());
+        }
+    }
     let submit = previous.is_none();
     if submit {
+        let claim = serde_json::to_string(&claim).map_err(storage)?;
         tx.execute(
             "UPDATE executor_initial_briefs SET claim=?2 WHERE message_id=?1",
             params![id, claim],
@@ -216,13 +274,32 @@ pub(crate) fn answer(
     db: &mut Connection,
     id: &str,
     worker: &Endpoint,
+    process: Option<&WorkerProcess>,
     text: &str,
     now: i64,
 ) -> Result<Completion, AppError> {
     let tx = db.transaction().map_err(storage)?;
     let (_, claim, previous) = read(&tx, id, now)?;
-    if worker != &claim.worker {
+    if !claim.matches_worker(worker, process) {
         return Err(denied());
+    }
+    if let Some(launch) = &claim.launch {
+        let current: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM executor_launch_tags
+             WHERE nonce=?1 AND address=?2 AND harness=?3 AND registration=?4)",
+                params![
+                    launch.nonce,
+                    worker.session,
+                    worker.harness,
+                    worker.registration
+                ],
+                |row| row.get(0),
+            )
+            .map_err(storage)?;
+        if !current {
+            return Err(denied());
+        }
     }
     if let Some(reply) = previous {
         return (reply.text == text).then_some(reply).ok_or_else(denied);
@@ -338,9 +415,9 @@ mod tests {
             nonce: "a".repeat(32),
             pane_pid: 42,
         };
-        assert!(materialize(&mut db, &request, worker.clone(), "fixture", 12).is_err());
+        assert!(materialize(&mut db, &request, worker.clone(), None, "fixture", 12).is_err());
         request.parent = "parent@fixture".into();
-        let first = materialize(&mut db, &request, worker.clone(), "fixture", 12)
+        let first = materialize(&mut db, &request, worker.clone(), None, "fixture", 12)
             .unwrap()
             .unwrap();
         assert_eq!(first.message_id, id);
@@ -353,7 +430,7 @@ mod tests {
 
         let mut db = Connection::open(&path).unwrap();
         crate::storage::init_db(&db).unwrap();
-        let retry = materialize(&mut db, &request, worker.clone(), "fixture", 13)
+        let retry = materialize(&mut db, &request, worker.clone(), None, "fixture", 13)
             .unwrap()
             .unwrap();
         assert_eq!(retry.message_id, id);
@@ -363,24 +440,136 @@ mod tests {
         );
         let mut replacement = worker.clone();
         replacement.registration = "codex:4".into();
-        assert!(materialize(&mut db, &request, replacement.clone(), "fixture", 14).is_err());
+        assert!(materialize(&mut db, &request, replacement.clone(), None, "fixture", 14).is_err());
         request.generation = 2;
-        assert!(materialize(&mut db, &request, worker.clone(), "fixture", 14).is_err());
-        assert!(answer(&mut db, &id, &replacement, "answer", 15).is_err());
+        assert!(materialize(&mut db, &request, worker.clone(), None, "fixture", 14).is_err());
+        assert!(answer(&mut db, &id, &replacement, None, "answer", 15).is_err());
         let mut other_worker = worker.clone();
         other_worker.session = "other-worker".into();
-        assert!(answer(&mut db, &id, &other_worker, "answer", 15).is_err());
-        let reply = answer(&mut db, &id, &worker, "answer", 15).unwrap();
+        assert!(answer(&mut db, &id, &other_worker, None, "answer", 15).is_err());
+        let reply = answer(&mut db, &id, &worker, None, "answer", 15).unwrap();
         assert!(reply.completes);
         assert_eq!(reply.generation, 1);
         assert_eq!(reply.session_id, "session-1");
-        assert_eq!(answer(&mut db, &id, &worker, "answer", 16).unwrap(), reply);
-        assert!(answer(&mut db, &id, &worker, "different", 16).is_err());
+        assert_eq!(
+            answer(&mut db, &id, &worker, None, "answer", 16).unwrap(),
+            reply
+        );
+        assert!(answer(&mut db, &id, &worker, None, "different", 16).is_err());
         assert_eq!(replies(&db, &id, &parent, 0, 16).unwrap(), [reply]);
         assert!(replies(&db, &id, &parent, 1, 16).unwrap().is_empty());
         let mut takeover = parent.clone();
         takeover.registration = "parent-replaced".into();
         assert!(replies(&db, &id, &takeover, 0, 16).is_err());
         assert!(replies(&db, &id, &parent, 0, 71).is_err());
+
+        // agy gives the same live process a new registration after daemon restart.
+        let mut agy = Endpoint {
+            session: "agy-worker".into(),
+            harness: "agy".into(),
+            registration: "before-restart".into(),
+        };
+        let process = WorkerProcess {
+            pid: 42,
+            start: "123".into(),
+            boot: "boot".into(),
+        };
+        request.request_id = scoped_request("parent@fixture", "agy-attempt");
+        request.generation = 1;
+        let id = prepare(
+            &mut db,
+            &request.request_id,
+            parent.clone(),
+            "scout".into(),
+            "read files",
+            20,
+            60,
+        )
+        .unwrap();
+        assert!(
+            materialize(
+                &mut db,
+                &request,
+                agy.clone(),
+                Some(process.clone()),
+                "fixture",
+                21
+            )
+            .unwrap()
+            .unwrap()
+            .submit
+        );
+        drop(db);
+        let mut db = Connection::open(&path).unwrap();
+        agy.registration = "after-restart".into();
+        assert!(answer(&mut db, &id, &agy, Some(&process), "answer", 22).is_err());
+        db.execute(
+            "INSERT INTO executor_launch_tags(nonce,address,harness,registration) VALUES (?1,?2,?3,?4)",
+            params![request.nonce, agy.session, agy.harness, agy.registration],
+        ).unwrap();
+        db.execute(
+            "UPDATE executor_launch_tags SET nonce=?1 WHERE address=?2",
+            params!["b".repeat(32), agy.session],
+        )
+        .unwrap();
+        assert!(answer(&mut db, &id, &agy, Some(&process), "answer", 23).is_err());
+        db.execute(
+            "UPDATE executor_launch_tags SET nonce=?1 WHERE address=?2",
+            params![request.nonce, agy.session],
+        )
+        .unwrap();
+        let mut replacement = process.clone();
+        for (pid, start, boot) in [
+            (43, "123", "boot"),
+            (42, "124", "boot"),
+            (42, "123", "new-boot"),
+        ] {
+            replacement.pid = pid;
+            replacement.start = start.into();
+            replacement.boot = boot.into();
+            assert!(answer(&mut db, &id, &agy, Some(&replacement), "answer", 23).is_err());
+        }
+        request.generation = 2;
+        assert!(materialize(
+            &mut db,
+            &request,
+            agy.clone(),
+            Some(process.clone()),
+            "fixture",
+            23
+        )
+        .is_err());
+        request.generation = 1;
+        let nonce = std::mem::replace(&mut request.nonce, "b".repeat(32));
+        assert!(materialize(
+            &mut db,
+            &request,
+            agy.clone(),
+            Some(process.clone()),
+            "fixture",
+            23
+        )
+        .is_err());
+        request.nonce = nonce;
+        assert!(
+            !materialize(
+                &mut db,
+                &request,
+                agy.clone(),
+                Some(process.clone()),
+                "fixture",
+                24
+            )
+            .unwrap()
+            .unwrap()
+            .submit
+        );
+        let receipt = answer(&mut db, &id, &agy, Some(&process), "answer", 25).unwrap();
+        assert!(receipt.completes);
+        assert_eq!(
+            answer(&mut db, &id, &agy, Some(&process), "answer", 26).unwrap(),
+            receipt
+        );
+        assert_eq!(replies(&db, &id, &parent, 0, 26).unwrap(), [receipt]);
     }
 }

@@ -79,6 +79,33 @@ fn starter_composer_ready(harness: &Harness, pane: &str) -> bool {
         })
 }
 
+fn starter_turn_finished(harness: &Harness, pane: &str) -> bool {
+    let (answer, prompt) = match harness {
+        Harness::Codex => ("• READY", "›"),
+        Harness::Claude => ("● READY", "❯"),
+        Harness::Agy => ("READY", ">"),
+        Harness::Demo => return false,
+    };
+    let mut lines = pane.lines().map(str::trim);
+    if !lines.by_ref().any(|line| line == answer) {
+        return false;
+    }
+    let mut composer = false;
+    let mut shortcuts = false;
+    for line in lines {
+        if line.contains("esc to interrupt") || line.contains("esc to cancel") {
+            return false;
+        }
+        composer |= if *harness == Harness::Codex {
+            line.starts_with(prompt)
+        } else {
+            line == prompt
+        };
+        shortcuts |= line.contains("? for shortcuts");
+    }
+    composer && shortcuts
+}
+
 /// agy's first-run screens, which only the owner may answer: the starter never types into them.
 fn onboarding_screen(harness: &Harness, pane: &str) -> Option<OnboardingScreen> {
     if !matches!(harness, Harness::Agy) {
@@ -193,6 +220,14 @@ pub(crate) trait MultiplexerAdapter {
     fn exit_status(&self, attach: &TerminalAttach) -> Option<i32>;
     fn send_keys(&self, attach: &TerminalAttach, keys: &[String]) -> Result<(), SupervisorError>;
     fn composer(&self, attach: &TerminalAttach, harness: &Harness, deadline: Instant) -> Composer;
+    fn starter_finished(
+        &self,
+        _attach: &TerminalAttach,
+        _harness: &Harness,
+        _deadline: Instant,
+    ) -> bool {
+        false
+    }
     fn submit_line(
         &self,
         attach: &TerminalAttach,
@@ -425,6 +460,19 @@ impl MultiplexerAdapter for Tmux {
         .map_or(Composer::Loading, |pane| starter_composer(harness, &pane))
     }
 
+    fn starter_finished(
+        &self,
+        attach: &TerminalAttach,
+        harness: &Harness,
+        deadline: Instant,
+    ) -> bool {
+        self.run_before(
+            &["capture-pane", "-p", "-t", &attach.pane],
+            deadline.min(Instant::now() + TERMINAL_INPUT_BOUND),
+        )
+        .is_ok_and(|pane| starter_turn_finished(harness, &pane))
+    }
+
     fn submit_line(
         &self,
         attach: &TerminalAttach,
@@ -636,6 +684,7 @@ struct TerminalBus {
     nonce: String,
     brief: Option<String>,
     initial: Option<InitialBrief>,
+    starter_harness: Option<Harness>,
     delivery: Option<BriefDelivery>,
     recorded_delivery: Option<BriefDelivery>,
     delivery_deadline: Option<Instant>,
@@ -649,6 +698,7 @@ impl TerminalBus {
         config: &crate::content::BusConfig,
         brief: Option<String>,
         initial: Option<InitialBrief>,
+        starter_harness: Option<Harness>,
     ) -> Result<Self, SupervisorError> {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
@@ -664,6 +714,7 @@ impl TerminalBus {
             nonce: hex::encode(bytes),
             brief,
             delivery: initial.as_ref().map(|_| BriefDelivery::Pending),
+            starter_harness,
             initial,
             recorded_delivery: None,
             delivery_deadline: None,
@@ -726,6 +777,16 @@ impl TerminalBus {
         }
         if self.address.is_some() {
             if self.initial.is_some() {
+                if let Some(harness) = &self.starter_harness {
+                    let Some(deadline) = self.delivery_deadline.filter(|_| self.brief.is_some())
+                    else {
+                        return Ok(());
+                    };
+                    if !adapter.starter_finished(attach, harness, deadline) {
+                        return Ok(());
+                    }
+                    self.starter_harness = None;
+                }
                 self.submit_initial(identity, adapter, attach, directory);
                 self.record_delivery(journal, identity, busy)?;
             } else if let Some(brief) = self.brief.take() {
@@ -953,7 +1014,8 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
             }
             _ => (None, None),
         };
-        Some(TerminalBus::new(bus, brief, initial)?)
+        let starter_harness = (terminal.starter && initial.is_some()).then(|| harness.clone());
+        Some(TerminalBus::new(bus, brief, initial, starter_harness)?)
     } else {
         None
     };
@@ -1664,6 +1726,20 @@ mod tests {
 
     #[test]
     fn terminal_starter_requires_its_harness_composer_and_no_dialog() {
+        let composer = "› Explain this codebase\n← for agents · ? for shortcuts";
+        assert!(!starter_turn_finished(
+            &Harness::Codex,
+            &format!("› {STARTER_PROMPT}\n{composer}"),
+        ));
+        assert!(!starter_turn_finished(
+            &Harness::Codex,
+            &format!("• READY\nWorking (esc to interrupt)\n{composer}"),
+        ));
+        assert!(starter_turn_finished(
+            &Harness::Codex,
+            &format!("• READY\n{composer}"),
+        ));
+
         let codex = "› Ask Codex to do anything\n← for agents · ? for shortcuts";
         let claude = "❯\n⏸ manual mode on · ? for shortcuts · ← for agents";
         let agy = ">\n? for shortcuts";

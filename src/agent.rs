@@ -618,20 +618,26 @@ fn record_executor_launch(
         return;
     };
     let result = (|| -> rusqlite::Result<()> {
-        let db = state.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let inserted = db.execute(
+        let mut db = state.db.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let tx = db.transaction()?;
+        tx.execute(
+            "DELETE FROM executor_launch_tags
+             WHERE address=?2 AND harness=?3 AND (nonce!=?1 OR registration!=?4)",
+            rusqlite::params![nonce, address, harness, registration],
+        )?;
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO executor_launch_tags(nonce,address,harness,registration)
              VALUES (?1,?2,?3,?4)",
             rusqlite::params![nonce, address, harness, registration],
         )?;
         if inserted != 0 {
-            db.execute(
+            tx.execute(
                 "DELETE FROM executor_launch_tags WHERE rowid IN
                  (SELECT rowid FROM executor_launch_tags ORDER BY rowid DESC LIMIT -1 OFFSET 2048)",
                 [],
             )?;
         }
-        Ok(())
+        tx.commit()
     })();
     if result.is_err() {
         tracing::warn!("failed to record executor launch tag");
@@ -2196,10 +2202,14 @@ pub async fn handle_agent_frame(
                         AppError::Internal("executor brief storage unavailable".into())
                     })?;
                     let worker = team_brief_endpoint(state, &db, &caller, &owner)?;
+                    let pid = owner.as_ref().map_or(caller.pid, |(pid, _)| *pid as u32);
+                    let process =
+                        crate::team_brief::WorkerProcess::read(&state.agy_config.proc_root, pid);
                     crate::team_brief::answer(
                         &mut db,
                         &message_id,
                         &worker,
+                        process.as_ref(),
                         &text,
                         crate::storage::now_epoch_secs(),
                     )?
@@ -5175,7 +5185,23 @@ mod tests {
         let agy = "0199cecf-5000-7000-8000-00000000a9a9";
         let info = crate::agy::AgySessionInfo::new(agy.into(), 5000, "201".into(), None);
         record_executor_launch(&state, Some(NONCE), agy, "agy", &info.reg);
-        state.agy_store.write().unwrap().insert(agy.into(), info);
+        let refreshed = crate::agy::AgySessionInfo::new(agy.into(), 5000, "201".into(), None);
+        assert_ne!(info.reg, refreshed.reg);
+        record_executor_launch(&state, Some(NONCE), agy, "agy", &refreshed.reg);
+        let tag_count: u32 = state.db.lock().unwrap().query_row(
+            "SELECT count(*) FROM executor_launch_tags WHERE nonce=?1 AND address=?2 AND harness='agy'",
+            rusqlite::params![NONCE, agy],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(
+            tag_count, 1,
+            "a re-registration must retire its predecessor"
+        );
+        state
+            .agy_store
+            .write()
+            .unwrap()
+            .insert(agy.into(), refreshed);
         let found = lookup(NONCE, 5000).await;
         assert!(found["address"].is_null(), "{found}");
         assert!(found.get("activity").is_none(), "{found}");
