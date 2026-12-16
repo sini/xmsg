@@ -197,6 +197,57 @@ pub fn runtime_for_db(db: &Arc<Mutex<Connection>>) -> Option<ActivityRuntime> {
         .and_then(|map| map.get(&(Arc::as_ptr(db) as usize)).cloned())
 }
 
+pub(crate) fn record_poll_activity(
+    conn: &mut Connection,
+    connection: &str,
+    session: &str,
+    address: &str,
+    state: ActivityState,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let Some(previous) = tx
+        .query_row(
+            "SELECT activity FROM plugin_sessions WHERE conn = ?1 AND session = ?2 AND address = ?3",
+            params![connection, session, address],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let (epoch, _) = store::ensure_meta(&tx)?;
+    let previous = previous
+        .and_then(|value| serde_json::from_str::<ActivityDescriptor>(&value).ok())
+        .filter(|value| value.state_epoch == epoch && value.state == state);
+    if previous.as_ref().is_some_and(|value| {
+        now.saturating_sub(value.fresh_at) < model::ACTIVITY_FRESH_PERSIST_INTERVAL_SECS
+    }) {
+        return Ok(true);
+    }
+    let descriptor = ActivityDescriptor {
+        state,
+        block: None,
+        reason: None,
+        state_epoch: epoch,
+        incarnation: 1,
+        revision: store::next_revision(&tx)?,
+        changed_at: previous.map_or(now, |value| value.changed_at),
+        fresh_at: now,
+    };
+    tx.execute(
+        "UPDATE plugin_sessions SET activity = ?1 WHERE address = ?2",
+        params![
+            serde_json::to_string(&descriptor)
+                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?,
+            address
+        ],
+    )?;
+    tx.commit()?;
+    crate::observe::inventory_changed(conn);
+    Ok(true)
+}
+
 pub fn runtime_snapshot_state(
     db: &Arc<Mutex<Connection>>,
     address: &str,

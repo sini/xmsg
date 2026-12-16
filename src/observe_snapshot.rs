@@ -18,6 +18,7 @@ struct PluginSessionRow {
     source: String,
     source_at: Option<i64>,
     stored: Option<String>,
+    activity: Option<crate::activity::ActivityDescriptor>,
 }
 
 struct CachedPluginRows {
@@ -129,7 +130,11 @@ pub(crate) fn scan_at(
         Ok(db) => {
             let result = (|| -> rusqlite::Result<Vec<PluginSessionRow>> {
                 let mut statement = db.prepare(
-                    "SELECT substr(address,1,513),substr(harness,1,33),registered_at,substr(session,1,257) FROM plugin_sessions ORDER BY registered_at DESC LIMIT 201",
+                    "SELECT substr(address,1,513),substr(harness,1,33),registered_at,substr(session,1,257),
+                            CASE WHEN json_extract(activity,'$.state_epoch') =
+                              (SELECT state_epoch FROM session_activity_meta WHERE singleton = 1)
+                              THEN activity END
+                     FROM plugin_sessions ORDER BY registered_at DESC LIMIT 201",
                 )?;
                 let mut rows = statement.query([])?;
                 let mut out = Vec::new();
@@ -139,6 +144,9 @@ pub(crate) fn scan_at(
                         source: row.get(1)?,
                         source_at: row.get(2)?,
                         stored: row.get(3)?,
+                        activity: row
+                            .get::<_, Option<String>>(4)?
+                            .and_then(|value| serde_json::from_str(&value).ok()),
                     });
                 }
                 Ok(out)
@@ -156,7 +164,11 @@ pub(crate) fn scan_at(
         }
         Err(_) => {
             partial = true;
-            state.plugin_snapshot_cache.load_fresh(now)
+            let mut rows = state.plugin_snapshot_cache.load_fresh(now);
+            for row in &mut rows {
+                row.activity = None;
+            }
+            rows
         }
     };
     let connection = database.and_then(|database| {
@@ -255,12 +267,17 @@ pub(crate) fn scan_at(
         source,
         source_at,
         stored,
+        activity,
     } in plugin_rows
     {
         let context = connection
             .as_ref()
             .and_then(|db| project(db, &id, &source, Surface::Observe));
-        let activity = crate::activity::runtime_snapshot_state(&state.db, &id);
+        let activity = if harnesses.is_declared(&source) {
+            activity
+        } else {
+            crate::activity::runtime_snapshot_state(&state.db, &id)
+        };
         records.push(SnapshotRecord {
             id,
             kind: EndpointKind::Instance,

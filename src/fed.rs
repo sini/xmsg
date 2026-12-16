@@ -11039,7 +11039,7 @@ mod locator_readonly_tests {
             db.execute("INSERT INTO codex_roots(root_id,codex_home,owner_pid,owner_starttime,generation,label,cwd,registered_at,active) VALUES ('cwd-holder','/fixture',0,'unknown',1,'cwd-source','/PRIVATE_CWD',1,0)",[]).unwrap();
             let now = crate::storage::now_epoch_secs();
             db.execute(
-                "INSERT INTO plugin_sessions VALUES ('active-plugin','conn','hermes','plugin',?1,1,'')",
+                "INSERT INTO plugin_sessions (address, conn, harness, session, registered_at, pid, reg) VALUES ('active-plugin','conn','hermes','plugin',?1,1,'')",
                 [now],
             )
             .unwrap();

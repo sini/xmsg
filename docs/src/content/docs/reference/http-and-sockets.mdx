@@ -369,6 +369,15 @@ and attachment operations require `"capabilities": {"attachments": true}` (defau
 | `{"action":"list"\|"send"\|"reply"\|"replies"\|"inbox","session":S,"as_agent"?:C,…}` | Same response shape as `agent.sock`, acting as `S` (or `<P>/<C>@<node>`) |
 | `{"action":"poll","wait":N}` | `{"action":"deliver","session":S,"address":…,"message_id":…,"from_name":…,"text":…,"envelope":…}` or `{"action":"timeout"}` |
 | `{"action":"ack","session":S,"message_id":M}` | `{"status":"ok"}` |
+| `{"action":"activity","session":S,"address":A,"state":"working"\|"idle"}` | `{"status":"ok"}` for an active declared poll registration on a daemon with `--activity` |
+
+A declared plugin can report `working` when a turn starts and `idle` when it ends.
+Send the frame on the connection that registered `S` and echo `A` verbatim from that
+registration's response. The daemon supplies the activity timestamps and revision.
+Without a report, the observation snapshot shows no activity for the registration.
+After release, disconnect, or replacement, report only against the new live
+registration. The activity frame grants no delivery or control permissions.
+
 
 ---
 

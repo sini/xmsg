@@ -223,6 +223,7 @@
       {"tests": 1, "desc": "negotiated source transcript page descriptor matches its golden vector"},
       {"tests": 2, "desc": "onboarding proof for unseen declared harness, stock service, and MC send seams"},
       {"tests": 1, "desc": "agy deliver_or_queue seam preserves direct delivery, credential fallback, retry idempotency, and Send/Reply failures"},
+      {"tests": 1, "desc": "declared poll activity follows authenticated registration"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
