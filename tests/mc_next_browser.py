@@ -261,6 +261,7 @@ class Fixture:
         self.exact_reply_texts = {}
         self.hold_latest_history = False
         self.hold_older_history = False
+        self.read_continuity = True
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
         self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
                      BOX: exec_view(BOX, [exec_row("build-session", 3, BUILD)]),
@@ -496,7 +497,7 @@ class Fixture:
                 self.endpoint_page_connections.add(conn)
             if not self.viewer and "send_attribution" in (offered or []):
                 caps.append("send_attribution")
-            if not self.viewer and "read_continuity" in (offered or []):
+            if not self.viewer and self.read_continuity and "read_continuity" in (offered or []):
                 caps.append("read_continuity")
                 self.continuity_sockets.add(conn)
             ws_send_text(conn, json.dumps({
@@ -5141,10 +5142,12 @@ def cell_catch_up_anchor(run):
 def cell_older_page_reconnect_reissue(run):
     """In-flight older xmsg/session history and archive transcript pages reissue after same-scope continuity_ready."""
     run.fx.harness_tail = True
-    run.fx.history_before = "older"
-    run.fx.earlier_history = [
-        {"kind": "exchange", "node": WS1, "event": event(1, NOW - 1200, "message_recorded", LEAD, QUIET, "m-next-older", "not_recorded", thread_id="t-old", outcome="delivered")},
-    ]
+    older_item = {"kind": "exchange", "node": WS1, "event": event(1, NOW - 1200, "message_recorded", LEAD, QUIET, "m-next-older", "not_recorded", thread_id="t-old", outcome="delivered")}
+    run.fx.history_pages = {
+        None: (history(), "older"),
+        "older": (history() + [older_item], "older-2"),
+        "older-2": (history() + [older_item], None),
+    }
     context = run.browser.new_context(viewport={"width": 390, "height": 844})
     page = context.new_page()
     page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
@@ -5199,10 +5202,14 @@ def cell_older_page_reconnect_reissue(run):
         expect(region.locator("[data-item='msg:m-next-older:']")).to_have_count(1)
         assert abs(anchor.evaluate(measure) - before_pos) <= 2
 
-        # 2. Scope loss (read_scope: None) never reissues an old cursor.
+        # 2. Scope loss (read_scope: None) while a fresh older read is actually in flight never reissues it.
         run.fx.hold_older_history = True
-        run.fx.history_before = "older-2"
-        # Re-open with a fresh older cursor by setting scope loss on continuity_ready.
+        region.get_by_role("button", name="Load earlier").evaluate("button => button.click()")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "history" and f.get("before") == "older-2" for f in run.fx.frames),
+                timeout=5,
+            )
         loss_start = len(run.fx.frames)
         run.fx.hold_continuity_ready = True
         ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
@@ -5212,17 +5219,134 @@ def cell_older_page_reconnect_reissue(run):
         run.fx.hold_continuity_ready = False
         run.fx.hold_older_history = False
         ws_send_text(conn_l, json.dumps({**ready_l, "read_scope": None}))
-        page.wait_for_timeout(200)
+        page.wait_for_timeout(300)
         assert not any(
-            f.get("type") == "harness_transcript" and f.get("cursor") == "a" * 32
+            f.get("type") == "history" and f.get("before") == "older-2"
             for f in run.fx.frames[loss_start:]
-        )
+        ), f"stale older-2 cursor replayed after read_scope loss: {run.fx.frames[loss_start:]}"
     finally:
         context.close()
 
 
+def cell_older_page_session_legacy_reconnect(run):
+    """Session-scoped older-page reissue, missing/removed node guard, and legacy (!read_continuity) no-replay."""
+    run.fx.harness_tail = True
+    base = [item for item in history() if item["node"] == WS1]
+    older_1 = {"kind": "exchange", "node": WS1, "event": event(1, NOW - 1200, "message_recorded", LEAD, QUIET, "m-sess-older-1", "not_recorded", thread_id="t-s1", outcome="delivered")}
+    older_2 = {"kind": "exchange", "node": WS1, "event": event(1, NOW - 1300, "message_recorded", LEAD, QUIET, "m-sess-older-2", "not_recorded", thread_id="t-s2", outcome="delivered")}
+    run.fx.session_history_pages = {
+        None: (base, "sess-older-1"),
+        "sess-older-1": (base + [older_1], "sess-older-2"),
+        "sess-older-2": (base + [older_1, older_2], None),
+    }
+    context = run.browser.new_context(viewport={"width": 390, "height": 844})
+    page = context.new_page()
+    try:
+        page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
+        region = page.locator("[data-stream]")
+        expect(region.locator("[data-item='msg:m-0:']")).to_have_count(1)
+
+        # 1. Session-scoped history positive same-scope reissue.
+        load_earlier = region.get_by_role("button", name="Load earlier")
+        expect(load_earlier).to_be_enabled()
+        run.fx.hold_older_history = True
+        load_earlier.evaluate("button => button.click()")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "history" and f.get("scope", {}).get("kind") == "session" and f.get("before") == "sess-older-1" for f in run.fx.frames),
+                timeout=5,
+            )
+        reconn_start = len(run.fx.frames)
+        run.fx.hold_older_history = False
+        run.fx.hold_continuity_ready = True
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(run.fx.held_continuity), timeout=8)
+        assert not any(
+            f.get("type") == "history" and f.get("before") == "sess-older-1"
+            for f in run.fx.frames[reconn_start:]
+        ), f"session history cursor reissued before continuity_ready: {run.fx.frames[reconn_start:]}"
+        conn, ready = run.fx.held_continuity.pop()
+        run.fx.hold_continuity_ready = False
+        ws_send_text(conn, json.dumps(ready))
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "history" and f.get("scope", {}).get("kind") == "session" and f.get("before") == "sess-older-1" for f in run.fx.frames[reconn_start:]),
+                timeout=5,
+            )
+        expect(region.locator("[data-item='msg:m-sess-older-1:']")).to_have_count(1)
+
+        # 2. Missing/removed session node across reconnect must not replay sess-older-2.
+        expect(load_earlier).to_be_enabled()
+        run.fx.hold_older_history = True
+        load_earlier.evaluate("button => button.click()")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "history" and f.get("scope", {}).get("kind") == "session" and f.get("before") == "sess-older-2" for f in run.fx.frames),
+                timeout=5,
+            )
+        removed_start = len(run.fx.frames)
+        run.fx.visible_nodes = {BOX, LAP}
+        run.fx.hold_continuity_ready = True
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(run.fx.held_continuity), timeout=8)
+        conn_r, ready_r = run.fx.held_continuity.pop()
+        run.fx.hold_continuity_ready = False
+        run.fx.hold_older_history = False
+        ws_send_text(conn_r, json.dumps(ready_r))
+        page.wait_for_timeout(300)
+        assert not any(
+            f.get("type") == "history" and f.get("before") == "sess-older-2"
+            for f in run.fx.frames[removed_start:]
+        ), f"stale session cursor replayed after node removal: {run.fx.frames[removed_start:]}"
+    finally:
+        context.close()
+
+    # 3. Legacy server (!read_continuity) never reissues an interrupted older-page cursor after reconnect.
+    run.fx.visible_nodes = None
+    run.fx.read_continuity = False
+    run.fx.session_history_pages = None
+    run.fx.history_pages = {
+        None: (history(), "legacy-older"),
+        "legacy-older": (history() + [older_1], None),
+    }
+    legacy_ctx = run.browser.new_context(viewport={"width": 390, "height": 844})
+    legacy_page = legacy_ctx.new_page()
+    try:
+        legacy_page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
+        legacy_region = legacy_page.locator("[data-stream]")
+        expect(legacy_region.locator("[data-item='msg:m-0:']")).to_have_count(1)
+        legacy_earlier = legacy_region.get_by_role("button", name="Load earlier")
+        expect(legacy_earlier).to_be_enabled()
+        run.fx.hold_older_history = True
+        legacy_earlier.evaluate("button => button.click()")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "history" and f.get("before") == "legacy-older" for f in run.fx.frames),
+                timeout=5,
+            )
+        legacy_start = len(run.fx.frames)
+        run.fx.hold_older_history = False
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "hello" for f in run.fx.frames[legacy_start:])
+                and any(f.get("type") == "history" and "before" not in f for f in run.fx.frames[legacy_start:]),
+                timeout=8,
+            )
+        legacy_page.wait_for_timeout(300)
+        assert not any(
+            f.get("type") == "history" and f.get("before") == "legacy-older"
+            for f in run.fx.frames[legacy_start:]
+        ), f"legacy server replayed older cursor without read_continuity: {run.fx.frames[legacy_start:]}"
+    finally:
+        legacy_ctx.close()
+
+
 CELLS = {
     "older-page-reconnect-reissue": cell_older_page_reconnect_reissue,
+    "older-page-session-legacy-reconnect": cell_older_page_session_legacy_reconnect,
     "catch-up-order": cell_catch_up_order,
     "catch-up-request": cell_catch_up_request,
     "catch-up-request-backscrolled": cell_catch_up_request_backscrolled,
@@ -5369,7 +5493,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("older-page-reconnect-reissue", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)

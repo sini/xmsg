@@ -867,9 +867,8 @@ export class Client {
           } else {
             this.confirmedReadScope = undefined;
           }
-          const canReuseScope = msg.type === "continuity_ready"
-            ? Boolean(msg.read_scope && msg.read_scope.epoch === fleet?.streamEpoch)
-            : true;
+          const canReuseScope = msg.type === "continuity_ready" &&
+            Boolean(msg.read_scope && msg.read_scope.epoch === fleet?.streamEpoch);
           progress(this.store.tickIntervalMs, true);
           this.attempt = 0;
           this.readmitting = false;
@@ -1699,7 +1698,9 @@ export class Client {
       const sh = this.sessionHistory;
       const retry = sh.retryHistory;
       sh.retryHistory = undefined;
-      if (retry && sh.node && sh.endpoint && this.has("session_history_v1") && !this.store.nodes.get(sh.node)?.history_hidden) {
+      const node = sh.node ? this.store.nodes.get(sh.node) : undefined;
+      if (retry && sh.node && sh.endpoint && this.has("session_history_v1") &&
+          node && !node.history_hidden && node.status !== "removed_retained") {
         if (retry.jump) {
           this.requestSessionHistory({ key: sh.key, node: sh.node, id: sh.endpoint } as Conversation, undefined, true);
         } else if (retry.before && retry.before === sh.store.historyCursor) {
