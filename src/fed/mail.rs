@@ -94,7 +94,18 @@ impl<'a> Intent<'a> {
         }
         let outcome = match storage::get_message(db, self.id).map_err(internal)? {
             None => "delivery_gap".into(),
-            Some(record) if record.outcome == "accepted" => "delivery_unknown".into(),
+            Some(record) if record.outcome == "accepted" => {
+                let pending: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mail_pending WHERE intent_id=? AND commit_id=?)",
+                    params![self.id,commit],|r|r.get(0),
+                ).map_err(internal)?;
+                if pending {
+                    "accepted"
+                } else {
+                    "delivery_unknown"
+                }
+                .into()
+            }
             Some(record) => record.outcome,
         };
         Ok(Some(Submission {

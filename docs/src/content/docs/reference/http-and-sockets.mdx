@@ -78,6 +78,14 @@ principal, text, thread and absolute deadline. Only the transport creation time
 may change. A changed intent conflicts (409). A retry can still succeed after a
 pre-acceptance rejection, such as a target that was temporarily absent.
 
+While a job is pending, the destination keeps its payload in the local SQLite
+database. After restart it checks the original peer, deadline and target before
+claiming the job. A pending job keeps its message past ordinary history cleanup.
+The claim removes the pending payload and records an unresolved handoff before
+the provider call. A crash from that point can leave delivery unknown. The
+destination does not blindly repeat an uncertain call. The receipt digest and
+routing metadata currently outlive the message history.
+
 Once committed, a same-ID retry returns the original acceptance and the latest
 delivery observation. It no longer re-attempts delivery, even for `delivery_failed`.
 A new ID is a deliberate resend. An ambiguous handoff is `delivery_unknown`.

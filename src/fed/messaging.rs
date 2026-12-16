@@ -120,6 +120,11 @@ impl Messaging for Direct {
                 "origin does not match authenticated peer",
             ));
         }
+        if message.to.r#ref.contains('@') {
+            return Err(Status::invalid_argument(
+                "direct submit requires a local target",
+            ));
+        }
         let mut receipt = CommitReceipt {
             origin,
             intent_id: message.id.clone(),
@@ -127,7 +132,7 @@ impl Messaging for Direct {
             delivery: Delivery::Unknown.into(),
             ..Default::default()
         };
-        match fed_send_message(self.0.clone(), source.clone(), false, message, None, true).await {
+        match fed_send_message(self.0.clone(), source.clone(), false, message, None, None).await {
             Ok(result) => {
                 receipt.commit_id = result
                     .commit
@@ -136,6 +141,7 @@ impl Messaging for Direct {
                 receipt.delivery = match result.delivery.outcome.as_deref() {
                     Some("delivered") => Delivery::Delivered,
                     Some("queued") => Delivery::Queued,
+                    Some("accepted") => Delivery::Pending,
                     Some("delivery_failed") => Delivery::Failed,
                     Some("delivery_gap") => Delivery::Gap,
                     _ => Delivery::Unknown,
