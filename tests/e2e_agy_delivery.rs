@@ -1614,3 +1614,246 @@ async fn pre_invocation_hook_keeps_registration_identity_stable_across_turns() {
 
     server_handle.abort();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn h2ro_agy_deliver_or_queue_seam_preserves_send_reply_and_retry() {
+    let _agy_root = AGY_ROOT.lock().await;
+    let tmp = tempdir().unwrap();
+    let presence_dir = tmp.path().join("presence");
+    let sess_dir = tmp.path().join("sessions");
+    let proc_root = tmp.path().join("proc");
+    let proc_locks = tmp.path().join("locks");
+    fs::create_dir_all(&presence_dir).unwrap();
+    fs::create_dir_all(&sess_dir).unwrap();
+    fs::create_dir_all(&proc_root).unwrap();
+
+    let my_pid = std::process::id();
+    let conv_id = "f104fe8e-df56-5cf9-8285-e2d97512d4ea";
+    let lock_file = presence_dir.join(format!("{conv_id}.lock"));
+    fs::write(&lock_file, "lock").unwrap();
+    let meta = fs::metadata(&lock_file).unwrap();
+    fs::write(
+        &proc_locks,
+        format!(
+            "1: FLOCK ADVISORY WRITE {my_pid} {:02x}:{:02x}:{} 0 EOF\n",
+            dev_major(meta.dev()),
+            dev_minor(meta.dev()),
+            meta.ino()
+        ),
+    )
+    .unwrap();
+
+    let fake_agy_bin = tmp.path().join("fake_agy_h2ro.sh");
+    let fail_non_auth = tmp.path().join("fail_non_auth_h2ro");
+    write_exe(
+        &fake_agy_bin,
+        &format!(
+            r#"#!/bin/sh
+if [ -f "{}" ]; then
+    echo "unexpected non-auth failure" >&2
+    exit 1
+fi
+printf '{{"response":{{"sendMessage":{{"recipientId":"%s","content":"ok"}}}}}}\n' "$6"
+exit 0
+"#,
+            fail_non_auth.display()
+        ),
+    );
+
+    let pid_dir = proc_root.join(my_pid.to_string());
+    let fd_dir = pid_dir.join("fd");
+    let task_dir = pid_dir.join("task").join(my_pid.to_string());
+    fs::create_dir_all(&fd_dir).unwrap();
+    fs::create_dir_all(&task_dir).unwrap();
+    fs::write(
+        pid_dir.join("stat"),
+        format!("{my_pid} (proc) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 100 0 0 0 0 0 0 0 0 0 0\n"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&fake_agy_bin, pid_dir.join("exe")).unwrap();
+    std::os::unix::fs::symlink(&lock_file, fd_dir.join("3")).unwrap();
+    fs::write(task_dir.join("children"), "").unwrap();
+
+    let agy_config = AgyConfig {
+        presence_dir,
+        proc_locks_path: proc_locks,
+        proc_root,
+        agy_bin: fake_agy_bin.to_string_lossy().to_string(),
+        trusted_agy_exes: vec![fake_agy_bin],
+        brain_dir: PathBuf::new(),
+        ..Default::default()
+    };
+    let agy_store = new_agy_store();
+    let info = xmsg::agy::AgySessionInfo::new(
+        conv_id.to_string(),
+        my_pid,
+        "100".to_string(),
+        Some(AgyCredentials {
+            ls_address: "127.0.0.1:9999".to_string(),
+            csrf_token: "live-token-h2ro".to_string(),
+            is_stale: false,
+        }),
+    );
+    let session_key = info.session_key.clone();
+    agy_store.write().unwrap().insert(session_key.clone(), info);
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let db = Arc::new(Mutex::new(conn));
+    let state = Arc::new(AppState {
+        max_attachment_bytes: 8 * 1024 * 1024,
+        sessions_dirs: vec![sess_dir],
+        agy_config,
+        agy_store: agy_store.clone(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx: broadcast::channel(16).0,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: broadcast::channel(16).0,
+        node_name: "test-host".to_string(),
+        max_body: 65536,
+        request_counter: AtomicU64::new(1),
+        db: db.clone(),
+        notify_tx: broadcast::channel(16).0,
+        reply_ttl: Duration::from_secs(3600),
+        idempotency_ttl: Duration::from_secs(86400),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+        fed_state: None,
+    });
+    let sender = xmsg::surface::Sender::Anonymous("claude-orch".to_string());
+    let pending_count = || -> i64 {
+        let g = db.lock().unwrap();
+        g.query_row("SELECT COUNT(*) FROM agy_pending_messages", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+
+    // 1. Direct delivery: Send -> delivered, Reply -> pushed, 0 queued.
+    let direct_send = xmsg::surface::send(&state, &sender, conv_id, "direct hello", None)
+        .await
+        .unwrap();
+    assert_eq!(direct_send.outcome, "delivered");
+    let (direct_reply, _) = xmsg::surface::push_reply_with_error(
+        &state.local(),
+        "agy",
+        conv_id,
+        &direct_send.message_id,
+        "01M9H2RODIRECTRPLY00000001",
+        "claude-orch",
+        xmsg::client::Origin::anonymous("claude-orch", "test-host"),
+        "direct reply",
+    )
+    .await;
+    assert_eq!(direct_reply, "pushed");
+    assert_eq!(pending_count(), 0);
+
+    // 2. Absent live credentials: Send queues once & idempotent retry preserves one transport id; Reply queues once.
+    let saved_creds = agy_store
+        .write()
+        .unwrap()
+        .get_mut(&session_key)
+        .unwrap()
+        .credentials
+        .take();
+    let send_q1 = xmsg::surface::send(
+        &state,
+        &sender,
+        conv_id,
+        "absent creds msg",
+        Some("idem-h2ro-absent"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(send_q1.outcome, "queued");
+    let send_q1_retry = xmsg::surface::send(
+        &state,
+        &sender,
+        conv_id,
+        "absent creds msg",
+        Some("idem-h2ro-absent"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(send_q1_retry.message_id, send_q1.message_id);
+    assert_eq!(pending_count(), 1);
+
+    let (reply_q1, _) = xmsg::surface::push_reply_with_error(
+        &state.local(),
+        "agy",
+        conv_id,
+        &send_q1.message_id,
+        "01M9H2ROABSENTRPLY00000001",
+        "claude-orch",
+        xmsg::client::Origin::anonymous("claude-orch", "test-host"),
+        "absent creds reply",
+    )
+    .await;
+    assert_eq!(reply_q1, "pushed");
+    assert_eq!(pending_count(), 2);
+
+    // 3. Stale credentials: Send -> queued, Reply -> pushed.
+    {
+        let mut g = agy_store.write().unwrap();
+        let mut stale = saved_creds.clone().unwrap();
+        stale.is_stale = true;
+        g.get_mut(&session_key).unwrap().credentials = Some(stale);
+    }
+    let send_q2 = xmsg::surface::send(&state, &sender, conv_id, "stale creds msg", None)
+        .await
+        .unwrap();
+    assert_eq!(send_q2.outcome, "queued");
+    let (reply_q2, _) = xmsg::surface::push_reply_with_error(
+        &state.local(),
+        "agy",
+        conv_id,
+        &send_q2.message_id,
+        "01M9H2ROSTALERPLY000000001",
+        "claude-orch",
+        xmsg::client::Origin::anonymous("claude-orch", "test-host"),
+        "stale creds reply",
+    )
+    .await;
+    assert_eq!(reply_q2, "pushed");
+    assert_eq!(pending_count(), 4);
+
+    // 4. Non-stale delivery failure: Send -> Err, Reply -> ("push_failed", Some(_)), no extra queue row.
+    {
+        let mut g = agy_store.write().unwrap();
+        g.get_mut(&session_key).unwrap().credentials = saved_creds;
+    }
+    fs::write(&fail_non_auth, "fail").unwrap();
+    assert!(
+        xmsg::surface::send(&state, &sender, conv_id, "fail msg", None)
+            .await
+            .is_err()
+    );
+    let (fail_reply, fail_err) = xmsg::surface::push_reply_with_error(
+        &state.local(),
+        "agy",
+        conv_id,
+        &direct_send.message_id,
+        "01M9H2ROFAILRPLY0000000001",
+        "claude-orch",
+        xmsg::client::Origin::anonymous("claude-orch", "test-host"),
+        "fail reply",
+    )
+    .await;
+    assert_eq!(fail_reply, "push_failed");
+    assert!(fail_err.is_some());
+    assert_eq!(pending_count(), 4);
+
+    // 5. Missing agy session on Reply -> ("sender_gone", Some(_)).
+    let (gone_reply, gone_err) = xmsg::surface::push_reply_with_error(
+        &state.local(),
+        "agy",
+        "00000000-0000-0000-0000-000000000000",
+        &direct_send.message_id,
+        "01M9H2ROGONERPLY0000000001",
+        "claude-orch",
+        xmsg::client::Origin::anonymous("claude-orch", "test-host"),
+        "gone reply",
+    )
+    .await;
+    assert_eq!(gone_reply, "sender_gone");
+    assert!(gone_err.is_some());
+}

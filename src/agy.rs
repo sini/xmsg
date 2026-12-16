@@ -2063,6 +2063,65 @@ pub async fn deliver_agy(
     })
 }
 
+/// Outcome of `deliver_or_queue` for an Antigravity session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyDeliveryOutcome {
+    Delivered,
+    Queued,
+}
+
+fn has_creds(store: &AgyStore, session: &Session) -> bool {
+    let store_lock = store.read().unwrap();
+    store_lock
+        .get(&session.session_id)
+        .or_else(|| {
+            store_lock.values().find(|info| {
+                info.conversation_id == session.session_id
+                    || session.name.as_deref() == Some(&info.conversation_id)
+            })
+        })
+        .map(|info| info.has_credentials())
+        .unwrap_or(false)
+}
+
+/// Attempts direct delivery of `envelope` when live credentials exist; falls back to queueing
+/// `AgyPendingMessage` in `db` when credentials are absent or stale (`CredentialsStale`).
+#[allow(clippy::too_many_arguments)]
+pub async fn deliver_or_queue(
+    config: &AgyConfig,
+    store: &AgyStore,
+    db: &std::sync::Mutex<rusqlite::Connection>,
+    session: &Session,
+    message_id: &str,
+    from_name: &str,
+    text: &str,
+    envelope: String,
+) -> Result<AgyDeliveryOutcome, AppError> {
+    if has_creds(store, session) {
+        match deliver_agy_envelope(config, store, session, from_name, &envelope).await {
+            Ok(()) => return Ok(AgyDeliveryOutcome::Delivered),
+            Err(AppError::CredentialsStale(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let agy_msg = crate::storage::AgyPendingMessage {
+        id: message_id.to_string(),
+        session_id: session.session_id.clone(),
+        created_at: crate::storage::now_epoch_secs(),
+        from_name: from_name.to_string(),
+        bytes: text.len(),
+        text: text.to_string(),
+        envelope,
+        delivered_at: None,
+    };
+    let conn = db
+        .lock()
+        .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
+    crate::storage::insert_agy_message(&conn, &agy_msg)
+        .map_err(|e| AppError::Internal(format!("db error: {e}")))?;
+    Ok(AgyDeliveryOutcome::Queued)
+}
+
 /// Delivers a raw envelope string to an Antigravity session.
 pub async fn deliver_agy_envelope(
     config: &AgyConfig,
