@@ -1760,8 +1760,7 @@ function RequestsView({ client, conversations, selectedKey, now }: {
         const approval = row.attention.pending_approval;
         if (row.attention.state === "awaiting_approval" && approval && approval.expires_at * 1000 > now) {
           const key = decisionKey(node, row.session_id, row.generation, approval.approval_ref ?? "");
-          if (!pending.has(key)) pending.set(key, { label: `${name} · approval for the ${sanitize(approval.tool_label)} tool · ${node}`,
-            request: { key, kind: "handoff", what: "approval awaiting verification", action: approval.action } });
+          if (!pending.has(key)) pending.set(key, { label: `${name} · Approval · ${sanitize(approval.tool_label)} · ${node}` });
         }
         if (row.last_choice) {
           recent.push({ key: `${node}:${row.session_id}:${row.generation}:${row.last_choice.choice_id}`,
@@ -1773,10 +1772,11 @@ function RequestsView({ client, conversations, selectedKey, now }: {
   const selected = pending.get(selectedKey);
   const saved = client.choices.get(selectedKey);
   const ui = saved && client.executorRead(saved.node) === "ok" ? saved : undefined;
+  const choice = selected?.choice;
+  const canAnswer = choice && client.canChoose(choice.node);
   useEffect(() => {
-    if (selected?.choice && !ui) client.openChoice(selected.choice);
-  }, [client, selectedKey, selected?.choice?.choice_id, ui, client.store.wsOpen,
-    selected?.choice && client.canChoose(selected.choice.node)]);
+    if (choice && canAnswer && !ui) client.openChoice(choice);
+  }, [selectedKey, ui, canAnswer]);
   return (
     <section class="mc-requests-inbox" aria-label="Requests" data-next-requests>
       <h2>Requests</h2>
@@ -1784,44 +1784,45 @@ function RequestsView({ client, conversations, selectedKey, now }: {
         {[...pending].map(([key, row]) =>
           <li key={key}><a href={requestsHref(key)} aria-current={selectedKey === key ? "page" : undefined}>{row.label}</a></li>)}
       </ul>
-      {!pending.size ? <p>No pending requests in the executor views this sign-in can read.</p> : null}
+      {!pending.size ? <p>No visible pending requests.</p> : null}
       {selectedKey && !selected && (!ui || ui.stage === "form" || ui.stage === "review") ? <p role="status">This exact request is no longer pending or available.</p> : null}
-      {selected?.request && !selected.choice ? selected.request.kind === "handoff"
-        ? <p role="status">This approval can’t be verified for a decision here.</p>
-        : <RequestCards client={client} requests={[selected.request]} sig={requestSig(client, [selected.request])} /> : null}
-      {selected?.choice && !ui ? <p role="status">{client.canChoose(selected.choice.node) ? "Loading the question…" : "This choice is unavailable to answer."}</p> : null}
-      {ui?.stage === "reading" ? <p role="status">Loading the question…</p> : null}
-      {selected?.choice && ui?.stage === "form" ? <section aria-label="Typed choice">
+      {selected?.request && selected.request.kind !== "handoff"
+        ? <RequestCards client={client} requests={[selected.request]} sig={requestSig(client, [selected.request])} /> : null}
+      {selected && !selected.choice && (!selected.request || selected.request.kind === "handoff")
+        ? <p role="status">Approval cannot be verified here.</p> : null}
+      {choice && (!ui || ui.stage === "reading")
+        ? <p role="status">{canAnswer ? "Loading the question…" : "Choice unavailable."}</p> : null}
+      {choice && ui?.stage === "form" ? <section aria-label="Typed choice">
         <p>{ui.form.message}</p>
         {ui.form.selects.map((select) => <fieldset key={select.name}>
           <legend>{select.title ?? select.name}{select.required ? " (required)" : ""}</legend>
           {select.options.map((option) => <label key={option.value}>
             <input type={select.multi ? "checkbox" : "radio"} name={select.name}
               checked={ui.picks[select.name]?.includes(option.value) ?? false}
-              disabled={!client.canChoose(ui.node)}
+              disabled={!canAnswer}
               onChange={(event) => client.pickChoice(selectedKey, select.name, option.value, event.currentTarget.checked)} />
             {option.title}
           </label>)}
         </fieldset>)}
-        <button type="button" class="mc-btn" disabled={!client.canChoose(ui.node) || !choiceSubmitReady(ui.form, ui.picks)}
+        <button type="button" class="mc-btn" disabled={!canAnswer || !choiceSubmitReady(ui.form, ui.picks)}
           onClick={() => client.prepareChoice(selectedKey)}>Review answer</button>
       </section> : null}
-      {selected?.choice && ui?.stage === "review" ? <section aria-label="Review answer">
+      {choice && ui?.stage === "review" ? <section aria-label="Review answer">
         <ul>{ui.form.selects.flatMap((select) => select.options.filter((option) => ui.picks[select.name]?.includes(option.value))
           .map((option) => <li key={JSON.stringify([select.name, option.value])}>{select.title ?? select.name} · {option.title}</li>))}</ul>
-        <button type="button" class="mc-btn" data-confirm-choice disabled={!client.canChoose(ui.node)} onClick={() => client.confirmChoice(selectedKey)}>Confirm answer</button>
+        <button type="button" class="mc-btn" data-confirm-choice disabled={!canAnswer} onClick={() => client.confirmChoice(selectedKey)}>Confirm answer</button>
       </section> : null}
       {ui?.stage === "preparing" || ui?.stage === "committing" || ui?.stage === "checking"
         ? <p role="status">{ui.stage === "preparing" ? "Preparing answer…" : "Checking the original receipt…"}</p> : null}
       {ui?.stage === "receipt" ? <p role="status">{choiceReceiptLabel(ui.receipt, ui.choice_id,
         client.store.executors.get(ui.node)?.sessions.find((row) => row.session_id === ui.session_id &&
           row.generation === ui.generation)?.last_choice)}</p> : null}
-      {ui?.stage === "unknown" ? <p role="status">Outcome unknown. Check the original request before taking another action.{" "}
+      {ui?.stage === "unknown" ? <p role="status">Outcome unknown. Check status before acting again.{" "}
         <button type="button" class="mc-btn" disabled={!client.canChoose(ui.node)} onClick={() => client.checkChoice(selectedKey)}>Check status</button></p> : null}
       {ui?.stage === "closed" || ui?.stage === "error" ? <p role="status">{ui.stage === "closed" ? choiceClosedLabel(ui.code) : ui.message}</p> : null}
       <h3>Recent outcomes</h3>
-      {recent.length ? <ul aria-label="Recent executor outcomes">{recent.map((entry) => <li key={entry.key}>{entry.label}</li>)}</ul>
-        : <p>No recent outcomes reported by these executors.</p>}
+      {recent.length ? <ul>{recent.map((entry) => <li key={entry.key}>{entry.label}</li>)}</ul>
+        : <p>No recent outcomes.</p>}
     </section>
   );
 }
