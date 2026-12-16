@@ -529,3 +529,6 @@ async fn crash_case(after_call: bool, change: Option<&str>) {
     .unwrap();
     assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
 }
+
+#[path = "link.rs"]
+mod link_tests;
