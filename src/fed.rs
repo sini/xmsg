@@ -4797,7 +4797,12 @@ async fn fed_send_message(
         if job.binding != custody::Binding::of(&target) {
             return Err(AppError::OpDenied("original mail target changed".into()));
         }
-        (false, Some(job.commit))
+        if job.owner_mark && !marked_at_admission {
+            return Err(AppError::OpDenied(
+                "owner attestation no longer valid".into(),
+            ));
+        }
+        (marked_at_admission, Some(job.commit))
     } else {
         let db = fed_state
             .db
@@ -4859,7 +4864,19 @@ async fn fed_send_message(
             .map(|i| i.record(&tx, &pre_record, target_filter_key(&target)))
             .transpose()?;
         if let Some(id) = &commit {
-            custody::enqueue(&tx, id, &peer, &envelope, &target, owner_mark, live_only)?;
+            let verified = mark
+                .as_ref()
+                .and_then(|m| m.as_ref().ok())
+                .filter(|_| marked);
+            custody::enqueue(
+                &tx,
+                id,
+                &peer,
+                &envelope,
+                &target,
+                (owner_mark, verified),
+                live_only,
+            )?;
         }
         tx.commit().map_err(mail::internal)?;
         (marked, commit)

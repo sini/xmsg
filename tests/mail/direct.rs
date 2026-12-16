@@ -375,20 +375,26 @@ async fn custody_child() {
 
 #[tokio::test]
 async fn killed_after_commit_recovers_only_original_job() {
-    crash_case(false, false).await;
+    crash_case(false, None).await;
 }
 
 #[tokio::test]
 async fn killed_after_provider_call_does_not_reinvoke() {
-    crash_case(true, false).await;
+    crash_case(true, None).await;
 }
 
 #[tokio::test]
 async fn restart_cannot_deliver_to_replacement() {
-    crash_case(false, true).await;
+    crash_case(false, Some("replacement")).await;
 }
 
-async fn crash_case(after_call: bool, replace: bool) {
+#[tokio::test]
+async fn missing_target_releases_pending_payload() {
+    crash_case(false, Some("missing")).await;
+    crash_case(false, Some("not_found")).await;
+}
+
+async fn crash_case(after_call: bool, change: Option<&str>) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     use xmsg::fed::recover_pending_mail;
     let (node, addr, creds) = setup().await;
@@ -468,14 +474,30 @@ async fn crash_case(after_call: bool, replace: bool) {
         assert!(node.inbox_rx.lock().unwrap().is_empty());
     }
     let state = node.state.fed_state.clone().unwrap();
-    if replace {
+    if let Some(change) = change {
         let file = node
             .sessions_dir
             .join(format!("{}.json", std::process::id()));
-        let mut target: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        target["startedAt"] = json!(3000);
-        fs::write(file, target.to_string()).unwrap();
+        match change {
+            "missing" => fs::remove_file(file).unwrap(),
+            "not_found" => {
+                storage::update_message_outcome(&node.db.lock().unwrap(), "crash", "not_found")
+                    .unwrap();
+            }
+            _ => {
+                let mut target: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                target["startedAt"] = json!(3000);
+                fs::write(file, target.to_string()).unwrap();
+            }
+        }
         assert_eq!(recover_pending_mail(state).await.unwrap(), 0);
+        let jobs: i64 = node
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT count(*) FROM mail_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jobs, 0);
         let blocked = client.submit(msg).await.unwrap().into_inner();
         assert_eq!(blocked.delivery(), Delivery::Failed);
         assert_eq!(blocked.commit_id, committed);
