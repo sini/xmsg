@@ -188,7 +188,7 @@ async fn emit(
     if answers.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(bool, bool, String, String, Option<i64>, &'static str)> = answers
+    let rows: Vec<_> = answers
         .iter()
         .map(|(item, outcome)| {
             (
