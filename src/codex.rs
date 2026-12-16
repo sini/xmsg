@@ -3965,6 +3965,243 @@ mod readonly_attribution_tests {
         );
     }
 
+    #[tokio::test]
+    async fn session_reads_conform_for_codex_and_declared_poll() {
+        use crate::session_reads::{wire::*, Sessions};
+        use execution_result::Result as Output;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::{UnixListener, UnixStream};
+
+        fn expected(execution: &ExecutionRef, state: ExecutionState) -> Option<Output> {
+            Some(Output::Status(ExecutionStatus {
+                execution: Some(execution.clone()),
+                state: state.into(),
+            }))
+        }
+
+        fn conformance(
+            reader: &Sessions<'_>,
+            node: &str,
+            id: &str,
+            generation: u64,
+            state: ExecutionState,
+        ) -> ExecutionRef {
+            let session = SessionRef {
+                node: node.into(),
+                session_id: id.into(),
+            };
+            let exact = ExecutionRef {
+                session: Some(session.clone()),
+                generation,
+                turn_id: None,
+            };
+            assert_eq!(
+                reader.lookup(&session).unwrap().result,
+                expected(&exact, state)
+            );
+            assert_eq!(
+                reader.get_execution(&exact).unwrap().result,
+                expected(&exact, state)
+            );
+            let stale = ExecutionRef {
+                generation: generation + 1,
+                ..exact.clone()
+            };
+            assert_eq!(
+                reader.get_execution(&stale).unwrap().result,
+                Some(Output::Failure(ReadFailure::Stale.into()))
+            );
+            let missing = SessionRef {
+                session_id: "unregistered-fixture".into(),
+                ..session
+            };
+            assert_eq!(
+                reader.lookup(&missing).unwrap().result,
+                Some(Output::Failure(ReadFailure::NotFound.into()))
+            );
+            assert_eq!(
+                reader
+                    .get_execution(&ExecutionRef {
+                        session: Some(missing),
+                        ..exact.clone()
+                    })
+                    .unwrap()
+                    .result,
+                Some(Output::Failure(ReadFailure::NotFound.into()))
+            );
+            assert_eq!(
+                reader
+                    .get_execution(&ExecutionRef {
+                        turn_id: Some("unproved-turn".into()),
+                        ..exact.clone()
+                    })
+                    .unwrap()
+                    .result,
+                Some(Output::Failure(ReadFailure::Unsupported.into()))
+            );
+            exact
+        }
+
+        async fn plugin_call(
+            socket: &mut BufReader<UnixStream>,
+            input: serde_json::Value,
+        ) -> serde_json::Value {
+            socket
+                .get_mut()
+                .write_all(format!("{input}\n").as_bytes())
+                .await
+                .unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                socket.read_line(&mut line),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let frame: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(frame["status"], "ok", "{frame}");
+            frame
+        }
+
+        let mut fixture = fixture();
+        root(&mut fixture, A, 7);
+        let local = crate::caller_attribution::tests::state(fixture._dir.path());
+        let runtime = init_for_state(&local, fixture.config.clone());
+        crate::storage::upsert_codex_root(
+            &local.db.lock().unwrap(),
+            &fixture.store.roots[A].snapshot(),
+        )
+        .unwrap();
+        runtime.lock().unwrap().store = std::mem::take(&mut fixture.store);
+        let reader = Sessions::local(&local);
+        let original = conformance(&reader, &local.node_name, A, 7, ExecutionState::Running);
+
+        let replacement = {
+            let mut runtime = runtime.lock().unwrap();
+            let entry = runtime.store.roots.get_mut(A).unwrap();
+            entry.generation = 8;
+            entry.snapshot()
+        };
+        crate::storage::upsert_codex_root(&local.db.lock().unwrap(), &replacement).unwrap();
+        let successor = conformance(&reader, &local.node_name, A, 8, ExecutionState::Running);
+        assert_eq!(
+            reader.get_execution(&original).unwrap().result,
+            Some(Output::Failure(ReadFailure::Stale.into()))
+        );
+        std::fs::remove_file(fixture.config.proc_root.join("100/fd/4")).unwrap();
+        assert_eq!(
+            reader.get_execution(&successor).unwrap().result,
+            expected(&successor, ExecutionState::Unknown)
+        );
+        crate::storage::park_codex_root(&local.db.lock().unwrap(), A).unwrap();
+        assert_eq!(
+            reader.get_execution(&successor).unwrap().result,
+            expected(&successor, ExecutionState::Exited)
+        );
+
+        let descriptors = fixture._dir.path().join("harnesses.json");
+        std::fs::write(
+            &descriptors,
+            r#"{"harnesses":{"session-poll":{"delivery_mode":"poll"}}}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&descriptors, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::harnesses::init_for_state(
+            &local,
+            crate::harnesses::HarnessRegistry::load_file(descriptors).unwrap(),
+        );
+        let (engine, _, _) = crate::activity::ActivityEngine::load_or_init(
+            &mut local.db.lock().unwrap(),
+            true,
+            Default::default(),
+            &crate::activity::DbOwnerResolver {
+                sessions_dirs: vec![],
+            },
+            crate::storage::now_epoch_secs(),
+            tokio::time::Instant::now(),
+        )
+        .unwrap();
+        crate::activity::register_runtime(
+            &local.db,
+            crate::activity::ActivityRuntime {
+                engine: Arc::new(Mutex::new(engine)),
+                tx: tokio::sync::mpsc::channel(1).0,
+            },
+        );
+        struct Runtime(Arc<Mutex<rusqlite::Connection>>);
+        impl Drop for Runtime {
+            fn drop(&mut self) {
+                crate::activity::unregister_runtime(&self.0);
+            }
+        }
+        let _runtime = Runtime(local.db.clone());
+
+        let path = fixture._dir.path().join("register.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(crate::agy::run_register_server_with_listener(
+            listener,
+            local.clone(),
+            unsafe { libc::geteuid() },
+            Default::default(),
+        ));
+        let mut socket = BufReader::new(UnixStream::connect(path).await.unwrap());
+        plugin_call(&mut socket, serde_json::json!({"harness":"session-poll"})).await;
+        let register = serde_json::json!({"action":"register","request_id":"register","session":"native-label"});
+        let first = plugin_call(&mut socket, register.clone()).await;
+        let address = first["address"].as_str().unwrap();
+        let first_id = address.split_once('@').unwrap().0;
+        let polled = conformance(
+            &reader,
+            &local.node_name,
+            first_id,
+            1,
+            ExecutionState::Unknown,
+        );
+        plugin_call(
+            &mut socket,
+            serde_json::json!({"action":"activity","request_id":"working","session":"native-label","address":address,"state":"working"}),
+        ).await;
+        assert_eq!(
+            reader.get_execution(&polled).unwrap().result,
+            expected(&polled, ExecutionState::Running)
+        );
+
+        plugin_call(
+            &mut socket,
+            serde_json::json!({"action":"release","request_id":"end","session":"native-label"}),
+        )
+        .await;
+        let second = plugin_call(&mut socket, register).await;
+        let second_id = second["address"]
+            .as_str()
+            .unwrap()
+            .split_once('@')
+            .unwrap()
+            .0;
+        assert_ne!(first_id, second_id);
+        conformance(
+            &reader,
+            &local.node_name,
+            second_id,
+            1,
+            ExecutionState::Unknown,
+        );
+        assert_eq!(
+            reader.get_execution(&polled).unwrap().result,
+            expected(&polled, ExecutionState::Exited)
+        );
+        assert_eq!(
+            reader
+                .lookup(polled.session.as_ref().unwrap())
+                .unwrap()
+                .result,
+            expected(&polled, ExecutionState::Exited)
+        );
+        server.abort();
+    }
+
     #[test]
     fn codex_registration_uses_session_label_before_daemon_fallback_and_suffixes_collisions() {
         let mut f = fixture();
