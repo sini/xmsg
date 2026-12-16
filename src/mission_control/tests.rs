@@ -3134,7 +3134,7 @@ fn gate431_ws_transcript_end_to_end_and_canary_scan() {
 }
 
 #[test]
-fn u6_transcript_requires_exact_browser_owner() {
+fn u6_transcript_requires_exact_owner_or_session_grant() {
     use super::authority::{Class, GrantPreset, Grants, Record, Scope};
 
     let mut record = Record {
@@ -3153,12 +3153,7 @@ fn u6_transcript_requires_exact_browser_owner() {
         revoked: false,
     };
     assert!(super::harness_transcript::entitled(&record, "fixture.node"));
-    for class in [
-        Class::Viewer,
-        Class::Native,
-        Class::Machine,
-        Class::Delegated,
-    ] {
+    for class in [Class::Viewer, Class::Machine, Class::Delegated] {
         record.class = class;
         assert!(
             !super::harness_transcript::entitled(&record, "fixture.node"),
@@ -3174,10 +3169,13 @@ fn u6_transcript_requires_exact_browser_owner() {
         }],
         grant_name: "scoped-owner".into(),
     };
-    assert!(!super::harness_transcript::entitled(
-        &record,
-        "fixture.node"
-    ));
+    for class in [Class::Browser, Class::Native] {
+        record.class = class;
+        assert!(!super::harness_transcript::entitled(
+            &record,
+            "fixture.node"
+        ));
+    }
 }
 
 #[test]
@@ -3233,10 +3231,6 @@ async fn exercise_u6_collector(canary: &str) {
     let owner = issuer
         .authority
         .login("alice@example.org", &oidc.issuer(), "transport-owner", None)
-        .unwrap();
-    let native = issuer
-        .authority
-        .issue_native(&owner.record.record_id)
         .unwrap();
     let collector = crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
     let hub = collector.command_read_hub().clone();
@@ -3305,21 +3299,6 @@ async fn exercise_u6_collector(canary: &str) {
     .to_string();
     let lease = (now + 60) * 1000;
 
-    assert!(matches!(
-        capture(
-            &issuer,
-            &hub,
-            &native.record,
-            lease,
-            node.clone(),
-            SESSION.into(),
-            None,
-            false,
-            None,
-        )
-        .await,
-        Err(request::Code::Forbidden)
-    ));
     let mut stale = owner.record.clone();
     stale.policy_generation += 1;
     assert!(matches!(
@@ -3867,7 +3846,126 @@ async fn exercise_u6_collector(canary: &str) {
     assert!(has_canary(collector.files_path()));
     std::fs::remove_file(control).unwrap();
 
+    let device = body_json(
+        issuer
+            .begin_device(
+                now_epoch_secs(),
+                "fixture".into(),
+                "transcript parity".into(),
+            )
+            .unwrap(),
+    )
+    .await;
+    let approval_client = reqwest::Client::new();
+    for action in ["review", "approve"] {
+        let response = approval_client
+            .post(format!("{}/device", collector.url))
+            .header("cookie", format!("__Host-mc_session={}", owner.handle))
+            .header("origin", &issuer.config.public_origin)
+            .form(&[
+                ("action", action),
+                ("user_code", device["user_code"].as_str().unwrap()),
+                ("csrf", &csrf(&owner.handle)),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let token = body_json(
+        issuer
+            .poll_device(
+                device["device_code"].as_str().unwrap(),
+                now_epoch_secs() + device["interval"].as_i64().unwrap(),
+            )
+            .unwrap(),
+    )
+    .await;
+    let token = token["access_token"].as_str().unwrap();
+    let native = issuer.admit(token, Carrier::Bearer).await.unwrap();
+    assert_eq!(
+        native.parent_record.as_deref(),
+        Some(owner.record.record_id.as_str())
+    );
+    assert_eq!(native.principal, owner.record.principal);
+    assert_eq!(native.class, Class::Native);
+
+    let request = |native_bearer| {
+        let mut upgrade = url.as_str().into_client_request().unwrap();
+        let headers = upgrade.headers_mut();
+        headers.insert(
+            "sec-websocket-protocol",
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        if native_bearer {
+            headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        } else {
+            headers.insert("origin", issuer.config.public_origin.parse().unwrap());
+            headers.insert(
+                "cookie",
+                format!("__Host-mc_session={}", owner.handle)
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        upgrade
+    };
+    let (mut native_socket, _) = tokio_tungstenite::connect_async(request(true))
+        .await
+        .unwrap();
+    native_socket
+        .send(Message::Text(
+            json!({
+                "v":1,"type":"hello","id":1,"protocol":1,
+                "capabilities":["observe","harness_transcript"]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let hello = receive(native_socket.next().await.unwrap().unwrap());
+    assert_eq!(
+        hello["capabilities"],
+        json!(["observe", "harness_transcript"])
+    );
+
+    source.set_response("200 OK", "", body.as_bytes());
+    for (id, session) in [(2, SESSION), (3, "44444444-4444-4444-8444-444444444444")] {
+        native_socket
+            .send(Message::Text(
+                json!({
+                    "v":1,"type":"harness_transcript","id":id,"node":node,"session":session
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = receive(native_socket.next().await.unwrap().unwrap());
+                if frame["re"] == id {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        if id == 2 {
+            assert_eq!(frame["type"], "harness_transcript", "{frame}");
+            assert_eq!(frame["page"]["events"][0]["content"]["text"], canary);
+        } else {
+            assert_eq!(frame["code"], "not_found_or_denied", "{frame}");
+        }
+    }
+
     issuer.authority.revoke(&owner.record.record_id).unwrap();
+    for carrier in [false, true] {
+        assert!(tokio_tungstenite::connect_async(request(carrier))
+            .await
+            .is_err());
+    }
     let mut data = data.unwrap();
     let control_invalidated = async {
         while let Some(message) = controls.next().await {

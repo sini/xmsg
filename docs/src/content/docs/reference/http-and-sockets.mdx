@@ -848,8 +848,9 @@ a replaced transcript cannot replay against the old file's offsets. The preview 
 `harness_live_claude` and uses archived pages when the node lacks the Claude route.
 
 Mission Control offers a dedicated `harness_live` WebSocket on the existing
-session route for entitled owner browser sessions. Its connection is counted
-under the same principal budget. Controls stay on the ordinary connection.
+session route for entitled Browser and device-grant Native sessions. Its
+connection is counted under the same principal budget. Controls stay on the
+ordinary connection.
 The stream pins the selected node, root generation and activity epoch. The
 source and the collector both recheck authority and audit data before release. The first server slice
 supports direct sources. The existing transcript page remains available on
@@ -1022,9 +1023,11 @@ bounded ranges of its indexed steps. Expired cursors require a fresh open.
 
 Mission Control operators request `harness_transcript` over their existing
 WebSocket with `node`, `session` and an optional collector-issued `cursor`.
-Owner reads require the exact owner browser grant; community sessions with the
-`public_transcripts` capability can negotiate `harness_transcript` to read
-public generations through `audience: "public"` with writer-handoff rechecks.
+Private reads accept Browser cookies and Native device-grant bearer tokens.
+Both require an owner grant or an exact session scope with `observe`, `observe_full`
+and `observe_transcript`. Community sessions with the `public_transcripts`
+capability can negotiate `harness_transcript` to read public generations through
+`audience: "public"` with writer-handoff rechecks.
 The collector returns the projected page directly to the requesting socket
 after auditing. It never sends the source cursor to the browser. Browsers
 that negotiate `harness_transcript_tail` can request `tail_v1: true`.
