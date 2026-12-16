@@ -225,6 +225,7 @@
       {"tests": 1, "desc": "agy deliver_or_queue seam preserves direct delivery, credential fallback, retry idempotency, and Send/Reply failures"},
       {"tests": 1, "desc": "declared poll activity follows authenticated registration"},
       {"tests": 1, "desc": "Mission Control WebSocket deadline survives blocked authority storage"},
+      {"tests": 1, "desc": "Mission Control Browser typed choice commits the exact actor-bound request once"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

@@ -686,6 +686,19 @@ class Fixture:
                         **empty, "newest_first": True}
             ws_send_text(conn, json.dumps({"v": 1, "type": "harness_transcript", "re": msg["id"], "node": msg["node"],
                                            "session": msg["session"], "page": page}))
+        elif t == "choice_view":
+            ws_send_text(conn, json.dumps({"v": 1, "type": "choice_view", "re": msg["id"],
+                **{k: msg[k] for k in ("node", "session_id", "generation", "turn_id", "choice_id")},
+                "outcome": "pending", "choice": {"choice_id": msg["choice_id"], "expires_at": NOW + 300,
+                    "message": "Select a rollout option.", "selects": [{"name": "option", "title": "Option",
+                        "multi": False, "required": True, "options": [{"value": "continue", "title": "Continue"},
+                            {"value": "cancel", "title": "Decline rollout"}]}]}}))
+        elif t == "prepare" and msg.get("verb") == "choose":
+            ws_send_text(conn, json.dumps({"v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
+                "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "b" * 64,
+                "expires_at": NOW_MS + 60000, "presentation": {"verb": "choose", "node": msg["target"]["node"],
+                    "selector": msg["target"]["selector"], "params": [
+                        {"name": name, "value": values} for name, values in msg["params"]["answers"].items()]}}))
         elif t == "prepare" and msg.get("verb") in ("stop", "interrupt"):
             selector = dict(msg["target"]["selector"])
             if self.decide_mode == "wrong-stop-generation":
@@ -2400,7 +2413,7 @@ def cell_flag_omit_ref(run):
         expect(status_of(page)).to_have_attribute("data-decide-code", "local_unverifiable", timeout=5000)
         expect(status_of(page)).to_contain_text("Not sent")
         expect(card(page).locator("[data-open-in-requests]")).to_have_attribute(
-            "href", f"/#/requests/session/{WS1}/lead-session/1")
+            "href", re.compile(r"^/next/#/requests/"))
         page.wait_for_timeout(400)
         assert not frames_of(run.fx, "commit"), "committed a decision the presentation does not tie to the approval"
     finally:
@@ -2428,7 +2441,7 @@ def cell_request_handoff(run):
         expect(c.locator("[data-action]")).to_have_text("Action: git push origin main and 2 more")
         expect(c.locator("[data-unattested]")).to_contain_text("by its address only")
         expect(c.locator("[data-open-in-requests]")).to_have_attribute(
-            "href", f"/#/requests/session/{WS1}/lead-session/1")
+            "href", re.compile(r"^/next/#/requests/"))
         expect(page.locator("[data-decide]")).to_have_count(0)
         # An address-only match is not "needs you": its own marker and count.
         expect(marker(page, WS1, LEAD)).to_have_count(0)
@@ -2596,7 +2609,7 @@ def cell_request_attested_handoff(run):
         c = card(page, "handoff")
         expect(c.locator("[data-unattested]")).to_have_count(0)
         expect(c.locator("[data-open-in-requests]")).to_have_attribute(
-            "href", f"/#/requests/session/{WS1}/lead-session/1")
+            "href", re.compile(r"^/next/#/requests/"))
         expect(page.locator("[data-decide]")).to_have_count(0)
         expect(marker(page, WS1, LEAD)).to_be_visible()
         expect(at_address(page, WS1, LEAD)).to_have_count(0)
@@ -2665,16 +2678,14 @@ def cell_flag_no_summary(run):
         context.close()
 
 
-def cell_request_open_target(run):
+def cell_classic_request_open_target(run):
     """"Open in Requests" names one exact executor session generation. Followed while it is pending, the
     current view selects that row; followed after a newer generation superseded it, it says so and selects
     no other row, never the live one that replaced it."""
     run.fx.set_approval(BOX, "build-session", 3, BUILD, approval(), push=False)
     context, page = run.page(conv_hash(BOX, BUILD))
     try:
-        link = card(page, "handoff").locator("[data-open-in-requests]")
-        expect(link).to_have_attribute("href", f"/#/requests/session/{BOX}/build-session/3", timeout=8000)
-        href = link.get_attribute("href")
+        href = f"/#/requests/session/{BOX}/build-session/3"
         page.goto(f"{run.origin}{href}")
         row3 = page.locator(f"[data-executor-request='{BOX}:build-session:3']")
         expect(row3).to_have_class(__import__("re").compile(r"\bmc-request-selected\b"), timeout=10000)
@@ -2693,19 +2704,163 @@ def cell_request_open_target(run):
         context.close()
 
 
-def cell_request_choice(run):
-    """A typed choice the executor holds is a request too: it hands off, and marks the session."""
-    rows = [r for r in run.fx.exec[BOX]["sessions"] if r["session_id"] != "build-session"]
-    run.fx.exec[BOX]["sessions"] = rows + [{**exec_row("build-session", 3, BUILD),
-                                           "pending_choice": {"choice_id": "ch-1", "expires_at": NOW + 300, "selects": 1}}]
+def cell_request_open_target(run):
+    run.fx.set_approval(BOX, "build-session", 3, BUILD, approval(), push=False)
     context, page = run.page(conv_hash(BOX, BUILD))
     try:
+        link = card(page, "handoff").locator("[data-open-in-requests]")
+        expect(link).to_have_attribute("href", re.compile(r"^/next/#/requests/"))
+        href = link.get_attribute("href")
+        page.goto(f"{run.origin}{href}")
+        inbox = page.locator("[data-next-requests]")
+        expect(inbox.locator("[aria-current='page']")).to_have_count(1)
+        run.fx.exec[BOX]["sessions"] = [exec_row("build-session", 4, BUILD, approval(ref="ar-build-4"))]
+        page.reload()
+        expect(inbox.get_by_role("link", name=re.compile(r"approval for the Bash"))).to_be_visible()
+        expect(inbox).to_contain_text("This exact request is no longer pending or available.")
+        expect(inbox.locator("[aria-current='page']")).to_have_count(0)
+        assert page.url.endswith(href)
+    finally:
+        context.close()
+
+
+def requests_choice_row(generation, choice_id="ch-1"):
+    return {**exec_row("build-session", generation, BUILD), "turn_id": "turn-1",
+            "pending_choice": {"choice_id": choice_id, "expires_at": NOW + 300, "selects": 1}}
+
+
+def cell_request_choice(run):
+    """A selected choice stays in Next, and an earlier generation cannot answer its successor."""
+    row = requests_choice_row
+    run.fx.exec[BOX] = exec_view(BOX, [row(3)], commands=("choose", "decide"))
+    context = run.browser.new_context(viewport=run.viewport)
+    context.add_init_script("""(() => {
+        window.WebSocket = class extends WebSocket {
+            constructor(...args) {
+                super(...args);
+                window.choiceTestSocket ??= this;
+            }
+        };
+    })()""")
+    context, page = run.page(conv_hash(BOX, BUILD), context=context)
+    try:
         c = card(page, "handoff")
-        expect(c).to_be_visible(timeout=8000)
         expect(c).to_contain_text("a question with choices")
-        expect(c.locator("[data-open-in-requests]")).to_have_attribute("href", f"/#/requests/session/{BOX}/build-session/3")
-        expect(at_address(page, BOX, BUILD)).to_be_visible()
-        expect(marker(page, BOX, BUILD)).to_have_count(0)
+        link = c.locator("[data-open-in-requests]")
+        expect(link).to_have_attribute("href", re.compile(r"^/next/#/requests/"))
+        href = link.get_attribute("href")
+        page.goto(f"{run.origin}{href}")
+        inbox = page.locator("[data-next-requests]")
+        expect(inbox.get_by_text("Select a rollout option.")).to_be_visible()
+        inbox.get_by_role("radio", name="Decline rollout").check()
+        inbox.get_by_role("button", name="Review answer").click()
+        expect(inbox.get_by_role("region", name="Review answer")).to_contain_text("Decline rollout")
+        inbox.get_by_role("button", name="Confirm answer").click()
+        expect(inbox).to_contain_text("Answer recorded")
+        prepare = frames_of(run.fx, "prepare")
+        commits = frames_of(run.fx, "commit")
+        assert len(prepare) == len(commits) == 1, (prepare, commits)
+        assert prepare[0]["verb"] == "choose", prepare
+        assert prepare[0]["target"] == {"node": BOX, "selector": {
+            "kind": "turn", "session_id": "build-session", "generation": 3, "turn_id": "turn-1"}}
+        assert prepare[0]["params"] == {"choice_id": "ch-1", "answers": {"option": ["cancel"]}}
+        assert prepare[0]["request_id"] == commits[0]["request_id"]
+        run.fx.exec[BOX]["sessions"] = [row(4)]
+        page.reload()
+        expect(inbox).to_contain_text("This exact request is no longer pending or available.")
+        expect(inbox.get_by_role("radio")).to_have_count(0)
+        assert len(frames_of(run.fx, "commit")) == 1
+
+        inbox.get_by_role("link", name=re.compile(r"Question with choices")).click()
+        expect(inbox.get_by_text("Select a rollout option.")).to_be_visible()
+        inbox.get_by_role("radio", name="Continue").check()
+        inbox.get_by_role("button", name="Review answer").click()
+        expect(inbox.get_by_role("button", name="Confirm answer")).to_be_visible()
+        page.evaluate("""() => {
+            window.choiceTestSocket.addEventListener("message", function clickStale(event) {
+                const frame = JSON.parse(event.data);
+                if (frame.delta?.kind !== "executor_changed" || !frame.delta.sessions.some(row => row.pending_choice?.choice_id === "ch-2")) return;
+                this.removeEventListener("message", clickStale);
+                window.choiceStaleClick = Boolean(document.querySelector("[data-confirm-choice]"));
+                document.querySelector("[data-confirm-choice]")?.click();
+            });
+        }""")
+        run.fx.exec[BOX]["sessions"] = [row(4, "ch-2")]
+        run.fx.push_exec(BOX)
+        expect(inbox.get_by_role("button", name="Confirm answer")).to_have_count(0)
+        assert page.evaluate("window.choiceStaleClick")
+        assert len(frames_of(run.fx, "commit")) == 1
+        inbox.get_by_role("link", name=re.compile(r"Question with choices")).click()
+        expect(inbox.get_by_text("Select a rollout option.")).to_be_visible()
+        inbox.get_by_role("radio", name="Continue").check()
+        review = inbox.get_by_role("button", name="Review answer")
+        expect(review).to_be_enabled()
+        review.evaluate("""review => {
+            window.choiceTestSocket.addEventListener("message", function clickStale(event) {
+                const frame = JSON.parse(event.data);
+                if (frame.delta?.kind !== "executor_changed" || !frame.delta.sessions.some(row => row.pending_choice?.choice_id === "ch-3")) return;
+                this.removeEventListener("message", clickStale);
+                window.choiceStalePrepare = !review.disabled;
+                review.click();
+            });
+        }""")
+        run.fx.exec[BOX]["sessions"] = [row(4, "ch-3")]
+        run.fx.push_exec(BOX)
+        expect(inbox).to_contain_text("This exact request is no longer pending or available.")
+        assert page.evaluate("window.choiceStalePrepare")
+        assert len(frames_of(run.fx, "prepare")) == 2
+        inbox.get_by_role("link", name=re.compile(r"Question with choices")).click()
+        expect(inbox.get_by_text("Select a rollout option.")).to_be_visible()
+        inbox.get_by_role("radio", name="Continue").check()
+        inbox.get_by_role("button", name="Review answer").click()
+        inbox.get_by_role("button", name="Confirm answer").click()
+        expect(inbox).to_contain_text("Answer recorded")
+        prepare = frames_of(run.fx, "prepare")
+        commits = frames_of(run.fx, "commit")
+        assert [frame["params"]["choice_id"] for frame in prepare] == ["ch-1", "ch-1", "ch-3"]
+        assert [frame["request_id"] for frame in commits] == [prepare[0]["request_id"], prepare[2]["request_id"]]
+    finally:
+        context.close()
+
+
+def cell_request_choice_reconnect(run):
+    run.fx.exec[BOX] = exec_view(BOX, [requests_choice_row(3)], commands=("choose",))
+    run.fx.decide_mode = "hold"
+    run.fx.lookup_outcome = "admitted"
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        href = card(page, "handoff").locator("[data-open-in-requests]")
+        expect(href).to_be_visible()
+        page.goto(run.origin + href.get_attribute("href"))
+        inbox = page.locator("[data-next-requests]")
+        inbox.get_by_role("radio", name="Continue").check()
+        inbox.get_by_role("button", name="Review answer").click()
+        inbox.get_by_role("button", name="Confirm answer").click()
+        expect(inbox).to_contain_text("Outcome unknown")
+        request_id = frames_of(run.fx, "commit")[-1]["request_id"]
+        run.fx.conns[-1].shutdown(2)
+        expect(inbox).to_contain_text("Answer recorded", timeout=10000)
+        assert [frame["request_id"] for frame in frames_of(run.fx, "lookup")] == [request_id]
+        assert len(frames_of(run.fx, "prepare")) == 1
+        assert len(frames_of(run.fx, "commit")) == 1
+    finally:
+        context.close()
+
+
+def cell_request_inbox_approval(run):
+    run.fx.attest = True
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), push=False)
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    try:
+        page.goto(f"{run.origin}/next/#/requests")
+        inbox = page.locator("[data-next-requests]")
+        inbox.get_by_role("link", name=re.compile(r"design-lead.*approval for the Bash")).click()
+        inbox.get_by_text("Review", exact=True).click()
+        inbox.get_by_role("button", name="Deny", exact=True).click()
+        expect(inbox.locator("[data-decide-status='admitted']")).to_be_visible()
+        assert [frame["params"]["decision"] for frame in frames_of(run.fx, "prepare")] == ["deny"]
+        assert len(frames_of(run.fx, "commit")) == 1
     finally:
         context.close()
 
@@ -5441,7 +5596,10 @@ CELLS = {
     "request-expired": cell_request_expired,
     "request-not-counted": cell_request_not_counted,
     "request-choice": cell_request_choice,
+    "request-choice-reconnect": cell_request_choice_reconnect,
+    "request-inbox-approval": cell_request_inbox_approval,
     "request-open-target": cell_request_open_target,
+    "classic-request-open-target": cell_classic_request_open_target,
     "inline-unattested": cell_inline_unattested,
     "inline-attested": cell_inline_attested,
     "request-attested-handoff": cell_request_attested_handoff,
@@ -5493,11 +5651,17 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("choice-prepare-ignores-current-request", "request-choice", "client.ts",
+     'if (ui?.stage !== "form" || !this.choiceCurrent(ui) || !choiceSubmitReady(ui.form, ui.picks)) return;',
+     'if (ui?.stage !== "form" || !choiceSubmitReady(ui.form, ui.picks)) return;'),
+    ("choice-commit-ignores-current-turn", "request-choice", "client.ts",
+     'if (!this.choiceCurrent(ui) || this.store.nowServerMs(Date.now()) >= ui.prepared.expires_at)',
+     'if (this.store.nowServerMs(Date.now()) >= ui.prepared.expires_at)'),
     ("transcript-page-refuse-unknown", "advertised-transcript-page", "../../mc-roster/src/harness-pages.ts",
      '  if (d.transcript_page === "unavailable") return "page_unavailable";',
      '  if (!d.transcript_page || d.transcript_page === "unavailable") return "page_unavailable";'),
@@ -5703,9 +5867,9 @@ MUTANTS = [
     # slice 2: requests in context
     ("address-match-counts", "request-handoff", "model.ts",
      "  return requests.some((r) => r.kind !== \"expired\" && !r.unattested);", "  return requests.some((r) => r.kind !== \"expired\");"),
-    ("open-retargets-by-session", "request-open-target", "../../mc-roster/src/render.ts",
+    ("open-retargets-by-session", "classic-request-open-target", "../../mc-roster/src/render.ts",
      " &&\n              routed.generation === sess.generation) row.classList.add", ") row.classList.add"),
-    ("no-gone-notice", "request-open-target", "../../mc-roster/src/render.ts",
+    ("no-gone-notice", "classic-request-open-target", "../../mc-roster/src/render.ts",
      "        panel.appendChild(gone);\n", ""),
     ("inline-summary-optional", "flag-no-summary", "model.ts",
      " && hasUsableAction(pa.action)", ""),
@@ -5722,7 +5886,7 @@ MUTANTS = [
     ("raw-action", "request-sanitized", "model.ts",
      "  return `${sanitize(action.subject, 160)}", "  return `${action.subject}"),
     ("choice-ignored", "request-choice", "model.ts",
-     "      if (choice && choice.expires_at * 1000 > serverNow) {", "      if (false) {"),
+     "      if (choice && r.turn_id && choice.expires_at * 1000 > serverNow) {", "      if (false) {"),
     ("attest-by-address", "inline-unattested", "model.ts",
      "  const b = row.binding;\n", "  if (row.address === entry.descriptor.id) return generationOf(entry);\n  const b = row.binding;\n"),
     ("attest-by-address-c6", "inline-attested", "model.ts",
@@ -5741,7 +5905,7 @@ MUTANTS = [
     ("binding-echo-unchecked", "flag-binding-echo", "client.ts",
      "          !sameBinding(param(\"binding\"), d.target.binding) ||\n", ""),
     ("action-unchecked", "flag-changed-before-commit", "client.ts",
-     " || JSON.stringify(action) !== JSON.stringify(d.target.action);", ";"),
+     " || !sameActionFields(action, d.target.action);", ";"),
     ("revoke-keeps-decision", "flag-revoke", "../../mc-roster/src/projection.ts",
      "    this.executorDecisions.clear();\n    this.selectedNode = null;\n", "    this.selectedNode = null;\n"),
     ("raw-tool-label", "request-sanitized", "model.ts",
@@ -5757,7 +5921,7 @@ MUTANTS = [
     ("coverage-ignores-unread", "request-coverage", "model.ts",
      "  return { complete: unread.length === 0, unread };", "  return { complete: true, unread };"),
     ("request-card-remount", "request-heartbeat-focus", "app.tsx",
-     "<RequestCards client={client}", "<RequestCards key={Date.now()} client={client}"),
+     'after={<RequestCards client={client}', 'after={<RequestCards key={Date.now()} client={client}'),
     ("presentation-ref-optional", "flag-omit-ref", "client.ts",
      '      const unverifiable = param("approval_ref") === undefined;',
      '      const unverifiable = false;'),
