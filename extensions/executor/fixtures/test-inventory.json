@@ -150,6 +150,7 @@
   "content::tests::invalid_request_never_reaches_sdk_and_transport_failure_never_retries",
   "content::tests::meta_identity_claims_never_change_the_attested_binding",
   "content::tests::notifications_have_no_forwarding_side_effect",
+  "content::tests::notify_waits_for_initial_registration_and_returns_bus_unavailable_on_refusal",
   "content::tests::omitted_arguments_forward_only_for_all_optional_tools",
   "content::tests::opaque_control_looking_text_is_sent_as_content_once_without_retry",
   "content::tests::outgoing_default_denial_has_zero_sdk_effect_and_static_error",

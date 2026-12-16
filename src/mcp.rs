@@ -527,7 +527,7 @@ struct AgentSockConn {
 
 fn remaining(deadline: std::time::Instant) -> io::Result<Duration> {
     let time = deadline.saturating_duration_since(std::time::Instant::now());
-    if time.is_zero() {
+    if time < Duration::from_micros(1) {
         return Err(io::Error::from(io::ErrorKind::TimedOut));
     }
     Ok(time)
@@ -1845,6 +1845,31 @@ mod attachment_tests {
                 "application/octet-stream"
             );
             worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn expired_or_submicrosecond_deadline_reports_timeout_not_einval() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = home.path().join("agent.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let _accept = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+        let mut conn = AgentSockConn::connect(&sock, Duration::from_secs(1)).unwrap();
+        for deadline in [
+            std::time::Instant::now(),
+            std::time::Instant::now() + Duration::from_nanos(100),
+        ] {
+            let err = conn
+                .call_before(&json!({"action": "ping"}), deadline)
+                .unwrap_err();
+            assert!(
+                err.detail.contains("timed out"),
+                "expected timeout detail, got: {}",
+                err.detail
+            );
         }
     }
 

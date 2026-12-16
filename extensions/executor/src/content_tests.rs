@@ -851,3 +851,59 @@ fn exercise_registration_socket_replacement(refused: bool) {
         handle.request_stop();
     });
 }
+
+#[test]
+fn notify_waits_for_initial_registration_and_returns_bus_unavailable_on_refusal() {
+    let (_config_tx, _config_rx) = watch::channel(BusConfig {
+        node: "n1".into(),
+        register_socket: PathBuf::from("/tmp/unused-reg.sock"),
+        agent_socket: PathBuf::from("/tmp/unused-agent.sock"),
+        xmsg_executable: None,
+        list_socket: None,
+        auto_input: false,
+    });
+    let (registration_tx, registration) = watch::channel(None);
+    let (refusal_tx, refusal) = watch::channel(None);
+    let (_done_tx, done) = mpsc::sync_channel(1);
+    let handle = ContentServiceHandle {
+        stop: Arc::new(AtomicBool::new(false)),
+        config: _config_tx,
+        registration,
+        refusal,
+        done,
+        thread: None,
+    };
+
+    // Case 1: registration arrives 50ms after notify() starts -> NoticeOutcome::Sent
+    let (notices_tx, notices_rx) = mpsc::sync_channel(1);
+    let reg_tx = registration_tx.clone();
+    let reg_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        let _ = reg_tx.send(Some(Registration {
+            address: "test-svc@node".into(),
+            notices: notices_tx,
+        }));
+    });
+    let responder = thread::spawn(move || {
+        let notice = notices_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = notice.outcome.send(crate::approval::NoticeOutcome::Sent);
+    });
+    let outcome = handle.notify("target@node", "hi", "k1");
+    assert_eq!(outcome, crate::approval::NoticeOutcome::Sent);
+    reg_thread.join().unwrap();
+    responder.join().unwrap();
+
+    // Case 2: refusal arrives without registration -> BusUnavailable immediately
+    let _ = registration_tx.send(None);
+    let _ = refusal_tx.send(Some(crate::protocol::RegistrationReport {
+        state: crate::protocol::RegistrationState::Refused,
+        code: "bad_request".into(),
+    }));
+    let start = std::time::Instant::now();
+    let refused_outcome = handle.notify("target@node", "hi", "k2");
+    assert_eq!(
+        refused_outcome,
+        crate::approval::NoticeOutcome::BusUnavailable
+    );
+    assert!(start.elapsed() < Duration::from_millis(200));
+}

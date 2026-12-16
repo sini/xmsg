@@ -3124,20 +3124,10 @@ pub(crate) fn observe_admitted_root(
     if std::time::Instant::now() >= deadline {
         return None;
     }
-    let Some(registry) = CODEX_REGISTRY.get() else {
-        return Some(false);
-    };
-    let runtime = {
-        let registry = registry.try_lock().ok()?;
-        let db_ref = Arc::downgrade(db);
-        let key = Arc::as_ptr(db) as usize;
-        registry
-            .get(&key)
-            .filter(|slot| Weak::ptr_eq(&slot.weak_db, &db_ref))
-            .map(|slot| slot.runtime.clone())
-    };
-    let Some(runtime) = runtime else {
-        return Some(false);
+    let runtime = match readonly_runtime_for_db(db, deadline) {
+        Ok(runtime) => runtime,
+        Err(FailureReason::AuthorityUnavailable) => return Some(false),
+        Err(_) => return None,
     };
     let current_root = |runtime: &CodexRuntime| {
         runtime
@@ -3947,6 +3937,31 @@ mod readonly_attribution_tests {
             root_with_owner(&mut f, &id, 7, pid);
         }
         assert_inventory_budget(&inventory_state(&mut f));
+    }
+
+    #[test]
+    fn observation_survives_transient_codex_registry_contention() {
+        let mut f = fixture();
+        root(&mut f, A, 7);
+        let state = inventory_state(&mut f);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = registry().lock().unwrap();
+            locked_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            drop(guard);
+        });
+        locked_rx.recv().unwrap();
+        let (records, partial) =
+            crate::observe_snapshot::scan_at(&state, std::time::Instant::now());
+        holder.join().unwrap();
+        assert!(
+            !partial,
+            "transient CODEX_REGISTRY contention caused partial observation"
+        );
+        assert!(records.iter().any(|row| {
+            row.id == A && row.state == crate::observe_export::RegistrationState::Registered
+        }));
     }
 
     #[cfg(target_os = "macos")]
