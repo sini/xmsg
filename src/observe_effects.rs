@@ -353,6 +353,7 @@ impl Reply {
             }),
             message_id: Some(self.message_id.clone()),
             reply_id: Some(self.seq),
+            pushed_id: self.pushed_id.clone(),
             thread_id: Some(self.message_id.clone()),
             outcome: self.outcome.clone(),
             body_availability: "retained_at_capture".into(),
@@ -1160,6 +1161,8 @@ mod tests {
         capture.committed(&conn);
         let events = sink.0.lock().unwrap();
         let reply = events.iter().find(|e| e.kind == "reply_recorded").unwrap();
+        assert_eq!(reply.pushed_id.as_deref(), Some("pushed"));
+        assert_eq!(reply.message_id.as_deref(), Some("original"));
         assert_eq!(reply.from.as_deref(), Some("remote-replier@remote.example"));
         assert_eq!(reply.to.as_deref(), Some("sender@sender.example"));
         assert!(!serde_json::to_string(&*events)

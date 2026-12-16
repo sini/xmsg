@@ -269,7 +269,9 @@ fn current_projection(
         labels && config.observe_labels,
     )
     .map_err(|_| denied())?;
-    if !projection.covers(scope) || (scope.recipient_receipts && !config.observe_transcript) {
+    if !projection.covers(scope)
+        || ((scope.recipient_receipts || scope.reply_transport_ids) && !config.observe_transcript)
+    {
         return Err(denied());
     }
     if projection.fingerprint() != scope.fingerprint() {
@@ -1156,13 +1158,18 @@ async fn event_stream(
     let Query(query) =
         Query::<ExportQuery>::try_from_uri(request.uri()).map_err(|_| bad_query())?;
     query.validate().map_err(|_| bad_query())?;
-    let scope = Scope::new(
+    let mut scope = Scope::new(
         &state.fed.node_name,
         &admission.peer,
         admission.config.targets.as_deref(),
         query.labels && admission.config.observe_labels,
     )
     .map_err(|_| denied())?;
+    scope.reply_transport_ids = admission.config.observe_transcript
+        && request
+            .headers()
+            .get(crate::observe_export::REPLY_ID_HEADER)
+            .is_some_and(|value| value == "1");
     let observer = crate::observe::for_db(&state.fed.db).ok_or_else(unavailable)?;
     let commits = observer.subscribe_commits();
     let slot = state
@@ -1295,6 +1302,11 @@ async fn events_inner(state: Arc<ExportState>, request: Request) -> Result<Respo
     )
     .map_err(|_| unavailable())?;
     scope.recipient_receipts = admission.config.observe_transcript;
+    scope.reply_transport_ids = admission.config.observe_transcript
+        && request
+            .headers()
+            .get(crate::observe_export::REPLY_ID_HEADER)
+            .is_some_and(|value| value == "1");
     let journal_query = query.journal_query(&scope).map_err(|_| bad_query())?;
     let reservation = state.slots.clone().try_acquire_owned();
     #[cfg(any(test, feature = "test-hooks"))]

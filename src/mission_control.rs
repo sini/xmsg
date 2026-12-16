@@ -1453,6 +1453,7 @@ impl Issuer {
                             let masked = self.authority.masked_nodes().ok()?;
                             let scope = authority::Scope::Fleet;
                             let projection = protocol::Projection {
+                                reply_transport_ids: false,
                                 scope: &scope,
                                 grants,
                                 masked: &|node| masked.contains(node),

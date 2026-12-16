@@ -488,6 +488,7 @@ impl ReadHub {
         // Row disclosure is the same as fleet history. The session narrows the
         // query by endpoint, not by the node that happened to report an exchange.
         let proj = Projection {
+            reply_transport_ids: true,
             viewer: false,
             scope: if session.is_some() {
                 &Scope::Fleet
@@ -784,6 +785,7 @@ impl ReadHub {
             node: node.to_owned(),
         };
         let proj = Projection {
+            reply_transport_ids: false,
             viewer: false,
             scope: &scope,
             grants,
@@ -1353,6 +1355,7 @@ mod tests {
             events: Vec::new(),
         };
         let projection = Projection {
+            reply_transport_ids: false,
             viewer: false,
             scope: &Scope::Fleet,
             grants: &[Scope::Fleet],

@@ -171,6 +171,7 @@ export interface ChannelMessageRow {
   key: string;
   message_id?: string;
   reply_id?: number;
+  pushed_id?: string;
   thread_id?: string;
   from?: string;
   to?: string;
@@ -194,6 +195,7 @@ export function mergeChannelMessageRows(earlier: ChannelMessageRow, later: Chann
     from: earlier.from ?? later.from,
     to: earlier.to ?? later.to,
     thread_id: earlier.thread_id ?? later.thread_id,
+    pushed_id: earlier.pushed_id ?? later.pushed_id,
     recipientReceipt: later.recipientReceipt ?? earlier.recipientReceipt,
     outgoing: earlier.outgoing ?? later.outgoing,
     first_at: Math.min(earlier.first_at, later.first_at),
@@ -1072,6 +1074,7 @@ export class RosterStore {
       recipientReceipt: receipt,
       outgoing,
       reply_id: ev.reply_id,
+      pushed_id: ev.pushed_id,
       thread_id: ev.thread_id,
       from: ev.from,
       to: ev.to,
@@ -1085,7 +1088,10 @@ export class RosterStore {
       if (outgoing && !existing.outgoing && existing.to === ev.to && existing.from === ev.from) {
         existing.outgoing = outgoing;
       }
-      if (existing.stages.some((prior) => prior.node === nodeName && prior.sequence === ev.sequence && prior.kind === ev.kind)) return;
+      if (existing.stages.some((prior) => prior.node === nodeName && prior.sequence === ev.sequence && prior.kind === ev.kind)) {
+        existing.pushed_id ??= ev.pushed_id;
+        return;
+      }
       const merged = mergeChannelMessageRows(existing, { ...row, outgoing: undefined });
       if (receipt) merged.from = receipt.sender;
       Object.assign(existing, merged);

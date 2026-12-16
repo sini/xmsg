@@ -52,6 +52,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "commands",
     "send",
     "send_attribution",
+    "reply_transport_ids",
     "read_continuity",
     "session_history_v1",
     "live_view",
@@ -81,6 +82,7 @@ struct Subscription {
     replay_through: Option<u64>,
     masked: HashSet<String>,
     send_attribution: bool,
+    reply_transport_ids: bool,
     continuity_pending: bool,
     read_continuity: bool,
 }
@@ -306,7 +308,7 @@ async fn session(
         .filter(|name| {
             *name != "pane_view" || pane_config.is_some() || !remote_pane_nodes.is_empty()
         })
-        .filter(|name| *name != "transcript" || transcript)
+        .filter(|name| !matches!(*name, "transcript" | "reply_transport_ids") || transcript)
         .filter(|name| {
             !matches!(*name, "message_body" | "recipient_body")
                 || (*name == "message_body" && community && public_messages)
@@ -353,6 +355,7 @@ async fn session(
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
     let send_attribution = capabilities.contains(&"send_attribution");
+    let reply_transport_ids = capabilities.contains(&"reply_transport_ids");
     let live_view = live_view.filter(|_| capabilities.contains(&"live_view"));
     let remote_live = remote_live && capabilities.contains(&"live_view");
     if commands {
@@ -662,7 +665,12 @@ async fn session(
                                     limit.unwrap_or(200) as usize,
                                     &masked,
                                 ) {
-                                    Ok(page) => {
+                                    Ok(mut page) => {
+                                        if !reply_transport_ids {
+                                            for super::upstream::HistoryItem::Exchange { event, .. } in &mut page.items {
+                                                event.pushed_id = None;
+                                            }
+                                        }
                                         let mut body = json!({
                                             "v": 1,
                                             "type": "history_page",
@@ -1077,7 +1085,7 @@ async fn session(
                                     live.insert(sub, state);
                                     continue;
                                 }
-                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor,send_attribution,read_continuity).await {
+                                match begin_subscription(&mut socket,&writer,&issuer,&hub,&record,&sub,scope,id,cursor,observe_activity,observe_executor,send_attribution,reply_transport_ids,read_continuity).await {
                                     Ok(Some(state)) => { subscriptions.insert(sub,state); }
                                     Ok(None) => {}
                                     Err(()) => break,
@@ -1997,6 +2005,7 @@ fn read_scope(
     let viewer = record.grants.is_coarse_projection(record.class);
     let mask = issuer.authority.masked_nodes().ok()?;
     let projection = Projection {
+        reply_transport_ids: false,
         viewer,
         scope: &Scope::Fleet,
         grants: grants(record),
@@ -2092,6 +2101,7 @@ async fn begin_subscription(
     activity: bool,
     observe_executor: bool,
     send_attribution: bool,
+    reply_transport_ids: bool,
     read_continuity: bool,
 ) -> Result<Option<Subscription>, ()> {
     if matches!(scope, Scope::Executor { .. }) && !observe_executor {
@@ -2102,6 +2112,7 @@ async fn begin_subscription(
     }
     let mask = issuer.authority.masked_nodes().map_err(|_| ())?;
     let projection = Projection {
+        reply_transport_ids,
         viewer: record.grants.is_coarse_projection(record.class),
         scope: &scope,
         grants: grants(record),
@@ -2157,10 +2168,12 @@ async fn begin_subscription(
         replay_through: None,
         masked: mask.clone(),
         send_attribution,
+        reply_transport_ids,
         continuity_pending: read_continuity,
         read_continuity,
     };
     let projection = Projection {
+        reply_transport_ids,
         viewer: record.grants.is_coarse_projection(record.class),
         scope: &subscription.scope,
         grants: grants(record),
@@ -2254,6 +2267,7 @@ async fn drain(
     'batch: loop {
         let mask = issuer.authority.masked_nodes().map_err(|_| ())?;
         let projection = Projection {
+            reply_transport_ids: state.reply_transport_ids,
             viewer: record.grants.is_coarse_projection(record.class),
             scope: &state.scope,
             grants: grants(record),

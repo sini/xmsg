@@ -317,7 +317,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "read_continuity", "session_history_v1", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -465,6 +465,7 @@ export interface ExportEvent {
   available: string;
   activity?: ActivityDescriptor;
   recipient_receipt?: RecipientReceipt;
+  pushed_id?: string;
 }
 
 export interface ExportGap {
@@ -1058,7 +1059,7 @@ const EXPORT_EVENT_KEYS = new Set([
   "reason",
   "available",
   "activity",
-  "recipient_receipt",
+  "recipient_receipt", "pushed_id",
 ]);
 const EXPORT_GAP_KEYS = new Set(["reason", "unknown_loss"]);
 const NODE_VIEW_KEYS = new Set([
@@ -1160,6 +1161,13 @@ export function decodeExportEvent(v: unknown): ExportEvent {
   if (o.outcome !== undefined) out.outcome = asEnum(o.outcome, OUTCOME, "event.outcome");
   if (o.reason !== undefined) out.reason = asEnum(o.reason, GAP_REASON, "event.reason");
   if (o.activity !== undefined) out.activity = decodeActivity(o.activity);
+  if (o.pushed_id !== undefined) {
+    const pushed = asString(o.pushed_id, "event.pushed_id");
+    if (!out.reply_id || out.reply_id < 0 || !/^[a-zA-Z0-9_-]{1,512}$/.test(pushed)) {
+      throw new DecodeError("event.pushed_id: invalid reply transport identity");
+    }
+    out.pushed_id = pushed;
+  }
   if (o.recipient_receipt !== undefined) out.recipient_receipt = decodeRecipientReceipt(o.recipient_receipt);
   return out;
 }
