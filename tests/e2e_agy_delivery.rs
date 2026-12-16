@@ -1645,10 +1645,8 @@ async fn h2ro_agy_deliver_or_queue_seam_preserves_send_reply_and_retry() {
 
     let fake_agy_bin = tmp.path().join("fake_agy_h2ro.sh");
     let fail_non_auth = tmp.path().join("fail_non_auth_h2ro");
-    write_exe(
-        &fake_agy_bin,
-        &format!(
-            r#"#!/bin/sh
+    let script = format!(
+        r#"#!/bin/sh
 if [ -f "{}" ]; then
     echo "unexpected non-auth failure" >&2
     exit 1
@@ -1656,9 +1654,9 @@ fi
 printf '{{"response":{{"sendMessage":{{"recipientId":"%s","content":"ok"}}}}}}\n' "$6"
 exit 0
 "#,
-            fail_non_auth.display()
-        ),
+        fail_non_auth.display()
     );
+    write_exe(&fake_agy_bin, &script);
 
     let pid_dir = proc_root.join(my_pid.to_string());
     let fd_dir = pid_dir.join("fd");
