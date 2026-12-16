@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -895,6 +896,7 @@ class Run:
     def page(self, hash_="", context=None, color_scheme="light"):
         context = context or self.browser.new_context(viewport=self.viewport, color_scheme=color_scheme)
         page = context.new_page()
+        page.set_default_timeout(15000)
         page.errors = []
         page.on("pageerror", lambda e: page.errors.append(str(e)))
         page.goto(f"{self.origin}/next/{hash_}", wait_until="domcontentloaded")
@@ -5847,18 +5849,43 @@ def serve(assets, roster=REPO / "assets/mc-roster"):
     return fx, server, f"http://127.0.0.1:{server.server_address[1]}"
 
 
+def fatal(reason, code=70):
+    # A dead dispatcher can spin forever in context.close(), even during exception unwinding.
+    os.write(2, f"FATAL mc-next: {reason}\n".encode())
+    os._exit(code)
+
+
+def disconnected(_browser):
+    fatal("browser disconnected")
+
+
 def launch(p, engine, chromium):
     if engine == "webkit":
-        return p.webkit.launch()
-    return p.chromium.launch(executable_path=chromium, args=["--no-sandbox"])
+        browser = p.webkit.launch(timeout=30000)
+    else:
+        browser = p.chromium.launch(executable_path=chromium, args=["--no-sandbox"], timeout=30000)
+    browser.on("disconnected", disconnected)
+    return browser
+
+
+def close_browser(browser, server):
+    browser.remove_listener("disconnected", disconnected)
+    if not browser.is_connected():
+        fatal("browser disconnected")
+    browser.close()
+    server.shutdown()
+    server.server_close()
+    signal.alarm(0)
 
 
 def run_cells(p, args, assets, names, viewport, roster=REPO / "assets/mc-roster"):
+    signal.alarm(90)
     fx, server, origin = serve(assets, roster)
     browser = launch(p, args.engine, args.chromium)
     failed = []
     try:
         for name in names:
+            signal.alarm(90)
             fx.reset()
             fx.attest = name.startswith("flag-")
             try:
@@ -5870,19 +5897,20 @@ def run_cells(p, args, assets, names, viewport, roster=REPO / "assets/mc-roster"
                 if not args.mutants:
                     traceback.print_exc()
     finally:
-        browser.close()
-        server.shutdown()
+        close_browser(browser, server)
     return failed
 
 
 def screenshots(p, args, assets, out: Path):
     out.mkdir(parents=True, exist_ok=True)
+    signal.alarm(90)
     fx, server, origin = serve(assets)
     browser = launch(p, args.engine, args.chromium)
     try:
         viewport = DESKTOP if args.engine == "chromium" else IPAD_PORTRAIT
         label = "desktop-1440x900" if args.engine == "chromium" else "ipad-portrait-webkit-approx-1032x1376"
         for scheme in ("light", "dark"):
+            signal.alarm(90)
             fx.reset()
             fx.extra_history = [{"kind": "exchange", "node": BOX, "event": event(
                 700 + j, NOW - 40 + j, "message_recorded", AUDIT, LEAD, f"m-audit-x{j}", "not_recorded")} for j in range(2)]
@@ -5900,8 +5928,7 @@ def screenshots(p, args, assets, out: Path):
             print(f"screenshot {path}", flush=True)
             context.close()
     finally:
-        browser.close()
-        server.shutdown()
+        close_browser(browser, server)
 
 
 def build_mutant(name, edits, workdir: Path) -> Path:
@@ -5916,11 +5943,11 @@ def build_mutant(name, edits, workdir: Path) -> Path:
         target.write_text(src.replace(find, replace))
     out = workdir / "assets"
     subprocess.run(["node", str(workdir / "web/mc-next/build.mjs"), "--out-dir", str(out)], check=True,
-                   stdout=subprocess.DEVNULL)
+                   stdout=subprocess.DEVNULL, timeout=60)
     if any(fname.startswith("../../mc-roster/") for fname, _, _ in edits):
         # The current client too, built in the copy (its build writes assets/ and src/ under its root).
         (workdir / "src/mission_control").mkdir(parents=True, exist_ok=True)
-        subprocess.run(["node", str(workdir / "web/mc-roster/build.mjs")], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["node", str(workdir / "web/mc-roster/build.mjs")], check=True, stdout=subprocess.DEVNULL, timeout=60)
     return out
 
 
@@ -5940,7 +5967,11 @@ def main():
     args = parser.parse_args()
     if args.engine == "chromium" and not args.chromium:
         parser.error("--chromium is required with --engine chromium")
+    signal.signal(signal.SIGALRM, lambda *_: fatal("cell or cleanup deadline exceeded", 124))
     with sync_playwright() as p:
+        # Playwright has a browser event but no public driver-pipe EOF event.
+        transport = p._impl_obj._connection._transport
+        transport.on_error_future.add_done_callback(lambda _: fatal("Playwright connection closed"))
         if args.mutants:
             survived = []
             for name, cell, fname, find, replace in MUTANTS:
@@ -5966,4 +5997,10 @@ def main():
 
 if __name__ == "__main__":
     os.environ.setdefault("PLAYWRIGHT_SKIP_BROWSER_GC", "1")
-    main()
+    from browser_run import supervise
+
+    if sys.argv[1:2] == ["--supervised"]:
+        del sys.argv[1]
+        main()
+    else:
+        sys.exit(supervise([sys.executable, __file__, "--supervised", *sys.argv[1:]]))

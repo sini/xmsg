@@ -38,22 +38,23 @@
               node web/mc-roster/build.mjs --check | tee "$out/bundle-freshness.log"
               node web/mc-next/build.mjs --check | tee "$out/mc-next-bundle-freshness.log"
               node --experimental-strip-types --test tests/mc_roster_unit.mjs | tee "$out/mc-roster-unit.log"
-              python3 tests/tmjs_web_roster_browser.py \
+              python3 tests/browser_run.py tests/tmjs_web_roster_browser.py \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mission-control-browser.log"
-              python3 tests/mc_conversations_browser.py \
+              python3 tests/browser_run.py tests/mc_conversations_browser.py \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-conversations-browser.log"
-              python3 tests/mc_conversations_browser.py --mutants \
+              python3 tests/browser_run.py tests/mc_conversations_browser.py --mutants \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-conversations-mutants.log"
-              python3 tests/mc_workspace_browser.py \
+              python3 tests/browser_run.py tests/mc_workspace_browser.py \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-workspace-browser.log"
-              python3 tests/tmjs_wr8b_live_acceptance.py \
+              python3 tests/browser_run.py tests/tmjs_wr8b_live_acceptance.py \
                 --xmsg-bin "${package}/bin/xmsg" \
                 --assets-dir assets/mc-roster \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/tmjs-wr8b-live-acceptance.log"
+              python3 tests/mc_next_lifecycle.py "${lib.getExe pkgs.chromium}" | tee "$out/mc-next-lifecycle.log"
               python3 tests/mc_next_browser.py \
                 --chromium "${lib.getExe pkgs.chromium}" | tee "$out/mc-next-browser.log"
               python3 tests/mc_next_browser.py --mutants \
@@ -62,7 +63,7 @@
                 __EGL_VENDOR_LIBRARY_FILENAMES="${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json" \
                 LIBGL_ALWAYS_SOFTWARE=1 \
                 LD_LIBRARY_PATH="${pkgs.mesa}/lib:${pkgs.libglvnd}/lib" \
-                python3 tests/tmjs_wr8b_live_acceptance.py \
+                python3 tests/browser_run.py tests/tmjs_wr8b_live_acceptance.py \
                 --xmsg-bin "${package}/bin/xmsg" \
                 --assets-dir assets/mc-roster \
                 --engine webkit | tee "$out/tmjs-wr8b-webkit-handoff.log"
