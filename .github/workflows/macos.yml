@@ -8,6 +8,14 @@ on:
     paths-ignore: ['docs/**']
   workflow_dispatch:
     inputs:
+      train_sha:
+        description: Immutable candidate SHA from the original trust train
+        type: string
+        required: true
+      tests_only:
+        description: Run only the cancelled macOS tests job
+        type: boolean
+        default: true
       lock_probe:
         description: Run twenty writer-lock fixture iterations
         type: boolean
@@ -52,7 +60,7 @@ concurrency:
 
 jobs:
   package:
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) && !inputs.tests_only }}
     outputs:
       verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
     # Apple Silicon. `-latest` tracks the macOS users run and follows the
@@ -341,7 +349,7 @@ jobs:
   # Native cargo test, outside any nix build: the runner's default TMPDIR (under the
   # /var -> private/var symlink) exposes path bugs the nix build directory hides.
   native-tests:
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) && !inputs.tests_only }}
     runs-on: macos-latest
     timeout-minutes: 90
     env:
