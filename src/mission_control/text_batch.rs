@@ -188,20 +188,41 @@ async fn emit(
     if answers.is_empty() {
         return Ok(());
     }
-    let rows: Vec<_> = answers
+    let rows: Vec<(bool, bool, String, String, Option<i64>, &'static str)> = answers
         .iter()
-        .map(|(item, outcome)| TextAudit {
-            body: item.seq.is_none(),
-            recipient_copy: item.receipt.is_some(),
-            node: &item.node,
-            message_id: &item.message_id,
-            after: item.seq.map(|seq| seq - 1),
-            outcome: outcome
-                .as_ref()
-                .map_or_else(|code| outcome_name(*code), |_| "ok"),
+        .map(|(item, outcome)| {
+            (
+                item.seq.is_none(),
+                item.receipt.is_some(),
+                item.node.clone(),
+                item.message_id.clone(),
+                item.seq.map(|seq| seq - 1),
+                outcome
+                    .as_ref()
+                    .map_or_else(|code| outcome_name(*code), |_| "ok"),
+            )
         })
         .collect();
-    let audited = issuer.authority.audit_text_fetches(record, &rows).is_ok();
+    let audit_record = record.clone();
+    let audited = issuer
+        .run_authority(move |authority| {
+            let borrowed: Vec<_> = rows
+                .iter()
+                .map(
+                    |(body, recipient_copy, node, message_id, after, outcome)| TextAudit {
+                        body: *body,
+                        recipient_copy: *recipient_copy,
+                        node: node.as_str(),
+                        message_id: message_id.as_str(),
+                        after: *after,
+                        outcome,
+                    },
+                )
+                .collect();
+            authority.audit_text_fetches(&audit_record, &borrowed)
+        })
+        .await
+        .is_ok();
     for (item, outcome) in &answers {
         let outcome = match outcome {
             Ok(_) if !audited => Err(Code::Internal),

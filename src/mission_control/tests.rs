@@ -5290,3 +5290,152 @@ async fn websocket_admission_deadline_runs_while_authority_storage_is_locked() {
     );
     tokio_tungstenite::connect_async(upgrade()).await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn post_upgrade_logout_write_does_not_stall_unrelated_requests() {
+    use std::sync::mpsc;
+
+    let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = TempDir::new().unwrap();
+    let (issuer, issued) = transport_with_handshake_timeout(&oidc, &directory, 500).await;
+    let collector = crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+
+    let db = directory.path().join("authority.sqlite");
+    let (held, locked) = mpsc::sync_channel(0);
+    let (release, released) = mpsc::channel();
+    let storage = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        held.send(()).unwrap();
+        let released_in_time = released.recv_timeout(Duration::from_secs(4)).is_ok();
+        conn.execute_batch("ROLLBACK").unwrap();
+        released_in_time
+    });
+    locked.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let client = reqwest::Client::new();
+    let cookie = format!("mc_session={}", issued.handle);
+    let csrf_body = format!("csrf={}", csrf(&issued.handle));
+    let origin = issuer.config.public_origin.clone();
+    let stalled = tokio::spawn({
+        let issuer = issuer.clone();
+        async move {
+            send_to_issuer(
+                &issuer,
+                None,
+                Method::POST,
+                "/logout",
+                vec![
+                    ("cookie", cookie.as_str()),
+                    ("origin", origin.as_str()),
+                    ("sec-fetch-site", "same-origin"),
+                    ("content-type", "application/x-www-form-urlencoded"),
+                ],
+                csrf_body.as_bytes(),
+            )
+            .await
+        }
+    });
+    // Let the logout task enter its synchronous SQLite revoke() write if not offloaded.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // An unrelated in-memory/async request must complete promptly without stalling on the tokio thread.
+    let probe_url = format!("{}/healthz", collector.url);
+    let probe =
+        tokio::time::timeout(Duration::from_millis(500), client.get(probe_url).send()).await;
+    let _ = release.send(());
+    assert!(
+        storage.join().unwrap(),
+        "storage lock was not released before timeout"
+    );
+    assert!(
+        probe.is_ok(),
+        "unrelated request stalled behind locked authority SQLite write: {probe:?}"
+    );
+    let (status, _, _) = stalled.await.unwrap();
+    assert_eq!(status, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn post_upgrade_ws_subscribe_audit_does_not_stall_unrelated_requests() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::mpsc;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = TempDir::new().unwrap();
+    let (issuer, issued) = transport_with_handshake_timeout(&oidc, &directory, 500).await;
+    let collector = crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+    let ws_url = format!(
+        "{}/v1/mission-control/session",
+        collector.url.replacen("http://", "ws://", 1)
+    );
+    let mut ws_req = ws_url.as_str().into_client_request().unwrap();
+    ws_req.headers_mut().insert(
+        header::SEC_WEBSOCKET_PROTOCOL,
+        "xmsg.mission-control.v1".parse().unwrap(),
+    );
+    ws_req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", issued.handle).parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    ws.send(Message::Text(
+        serde_json::json!({
+            "v": 1,
+            "type": "hello",
+            "id": 1,
+            "protocol": 1,
+            "capabilities": ["observe"],
+            "require": ["observe"],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let hello = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(hello.contains("\"type\":\"hello\""), "{hello}");
+
+    let db = directory.path().join("authority.sqlite");
+    let (held, locked) = mpsc::sync_channel(0);
+    let (release, released) = mpsc::channel();
+    let storage = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        held.send(()).unwrap();
+        let released_in_time = released.recv_timeout(Duration::from_secs(4)).is_ok();
+        conn.execute_batch("ROLLBACK").unwrap();
+        released_in_time
+    });
+    locked.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    ws.send(Message::Text(
+        serde_json::json!({
+            "v": 1,
+            "type": "subscribe",
+            "id": 2,
+            "sub": "fleet",
+            "scope": { "kind": "fleet" }
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client = reqwest::Client::new();
+    let probe_url = format!("{}/healthz", collector.url);
+    let probe =
+        tokio::time::timeout(Duration::from_millis(500), client.get(probe_url).send()).await;
+    let _ = release.send(());
+    assert!(
+        storage.join().unwrap(),
+        "storage lock was not released before timeout"
+    );
+    assert!(
+        probe.is_ok(),
+        "unrelated request stalled behind locked WS subscribe audit SQLite write: {probe:?}"
+    );
+}

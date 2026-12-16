@@ -270,25 +270,27 @@ impl Issuer {
 
     pub(super) async fn device_page(&self, headers: &header::HeaderMap) -> WebResponse {
         let (handle, record) = match self.browser(headers).await {
-            Ok(session)
-                if session.1.grants.allows_device()
-                    && self
-                        .authority
-                        .is_reviewer(&session.1)
-                        .is_ok_and(|reviewer| !reviewer) =>
-            {
-                session
-            }
+            Ok(session) if session.1.grants.allows_device() => session,
             Ok(_) => return forbidden(),
             Err(StatusCode::FORBIDDEN) => return forbidden(),
             Err(_) => return redirect("/login"),
         };
-        if self
-            .authority
-            .audit_grant_use(&record, "grant_device_page", None)
-            .is_err()
+        let check_record = record.clone();
+        match self
+            .run_authority(move |authority| {
+                if !authority
+                    .is_reviewer(&check_record)
+                    .is_ok_and(|reviewer| !reviewer)
+                {
+                    return Err(super::authority::AuthorityError::Denied);
+                }
+                authority.audit_grant_use(&check_record, "grant_device_page", None)
+            })
+            .await
         {
-            return unavailable();
+            Ok(()) => {}
+            Err(super::authority::AuthorityError::Denied) => return forbidden(),
+            Err(_) => return unavailable(),
         }
         response(StatusCode::OK, "text/html; charset=utf-8", format!(
             "<!doctype html><title>Connect a device</title><h1>Connect a device</h1>\
@@ -304,28 +306,31 @@ impl Issuer {
             return forbidden();
         }
         let (handle, record) = match self.browser(request.headers()).await {
-            Ok(session)
-                if session.1.grants.allows_device()
-                    && self
-                        .authority
-                        .is_reviewer(&session.1)
-                        .is_ok_and(|reviewer| !reviewer) =>
-            {
-                session
-            }
+            Ok(session) if session.1.grants.allows_device() => session,
             Ok(_) => return forbidden(),
             Err(StatusCode::FORBIDDEN) => return forbidden(),
             Err(_) => return denied(),
         };
+        let reviewer_record = record.clone();
+        if !self
+            .run_authority(move |authority| authority.is_reviewer(&reviewer_record))
+            .await
+            .is_ok_and(|reviewer| !reviewer)
+        {
+            return forbidden();
+        }
         let Some(payload): Option<Approval> = form(request).await else {
             return forbidden();
         };
         if !self.synchronizer(&handle, &payload.csrf) {
             return forbidden();
         }
+        let audit_record = record.clone();
         if self
-            .authority
-            .audit_grant_use(&record, "grant_device_review", None)
+            .run_authority(move |authority| {
+                authority.audit_grant_use(&audit_record, "grant_device_review", None)
+            })
+            .await
             .is_err()
         {
             return unavailable();

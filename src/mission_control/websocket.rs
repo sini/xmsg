@@ -584,14 +584,21 @@ async fn session(
                         Code::Unavailable => "unavailable",
                         _ => "not_found_or_denied",
                     };
-                    let _ = issuer.authority.audit_community_read(
-                        &record,
-                        "harness_transcript",
-                        &node,
-                        &session,
-                        0,
-                        outcome,
-                    );
+                    let audit_record = record.clone();
+                    let audit_node = node.clone();
+                    let audit_session = session.clone();
+                    let _ = issuer
+                        .run_authority(move |authority| {
+                            authority.audit_community_read(
+                                &audit_record,
+                                "harness_transcript",
+                                &audit_node,
+                                &audit_session,
+                                0,
+                                outcome,
+                            )
+                        })
+                        .await;
                 }
                 if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
             }
@@ -769,14 +776,21 @@ async fn session(
                                             Code::Forbidden => "forbidden",
                                             _ => "not_found_or_denied",
                                         };
-                                        let _ = issuer.authority.audit_community_read(
-                                            &record,
-                                            "harness_transcript",
-                                            &node,
-                                            &session,
-                                            0,
-                                            outcome,
-                                        );
+                                        let audit_record = record.clone();
+                                        let audit_node = node.clone();
+                                        let audit_session = session.clone();
+                                        let _ = issuer
+                                            .run_authority(move |authority| {
+                                                authority.audit_community_read(
+                                                    &audit_record,
+                                                    "harness_transcript",
+                                                    &audit_node,
+                                                    &audit_session,
+                                                    0,
+                                                    outcome,
+                                                )
+                                            })
+                                            .await;
                                     }
                                     if send_error(&mut socket, Some(id), code, false).await.is_err() { break; }
                                     continue;
@@ -824,9 +838,21 @@ async fn session(
                                     Err(WriteFailure::ScopeBeforeHandoff) => Code::NotFoundOrDenied,
                                     Err(WriteFailure::Ended) => break,
                                 };
-                                let _ = issuer.authority.audit_community_read(
-                                    &record, "message_body", &node, &message_id, 0, "not_found_or_denied",
-                                );
+                                let audit_record = record.clone();
+                                let audit_node = node.clone();
+                                let audit_msg = message_id.clone();
+                                let _ = issuer
+                                    .run_authority(move |authority| {
+                                        authority.audit_community_read(
+                                            &audit_record,
+                                            "message_body",
+                                            &audit_node,
+                                            &audit_msg,
+                                            0,
+                                            "not_found_or_denied",
+                                        )
+                                    })
+                                    .await;
                                 if send_error(&mut socket, Some(id), refused, false).await.is_err() { break; }
                             }
                             Ok(request @ (ClientMessage::Transcript { .. } | ClientMessage::MessageBody { .. })) => {
@@ -842,20 +868,41 @@ async fn session(
                                     }
                                     _ => continue,
                                 };
-                                let audit = |bytes: usize, outcome: &str| {
-                                    if body_fetch {
-                                        issuer.authority.audit_message_body_fetch(&record, &node, &message_id, outcome)
-                                    } else if community {
-                                        issuer.authority.audit_community_read(
-                                            &record,
-                                            "transcript",
-                                            &node,
-                                            &message_id,
-                                            bytes,
-                                            outcome,
-                                        )
-                                    } else {
-                                        issuer.authority.audit_transcript_fetch(&record, &node, &message_id, after, outcome)
+                                let audit = |bytes: usize, outcome: &'static str| {
+                                    let issuer = issuer.clone();
+                                    let audit_record = record.clone();
+                                    let audit_node = node.clone();
+                                    let audit_msg = message_id.clone();
+                                    async move {
+                                        issuer
+                                            .run_authority(move |authority| {
+                                                if body_fetch {
+                                                    authority.audit_message_body_fetch(
+                                                        &audit_record,
+                                                        &audit_node,
+                                                        &audit_msg,
+                                                        outcome,
+                                                    )
+                                                } else if community {
+                                                    authority.audit_community_read(
+                                                        &audit_record,
+                                                        "transcript",
+                                                        &audit_node,
+                                                        &audit_msg,
+                                                        bytes,
+                                                        outcome,
+                                                    )
+                                                } else {
+                                                    authority.audit_transcript_fetch(
+                                                        &audit_record,
+                                                        &audit_node,
+                                                        &audit_msg,
+                                                        after,
+                                                        outcome,
+                                                    )
+                                                }
+                                            })
+                                            .await
                                     }
                                 };
                                 let allowed = if body_fetch {
@@ -870,7 +917,7 @@ async fn session(
                                         && record.grants.allows_transcript_node(&node)
                                 };
                                 if !allowed {
-                                    let _ = audit(0, "forbidden");
+                                    let _ = audit(0, "forbidden").await;
                                     if send_error(&mut socket, Some(id), Code::Forbidden, false).await.is_err() {
                                         break;
                                     }
@@ -885,7 +932,7 @@ async fn session(
                                         .map(|_| ())
                                 };
                                 if budget_ok.is_err() {
-                                    let _ = audit(0, "rate_limited");
+                                    let _ = audit(0, "rate_limited").await;
                                     if send_error(&mut socket, Some(id), Code::RateLimited, false).await.is_err() {
                                         break;
                                     }
@@ -898,7 +945,7 @@ async fn session(
                                     continue;
                                 };
                                 if masked.contains(&node) {
-                                    let _ = audit(0, "not_found_or_denied");
+                                    let _ = audit(0, "not_found_or_denied").await;
                                     if send_error(&mut socket, Some(id), Code::NotFoundOrDenied, false).await.is_err() {
                                         break;
                                     }
@@ -931,7 +978,13 @@ async fn session(
                                         s.node == node
                                             && s.endpoints.iter().any(|e| e.verdict.is_public())
                                     });
-                                    let still_entitled = issuer.authority.community_record_entitled(&record)
+                                    let check_record = record.clone();
+                                    let still_entitled = issuer
+                                        .run_authority(move |authority| {
+                                            Ok(authority.community_record_entitled(&check_record))
+                                        })
+                                        .await
+                                        .unwrap_or(false)
                                         && issuer
                                             .authority
                                             .community_capabilities(&record)
@@ -978,7 +1031,7 @@ async fn session(
                                                 )
                                                 .is_err()
                                             {
-                                                let _ = audit(0, "rate_limited");
+                                                let _ = audit(0, "rate_limited").await;
                                                 if send_error(
                                                     &mut socket,
                                                     Some(id),
@@ -996,7 +1049,7 @@ async fn session(
                                         } else {
                                             0
                                         };
-                                        if audit(wire_bytes, "ok").is_err() {
+                                        if audit(wire_bytes, "ok").await.is_err() {
                                             if send_error(&mut socket, Some(id), Code::Internal, false)
                                                 .await
                                                 .is_err()
@@ -1028,7 +1081,7 @@ async fn session(
                                             Code::CaptureDisabled => "capture_disabled",
                                             _ => "unavailable",
                                         };
-                                        let _ = audit(0, outcome);
+                                        let _ = audit(0, outcome).await;
                                         let code = if code == Code::CaptureDisabled && !body_capture_reasons {
                                             Code::NotFoundOrDenied
                                         } else {
@@ -1599,7 +1652,12 @@ async fn send_public_message_body(
                 .community_capabilities(current)
                 .contains(&PublicMessages)
     };
-    if !issuer.authority.community_record_entitled(record)
+    let check_record = record.clone();
+    let record_entitled = issuer
+        .run_authority(move |authority| Ok(authority.community_record_entitled(&check_record)))
+        .await
+        .unwrap_or(false);
+    if !record_entitled
         || !entitled(record)
         || issuer
             .authority
@@ -2141,17 +2199,19 @@ async fn begin_subscription(
         }
         return Ok(None);
     };
-    if projection.viewer {
-        issuer
-            .authority
-            .audit_viewer_subscription(record, &scope)
-            .map_err(|_| ())?;
-    } else {
-        issuer
-            .authority
-            .audit_grant_use(record, "grant_subscribe", Some(&scope))
-            .map_err(|_| ())?;
-    }
+    let audit_record = record.clone();
+    let audit_scope = scope.clone();
+    let is_viewer = projection.viewer;
+    issuer
+        .run_authority(move |authority| {
+            if is_viewer {
+                authority.audit_viewer_subscription(&audit_record, &audit_scope)
+            } else {
+                authority.audit_grant_use(&audit_record, "grant_subscribe", Some(&audit_scope))
+            }
+        })
+        .await
+        .map_err(|_| ())?;
     let partition = partition(&scope, record).map_err(|_| ())?;
     let resume = cursor
         .as_deref()

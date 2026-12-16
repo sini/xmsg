@@ -338,9 +338,13 @@ async fn open(
         Duration::from_secs(issuer.config.session_limits.lease_max_secs),
     )
     .await?;
+    let audit_record = record.clone();
+    let audit_scope = scope.clone();
     issuer
-        .authority
-        .audit_grant_use(&record, "grant_stream", Some(&scope))?;
+        .run_authority(move |authority| {
+            authority.audit_grant_use(&audit_record, "grant_stream", Some(&audit_scope))
+        })
+        .await?;
     let partition = partition(&scope, &record)?;
     let resume = supplied
         .as_deref()

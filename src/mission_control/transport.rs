@@ -248,9 +248,13 @@ async fn snapshot_response(
     if let Some(view) = &mut snapshot.executor {
         project_executor_view(issuer, &record, view);
     }
+    let audit_record = record.clone();
+    let audit_scope = scope.clone();
     issuer
-        .authority
-        .audit_grant_use(&record, "grant_snapshot", Some(&scope))?;
+        .run_authority(move |authority| {
+            authority.audit_grant_use(&audit_record, "grant_snapshot", Some(&audit_scope))
+        })
+        .await?;
     let key = partition(&scope, &record)?;
     let cursor = hub
         .cursor(snapshot.watermark, &key)

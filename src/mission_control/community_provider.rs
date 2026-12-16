@@ -590,7 +590,12 @@ impl Issuer {
             github.begin(&entry.config).map(Pending::Github)
         } else {
             let Some(provider) = entry.provider().await else {
-                let _ = self.authority.community_provider_unavailable(id);
+                let authority = self.authority.clone();
+                let provider_id = id.to_owned();
+                let _ = tokio::task::spawn_blocking(move || {
+                    authority.community_provider_unavailable(&provider_id)
+                })
+                .await;
                 return unavailable();
             };
             let claim = entry
