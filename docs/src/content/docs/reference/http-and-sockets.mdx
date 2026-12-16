@@ -62,6 +62,30 @@ curl -s --unix-socket "$sock" "http://localhost/v1/messages/<message_id>/replies
 | `POST /v1/harnesses/{name}/revoke` | Local `http.sock` non-plugin owner only (<Status id="xmsg.harness-descriptors" />): immediately revokes a declared harness and closes live connections. |
 | `GET /v1/messages/{id}` | Returns the stored message record and its replies. |
 
+### Direct federation receipts
+
+<Status id="xmsg.direct-mail-receipt" />
+
+For direct `POST /fed/v2/messages`, a destination commits the accepted message and
+receipt together before invoking a provider. The HTTP response carries the stable
+`x-xmsg-commit-id` header. A 202 response acknowledges acceptance. Check the JSON
+`outcome` separately for delivery.
+
+After a timeout, retry the same request with the same ID. For example, if the
+response to message `m-42` disappears, retry `m-42` with its original target,
+principal, text, thread and absolute deadline. Only the transport creation time
+may change. A changed intent conflicts (409). A retry can still succeed after a
+pre-acceptance rejection, such as a target that was temporarily absent.
+
+Once committed, a same-ID retry returns the original acceptance and the latest
+delivery observation. It no longer re-attempts delivery, even for `delivery_failed`.
+A new ID is a deliberate resend. An ambiguous handoff is `delivery_unknown`.
+If the delivery record has expired, `delivery_gap` preserves the commit ID.
+A legacy acceptance without a verifiable intent binding returns `acceptance_gap`
+(409). Neither gap is permission to resend automatically. Destination queues
+continue recovery on the original record. Acceptance cannot prove a provider
+acted exactly once or that a recipient read the message.
+
 ### Local daemon build metadata
 
 <Status id="xmsg.doctor" />

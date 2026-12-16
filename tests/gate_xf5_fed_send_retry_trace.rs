@@ -604,3 +604,7 @@ async fn c2_request_phase_timeout_never_retries_and_records_failed_outbound_and_
         "expected structured federated send failure log line, got: {logs}"
     );
 }
+
+#[cfg(feature = "mail-grpc")]
+#[path = "mail/direct.rs"]
+mod direct;

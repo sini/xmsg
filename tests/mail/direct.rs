@@ -1,0 +1,334 @@
+use super::*;
+use http_body_util::BodyExt;
+use hyper_util::rt::TokioIo;
+use tonic::transport::{Channel, Endpoint};
+use tower::ServiceExt;
+use xmsg::fed::messaging::{
+    serve,
+    wire::{
+        messaging_client::MessagingClient, submit_request::Principal, Acceptance, Delivery,
+        SubmitRequest,
+    },
+};
+use xmsg::fed::{make_tls_connector, FedEnvelope, FedTarget, WIRE_VERSION};
+
+const TARGET: &str = "22222222-2222-4222-8222-222222222222";
+type Credentials = (Vec<u8>, Vec<u8>, String);
+
+fn config(pin: &str) -> PeerConfig {
+    PeerConfig {
+        name: "node-a".into(),
+        address: "127.0.0.1:1".into(),
+        pin: Some(pin.into()),
+        ca: None,
+        identities: None,
+        allow: vec!["send".into()],
+        from: None,
+        leaf: false,
+        principals: vec![],
+        targets: None,
+        dial: None,
+        observe_labels: false,
+        observe_transcript: false,
+        observe_public: false,
+        observe_public_overrides: false,
+    }
+}
+
+async fn setup() -> (TestNode, SocketAddr, Credentials) {
+    let creds = generate_self_signed_ed25519("node-a").unwrap();
+    let node = create_test_node("peer-b", TARGET, "worker-b", vec![config(&creds.2)], None).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, node.state.fed_state.clone().unwrap()));
+    (node, addr, creds)
+}
+
+async fn channel(
+    addr: SocketAddr,
+    creds: &Credentials,
+    pin: &str,
+) -> Result<Channel, tonic::transport::Error> {
+    let connector = make_tls_connector(&creds.0, &creds.1, pin).unwrap();
+    let mut config = (**connector.config()).clone();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
+    Endpoint::from_static("http://peer-b")
+        .timeout(Duration::from_secs(5))
+        .connect_with_connector(tower::service_fn(move |_| {
+            let tls = tls.clone();
+            async move {
+                let tcp = TcpStream::connect(addr).await?;
+                tls.connect("peer-b".try_into().unwrap(), tcp)
+                    .await
+                    .map(TokioIo::new)
+            }
+        }))
+        .await
+}
+
+fn request(creds: &Credentials, id: &str) -> SubmitRequest {
+    SubmitRequest {
+        asserted_origin: xmsg::node::node_name_from_pin(&creds.2).unwrap(),
+        intent_id: id.into(),
+        body: b"sample".to_vec(),
+        target: TARGET.into(),
+        thread_id: id.into(),
+        principal: Some(Principal::InstanceId("sender".into())),
+        created_at: storage::now_epoch_secs(),
+        ..Default::default()
+    }
+}
+
+async fn http(node: &TestNode, creds: &Credentials, msg: &SubmitRequest) -> String {
+    let connector = make_tls_connector(&creds.0, &creds.1, &node.pin).unwrap();
+    let tcp = TcpStream::connect(node.fed_addr).await.unwrap();
+    let stream = connector
+        .connect("peer-b".try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let envelope = FedEnvelope {
+        v: WIRE_VERSION,
+        id: msg.intent_id.clone(),
+        origin: storage::Origin::instance("sender", "node-a", None),
+        to: FedTarget {
+            r#ref: msg.target.clone(),
+            expires_at: None,
+        },
+        body: String::from_utf8(msg.body.clone()).unwrap(),
+        thread_id: msg.thread_id.clone(),
+        created_at: msg.created_at,
+        forwarded: None,
+        attachments: vec![],
+    };
+    let req = hyper::Request::post("/fed/v2/messages")
+        .header("host", "peer-b")
+        .header("content-type", "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from(
+            serde_json::to_vec(&envelope).unwrap(),
+        )))
+        .unwrap();
+    let response = sender.send_request(req).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let body = body.collect().await.unwrap().to_bytes();
+    assert_eq!(parts.status, 202, "{body:?}");
+    parts.headers["x-xmsg-commit-id"].to_str().unwrap().into()
+}
+
+fn counts(node: &TestNode) -> (usize, usize) {
+    let db = node.db.lock().unwrap();
+    db.query_row(
+        "SELECT (SELECT count(*) FROM messages),(SELECT count(*) FROM mail_acceptance)",
+        [],
+        |r| Ok((r.get::<_, i64>(0)? as usize, r.get::<_, i64>(1)? as usize)),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn cross_carrier_one_commit() {
+    let (node, addr, creds) = setup().await;
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let mut msg = request(&creds, "mixed");
+    let commit = http(&node, &creds, &msg).await;
+    msg.created_at += 1;
+    let result = client.submit(msg.clone()).await.unwrap().into_inner();
+    assert_eq!(result.origin, msg.asserted_origin);
+    assert_eq!(result.intent_id, "mixed");
+    assert_eq!(result.commit_id, commit);
+    assert_eq!(result.acceptance(), Acceptance::Committed);
+    assert_eq!(result.delivery(), Delivery::Delivered);
+    assert_eq!(counts(&node), (1, 1));
+    msg.body = b"change".to_vec();
+    assert_eq!(
+        client.submit(msg).await.unwrap_err().code(),
+        tonic::Code::AlreadyExists
+    );
+    let reverse = request(&creds, "reverse");
+    let result = client.submit(reverse.clone()).await.unwrap().into_inner();
+    assert_eq!(http(&node, &creds, &reverse).await, result.commit_id);
+    assert_eq!(counts(&node), (2, 2));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while node.inbox_rx.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(node.inbox_rx.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn lost_receipt_recovers_on_fresh_connection() {
+    let (node, addr, creds) = setup().await;
+    let transport = channel(addr, &creds, &node.pin).await.unwrap();
+    let discard = tower::service_fn(move |req| {
+        let channel = transport.clone();
+        async move {
+            let response = channel.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), 200);
+            Err::<hyper::Response<tonic::body::Body>, _>(io::Error::other("lost response"))
+        }
+    });
+    let msg = request(&creds, "lost");
+    assert!(MessagingClient::new(discard)
+        .submit(msg.clone())
+        .await
+        .is_err());
+    let committed: String = node
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT commit_id FROM mail_acceptance", [], |r| r.get(0))
+        .unwrap();
+    let mut fresh = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let recovered = fresh.submit(msg).await.unwrap().into_inner();
+    assert_eq!(recovered.commit_id, committed);
+    assert_eq!(counts(&node), (1, 1));
+}
+
+#[tokio::test]
+async fn peer_must_still_be_enrolled() {
+    let (node, addr, creds) = setup().await;
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let mut foreign = request(&creds, "foreign");
+    foreign.asserted_origin = "node-c".into();
+    assert_eq!(
+        client.submit(foreign).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    let outsider = generate_self_signed_ed25519("node-c").unwrap();
+    if let Ok(ch) = channel(addr, &outsider, &node.pin).await {
+        assert!(MessagingClient::new(ch)
+            .submit(request(&creds, "stranger"))
+            .await
+            .is_err());
+    }
+    node.state
+        .fed_state
+        .as_ref()
+        .unwrap()
+        .fixture_replace_initial_peers(Arc::new(PeersMap::default()));
+    assert_eq!(
+        client
+            .submit(request(&creds, "removed"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(counts(&node), (0, 0));
+}
+
+#[tokio::test]
+async fn commit_is_atomic_and_survives_reopen() {
+    let (node, addr, creds) = setup().await;
+    let file = node._tmp_dir.path().join("destination.sqlite");
+    let reopen = || {
+        let db = rusqlite::Connection::open(&file).unwrap();
+        storage::init_db(&db).unwrap();
+        *node.db.lock().unwrap() = db;
+    };
+    reopen();
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let msg = request(&creds, "atomic");
+    node.db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_commit BEFORE INSERT ON mail_acceptance
+         BEGIN SELECT RAISE(ABORT,'receipt insertion disabled'); END;",
+        )
+        .unwrap();
+    let uncertain = client.submit(msg.clone()).await.unwrap().into_inner();
+    assert_eq!(uncertain.acceptance(), Acceptance::Unknown);
+    assert!(uncertain.commit_id.is_empty());
+    assert_eq!(counts(&node), (0, 0));
+    assert!(node.inbox_rx.lock().unwrap().is_empty());
+    reopen();
+    let original = client.submit(msg.clone()).await.unwrap().into_inner();
+    assert_eq!(original.delivery(), Delivery::Delivered);
+    reopen();
+    assert_eq!(
+        client.submit(msg.clone()).await.unwrap().into_inner(),
+        original
+    );
+    assert_eq!(counts(&node), (1, 1));
+    for (outcome, expected) in [
+        ("accepted", Delivery::Unknown),
+        ("delivery_unknown", Delivery::Unknown),
+        ("queued", Delivery::Queued),
+        ("delivery_failed", Delivery::Failed),
+    ] {
+        storage::update_message_outcome(&node.db.lock().unwrap(), "atomic", outcome).unwrap();
+        let receipt = client.submit(msg.clone()).await.unwrap().into_inner();
+        assert_eq!(receipt.commit_id, original.commit_id);
+        assert_eq!(receipt.delivery(), expected);
+        assert_eq!(
+            storage::get_message(&node.db.lock().unwrap(), "atomic")
+                .unwrap()
+                .unwrap()
+                .outcome,
+            outcome
+        );
+    }
+    storage::delete_message(&node.db.lock().unwrap(), "atomic").unwrap();
+    let gap = client.submit(msg).await.unwrap().into_inner();
+    assert_eq!(gap.commit_id, original.commit_id);
+    assert_eq!(gap.delivery(), Delivery::Gap);
+    assert_eq!(counts(&node), (0, 1));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while node.inbox_rx.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_carriers_and_policy_change() {
+    let (node, addr, creds) = setup().await;
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let msg = request(&creds, "race");
+    let (id, reply) = tokio::join!(http(&node, &creds, &msg), client.submit(msg.clone()));
+    assert_eq!(reply.unwrap().into_inner().commit_id, id);
+    assert_eq!(counts(&node), (1, 1));
+    let mut policy = config(&creds.2);
+    policy.targets = Some(vec!["other".into()]);
+    node.state
+        .fed_state
+        .as_ref()
+        .unwrap()
+        .fixture_replace_initial_peers(Arc::new(PeersMap::new(HashMap::from([(
+            "node-a".into(),
+            policy,
+        )]))));
+    assert_eq!(
+        client.submit(msg).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(counts(&node), (1, 1));
+}
+
+#[tokio::test]
+async fn no_replay_when_legacy_acceptance_cannot_prove_intent() {
+    let (node, addr, creds) = setup().await;
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let msg = request(&creds, "old");
+    http(&node, &creds, &msg).await;
+    node.db
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM mail_acceptance", [])
+        .unwrap();
+    let gap = client.submit(msg).await.unwrap().into_inner();
+    assert_eq!(gap.acceptance(), Acceptance::Gap);
+    assert!(gap.commit_id.is_empty());
+    assert_eq!(counts(&node), (1, 0));
+}
