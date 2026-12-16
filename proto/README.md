@@ -184,8 +184,9 @@ The Rust service is a test binary and adds no listener to the daemon.
 ## Direct Messaging.Submit
 
 [Messaging v1](xmsg/messaging/v1/messaging.proto) is a staged library adapter.
-Build with `--features mail-grpc` and protoc available. No production configuration
-starts it. Run `cargo test --locked --features mail-grpc --test gate_xf5_fed_send_retry_trace`
+Build with `--features mail-grpc` and protoc available for the library.
+The separate `mc-contracts` feature adds an opt-in daemon listener and the
+Mission Control adapter. Both are disabled by default. Run `cargo test --locked --features mail-grpc --test gate_xf5_fed_send_retry_trace`
 for the real HTTP and tonic listeners on disposable loopback peers.
 
 1. The authenticated peer's canonical node must match asserted_origin. A local
@@ -325,8 +326,8 @@ record rather than deriving mail keys from a hop credential.
 
 The staged Messaging service authenticates a node through federation. A workload occupies the
 principal field. An OIDC user is the issuer and subject inside the workload's
-attestation, never an instance principal. For an owner send the approved
-Mission Control workload binds the message ID, SHA-256 body digest, validity
+attestation, never an instance principal. For an owner send the configured
+attesting workload binds the message ID, SHA-256 body digest, validity
 interval and exact target. The target is the canonical node, qualified endpoint,
 state epoch and incarnation. A stale binding must never follow a successor.
 
@@ -335,8 +336,8 @@ original origin, principal, user and target. Only COMMITTED carries a destinatio
 commit ID. An accepted job may be pending, queued, delivered, failed, unresolved
 or missing delivery evidence. REFUSED is an explicit rejection. UNKNOWN and
 GAP do not establish failure or authorize a new delivery. Display names are
-presentation fields. Only the configured Mission Control leaf may assert
-an approved issuer/subject pair on its mission-control service principal.
+presentation fields. Only the configured leaf may assert an approved issuer/subject pair on its
+configured service principal. The default binding is `mission-control`.
 This uses the same trust relationship as the owner-attested v1 route.
 No free-form label or instance ID proves a human identity. Both typed fields
 must be present together. The target uses the source's exact activity binding.
@@ -347,7 +348,9 @@ the original issuer/subject pair and target. No message body or new Submit is
 needed. The destination binds a digest of the receipt holder in the acceptance
 transaction. It rechecks the current peer and Send policy before returning the
 commit ID. Reads after target replacement describe the old intent only. A
-missing historical binding yields GAP. A verified holder may still see the
+missing historical binding and a different authorized holder's record both
+yield GAP. A revoked target grant yields REFUSED before record resolution.
+A target-scoped owner lookup must name the exact original target. A verified holder may still see the
 commit ID with DELIVERY_GAP after message expiry. A refused read never returns
 a commit ID. No second acceptance or provider invocation occurs on Lookup.
 

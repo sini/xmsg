@@ -1697,6 +1697,8 @@ async fn ca_relay_source_yields_leaf_descriptor() {
 #[tokio::test]
 async fn gate431_reply_text_exempt_from_poll_gate() {
     let client = Client {
+        #[cfg(feature = "mc-contracts")]
+        origin: None,
         projection_clock: None,
         observe_poll_interval: Duration::from_secs(2),
         snapshot_interval: Duration::from_secs(30),

@@ -29,6 +29,8 @@ use tokio_stream::{
 use tonic::{transport::Server, Request, Response, Status};
 
 mod descriptor;
+#[cfg(feature = "mc-contracts")]
+pub(super) mod edge;
 mod socket;
 mod history {
     tonic::include_proto!("xmsg.history.v1");
@@ -44,11 +46,12 @@ struct Reads {
     issuer: Arc<Issuer>,
     hub: Arc<ReadHub>,
     store: Arc<Store>,
+    session: Option<(Record, Arc<super::authority::Live>)>,
 }
 
 struct Access {
-    _slot: Slot,
-    writer: SessionWriter,
+    _slot: Option<Slot>,
+    live: Arc<super::authority::Live>,
     record: Record,
     masks: HashSet<String>,
     scope: Scope,
@@ -94,8 +97,7 @@ impl Access {
     }
 
     fn release<T>(&self, value: T) -> Result<T, Status> {
-        self.writer
-            .live
+        self.live
             .authorize_payload_by_state(
                 [self.node.as_str()],
                 |s| s.same_read_masks(&self.masks),
@@ -114,13 +116,17 @@ impl Reads {
         history: bool,
         mode: Mode,
     ) -> Result<Arc<Access>, Status> {
-        let headers = req.metadata().clone().into_headers();
-        if !headers.contains_key(hyper::header::AUTHORIZATION) {
-            return Err(Status::unauthenticated("bearer required"));
-        }
-        let record = admission::authenticate(&self.issuer, Route::Upgrade, &headers)
-            .await
-            .map_err(refusal)?;
+        let record = if let Some((record, _)) = &self.session {
+            record.clone()
+        } else {
+            let headers = req.metadata().clone().into_headers();
+            if !headers.contains_key(hyper::header::AUTHORIZATION) {
+                return Err(Status::unauthenticated("bearer required"));
+            }
+            admission::authenticate(&self.issuer, Route::Upgrade, &headers)
+                .await
+                .map_err(refusal)?
+        };
         if !super::authority::valid_node(node)
             || (history && record.grants.is_coarse_projection(record.class))
         {
@@ -140,25 +146,30 @@ impl Reads {
             }
         };
         let limits = &self.issuer.config.session_limits;
-        let slot = self
-            .hub
-            .budgets
-            .take(&record, mode, limits)
+        let (slot, live) = if let Some((_, live)) = &self.session {
+            (None, live.clone())
+        } else {
+            let slot = self
+                .hub
+                .budgets
+                .take(&record, mode, limits)
+                .map_err(refusal)?;
+            let abort = req
+                .extensions()
+                .get::<Arc<std::net::TcpStream>>()
+                .ok_or_else(unavailable)?
+                .try_clone()
+                .map_err(|_| unavailable())?;
+            let writer = SessionWriter::register(
+                &self.issuer,
+                &record,
+                abort,
+                Duration::from_secs(limits.lease_max_secs),
+            )
+            .await
             .map_err(refusal)?;
-        let abort = req
-            .extensions()
-            .get::<Arc<std::net::TcpStream>>()
-            .ok_or_else(unavailable)?
-            .try_clone()
-            .map_err(|_| unavailable())?;
-        let writer = SessionWriter::register(
-            &self.issuer,
-            &record,
-            abort,
-            Duration::from_secs(limits.lease_max_secs),
-        )
-        .await
-        .map_err(refusal)?;
+            (Some(slot), writer.live)
+        };
         let masks = self
             .issuer
             .authority
@@ -182,7 +193,7 @@ impl Reads {
         .into();
         let a = Arc::new(Access {
             _slot: slot,
-            writer,
+            live,
             record,
             masks,
             node: node.into(),
@@ -371,7 +382,7 @@ impl Reads {
                 }
                 tokio::select! {
                     _ = tx.closed() => return,
-                    _ = a.writer.live.change() => {
+                    _ = a.live.change() => {
                         let _ = tx.send(Err(denied())).await;
                         return;
                     },
@@ -642,7 +653,12 @@ pub(crate) async fn serve(
     store: Arc<Store>,
 ) -> Result<(), tonic::transport::Error> {
     let incoming = TcpListenerStream::new(listener).map(|s| s.and_then(socket::Socket::new));
-    let service = Reads { issuer, hub, store };
+    let service = Reads {
+        issuer,
+        hub,
+        store,
+        session: None,
+    };
     Server::builder()
         .add_service(history::history_server::HistoryServer::new(service.clone()))
         .add_service(directory::directory_server::DirectoryServer::new(service))
