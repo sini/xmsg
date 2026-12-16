@@ -14,8 +14,9 @@ pub mod wire {
 }
 
 use wire::{
-    execution_result::Result as Output, ExecutionRef, ExecutionResult, ExecutionState,
-    ExecutionStatus, ReadFailure, SessionRef,
+    command_result::Result as ControlOutput, execution_result::Result as Output, Approval, Command,
+    CommandFailure, CommandResult, ExecutionRef, ExecutionResult, ExecutionState, ExecutionStatus,
+    OperationKey, ReadFailure, SessionRef,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -33,9 +34,27 @@ struct Observation {
 
 type Observed = Result<Option<Result<Observation, ReadFailure>>, Unavailable>;
 
-trait Provider {
+trait Provider: Sync {
     fn read(&self, context: &crate::http::AppState, session_id: &str) -> Observed;
+
+    fn prepare(&self, _context: &crate::http::AppState, _command: &Command) -> CommandResult {
+        control_failure(CommandFailure::Unsupported)
+    }
+
+    fn commit(&self, _context: &crate::http::AppState, _approval: &Approval) -> CommandResult {
+        control_failure(CommandFailure::Unsupported)
+    }
+
+    fn lookup_control(
+        &self,
+        _context: &crate::http::AppState,
+        _key: &OperationKey,
+    ) -> CommandResult {
+        control_failure(CommandFailure::Unsupported)
+    }
 }
+
+const PROVIDERS: &[&dyn Provider] = &[&Codex, &DeclaredPoll, &Agy, &Claude];
 
 pub struct Sessions<'a> {
     local: &'a crate::http::AppState,
@@ -60,27 +79,95 @@ impl<'a> Sessions<'a> {
         self.read(session, Some(exact))
     }
 
+    pub fn prepare(&self, command: &Command) -> Result<CommandResult, Unavailable> {
+        let Some(target) = command_execution(command) else {
+            return Ok(control_failure(CommandFailure::Invalid));
+        };
+        let Some(session) = target.session.as_ref() else {
+            return Ok(control_failure(CommandFailure::Denied));
+        };
+        if target.generation == 0 || target.turn_id.as_ref().is_some_and(String::is_empty) {
+            return Ok(control_failure(CommandFailure::Denied));
+        }
+        match self.resolve_provider(session)? {
+            Ok((provider, _)) => Ok(provider.prepare(self.local, command)),
+            Err(ReadFailure::NotFound) => Ok(control_failure(CommandFailure::NotFound)),
+            Err(ReadFailure::Stale) => Ok(control_failure(CommandFailure::Stale)),
+            Err(ReadFailure::Unsupported) => Ok(control_failure(CommandFailure::Unsupported)),
+            Err(ReadFailure::Denied | ReadFailure::Unspecified) => {
+                Ok(control_failure(CommandFailure::Denied))
+            }
+        }
+    }
+
+    pub fn commit(&self, approval: &Approval) -> Result<CommandResult, Unavailable> {
+        let Some(command) = approval.command.as_ref() else {
+            return Ok(control_failure(CommandFailure::Invalid));
+        };
+        let Some(target) = command_execution(command) else {
+            return Ok(control_failure(CommandFailure::Invalid));
+        };
+        let Some(session) = target.session.as_ref() else {
+            return Ok(control_failure(CommandFailure::Denied));
+        };
+        match self.resolve_provider(session)? {
+            Ok((provider, _)) => Ok(provider.commit(self.local, approval)),
+            Err(ReadFailure::NotFound) => Ok(control_failure(CommandFailure::NotFound)),
+            Err(ReadFailure::Stale) => Ok(control_failure(CommandFailure::Stale)),
+            Err(ReadFailure::Unsupported) => Ok(control_failure(CommandFailure::Unsupported)),
+            Err(ReadFailure::Denied | ReadFailure::Unspecified) => {
+                Ok(control_failure(CommandFailure::Denied))
+            }
+        }
+    }
+
+    pub fn lookup_control(&self, key: &OperationKey) -> Result<CommandResult, Unavailable> {
+        for provider in PROVIDERS {
+            let res = provider.lookup_control(self.local, key);
+            if !matches!(res.result, Some(ControlOutput::Failure(code)) if code == i32::from(CommandFailure::Unsupported))
+            {
+                return Ok(res);
+            }
+        }
+        Ok(control_failure(CommandFailure::Unsupported))
+    }
+
+    fn resolve_provider(
+        &self,
+        session: &SessionRef,
+    ) -> Result<Result<(&'static dyn Provider, Observation), ReadFailure>, Unavailable> {
+        if session.node != self.local.node_name
+            || session.session_id.len() > 128
+            || session.session_id.trim().is_empty()
+        {
+            return Ok(Err(ReadFailure::Denied));
+        }
+
+        let mut matched: Option<(&'static dyn Provider, Result<Observation, ReadFailure>)> = None;
+        for &provider in PROVIDERS {
+            if let Some(observed) = provider.read(self.local, &session.session_id)? {
+                if matched.is_some() {
+                    return Ok(Err(ReadFailure::Denied));
+                }
+                matched = Some((provider, observed));
+            }
+        }
+        let Some((provider, observed)) = matched else {
+            return Ok(Err(ReadFailure::NotFound));
+        };
+        match observed {
+            Ok(obs) => Ok(Ok((provider, obs))),
+            Err(reason) => Ok(Err(reason)),
+        }
+    }
+
     fn read(
         &self,
         session: &SessionRef,
         exact: Option<&ExecutionRef>,
     ) -> Result<ExecutionResult, Unavailable> {
-        if session.node != self.local.node_name
-            || session.session_id.len() > 128
-            || session.session_id.trim().is_empty()
-        {
-            return Ok(failure(ReadFailure::Denied));
-        }
-
-        let codex = Codex.read(self.local, &session.session_id)?;
-        let poll = DeclaredPoll.read(self.local, &session.session_id)?;
-        let observed = match (codex, poll) {
-            (Some(observed), None) | (None, Some(observed)) => observed,
-            (None, None) => return Ok(failure(ReadFailure::NotFound)),
-            (Some(_), Some(_)) => return Ok(failure(ReadFailure::Denied)),
-        };
-        let observed = match observed {
-            Ok(observed) => observed,
+        let observed = match self.resolve_provider(session)? {
+            Ok((_, observed)) => observed,
             Err(reason) => return Ok(failure(reason)),
         };
         if let Some(exact) = exact {
@@ -115,6 +202,42 @@ fn failure(reason: ReadFailure) -> ExecutionResult {
     ExecutionResult {
         result: Some(Output::Failure(reason.into())),
     }
+}
+
+fn control_failure(reason: CommandFailure) -> CommandResult {
+    CommandResult {
+        result: Some(ControlOutput::Failure(reason.into())),
+    }
+}
+
+fn command_execution(command: &Command) -> Option<&ExecutionRef> {
+    match command.action.as_ref()? {
+        wire::command::Action::Stop(exec) | wire::command::Action::Interrupt(exec) => Some(exec),
+    }
+}
+
+fn incarnation_generation(pid: u32, start: &str, extra: &str) -> Option<u64> {
+    if pid == 0 || start.trim().is_empty() {
+        return None;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in pid.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for b in start.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    if !extra.is_empty() {
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+        for b in extra.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    Some(h | 1)
 }
 
 fn db(state: &crate::http::AppState) -> Result<MutexGuard<'_, Connection>, Unavailable> {
@@ -272,5 +395,412 @@ impl Provider for DeclaredPoll {
             generation: 1,
             state,
         })))
+    }
+}
+
+struct Agy;
+
+impl Provider for Agy {
+    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
+        let info = {
+            let store = local.agy_store.read().unwrap();
+            store
+                .get(id)
+                .or_else(|| store.values().find(|info| info.conversation_id == id))
+                .cloned()
+        };
+        if let Some(info) = info {
+            let Some(generation) = incarnation_generation(info.pid, &info.starttime, &info.reg)
+            else {
+                return Ok(Some(Err(ReadFailure::Unsupported)));
+            };
+            let state = if crate::agy::is_agy_session_alive(&local.agy_config.proc_root, &info) {
+                ExecutionState::Running
+            } else {
+                ExecutionState::Exited
+            };
+            return Ok(Some(Ok(Observation { generation, state })));
+        }
+
+        let seen: Option<String> = db(local)?
+            .query_row(
+                "SELECT harness FROM instance_seen WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if seen.as_deref() == Some("agy") {
+            return Ok(Some(Err(ReadFailure::Unsupported)));
+        }
+        Ok(None)
+    }
+}
+
+struct Claude;
+
+impl Provider for Claude {
+    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
+        let entries: Vec<_> = crate::registry::read_session_entries(&local.sessions_dirs)
+            .into_iter()
+            .filter(|entry| entry.session_id == id)
+            .collect();
+        if let Some(entry) = entries.first() {
+            if entries.len() > 1 {
+                return Ok(Some(Err(ReadFailure::Denied)));
+            }
+            let live_start = crate::process::starttime(&local.agy_config.proc_root, entry.pid).ok();
+            let recorded =
+                (!entry.proc_start.trim().is_empty()).then_some(entry.proc_start.as_str());
+            let (witness, state) = match (&live_start, recorded) {
+                (Some(live), Some(recorded)) if live == recorded => {
+                    (live.as_str(), ExecutionState::Running)
+                }
+                (Some(live), None) => (live.as_str(), ExecutionState::Running),
+                (_, Some(recorded)) => (recorded, ExecutionState::Exited),
+                (None, None) => return Ok(Some(Err(ReadFailure::Unsupported))),
+            };
+            let Some(generation) = incarnation_generation(entry.pid, witness, "") else {
+                return Ok(Some(Err(ReadFailure::Unsupported)));
+            };
+            return Ok(Some(Ok(Observation { generation, state })));
+        }
+
+        let seen: Option<String> = db(local)?
+            .query_row(
+                "SELECT harness FROM instance_seen WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if seen.as_deref() == Some("claude") {
+            return Ok(Some(Err(ReadFailure::Unsupported)));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+
+    fn expected(execution: &ExecutionRef, state: ExecutionState) -> Option<Output> {
+        Some(Output::Status(ExecutionStatus {
+            execution: Some(execution.clone()),
+            state: state.into(),
+        }))
+    }
+
+    fn assert_provider_conforms(
+        reader: &Sessions<'_>,
+        node: &str,
+        id: &str,
+        generation: u64,
+        state: ExecutionState,
+    ) -> ExecutionRef {
+        let session = SessionRef {
+            node: node.into(),
+            session_id: id.into(),
+        };
+        let exact = ExecutionRef {
+            session: Some(session.clone()),
+            generation,
+            turn_id: None,
+        };
+        assert_eq!(
+            reader.lookup(&session).unwrap().result,
+            expected(&exact, state)
+        );
+        assert_eq!(
+            reader.get_execution(&exact).unwrap().result,
+            expected(&exact, state)
+        );
+        let stale = ExecutionRef {
+            generation: generation.wrapping_add(1).max(1),
+            ..exact.clone()
+        };
+        assert_eq!(
+            reader.get_execution(&stale).unwrap().result,
+            Some(Output::Failure(ReadFailure::Stale.into()))
+        );
+        let missing = SessionRef {
+            session_id: "unregistered-fixture".into(),
+            ..session
+        };
+        assert_eq!(
+            reader.lookup(&missing).unwrap().result,
+            Some(Output::Failure(ReadFailure::NotFound.into()))
+        );
+        assert_eq!(
+            reader
+                .get_execution(&ExecutionRef {
+                    session: Some(missing),
+                    ..exact.clone()
+                })
+                .unwrap()
+                .result,
+            Some(Output::Failure(ReadFailure::NotFound.into()))
+        );
+        assert_eq!(
+            reader
+                .get_execution(&ExecutionRef {
+                    turn_id: Some("unproved-turn".into()),
+                    ..exact.clone()
+                })
+                .unwrap()
+                .result,
+            Some(Output::Failure(ReadFailure::Unsupported.into()))
+        );
+        for action in [
+            wire::command::Action::Stop(exact.clone()),
+            wire::command::Action::Interrupt(exact.clone()),
+        ] {
+            let cmd = Command {
+                key: Some(OperationKey {
+                    operation_id: "op-conformance".into(),
+                }),
+                action: Some(action),
+            };
+            assert_eq!(
+                reader.prepare(&cmd).unwrap().result,
+                Some(ControlOutput::Failure(CommandFailure::Unsupported.into()))
+            );
+            assert_eq!(
+                reader
+                    .commit(&Approval {
+                        command: Some(cmd),
+                        intent: vec![],
+                        expires_unix_ms: 0,
+                    })
+                    .unwrap()
+                    .result,
+                Some(ControlOutput::Failure(CommandFailure::Unsupported.into()))
+            );
+        }
+        assert_eq!(
+            reader
+                .lookup_control(&OperationKey {
+                    operation_id: "op-conformance".into(),
+                })
+                .unwrap()
+                .result,
+            Some(ControlOutput::Failure(CommandFailure::Unsupported.into()))
+        );
+        exact
+    }
+
+    fn write_proc(proc_root: &std::path::Path, pid: u32, start: &str, name: &str) {
+        let dir = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("stat"),
+            format!("{pid} ({name}) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 {start} 0 0 0 0 0 0 0 0 0 0\n"),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_reads_and_controls_conform_across_all_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let sess_dir = tmp.path().join("sessions");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let agy_config = crate::agy::AgyConfig {
+            proc_root: proc_root.clone(),
+            ..Default::default()
+        };
+        let state = Arc::new(crate::http::AppState {
+            max_attachment_bytes: 8 * 1024 * 1024,
+            sessions_dirs: vec![sess_dir.clone()],
+            agy_config,
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: broadcast::channel(16).0,
+            node_name: "test-node".into(),
+            max_body: 65536,
+            request_counter: std::sync::atomic::AtomicU64::new(1),
+            db: db.clone(),
+            notify_tx: broadcast::channel(16).0,
+            reply_ttl: Duration::from_secs(3600),
+            idempotency_ttl: Duration::from_secs(86400),
+            long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+            fed_state: None,
+        });
+        let descriptors = tmp.path().join("harnesses.json");
+        std::fs::write(
+            &descriptors,
+            r#"{"harnesses":{"probe":{"delivery_mode":"poll"}}}"#,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&descriptors, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        crate::harnesses::init_for_state(
+            &state,
+            crate::harnesses::HarnessRegistry::load_file(descriptors).unwrap(),
+        );
+        let reader = Sessions::local(&state);
+
+        // 1. Codex provider: exact match + replacement -> old ref Stale.
+        let codex_id = "codex-conformance";
+        write_proc(&proc_root, 41001, "100", "codex");
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO codex_roots (root_id, codex_home, owner_pid, owner_starttime, generation, label, registered_at, active, revoked, restart_pending)
+                 VALUES (?1, '/tmp/codex', 41001, '100', 2, 'codex', 1000, 0, 0, 0)",
+                [codex_id],
+            )
+            .unwrap();
+        }
+        let codex_old =
+            assert_provider_conforms(&reader, "test-node", codex_id, 2, ExecutionState::Exited);
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "UPDATE codex_roots SET generation = 3 WHERE root_id = ?1",
+                [codex_id],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            reader.get_execution(&codex_old).unwrap().result,
+            Some(Output::Failure(ReadFailure::Stale.into()))
+        );
+
+        // 2. DeclaredPoll provider: exact match + replacement (new reg) -> old ref or replaced unknown.
+        let poll_id = "poll-conformance";
+        write_proc(&proc_root, 41002, "200", "probe");
+        {
+            let conn = db.lock().unwrap();
+            crate::storage::mark_live(&conn, poll_id, "probe", 1000).unwrap();
+            conn.execute(
+                "INSERT INTO plugin_procs (conn, pid, starttime) VALUES ('c1', 41002, '200')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO plugin_sessions (address, conn, harness, session, registered_at, pid, reg) VALUES (?1, 'c1', 'probe', 's1', 1000, 41002, 'reg1')",
+                [poll_id],
+            )
+            .unwrap();
+        }
+        let _poll_ref =
+            assert_provider_conforms(&reader, "test-node", poll_id, 1, ExecutionState::Unknown);
+
+        // 3. Agy provider: exact match + replacement (new PID/starttime) -> old ref Stale.
+        let agy_id = "agy-conformance";
+        write_proc(&proc_root, 41003, "300", "agy");
+        let mut agy_info =
+            crate::agy::AgySessionInfo::new(agy_id.into(), 41003, "300".into(), None);
+        let agy_gen1 = incarnation_generation(41003, "300", &agy_info.reg).unwrap();
+        state
+            .agy_store
+            .write()
+            .unwrap()
+            .insert(agy_info.session_key.clone(), agy_info.clone());
+        let agy_old = assert_provider_conforms(
+            &reader,
+            "test-node",
+            agy_id,
+            agy_gen1,
+            ExecutionState::Running,
+        );
+        write_proc(&proc_root, 41004, "301", "agy");
+        agy_info.pid = 41004;
+        agy_info.starttime = "301".into();
+        state
+            .agy_store
+            .write()
+            .unwrap()
+            .insert(agy_info.session_key.clone(), agy_info);
+        assert_eq!(
+            reader.get_execution(&agy_old).unwrap().result,
+            Some(Output::Failure(ReadFailure::Stale.into()))
+        );
+
+        // 4. Claude provider: exact match + resume in new process -> old ref Stale.
+        let claude_id = "11111111-1111-1111-1111-111111111111";
+        let claude_sock = tmp.path().join("claude.sock");
+        write_proc(&proc_root, 41005, "400", "claude");
+        let claude_file = sess_dir.join("41005.json");
+        std::fs::write(
+            &claude_file,
+            serde_json::json!({
+                "pid": 41005,
+                "sessionId": claude_id,
+                "cwd": "/tmp",
+                "status": "idle",
+                "kind": "interactive",
+                "startedAt": 1000,
+                "updatedAt": 1000,
+                "procStart": "400",
+                "messagingSocketPath": claude_sock,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let claude_gen1 = incarnation_generation(41005, "400", "").unwrap();
+        let claude_old = assert_provider_conforms(
+            &reader,
+            "test-node",
+            claude_id,
+            claude_gen1,
+            ExecutionState::Running,
+        );
+        // Resume same sessionId in a new process.
+        write_proc(&proc_root, 41006, "401", "claude");
+        std::fs::write(
+            &claude_file,
+            serde_json::json!({
+                "pid": 41006,
+                "sessionId": claude_id,
+                "cwd": "/tmp",
+                "status": "idle",
+                "kind": "interactive",
+                "startedAt": 1001,
+                "updatedAt": 1001,
+                "procStart": "401",
+                "messagingSocketPath": claude_sock,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            reader.get_execution(&claude_old).unwrap().result,
+            Some(Output::Failure(ReadFailure::Stale.into()))
+        );
+
+        // 5. Unsupported exact-execution when no incarnation witness exists (exited in instance_seen only).
+        {
+            let conn = db.lock().unwrap();
+            crate::storage::mark_live(&conn, "agy-no-witness", "agy", 1000).unwrap();
+            crate::storage::mark_live(&conn, "claude-no-witness", "claude", 1000).unwrap();
+        }
+        for id in ["agy-no-witness", "claude-no-witness"] {
+            assert_eq!(
+                reader
+                    .get_execution(&ExecutionRef {
+                        session: Some(SessionRef {
+                            node: "test-node".into(),
+                            session_id: id.into(),
+                        }),
+                        generation: 1,
+                        turn_id: None,
+                    })
+                    .unwrap()
+                    .result,
+                Some(Output::Failure(ReadFailure::Unsupported.into()))
+            );
+        }
     }
 }
