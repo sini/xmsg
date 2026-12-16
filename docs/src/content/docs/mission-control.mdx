@@ -60,20 +60,6 @@ of the generated store configuration. The collector reads the file at
 startup. See the [Mission Control issuer setup](/operations/fleet-observer/#mission-control-issuer)
 for file permissions and collector service options.
 
-### Transcript page capability
-
-Planned. A collector may request endpoint page metadata on a direct inventory
-request with `x-xmsg-observe-transcript-page: 1`. A Mission Control WebSocket
-client offers `endpoint_transcript_page` in its hello to receive the optional
-`transcript_page` descriptor field. The source advertises `page_v1` for a
-registered endpoint with a configured page reader or `unavailable` when it
-cannot provide that operation. An absent field means support is unknown.
-
-The declaration describes endpoint support. The existing page request checks the
-caller’s grant, target, and source binding independently. The negotiated
-descriptor golden vector is
-`tests/vectors/mission-control/v1/transcript-page-descriptor.json`.
-
 ### Sign in and sign out
 
 **Sign in** sends you to your identity provider. When you come back,
@@ -760,6 +746,22 @@ A page holds at most 64 events and 32 KiB of encoded source data. Each
 continuation is single-use. The paging window expires within 60 seconds of
 the first read and cannot outlast the browser lease. Start over if the
 session, route, or file changes.
+
+#### Transcript page capability
+
+Planned. A collector may request endpoint page metadata on a direct inventory
+request with `x-xmsg-observe-transcript-page: 1`. A Mission Control WebSocket
+client offers `endpoint_transcript_page` in its hello to receive the optional
+`transcript_page` descriptor field. The source advertises `page_v1` for a
+registered endpoint with a configured page reader or `unavailable` when it
+cannot provide that operation. An absent field means support is unknown. Next
+shows that state beside Transcript. Classic can still make an explicit page
+request for a registered legacy endpoint.
+
+The declaration describes endpoint support. The existing page request checks the
+caller’s grant, target, and source binding independently. The negotiated
+descriptor golden vector is
+`tests/vectors/mission-control/v1/transcript-page-descriptor.json`.
 
 ### Demo review sessions
 

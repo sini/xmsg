@@ -5285,6 +5285,9 @@ WEBKIT_CELLS = ("catch-up-order", "catch-up-request", "catch-up-request-backscro
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("transcript-page-hardcoded-harness", "advertised-transcript-page", "model.ts",
+     "    const page = transcriptPageTarget(d, c.node);",
+     '    const page = ["codex", "claude", "agy"].includes(d.harness) ? transcriptPageTarget(d, c.node) : "page_unavailable";'),
     ("both-ignore-verified-transport", "both-verified-transport-identity", "app.tsx",
      'client.has("reply_transport_ids")', 'client.has("reply_transport_ids_disabled")'),
     ("catch-up-miss-offscreen-request", "catch-up-request-backscrolled", "app.tsx",

@@ -223,6 +223,7 @@ async fn backlog_case(overflow: bool) {
 
     let hub = test.collector.command_read_hub();
     let projection = Projection {
+        endpoint_pages: false,
         reply_transport_ids: false,
         scope: &Scope::Fleet,
         grants: &[Scope::Fleet],

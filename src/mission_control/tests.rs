@@ -3261,7 +3261,7 @@ async fn exercise_u6_collector(canary: &str) {
                 scope: "0".repeat(64),
                 observed_at: now,
                 endpoints: vec![EndpointDescriptor {
-                    transcript_page: None,
+                    transcript_page: Some(crate::observe_export::TranscriptPageCapability::PageV1),
                     id: format!("{SESSION}@{node}"),
                     node: node.clone(),
                     kind: EndpointKind::Instance,
