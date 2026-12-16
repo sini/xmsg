@@ -1368,9 +1368,9 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       return;
     }
     const cursor = store.historyCursor;
-    if (client.viewer || !store.wsOpen || !showXmsg || rows.length || !cursor
-      || store.historyLoading || client.historyError || searchedHistory.current.size >= 2
-      || searchedHistory.current.has(cursor)) return;
+    if (client.viewer || !store.wsOpen || !showXmsg || !cursor || store.historyLoading
+      || client.historyError || searchedHistory.current.size >= 2 || searchedHistory.current.has(cursor)
+      || rowsFor(store, conv.id).length) return;
     searchedHistory.current.add(cursor);
     client.requestHistory(cursor);
   }, [client, client.historyError, conv, rows.length, scopedHistory, sessionHistoryEnabled, showXmsg,

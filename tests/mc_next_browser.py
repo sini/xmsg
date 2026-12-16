@@ -4016,6 +4016,27 @@ def cell_empty_session_history(run):
                 assert all(frame["scope"] == {"kind": "fleet"} and frame["limit"] == 200 for frame in requests)
             finally:
                 context.close()
+        run.fx.caps = caps
+        run.fx.history_pages = {None: ([*busy(1)[:-1], *selected], "older-1"), "older-1": ([], None)}
+        start = len(run.fx.frames)
+        run.fx.hold_latest_history = True
+        context, page = run.page(conv_hash(WS1, LEAD))
+        try:
+            expect(page.locator("[data-state='loading']")).to_be_visible()
+            with run.fx.cond:
+                assert run.fx.cond.wait_for(
+                    lambda: any(frame["type"] == "history" for frame in run.fx.frames[start:]), timeout=5)
+            history_request = next(frame for frame in run.fx.frames[start:] if frame["type"] == "history")
+            run.fx.hold_latest_history = False
+            run.fx.reply(run.fx.conns[-1], history_request)
+            expect(page.locator(f"[data-item='msg:{matched}:']")).to_contain_text(BODIES[matched])
+            expect(page.locator("[data-state='history-incomplete']")).to_have_count(0)
+            requests = [frame for frame in run.fx.frames[start:] if frame["type"] == "history"]
+            assert [frame.get("before") for frame in requests] == [None], requests
+            assert requests[0]["scope"] == {"kind": "fleet"} and requests[0]["limit"] == 200
+        finally:
+            run.fx.hold_latest_history = False
+            context.close()
         run.fx.history_pages = {None: ([], None)}
         start = len(run.fx.frames)
         context, page = run.page(conv_hash(WS1, LEAD))
