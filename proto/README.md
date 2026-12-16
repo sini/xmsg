@@ -151,3 +151,9 @@ for the real HTTP and tonic listeners on disposable loopback peers.
 5. The receipt index retains the digest and routing metadata independently of the
    ordinary message TTL. It does not retain body text. Pruning this index needs a
    separate replay horizon contract. No automatic pruning is provided here.
+
+Pending owner-attributed work retains the verified attestation. Recovery checks
+it again against current owner policy, expiry and endpoint incarnation. Missing
+or stale proof fails the handoff instead of stripping attribution. A definitive
+missing, gone or expired target releases the pending payload and retains the
+failure receipt. Temporary unavailability defers the job.

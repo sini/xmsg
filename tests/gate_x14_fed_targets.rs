@@ -1092,6 +1092,8 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
     for (arm, marked) in [
         ("valid", true),
         ("replay", false),
+        ("restart", true),
+        ("restart-stale", false),
         ("second-owner", true),
         ("legacy-v1", true),
         ("no-name", true),
@@ -1168,6 +1170,16 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
                 serde_json::json!({"message":msg,"attestation":mark}),
             )
         };
+        if arm.starts_with("restart") {
+            node.db
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER pause_job BEFORE DELETE ON mail_pending
+                 BEGIN SELECT RAISE(ABORT,'simulate interrupted claim'); END;",
+                )
+                .unwrap();
+        }
         let response = sender
             .post(format!("{root}{path}"))
             .header("content-type", "application/json")
@@ -1177,7 +1189,45 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
             .unwrap();
         let status = response.status();
         let reply = response.text().await.unwrap();
-        assert!(status.is_success(), "{arm}: {status} {reply}");
+        if arm.starts_with("restart") {
+            assert_eq!(status.as_u16(), 500);
+            let file = node.sessions_dir.join(format!("{arm}.sqlite"));
+            {
+                let mut db = node.db.lock().unwrap();
+                db.execute("VACUUM INTO ?1", [file.to_str().unwrap()])
+                    .unwrap();
+                *db = rusqlite::Connection::open(file).unwrap();
+                storage::init_db(&db).unwrap();
+                if arm == "restart-stale" {
+                    db.execute(
+                        "UPDATE session_activity SET incarnation=2 WHERE address=?1",
+                        [ENDPOINT],
+                    )
+                    .unwrap();
+                }
+            }
+            let recovered = xmsg::fed::recover_pending_mail(node.fed_state.clone())
+                .await
+                .unwrap();
+            if arm == "restart-stale" {
+                assert_eq!(recovered, 0);
+                let db = node.db.lock().unwrap();
+                assert_eq!(
+                    storage::get_message(&db, &id).unwrap().unwrap().outcome,
+                    "delivery_failed"
+                );
+                db.execute(
+                    "UPDATE session_activity SET incarnation=1 WHERE address=?1",
+                    [ENDPOINT],
+                )
+                .unwrap();
+                assert_eq!(inbox.lock().unwrap().len(), deliveries);
+                continue;
+            }
+            assert_eq!(recovered, 1);
+        } else {
+            assert!(status.is_success(), "{arm}: {status} {reply}");
+        }
         if arm == "replay" {
             assert_eq!(inbox.lock().unwrap().len(), deliveries);
             continue;
