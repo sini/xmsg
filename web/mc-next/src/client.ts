@@ -1106,9 +1106,7 @@ export class Client {
   }
 
   canChoose(node: string): boolean {
-    const view = this.store.nodes.get(node);
-    return this.admitted && !this.viewer && view?.status === "healthy" && !view.history_hidden &&
-      this.executorRead(node) === "ok" &&
+    return this.admitted && !this.viewer && this.executorRead(node) === "ok" &&
       executorAllowsCommand(this.store, node, "choose");
   }
 

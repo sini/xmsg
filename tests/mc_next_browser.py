@@ -2720,9 +2720,9 @@ def cell_request_open_target(run):
         context.close()
 
 
-def requests_choice_row(generation):
+def requests_choice_row(generation, choice_id="ch-1"):
     return {**exec_row("build-session", generation, BUILD), "turn_id": "turn-1",
-            "pending_choice": {"choice_id": "ch-1", "expires_at": NOW + 300, "selects": 1}}
+            "pending_choice": {"choice_id": choice_id, "expires_at": NOW + 300, "selects": 1}}
 
 
 def cell_request_choice(run):
@@ -2775,17 +2775,46 @@ def cell_request_choice(run):
         page.evaluate("""() => {
             window.choiceTestSocket.addEventListener("message", function clickStale(event) {
                 const frame = JSON.parse(event.data);
-                if (frame.delta?.kind !== "executor_changed" || !frame.delta.sessions.some(row => row.generation === 5)) return;
+                if (frame.delta?.kind !== "executor_changed" || !frame.delta.sessions.some(row => row.pending_choice?.choice_id === "ch-2")) return;
                 this.removeEventListener("message", clickStale);
                 window.choiceStaleClick = Boolean(document.querySelector("[data-confirm-choice]"));
                 document.querySelector("[data-confirm-choice]")?.click();
             });
         }""")
-        run.fx.exec[BOX]["sessions"] = [row(5)]
+        run.fx.exec[BOX]["sessions"] = [row(4, "ch-2")]
         run.fx.push_exec(BOX)
         expect(inbox.get_by_role("button", name="Confirm answer")).to_have_count(0)
         assert page.evaluate("window.choiceStaleClick")
         assert len(frames_of(run.fx, "commit")) == 1
+        inbox.get_by_role("link", name=re.compile(r"Question with choices")).click()
+        expect(inbox.get_by_text("Select a rollout option.")).to_be_visible()
+        inbox.get_by_role("radio", name="Continue").check()
+        review = inbox.get_by_role("button", name="Review answer")
+        expect(review).to_be_enabled()
+        review.evaluate("""review => {
+            window.choiceTestSocket.addEventListener("message", function clickStale(event) {
+                const frame = JSON.parse(event.data);
+                if (frame.delta?.kind !== "executor_changed" || !frame.delta.sessions.some(row => row.pending_choice?.choice_id === "ch-3")) return;
+                this.removeEventListener("message", clickStale);
+                window.choiceStalePrepare = !review.disabled;
+                review.click();
+            });
+        }""")
+        run.fx.exec[BOX]["sessions"] = [row(4, "ch-3")]
+        run.fx.push_exec(BOX)
+        expect(inbox).to_contain_text("This exact request is no longer pending or available.")
+        assert page.evaluate("window.choiceStalePrepare")
+        assert len(frames_of(run.fx, "prepare")) == 2
+        inbox.get_by_role("link", name=re.compile(r"Question with choices")).click()
+        expect(inbox.get_by_text("Select a rollout option.")).to_be_visible()
+        inbox.get_by_role("radio", name="Continue").check()
+        inbox.get_by_role("button", name="Review answer").click()
+        inbox.get_by_role("button", name="Confirm answer").click()
+        expect(inbox).to_contain_text("Answer recorded")
+        prepare = frames_of(run.fx, "prepare")
+        commits = frames_of(run.fx, "commit")
+        assert [frame["params"]["choice_id"] for frame in prepare] == ["ch-1", "ch-1", "ch-3"]
+        assert [frame["request_id"] for frame in commits] == [prepare[0]["request_id"], prepare[2]["request_id"]]
     finally:
         context.close()
 
@@ -5416,6 +5445,9 @@ WEBKIT_CELLS = ("request-choice", "request-open-target", "request-inbox-approval
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("choice-prepare-ignores-current-request", "request-choice", "client.ts",
+     'if (ui?.stage !== "form" || !this.choiceCurrent(ui) || !choiceSubmitReady(ui.form, ui.picks)) return;',
+     'if (ui?.stage !== "form" || !choiceSubmitReady(ui.form, ui.picks)) return;'),
     ("choice-commit-ignores-current-turn", "request-choice", "client.ts",
      'if (!this.choiceCurrent(ui) || this.store.nowServerMs(Date.now()) >= ui.prepared.expires_at)',
      'if (this.store.nowServerMs(Date.now()) >= ui.prepared.expires_at)'),
