@@ -226,6 +226,7 @@
       {"tests": 1, "desc": "declared poll activity follows authenticated registration"},
       {"tests": 2, "desc": "svc federated ack retry and mcp agent socket interrupt backoff tests"},
       {"tests": 3, "desc": "Send vs Reply parity tests for Pi queue-full detail, Claude owner omission, and Svc expiry"},
+      {"tests": 1, "desc": "shared Sessions contract conformance for Codex and declared poll"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
