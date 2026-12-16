@@ -85,6 +85,11 @@ def build(source, output, variant, seed, candidate, vendor_dir=None):
         shutil.copy2(source/name,tree/name)
     for name in ("src","tests"):
         shutil.copytree(source/name,tree/name,ignore=shutil.ignore_patterns("__pycache__","*.pyc"))
+    if (source / "build.rs").is_file():
+        shutil.copy2(source / "build.rs", tree / "build.rs")
+    for directory in ("proto/generated/rust", "proto/xmsg"):
+        if (source / directory).is_dir():
+            shutil.copytree(source / directory, tree / directory)
     if (source / "assets").exists():
         shutil.copytree(source / "assets", tree / "assets")
     if (source / "web/mc-roster/assets").exists():

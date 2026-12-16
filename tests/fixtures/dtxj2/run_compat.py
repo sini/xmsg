@@ -16,7 +16,9 @@ def digest(file):
 
 def source_digest(source):
     files = [source / "Cargo.toml", source / "Cargo.lock"]
-    for directory in ("src", "tests", "assets"):
+    if (source / "build.rs").is_file():
+        files.append(source / "build.rs")
+    for directory in ("src", "tests", "assets", "proto/generated/rust", "proto/xmsg"):
         files.extend(file for file in (source / directory).rglob("*")
                      if file.is_file() and "__pycache__" not in file.parts
                      and file.suffix != ".pyc")
