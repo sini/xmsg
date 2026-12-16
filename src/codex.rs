@@ -2681,19 +2681,21 @@ async fn attempt_restart_recovery(
                 )
             })?;
         // Recheck liveness, identity, and revocation at publication time.
-        if pidfd
+        let still_alive = pidfd
             .as_ref()
-            .is_some_and(|fd| !crate::process::pidfd_is_alive(fd, candidate.owner_pid))
-            || crate::process::starttime(&config.proc_root, candidate.owner_pid)
-                .ok()
-                .as_deref()
-                != Some(&candidate.owner_starttime)
-            || is_trusted_codex_owner_step(&config, candidate.owner_pid, &candidate.owner_starttime)
-                .is_none()
-        {
+            .is_none_or(|fd| crate::process::pidfd_is_alive(fd, candidate.owner_pid));
+        let same_start = crate::process::starttime(&config.proc_root, candidate.owner_pid)
+            .ok()
+            .as_deref()
+            == Some(&candidate.owner_starttime);
+        let still_trusted =
+            is_trusted_codex_owner_step(&config, candidate.owner_pid, &candidate.owner_starttime)
+                .is_some();
+        if !still_alive || !same_start || !still_trusted {
             rt.store.park_root_for_resume(root_id);
             return Err(("owner_changed", true));
         }
+        // Check revocation before committing live state.
         if rt.store.is_revoked(root_id) {
             rt.store.park_root_for_resume(root_id);
             return Err(("revoked", true));
