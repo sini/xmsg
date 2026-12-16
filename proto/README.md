@@ -317,3 +317,19 @@ The node's URI (or pinned canonical name), certificate chain, lifetime, separate
 X25519 and Ed25519 public keys, key IDs and generation are inside the signed
 record. No delegation entries are accepted. Endpoints reject a missing or stale
 record rather than deriving mail keys from a hop credential.
+
+## Messaging actor and destination lookup
+
+Staged schema. A node is authenticated by federation. A workload occupies the
+principal field. An OIDC user is the issuer and subject inside the workload's
+attestation, never an instance principal. For an owner send the approved
+Mission Control workload binds the message ID, SHA-256 body digest, validity
+interval and exact target. The target is the canonical node, qualified endpoint,
+state epoch and incarnation. A stale binding must never follow a successor.
+
+Lookup is read-only and must recheck the caller's current authority for the
+original origin, principal, user and target. Only COMMITTED carries a destination
+commit ID. An accepted job may be pending, queued, delivered, failed, unresolved
+or missing delivery evidence. REFUSED is an explicit rejection. UNKNOWN and
+GAP do not establish failure or authorize a new delivery. Display names are
+presentation fields. This schema pin alone does not enable the operation.

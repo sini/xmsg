@@ -103,6 +103,13 @@ fn envelope(req: SubmitRequest, limit: usize) -> Result<FedEnvelope, Status> {
 
 #[tonic::async_trait]
 impl Messaging for Direct {
+    async fn lookup(
+        &self,
+        _: Request<wire::LookupRequest>,
+    ) -> Result<Reply<CommitReceipt>, Status> {
+        Err(Status::unimplemented("staged contract only"))
+    }
+
     async fn submit(
         &self,
         request: Request<SubmitRequest>,
