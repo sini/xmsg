@@ -1391,6 +1391,7 @@ pub(crate) async fn deliver_until(
         || None,
     )
     .await
+    .map_err(AppError::without_inbox_write_phase)
 }
 
 /// Delivers a message or a pulled leaf-mailbox reply (`in_reply_to = Some(...)`) to a
@@ -1441,6 +1442,7 @@ pub(crate) async fn deliver_with_in_reply_to_until(
         || None,
     )
     .await
+    .map_err(AppError::without_inbox_write_phase)
 }
 
 pub(crate) async fn deliver_awaited_notice(
@@ -1462,6 +1464,7 @@ pub(crate) async fn deliver_awaited_notice(
         || None,
     )
     .await
+    .map_err(AppError::without_inbox_write_phase)
 }
 
 #[allow(clippy::too_many_arguments)]
