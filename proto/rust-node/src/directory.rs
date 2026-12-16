@@ -126,6 +126,7 @@ impl Node {
             truncated: snapshot.truncated,
             activity_complete: snapshot.activity.status == ActivityStatus::Enabled
                 && snapshot.activity.complete,
+            ..Default::default()
         }))
     }
 }

@@ -45,5 +45,6 @@ pub(super) fn project(e: EndpointDescriptor) -> Endpoint {
         activity,
         source_at: e.source_at,
         label: e.label,
+        activity_stale: None,
     }
 }

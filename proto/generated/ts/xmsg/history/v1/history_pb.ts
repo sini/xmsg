@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/history/v1/history.proto.
  */
 export const file_xmsg_history_v1_history: GenFile = /*@__PURE__*/
-  fileDesc("Ch14bXNnL2hpc3RvcnkvdjEvaGlzdG9yeS5wcm90bxIPeG1zZy5oaXN0b3J5LnYxIi0KBlNvdXJjZRIRCglzb3VyY2VfaWQYASABKAkSEAoIc2NvcGVfaWQYAiABKAkiPQoMQ2FwYWJpbGl0aWVzEi0KCXN1cHBvcnRlZBgBIAMoDjIaLnhtc2cuaGlzdG9yeS52MS5PcGVyYXRpb24iQAoGUmVzdW1lEicKBnNvdXJjZRgBIAEoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDQoFYWZ0ZXIYAiABKAwiRwoLUGFnZVJlcXVlc3QSKQoIcG9zaXRpb24YASABKAsyFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lEg0KBWxpbWl0GAIgASgNIjYKBUV2ZW50EhAKCGV2ZW50X2lkGAEgASgMEgwKBGJvZHkYAiABKAwSDQoFYWZ0ZXIYAyABKAwiKgoHUGFnZUVuZBINCgVhZnRlchgBIAEoDBIQCghoYXNfbW9yZRgCIAEoCCKZAQoFRnJhbWUSJwoFZXZlbnQYASABKAsyFi54bXNnLmhpc3RvcnkudjEuRXZlbnRIABInCgNlbmQYAiABKAsyGC54bXNnLmhpc3RvcnkudjEuUGFnZUVuZEgAEiMKA2dhcBgDIAEoDjIULnhtc2cuaGlzdG9yeS52MS5HYXBIABIPCgVyZWFkeRgEIAEoDEgAQggKBnJlc3VsdCpPCglPcGVyYXRpb24SGQoVT1BFUkFUSU9OX1VOU1BFQ0lGSUVEEAASEgoOT1BFUkFUSU9OX1BBR0UQARITCg9PUEVSQVRJT05fV0FUQ0gQAipsCgNHYXASEwoPR0FQX1VOU1BFQ0lGSUVEEAASEQoNR0FQX1JFVEVOVElPThABEhUKEUdBUF9FUE9DSF9DSEFOR0VEEAISFgoSR0FQX1JFU0VUX1JFUVVJUkVEEAMSDgoKR0FQX0xBR0dFRBAEMskBCgdIaXN0b3J5EkIKCERlc2NyaWJlEhcueG1zZy5oaXN0b3J5LnYxLlNvdXJjZRodLnhtc2cuaGlzdG9yeS52MS5DYXBhYmlsaXRpZXMSPgoEUGFnZRIcLnhtc2cuaGlzdG9yeS52MS5QYWdlUmVxdWVzdBoWLnhtc2cuaGlzdG9yeS52MS5GcmFtZTABEjoKBVdhdGNoEhcueG1zZy5oaXN0b3J5LnYxLlJlc3VtZRoWLnhtc2cuaGlzdG9yeS52MS5GcmFtZTABYgZwcm90bzM");
+  fileDesc("Ch14bXNnL2hpc3RvcnkvdjEvaGlzdG9yeS5wcm90bxIPeG1zZy5oaXN0b3J5LnYxIi0KBlNvdXJjZRIRCglzb3VyY2VfaWQYASABKAkSEAoIc2NvcGVfaWQYAiABKAkiPQoMQ2FwYWJpbGl0aWVzEi0KCXN1cHBvcnRlZBgBIAMoDjIaLnhtc2cuaGlzdG9yeS52MS5PcGVyYXRpb24iQAoGUmVzdW1lEicKBnNvdXJjZRgBIAEoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDQoFYWZ0ZXIYAiABKAwiRwoLUGFnZVJlcXVlc3QSKQoIcG9zaXRpb24YASABKAsyFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lEg0KBWxpbWl0GAIgASgNImgKBUV2ZW50EhAKCGV2ZW50X2lkGAEgASgMEgwKBGJvZHkYAiABKAwSDQoFYWZ0ZXIYAyABKAwSHAoPc291cmNlX3NlcXVlbmNlGAQgASgDSACIAQFCEgoQX3NvdXJjZV9zZXF1ZW5jZSIqCgdQYWdlRW5kEg0KBWFmdGVyGAEgASgMEhAKCGhhc19tb3JlGAIgASgIIpkBCgVGcmFtZRInCgVldmVudBgBIAEoCzIWLnhtc2cuaGlzdG9yeS52MS5FdmVudEgAEicKA2VuZBgCIAEoCzIYLnhtc2cuaGlzdG9yeS52MS5QYWdlRW5kSAASIwoDZ2FwGAMgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAEg8KBXJlYWR5GAQgASgMSABCCAoGcmVzdWx0IlgKDUxhdGVzdFJlcXVlc3QSKAoHc291cmNlcxgBIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDgoGYmVmb3JlGAIgASgMEg0KBWxpbWl0GAMgASgNIlQKCkhpc3RvcnlSb3cSEQoJc291cmNlX2lkGAEgASgJEhAKCGV2ZW50X2lkGAIgASgMEgwKBGJvZHkYAyABKAwSEwoLcmVjZWl2ZWRfYXQYBCABKAMi6QEKBldpbmRvdxIxCgxuZXdlc3RfZmlyc3QYASADKAsyGy54bXNnLmhpc3RvcnkudjEuSGlzdG9yeVJvdxIOCgZiZWZvcmUYAiABKAwSKwoKd2F0Y2hfZnJvbRgDIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5SZXN1bWUSJgoDZ2FwGAQgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAiAEBEhoKDXJldGFpbmVkX2Zyb20YBSABKANIAYgBARIRCgl0cnVuY2F0ZWQYBiABKAhCBgoEX2dhcEIQCg5fcmV0YWluZWRfZnJvbSplCglPcGVyYXRpb24SGQoVT1BFUkFUSU9OX1VOU1BFQ0lGSUVEEAASEgoOT1BFUkFUSU9OX1BBR0UQARITCg9PUEVSQVRJT05fV0FUQ0gQAhIUChBPUEVSQVRJT05fTEFURVNUEAMqbAoDR2FwEhMKD0dBUF9VTlNQRUNJRklFRBAAEhEKDUdBUF9SRVRFTlRJT04QARIVChFHQVBfRVBPQ0hfQ0hBTkdFRBACEhYKEkdBUF9SRVNFVF9SRVFVSVJFRBADEg4KCkdBUF9MQUdHRUQQBDKMAgoHSGlzdG9yeRJCCghEZXNjcmliZRIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2UaHS54bXNnLmhpc3RvcnkudjEuQ2FwYWJpbGl0aWVzEj4KBFBhZ2USHC54bXNnLmhpc3RvcnkudjEuUGFnZVJlcXVlc3QaFi54bXNnLmhpc3RvcnkudjEuRnJhbWUwARJBCgZMYXRlc3QSHi54bXNnLmhpc3RvcnkudjEuTGF0ZXN0UmVxdWVzdBoXLnhtc2cuaGlzdG9yeS52MS5XaW5kb3cSOgoFV2F0Y2gSFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lGhYueG1zZy5oaXN0b3J5LnYxLkZyYW1lMAFiBnByb3RvMw");
 
 /**
  * @generated from message xmsg.history.v1.Source
@@ -115,6 +115,13 @@ export type Event = Message<"xmsg.history.v1.Event"> & {
    * @generated from field: bytes after = 3;
    */
   after: Uint8Array;
+
+  /**
+   * Optional original event metadata for authorized full views, never a resume token.
+   *
+   * @generated from field: optional int64 source_sequence = 4;
+   */
+  sourceSequence?: bigint | undefined;
 };
 
 /**
@@ -190,6 +197,109 @@ export const FrameSchema: GenMessage<Frame> = /*@__PURE__*/
   messageDesc(file_xmsg_history_v1_history, 6);
 
 /**
+ * Empty before captures the source heads. Reuse exactly this selection on older reads.
+ *
+ * @generated from message xmsg.history.v1.LatestRequest
+ */
+export type LatestRequest = Message<"xmsg.history.v1.LatestRequest"> & {
+  /**
+   * @generated from field: repeated xmsg.history.v1.Source sources = 1;
+   */
+  sources: Source[];
+
+  /**
+   * @generated from field: bytes before = 2;
+   */
+  before: Uint8Array;
+
+  /**
+   * @generated from field: uint32 limit = 3;
+   */
+  limit: number;
+};
+
+/**
+ * Describes the message xmsg.history.v1.LatestRequest.
+ * Use `create(LatestRequestSchema)` to create a new message.
+ */
+export const LatestRequestSchema: GenMessage<LatestRequest> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 7);
+
+/**
+ * @generated from message xmsg.history.v1.HistoryRow
+ */
+export type HistoryRow = Message<"xmsg.history.v1.HistoryRow"> & {
+  /**
+   * @generated from field: string source_id = 1;
+   */
+  sourceId: string;
+
+  /**
+   * @generated from field: bytes event_id = 2;
+   */
+  eventId: Uint8Array;
+
+  /**
+   * @generated from field: bytes body = 3;
+   */
+  body: Uint8Array;
+
+  /**
+   * @generated from field: int64 received_at = 4;
+   */
+  receivedAt: bigint;
+};
+
+/**
+ * Describes the message xmsg.history.v1.HistoryRow.
+ * Use `create(HistoryRowSchema)` to create a new message.
+ */
+export const HistoryRowSchema: GenMessage<HistoryRow> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 8);
+
+/**
+ * @generated from message xmsg.history.v1.Window
+ */
+export type Window = Message<"xmsg.history.v1.Window"> & {
+  /**
+   * @generated from field: repeated xmsg.history.v1.HistoryRow newest_first = 1;
+   */
+  newestFirst: HistoryRow[];
+
+  /**
+   * @generated from field: bytes before = 2;
+   */
+  before: Uint8Array;
+
+  /**
+   * @generated from field: repeated xmsg.history.v1.Resume watch_from = 3;
+   */
+  watchFrom: Resume[];
+
+  /**
+   * @generated from field: optional xmsg.history.v1.Gap gap = 4;
+   */
+  gap?: Gap | undefined;
+
+  /**
+   * @generated from field: optional int64 retained_from = 5;
+   */
+  retainedFrom?: bigint | undefined;
+
+  /**
+   * @generated from field: bool truncated = 6;
+   */
+  truncated: boolean;
+};
+
+/**
+ * Describes the message xmsg.history.v1.Window.
+ * Use `create(WindowSchema)` to create a new message.
+ */
+export const WindowSchema: GenMessage<Window> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 9);
+
+/**
  * @generated from enum xmsg.history.v1.Operation
  */
 export enum Operation {
@@ -207,6 +317,11 @@ export enum Operation {
    * @generated from enum value: OPERATION_WATCH = 2;
    */
   WATCH = 2,
+
+  /**
+   * @generated from enum value: OPERATION_LATEST = 3;
+   */
+  LATEST = 3,
 }
 
 /**
@@ -272,6 +387,14 @@ export const History: GenService<{
     methodKind: "server_streaming";
     input: typeof PageRequestSchema;
     output: typeof FrameSchema;
+  },
+  /**
+   * @generated from rpc xmsg.history.v1.History.Latest
+   */
+  latest: {
+    methodKind: "unary";
+    input: typeof LatestRequestSchema;
+    output: typeof WindowSchema;
   },
   /**
    * Optional live continuation after a completed page.

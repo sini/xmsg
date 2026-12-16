@@ -56,6 +56,14 @@ struct Access {
     binding: [u8; 32],
 }
 
+fn wire_name(v: impl serde::Serialize) -> Result<String, Status> {
+    serde_json::to_value(v)
+        .map_err(|_| unavailable())?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(unavailable)
+}
+
 fn unavailable() -> Status {
     Status::unavailable("read unavailable")
 }
@@ -228,6 +236,8 @@ impl Reads {
                 .ok_or_else(unavailable)?
                 .remove("sequence");
             items.push(Item::Event(history::Event {
+                source_sequence: matches!(a.record.grants, super::authority::Grants::Owner)
+                    .then_some(event.sequence),
                 event_id: Sha256::digest(id).to_vec(),
                 after,
                 body: serde_json::to_vec(&body).map_err(|_| unavailable())?,
@@ -258,15 +268,30 @@ impl Reads {
                 .endpoints
                 .into_iter()
                 .map(|mut e| {
-                    e.descriptor.activity = if e.activity_stale == Some(true) {
-                        None
-                    } else {
-                        e.activity
-                    };
-                    descriptor::project(e.descriptor)
+                    e.descriptor.activity = e.activity;
+                    let mut value = descriptor::project(e.descriptor);
+                    value.activity_stale = e.activity_stale;
+                    value
                 })
                 .collect(),
             observed_at: node.last_source_at.unwrap_or_default() / 1000,
+            last_source_at_ms: node.last_source_at,
+            last_success_at_ms: node.last_success_at,
+            last_activity_at_ms: node.last_activity_at,
+            via_hub: node.via_hub,
+            status: wire_name(node.status)?,
+            delivery: wire_name(node.delivery)?,
+            activity_authority: node.activity_authority.map(wire_name).transpose()?,
+            source_gaps: node
+                .source_gaps
+                .into_iter()
+                .map(|gap| {
+                    Ok(directory::SourceGap {
+                        reason: wire_name(gap.reason)?,
+                        unknown_loss: gap.unknown_loss,
+                    })
+                })
+                .collect::<Result<_, Status>>()?,
             after: Vec::new(),
             truncated: node.endpoints_truncated,
             coverage: if node.status == NodeStatus::Healthy
@@ -386,8 +411,90 @@ impl History for Reads {
             supported: vec![
                 history::Operation::Page.into(),
                 history::Operation::Watch.into(),
+                history::Operation::Latest.into(),
             ],
         }))
+    }
+    async fn latest(
+        &self,
+        req: Request<history::LatestRequest>,
+    ) -> Result<Response<history::Window>, Status> {
+        let mut sources = req.get_ref().sources.clone();
+        if sources.is_empty() || sources.len() > 8 || !(1..=64).contains(&req.get_ref().limit) {
+            return Err(Status::invalid_argument(
+                "one to eight sources and limit 1..64 required",
+            ));
+        }
+        sources.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+        if sources.windows(2).any(|w| w[0].source_id == w[1].source_id) {
+            return Err(Status::invalid_argument("duplicate source"));
+        }
+        let mut readers = vec![];
+        for s in &sources {
+            readers.push(
+                self.access(&req, &s.source_id, &s.scope_id, true, Mode::Snapshot)
+                    .await?,
+            );
+        }
+        let keys = readers
+            .iter()
+            .map(|a| (a.node.as_str(), a.binding.as_slice()))
+            .collect::<Vec<_>>();
+        let result = self.store.latest(
+            &keys,
+            &req.get_ref().before,
+            req.get_ref().limit as usize,
+            |index, e| {
+                let reader = &readers[index];
+                let masked = |n: &str| reader.masks.contains(n);
+                Projection {
+                    masked: &masked,
+                    ..reader.projection()
+                }
+                .project_exchange(&reader.node, e)
+            },
+        );
+        let mut out = history::Window::default();
+        match result {
+            Err(reason) => {
+                out.gap = Some(
+                    match reason {
+                        Break::Reset => history::Gap::ResetRequired,
+                        Break::Epoch => history::Gap::EpochChanged,
+                        Break::Retention => history::Gap::Retention,
+                        Break::Unavailable => return Err(unavailable()),
+                    }
+                    .into(),
+                )
+            }
+            Ok(page) => {
+                out.before = page.before;
+                out.truncated = page.truncated;
+                out.retained_from = page.retained_from;
+                out.watch_from = sources
+                    .into_iter()
+                    .zip(page.watch_from)
+                    .map(|(source, after)| history::Resume {
+                        source: Some(source),
+                        after,
+                    })
+                    .collect();
+                for (source_id, epoch, received_at, event) in page.rows {
+                    let id = serde_json::to_vec(&(&source_id, epoch, event.sequence))
+                        .map_err(|_| unavailable())?;
+                    out.newest_first.push(history::HistoryRow {
+                        source_id,
+                        received_at,
+                        event_id: Sha256::digest(id).to_vec(),
+                        body: serde_json::to_vec(&event).map_err(|_| unavailable())?,
+                    });
+                }
+            }
+        }
+        for reader in readers {
+            reader.release(())?;
+        }
+        Ok(Response::new(out))
     }
     async fn page(
         &self,

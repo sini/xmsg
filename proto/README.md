@@ -347,3 +347,32 @@ commit ID. Reads after target replacement describe the old intent only. A
 missing historical binding yields GAP. A verified holder may still see the
 commit ID with DELIVERY_GAP after message expiry. A refused read never returns
 a commit ID. No second acceptance or provider invocation occurs on Lookup.
+
+## Latest history and backward windows
+
+Call History.Latest with one to eight distinct authorized sources, a limit of
+1–64 and an empty before token. The collector captures all source heads while
+holding the store lock. Results are newest first by collector receipt second,
+canonical source ID and source sequence, all descending. This is a stable
+collector order. It makes no causal ordering claim across nodes.
+
+Pass the returned opaque before token with the same selection for earlier rows.
+The token fixes the original high-water marks and the exclusive ordering boundary.
+No later append enters that window, even in the same receipt second. A filtered
+window may be empty and still offer a continuation. An empty before in the reply
+means no more retained rows. Newest-first rows carry the projected exchange
+metadata and the same stable event ID as Page and Watch.
+
+Use each returned watch_from checkpoint to subscribe after that source's captured
+head. Resume with the last committed event token on reconnect. The optional
+source_sequence is original event metadata for a full owner view, never a cursor.
+A changed source epoch, intervening retention loss, unavailable source, expired
+window or changed access must never look like an empty successful window.
+The collector returns a typed gap or a non-OK status. The retained_from value
+is in Unix seconds. Older windows expire with the original cut, at most 900
+seconds, and the collector retains at most 2,048 continuation records.
+
+Directory inventories also expose the projected roster's status, delivery,
+last source, success and activity times in milliseconds, activity authority,
+route via a hub, source gaps and endpoint activity staleness. Preserve missing
+values. In particular, a stale activity observation cannot imply current work.

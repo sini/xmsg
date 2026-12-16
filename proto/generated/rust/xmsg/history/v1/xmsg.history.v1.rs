@@ -35,6 +35,9 @@ pub struct Event {
     pub body: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "3")]
     pub after: ::prost::alloc::vec::Vec<u8>,
+    /// Optional original event metadata for authorized full views, never a resume token.
+    #[prost(int64, optional, tag = "4")]
+    pub source_sequence: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PageEnd {
@@ -63,12 +66,49 @@ pub mod frame {
         Ready(::prost::alloc::vec::Vec<u8>),
     }
 }
+/// Empty before captures the source heads. Reuse exactly this selection on older reads.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LatestRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub sources: ::prost::alloc::vec::Vec<Source>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub before: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    pub limit: u32,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HistoryRow {
+    #[prost(string, tag = "1")]
+    pub source_id: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub event_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub body: ::prost::alloc::vec::Vec<u8>,
+    #[prost(int64, tag = "4")]
+    pub received_at: i64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Window {
+    #[prost(message, repeated, tag = "1")]
+    pub newest_first: ::prost::alloc::vec::Vec<HistoryRow>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub before: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, repeated, tag = "3")]
+    pub watch_from: ::prost::alloc::vec::Vec<Resume>,
+    #[prost(enumeration = "Gap", optional, tag = "4")]
+    pub gap: ::core::option::Option<i32>,
+    #[prost(int64, optional, tag = "5")]
+    pub retained_from: ::core::option::Option<i64>,
+    #[prost(bool, tag = "6")]
+    pub truncated: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum Operation {
     Unspecified = 0,
     Page = 1,
     Watch = 2,
+    Latest = 3,
 }
 impl Operation {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -80,6 +120,7 @@ impl Operation {
             Self::Unspecified => "OPERATION_UNSPECIFIED",
             Self::Page => "OPERATION_PAGE",
             Self::Watch => "OPERATION_WATCH",
+            Self::Latest => "OPERATION_LATEST",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -88,6 +129,7 @@ impl Operation {
             "OPERATION_UNSPECIFIED" => Some(Self::Unspecified),
             "OPERATION_PAGE" => Some(Self::Page),
             "OPERATION_WATCH" => Some(Self::Watch),
+            "OPERATION_LATEST" => Some(Self::Latest),
             _ => None,
         }
     }

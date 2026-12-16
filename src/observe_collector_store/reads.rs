@@ -2,7 +2,16 @@
 use super::*;
 use rusqlite::OptionalExtension;
 
+mod latest;
 pub(crate) const SCHEMA: &str = "
+CREATE INDEX IF NOT EXISTS read_latest ON events(node,epoch,receipt DESC,sequence DESC);
+CREATE TABLE IF NOT EXISTS read_windows(token BLOB PRIMARY KEY,binding BLOB NOT NULL,window BLOB NOT NULL,expires INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS read_window_expiry ON read_windows(expires);
+CREATE TABLE IF NOT EXISTS read_losses(node TEXT,epoch TEXT,version INTEGER NOT NULL,PRIMARY KEY(node,epoch));
+CREATE TRIGGER IF NOT EXISTS read_loss AFTER DELETE ON events BEGIN
+ INSERT INTO read_losses VALUES(old.node,old.epoch,1)
+ ON CONFLICT(node,epoch) DO UPDATE SET version=version+1;
+END;
 CREATE TABLE IF NOT EXISTS read_tokens (
  token BLOB PRIMARY KEY, binding BLOB NOT NULL, node TEXT NOT NULL,
  scope TEXT NOT NULL, epoch TEXT NOT NULL, position INTEGER NOT NULL,
@@ -39,6 +48,8 @@ pub(super) fn prune(db: &Connection, now: i64) -> Result<(), StoreError> {
         |row| row.get::<_, bool>(0),
     )? {
         db.execute("DELETE FROM read_tokens WHERE expires<=?", [now])?;
+        db.execute("DELETE FROM read_windows WHERE expires<=?", [now])?;
+        db.execute("DELETE FROM read_losses WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.node=read_losses.node AND nodes.epoch=read_losses.epoch)",[])?;
         db.execute("DELETE FROM read_floor WHERE NOT EXISTS (SELECT 1 FROM nodes WHERE nodes.node=read_floor.node AND nodes.epoch=read_floor.epoch)",[])?;
     }
     Ok(())

@@ -89,6 +89,15 @@ pub struct Endpoint {
     pub source_at: ::core::option::Option<i64>,
     #[prost(string, optional, tag = "9")]
     pub label: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(bool, optional, tag = "10")]
+    pub activity_stale: ::core::option::Option<bool>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SourceGap {
+    #[prost(string, tag = "1")]
+    pub reason: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub unknown_loss: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Inventory {
@@ -104,6 +113,22 @@ pub struct Inventory {
     pub activity_complete: bool,
     #[prost(bool, tag = "6")]
     pub truncated: bool,
+    #[prost(int64, optional, tag = "7")]
+    pub last_source_at_ms: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "8")]
+    pub last_success_at_ms: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "9")]
+    pub last_activity_at_ms: ::core::option::Option<i64>,
+    #[prost(string, optional, tag = "10")]
+    pub via_hub: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag = "11")]
+    pub status: ::prost::alloc::string::String,
+    #[prost(string, tag = "12")]
+    pub delivery: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "13")]
+    pub activity_authority: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, repeated, tag = "14")]
+    pub source_gaps: ::prost::alloc::vec::Vec<SourceGap>,
 }
 /// Nested message and enum types in `Inventory`.
 pub mod inventory {

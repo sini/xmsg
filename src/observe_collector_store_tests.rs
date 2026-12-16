@@ -3151,3 +3151,78 @@ fn indexed_seek_bounds_realistic_history() {
     }
     println!("10k indexed source, {pages} pages, at most {WINDOW} decoded/window, scan={elapsed:?}, 100 idle seeks={:?}, {plan}",start.elapsed());
 }
+
+#[cfg(feature = "read-grpc")]
+#[test]
+fn latest_interleaves_appends_and_retention_without_moving_the_cut() {
+    use reads::Break;
+    let dir = private_temp();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let now = clock.clone();
+    let store = Store::open_limits(
+        dir.path(),
+        ["a", "b"]
+            .into_iter()
+            .map(|node| NodePolicy {
+                node: node.into(),
+                labels: false,
+                supported: true,
+                relay: None,
+            })
+            .collect(),
+        Arc::new(move || now.load(Ordering::SeqCst)),
+        Limits {
+            rows: 4,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    store.enable_read_checkpoints().unwrap();
+    let append = |node: &str, seq: i64| {
+        let mut p = page(seq);
+        p.node = node.into();
+        p.events[0].from = Some(format!("bot@{node}"));
+        store
+            .ingest_page(node, &store.cursor(node).unwrap(), p)
+            .unwrap();
+    };
+    for n in 1..=3 {
+        append("a", n);
+        append("b", n);
+    }
+    let sources = [("a", b"scope-a".as_slice()), ("b", b"scope-b".as_slice())];
+    let read = |before: &[u8]| store.latest(&sources, before, 2, |_, event| Some(event.clone()));
+    let first = read(&[]).unwrap();
+    let ids = |rows: &[(String, String, i64, ExportEvent)]| {
+        rows.iter()
+            .map(|(node, _, _, event)| format!("{node}{}", event.sequence))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&first.rows), ["b3", "b2"]);
+    append("b", 4);
+    clock.store(NOW + 1, Ordering::SeqCst);
+    append("a", 4);
+    let second = read(&first.before).unwrap();
+    assert_eq!(ids(&second.rows), ["b1", "a3"]);
+    assert_eq!(second.watch_from, first.watch_from);
+    let third = read(&second.before).unwrap();
+    assert_eq!(ids(&third.rows), ["a2", "a1"]);
+    assert!(third.before.is_empty());
+    assert_eq!(ids(&read(&[]).unwrap().rows), ["a4", "b4"]);
+    for (i, (node, binding)) in sources.into_iter().enumerate() {
+        let live = store
+            .read_after(node, binding, &first.watch_from[i], 10, |e| Some(e.clone()))
+            .unwrap();
+        assert_eq!(live.events.len(), 1);
+        assert_eq!(live.events[0].0.sequence, 4);
+    }
+    assert_eq!(
+        store
+            .latest(&sources[..1], &first.before, 2, |_, _| None)
+            .err(),
+        Some(Break::Reset)
+    );
+    append("a", 5);
+    assert_eq!(read(&second.before).err(), Some(Break::Retention));
+    assert!(read(&[]).unwrap().truncated);
+}
