@@ -1373,10 +1373,8 @@ async fn test_oracle_11_reply_only_from_the_recorded_recipient() {
 }
 
 // =============================================================================
-// Idempotency (gate idem-verify-v0 F3): message-ID deduplication means the message was
-// delivered once. A recorded failure is not a delivery, so a keyed retry (the same
-// message ID) after the peer failed to deliver is delivered.
-// Mutant: answer a recorded failure from its record => RED.
+// Idempotency: custody owns the original job after a definitive pre-write failure.
+// A same-ID retry observes that acceptance and never starts another delivery.
 // =============================================================================
 
 /// A Claude fake on `sessions_dir` whose inbox socket is bound only when `bind` is called.
@@ -1443,9 +1441,8 @@ async fn keyed_send(node: &Node, to: &str, text: &str, key: Option<&str>) -> (u1
     )
 }
 
-/// A federated send whose peer failed to deliver (the recipient's inbox was down) is
-/// retried with its key once the inbox is back. Arm K: keyed (same message ID). Arm U:
-/// unkeyed (a fresh ID), the control that the recipient is deliverable again.
+/// A down inbox leaves the original committed job pending. The keyed retry
+/// observes the same custody record and the original job later delivers once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_idem_keyed_retry_after_peer_delivery_failure_delivers() {
     let m = mesh(true, true).await;
@@ -1470,22 +1467,84 @@ async fn test_idem_keyed_retry_after_peer_delivery_failure_delivers() {
     }
     let kto = format!("{kid}@eve.b");
     let uto = format!("{uid}@eve.b");
-    let k1 = keyed_send(&m.a, &kto, "fed-k", Some("k-fed")).await;
-    let u1 = keyed_send(&m.a, &uto, "fed-u", None).await;
-    let krx = bind_inbox(&ksock);
-    let urx = bind_inbox(&usock);
-    let k2 = keyed_send(&m.a, &kto, "fed-k", Some("k-fed")).await;
-    let u2 = keyed_send(&m.a, &uto, "fed-u", None).await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    let kn = krx.lock().unwrap().len();
-    let un = urx.lock().unwrap().len();
-    eprintln!(
-        "K first={k1:?} retry={k2:?} delivered={kn} | U first={u1:?} retry={u2:?} delivered={un}"
+    let query = |db: &rusqlite::Connection, id: &str| {
+        db.query_row(
+            "SELECT a.commit_id,m.outcome,p.job FROM mail_acceptance a
+             JOIN messages m ON m.id=a.intent_id
+             LEFT JOIN mail_pending p ON p.intent_id=a.intent_id AND p.commit_id=a.commit_id
+             WHERE a.intent_id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<Vec<u8>>>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    let db = rusqlite::Connection::open_with_flags(
+        m._b.tmp.path().join("node.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    db.busy_timeout(Duration::from_secs(1)).unwrap();
+
+    let first = keyed_send(&m.a, &kto, "fed-k", Some("k-fed")).await;
+    assert_eq!(first.0, 202, "{first:?}");
+    assert_eq!(first.1["outcome"], "accepted", "{first:?}");
+    let id = first.1["message_id"].as_str().unwrap();
+    let original = query(&db, id);
+    assert_eq!(original.1, "accepted");
+    assert!(
+        original.2.is_some(),
+        "definite pre-write failure lost the pending job"
     );
-    assert_ne!(k1.0, 202, "the inbox is down: {k1:?}");
-    assert_eq!(k2.0, 202, "{k2:?}");
-    assert_eq!(un, 1, "control: the recipient is deliverable again");
-    assert_eq!(kn, 1, "a keyed retry after a peer-side failure delivers");
+
+    let retry = keyed_send(&m.a, &kto, "fed-k", Some("k-fed")).await;
+    assert_eq!(retry.0, 202, "{retry:?}");
+    assert_eq!(retry.1["message_id"], id);
+    assert_eq!(
+        query(&db, id),
+        original,
+        "retry changed the original custody"
+    );
+
+    let keyed_inbox = bind_inbox(&ksock);
+    let unkeyed_inbox = bind_inbox(&usock);
+    let unkeyed = keyed_send(&m.a, &uto, "fed-u", None).await;
+    assert_eq!(unkeyed.0, 202, "{unkeyed:?}");
+    assert_ne!(unkeyed.1["message_id"], id);
+    assert_eq!(unkeyed.1["outcome"], "delivered", "{unkeyed:?}");
+
+    // The daemon's ordinary custody scheduler scans every 30 seconds.
+    tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let state = query(&db, id);
+            assert_eq!(state.0, original.0);
+            assert!(keyed_inbox.lock().unwrap().len() <= 1);
+            if state.1 == "delivered"
+                && keyed_inbox.lock().unwrap().len() == 1
+                && unkeyed_inbox.lock().unwrap().len() == 1
+            {
+                assert!(
+                    state.2.is_none(),
+                    "delivered message retained pending custody"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the original custody job did not deliver after the inbox returned");
+    let after = keyed_send(&m.a, &kto, "fed-k", Some("k-fed")).await;
+    assert_eq!(after.0, 202, "{after:?}");
+    assert_eq!(after.1["message_id"], id);
+    assert_eq!(query(&db, id), (original.0, "delivered".into(), None));
+    assert_eq!(keyed_inbox.lock().unwrap().len(), 1);
+    assert_eq!(unkeyed_inbox.lock().unwrap().len(), 1);
 }
 
 // =============================================================================
