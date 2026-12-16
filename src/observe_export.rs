@@ -22,6 +22,7 @@ pub(crate) const REPLY_ID_HEADER: &str = "x-xmsg-observe-reply-id";
 #[derive(Clone, Debug)]
 pub struct Scope {
     pub(crate) reply_transport_ids: bool,
+    pub(crate) reply_transport_ids_requested: bool,
     pub(crate) recipient_receipts: bool,
     node: String,
     targets: Option<BTreeSet<String>>,
@@ -67,6 +68,7 @@ impl Scope {
         Ok(Self {
             recipient_receipts: false,
             reply_transport_ids: false,
+            reply_transport_ids_requested: false,
             node: node.into(),
             targets,
             effective_labels,
@@ -89,6 +91,19 @@ impl Scope {
                 (Some(_), None) => false,
                 (Some(current), Some(earlier)) => earlier.is_subset(current),
             }
+    }
+
+    pub(crate) fn with_reply_transport_ids(mut self, requested: bool, granted: bool) -> Self {
+        self.reply_transport_ids_requested = requested;
+        self.reply_transport_ids = requested && granted;
+        if requested && !granted {
+            // Preserve the legacy fingerprint for metadata omissions without an explicit denial.
+            let mut hash = Sha256::new();
+            hash.update(b"xmsg:observe:reply-transport-denied:v1:");
+            hash.update(self.fingerprint.as_bytes());
+            self.fingerprint = hex::encode(hash.finalize());
+        }
+        self
     }
 
     pub fn fingerprint(&self) -> &str {

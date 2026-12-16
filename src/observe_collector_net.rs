@@ -1595,8 +1595,9 @@ impl Client {
             return Err(Error::Unsupported);
         }
         let body_read = path.starts_with("/fed/v2/observe/message?");
-        let reply_transport_ids =
-            source.relay.is_none() && path.starts_with("/fed/v2/observe/events?");
+        let reply_transport_ids = source.relay.is_none()
+            && (path.starts_with("/fed/v2/observe/events?")
+                || path.starts_with("/fed/v2/observe/snapshot?"));
         let direct_snapshot =
             source.relay.is_none() && path.starts_with("/fed/v2/observe/snapshot?");
         let text_batch = path == "/fed/v2/observe/texts";
