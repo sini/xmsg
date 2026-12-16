@@ -25,6 +25,15 @@ This document records internal engineering invariants, security boundaries, and 
 
 ## 2. Verification & CI Discipline
 
+For new or changed public or cross-layer behavior, name the normative contract and clause, the layer
+that owns the decision, and a boundary test with the observable failure if another layer takes it over.
+Carry all three in the ready-for-review report and handoff. Internal fixes use normal review.
+
+The executor consumes the public client only. Run `python3 scripts/executor-client-guard.py`
+to check the direct Cargo declarations and feature forwarding, including target and test tables.
+There are no exceptions. This offline check runs in the existing MSRV job when enabled. It does
+not resolve third-party dependencies or check generated wire bindings.
+
 - **Codex pin and writer-lock lifecycle (`XF6`):** The real harness check in `ci/flake.nix` / `ci/tests/harness-checks.nix` uses Codex 0.166.0. Its `WriterLockGuard` releases by closing the file and removing its path under the home coordination lock, without explicitly unlocking a reused inode. Darwin can emit a delayed `NOTE_FUNLOCK` when an old explicitly-unlocked open file description finally closes, revoking a new live identity on that same inode. Every Codex pin bump must review this upstream dependency and re-run `retained_previous_description_cannot_revoke_recreated_writer_lease` and the close-only handover probe on macOS. C17/C18 fixtures allocate a replacement while the old inode exists and rename it over the path, guaranteeing separate generations even on filesystems that immediately recycle freed inode numbers. Codex itself uses close/remove/create; same-inode revocation cells remain separate.
 
 - Run all Rust checks (`cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt -- --check`) and Nix checks (`nix develop ./ci --command ci`, `nix flake check ./ci`).

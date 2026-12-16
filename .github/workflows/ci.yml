@@ -292,6 +292,8 @@ jobs:
       - uses: ./.github/actions/linux-nix
       - name: Guard Mission Control command fixtures and private native review
         run: python3 scripts/mission-control-command-guard.py
+      - name: Check the executor's client-only dependency
+        run: python3 scripts/executor-client-guard.py
       - name: Build the locked default features on the declared minimum Rust
         run: |
           msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
