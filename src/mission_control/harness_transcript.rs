@@ -9,7 +9,7 @@ const MAX_CURSORS: usize = 64;
 
 pub(super) fn entitled(record: &Record, node: &str) -> bool {
     use super::authority::Scope;
-    if record.revoked || record.class != Class::Browser {
+    if record.revoked || !matches!(record.class, Class::Browser | Class::Native) {
         return false;
     }
     match &record.grants {
