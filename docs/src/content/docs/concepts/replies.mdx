@@ -108,9 +108,13 @@ Each envelope that xmsg delivers to a recipient has a reply instruction footer:
     root is still parked leaves the window's deadline in place. Deliberate `SessionEnd` or
     unsubscribe parking does not become an automatic recovery candidate.
   - The daemon rechecks the same persisted owner, trusted executable, writer lease and rollout
-    for recovery candidates with pending messages or whose last live observation has aged out of
-    the reply TTL. Queued work uses the restricted live relay, with background retries that start
-    at one second and back off to at most thirty seconds.
+    for recovery candidates, including idle interactive Codex sessions when the persisted record
+    binds the prior root, thread and generation alongside matching boot ID, UID, PID and start
+    time (rechecked at publication). Legacy records lacking boot or UID proof, or roots whose
+    process or identity changed, stay parked (`awaiting_reattestation`) with queued work preserved
+    until the client re-registers through its normal authenticated path. Queued work uses the
+    restricted live relay, with background retries that start at one second and back off to at
+    most thirty seconds.
   - Until recovery succeeds, the root appears as `awaiting_reattestation` in the inactive list,
     rather than as live. Revocation or a changed owner ends automatic recovery. An attributed
     MCP call or hook can still use the normal resume checks; an unknown root needs registration.
