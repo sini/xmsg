@@ -595,7 +595,7 @@ impl Daemon {
 
         let ready_file = self.codex_home.join(format!("{root_id}.ready"));
         let payload = json!({"session_id": root_id, "source": "startup", "cwd": "/w"}).to_string();
-        let child = spawn::command("python3")
+        let mut child = spawn::command("python3")
             .scrub_agy_env()
             .env("CODEX_HOME", &self.codex_home)
             .env_remove("XMSG_CODEX_HOME")
@@ -627,6 +627,8 @@ time.sleep(60)\n",
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+        let _ = child.kill();
+        let _ = child.wait();
         panic!("codex_root {root_id} never finished SessionStart hook");
     }
 
