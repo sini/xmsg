@@ -75,31 +75,63 @@ pub(super) fn enqueue(
     Ok(())
 }
 
+pub(super) struct Claimed {
+    id: String,
+    commit: String,
+    job: Vec<u8>,
+}
+
+impl Claimed {
+    pub(super) fn restore_after_connect_failure(self, state: &FedState) -> Result<(), AppError> {
+        let db = state.db.lock().map_err(internal)?;
+        let tx = crate::observe_effects::transaction(&state.db, &db).map_err(internal)?;
+        let restored = tx
+            .execute(
+                "INSERT INTO mail_pending(intent_id,commit_id,job)
+             SELECT a.intent_id,a.commit_id,?3 FROM mail_acceptance a
+             JOIN messages m ON m.id=a.intent_id
+             WHERE a.intent_id=?1 AND a.commit_id=?2 AND m.outcome='delivery_unknown'",
+                params![self.id, self.commit, self.job],
+            )
+            .map_err(internal)?;
+        if restored != 1 {
+            return Err(AppError::AcceptanceGap);
+        }
+        storage::update_message_outcome(&tx, &self.id, "accepted").map_err(internal)?;
+        tx.commit().map_err(internal)
+    }
+}
+
 // Once the claim commits, a crash cannot distinguish a started provider from a completed one.
 pub(super) fn claim(
     state: &FedState,
     id: &str,
     commit: &str,
     outcome: &str,
-) -> Result<bool, AppError> {
+) -> Result<Option<Claimed>, AppError> {
     let db = state.db.lock().map_err(internal)?;
     let tx = crate::observe_effects::transaction(&state.db, &db).map_err(internal)?;
-    if tx
-        .execute(
-            "DELETE FROM mail_pending WHERE intent_id=? AND commit_id=?",
+    let Some(job) = tx
+        .query_row(
+            "DELETE FROM mail_pending WHERE intent_id=? AND commit_id=? RETURNING job",
             params![id, commit],
+            |row| row.get(0),
         )
+        .optional()
         .map_err(internal)?
-        == 0
-    {
-        return Ok(false);
-    }
+    else {
+        return Ok(None);
+    };
     if storage::get_message(&tx, id).map_err(internal)?.is_none() {
         return Err(AppError::AcceptanceGap);
     }
     storage::update_message_outcome(&tx, id, outcome).map_err(internal)?;
     tx.commit().map_err(internal)?;
-    Ok(true)
+    Ok(Some(Claimed {
+        id: id.into(),
+        commit: commit.into(),
+        job,
+    }))
 }
 
 pub async fn recover_pending_mail(state: Arc<FedState>) -> Result<usize, AppError> {
@@ -165,7 +197,10 @@ pub async fn recover_pending_mail(state: Arc<FedState>) -> Result<usize, AppErro
         )
         .await
         {
-            Ok(_) => recovered += 1,
+            Ok(submission) if submission.delivery.outcome.as_deref() != Some("accepted") => {
+                recovered += 1;
+            }
+            Ok(_) => {}
             Err(
                 AppError::BadRequest(_)
                 | AppError::OpDenied(_)

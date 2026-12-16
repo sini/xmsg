@@ -235,6 +235,16 @@ pub(crate) async fn deliver_to_socket_checked<'a>(
     let connect_fut = UnixStream::connect(socket_path);
     let mut stream = match timeout(SOCKET_TIMEOUT, connect_fut).await {
         Ok(Ok(s)) => s,
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Err(AppError::InboxConnectUnavailable(format!(
+                "socket connect failed: {e}"
+            )));
+        }
         Ok(Err(e)) => {
             return Err(AppError::InboxUnavailable(format!(
                 "socket connect failed: {e}"
