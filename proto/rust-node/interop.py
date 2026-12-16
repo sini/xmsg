@@ -10,19 +10,25 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import grpc
+from xmsg.directory.v1 import directory_pb2 as d
+from xmsg.directory.v1.directory_pb2_grpc import DirectoryStub
 from xmsg.history.v1 import history_pb2 as pb
 from xmsg.history.v1.history_pb2_grpc import HistoryStub
 
 
 @contextmanager
 def child(*args):
-    process = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
+    process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         yield process
     finally:
         if process.poll() is None:
             process.kill()
         process.wait(timeout=5)
+
+
+def source():
+    return pb.Source(source_id="journal", scope_id="public")
 
 
 def page(stub, token, source="journal", scope="public"):
@@ -41,7 +47,6 @@ with tempfile.TemporaryDirectory() as root:
     db = Path(root) / "reader.sqlite"
     with child(sys.argv[1], root, "stall") as node:
         with child(*reader, node.stdout.readline().strip(), db) as client:
-            assert client.stdout.readline().strip() == "UNSUPPORTED Watch"
             first = client.stdout.readline().strip()
             assert first.startswith("APPLIED "), first
             node.kill()
@@ -71,14 +76,8 @@ with tempfile.TemporaryDirectory() as root:
             for frames in (page(stub, token, scope="other"), page(stub, token, source="other"),
                            page(stub, b"unknown")):
                 assert frames == [pb.Frame(gap=pb.GAP_RESET_REQUIRED)]
-            try:
-                list(stub.Watch(pb.Resume(), timeout=5))
-            except grpc.RpcError as exc:
-                assert exc.code() == grpc.StatusCode.UNIMPLEMENTED
-            else:
-                raise AssertionError("Watch must be unsupported")
-    print("PASS +1h restart, m-1..m-6 exactly once including two late arrivals, stable IDs")
-    print("PASS unknown, wrong source and wrong scope tokens reset, Watch UNIMPLEMENTED")
+            assert pb.OPERATION_WATCH in stub.Describe(source(), timeout=5).supported
+    print("PASS unknown, wrong source and wrong scope tokens reset, Watch advertised")
 
     with child(sys.argv[1], root, "expire") as node:
         with grpc.insecure_channel(node.stdout.readline().strip()) as channel:
@@ -94,3 +93,132 @@ with tempfile.TemporaryDirectory() as root:
         with grpc.insecure_channel(node.stdout.readline().strip()) as channel:
             assert page(HistoryStub(channel), last) == [pb.Frame(gap=pb.GAP_EPOCH_CHANGED)]
     print("PASS source epoch change explicit")
+
+
+def expect(process, prefix):
+    line = process.stdout.readline().strip()
+    assert line.startswith(prefix), (prefix, line)
+    return line
+
+
+def advance(node, seq, operation="append"):
+    node.stdin.write(operation + "\n")
+    node.stdin.flush()
+    assert expect(node, "APPLIED ") == f"APPLIED {seq}"
+
+
+def checkpoint(file):
+    with sqlite3.connect(file) as connection:
+        return connection.execute("SELECT cursor FROM checkpoint").fetchone()[0]
+
+
+def committed(file, count):
+    with sqlite3.connect(file) as connection:
+        rows = connection.execute("SELECT id,body FROM events ORDER BY rowid").fetchall()
+        assert len({key for key, _ in rows}) == count
+        assert [json.loads(body)["sequence"] for _, body in rows] == list(range(1, count + 1))
+
+
+def check_directory(data, seq, capability):
+    endpoint, service = data.endpoints
+    assert endpoint.harness == "papertrail" and endpoint.registration == d.REGISTRATION_REGISTERED
+    assert endpoint.HasField("transcript_page") == (capability is not None)
+    if capability is not None:
+        assert endpoint.transcript_page == capability
+    assert endpoint.activity.revision == seq and endpoint.activity.incarnation == 1
+    assert endpoint.activity.state == (d.Activity.STATE_IDLE if seq % 2 else d.Activity.STATE_WORKING)
+    assert data.activity_complete == (seq % 2 == 0)
+    assert data.coverage == (d.Inventory.COVERAGE_PARTIAL if seq % 2 else d.Inventory.COVERAGE_COMPLETE)
+    assert service.kind == d.KIND_SERVICE and not service.HasField("activity")
+    assert not service.HasField("transcript_page")
+
+
+
+signal.alarm(60)
+with tempfile.TemporaryDirectory() as root:
+    db = Path(root) / "reader.sqlite"
+    watcher = [sys.executable, Path(__file__).resolve().parents[1] / "read-client/watch.py"]
+    selection = d.Selection(source_id="journal", scope_id="public")
+    with child(sys.argv[1], root, "live") as node:
+        addr = node.stdout.readline().strip()
+        subprocess.run([*reader, addr, db], check=True, capture_output=True, timeout=10)
+        committed(db, 4)
+        old = checkpoint(db)
+        with grpc.insecure_channel(addr) as channel:
+            directory = DirectoryStub(channel)
+            initial = directory.Snapshot(selection, timeout=5)
+            check_directory(initial, 4, None)
+            advance(node, 5)
+            updates = directory.Watch(d.Resume(selection=selection, after=initial.after), timeout=15)
+            changed = next(updates).replacement
+            check_directory(changed, 5, d.TRANSCRIPT_PAGE_V1)
+            assert changed.observed_at == initial.observed_at and changed.after != initial.after
+            assert next(updates).ready == changed.after
+            with child(*watcher, addr, db) as client:
+                expect(client, "APPLIED ")
+                expect(client, "READY")
+                committed(db, 5)
+                advance(node, 6)
+                expect(client, "APPLIED ")
+                fresh = next(updates).replacement
+                check_directory(fresh, 6, d.TRANSCRIPT_PAGE_UNAVAILABLE)
+                committed(db, 6)
+                node.kill()
+                node.wait(timeout=5)
+                expect(client, "INTERRUPTED")
+                assert client.wait(timeout=5) == 75
+    print("PASS Page(4) → append 5 → Watch(5) → live 6 → kill, durable 1..6 exactly once")
+    print("PASS declared provider activity + absent, PageV1, unavailable; coverage and inbox-only preserved")
+
+    with child(sys.argv[1], root, "resume") as node:
+        addr = node.stdout.readline().strip()
+        advance(node, 7)
+        with grpc.insecure_channel(addr) as channel:
+            history = HistoryStub(channel)
+            directory = DirectoryStub(channel)
+            for resume in (pb.Resume(source=source(), after=fresh.after),
+                           pb.Resume(source=pb.Source(source_id="journal", scope_id="other"), after=old),
+                           pb.Resume(source=pb.Source(source_id="other", scope_id="public"), after=old),
+                           pb.Resume(source=source())):
+                assert list(history.Watch(resume, timeout=5)) == [pb.Frame(gap=pb.GAP_RESET_REQUIRED)]
+            for resume in (d.Resume(selection=selection, after=old),
+                           d.Resume(selection=d.Selection(source_id="journal", scope_id="other"), after=fresh.after)):
+                assert list(directory.Watch(resume, timeout=5)) == [d.Update(gap=d.Update.GAP_RESET_REQUIRED)]
+            updates = directory.Watch(d.Resume(selection=selection, after=fresh.after), timeout=15)
+            latest = next(updates).replacement
+            check_directory(latest, 7, None)
+            assert next(updates).ready == latest.after
+            with child(*watcher, addr, db) as client:
+                expect(client, "APPLIED ")
+                expect(client, "READY")
+                advance(node, 8)
+                expect(client, "APPLIED ")
+                check_directory(next(updates).replacement, 8, d.TRANSCRIPT_PAGE_V1)
+                committed(db, 8)
+                before_lag = checkpoint(db)
+                advance(node, 16, "burst")
+                expect(client, "GAP_LAGGED")
+                assert client.wait(timeout=5) == 76
+                assert next(updates).gap == d.Update.GAP_LAGGED
+                assert list(updates) == []
+                assert checkpoint(db) == before_lag
+            with child(*watcher, addr, db) as client:
+                for _ in range(8):
+                    expect(client, "APPLIED ")
+                expect(client, "READY")
+                committed(db, 16)
+    print("PASS new channels resume after 6, wrong scope/source/family reset, burst over 4 slots → LAGGED")
+    print("PASS rejected lag cursor advance; fresh Watch resumed 9..16 without duplicates")
+
+    with child(sys.argv[1], root, "expire") as node:
+        with grpc.insecure_channel(node.stdout.readline().strip()) as channel:
+            stub = HistoryStub(channel)
+            assert list(stub.Watch(pb.Resume(source=source(), after=old), timeout=5)) == [
+                pb.Frame(gap=pb.GAP_RETENTION)]
+    with child(sys.argv[1], root, "rotate") as node:
+        with grpc.insecure_channel(node.stdout.readline().strip()) as channel:
+            assert list(HistoryStub(channel).Watch(pb.Resume(source=source(), after=old), timeout=5)) == [
+                pb.Frame(gap=pb.GAP_EPOCH_CHANGED)]
+            assert list(DirectoryStub(channel).Watch(d.Resume(selection=selection, after=fresh.after), timeout=5)) == [
+                d.Update(gap=d.Update.GAP_EPOCH_CHANGED)]
+    print("PASS Watch late retention and epoch changes explicit; Directory invalidates previous epoch")
