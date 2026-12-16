@@ -112,7 +112,7 @@ async fn inner(
             _ => return Err(Refusal::INVALID),
         }
     };
-    let reply = issuer.command(&record, "http", command)?;
+    let reply = issuer.command_network(&record, "http", command).await?;
     let reply = issuer.await_executor_receipt(&record, reply).await?;
     {
         let state = issuer.authority.locked()?;

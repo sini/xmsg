@@ -176,26 +176,34 @@ pub(super) async fn read_remote(
         return (Read::Failed("unreachable".into()), None);
     };
     let request = request(session, generation, after);
-    let claimed = {
-        let Ok(state) = issuer.authority.locked() else {
-            return (Read::Withdrawn, None);
-        };
-        let Some(claimed) = actor(&state, record, node) else {
-            return (Read::Withdrawn, None);
-        };
-        if audit(
-            &state,
-            record,
-            node,
-            &request,
-            "remote_executor_intent",
-            "started",
-        )
-        .is_err()
-        {
-            return (Read::Failed("unavailable".into()), None);
-        }
-        claimed
+    let audit_record = record.clone();
+    let audit_node = node.to_owned();
+    let audit_request = request.clone();
+    let claimed = match issuer
+        .run_authority(move |authority| {
+            let state = authority.locked()?;
+            let Some(claimed) = actor(&state, &audit_record, &audit_node) else {
+                return Err(super::authority::AuthorityError::Denied);
+            };
+            if audit(
+                &state,
+                &audit_record,
+                &audit_node,
+                &audit_request,
+                "remote_executor_intent",
+                "started",
+            )
+            .is_err()
+            {
+                return Err(super::authority::AuthorityError::Storage);
+            }
+            Ok(claimed)
+        })
+        .await
+    {
+        Ok(claimed) => claimed,
+        Err(super::authority::AuthorityError::Denied) => return (Read::Withdrawn, None),
+        Err(_) => return (Read::Failed("unavailable".into()), None),
     };
     let body = serde_json::json!({
         "actor":{"iss":claimed.iss,"sub":claimed.sub,"class":"owner","grant":"live_view"},

@@ -285,15 +285,24 @@ pub(super) async fn capture(
         }
     };
     if result.is_err() {
-        let state = issuer.authority.locked().map_err(|_| Code::Unavailable)?;
-        audit(
-            &state,
-            &current,
-            "pane_view_complete",
-            target,
-            "unavailable",
-            request_id.as_deref(),
-        )?;
+        let audit_record = current.clone();
+        let audit_target = target.clone();
+        let audit_request_id = request_id.clone();
+        issuer
+            .run_authority(move |authority| {
+                let state = authority.locked()?;
+                audit(
+                    &state,
+                    &audit_record,
+                    "pane_view_complete",
+                    &audit_target,
+                    "unavailable",
+                    audit_request_id.as_deref(),
+                )
+                .map_err(|_| super::authority::AuthorityError::Storage)
+            })
+            .await
+            .map_err(|_| Code::Unavailable)?;
     }
     result
 }
