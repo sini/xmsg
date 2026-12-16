@@ -699,14 +699,22 @@ async fn claude_hook_never_acking_server_is_bounded_at_500ms() {
     let sock_path = dir.path().join("agent.sock");
     let listener = UnixListener::bind(&sock_path).unwrap();
 
-    // Accept and read the frame, then hold the socket open without acking.
+    // Accept and read the frame, then measure how long the hook holds the socket open waiting
+    // for an ack without sending one (excluding process spawn/startup overhead).
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
-        use tokio::io::{AsyncBufReadExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         if let Ok((stream, _)) = listener.accept().await {
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             let _ = reader.read_line(&mut line).await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            let ack_start = Instant::now();
+            let mut eof = [0u8; 1];
+            let closed = matches!(
+                tokio::time::timeout(Duration::from_secs(3), reader.read(&mut eof)).await,
+                Ok(Ok(0))
+            );
+            let _ = ack_tx.send((closed, ack_start.elapsed()));
         }
     });
 
@@ -720,7 +728,6 @@ async fn claude_hook_never_acking_server_is_bounded_at_500ms() {
     })
     .to_string();
     let sock_arg = sock_path.to_string_lossy().into_owned();
-    let t0 = Instant::now();
     let output = tokio::task::spawn_blocking(move || {
         use std::io::Write;
         let mut child = std::process::Command::new(bin)
@@ -740,16 +747,15 @@ async fn claude_hook_never_acking_server_is_bounded_at_500ms() {
     })
     .await
     .unwrap();
-    let elapsed = t0.elapsed();
+    let (closed, ack_elapsed) = ack_rx.await.unwrap();
     assert!(
         output.status.success(),
         "hook exited {:?} against silent server",
         output.status.code()
     );
     assert!(
-        elapsed <= Duration::from_millis(750),
-        "hook against never-acking server took {:?} (must be bounded at <= 500ms + process overhead)",
-        elapsed
+        closed && ack_elapsed <= Duration::from_millis(750),
+        "hook ack wait against never-acking server took {ack_elapsed:?} (closed={closed}, must be bounded at <= 500ms + jitter)"
     );
 
     server.abort();
