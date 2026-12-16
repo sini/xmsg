@@ -603,10 +603,13 @@ def main() -> int:
         community_hits = []
         community_srv = start_oidc_idp(pki, community_origin, community_port, community_hits)
 
-        proxy_port = free_port()
-        collector_port = free_port()
+        # Reserve the collector port until the proxy has bound its own port.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            collector_port = reservation.getsockname()[1]
+            proxy_srv = start_reverse_proxy(pki, 0, collector_port, args.mutant)
+            proxy_port = proxy_srv.server_address[1]
         proxy_origin = f"https://127.0.0.1:{proxy_port}"
-        proxy_srv = start_reverse_proxy(pki, proxy_port, collector_port, args.mutant)
 
         secret_file = work / "oidc-secret"
         secret_file.write_text("fixture-client-secret\n")
