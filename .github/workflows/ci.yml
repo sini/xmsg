@@ -330,6 +330,8 @@ jobs:
         run: python3 scripts/mission-control-command-guard.py
       - name: Check the executor's client-only dependency
         run: python3 scripts/executor-client-guard.py
+      - name: Regenerate history bindings and exercise independent resume
+        run: nix build -L --no-link -f proto/default.nix check
       - name: Build the locked default features on the declared minimum Rust
         run: |
           msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')

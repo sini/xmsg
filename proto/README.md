@@ -1,0 +1,53 @@
+# History page and continuity
+
+[xmsg.history.v1](xmsg/history/v1/history.proto) is an experimental public gRPC contract.
+Only the fixture serves it. Existing Mission Control WebSocket clients and stored v1 bytes stay unchanged.
+
+## Contract
+
+1. **Discovery.** Describe lists the operations supported for a source and scope.
+   An omitted operation in a successful list is unsupported. A failed description leaves
+   support unknown. Ignore unknown operation numbers. Support never implies permission.
+   A call to an unimplemented method returns gRPC UNIMPLEMENTED.
+2. **Page.** The source owns ordering and retention. Supply a stable source ID, an
+   authorized scope ID and a limit of 1–100 visible events. Start with empty after for
+   the earliest retained visible event. Each Event has a nonempty stable ID within the
+   source, opaque body and nonempty exclusive continuation. A successful page sends
+   zero to limit events in order, one PageEnd, then OK. PageEnd.after covers all scanned
+   records, including invisible ones. If has_more is true, it must advance even on an
+   empty page. False means caught up at the source fence.
+3. **Recovery.** The reader must commit each visible effect with its continuation
+   atomically, then save the page checkpoint on successful termination. Resume from
+   the last committed token on a new connection. For example, after committing A
+   and losing the stream before B, ask for Page after A. The next event is B.
+   A missing end or non-OK status never proves completion. Clients must not derive
+   offsets from tokens. A source must bind tokens to the effective reader, selection,
+   source and epoch. Permission is checked at the source on every call.
+4. **Breaks.** Instead of a successful page, a source can terminate with a typed
+   Gap and OK, without PageEnd. Retention loss, epoch change and invalid selection
+   require explicit reset. Never silently restart or treat an unknown frame as success.
+   Optional Watch continues after a nonempty checkpoint in the same order, emitting
+   events until cancellation, failure or a terminal gap. It has no PageEnd.
+
+## Reproduce
+
+From the repository root with Nix and the locked dependencies available, run
+
+```sh
+nix build -L --no-link -f proto/default.nix check
+out=$(nix build --no-link --print-out-paths -f proto/default.nix generated)
+diff -ru "$out/rust" proto/generated/rust
+diff -ru "$out/ts" proto/generated/ts
+```
+
+To refresh bindings, replace the two generated directories with their counterparts
+from the output. The lock pins protoc, Prost, protobuf-es and the Python gRPC toolchain.
+Use Rust messages with prost and the TypeScript service descriptor with @bufbuild/protobuf.
+The Python stubs are generated in the Nix output only. No workspace dependency is needed.
+
+[read.py](client/read.py) uses the generated Python API, gRPC and SQLite. The
+[fixture](client/fixture.py) kills the [loopback node](client/node.py) after the
+first durable event, restarts both processes and verifies exact IDs and page ends.
+It also checks a changed scope and a missing Watch method. The node has one fixed
+public selection and a static event set. It exercises neither production admission
+nor real retention, epoch rotation or live Watch.
