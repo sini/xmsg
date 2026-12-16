@@ -332,3 +332,178 @@ async fn no_replay_when_legacy_acceptance_cannot_prove_intent() {
     assert!(gap.commit_id.is_empty());
     assert_eq!(counts(&node), (1, 0));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custody_child() {
+    let Some(root) = std::env::var_os("XMSG_FIXTURE_CUSTODY_DIR") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let pin = fs::read_to_string(root.join("source.pin")).unwrap();
+    let node = create_test_node("peer-b", TARGET, "worker-b", vec![config(&pin)], None).await;
+    fs::remove_file(
+        node.sessions_dir
+            .join(format!("{}.json", std::process::id())),
+    )
+    .unwrap();
+    for entry in fs::read_dir(root.join("sessions")).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), node.sessions_dir.join(entry.file_name())).unwrap();
+    }
+    let db = rusqlite::Connection::open(root.join("custody.sqlite")).unwrap();
+    storage::init_db(&db).unwrap();
+    *node.db.lock().unwrap() = db;
+    xmsg::fed::MAIL_CUSTODY_CHECKPOINT
+        .set(|after_call| {
+            if after_call != std::env::var_os("XMSG_FIXTURE_AFTER_CALL").is_some() {
+                return;
+            }
+            println!("COMMITTED");
+            io::stdout().flush().unwrap();
+            loop {
+                std::thread::park();
+            }
+        })
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    println!("BOUND {} {}", listener.local_addr().unwrap(), node.pin);
+    io::stdout().flush().unwrap();
+    serve(listener, node.state.fed_state.clone().unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn killed_after_commit_recovers_only_original_job() {
+    crash_case(false, false).await;
+}
+
+#[tokio::test]
+async fn killed_after_provider_call_does_not_reinvoke() {
+    crash_case(true, false).await;
+}
+
+#[tokio::test]
+async fn restart_cannot_deliver_to_replacement() {
+    crash_case(false, true).await;
+}
+
+async fn crash_case(after_call: bool, replace: bool) {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use xmsg::fed::recover_pending_mail;
+    let (node, addr, creds) = setup().await;
+    let root = node._tmp_dir.path();
+    fs::write(root.join("source.pin"), &creds.2).unwrap();
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    if after_call {
+        command.env("XMSG_FIXTURE_AFTER_CALL", "1");
+    }
+    let mut child = command
+        .args([
+            "--exact",
+            "direct::custody_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("XMSG_FIXTURE_CUSTODY_DIR", root)
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let msg = request(&creds, "crash");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut sender = None;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if let Some((_, bound)) = line.split_once("BOUND ") {
+                let (socket, pin) = bound.split_once(' ').unwrap();
+                let ch = channel(socket.parse().unwrap(), &creds, pin).await.unwrap();
+                let original = msg.clone();
+                sender = Some(tokio::spawn(async move {
+                    MessagingClient::new(ch).submit(original).await
+                }));
+            }
+            if line.contains("COMMITTED") {
+                child.kill().await.unwrap();
+                assert!(sender.take().unwrap().await.unwrap().is_err());
+                return;
+            }
+        }
+        panic!("child exited before custody commit");
+    })
+    .await
+    .unwrap();
+    let db = rusqlite::Connection::open(root.join("custody.sqlite")).unwrap();
+    storage::init_db(&db).unwrap();
+    let (committed, outcome, jobs): (String, String, i64) = db
+        .query_row(
+            "SELECT a.commit_id,m.outcome,(SELECT count(*) FROM mail_pending)
+         FROM mail_acceptance a JOIN messages m ON m.id=a.intent_id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(jobs, if after_call { 0 } else { 1 });
+    assert_eq!(
+        outcome,
+        if after_call {
+            "delivery_unknown"
+        } else {
+            "accepted"
+        }
+    );
+    *node.db.lock().unwrap() = db;
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let pending = client.submit(msg.clone()).await.unwrap().into_inner();
+    assert_eq!(pending.commit_id, committed);
+    assert_eq!(
+        pending.delivery(),
+        if after_call {
+            Delivery::Unknown
+        } else {
+            Delivery::Pending
+        }
+    );
+    if !after_call {
+        assert!(node.inbox_rx.lock().unwrap().is_empty());
+    }
+    let state = node.state.fed_state.clone().unwrap();
+    if replace {
+        let file = node
+            .sessions_dir
+            .join(format!("{}.json", std::process::id()));
+        let mut target: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        target["startedAt"] = json!(3000);
+        fs::write(file, target.to_string()).unwrap();
+        assert_eq!(recover_pending_mail(state).await.unwrap(), 0);
+        let blocked = client.submit(msg).await.unwrap().into_inner();
+        assert_eq!(blocked.delivery(), Delivery::Failed);
+        assert_eq!(blocked.commit_id, committed);
+        assert!(node.inbox_rx.lock().unwrap().is_empty());
+        return;
+    }
+    assert_eq!(
+        recover_pending_mail(state.clone()).await.unwrap(),
+        usize::from(!after_call)
+    );
+    assert_eq!(recover_pending_mail(state).await.unwrap(), 0);
+    let replay = client.submit(msg).await.unwrap().into_inner();
+    assert_eq!(replay.commit_id, committed);
+    assert_eq!(
+        replay.delivery(),
+        if after_call {
+            Delivery::Unknown
+        } else {
+            Delivery::Delivered
+        }
+    );
+    assert_eq!(counts(&node), (1, 1));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while node.inbox_rx.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
+}
