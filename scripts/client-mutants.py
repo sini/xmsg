@@ -225,10 +225,15 @@ def run_marked(directory, test, changed_source, marker):
     executable = Path(executables[0])
     digest = hashlib.sha256(executable.read_bytes()).hexdigest()
     source = hashlib.sha256()
-    for file in sorted(file for folder in ("src", "tests", "ci", "assets", "web") for file in (Path(directory) / folder).rglob("*") if file.is_file()):
+    for file in sorted(
+        file
+        for folder in ("src", "tests", "ci", "assets", "web", "proto/generated/rust", "proto/xmsg")
+        for file in (Path(directory) / folder).rglob("*")
+        if file.is_file()
+    ):
         source.update(str(file.relative_to(directory)).encode())
         source.update(file.read_bytes())
-    for file in ("Cargo.toml", "Cargo.lock"):
+    for file in ("Cargo.toml", "Cargo.lock", "build.rs"):
         source.update((Path(directory) / file).read_bytes())
     variant = source.hexdigest()
     # Test executable uniqueness and execution are enforced by the per-arm UUID marker
@@ -237,7 +242,11 @@ def run_marked(directory, test, changed_source, marker):
     if app is not None:
         app_digest = hashlib.sha256(app.read_bytes()).hexdigest()
         app_source = hashlib.sha256()
-        for file in sorted((Path(directory) / "src").rglob("*.rs")):
+        for file in sorted(
+            file
+            for folder in ("src", "proto/generated/rust")
+            for file in (Path(directory) / folder).rglob("*.rs")
+        ):
             app_source.update(str(file.relative_to(directory)).encode())
             app_source.update(file.read_bytes())
         app_variant = app_source.hexdigest()
@@ -285,9 +294,9 @@ def main():
     for name, filename, old, new, test in cases:
         with tempfile.TemporaryDirectory(prefix="xmsg-client-mutant-") as directory:
             dest = Path(directory)
-            for file in ("Cargo.toml", "Cargo.lock"):
+            for file in ("Cargo.toml", "Cargo.lock", "build.rs"):
                 shutil.copyfile(ROOT / file, dest / file)
-            for folder in ("src", "tests", "scripts", "ci", "assets", "web"):
+            for folder in ("src", "tests", "scripts", "ci", "assets", "web", "proto/generated/rust", "proto/xmsg"):
                 shutil.copytree(ROOT / folder, dest / folder, copy_function=shutil.copyfile)
             green = run(dest, test, changed_source=filename, label=f"{name}:baseline")
             marker = "forbidden dependencies absent with live daemon positive control" if test == "@graph" else "1 passed; 0 failed; 0 ignored"
