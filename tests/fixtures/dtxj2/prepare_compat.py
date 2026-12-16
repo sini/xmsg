@@ -11,6 +11,11 @@ def prepare(source, destination, newer):
     for directory in ("src", "tests"):
         shutil.copytree(source / directory, destination / directory,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    if (source / "build.rs").is_file():
+        shutil.copy2(source / "build.rs", destination / "build.rs")
+    for directory in ("proto/generated/rust", "proto/xmsg"):
+        if (source / directory).is_dir():
+            shutil.copytree(source / directory, destination / directory)
     if (source / "assets").exists():
         shutil.copytree(source / "assets", destination / "assets")
     if (source / "web/mc-roster/assets").exists():

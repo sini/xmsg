@@ -76,9 +76,9 @@ def main():
     completed = []
     with tempfile.TemporaryDirectory(prefix="ca-health-mutants-") as temp:
         tree = Path(temp)
-        for name in ("Cargo.toml", "Cargo.lock"):
+        for name in ("Cargo.toml", "Cargo.lock", "build.rs"):
             shutil.copyfile(ROOT / name, tree / name)
-        for name in ("src", "tests", "scripts", "ci", "assets", "web"):
+        for name in ("src", "tests", "scripts", "ci", "assets", "web", "proto/generated/rust", "proto/xmsg"):
             if (ROOT / name).exists():
                 shutil.copytree(ROOT / name, tree / name)
         compile_assets = asset_hashes(ROOT)
