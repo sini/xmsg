@@ -200,12 +200,12 @@ pub fn runtime_for_db(db: &Arc<Mutex<Connection>>) -> Option<ActivityRuntime> {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PollActivity {
     descriptor: ActivityDescriptor,
-    reported_ms: u64,
+    reported_ms: i64,
 }
 
-fn poll_clock(at: std::time::Instant) -> u64 {
+fn poll_clock(at: std::time::Instant) -> i64 {
     static ORIGIN: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
-    at.saturating_duration_since(*ORIGIN).as_millis() as u64
+    at.saturating_duration_since(*ORIGIN).as_millis() as i64
 }
 
 fn save_poll_activity(
@@ -250,7 +250,7 @@ pub(crate) fn record_poll_activity(
         .filter(|value| value.descriptor.state_epoch == epoch && value.descriptor.state == state);
     if previous.as_ref().is_some_and(|value| {
         reported_ms.saturating_sub(value.reported_ms)
-            < (model::ACTIVITY_FRESH_PERSIST_INTERVAL_SECS as u64) * 1000
+            < model::ACTIVITY_FRESH_PERSIST_INTERVAL_SECS * 1000
     }) {
         return Ok(true);
     }
@@ -294,8 +294,9 @@ pub(crate) fn project_poll_activity(
     if descriptor.state_epoch != epoch {
         return None;
     }
-    let elapsed =
-        std::time::Duration::from_millis(poll_clock(at).saturating_sub(report.reported_ms));
+    let elapsed = std::time::Duration::from_millis(
+        poll_clock(at).saturating_sub(report.reported_ms).max(0) as u64,
+    );
     if descriptor.state.evidence_expired(elapsed) {
         descriptor.state = ActivityState::Unknown;
         descriptor.reason = Some(ActivityReason::Aged);
