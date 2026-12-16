@@ -339,7 +339,7 @@ export class RosterStore {
   historyCursor: string | undefined = undefined;
   historyRetainedFrom: number | undefined = undefined;
   historyTruncated = false;
-  private historyRequest?: { id: number; older: boolean; jump: boolean };
+  historyRequest?: { id: number; before?: string; older: boolean; jump: boolean };
   historyJumpFailed = false;
   historyWindow = 0;
 
@@ -958,7 +958,7 @@ export class RosterStore {
   }
 
   beginHistory(id: number, before?: string, jump = false): void {
-    this.historyRequest = { id, older: before !== undefined, jump };
+    this.historyRequest = { id, before, older: before !== undefined, jump };
     this.historyJumpFailed = false;
   }
 
