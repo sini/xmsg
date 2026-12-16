@@ -1720,6 +1720,19 @@ def main():
                     ctx = browser.new_context()
                     page = ctx.new_page()
                     page.clock.install()
+                    page.add_init_script("""(() => {
+                        const realFetch = window.fetch.bind(window);
+                        let probes = 0;
+                        Math.random = () => 0.99;
+                        window.fetch = async (...args) => {
+                            const response = await realFetch(...args);
+                            if (args[0] === "/v1/mission-control/snapshot/attention" && ++probes === 10) {
+                                await new Promise(resolve => { window.releaseProbe = resolve; });
+                            }
+                            return response;
+                        };
+                    })()""")
+
                     page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-connection-badge='Reconnecting']", timeout=5000)
                     assert state.probe_count >= 1
@@ -1735,8 +1748,16 @@ def main():
                     assert state.ws_attempts > 9, f"reconnect stalled at {state.ws_attempts} attempts"
                     state.ws_upgrade_status = 101
                     state.probe_status = 200
+                    # Deliver the last failed probe after the original recovery clock advance.
+                    page.wait_for_function("() => !!window.releaseProbe", timeout=5000)
                     page.clock.run_for(31000)
-                    page.wait_for_selector("[data-node='laptop-a']", timeout=5000)
+                    page.evaluate("() => { window.releaseProbe(); }")
+                    node = page.locator("[data-node='laptop-a']")
+                    for _ in range(35):
+                        if node.is_visible():
+                            break
+                        page.clock.run_for(1000)
+                    expect(node).to_be_visible(timeout=5000)
                     ctx.close()
                     state.ws_upgrade_status = 101
                     state.probe_status = 200
