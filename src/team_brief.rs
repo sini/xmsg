@@ -528,6 +528,8 @@ mod tests {
         let mut root = crate::codex::CodexRootSnapshot {
             root_id: "worker-a".into(),
             codex_home: directory.path().into(),
+            owner_boot_id: None,
+            owner_uid: None,
             owner_pid: 42,
             owner_starttime: "1".into(),
             generation: 2,
