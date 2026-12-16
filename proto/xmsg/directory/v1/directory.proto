@@ -65,6 +65,12 @@ message Endpoint {
   Activity activity = 7;
   optional int64 source_at = 8;
   optional string label = 9;
+  optional bool activity_stale = 10;
+}
+
+message SourceGap {
+  string reason = 1;
+  bool unknown_loss = 2;
 }
 
 message Inventory {
@@ -80,6 +86,14 @@ message Inventory {
   Coverage coverage = 4;
   bool activity_complete = 5;
   bool truncated = 6;
+  optional int64 last_source_at_ms = 7;
+  optional int64 last_success_at_ms = 8;
+  optional int64 last_activity_at_ms = 9;
+  optional string via_hub = 10;
+  string status = 11;
+  string delivery = 12;
+  optional string activity_authority = 13;
+  repeated SourceGap source_gaps = 14;
 }
 
 message Update {

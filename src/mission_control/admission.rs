@@ -49,15 +49,25 @@ pub(super) async fn authenticate(
     route: Route,
     headers: &HeaderMap,
 ) -> Result<Record, Refusal> {
-    if route == Route::Command
-        && !headers.contains_key(header::AUTHORIZATION)
-        && cookie(headers, SESSION_COOKIE)
-            .is_some_and(|handle| issuer.authority.read_only_cookie(handle))
-    {
-        return Err(Refusal::FORBIDDEN);
+    if route == Route::Command && !headers.contains_key(header::AUTHORIZATION) {
+        if let Some(handle) = cookie(headers, SESSION_COOKIE) {
+            let handle = handle.to_owned();
+            if issuer
+                .authority_io()?
+                .run(move |authority| Ok(authority.read_only_cookie(&handle)))
+                .await?
+            {
+                return Err(Refusal::FORBIDDEN);
+            }
+        }
     }
     let (carrier, handle) = credential(route, headers, &issuer.config.public_origin)?;
-    let record = issuer.authority.admit(handle, carrier)?;
+    let handle = handle.to_owned();
+    let initial_handle = handle.clone();
+    let record = issuer
+        .authority_io()?
+        .run(move |authority| authority.admit(&initial_handle, carrier))
+        .await?;
     if matches!(record.class, Class::Viewer | Class::Community) && route != Route::Upgrade {
         return Err(Refusal::FORBIDDEN);
     }
@@ -65,18 +75,19 @@ pub(super) async fn authenticate(
         record.class,
         super::authority::Class::Browser | super::authority::Class::Native
     ) {
-        if issuer
+        let revalidated = issuer
             .revalidate(&record.principal, crate::storage::now_epoch_secs())
             .await
-            .is_err()
-        {
-            issuer.authority.admit(handle, carrier)?;
-            return Err(Refusal::UNAVAILABLE);
-        }
-        return issuer
-            .authority
-            .admit(handle, carrier)
-            .map_err(Refusal::from);
+            .is_ok();
+        let current = issuer
+            .authority_io()?
+            .run(move |authority| authority.admit(&handle, carrier))
+            .await?;
+        return if revalidated {
+            Ok(current)
+        } else {
+            Err(Refusal::UNAVAILABLE)
+        };
     }
     Ok(record)
 }

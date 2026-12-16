@@ -5229,3 +5229,64 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
     ));
     assert_eq!(source.ledger.lock().unwrap().len() - posts, 1);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn websocket_admission_deadline_runs_while_authority_storage_is_locked() {
+    use std::sync::mpsc;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, error::ProtocolError};
+
+    let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = TempDir::new().unwrap();
+    let (issuer, issued) = transport_with_handshake_timeout(&oidc, &directory, 500).await;
+    let collector = crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+    let url = format!(
+        "{}/v1/mission-control/session",
+        collector.url.replacen("http://", "ws://", 1)
+    );
+    let upgrade = || {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", issued.handle).parse().unwrap(),
+        );
+        request
+    };
+
+    let db = directory.path().join("authority.sqlite");
+    let (held, locked) = mpsc::sync_channel(0);
+    let (release, released) = mpsc::channel();
+    let storage = std::thread::spawn(move || {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        held.send(()).unwrap();
+        let released_in_time = released.recv_timeout(Duration::from_secs(4)).is_ok();
+        conn.execute_batch("ROLLBACK").unwrap();
+        released_in_time
+    });
+    locked.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let timed = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio_tungstenite::connect_async(upgrade()),
+    )
+    .await;
+    let _ = release.send(());
+    assert!(
+        storage.join().unwrap(),
+        "the authority storage watchdog released the lock before the handshake completed"
+    );
+    assert!(
+        matches!(
+            timed,
+            Ok(Err(tokio_tungstenite::tungstenite::Error::Protocol(
+                ProtocolError::HandshakeIncomplete
+            )))
+        ),
+        "collector must close the stalled handshake before the client watchdog: {timed:?}"
+    );
+    tokio_tungstenite::connect_async(upgrade()).await.unwrap();
+}

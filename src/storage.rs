@@ -180,6 +180,11 @@ pub(crate) const SCHEMA_N: &str = r#"
             return_host TEXT NOT NULL DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS mail_receipt_holders (
+            intent_id TEXT PRIMARY KEY NOT NULL,
+            holder BLOB NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS mail_pending (
             intent_id TEXT PRIMARY KEY NOT NULL,
             commit_id TEXT UNIQUE NOT NULL,

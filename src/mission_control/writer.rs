@@ -44,7 +44,7 @@ pub(super) struct SessionWriter {
 }
 
 impl SessionWriter {
-    pub(super) fn register(
+    pub(super) async fn register(
         issuer: &Issuer,
         record: &Record,
         abort: TcpStream,
@@ -58,8 +58,13 @@ impl SessionWriter {
         let lease = Instant::now()
             .checked_add(maximum_lease)
             .ok_or(Refusal::UNAVAILABLE)?;
+        let record = record.clone();
+        let live = issuer
+            .authority_io()?
+            .run(move |authority| authority.register(&record, lease, abort))
+            .await?;
         Ok(Self {
-            live: std::sync::Arc::new(issuer.authority.register(record, lease, abort)?),
+            live: std::sync::Arc::new(live),
             lease_at: lease_at.saturating_mul(1000),
             limits: issuer.config.session_limits.clone(),
             commands: None,
