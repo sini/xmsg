@@ -157,3 +157,46 @@ it again against current owner policy, expiry and endpoint incarnation. Missing
 or stale proof fails the handoff instead of stripping attribution. A definitive
 missing, gone or expired target releases the pending payload and retains the
 failure receipt. Temporary unavailability defers the job.
+
+## Outbound-only source through one hub
+
+[Link v1](xmsg/federation/v1/link.proto) is a staged library service. Run
+`cargo test --locked --features mail-grpc --test gate_xf5_fed_send_retry_trace link_tests`
+with protoc available. No daemon setting starts this route.
+
+1. The source dials its configured hub with mutual TLS. Each Attach carries one
+   MailCall followed by client half-close. The hub checks the connected peer's
+   canonical node and forwarding permission, then sends only that sealed call to
+   its configured destination over mutual TLS. The hub cannot issue a receipt.
+   A destination must authorize the relaying hub and independently enroll the
+   original endpoint for Send. It opens the original principal and intent there,
+   applies ordinary policy and uses the same durable acceptance as direct Submit.
+2. Only the route is visible to the hub. The payload is a serialized SubmitRequest
+   or CommitReceipt. Use the existing message/status HPKE domains respectively.
+   The associated data starts with ASCII `xmsg.federation.v1/mail`, NUL and one
+   byte (0 request, 1 result), then source and destination UTF-8 strings each
+   prefixed by a u32 byte length, a random 16-byte link incarnation, u64 call ID,
+   i32 method and i64 Unix expiry in milliseconds. All integers are big-endian.
+   Append the exact 64-byte request signature for a result. Sign the existing
+   envelope transcript (domain, associated data, encapsulated key and SHA-256
+   of ciphertext) with the endpoint's Ed25519 key. The remote certificate and
+   X25519 encryption key come from trusted endpoint configuration. An unverified
+   transport error is never a destination receipt.
+3. The staged server admits at most 16 active operations per listener. A frame
+   is limited to the node body limit plus 8192 bytes. The caller gives each
+   attempt five seconds and makes at most four attempts, with independent jitter
+   in the upper half of 50, 100 and 200 ms backoff windows. Use a new incarnation
+   on every attempt. Once a Submit may have left the source, only RECONCILE is
+   permitted. It checks the same sealed intent and reads existing custody state
+   without resolving a target or enqueuing work. An absent record yields GAP.
+   Exhaustion leaves the outcome unresolved. Resume later with `link::reconcile`.
+4. Cutover requires endpoint evidence in both directions. A leaf with only a
+   hub route needs the destination signing certificate and encryption key. The
+   destination needs the source certificate, encryption key and a current Send
+   grant for that source, even if it already grants the hub relaying rights.
+   The hub needs a pinned, reachable destination. This slice has no endpoint-key
+   distribution or rotation workflow. CA-only endpoints, original-source IP
+   predicates, intermediary filters requiring plaintext, a destination behind
+   another outbound-only link and multi-hop delivery require separate support.
+   Preserve those constraints until equivalent enforcement exists. Do not cut
+   those profiles over on the strength of the pinned one-hop fixture.

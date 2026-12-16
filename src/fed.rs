@@ -4238,6 +4238,8 @@ pub use custody::{recover_pending_mail, run_mail_recovery};
 #[cfg(feature = "test-hooks")]
 pub static MAIL_CUSTODY_CHECKPOINT: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 #[cfg(feature = "mail-grpc")]
+pub mod link;
+#[cfg(feature = "mail-grpc")]
 pub mod messaging;
 
 async fn fed_send_message_handler(
@@ -4253,6 +4255,7 @@ async fn fed_send_message_handler(
         envelope,
         None,
         None,
+        false,
     )
     .await
     .map(IntoResponse::into_response)
@@ -4272,6 +4275,7 @@ async fn fed_owner_message_handler(
         packet.message,
         mark,
         None,
+        false,
     )
     .await
     .map(IntoResponse::into_response)
@@ -4284,6 +4288,7 @@ async fn fed_send_message(
     envelope: FedEnvelope,
     mark: Option<Result<crate::owner_attested_send::Mark, serde_json::Error>>,
     recovery: Option<custody::Recovery>,
+    lookup_only: bool,
 ) -> Result<mail::Submission, AppError> {
     let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
     if envelope.v != WIRE_VERSION && !service_only {
@@ -4389,7 +4394,7 @@ async fn fed_send_message(
         .unwrap_or(&peer.name)
         .to_string();
 
-    if recovery.is_some() && dest_host.is_some() {
+    if (recovery.is_some() || lookup_only) && dest_host.is_some() {
         return Err(AppError::OpDenied(
             "direct peer origin or destination mismatch".into(),
         ));
@@ -4612,6 +4617,8 @@ async fn fed_send_message(
             }
         } else if let Some(replay) = existing {
             return Ok(replay);
+        } else if lookup_only {
+            return Err(AppError::AcceptanceGap);
         }
         crate::surface::validate_service_expiry(envelope.to.expires_at)?;
     }
