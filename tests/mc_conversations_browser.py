@@ -616,7 +616,7 @@ def cell_actions(browser, origin, fx):
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "xmsg-design-2a").click()
-        expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
+        expect(page.locator("[data-composer]")).to_have_text("Read-only: your session does not have send permission.")
         expect(page.locator("textarea, [data-action='Send a message']")).to_have_count(0)
         stop = page.locator("[data-action='Stop session']")
         expect(stop).to_be_disabled()
@@ -1264,7 +1264,7 @@ def cell_send_refused(browser, origin, fx):
         page.locator("[data-action='Send message']").click()
         status = page.locator("form[data-composer='send'] [data-send-state]")
         expect(status).to_have_attribute("data-send-state", "refused", timeout=4000)
-        expect(status).to_have_text("Not sent: not found or denied.")
+        expect(status).to_have_text("Not sent: authorization denied or target unverified.")
     finally:
         fx.send_mode = None
         context.close()
@@ -1305,11 +1305,11 @@ def cell_send_viewer(browser, origin, fx):
 
 
 def cell_send_not_offered(browser, origin, fx):
-    """Without the server's `send`, an owner keeps the read-only note; agy and Codex are never targets."""
+    """Without the server's `send`, an owner keeps the read-only note; codex is sendable when active."""
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "xmsg-design-2a").click()
-        expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
+        expect(page.locator("[data-composer]")).to_have_text("Read-only: your session does not have send permission.")
     finally:
         context.close()
     fx.send_mode = "admit"
@@ -1318,7 +1318,7 @@ def cell_send_not_offered(browser, origin, fx):
         page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         agent_button(page, "docs-review-c1").click()
-        expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
+        expect(page.locator("form[data-composer='send']")).to_have_count(1)
     finally:
         fx.send_mode = None
         context.close()
