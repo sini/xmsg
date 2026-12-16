@@ -629,6 +629,21 @@ async function runTest7_ha8_reclaim() {
   }
 }
 
+async function runTest8_reconnect_backoff() {
+  const { ReconnectBackoff } = jiti(path.join(import.meta.dirname, "index.ts"));
+  const backoff = new ReconnectBackoff();
+  assert.equal(backoff.nextDelayMs(0), 125);
+  assert.equal(backoff.nextDelayMs(1), 500);
+  assert.equal(backoff.nextDelayMs(1), 1000);
+  assert.equal(backoff.nextDelayMs(1), 2000);
+  assert.equal(backoff.nextDelayMs(1), 4000);
+  assert.equal(backoff.nextDelayMs(1), 5000);
+  assert.equal(backoff.nextDelayMs(1), 5000);
+  backoff.reset();
+  assert.equal(backoff.nextDelayMs(1), 250);
+  console.log("✔ Test 8 passed: Pi ReconnectBackoff grows exponentially, caps at 5s, jitters, and resets");
+}
+
 // Socket path resolution is covered by test-paths.mjs, which runs without pi.
 
 async function main() {
@@ -640,6 +655,7 @@ async function main() {
     await runTest5_oracle2();
     await runTest6_oracle3();
     await runTest7_ha8_reclaim();
+    await runTest8_reconnect_backoff();
     console.log("\nALL EXTENSION TESTS PASSED!");
     process.exit(0);
   } catch (err) {

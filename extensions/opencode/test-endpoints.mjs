@@ -124,6 +124,19 @@ try {
   for (const s of Object.values(servers)) s.server.close();
   fs.rmSync(tmp, { recursive: true, force: true });
 }
-console.log("✔ opencode finds the daemon through XMSG_REGISTER_SOCK, a cached xmsg doctor probe, then the legacy runtime dir; doctor refusals never reroute");
+  console.log("✔ opencode finds the daemon through XMSG_REGISTER_SOCK, a cached xmsg doctor probe, then the legacy runtime dir; doctor refusals never reroute");
+
+  const { ReconnectBackoff } = await import("./xmsg.ts");
+  const backoff = new ReconnectBackoff();
+  assert.equal(backoff.nextDelayMs(0), 125);
+  assert.equal(backoff.nextDelayMs(1), 500);
+  assert.equal(backoff.nextDelayMs(1), 1000);
+  assert.equal(backoff.nextDelayMs(1), 2000);
+  assert.equal(backoff.nextDelayMs(1), 4000);
+  assert.equal(backoff.nextDelayMs(1), 5000);
+  assert.equal(backoff.nextDelayMs(1), 5000);
+  backoff.reset();
+  assert.equal(backoff.nextDelayMs(1), 250);
+  console.log("✔ opencode ReconnectBackoff grows exponentially, caps at 5s, jitters, and resets");
 // The plugin's poll loops hold the event loop open.
 process.exit(0);

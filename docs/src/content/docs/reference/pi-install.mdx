@@ -62,3 +62,10 @@ editing a target.
 
 When installing with `--db-path` or `XMSG_DB_PATH`, supply all three socket pins
 for the selected daemon.
+
+## Reconnect behaviour
+
+Socket connections to `register.sock` use a 5 s per-attempt connect deadline.
+After a disconnect or registration failure, the extension retries with capped
+exponential backoff and jitter (250 ms initial, 5 s cap, unless overridden via
+`reconnectDelayMs`) and resets the backoff once a poll receives a response.

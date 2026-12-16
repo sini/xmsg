@@ -183,6 +183,21 @@ def main():
     print("✔ hermes finds the daemon through XMSG_REGISTER_SOCK, a cached xmsg doctor probe, then the legacy "
           "runtime dir; doctor refusals never reroute")
 
+    spec = importlib.util.spec_from_file_location("xmsg_hermes_plugin", os.path.join(HERE, "__init__.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    backoff = mod.ReconnectBackoff()
+    assert abs(backoff.next_delay(lambda: 0.0) - 0.125) < 1e-9
+    assert abs(backoff.next_delay(lambda: 1.0) - 0.5) < 1e-9
+    assert abs(backoff.next_delay(lambda: 1.0) - 1.0) < 1e-9
+    assert abs(backoff.next_delay(lambda: 1.0) - 2.0) < 1e-9
+    assert abs(backoff.next_delay(lambda: 1.0) - 4.0) < 1e-9
+    assert abs(backoff.next_delay(lambda: 1.0) - 5.0) < 1e-9
+    assert abs(backoff.next_delay(lambda: 1.0) - 5.0) < 1e-9
+    backoff.reset()
+    assert abs(backoff.next_delay(lambda: 1.0) - 0.25) < 1e-9
+    print("✔ hermes ReconnectBackoff grows exponentially, caps at 5s, jitters, and resets")
+
 
 try:
     main()

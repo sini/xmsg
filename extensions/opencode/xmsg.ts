@@ -158,6 +158,30 @@ function saveReclaimStore(filePath: string, store: Record<string, ReclaimEntry>)
 
 type Answer = Record<string, any>;
 
+const CONNECT_DEADLINE_MS = 5000;
+
+export class ReconnectBackoff {
+  private readonly initialMs: number;
+  private readonly maxMs: number;
+  private currentMs: number;
+
+  constructor(initialMs = 250, maxMs = 5000) {
+    this.maxMs = Math.max(1, maxMs);
+    this.initialMs = Math.min(Math.max(1, initialMs), this.maxMs);
+    this.currentMs = this.initialMs;
+  }
+
+  reset() {
+    this.currentMs = this.initialMs;
+  }
+
+  nextDelayMs(rand = Math.random()): number {
+    const delay = Math.round(this.currentMs * (0.5 + 0.5 * rand));
+    this.currentMs = Math.min(this.currentMs * 2, this.maxMs);
+    return delay;
+  }
+}
+
 class Connection {
   private socket?: net.Socket;
   private waiting = new Map<string, (a: Answer) => void>();
@@ -171,21 +195,36 @@ class Connection {
   private ready?: Promise<void>;
   private closed = false;
   private storePath = reclaimStorePath();
+  private backoff = new ReconnectBackoff();
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
 
   constructor(
     private endpoints: EndpointResolver,
     private deliver: (a: Answer) => Promise<boolean>,
   ) {}
 
+  private scheduleReconnect() {
+    if (!this.roots.size || this.closed || this.reconnectTimer) return;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      void this.connect().catch(() => {});
+    }, this.backoff.nextDelayMs());
+  }
+
   private connect(): Promise<void> {
     if (this.closed) return Promise.reject(new Error("xmsg plugin stopped"));
     if (this.ready) return this.ready;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
     const ready = this.endpoints.resolve("register").then((sock) => {
       if (!sock) throw new Error("xmsg socket directory not found");
       return this.open(sock);
     });
     ready.catch(() => {
       if (this.ready === ready) this.ready = undefined;
+      this.scheduleReconnect();
     });
     return (this.ready = ready);
   }
@@ -193,17 +232,30 @@ class Connection {
   private open(sock: string): Promise<void> {
     return new Promise((resolve, reject) => {
       const s = net.createConnection(sock);
+      let hello = true;
+      let connectTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+        connectTimer = undefined;
+        s.destroy();
+        reject(new Error("xmsg connect timeout"));
+      }, CONNECT_DEADLINE_MS);
+      const clearConnectTimer = () => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = undefined;
+        }
+      };
       s.once("error", (e) => {
+        clearConnectTimer();
         // Re-resolve at the next connect, so a restarted daemon is found.
         this.endpoints.invalidate();
         reject(e);
       });
       const lines = readline.createInterface({ input: s });
-      let hello = true;
       lines.on("line", (line) => {
         const a = JSON.parse(line);
         if (hello) {
           hello = false;
+          clearConnectTimer();
           if (a.status !== "ok") return reject(new Error(`xmsg refused the connection: ${line}`));
           this.socket = s;
           resolve();
@@ -227,6 +279,7 @@ class Connection {
         this.waiting.delete(a.request_id);
       });
       s.on("close", () => {
+        clearConnectTimer();
         // Every address on a closed connection is detached (HA8): register again with reclaim.
         if (this.socket === s) this.socket = undefined;
         this.ready = undefined;
@@ -235,7 +288,7 @@ class Connection {
         for (const [, resolve] of this.waiting) resolve({ status: "error", error: "closed", detail: "xmsg connection closed" });
         this.waiting.clear();
         this.endpoints.invalidate();
-        if (this.roots.size && !this.closed) setTimeout(() => void this.connect().catch(() => {}), 1500);
+        this.scheduleReconnect();
       });
       s.write(JSON.stringify({ harness: "opencode" }) + "\n");
     });
@@ -368,6 +421,10 @@ class Connection {
   // plugin reload each session reclaims its address from the store at its next prompt.
   close() {
     this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
     this.roots.clear();
     this.inTurn.clear();
     this.bound.clear();
@@ -377,8 +434,9 @@ class Connection {
   private async pollLoop(s: net.Socket) {
     while (this.socket === s) {
       const a = await this.call({ action: "poll", wait: 30 }).catch(() => undefined);
+      if (a && a.status !== "error") this.backoff.reset();
       if (a?.action !== "deliver") {
-        if (a?.status === "error") await new Promise((r) => setTimeout(r, 1000));
+        if (a?.status === "error") await new Promise((r) => setTimeout(r, this.backoff.nextDelayMs()));
         continue;
       }
       if (await this.deliver(a)) {
