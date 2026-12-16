@@ -944,7 +944,7 @@ impl Store {
             &key,
             origin,
         )?;
-        let result = transaction(&mut inner, |c| {
+        let write = |c: &Connection| {
             let node = key.as_str();
             if scope_changed {
                 purge(c, node)?;
@@ -962,9 +962,15 @@ impl Store {
                 if let Some(old) = existing {
                     let previous = crate::observe_collector_decode::decode_event(&old)
                         .map_err(|_| StoreError::Storage)?;
-                    if previous.canonical != *json {
-                        return Err(StoreError::Invalid);
+                    if crate::observe_collector_decode::enriches_reply_id(&previous, original)
+                        .map_err(|_| StoreError::Invalid)?
+                    {
+                        c.execute(
+                            "UPDATE events SET json=?4,bytes=bytes+?5 WHERE node=?1 AND epoch=?2 AND sequence=?3",
+                            params![node, page.epoch, event.sequence, json, json.len() as i64 - old.len() as i64],
+                        )?;
                     }
+                    continue;
                 }
                 inserted += c.execute("INSERT OR IGNORE INTO events(node,epoch,sequence,json,receipt,base,bytes,origin_hub) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![node,page.epoch,event.sequence,json,now,event.observed_at.min(now),(json.len()+page.epoch.len()+node.len()+128+origin.map_or(0,str::len)) as i64,origin])?;
             }
@@ -1011,32 +1017,10 @@ impl Store {
                 scope_changed,
                 epoch_changed,
             })
-        });
-        let result = match result {
+        };
+        let result = match transaction(&mut inner, write) {
             Err(StoreError::Full) if self.evict_oldest_inactive(&mut inner)? => {
-                // Retry once after evicting oldest-inactive history
-                transaction(&mut inner, |c| {
-                    let node = key.as_str();
-                    for (event, original) in page.events.iter().zip(&decoded.events) {
-                        let json = &original.canonical;
-                        c.execute("INSERT OR IGNORE INTO events(node,epoch,sequence,json,receipt,base,bytes,origin_hub) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![node,page.epoch,event.sequence,json,now,event.observed_at.min(now),(json.len()+page.epoch.len()+node.len()+128+origin.map_or(0,str::len)) as i64,origin])?;
-                    }
-                    c.execute(
-                        "UPDATE nodes SET epoch=?2,scope=?3,next=?4,backfill=?5,last_activity=?6 WHERE node=?1",
-                        params![node, page.epoch, page.scope, page.next, page.has_more, now],
-                    )?;
-                    self.retain(c, node, now)?;
-                    Ok(CommitOutcome {
-                        cursor: Cursor {
-                            epoch: Some(page.epoch.clone()),
-                            scope: Some(page.scope.clone()),
-                            next: page.next,
-                        },
-                        inserted: page.events.len(),
-                        scope_changed,
-                        epoch_changed,
-                    })
-                })
+                transaction(&mut inner, write)
             }
             other => other,
         };

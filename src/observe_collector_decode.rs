@@ -164,6 +164,31 @@ fn canonical_event(event: &ExportEvent, kind: &str) -> Result<Vec<u8>, DecodeErr
     .map_err(|_| DecodeError)
 }
 
+pub(crate) fn enriches_reply_id(
+    previous: &DecodedEvent,
+    replay: &DecodedEvent,
+) -> Result<bool, DecodeError> {
+    if previous.canonical == replay.canonical {
+        return Ok(false);
+    }
+    let (before, after) = (&previous.event.pushed_id, &replay.event.pushed_id);
+    if before.is_some() == after.is_some() {
+        return Err(DecodeError);
+    }
+    let without_pushed_id = |bytes: &[u8]| {
+        let mut event: Value = serde_json::from_slice(bytes).map_err(|_| DecodeError)?;
+        event
+            .as_object_mut()
+            .ok_or(DecodeError)?
+            .remove("pushed_id");
+        Ok(event)
+    };
+    if without_pushed_id(&previous.canonical)? != without_pushed_id(&replay.canonical)? {
+        return Err(DecodeError);
+    }
+    Ok(after.is_some())
+}
+
 pub(crate) fn decode_event(bytes: &[u8]) -> Result<DecodedEvent, DecodeError> {
     decode_value(
         serde_json::from_slice::<Unique>(bytes)
