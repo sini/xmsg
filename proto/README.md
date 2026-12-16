@@ -28,6 +28,35 @@ Only the fixture serves it. Existing Mission Control WebSocket clients and store
    require explicit reset. Never silently restart or treat an unknown frame as success.
    Optional Watch continues after a nonempty checkpoint in the same order, emitting
    events until cancellation, failure or a terminal gap. It has no PageEnd.
+5. **Live handoff.** Subscribe to changes before reading the catch-up fence.
+   Emit only events strictly after the supplied checkpoint, then a single
+   ready frame carrying the last emitted continuation. If there is no backlog,
+   echo the input token. Ready cannot advance a reader's checkpoint. A reader
+   reconnects on a new channel with its last durably applied token, including
+   when the previous stream ended before ready. On LAGGED, stop the stream and
+   resume from that token. If retention overtook it, surface RETENTION and
+   explicitly select a new starting point.
+
+## Directory snapshot and watch
+
+[Directory](xmsg/directory/v1/directory.proto) is a state view. Snapshot and
+Watch use a source and visibility scope. Each update replaces the entire
+authorized inventory. Unobserved intermediate inventories can coalesce.
+Only a complete inventory establishes absence. Partial coverage, truncation
+and unavailable activity must remain visible to the consumer.
+
+- Treat omitted transcript_page as unknown. UNAVAILABLE explicitly denies
+  support and V1 advertises the operation. Neither harness name nor activity
+  grants the operation. An endpoint can have no activity descriptor at all.
+- Save the opaque inventory token with the replacement it represents. Watch
+  sends a newer replacement when needed, then ready carrying the matching
+  token. Identical observations produce no duplicate replacement. Multiple
+  different descriptors can share a timestamp.
+- History and Directory tokens are disjoint. Unknown, wrong-source and
+  wrong-scope tokens yield RESET_REQUIRED. Epoch changes invalidate the old
+  inventory. On LAGGED, reopen with the last applied token or take a new
+  snapshot. Directory can give the latest state without reconstructing each
+  transition.
 
 ## Reproduce
 
@@ -111,10 +140,21 @@ The unchanged Python reader sees retained rows and late arrivals. An older
 checkpoint crosses a real retention deletion, while a caught-up reader can
 still continue. Rotating the source epoch invalidates the earlier token.
 
+The [independent watch reader](read-client/watch.py) reopens the original Page
+reader's SQLite database. The driver changes the collector between Page and
+Watch, kills the server after a live commit, resumes in a separate process and
+overflows a four-slot notification ring. Each subscriber has a four-frame
+output queue. A separate stalled-reader test drains that queue before checking
+for one terminal gap. Directory samples the stored snapshot with the same
+declared provider reporting absent, available and unavailable page support.
+
 Only loopback and one synthetic public selection are served. The adapter reads
 the actual collector Store view and uses a separate SQLite token map. Its gap
 check assumes the fixture's contiguous unfiltered sequence. It does not model
-filtered production views, admission, concurrent writes or token reclamation.
+filtered production views, admission or token reclamation. Fixture ingestion
+uses controlled stdin commands. Its notifications run after each store update.
+History uses the collector's bounded retained view for catch-up. A production
+integration still needs notifications for every writer and indexed reads.
 The Rust service is a test binary and adds no listener to the daemon.
 
 ## Direct Messaging.Submit

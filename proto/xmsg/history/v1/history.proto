@@ -52,6 +52,7 @@ enum Gap {
   GAP_RETENTION = 1;
   GAP_EPOCH_CHANGED = 2;
   GAP_RESET_REQUIRED = 3;
+  GAP_LAGGED = 4;
 }
 
 message Frame {
@@ -59,5 +60,7 @@ message Frame {
     Event event = 1;
     PageEnd end = 2;
     Gap gap = 3;
+    // Catch-up finished. Never advance past unapplied events.
+    bytes ready = 4;
   }
 }
