@@ -921,6 +921,11 @@ fn owner_for(record: &Record) -> &str {
 }
 
 impl State {
+    #[cfg(feature = "read-grpc")]
+    pub(super) fn same_read_masks(&self, masks: &HashSet<String>) -> bool {
+        self.masked_nodes == *masks
+    }
+
     pub(super) fn node_masked(&self, node: &str) -> bool {
         self.masked_nodes.contains(node)
     }

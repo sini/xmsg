@@ -58,6 +58,8 @@ pub(super) struct Intent<'a> {
     origin: &'a str,
     id: &'a str,
     digest: [u8; 32],
+    holder: [u8; 32],
+    requires_verified: bool,
 }
 
 impl<'a> Intent<'a> {
@@ -85,7 +87,26 @@ impl<'a> Intent<'a> {
             origin: node,
             id: &envelope.id,
             digest: Sha256::digest(fields).into(),
+            holder: holder(origin, None)?,
+            requires_verified: false,
         })
+    }
+
+    pub fn bind_actor(
+        &mut self,
+        origin: &storage::Origin,
+        mark: &crate::owner_attested_send::Mark,
+    ) -> Result<(), AppError> {
+        self.requires_verified = mark.required;
+        if let Some(actor) = mark.binding() {
+            self.holder = holder(origin, Some(actor))?;
+            self.digest = Sha256::new()
+                .chain_update(self.digest)
+                .chain_update(self.holder)
+                .finalize()
+                .into();
+        }
+        Ok(())
     }
 
     pub fn replay(
@@ -121,22 +142,11 @@ impl<'a> Intent<'a> {
         if targets.is_some_and(|allowed| !allowed.contains(&target)) {
             return Err(AppError::OpDenied("target not allowed for peer".into()));
         }
-        let outcome = match storage::get_message(db, self.id).map_err(internal)? {
-            None => "delivery_gap".into(),
-            Some(record) if record.outcome == "accepted" => {
-                let pending: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM mail_pending WHERE intent_id=? AND commit_id=?)",
-                    params![self.id,commit],|r|r.get(0),
-                ).map_err(internal)?;
-                if pending {
-                    "accepted"
-                } else {
-                    "delivery_unknown"
-                }
-                .into()
-            }
-            Some(record) => record.outcome,
-        };
+        if self.requires_verified && !db.query_row("SELECT EXISTS(SELECT 1 FROM mail_receipt_holders WHERE intent_id=? AND holder=?)",
+                params![self.id,self.holder.as_slice()],|r|r.get::<_,bool>(0)).map_err(internal)?{
+            return Err(AppError::AcceptanceGap);
+        }
+        let outcome = outcome(db, self.id, &commit)?;
         Ok(Some(Submission {
             commit: Some(commit),
             delivery: DeliveryResponse {
@@ -154,6 +164,7 @@ impl<'a> Intent<'a> {
         tx: &rusqlite::Transaction<'_>,
         record: &MessageRecord,
         target: &str,
+        store_holder: bool,
     ) -> Result<String, AppError> {
         let commit = ulid::Ulid::new().to_string();
         tx.execute(
@@ -172,8 +183,56 @@ impl<'a> Intent<'a> {
             ],
         )
         .map_err(internal)?;
+        if store_holder {
+            tx.execute(
+                "INSERT INTO mail_receipt_holders(intent_id,holder) VALUES(?,?)",
+                params![self.id, self.holder.as_slice()],
+            )
+            .map_err(internal)?;
+        }
         Ok(commit)
     }
+}
+
+pub(super) type ActorBinding<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, u64);
+
+pub(super) fn holder(
+    origin: &storage::Origin,
+    actor: Option<ActorBinding<'_>>,
+) -> Result<[u8; 32], AppError> {
+    let anonymous = origin.key().is_none().then_some(&origin.label);
+    let fields = serde_json::to_vec(&(
+        "receipt-v1",
+        &origin.node,
+        &origin.id,
+        &origin.service,
+        anonymous,
+        actor,
+    ))
+    .map_err(internal)?;
+    Ok(Sha256::digest(fields).into())
+}
+
+pub(super) fn outcome(db: &Connection, id: &str, commit: &str) -> Result<String, AppError> {
+    Ok(match storage::get_message(db, id).map_err(internal)? {
+        None => "delivery_gap".into(),
+        Some(record) if record.outcome == "accepted" => {
+            let pending: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM mail_pending WHERE intent_id=? AND commit_id=?)",
+                    params![id, commit],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if pending {
+                "accepted"
+            } else {
+                "delivery_unknown"
+            }
+            .into()
+        }
+        Some(record) => record.outcome,
+    })
 }
 
 #[cfg(test)]

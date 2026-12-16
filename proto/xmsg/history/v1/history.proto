@@ -6,6 +6,7 @@ package xmsg.history.v1;
 service History {
   rpc Describe(Source) returns (Capabilities);
   rpc Page(PageRequest) returns (stream Frame);
+  rpc Latest(LatestRequest) returns (Window);
   // Optional live continuation after a completed page.
   rpc Watch(Resume) returns (stream Frame);
 }
@@ -19,6 +20,7 @@ enum Operation {
   OPERATION_UNSPECIFIED = 0;
   OPERATION_PAGE = 1;
   OPERATION_WATCH = 2;
+  OPERATION_LATEST = 3;
 }
 
 message Capabilities {
@@ -40,6 +42,8 @@ message Event {
   bytes event_id = 1;
   bytes body = 2;
   bytes after = 3;
+  // Optional original event metadata for authorized full views, never a resume token.
+  optional int64 source_sequence = 4;
 }
 
 message PageEnd {
@@ -63,4 +67,27 @@ message Frame {
     // Catch-up finished. Never advance past unapplied events.
     bytes ready = 4;
   }
+}
+
+// Empty before captures the source heads. Reuse exactly this selection on older reads.
+message LatestRequest {
+  repeated Source sources = 1;
+  bytes before = 2;
+  uint32 limit = 3;
+}
+
+message HistoryRow {
+  string source_id = 1;
+  bytes event_id = 2;
+  bytes body = 3;
+  int64 received_at = 4;
+}
+
+message Window {
+  repeated HistoryRow newest_first = 1;
+  bytes before = 2;
+  repeated Resume watch_from = 3;
+  optional Gap gap = 4;
+  optional int64 retained_from = 5;
+  bool truncated = 6;
 }

@@ -3013,3 +3013,216 @@ fn session_history_matches_endpoint_before_limit_without_changing_fleet() {
         .unwrap();
     assert!(wrong.items.is_empty());
 }
+
+#[cfg(feature = "read-grpc")]
+#[test]
+fn checkpoint_lifecycle_and_all_writer_wakeups() {
+    use reads::Break;
+    let (_dir, store, now) = fixture();
+    store.enable_read_checkpoints().unwrap();
+    let mut wake = store.subscribe_reads().unwrap();
+    let changed = |receiver: &mut tokio::sync::watch::Receiver<u64>| {
+        assert!(receiver.has_changed().unwrap());
+        receiver.borrow_and_update();
+    };
+    store
+        .ingest_page("node", &Cursor::default(), page(1))
+        .unwrap();
+    changed(&mut wake);
+    let read = |token: &[u8]| store.read_after("node", b"grant", token, 2, |e| Some(e.clone()));
+    let token = read(&[]).unwrap().after;
+    assert!(
+        !wake.has_changed().unwrap(),
+        "checkpoint writes must not wake their own streams"
+    );
+    assert_eq!(
+        store
+            .read_after("node", b"another", &token, 2, |_| None)
+            .err(),
+        Some(Break::Reset)
+    );
+    now.store(NOW + 900, Ordering::SeqCst);
+    assert_eq!(read(&token).err(), Some(Break::Reset));
+    let renewed = read(&[]).unwrap().after;
+    assert_ne!(token, renewed);
+    store.ingest_snapshot("node", snapshot()).unwrap();
+    changed(&mut wake);
+    store.unavailable("node", UnavailableKind::Timeout).unwrap();
+    changed(&mut wake);
+    let mut rotated = page(1);
+    rotated.epoch = "second".into();
+    store
+        .ingest_page("node", &store.cursor("node").unwrap(), rotated.clone())
+        .unwrap();
+    changed(&mut wake);
+    assert_eq!(read(&renewed).err(), Some(Break::Epoch));
+    let first = read(&[]).unwrap().after;
+    store.deny("node").unwrap();
+    changed(&mut wake);
+    store
+        .ingest_page("node", &store.cursor("node").unwrap(), rotated)
+        .unwrap();
+    changed(&mut wake);
+    assert_eq!(
+        read(&first).err(),
+        Some(Break::Reset),
+        "denial must revoke previously issued tokens"
+    );
+    now.store(NOW + TTL - 1, Ordering::SeqCst);
+    let before_eviction = read(&[]).unwrap().after;
+    let mut p = page(2);
+    p.epoch = "second".into();
+    store
+        .ingest_page("node", &store.cursor("node").unwrap(), p)
+        .unwrap();
+    changed(&mut wake);
+    now.store(NOW + TTL + 1, Ordering::SeqCst);
+    store.maintain().unwrap();
+    changed(&mut wake);
+    assert_eq!(read(&before_eviction).err(), Some(Break::Retention));
+}
+
+#[cfg(feature = "read-grpc")]
+#[test]
+fn indexed_seek_bounds_realistic_history() {
+    use reads::WINDOW;
+    use std::cell::Cell;
+    let (_dir, store, _now) = fixture();
+    store.enable_read_checkpoints().unwrap();
+    for batch in 0..100 {
+        let mut p = page((batch + 1) * 100);
+        p.events = (batch * 100 + 1..=(batch + 1) * 100)
+            .map(|i| page(i).events.pop().unwrap())
+            .collect();
+        store
+            .ingest_page("node", &store.cursor("node").unwrap(), p)
+            .unwrap();
+    }
+    let plan: String = {
+        let inner = store.lock().unwrap();
+        let db = inner.connection.as_ref().unwrap();
+        let rows: i64 = db
+            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 10_000);
+        db.query_row(
+            &format!("EXPLAIN QUERY PLAN {}", reads::SEEK),
+            params!["node", "epoch", 9990, 65],
+            |r| r.get(3),
+        )
+        .unwrap()
+    };
+    assert!(
+        plan.contains("SEARCH events") && plan.contains("sequence>?"),
+        "{plan}"
+    );
+    let mut after = vec![];
+    let visited = Cell::new(0);
+    let start = std::time::Instant::now();
+    let mut pages = 0;
+    loop {
+        let prior = visited.get();
+        let page = store
+            .read_after("node", b"filtered", &after, 100, |e| {
+                visited.set(visited.get() + 1);
+                (e.sequence > 9990).then(|| e.clone())
+            })
+            .unwrap();
+        assert!(visited.get() - prior <= WINDOW);
+        assert_ne!(page.after, after);
+        pages += 1;
+        after = page.after;
+        if !page.more {
+            assert_eq!(page.events.len(), 10);
+            break;
+        }
+        assert!(page.events.is_empty());
+    }
+    assert_eq!(visited.get(), 10_000);
+    let elapsed = start.elapsed();
+    let start = std::time::Instant::now();
+    for _ in 0..100 {
+        let page = store
+            .read_after("node", b"filtered", &after, 100, |_| {
+                panic!("rescanned history")
+            })
+            .unwrap();
+        assert!(!page.more);
+    }
+    println!("10k indexed source, {pages} pages, at most {WINDOW} decoded/window, scan={elapsed:?}, 100 idle seeks={:?}, {plan}",start.elapsed());
+}
+
+#[cfg(feature = "read-grpc")]
+#[test]
+fn latest_interleaves_appends_and_retention_without_moving_the_cut() {
+    use reads::Break;
+    let dir = private_temp();
+    let clock = Arc::new(AtomicI64::new(NOW));
+    let now = clock.clone();
+    let store = Store::open_limits(
+        dir.path(),
+        ["a", "b"]
+            .into_iter()
+            .map(|node| NodePolicy {
+                node: node.into(),
+                labels: false,
+                supported: true,
+                relay: None,
+            })
+            .collect(),
+        Arc::new(move || now.load(Ordering::SeqCst)),
+        Limits {
+            rows: 4,
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    store.enable_read_checkpoints().unwrap();
+    let append = |node: &str, seq: i64| {
+        let mut p = page(seq);
+        p.node = node.into();
+        p.events[0].from = Some(format!("bot@{node}"));
+        store
+            .ingest_page(node, &store.cursor(node).unwrap(), p)
+            .unwrap();
+    };
+    for n in 1..=3 {
+        append("a", n);
+        append("b", n);
+    }
+    let sources = [("a", b"scope-a".as_slice()), ("b", b"scope-b".as_slice())];
+    let read = |before: &[u8]| store.latest(&sources, before, 2, |_, event| Some(event.clone()));
+    let first = read(&[]).unwrap();
+    let ids = |rows: &[(String, String, i64, ExportEvent)]| {
+        rows.iter()
+            .map(|(node, _, _, event)| format!("{node}{}", event.sequence))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&first.rows), ["b3", "b2"]);
+    append("b", 4);
+    clock.store(NOW + 1, Ordering::SeqCst);
+    append("a", 4);
+    let second = read(&first.before).unwrap();
+    assert_eq!(ids(&second.rows), ["b1", "a3"]);
+    assert_eq!(second.watch_from, first.watch_from);
+    let third = read(&second.before).unwrap();
+    assert_eq!(ids(&third.rows), ["a2", "a1"]);
+    assert!(third.before.is_empty());
+    assert_eq!(ids(&read(&[]).unwrap().rows), ["a4", "b4"]);
+    for (i, (node, binding)) in sources.into_iter().enumerate() {
+        let live = store
+            .read_after(node, binding, &first.watch_from[i], 10, |e| Some(e.clone()))
+            .unwrap();
+        assert_eq!(live.events.len(), 1);
+        assert_eq!(live.events[0].0.sequence, 4);
+    }
+    assert_eq!(
+        store
+            .latest(&sources[..1], &first.before, 2, |_, _| None)
+            .err(),
+        Some(Break::Reset)
+    );
+    append("a", 5);
+    assert_eq!(read(&second.before).err(), Some(Break::Retention));
+    assert!(read(&[]).unwrap().truncated);
+}

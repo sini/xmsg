@@ -532,3 +532,165 @@ async fn crash_case(after_call: bool, change: Option<&str>) {
 
 #[path = "link.rs"]
 mod link_tests;
+
+#[tokio::test]
+async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {
+    use sha2::{Digest, Sha256};
+    use xmsg::fed::messaging::wire::{
+        lookup_request, ExactTarget, LookupRequest, OidcActor, OwnerAttestation,
+    };
+    let (node, addr, creds) = setup().await;
+    let state = node.state.fed_state.as_ref().unwrap();
+    let policy = PeersMap::load_from_json(
+        &json!({
+            "peers":{"node-a":{"address":"127.0.0.1:1","pin":creds.2,"leaf":true,"allow":["send"]}},
+            "owner_attested_send":{"accept":{"leaf":creds.2,"owners":[
+                {"issuer":"https://issuer.test","subject":"one"},
+                {"issuer":"https://issuer.test","subject":"two"}
+            ]}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    state.fixture_replace_initial_peers(Arc::new(policy));
+    let root = &state.agy_config.proc_root;
+    let pid = std::process::id();
+    let start: i64 = xmsg::process::starttime(root, pid)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let boot = xmsg::process_identity::boot_id_for_proc_root(root).unwrap();
+    {
+        let db = node.db.lock().unwrap();
+        db.execute(
+            "INSERT OR REPLACE INTO session_activity_meta VALUES(1,'proof',1)",
+            [],
+        )
+        .unwrap();
+        db.execute("INSERT INTO session_activity(address,harness,incarnation,owner_pid,owner_started_at,owner_boot_id,state,open_correlations,changed_at,fresh_at)
+          VALUES(?1,'claude',1,?2,?3,?4,'working','[]',1,1)",rusqlite::params![TARGET,pid,start,boot]).unwrap();
+    }
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let mut m = request(&creds, "owner-send");
+    let user = OidcActor {
+        issuer: "https://issuer.test".into(),
+        subject: "one".into(),
+        display_name: Some("Owner One".into()),
+    };
+    m.principal = Some(Principal::Service("mission-control".into()));
+    m.exact_target = Some(ExactTarget {
+        node: "peer-b".into(),
+        endpoint: format!("{TARGET}@peer-b"),
+        state_epoch: "proof".into(),
+        incarnation: 1,
+    });
+    m.owner = Some(OwnerAttestation {
+        actor: Some(user.clone()),
+        message_id: m.intent_id.clone(),
+        body_sha256: Sha256::digest(&m.body).to_vec(),
+        issued_at: m.created_at,
+        expires_at: m.created_at + 300,
+    });
+    let query = LookupRequest {
+        asserted_origin: m.asserted_origin.clone(),
+        intent_id: m.intent_id.clone(),
+        actor: Some(user.clone()),
+        exact_target: m.exact_target.clone(),
+        principal: Some(lookup_request::Principal::Service("mission-control".into())),
+    };
+    assert_eq!(
+        client
+            .lookup(query.clone())
+            .await
+            .unwrap()
+            .into_inner()
+            .acceptance(),
+        Acceptance::Gap
+    );
+    let mut stale = m.clone();
+    stale.exact_target.as_mut().unwrap().incarnation = 2;
+    assert_eq!(
+        client
+            .submit(stale)
+            .await
+            .unwrap()
+            .into_inner()
+            .acceptance(),
+        Acceptance::Refused
+    );
+    let mut bad = m.clone();
+    bad.body.push(1);
+    assert_eq!(
+        client.submit(bad).await.unwrap().into_inner().acceptance(),
+        Acceptance::Refused
+    );
+    assert_eq!(counts(&node), (0, 0));
+    let first = client.submit(m.clone()).await.unwrap().into_inner();
+    assert_eq!(first.delivery(), Delivery::Delivered);
+    assert_eq!(first.actor.as_ref(), Some(&user));
+    assert_eq!(first.workload.as_deref(), Some("mission-control"));
+    let mut other = m.clone();
+    other
+        .owner
+        .as_mut()
+        .unwrap()
+        .actor
+        .as_mut()
+        .unwrap()
+        .subject = "two".into();
+    assert_eq!(
+        client.submit(other).await.unwrap_err().code(),
+        tonic::Code::AlreadyExists
+    );
+    let mut wrong = query.clone();
+    wrong.actor.as_mut().unwrap().subject = "two".into();
+    let refused = client.lookup(wrong).await.unwrap().into_inner();
+    assert_eq!(refused.acceptance(), Acceptance::Refused);
+    assert!(refused.commit_id.is_empty());
+    let mut wrong = query.clone();
+    wrong.exact_target.as_mut().unwrap().incarnation = 2;
+    assert_eq!(
+        client
+            .lookup(wrong)
+            .await
+            .unwrap()
+            .into_inner()
+            .acceptance(),
+        Acceptance::Refused
+    );
+    let mut wrong = query.clone();
+    wrong.principal = Some(lookup_request::Principal::InstanceId("one".into()));
+    assert_eq!(
+        client
+            .lookup(wrong)
+            .await
+            .unwrap()
+            .into_inner()
+            .acceptance(),
+        Acceptance::Refused
+    );
+    let mut fresh = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    for (state, expected) in [
+        ("delivered", Delivery::Delivered),
+        ("delivery_unknown", Delivery::Unknown),
+        ("queued", Delivery::Queued),
+        ("delivery_failed", Delivery::Failed),
+    ] {
+        storage::update_message_outcome(&node.db.lock().unwrap(), &m.intent_id, state).unwrap();
+        let got = fresh.lookup(query.clone()).await.unwrap().into_inner();
+        assert_eq!(got.commit_id, first.commit_id);
+        assert_eq!(got.delivery(), expected);
+        assert_eq!(got.actor.unwrap().subject, "one");
+    }
+    storage::delete_message(&node.db.lock().unwrap(), &m.intent_id).unwrap();
+    let gap = fresh.lookup(query).await.unwrap().into_inner();
+    assert_eq!(gap.delivery(), Delivery::Gap);
+    assert_eq!(gap.commit_id, first.commit_id);
+    let inbox = node.inbox_rx.lock().unwrap();
+    assert_eq!(inbox.len(), 1);
+    let line: Value = serde_json::from_str(&inbox[0]).unwrap();
+    assert!(line["message"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("authority=\"mc-attested-owner\""));
+}

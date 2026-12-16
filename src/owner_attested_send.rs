@@ -129,6 +129,8 @@ pub(crate) struct Author {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Mark {
+    #[serde(skip)]
+    pub(crate) required: bool,
     version: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     issuer: Option<String>,
@@ -149,6 +151,7 @@ pub(crate) struct Mark {
 impl Mark {
     fn bind(author: Author, message_id: &str, body: &str, now: i64) -> Self {
         Self {
+            required: false,
             version: 2,
             issuer: None,
             subject: None,
@@ -192,21 +195,8 @@ impl Mark {
         let Some((target_id, node)) = target.rsplit_once('@') else {
             return false;
         };
-        let Some(policy) = &peers.owner_attested_send.accept else {
-            return false;
-        };
-        let leaf_matches = if policy.leaf.starts_with("spiffe://") {
-            peer.uri.as_deref() == Some(policy.leaf.as_str())
-        } else {
-            peer.pin == crate::fed::normalize_pin(&policy.leaf)
-        };
-        leaf_matches
-            && peers
-                .get_authenticated_peer_config(peer)
-                .is_ok_and(|entry| entry.leaf && entry.allow.iter().any(|right| right == "send"))
-            && self
-                .owner()
-                .is_some_and(|(issuer, subject)| policy.matches_owner(issuer, subject))
+        self.owner()
+            .is_some_and(|(issuer, subject)| permits_actor(peers, peer, issuer, subject))
             && message.v == crate::fed::WIRE_VERSION
             && message.attachments.is_empty()
             && message.forwarded.is_none()
@@ -221,6 +211,76 @@ impl Mark {
             && activity.is_some_and(|(epoch, incarnation)| {
                 *epoch == self.state_epoch && *incarnation == self.incarnation
             })
+    }
+}
+
+pub(crate) fn permits_actor(
+    peers: &PeersMap,
+    peer: &AuthenticatedPeer,
+    issuer: &str,
+    subject: &str,
+) -> bool {
+    let Some(policy) = &peers.owner_attested_send.accept else {
+        return false;
+    };
+    let leaf_matches = if policy.leaf.starts_with("spiffe://") {
+        peer.uri.as_deref() == Some(policy.leaf.as_str())
+    } else {
+        peer.pin == crate::fed::normalize_pin(&policy.leaf)
+    };
+    leaf_matches
+        && peers
+            .get_authenticated_peer_config(peer)
+            .is_ok_and(|entry| entry.leaf && entry.allow.iter().any(|right| right == "send"))
+        && policy.matches_owner(issuer, subject)
+}
+
+impl Mark {
+    pub(crate) fn binding(&self) -> Option<(&str, &str, &str, &str, &str, u64)> {
+        let (issuer, subject) = self.owner()?;
+        Some((
+            issuer,
+            subject,
+            &self.node,
+            &self.endpoint,
+            &self.state_epoch,
+            self.incarnation,
+        ))
+    }
+    #[cfg(feature = "mail-grpc")]
+    pub(crate) fn from_submit(
+        proof: &crate::fed::messaging::wire::OwnerAttestation,
+        target: &crate::fed::messaging::wire::ExactTarget,
+        message: &FedEnvelope,
+    ) -> Option<Self> {
+        let actor = proof.actor.as_ref()?;
+        let mark = Self {
+            required: true,
+            version: 2,
+            issuer: None,
+            subject: None,
+            actor: Some(Actor {
+                issuer: actor.issuer.clone(),
+                subject: actor.subject.clone(),
+                display_name: actor.display_name.clone(),
+            }),
+            node: target.node.clone(),
+            endpoint: target.endpoint.clone(),
+            state_epoch: target.state_epoch.clone(),
+            incarnation: target.incarnation,
+            message_id: proof.message_id.clone(),
+            body_sha256: hex::encode(&proof.body_sha256),
+            issued_at: proof.issued_at,
+            expires_at: proof.expires_at,
+        };
+        (mark.message_id == message.id
+            && mark.body_sha256 == digest(&message.body)
+            && mark.time_valid(crate::storage::now_epoch_secs())
+            && !actor.issuer.is_empty()
+            && !actor.subject.is_empty()
+            && message.origin.service.as_deref() == Some("mission-control")
+            && mark.endpoint == format!("{}@{}", message.to.r#ref, mark.node))
+        .then_some(mark)
     }
 }
 

@@ -32,6 +32,8 @@ mod community_tests;
 mod cursor;
 mod device;
 pub(crate) mod executor_wire;
+#[cfg(feature = "read-grpc")]
+pub(crate) mod grpc_read;
 mod harness_transcript;
 #[allow(
     dead_code,
