@@ -37,9 +37,19 @@ export function sanitize(text: string, max = 80): string {
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
-/** The current view's Requests row for one executor session (`#/requests/session/<node>/<session>/<gen>`). */
-export function requestsHref(node: string, session: string, generation: number): string {
-  return `/#/requests/session/${encodeURIComponent(node)}/${encodeURIComponent(session)}/${generation}`;
+export function requestsHref(key?: string): string {
+  return `/next/#/requests${key ? `/${encodeURIComponent(key)}` : ""}`;
+}
+
+export function parseRequestsHash(hash: string): string | null {
+  if (hash === "#/requests") return "";
+  const m = /^#\/requests\/([^/]{1,2048})$/.exec(hash);
+  if (!m) return null;
+  try { return decodeURIComponent(m[1]); } catch { return null; }
+}
+
+export function choiceRequestKey(node: string, session: string, generation: number, turn: string, choice: string): string {
+  return JSON.stringify([node, session, generation, turn, choice]);
 }
 
 export function conversationKey(node: string, id: string, generation: number): string {
@@ -391,11 +401,11 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
     // A row at this address, or attested to it: every request found here hands off unless
     // attestedGeneration ties its row to exactly this conversation's generation.
     for (const r of view.sessions.filter((row) => row.address === conv.id || row.binding?.endpoint === conv.id)) {
-      const href = requestsHref(conv.node, r.session_id, r.generation);
       const choice = r.pending_choice;
-      if (choice && choice.expires_at * 1000 > serverNow) {
-        out.push({ key: decisionKey(conv.node, r.session_id, r.generation, `choice:${choice.choice_id}`), kind: "handoff",
-          what: "a question with choices", expiresAt: choice.expires_at * 1000, href, unattested: true });
+      if (choice && r.turn_id && choice.expires_at * 1000 > serverNow) {
+        const key = choiceRequestKey(conv.node, r.session_id, r.generation, r.turn_id, choice.choice_id);
+        out.push({ key, kind: "handoff", what: "a question with choices",
+          expiresAt: choice.expires_at * 1000, href: requestsHref(key), unattested: true });
       }
       if (r.attention.state !== "awaiting_approval") continue;
       const pa = r.attention.pending_approval;
@@ -412,7 +422,7 @@ export function requestsFor(client: Client, conv: Conversation, serverNow: numbe
           toolLabel: pa.tool_label, expiresAt: pa.expires_at, approvalRef: pa.approval_ref, action: pa.action,
           binding: r.binding,
         } });
-      } else out.push({ key, kind: "handoff", what, expiresAt, action, href, unattested: !attested });
+      } else out.push({ key, kind: "handoff", what, expiresAt, action, href: requestsHref(key), unattested: !attested });
     }
   }
   const approval = out.length > 0;

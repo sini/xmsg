@@ -475,6 +475,18 @@ for the receiving configuration.
 
 ### Requests in the preview
 
+Planned. Open **Requests** from Next for pending executor approvals and typed
+questions on the hosts this sign-in can read. Links select one exact request.
+A replacement generation or a question already answered elsewhere leaves the
+old link unavailable. Approve or deny a verified approval. For a typed question,
+choose from the agent's options, review the answer, then confirm it. A native
+cancel or decline option appears when the agent offers one.
+
+**Recent outcomes** shows the outcomes the current executor views and this tab's
+receipts report. If an answer's outcome is unknown, **Check status** looks up the
+original command receipt.
+
+
 <Status id="mission-control.next-requests" />
 
 The preview shows a request in the conversation it belongs to. It reads the existing executor state and
@@ -484,9 +496,8 @@ Requests or ask you to answer in the session.
 - **A card in the conversation.** When the session's executor holds a tool approval or a question with
   choices, a card above the messages says what it is and when it expires. For an approval, the card
   shows the executor's summary of the action, such as the command it would run, or says the details
-  were withheld. **Open in Requests** opens that exact request (that session and generation) in the
-  current view. If it is no longer pending, or a newer generation replaced it, the current view says so
-  and selects no other request.
+  were withheld. **Open in Requests** opens that exact request in Next. If it is no longer pending,
+  or a newer generation replaced it, Next keeps the original selection and reports it unavailable.
 - **"Request at this address" is not "needs you".** A request matched only by the session's address is
   marked **request at this address** in the list on the left, with its own count. It shows that a live
   request is waiting at that address, not that this conversation needs you.

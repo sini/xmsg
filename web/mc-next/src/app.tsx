@@ -11,12 +11,13 @@ import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/cha
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
 import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
+import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady } from "../../mc-roster/src/commands.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
-import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
+import { type Client, type ChoiceTarget, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
   type Access, type Conversation, DEFAULT_FILTERS, type PendingRequest, type Place, type RowText, type StreamFilters,
-  decisionKey, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
-  loadFilters, loadPlace, pickerGroups, requestAtAddress, parseHash, partition, purgeObsolete, recallLast, rememberLast,
+  choiceRequestKey, decisionKey, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
+  loadFilters, loadPlace, pickerGroups, requestAtAddress, parseHash, parseRequestsHash, partition, purgeObsolete, recallLast, rememberLast,
   requestCoverage, actionText, requestsFor, requestsHref, rowText, rowsFor, sanitize, saveFilters, savePlace,
   transcriptFilterKey, waitsOnPerson,
 } from "./model.ts";
@@ -1072,7 +1073,7 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
         {decisionText(state.state, state.choice, state.code, client.wasReconciled(state.requestId))}</p> : null}
       {state?.code === "local_unverifiable" && d ? (
         <p class="mc-req-note" data-handoff>
-          <a href={requestsHref(d.node, d.session, d.generation)} target="_blank" rel="noopener" data-open-in-requests>Open in Requests</a>
+          <a href={requestsHref(req.key)} target="_blank" rel="noopener" data-open-in-requests>Open in Requests</a>
           {" "}or answer in the session.
         </p>
       ) : null}
@@ -1725,9 +1726,110 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   );
 }
 
+function RequestsView({ client, conversations, selectedKey, now }: {
+  client: Client; conversations: Conversation[]; selectedKey: string; now: number;
+}) {
+  const pending = new Map<string, { label: string; request?: PendingRequest; choice?: ChoiceTarget }>();
+  const recent: Array<{ key: string; label: string }> = [];
+  if (!client.viewer) {
+    for (const conv of conversations) {
+      for (const request of requestsFor(client, conv, now)) {
+        if (request.kind !== "expired" && request.kind !== "waiting") {
+          pending.set(request.key, { label: `${conv.name} · ${request.what}`, request });
+        }
+      }
+    }
+    for (const [key, decision] of client.store.executorDecisions) {
+      const [node, session] = JSON.parse(key) as [string, string];
+      if (client.executorRead(node) === "ok" && decision.state !== "preparing" && decision.state !== "committing") {
+        recent.push({ key, label: `${session} · ${decisionText(decision.state, decision.choice, decision.code,
+          client.wasReconciled(decision.requestId))}` });
+      }
+    }
+    for (const [node, view] of client.store.executors) {
+      if (client.executorRead(node) !== "ok") continue;
+      for (const row of view.sessions) {
+        const name = conversations.find((c) => c.node === node && c.id === (row.binding?.endpoint ?? row.address))?.name ?? row.session_id;
+        const choice = row.pending_choice;
+        if (choice && row.turn_id && choice.expires_at * 1000 > now) {
+          const key = choiceRequestKey(node, row.session_id, row.generation, row.turn_id, choice.choice_id);
+          pending.set(key, { label: `${name} · Question with choices · ${node}`,
+            choice: { node, session_id: row.session_id, generation: row.generation, turn_id: row.turn_id,
+              choice_id: choice.choice_id, expires_at: choice.expires_at } });
+        }
+        const approval = row.attention.pending_approval;
+        if (row.attention.state === "awaiting_approval" && approval && approval.expires_at * 1000 > now) {
+          const key = decisionKey(node, row.session_id, row.generation, approval.approval_ref ?? "");
+          if (!pending.has(key)) pending.set(key, { label: `${name} · approval for the ${sanitize(approval.tool_label)} tool · ${node}`,
+            request: { key, kind: "handoff", what: "approval awaiting verification", action: approval.action } });
+        }
+        if (row.last_choice) {
+          recent.push({ key: `${node}:${row.session_id}:${row.generation}:${row.last_choice.choice_id}`,
+            label: `${name} · ${choiceDelivery(row.last_choice.choice_id, row.last_choice)}` });
+        }
+      }
+    }
+  }
+  const selected = pending.get(selectedKey);
+  const saved = client.choices.get(selectedKey);
+  const ui = saved && client.executorRead(saved.node) === "ok" ? saved : undefined;
+  useEffect(() => {
+    if (selected?.choice && !ui) client.openChoice(selected.choice);
+  }, [client, selectedKey, selected?.choice?.choice_id, ui, client.store.wsOpen,
+    selected?.choice && client.canChoose(selected.choice.node)]);
+  return (
+    <section class="mc-requests-inbox" aria-label="Requests" data-next-requests>
+      <h2>Requests</h2>
+      <ul aria-label="Pending requests">
+        {[...pending].map(([key, row]) =>
+          <li key={key}><a href={requestsHref(key)} aria-current={selectedKey === key ? "page" : undefined}>{row.label}</a></li>)}
+      </ul>
+      {!pending.size ? <p>No pending requests in the executor views this sign-in can read.</p> : null}
+      {selectedKey && !selected && (!ui || ui.stage === "form" || ui.stage === "review") ? <p role="status">This exact request is no longer pending or available.</p> : null}
+      {selected?.request && !selected.choice ? selected.request.kind === "handoff"
+        ? <p role="status">This approval can’t be verified for a decision here.</p>
+        : <RequestCards client={client} requests={[selected.request]} sig={requestSig(client, [selected.request])} /> : null}
+      {selected?.choice && !ui ? <p role="status">{client.canChoose(selected.choice.node) ? "Loading the question…" : "This choice is unavailable to answer."}</p> : null}
+      {ui?.stage === "reading" ? <p role="status">Loading the question…</p> : null}
+      {selected?.choice && ui?.stage === "form" ? <section aria-label="Typed choice">
+        <p>{ui.form.message}</p>
+        {ui.form.selects.map((select) => <fieldset key={select.name}>
+          <legend>{select.title ?? select.name}{select.required ? " (required)" : ""}</legend>
+          {select.options.map((option) => <label key={option.value}>
+            <input type={select.multi ? "checkbox" : "radio"} name={select.name}
+              checked={ui.picks[select.name]?.includes(option.value) ?? false}
+              disabled={!client.canChoose(ui.node)}
+              onChange={(event) => client.pickChoice(selectedKey, select.name, option.value, event.currentTarget.checked)} />
+            {option.title}
+          </label>)}
+        </fieldset>)}
+        <button type="button" class="mc-btn" disabled={!client.canChoose(ui.node) || !choiceSubmitReady(ui.form, ui.picks)}
+          onClick={() => client.prepareChoice(selectedKey)}>Review answer</button>
+      </section> : null}
+      {selected?.choice && ui?.stage === "review" ? <section aria-label="Review answer">
+        <ul>{ui.form.selects.flatMap((select) => select.options.filter((option) => ui.picks[select.name]?.includes(option.value))
+          .map((option) => <li key={JSON.stringify([select.name, option.value])}>{select.title ?? select.name} · {option.title}</li>))}</ul>
+        <button type="button" class="mc-btn" data-confirm-choice disabled={!client.canChoose(ui.node)} onClick={() => client.confirmChoice(selectedKey)}>Confirm answer</button>
+      </section> : null}
+      {ui?.stage === "preparing" || ui?.stage === "committing" || ui?.stage === "checking"
+        ? <p role="status">{ui.stage === "preparing" ? "Preparing answer…" : "Checking the original receipt…"}</p> : null}
+      {ui?.stage === "receipt" ? <p role="status">{choiceReceiptLabel(ui.receipt, ui.choice_id,
+        client.store.executors.get(ui.node)?.sessions.find((row) => row.session_id === ui.session_id &&
+          row.generation === ui.generation)?.last_choice)}</p> : null}
+      {ui?.stage === "unknown" ? <p role="status">Outcome unknown. Check the original request before taking another action.{" "}
+        <button type="button" class="mc-btn" disabled={!client.canChoose(ui.node)} onClick={() => client.checkChoice(selectedKey)}>Check status</button></p> : null}
+      {ui?.stage === "closed" || ui?.stage === "error" ? <p role="status">{ui.stage === "closed" ? choiceClosedLabel(ui.code) : ui.message}</p> : null}
+      <h3>Recent outcomes</h3>
+      {recent.length ? <ul aria-label="Recent executor outcomes">{recent.map((entry) => <li key={entry.key}>{entry.label}</li>)}</ul>
+        : <p>No recent outcomes reported by these executors.</p>}
+    </section>
+  );
+}
+
 export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
+  const [requestsRoute, setRequestsRoute] = useState(() => parseRequestsHash(window.location.hash));
   const [sourceChoice, setSourceChoice] = useState<{ key: string; tab: SourceFilter } | null>(null);
   const [filters, setFilters] = useState<StreamFilters>(() => loadFilters());
   const [host, setHost] = useState("");
@@ -1742,7 +1844,7 @@ export function App({ client }: { client: Client }) {
   });
 };
   // Read only after the hello has checked whose places these are (adoptPrincipal).
-  const remembered = useRef<boolean>(!route);
+  const remembered = useRef<boolean>(!route && requestsRoute === null);
   const seenEpoch = useRef(client.epoch);
   useState(() => purgeObsolete());
 
@@ -1758,6 +1860,7 @@ export function App({ client }: { client: Client }) {
           // The conversation id leaves the address bar and this history entry too.
           window.history.replaceState(null, "", window.location.pathname);
           setRoute(null);
+          setRequestsRoute(null);
         }
       }
       setVersion((v) => v + 1);
@@ -1765,6 +1868,7 @@ export function App({ client }: { client: Client }) {
     const onHash = () => {
       remembered.current = false;
       const next = parseHash(window.location.hash);
+      setRequestsRoute(parseRequestsHash(window.location.hash));
       if (client.harnessLive && client.harnessLive.key !== next) client.closeHarnessLive();
       setSourceChoice((choice) => choice?.key === next ? choice : null);
       setDrawerOpen(false);
@@ -1814,6 +1918,8 @@ export function App({ client }: { client: Client }) {
     );
   } else if (!synced) {
     main = <p class="mc-state" data-state="connecting">Connecting to Mission Control… Waiting for the first fleet snapshot; wait a moment or reload if it does not appear.</p>;
+  } else if (requestsRoute !== null) {
+    main = <RequestsView client={client} conversations={all} selectedKey={requestsRoute} now={serverNow} />;
   } else if (selected) {
     main = <ConversationView key={selected.key} client={client} conv={selected} all={all}
       chosen={sourceChoice?.key === selected.key ? sourceChoice.tab : undefined}
@@ -1830,18 +1936,19 @@ export function App({ client }: { client: Client }) {
   }
 
   return (
-    <div class="mc-app" data-mc-next data-session-selected={selected ? "" : undefined} data-renders={renders.current}>
+    <div class="mc-app" data-mc-next data-session-selected={selected || requestsRoute !== null ? "" : undefined} data-renders={renders.current}>
       <header class="mc-bar">
-        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean(!selected || drawerOpen)}
+        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null) || drawerOpen)}
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
         <h1>Mission Control <span class="mc-preview">preview</span></h1>
         <ConnectionStatus client={client} />
+        <a class="mc-btn" href={requestsHref()}>Requests</a>
         <a class="mc-btn" href="/">Current view</a>
         {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
       </header>
       <div class="mc-body">
         <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} pinned={pinned}
-          selected={selected?.key ?? null} drawerOpen={!selected || drawerOpen} host={host} onHost={setHost} />
+          selected={selected?.key ?? null} drawerOpen={(!selected && requestsRoute === null) || drawerOpen} host={host} onHost={setHost} />
         <main class="mc-main">{main}</main>
       </div>
     </div>
