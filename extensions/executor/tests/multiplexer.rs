@@ -3892,7 +3892,6 @@ fn teams_mcp_synthetic_agy_parent() {
     exercise_teams_parent("agy");
 }
 
-#[cfg(target_os = "linux")]
 fn teams_fixture_bus(
     root: &Path,
     register: &str,
