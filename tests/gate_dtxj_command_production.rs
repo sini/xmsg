@@ -633,6 +633,7 @@ struct Export {
     node: String,
     address: SocketAddr,
     pin: String,
+    snapshot: Arc<Mutex<ExportSnapshot>>,
     events: Arc<Mutex<Vec<ExportEvent>>>,
     polls: Arc<AtomicUsize>,
     /// The source refuses the collector (403), which masks its node.
@@ -828,6 +829,7 @@ impl Export {
             node: node.into(),
             address,
             pin,
+            snapshot,
             events,
             polls,
             deny,
@@ -1703,6 +1705,42 @@ async fn s4b_non_matches_are_not_found() {
             "S4b {arm}: {refused}"
         );
         assert!(refused.get("intent").is_none(), "S4b {arm}");
+    }
+    assert_eq!(send.counted.count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn onboarding_mc_send_records_declared_and_service_seams() {
+    let send = Send::start().await;
+    {
+        let mut snap = send.export.snapshot.lock().unwrap();
+        snap.endpoints.push(descriptor(
+            &send.export.node,
+            "5a1e0c2d-0000-4000-8000-0000000000c1",
+            Harness::Declared("onboarding-probe".into()),
+        ));
+        let mut svc = descriptor(&send.export.node, "onboarding-svc", Harness::Unknown);
+        svc.kind = EndpointKind::Service;
+        snap.endpoints.push(svc);
+    }
+    send.export.polled(2).await;
+    for (idx, target) in ["5a1e0c2d-0000-4000-8000-0000000000c1", "onboarding-svc"]
+        .into_iter()
+        .enumerate()
+    {
+        let (status, refused) = send
+            .prepare(
+                &send.handle,
+                &format!("9900000000000000000000000000000{idx}"),
+                &send.target(target, INCARNATION),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{target}: {refused}");
+        assert_eq!(
+            refused["code"], "not_found_or_denied",
+            "{target}: {refused}"
+        );
+        assert!(refused.get("intent").is_none(), "{target}");
     }
     assert_eq!(send.counted.count.load(Ordering::SeqCst), 0);
 }
