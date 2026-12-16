@@ -30,6 +30,13 @@ pub const MAX_PENDING_INTENTS: usize = 32;
 pub const MAX_MANUAL_GRANTS: i64 = 1024;
 
 pub const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS endpoint_publications (
+    issuer TEXT NOT NULL, audience TEXT NOT NULL,
+    generation INTEGER NOT NULL CHECK (generation > 0),
+    revoked_through INTEGER NOT NULL CHECK (revoked_through >= 0 AND revoked_through < generation),
+    payload BLOB NOT NULL, publication BLOB NOT NULL,
+    PRIMARY KEY (issuer,audience,generation)
+);
 CREATE TABLE IF NOT EXISTS pairing_intents (
     intent_id BLOB PRIMARY KEY CHECK (length(intent_id) = 16),
     grant_id BLOB NOT NULL UNIQUE CHECK (length(grant_id) = 16),
@@ -1288,3 +1295,80 @@ pub fn count_expired_grants_holding_slots(conn: &Connection, now: i64) -> Result
 #[cfg(test)]
 #[path = "store_tests.rs"]
 mod tests;
+
+#[cfg(feature = "mail-grpc")]
+pub(crate) mod endpoints {
+    use super::*;
+
+    pub(crate) fn current(
+        db: &Connection,
+        issuer: &str,
+        audience: &str,
+    ) -> Result<Option<(u64, u64)>, StoreError> {
+        Ok(db
+            .query_row(
+                "SELECT generation,revoked_through FROM endpoint_publications
+           WHERE issuer=? AND audience=? ORDER BY generation DESC LIMIT 1",
+                params![issuer, audience],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn publish(
+        db: &Connection,
+        issuer: &str,
+        audience: &str,
+        generation: u64,
+        floor: u64,
+        payload: &[u8],
+        publication: &[u8],
+    ) -> Result<(), StoreError> {
+        let tx = immediate(db)?;
+        let (high, revoked) = current(&tx, issuer, audience)?.unwrap_or_default();
+        if generation == 0
+            || generation > i64::MAX as u64
+            || generation < high
+            || floor < revoked
+            || floor >= generation
+        {
+            return Err(StoreError::Invalid("stale endpoint generation"));
+        }
+        if high == generation {
+            let old:Vec<u8>=tx.query_row("SELECT payload FROM endpoint_publications WHERE issuer=? AND audience=? AND generation=?",
+                params![issuer,audience,generation as i64],|r|r.get(0))?;
+            if old != payload {
+                return Err(StoreError::Invalid("conflicting endpoint generation"));
+            }
+            if floor == revoked {
+                return Ok(());
+            }
+        }
+        tx.execute("INSERT INTO endpoint_publications VALUES(?,?,?,?,?,?)
+            ON CONFLICT(issuer,audience,generation) DO UPDATE SET revoked_through=excluded.revoked_through,publication=excluded.publication",
+            params![issuer,audience,generation as i64,floor as i64,payload,publication])?;
+        tx.execute(
+            "DELETE FROM endpoint_publications WHERE issuer=? AND audience=? AND generation<=?",
+            params![issuer, audience, floor as i64],
+        )?;
+        bump(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn load(
+        db: &Connection,
+        issuer: &str,
+        audience: &str,
+        generation: Option<u64>,
+    ) -> Result<Vec<u8>, StoreError> {
+        let (high, floor) = current(db, issuer, audience)?
+            .ok_or(StoreError::Invalid("missing endpoint enrollment"))?;
+        let generation = generation.unwrap_or(high);
+        if generation <= floor || generation > high {
+            return Err(StoreError::Invalid("inactive endpoint generation"));
+        }
+        Ok(db.query_row("SELECT publication FROM endpoint_publications WHERE issuer=? AND audience=? AND generation=?",
+            params![issuer,audience,generation as i64],|r|r.get(0))?)
+    }
+}

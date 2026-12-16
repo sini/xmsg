@@ -3,6 +3,35 @@ use super::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+pub(super) struct KeyFence<'a> {
+    pub issuer: &'a str,
+    pub audience: &'a str,
+    pub source_generation: u64,
+    pub destination_generation: u64,
+    pub expires: i64,
+    pub lookup_only: bool,
+}
+
+impl KeyFence<'_> {
+    pub fn check(&self, db: &Connection) -> Result<(), AppError> {
+        if self.expires <= storage::now_epoch_secs() {
+            return Err(AppError::OpDenied("expired endpoint record".into()));
+        }
+        for (issuer, audience, generation) in [
+            (self.issuer, self.audience, self.source_generation),
+            (self.audience, self.issuer, self.destination_generation),
+        ] {
+            let pinned:bool=db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM endpoint_publications WHERE issuer=? AND audience=? AND generation=?)",
+                params![issuer,audience,generation as i64], |r|r.get(0)).map_err(internal)?;
+            if !pinned {
+                return Err(AppError::OpDenied("endpoint generation retired".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Submission {
     pub delivery: DeliveryResponse,
     pub commit: Option<String>,
