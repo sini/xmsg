@@ -161,7 +161,8 @@ async fn accept(
         &record,
         abort.ok_or(Refusal::UNAVAILABLE)?,
         Duration::from_secs(issuer.config.session_limits.lease_max_secs),
-    )?;
+    )
+    .await?;
     let accepted = hyper::Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(header::UPGRADE, "websocket")
