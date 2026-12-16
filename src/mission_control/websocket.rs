@@ -287,6 +287,7 @@ async fn session(
             .iter()
             .filter(|name| SERVER_CAPABILITIES.contains(&name.as_str()))
             .all(|name| matches!(name.as_str(), "harness_live" | "harness_live_errors"));
+    let private_harness_transcript = !community && super::harness_transcript::entitled(&record, "");
     let capabilities: Vec<_> = SERVER_CAPABILITIES
         .iter()
         .copied()
@@ -324,17 +325,17 @@ async fn session(
         .filter(|name| {
             !matches!(*name, "harness_transcript" | "harness_transcript_tail")
                 || (community && public_transcripts)
-                || (!community && super::harness_transcript::entitled(&record, ""))
+                || private_harness_transcript
         })
         .filter(|name| match *name {
-            "harness_live" | "harness_live_errors" => {
-                transcript_lane && !community && super::harness_transcript::entitled(&record, "")
-            }
+            "harness_live" | "harness_live_errors" => transcript_lane && private_harness_transcript,
             "harness_live_claude" => {
-                !transcript_lane && record.grants == super::authority::Grants::Owner
+                !transcript_lane
+                    && private_harness_transcript
+                    && record.grants == super::authority::Grants::Owner
             }
             "harness_live_lane" | "harness_live_history" | "harness_live_timestamps" => {
-                !transcript_lane && !community && super::harness_transcript::entitled(&record, "")
+                !transcript_lane && private_harness_transcript
             }
             _ => !transcript_lane,
         })
