@@ -4,7 +4,13 @@
     { pkgs, system, ... }:
     let
       package = inputs.xmsg.packages.${system}.default;
-      py = pkgs.python3.withPackages (ps: [ ps.playwright ]);
+      py = pkgs.python3.withPackages (ps: [
+        (
+          assert lib.assertMsg (ps.playwright.version == "1.63.0")
+            "Revalidate the private driver EOF hook in mc_next_browser.py and the lifecycle controls before updating Playwright.";
+          ps.playwright
+        )
+      ]);
       # Safari's engine for the cross-site session handoff; headless WPE needs a software EGL.
       webkit = pkgs.playwright-driver.browsers.override {
         withChromium = false;

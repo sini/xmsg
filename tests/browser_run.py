@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Bound a browser test and clean up only its own process group."""
+"""Bound a browser test and clean up only its own process group.
+
+Linux also adopts and reaps orphaned descendants through the subreaper.
+Other platforms provide process-group cleanup only.
+"""
 
 import ctypes
 import os
