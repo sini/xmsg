@@ -473,6 +473,24 @@ The current relayed path cannot carry this owner proof. Both peers must opt
 in to the direct path. See [direct owner-attested send](/reference/http-and-sockets/#planned-direct-owner-attested-send)
 for the receiving configuration.
 
+### Node view in the preview
+
+Planned. Open **Nodes** in Next's session picker and choose a node. The view
+shows its reported health, direct or relayed connection, last source time,
+and any known gaps. Delayed reports and incomplete coverage mean that
+a missing recipient may still exist. The source time applies to the node's
+projection as a whole.
+
+**Bus recipients** lists visible sessions and services. A session link with
+a verified generation opens that transcript. **Managed executions** lists
+the executor's separately authorized sessions. Review and control links
+require a current binding and the relevant command grant. A link to a
+replaced session shows that it is unavailable.
+
+**Retained history** shows scoped exchange metadata. Use **Load earlier** to
+page back. Next checks the current read grant before resuming a pending
+page after reconnect.
+
 ### Requests in the preview
 
 Planned. Open **Requests** from Next for pending executor approvals and typed

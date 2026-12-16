@@ -353,8 +353,17 @@ export function formatHash(c: { node: string; id: string; generation: number }):
   return `#/c/${encodeURIComponent(c.node)}/${encodeURIComponent(c.id)}/${c.generation}`;
 }
 
+export function nodeHash(node: string): string {
+  return `#/node/${encodeURIComponent(node)}`;
+}
+
+export function exactConversationHash(c: Conversation): string | undefined {
+  const activity = c.entry.activity;
+  return activity && `${formatHash(c)}/${encodeURIComponent(activity.state_epoch)}`;
+}
+
 export function parseHash(hash: string): string | null {
-  const m = /^#\/c\/([^/]{1,512})\/([^/]{1,512})\/(0|[1-9][0-9]{0,15})$/.exec(hash);
+  const m = /^#\/c\/([^/]{1,512})\/([^/]{1,512})\/(0|[1-9][0-9]{0,15})(?:\/[^/]{1,512})?$/.exec(hash);
   if (!m) return null;
   try {
     return conversationKey(decodeURIComponent(m[1]), decodeURIComponent(m[2]), Number(m[3]));

@@ -186,7 +186,7 @@ export class Client {
   historyError?: string;
   sessionHistory: {
     key: string;
-    node?: string;
+    node: string;
     endpoint?: string;
     store: RosterStore;
     pending?: number;
@@ -576,8 +576,8 @@ export class Client {
     const recipientCurrent = (receipt: RecipientReceipt) => caps.includes("recipient_body") && witnessed(
       receipt.recipient.split("@").at(-1)!, receipt.recipient, receipt.state_epoch, receipt.incarnation);
     if (this.sessionHistory) {
-      const [node, endpoint] = JSON.parse(this.sessionHistory.key) as [string, string, number];
-      if (!caps.includes("session_history_v1") || !visible(node) || !readScopeAllows(proof.observe, node, endpoint)) {
+      const { node, endpoint } = this.sessionHistory;
+      if ((endpoint && !caps.includes("session_history_v1")) || !visible(node) || !readScopeAllows(proof.observe, node, endpoint)) {
         this.sessionHistory = null;
       } else {
         this.sessionHistory.store.restrictRetainedReads(proof, visible, textSourceCurrent, recipientCurrent);
@@ -872,9 +872,8 @@ export class Client {
           }
         }
         if (msg.type === "event" && msg.delta.kind === "node_status" && typeof msg.delta.node === "string" &&
-          (msg.delta.history_hidden === true || msg.delta.status === "removed_retained")) {
-          const prior = this.store.nodes.get(msg.delta.node);
-          if (prior && !prior.history_hidden && prior.status !== "removed_retained") this.sessionHistory = null;
+          (msg.delta.history_hidden === true || msg.delta.status === "removed_retained" || msg.delta.status === "denied")) {
+          if (this.sessionHistory?.node === msg.delta.node) this.sessionHistory = null;
         }
         this.bind(msg);
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
@@ -1801,14 +1800,21 @@ export class Client {
   }
 
   requestSessionHistory(conv: Conversation, before?: string, jump = false): void {
-    if (this.viewer || !this.store.wsOpen || !this.has("session_history_v1")
-      || this.store.nodes.get(conv.node)?.history_hidden) return;
-    if (this.sessionHistory?.key !== conv.key) {
-      this.sessionHistory = { key: conv.key, node: conv.node, endpoint: conv.id, store: new RosterStore() };
+    this.requestScopedHistory(conv.key, conv.node, conv.id, before, jump);
+  }
+
+  requestNodeHistory(node: string, before?: string, jump = false): void {
+    this.requestScopedHistory(node, node, undefined, before, jump);
+  }
+
+  private requestScopedHistory(key: string, node: string, endpoint?: string, before?: string, jump = false): void {
+    const source = this.store.nodes.get(node);
+    if (this.viewer || !this.store.wsOpen || (endpoint && !this.has("session_history_v1")) ||
+        !source || source.history_hidden || source.status === "denied" || source.status === "removed_retained") return;
+    if (this.sessionHistory?.key !== key) {
+      this.sessionHistory = { key, node, endpoint, store: new RosterStore() };
     }
     const view = this.sessionHistory;
-    view.node = conv.node;
-    view.endpoint = conv.id;
     view.retryHistory = undefined;
     if (view.pending !== undefined) return;
     const id = this.nextId++;
@@ -1818,7 +1824,7 @@ export class Client {
     if (refresh || jump) view.refreshNeeded = false;
     view.store.channelReadingEarlier = this.store.channelReadingEarlier;
     view.store.beginHistory(id, before, jump, refresh);
-    this.send({ v: 1, type: "history", id, scope: { kind: "session", node: conv.node, endpoint: conv.id },
+    this.send({ v: 1, type: "history", id, scope: endpoint ? { kind: "session", node, endpoint } : { kind: "node", node },
       limit: 200, ...(before ? { before } : {}) });
     this.emit("data");
   }
@@ -1831,6 +1837,7 @@ export class Client {
       const failed = view.store.failHistory(msg.re);
       if (failed === "page" || failed === "refresh") view.error = msg.code;
       if (failed === "refresh") view.refreshNeeded = true;
+      if (!view.endpoint && (msg.code === "not_found_or_denied" || msg.code === "forbidden")) view.store.clearChannel();
     } else if (msg.type === "history_page") {
       view.store.applyMessage(msg, 0, Date.now());
     } else return false;
@@ -1859,14 +1866,8 @@ export class Client {
       const sh = this.sessionHistory;
       const retry = sh.retryHistory;
       sh.retryHistory = undefined;
-      const node = sh.node ? this.store.nodes.get(sh.node) : undefined;
-      if (retry && sh.node && sh.endpoint && this.has("session_history_v1") &&
-          node && !node.history_hidden && node.status !== "removed_retained") {
-        if (retry.jump) {
-          this.requestSessionHistory({ key: sh.key, node: sh.node, id: sh.endpoint } as Conversation, undefined, true);
-        } else if (retry.before && retry.before === sh.store.historyCursor) {
-          this.requestSessionHistory({ key: sh.key, node: sh.node, id: sh.endpoint } as Conversation, retry.before, false);
-        }
+      if (retry?.jump || retry?.before && retry.before === sh.store.historyCursor) {
+        this.requestScopedHistory(sh.key, sh.node, sh.endpoint, retry.before, retry.jump);
       }
     }
     if (canReuseScope && this.harness?.retryPending) {
@@ -1880,7 +1881,7 @@ export class Client {
   }
 
   requestHistory(before?: string, jump = false): void {
-    if (this.viewer || !this.store.wsOpen || this.store.historyLoading) return;
+    if (this.viewer || !this.store.wsOpen || this.store.historyLoading || window.location.hash.startsWith("#/node/")) return;
     const id = this.nextId++;
     this.historyError = undefined;
     this.store.beginHistory(id, before, jump);

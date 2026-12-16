@@ -523,6 +523,8 @@ class Fixture:
             else:
                 items = history() + self.extra_history + (self.earlier_history if before else [])
                 next_before = self.history_before if before is None else None
+            if msg["scope"]["kind"] == "node":
+                items = [item for item in items if item["node"] == msg["scope"]["node"]]
             items = [item for item in items if item["node"] not in self.masked_nodes and
                      (self.visible_nodes is None or item["node"] in self.visible_nodes)]
             if conn not in self.reply_id_connections:
@@ -5502,7 +5504,93 @@ def cell_older_page_session_legacy_reconnect(run):
         legacy_ctx.close()
 
 
+def cell_node_view(run):
+    run.fx.attest = True
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), push=False)
+    run.fx.exec[WS1]["sessions"].append(exec_row("unattested", 1, QUIET, approval(ref="ar-other")))
+    nodes = run.fx.nodes
+
+    def node_fixture():
+        rows = nodes()
+        node = rows[0]
+        node.update(via_hub="relay.fixture", delivery="delayed", endpoints_truncated=True)
+        node["endpoints"].append({"descriptor": {"id": f"service@{WS1}", "node": WS1,
+            "kind": "service", "harness": "service", "state": "registered", "label": "Build service"}})
+        return rows
+
+    run.fx.nodes = node_fixture
+    receipt = {"kind": "exchange", "node": WS1, "event": event(
+        900, NOW - 1200, "message_recorded", f"older@{WS1}", LEAD, "node-history-older", "not_recorded")}
+    run.fx.earlier_history = [receipt]
+    run.fx.history_before = "node-older"
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    url = f"{run.origin}/next/#/node/{WS1}"
+    try:
+        page.goto(url)
+        view = page.locator("[data-node-view]")
+        expect(view).to_contain_text("Via relay.fixture")
+        expect(view).to_contain_text("Delayed")
+        expect(view).to_contain_text("Coverage incomplete.")
+        expect(view).to_contain_text("Build service · Service")
+        expect(view).to_contain_text("unattested · awaiting_approval")
+        session = view.get_by_role("link", name="design-lead", exact=True)
+        expect(session).to_have_attribute("href", re.compile(r"/1/e1$"))
+        transcript = session.get_attribute("href")
+        review = view.get_by_role("link", name="Review request")
+        expect(review).to_have_count(1)
+        action = review.get_attribute("href")
+        assert action.endswith(f"?{transcript}")
+        scope = {"kind": "node", "node": WS1}
+        load = view.get_by_role("button", name="Load earlier")
+        expect(load).to_be_enabled()
+        assert [f["scope"] for f in frames_of(run.fx, "history")] == [scope]
+        run.fx.exec[WS1]["commands"] = []
+        run.fx.push_exec(WS1)
+        expect(review).to_have_count(0)
+        run.fx.exec[WS1]["commands"] = ["stop", "decide"]
+        run.fx.push_exec(WS1)
+        expect(review).to_have_count(1)
+        run.fx.hold_older_history = True
+        load.click()
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: any(f.get("scope") == scope and f.get("before") == "node-older"
+                for f in run.fx.frames), timeout=5)
+        run.fx.hold_older_history = False
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        expect(view.get_by_text(re.compile(f"older@{WS1} →"))).to_have_count(1, timeout=12000)
+        assert len([f for f in frames_of(run.fx, "history") if f["scope"] == scope and f.get("before") == "node-older"]) == 2
+
+        run.fx.activity[LEAD] = {**act("working", NOW, rev=9), "state_epoch": "e2"}
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(LEAD, WS1, "claude", "design-lead", run.fx.activity[LEAD])})
+        expect(view.get_by_role("link", name="design-lead", exact=True)).to_have_attribute("href", re.compile("/1/e2$"))
+        expect(view.get_by_role("link", name="Review request")).to_have_count(0)
+        page.goto(f"{run.origin}/next/{transcript}")
+        expect(page.locator("[data-state='not-available']")).to_be_visible()
+        page.goto(f"{run.origin}{action}")
+        expect(page.get_by_text("This exact request is no longer pending or available.")).to_be_visible()
+
+        page.goto(url)
+        expect(view.get_by_text("Bus recipients")).to_be_visible()
+        run.fx.push({"kind": "node_status", "node": WS1, "status": "healthy", "delivery": "live",
+                     "history_hidden": True})
+        expect(view).to_have_text("Node history is masked.")
+        run.fx.push({"kind": "node_status", "node": WS1, "status": "denied", "delivery": "delayed",
+                     "history_hidden": False})
+        expect(view).to_have_text("Node access denied.")
+        run.fx.push({"kind": "node_status", "node": WS1, "status": "removed_retained", "delivery": "delayed",
+                     "history_hidden": True})
+        expect(view).to_have_text("Node removed.")
+        page.goto(f"{run.origin}/next/#/node/not-visible")
+        expect(view).to_have_text("Node unavailable to this sign-in.")
+        assert not frames_of(run.fx, "prepare")
+    finally:
+        context.close()
+
+
 CELLS = {
+    "node-view": cell_node_view,
     "older-page-reconnect-reissue": cell_older_page_reconnect_reissue,
     "older-page-session-legacy-reconnect": cell_older_page_session_legacy_reconnect,
     "catch-up-order": cell_catch_up_order,
@@ -5654,11 +5742,18 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("node-link-follows-replacement", "node-view", "app.tsx",
+     " && (!exactRoute || exactConversationHash(c) === location)", ""),
+    ("node-review-ignores-grant", "node-view", "app.tsx",
+     "approval?.approval_ref && client.canDecide(node)", "approval?.approval_ref"),
+    ("node-history-widens", "node-view", "client.ts",
+     ' : { kind: "node", node },',
+     ' : { kind: "fleet" },'),
     ("choice-prepare-ignores-current-request", "request-choice", "client.ts",
      'if (ui?.stage !== "form" || !this.choiceCurrent(ui) || !choiceSubmitReady(ui.form, ui.picks)) return;',
      'if (ui?.stage !== "form" || !choiceSubmitReady(ui.form, ui.picks)) return;'),

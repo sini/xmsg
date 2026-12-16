@@ -16,8 +16,8 @@ import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type ChoiceTarget, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
   type Access, type Conversation, DEFAULT_FILTERS, type PendingRequest, type Place, type RowText, type StreamFilters,
-  choiceRequestKey, decisionKey, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
-  loadFilters, loadPlace, pickerGroups, requestAtAddress, parseHash, parseRequestsHash, partition, purgeObsolete, recallLast, rememberLast,
+  attestedGeneration, choiceRequestKey, decisionKey, exactConversationHash, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
+  loadFilters, loadPlace, nodeHash, pickerGroups, requestAtAddress, parseHash, parseRequestsHash, partition, purgeObsolete, recallLast, rememberLast,
   requestCoverage, actionText, requestsFor, requestsHref, rowText, rowsFor, sanitize, saveFilters, savePlace,
   transcriptFilterKey, waitsOnPerson,
 } from "./model.ts";
@@ -222,6 +222,9 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
           </li>
         ) : null}
       </ul>
+      <details><summary>Nodes</summary><ul>
+        {[...client.store.nodes.keys()].map((node) => <li key={node}><a href={nodeHash(node)}>{node}</a></li>)}
+      </ul></details>
       {inactive.length > 0 ? (
         <button type="button" class="mc-inactive-toggle" data-inactive-toggle aria-expanded={showInactive}
           onClick={() => setShowInactive(!showInactive)}>
@@ -1827,10 +1830,78 @@ function RequestsView({ client, conversations, selectedKey, now }: {
   );
 }
 
+function NodeView({ client, node, conversations, now }: {
+  client: Client; node: string; conversations: Conversation[]; now: number;
+}) {
+  const store = client.store;
+  const source = store.nodes.get(node);
+  const available = !!source && !source.history_hidden && source.status !== "denied" && source.status !== "removed_retained";
+  const history = client.sessionHistory?.key === node ? client.sessionHistory : null;
+  useEffect(() => {
+    if (available && (!history || history.refreshNeeded && !history.error)) client.requestNodeHistory(node);
+  }, [node, available, history, history?.refreshNeeded, history?.pending, store.wsOpen]);
+  if (!available) return <p role="status" data-node-view>{source?.status === "removed_retained" ? "Node removed."
+    : source?.history_hidden ? "Node history is masked."
+    : source?.status === "denied" ? "Node access denied." : "Node unavailable to this sign-in."}</p>;
+  const endpointRows = conversations.filter((c) => c.node === node);
+  const execution = client.executorRead(node) === "ok" ? store.executors.get(node)?.sessions : undefined;
+  const delayed = nodeIsStale(store, source) || source.delivery === "delayed" || store.reconnecting;
+  const cursor = history?.store.historyCursor;
+  return <section class="mc-requests-inbox" data-node-view aria-label="Node">
+    <h2>{node}</h2>
+    <p data-node-route>{source.via_hub ? `Via ${source.via_hub}` : "Direct"} · {source.status.replaceAll("_", " ")}
+      {delayed ? " · Delayed" : ""} · {source.last_source_at === undefined ? "Source time unknown" : `Source reported ${formatWhen(source.last_source_at, now)}`}</p>
+    {source.endpoints_truncated || source.activity_authority === "incomplete" || source.source_gaps.length
+      ? <p role="status">Coverage incomplete.</p> : null}
+    <h3>Bus recipients</h3>
+    <ul>{endpointRows.map((c) => {
+      const href = exactConversationHash(c);
+      return <li key={c.key}>{href ? <a href={href}>{c.name}</a> : c.name}</li>;
+    })}
+    {source.endpoints.filter(({ descriptor }) => descriptor.kind === "service").map(({ descriptor }) =>
+      <li key={descriptor.id}>{descriptor.label ?? descriptor.id} · Service</li>)}</ul>
+    <h3>Managed executions</h3>
+    {execution ? <ul>{execution.map((r) => {
+      const c = endpointRows.find((item) => item.id === r.binding?.endpoint && !item.entry.activity_stale &&
+        attestedGeneration(r, item.entry) === item.generation);
+      const choice = r.pending_choice;
+      const approval = r.attention.pending_approval;
+      const key = c && choice && r.turn_id && client.canChoose(node) && choice.expires_at * 1000 > now
+        ? choiceRequestKey(node, r.session_id, r.generation, r.turn_id, choice.choice_id)
+        : c && approval?.approval_ref && client.canDecide(node) && approval.expires_at * 1000 > now
+          ? decisionKey(node, r.session_id, r.generation, approval.approval_ref) : null;
+      const exact = c && exactConversationHash(c);
+      const controls = c && (!client.sessionActionUnavailable(c, "stop") ||
+        !client.sessionActionUnavailable(c, "interrupt"));
+      return <li key={r.session_id}>{c?.name ?? r.session_id} · {r.state}
+        {key && exact ? <a href={`${requestsHref(key)}?${exact}`}>Review request</a> : null}
+        {exact && controls ? <a href={exact}>Open session controls</a> : null}</li>;
+    })}</ul> : <p>Executor view unavailable.</p>}
+    <h3>Retained history</h3>
+    {history?.store.historyTruncated || history?.store.channelNewerGap ? <p role="status">History incomplete.</p> : null}
+    {client.viewer ? <p>History unavailable to this sign-in.</p> : <>
+      {history?.error ? <p role="status">History unavailable.</p> : null}
+      <ul>{history?.store.channelRows.map((row) => <li key={row.key}>
+        {row.rowKind === "gap" ? "History gap" : `${row.from ?? "Hidden sender"} → ${row.to ?? "Hidden recipient"} · ${formatWhen(row.latest_at, now)}`}
+      </li>)}</ul>
+      {history?.store.historyLoaded && !history.store.channelRows.length && !cursor ? <p>No retained exchanges.</p> : null}
+      {history?.pending !== undefined ? <p role="status">Loading history…</p> : null}
+      {history?.store.channelNewerGap ? <button type="button" disabled={!store.wsOpen || history.pending !== undefined}
+        onClick={() => client.requestNodeHistory(node, undefined, true)}>Jump to latest</button> : null}
+      {history?.error || cursor ? <button type="button" disabled={!store.wsOpen || history?.pending !== undefined}
+        onClick={() => client.requestNodeHistory(node, history?.refreshNeeded ? undefined : cursor)}>{history?.error ? "Retry history" : "Load earlier"}</button> : null}
+    </>}
+  </section>;
+}
+
 export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
-  const [requestsRoute, setRequestsRoute] = useState(() => parseRequestsHash(window.location.hash));
+  const [location, setLocation] = useState(window.location.hash);
+  const [sectionHash, requestWitness] = location.split("?");
+  const requestsRoute = parseRequestsHash(sectionHash);
+  const nodeRoute = location.startsWith("#/node/") ? location : null;
+  const exactRoute = location.split("/").length === 6;
   const [sourceChoice, setSourceChoice] = useState<{ key: string; tab: SourceFilter } | null>(null);
   const [filters, setFilters] = useState<StreamFilters>(() => loadFilters());
   const [host, setHost] = useState("");
@@ -1845,7 +1916,7 @@ export function App({ client }: { client: Client }) {
   });
 };
   // Read only after the hello has checked whose places these are (adoptPrincipal).
-  const remembered = useRef<boolean>(!route && requestsRoute === null);
+  const remembered = useRef<boolean>(!route && requestsRoute === null && !nodeRoute);
   const seenEpoch = useRef(client.epoch);
   useState(() => purgeObsolete());
 
@@ -1861,7 +1932,7 @@ export function App({ client }: { client: Client }) {
           // The conversation id leaves the address bar and this history entry too.
           window.history.replaceState(null, "", window.location.pathname);
           setRoute(null);
-          setRequestsRoute(null);
+          setLocation("");
         }
       }
       setVersion((v) => v + 1);
@@ -1869,11 +1940,12 @@ export function App({ client }: { client: Client }) {
     const onHash = () => {
       remembered.current = false;
       const next = parseHash(window.location.hash);
-      setRequestsRoute(parseRequestsHash(window.location.hash));
+      setLocation(window.location.hash);
       if (client.harnessLive && client.harnessLive.key !== next) client.closeHarnessLive();
       setSourceChoice((choice) => choice?.key === next ? choice : null);
       setDrawerOpen(false);
       setRoute(next);
+      if (next && !client.store.historyLoaded) client.requestHistory();
     };
     window.addEventListener("hashchange", onHash);
     return () => { off(); window.removeEventListener("hashchange", onHash); };
@@ -1890,7 +1962,7 @@ export function App({ client }: { client: Client }) {
     if (hit) window.history.replaceState(null, "", formatHash(hit));
     if (hit && route !== r) setRoute(r);
   }
-  const selected = route ? all.find((c) => c.key === route) ?? null : null;
+  const selected = route ? all.find((c) => c.key === route && (!exactRoute || exactConversationHash(c) === location)) ?? null : null;
   useEffect(() => {
     if (synced && client.harnessLive && client.harnessLive.key !== selected?.key) client.closeHarnessLive();
   });
@@ -1919,8 +1991,14 @@ export function App({ client }: { client: Client }) {
     );
   } else if (!synced) {
     main = <p class="mc-state" data-state="connecting">Connecting to Mission Control… Waiting for the first fleet snapshot; wait a moment or reload if it does not appear.</p>;
+  } else if (nodeRoute) {
+    const node = [...store.nodes.keys()].find((name) => nodeHash(name) === nodeRoute);
+    main = node ? <NodeView key={node} client={client} node={node} conversations={all} now={serverNow} />
+      : <p data-node-view role="status">Node unavailable to this sign-in.</p>;
   } else if (requestsRoute !== null) {
-    main = <RequestsView client={client} conversations={all} selectedKey={requestsRoute} now={serverNow} />;
+    main = requestWitness && !all.some((c) => exactConversationHash(c) === requestWitness)
+      ? <p role="status">This exact request is no longer pending or available.</p>
+      : <RequestsView client={client} conversations={all} selectedKey={requestsRoute} now={serverNow} />;
   } else if (selected) {
     main = <ConversationView key={selected.key} client={client} conv={selected} all={all}
       chosen={sourceChoice?.key === selected.key ? sourceChoice.tab : undefined}
@@ -1929,7 +2007,7 @@ export function App({ client }: { client: Client }) {
   } else if (route) {
     const [node, id] = JSON.parse(route) as [string, string, number];
     const newer = all.find((c) => c.node === node && c.id === id);
-    main = newer
+    main = newer && !exactRoute
       ? <p class="mc-state" data-state="generation-changed">That generation of the session is no longer current. <a href={formatHash(newer)}>Open generation {newer.generation}</a>.</p>
       : <p class="mc-state" data-state="not-available">This conversation was not found, or is not available to this sign-in. Choose another session from the list or check your grant.</p>;
   } else {
@@ -1937,9 +2015,9 @@ export function App({ client }: { client: Client }) {
   }
 
   return (
-    <div class="mc-app" data-mc-next data-session-selected={selected || requestsRoute !== null ? "" : undefined} data-renders={renders.current}>
+    <div class="mc-app" data-mc-next data-session-selected={selected || requestsRoute !== null || nodeRoute ? "" : undefined} data-renders={renders.current}>
       <header class="mc-bar">
-        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null) || drawerOpen)}
+        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null && !nodeRoute) || drawerOpen)}
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
         <h1>Mission Control <span class="mc-preview">preview</span></h1>
         <ConnectionStatus client={client} />
@@ -1949,7 +2027,7 @@ export function App({ client }: { client: Client }) {
       </header>
       <div class="mc-body">
         <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} pinned={pinned}
-          selected={selected?.key ?? null} drawerOpen={(!selected && requestsRoute === null) || drawerOpen} host={host} onHost={setHost} />
+          selected={selected?.key ?? null} drawerOpen={(!selected && requestsRoute === null && !nodeRoute) || drawerOpen} host={host} onHost={setHost} />
         <main class="mc-main">{main}</main>
       </div>
     </div>
