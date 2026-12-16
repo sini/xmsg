@@ -195,6 +195,30 @@ function saveReclaimStore(filePath: string, store: Record<string, ReclaimEntry>)
   fs.renameSync(tmpPath, filePath);
 }
 
+const CONNECT_DEADLINE_MS = 5000;
+
+export class ReconnectBackoff {
+  private readonly initialMs: number;
+  private readonly maxMs: number;
+  private currentMs: number;
+
+  constructor(initialMs = 250, maxMs = 5000) {
+    this.maxMs = Math.max(1, maxMs);
+    this.initialMs = Math.min(Math.max(1, initialMs), this.maxMs);
+    this.currentMs = this.initialMs;
+  }
+
+  public reset() {
+    this.currentMs = this.initialMs;
+  }
+
+  public nextDelayMs(rand = Math.random()): number {
+    const delay = Math.round(this.currentMs * (0.5 + 0.5 * rand));
+    this.currentMs = Math.min(this.currentMs * 2, this.maxMs);
+    return delay;
+  }
+}
+
 export interface ExtensionOptions {
   sockPath?: string;
   agentSockPath?: string;
@@ -214,7 +238,7 @@ export class XmsgPiBridge {
   private xmsgUrl?: string;
   private reclaimPath: string;
   private pollWaitSecs: number;
-  private reconnectDelayMs: number;
+  private backoff: ReconnectBackoff;
   private endpoints: EndpointResolver;
   private lastWarning?: string;
   private socket?: net.Socket;
@@ -234,7 +258,8 @@ export class XmsgPiBridge {
     this.xmsgUrl = options.xmsgUrl || defaultXmsgUrl();
     this.reclaimPath = options.reclaimPath || defaultReclaimPath();
     this.pollWaitSecs = options.pollWaitSecs ?? 30;
-    this.reconnectDelayMs = options.reconnectDelayMs ?? 1500;
+    const capMs = options.reconnectDelayMs ?? 5000;
+    this.backoff = new ReconnectBackoff(250, capMs);
   }
 
   public setSession(sessionId: string, sessionName?: string, cwd?: string) {
@@ -316,7 +341,7 @@ export class XmsgPiBridge {
       }
 
       if (this.running) {
-        await new Promise((r) => setTimeout(r, this.reconnectDelayMs));
+        await new Promise((r) => setTimeout(r, this.backoff.nextDelayMs()));
       }
     }
   }
@@ -334,7 +359,12 @@ export class XmsgPiBridge {
       this.socket = socket;
 
       let settled = false;
+      let connectTimer: ReturnType<typeof setTimeout> | undefined;
       const finish = (err?: Error) => {
+        if (connectTimer) {
+          clearTimeout(connectTimer);
+          connectTimer = undefined;
+        }
         if (!settled) {
           settled = true;
           this.socket = undefined;
@@ -343,6 +373,11 @@ export class XmsgPiBridge {
           else resolve();
         }
       };
+
+      connectTimer = setTimeout(() => {
+        socket.destroy();
+        finish(new Error("xmsg connect timeout"));
+      }, CONNECT_DEADLINE_MS);
 
       socket.on("error", (err) => finish(err));
       socket.on("close", () => finish());
@@ -392,6 +427,10 @@ export class XmsgPiBridge {
           if (regResp.sessionId) {
             this.currentSessionId = regResp.sessionId;
           }
+          if (connectTimer) {
+            clearTimeout(connectTimer);
+            connectTimer = undefined;
+          }
 
           // 3. Enter polling loop
           while (this.running) {
@@ -404,6 +443,7 @@ export class XmsgPiBridge {
 
             const item = await lineIterator.next();
             if (item.done) break;
+            this.backoff.reset();
 
             const msg = JSON.parse(item.value);
             if (msg.action === "deliver") {

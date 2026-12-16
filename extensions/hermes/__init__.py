@@ -178,6 +178,27 @@ def _save_reclaim_store(path, store):
         raise
 
 
+CONNECT_DEADLINE_SECS = 5.0
+
+
+class ReconnectBackoff:
+    def __init__(self, initial=0.25, maximum=5.0):
+        self.maximum = max(0.001, maximum)
+        self.initial = min(max(0.001, initial), self.maximum)
+        self._current = self.initial
+
+    def reset(self):
+        self._current = self.initial
+
+    def next_delay(self, rand=None):
+        if rand is None:
+            import random
+            rand = random.random
+        delay = self._current * (0.5 + 0.5 * rand())
+        self._current = min(self._current * 2, self.maximum)
+        return delay
+
+
 class Connection:
     """The process's one connection. Frames carry a `request_id`; a reader thread hands each
     answer to its caller, so tool frames are answered while the poll is pending."""
@@ -193,6 +214,7 @@ class Connection:
         # (re-registered with their reclaim tokens after a reconnect: HA8).
         self.held = set()
         self.wanted = set()
+        self.backoff = ReconnectBackoff()
         threading.Thread(target=self._poll_loop, name="xmsg-poll", daemon=True).start()
 
     def _connect(self):
@@ -203,19 +225,20 @@ class Connection:
             if not path:
                 raise ConnectionError("xmsg socket directory not found")
             s = socket.socket(socket.AF_UNIX)
+            s.settimeout(CONNECT_DEADLINE_SECS)
             try:
                 s.connect(path)
-            except OSError:
+                s.sendall(b'{"harness":"hermes"}\n')
+                f = s.makefile("r", encoding="utf-8")
+                hello = json.loads(f.readline() or "{}")
+                if hello.get("status") != "ok":
+                    raise ConnectionError(f"xmsg refused the connection: {hello}")
+                s.settimeout(None)
+            except (OSError, ValueError, ConnectionError):
                 s.close()
                 # Re-resolve at the next connect, so a restarted daemon is found.
                 self.endpoints.invalidate()
                 raise
-            s.sendall(b'{"harness":"hermes"}\n')
-            f = s.makefile("r", encoding="utf-8")
-            hello = json.loads(f.readline() or "{}")
-            if hello.get("status") != "ok":
-                s.close()
-                raise ConnectionError(f"xmsg refused the connection: {hello}")
             self.sock = s
             self.held = set()
         threading.Thread(target=self._read, args=(s, f), name="xmsg-read", daemon=True).start()
@@ -330,9 +353,11 @@ class Connection:
                 for session in list(self.wanted - self.held):
                     self.register(session)
                 a = self.call({"action": "poll", "wait": 30}, timeout=45)
+                if a.get("status") != "error":
+                    self.backoff.reset()
                 if a.get("action") != "deliver":
                     if a.get("status") == "error":
-                        time.sleep(1)
+                        time.sleep(self.backoff.next_delay())
                     continue
                 if self.deliver(a):
                     self.call({"action": "ack", "session": a["session"], "message_id": a["message_id"]})
@@ -341,7 +366,7 @@ class Connection:
                     time.sleep(1)
             except Exception:
                 logger.warning("xmsg: poll loop", exc_info=True)
-                time.sleep(1.5)
+                time.sleep(self.backoff.next_delay())
 
 
 class Xmsg:
