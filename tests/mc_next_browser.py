@@ -254,6 +254,7 @@ class Fixture:
         self.history_before = None
         self.history_pages = None
         self.session_history_pages = None
+        self.exact_reply_texts = {}
         self.hold_latest_history = False
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
         self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
@@ -584,6 +585,10 @@ class Fixture:
                     out["reply"] = None
                 elif mid.startswith("m-version-"):
                     out["code"] = "unsupported"
+                elif (mid, seq) in self.exact_reply_texts:
+                    out["reply"] = {"seq": seq, "message_id": mid, "created_at": NOW,
+                                    "replier_session_id": "s-build", "text": self.exact_reply_texts[mid, seq],
+                                    "truncated": False}
                 elif mid == "m-mixed" and seq is not None:
                     if seq == 1:
                         out["code"] = "unavailable"
@@ -3867,6 +3872,10 @@ def cell_merged_follow_untimed_tail(run):
 def cell_selected_session_history(run):
     selected = "quiet-retained-cross-origin"
     BODIES[selected] = "Synthetic old message from another recording node."
+    actor = {"mine": False, "actor": {"key": "3" * 32, "name": "Robin"}}
+    run.fx.send_attribution = True
+    run.fx.batch = True
+    run.fx.exact_reply_texts = {(selected, seq): f"Synthetic scoped reply {seq}" for seq in (1, 2)}
     run.fx.history_pages = {None: ([
         {"kind": "exchange", "node": BOX, "event": event(seq, NOW - seq, "message_recorded",
             BUILD, AUDIT, f"busy-{seq}", "not_recorded")}
@@ -3874,7 +3883,8 @@ def cell_selected_session_history(run):
     ], "fleet-older")}
     run.fx.session_history_pages = {
         None: ([{"kind": "exchange", "node": BOX, "event": event(
-            1001, NOW - 1001, "message_recorded", BUILD, LEAD, selected, "retained_at_capture")}], None)
+            1001, NOW - 1001, "message_recorded", SENDER, LEAD, selected, "retained_at_capture"),
+            "outgoing": actor}], None)
     }
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
@@ -3886,9 +3896,85 @@ def cell_selected_session_history(run):
             json.dumps({"kind": "session", "node": WS1, "endpoint": LEAD}, sort_keys=True),
         }, reads
         assert all(frame["limit"] == 200 for frame in reads), reads
+
+        row = page.locator(f"[data-item='msg:{selected}:']")
+        expect(row.get_by_text("Robin", exact=True)).to_be_visible()
+        # On reload the fleet page supplies the same logical row without attribution.
+        items, cursor = run.fx.history_pages[None]
+        run.fx.history_pages[None] = ([*items[1:], {"kind": "exchange", "node": BOX, "event": event(
+            1002, NOW - 1000, "message_recorded", SENDER, LEAD, selected, "not_recorded")}], cursor)
+        scoped, cursor = run.fx.session_history_pages[None]
+        replies = [{"kind": "exchange", "node": BOX, "event": event(
+            1002 + seq, NOW - 999 + seq, "reply_recorded", LEAD, SENDER, selected,
+            "retained_at_capture", reply_id=seq, thread_id=selected)} for seq in (1, 2)]
+        run.fx.session_history_pages[None] = (scoped + replies, cursor)
+        page.reload(wait_until="domcontentloaded")
+        expect(row).to_have_count(1)
+        expect(row.get_by_text("Robin", exact=True)).to_be_visible()
+        expect(row).to_contain_text(BODIES[selected])
+        for seq in (1, 2):
+            reply = page.locator(f"[data-item='msg:{selected}:{seq}']")
+            expect(reply).to_have_count(1)
+            expect(reply).to_contain_text(f"Synthetic scoped reply {seq}")
     finally:
         BODIES.pop(selected, None)
         context.close()
+
+
+def cell_selected_session_reconnect(run):
+    def item(index):
+        return {"kind": "exchange", "node": BOX, "event": event(
+            index, NOW - 500 + index, "message_recorded", BUILD, LEAD,
+            f"scoped-reconnect-{index}", "retained_at_capture")}
+
+    for index in range(1, 43):
+        BODIES[f"scoped-reconnect-{index}"] = f"Synthetic reconnect entry {index}"
+    retained = [item(index) for index in range(1, 42)]
+    run.fx.batch = True
+    run.fx.history_pages = {None: ([], "unrelated-fleet-cursor")}
+    run.fx.session_history_pages = {None: (retained, "scope-older"), "scope-older": ([], None)}
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        region = page.locator("[data-stream]")
+        anchor = region.locator("[data-item='msg:scoped-reconnect-20:']")
+        missed = region.locator("[data-item='msg:scoped-reconnect-42:']")
+        click_session_option(page, page.get_by_role("button", name="Messages", exact=True))
+        expect(anchor).to_be_attached()
+        anchor.evaluate("""el => {
+            const stream = el.closest('[data-stream]');
+            stream.dispatchEvent(new WheelEvent('wheel', {deltaY: -1}));
+            stream.scrollTop += el.getBoundingClientRect().top - stream.getBoundingClientRect().top - 2;
+            stream.dispatchEvent(new Event('scroll'));
+        }""")
+        expect(anchor).to_be_in_viewport()
+        expect(anchor).to_contain_text(BODIES["scoped-reconnect-20"])
+        measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
+        before = anchor.evaluate(measure)
+        initial = len(frames_of(run.fx, "history"))
+        run.fx.session_history_pages[None] = (retained + [item(42)], "refresh-tail")
+        run.fx.hold_continuity_ready = True
+        run.fx.conns[-1].shutdown(2)
+        expect(anchor).to_be_attached()
+        page.wait_for_function("() => !!document.querySelector('[data-send]')?.disabled")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(run.fx.held_continuity), timeout=5)
+        expect(anchor).to_contain_text(BODIES["scoped-reconnect-20"])
+        expect(missed).to_have_count(0)
+        assert abs(anchor.evaluate(measure) - before) <= 2
+        assert len(frames_of(run.fx, "history")) == initial
+        conn, ready = run.fx.held_continuity.pop()
+        ws_send_text(conn, json.dumps(ready))
+        expect(missed).to_have_count(1)
+        assert abs(anchor.evaluate(measure) - before) <= 2, (before, anchor.evaluate(measure))
+        expect(anchor).to_be_in_viewport()
+        refreshes = frames_of(run.fx, "history")[initial:]
+        assert len(refreshes) == 1, refreshes
+        assert refreshes[0]["scope"] == {"kind": "session", "node": WS1, "endpoint": LEAD}
+        assert "before" not in refreshes[0]
+    finally:
+        context.close()
+        for index in range(1, 43):
+            BODIES.pop(f"scoped-reconnect-{index}", None)
 
 
 def cell_empty_session_history(run):
@@ -4839,6 +4925,7 @@ CELLS = {
     "selected-session-window": lambda run: cell_anchored_history_window(run, scoped=True),
     "empty-session-history": cell_empty_session_history,
     "selected-session-history": cell_selected_session_history,
+    "selected-session-reconnect": cell_selected_session_reconnect,
     "control-recovery-clean": lambda run: cell_control_recovery(run, "clean"),
     "control-recovery-drop": lambda run: cell_control_recovery(run, "drop"),
     "control-recovery-silent": lambda run: cell_control_recovery(run, "silent"),

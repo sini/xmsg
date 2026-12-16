@@ -182,6 +182,27 @@ export interface ChannelMessageRow {
   outgoing?: OutgoingAttribution;
 }
 
+export function mergeChannelMessageRows(earlier: ChannelMessageRow, later: ChannelMessageRow): ChannelMessageRow {
+  const stages = [...earlier.stages];
+  for (const stage of later.stages) {
+    if (!stages.some((prior) => prior.node === stage.node && prior.kind === stage.kind && prior.sequence === stage.sequence)) {
+      stages.push(stage);
+    }
+  }
+  return {
+    ...earlier,
+    from: earlier.from ?? later.from,
+    to: earlier.to ?? later.to,
+    thread_id: earlier.thread_id ?? later.thread_id,
+    recipientReceipt: later.recipientReceipt ?? earlier.recipientReceipt,
+    outgoing: earlier.outgoing ?? later.outgoing,
+    first_at: Math.min(earlier.first_at, later.first_at),
+    latest_at: Math.max(earlier.latest_at, later.latest_at),
+    available: later.available === "not_recorded" ? earlier.available : later.available,
+    stages,
+  };
+}
+
 export interface ChannelGapRow {
   rowKind: "gap";
   key: string;
@@ -339,7 +360,7 @@ export class RosterStore {
   historyCursor: string | undefined = undefined;
   historyRetainedFrom: number | undefined = undefined;
   historyTruncated = false;
-  private historyRequest?: { id: number; older: boolean; jump: boolean };
+  private historyRequest?: { id: number; older: boolean; jump: boolean; refresh: boolean };
   historyJumpFailed = false;
   historyWindow = 0;
 
@@ -498,7 +519,8 @@ export class RosterStore {
   }
 
   restrictRetainedReads(proof: ReadContinuity, visible: (node: string) => boolean,
-    textSourceCurrent: (node: string) => boolean, recipientCurrent: (receipt: RecipientReceipt) => boolean): void {
+    textSourceCurrent: (node: string) => boolean, recipientCurrent: (receipt: RecipientReceipt) => boolean,
+    otherAuthorizedRows: ChannelRow[] = []): void {
     const nodeAllowed = (node: string) => visible(node) && readScopeAllows(proof.observe, node);
     const endpointAllowed = (address?: string) => {
       if (!address || address === "other node") return true;
@@ -522,7 +544,8 @@ export class RosterStore {
       ? nodeAllowed(row.node)
       : row.stages.every(({ node }) => nodeAllowed(node)) && endpointAllowed(row.from) && endpointAllowed(row.to));
     this.channelByKey.clear();
-    const retainedMessages = new Set<string>();
+    const retainedMessages = new Set(otherAuthorizedRows.flatMap((row) =>
+      row.rowKind === "message" && row.message_id ? [row.message_id] : []));
     for (const row of this.channelRows) {
       if (row.rowKind === "message") {
         if (row.outgoing && !row.outgoing.mine &&
@@ -676,8 +699,14 @@ export class RosterStore {
           this.clearChannel();
           this.historyWindow++;
         }
+        if (request.refresh && msg.before && this.channelByKey.size > 0 &&
+            !msg.items.some(({ event }) => event.message_id &&
+              this.channelByKey.has(`msg:${event.message_id}:${event.reply_id ?? ""}`))) {
+          this.channelNewerGap = true;
+          return true;
+        }
         this.historyLoaded = true;
-        this.historyCursor = msg.before;
+        if (!request.refresh) this.historyCursor = msg.before;
         this.historyRetainedFrom = msg.retained_from;
         this.historyTruncated = msg.truncated;
         for (const item of msg.items) {
@@ -957,8 +986,8 @@ export class RosterStore {
     return false;
   }
 
-  beginHistory(id: number, before?: string, jump = false): void {
-    this.historyRequest = { id, older: before !== undefined, jump };
+  beginHistory(id: number, before?: string, jump = false, refresh = false): void {
+    this.historyRequest = { id, older: before !== undefined, jump, refresh };
     this.historyJumpFailed = false;
   }
 
@@ -966,12 +995,12 @@ export class RosterStore {
     this.historyRequest = undefined;
   }
 
-  failHistory(id?: number): "jump" | "page" | undefined {
+  failHistory(id?: number): "jump" | "page" | "refresh" | undefined {
     const request = this.historyRequest;
     if (!request || request.id !== id) return;
     this.cancelHistory();
     if (request.jump) this.historyJumpFailed = true;
-    return request.jump ? "jump" : "page";
+    return request.jump ? "jump" : request.refresh ? "refresh" : "page";
   }
 
   clearChannel(): void {
@@ -1036,32 +1065,6 @@ export class RosterStore {
         ((ev.from && prior.from && ev.from !== prior.from) || (ev.to && prior.to && ev.to !== prior.to))) {
       key = `${key}:${JSON.stringify([ev.from, ev.to])}`;
     }
-    const existing = this.channelByKey.get(key);
-    if (existing) {
-      if (outgoing && !existing.outgoing && existing.to === ev.to && existing.from === ev.from) {
-        existing.outgoing = outgoing;
-      }
-      if (
-        existing.stages.some(
-          (s) => s.node === nodeName && s.sequence === ev.sequence && s.kind === ev.kind,
-        )
-      ) {
-        return;
-      }
-      existing.stages.push(stage);
-      if (receipt) {
-        existing.recipientReceipt = receipt;
-        existing.from = receipt.sender;
-      }
-      if (!existing.from && ev.from) existing.from = ev.from;
-      if (!existing.to && ev.to) existing.to = ev.to;
-      if (!existing.thread_id && ev.thread_id) existing.thread_id = ev.thread_id;
-      existing.first_at = Math.min(existing.first_at, at);
-      existing.latest_at = Math.max(existing.latest_at, at);
-      if (ev.available !== "not_recorded") existing.available = ev.available;
-      if (!paging && this.channelNewerGap) this.trimChannel();
-      return;
-    }
     const row: ChannelMessageRow = {
       rowKind: "message",
       key,
@@ -1077,6 +1080,18 @@ export class RosterStore {
       latest_at: at,
       available: ev.available,
     };
+    const existing = this.channelByKey.get(key);
+    if (existing) {
+      if (outgoing && !existing.outgoing && existing.to === ev.to && existing.from === ev.from) {
+        existing.outgoing = outgoing;
+      }
+      if (existing.stages.some((prior) => prior.node === nodeName && prior.sequence === ev.sequence && prior.kind === ev.kind)) return;
+      const merged = mergeChannelMessageRows(existing, { ...row, outgoing: undefined });
+      if (receipt) merged.from = receipt.sender;
+      Object.assign(existing, merged);
+      if (!paging && this.channelNewerGap) this.trimChannel();
+      return;
+    }
     this.addChannelRow(row, paging);
   }
 

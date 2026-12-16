@@ -9,7 +9,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/chat-text.ts";
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
-import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
+import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
@@ -1312,9 +1312,21 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const scopedRows = scopedHistory ? rowsFor(scopedHistory.store, conv.id) : [];
   const combined = new Map(scopedRows.map((row) => [row.key, row]));
   for (const row of rowsFor(store, conv.id)) {
-    if (!scopedHistory?.store.channelNewerGap || combined.has(row.key)) combined.set(row.key, row);
+    const scoped = combined.get(row.key);
+    if (scoped && (!scoped.from || !row.from || scoped.from === row.from) &&
+        (!scoped.to || !row.to || scoped.to === row.to)) {
+      combined.set(row.key, mergeChannelMessageRows(scoped, row));
+    } else if (!scopedHistory?.store.channelNewerGap || scoped) {
+      combined.set(row.key, row);
+    }
   }
-  const rows = [...combined.values()].flatMap((row) => {
+  const merged = [...combined.values()];
+  const exceedsWindow = !!scopedHistory && merged.length > MAX_CHANNEL_ROWS;
+  const trimNewest = exceedsWindow && place.anchor !== null;
+  if (exceedsWindow) merged.sort((a, b) => compareDisplay(channelDisplayKey(a), channelDisplayKey(b)));
+  const windowRows = !exceedsWindow ? merged : trimNewest
+    ? merged.slice(0, MAX_CHANNEL_ROWS) : merged.slice(-MAX_CHANNEL_ROWS);
+  const rows = windowRows.flatMap((row) => {
     if (row.reply_id !== undefined || row.to !== conv.id || !missionControlSender(row)) return [row];
     const attribution = row.outgoing;
     const pending = attribution?.mine && attribution.state_epoch === activity?.state_epoch &&
@@ -1352,7 +1364,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const searchedHistory = useRef(new Set<string>());
   useEffect(() => {
     if (sessionHistoryEnabled) {
-      if (showXmsg && store.wsOpen && !scopedHistory) client.requestSessionHistory(conv);
+      if (showXmsg && store.wsOpen && (!scopedHistory || (scopedHistory.refreshNeeded && !scopedHistory.error))) client.requestSessionHistory(conv);
       return;
     }
     const cursor = store.historyCursor;
@@ -1396,7 +1408,9 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     }
   };
   const requestMoreMessages = () => {
-    if (sessionHistoryEnabled) client.requestSessionHistory(conv, messageHistory?.historyCursor);
+    if (sessionHistoryEnabled) {
+      client.requestSessionHistory(conv, scopedHistory?.refreshNeeded ? undefined : messageHistory?.historyCursor);
+    }
     else client.requestHistory(messageHistory?.historyCursor);
   };
   const loadEarlier = (automatic = false) => {
@@ -1600,7 +1614,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
             {messageHistory?.historyRetainedFrom !== undefined
               ? `Mission Control keeps history from ${formatWhen(messageHistory?.historyRetainedFrom, serverNow)}; each node keeps its own window.`
               : "History window not reported yet; Mission Control has not finished loading the retention boundary. Wait a moment."}
-            {messageHistory?.channelTruncated ? " Older rows beyond this tab's limit were dropped to keep the view responsive; load older history on the node if needed." : ""}
+            {messageHistory?.channelTruncated || (exceedsWindow && !trimNewest) ? " Older rows beyond this tab's limit were dropped to keep the view responsive; load older history on the node if needed." : ""}
           </p>
           {messageHistory?.historyCursor
             ? <button type="button" class="mc-btn" onClick={() => loadEarlier()}>Load older history</button>
@@ -1652,7 +1666,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       <SessionActionStatus client={client} conv={conv} />
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
-        {showXmsg && messageHistory?.channelNewerGap ? <p class="mc-muted" role="status">Newer xmsg messages are outside this window.{" "}
+        {showXmsg && messageHistory && (messageHistory.channelNewerGap || trimNewest) ? <p class="mc-muted" role="status">Newer xmsg messages are outside this window.{" "}
           {messageHistory.historyJumpFailed ? "Could not load the latest page. " : null}
           <button type="button" class="mc-btn" disabled={!wsOpen || messageHistory.historyLoading}
             onClick={() => sessionHistoryEnabled ? client.requestSessionHistory(conv, undefined, true) : client.jumpToLatestHistory()}>

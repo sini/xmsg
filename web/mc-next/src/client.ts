@@ -168,7 +168,7 @@ export class Client {
   /** Why protected content was last cleared (a revocation, a policy change, an expired lease). */
   authorityLost: string | null = null;
   historyError?: string;
-  sessionHistory: { key: string; store: RosterStore; pending?: number; error?: string } | null = null;
+  sessionHistory: { key: string; store: RosterStore; pending?: number; error?: string; refreshNeeded?: boolean } | null = null;
   /** Set when the client stopped: "auth" needs a new sign-in, "incompatible" a newer client. */
   stopped: "auth" | "incompatible" | null = null;
   /** Bumped whenever protected content is cleared; a reply from an older epoch is dropped. */
@@ -465,6 +465,7 @@ export class Client {
       this.sessionHistory.pending = undefined;
       this.sessionHistory.store.cancelHistory();
       if (!this.sessionHistory.store.historyLoaded) this.sessionHistory = null;
+      else this.sessionHistory.refreshNeeded = true;
     }
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
@@ -521,7 +522,6 @@ export class Client {
     };
     const recipientCurrent = (receipt: RecipientReceipt) => caps.includes("recipient_body") && witnessed(
       receipt.recipient.split("@").at(-1)!, receipt.recipient, receipt.state_epoch, receipt.incarnation);
-    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, recipientCurrent);
     if (this.sessionHistory) {
       const [node, endpoint] = JSON.parse(this.sessionHistory.key) as [string, string, number];
       if (!caps.includes("session_history_v1") || !visible(node) || !readScopeAllows(proof.observe, node, endpoint)) {
@@ -530,7 +530,9 @@ export class Client {
         this.sessionHistory.store.restrictRetainedReads(proof, visible, textSourceCurrent, recipientCurrent);
       }
     }
-    const retained = new Set([...this.store.channelRows, ...(this.sessionHistory?.store.channelRows ?? [])]
+    const scopedRows = this.sessionHistory?.store.channelRows ?? [];
+    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, recipientCurrent, scopedRows);
+    const retained = new Set([...this.store.channelRows, ...scopedRows]
       .flatMap((row) => row.rowKind === "message" ? [row.message_id] : []));
     this.queue = this.queue.filter((job) => {
       if (!visible(job.node) || !retained.has(job.messageId)) return false;
@@ -1611,7 +1613,10 @@ export class Client {
     const id = this.nextId++;
     view.pending = id;
     view.error = undefined;
-    view.store.beginHistory(id, before, jump);
+    const refresh = !!view.refreshNeeded && before === undefined && !jump;
+    if (refresh || jump) view.refreshNeeded = false;
+    view.store.channelReadingEarlier = this.store.channelReadingEarlier;
+    view.store.beginHistory(id, before, jump, refresh);
     this.send({ v: 1, type: "history", id, scope: { kind: "session", node: conv.node, endpoint: conv.id },
       limit: 200, ...(before ? { before } : {}) });
     this.emit("data");
@@ -1621,7 +1626,9 @@ export class Client {
     const view = this.sessionHistory;
     if (!view || view.pending === undefined || !("re" in msg) || msg.re !== view.pending) return false;
     if (msg.type === "error") {
-      if (view.store.failHistory(msg.re) === "page") view.error = msg.code;
+      const failed = view.store.failHistory(msg.re);
+      if (failed === "page" || failed === "refresh") view.error = msg.code;
+      if (failed === "refresh") view.refreshNeeded = true;
     } else if (msg.type === "history_page") {
       view.store.applyMessage(msg, 0, Date.now());
     } else return false;
