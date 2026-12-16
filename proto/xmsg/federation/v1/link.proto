@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package xmsg.federation.v1;
+
+// One scoped exchange per Attach. Only sealed direct mail can cross this link.
+service Link {
+  rpc Attach(stream MailCall) returns (stream MailResult);
+  rpc Forward(MailCall) returns (MailResult);
+}
+
+enum Method {
+  METHOD_UNSPECIFIED = 0;
+  METHOD_SUBMIT = 1;
+  METHOD_RECONCILE = 2;
+}
+
+message Routing {
+  string origin = 1;
+  string destination = 2;
+  bytes incarnation = 3;
+  uint64 call_id = 4;
+  Method method = 5;
+  int64 expires_unix_ms = 6;
+}
+
+message Protected {
+  bytes encapsulated_key = 1;
+  bytes ciphertext = 2;
+  bytes signature = 3;
+}
+
+// The sealed value is a Messaging.SubmitRequest. RECONCILE compares its
+// immutable fields against an existing acceptance without creating work.
+message MailCall {
+  Routing route = 1;
+  Protected request = 2;
+}
+
+// The destination binds the sealed CommitReceipt to this exact call.
+message MailResult {
+  Routing route = 1;
+  Protected receipt = 2;
+}

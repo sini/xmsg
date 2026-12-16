@@ -19,9 +19,9 @@ fn denied(_: AppError) -> Status {
     Status::permission_denied("peer not admitted")
 }
 
-fn peer(
+pub(super) fn peer<T>(
     state: &FedState,
-    request: &Request<SubmitRequest>,
+    request: &Request<T>,
 ) -> Result<Arc<AuthenticatedPeer>, Status> {
     let chain = request
         .peer_certs()
@@ -108,72 +108,94 @@ impl Messaging for Direct {
         request: Request<SubmitRequest>,
     ) -> Result<Reply<CommitReceipt>, Status> {
         let source = peer(&self.0, &request)?;
-        let message = envelope(request.into_inner(), self.0.max_body)?;
-        let origin = self
-            .0
-            .current_peers()
-            .canonical_name(&source.name)
-            .unwrap_or(&source.name)
-            .to_owned();
-        if message.origin.node != origin {
-            return Err(Status::permission_denied(
-                "origin does not match authenticated peer",
-            ));
-        }
-        if message.to.r#ref.contains('@') {
-            return Err(Status::invalid_argument(
-                "direct submit requires a local target",
-            ));
-        }
-        let mut receipt = CommitReceipt {
-            origin,
-            intent_id: message.id.clone(),
-            acceptance: Acceptance::Unknown.into(),
-            delivery: Delivery::Unknown.into(),
-            ..Default::default()
-        };
-        match fed_send_message(self.0.clone(), source.clone(), false, message, None, None).await {
-            Ok(result) => {
-                receipt.commit_id = result
-                    .commit
-                    .ok_or_else(|| Status::internal("missing direct commit"))?;
-                receipt.acceptance = Acceptance::Committed.into();
-                receipt.delivery = match result.delivery.outcome.as_deref() {
-                    Some("delivered") => Delivery::Delivered,
-                    Some("queued") => Delivery::Queued,
-                    Some("accepted") => Delivery::Pending,
-                    Some("delivery_failed") => Delivery::Failed,
-                    Some("delivery_gap") => Delivery::Gap,
-                    _ => Delivery::Unknown,
-                }
-                .into();
-            }
-            Err(AppError::AcceptanceGap) => receipt.acceptance = Acceptance::Gap.into(),
-            Err(AppError::Conflict(_)) => return Err(Status::already_exists("intent conflict")),
-            Err(AppError::OpDenied(_) | AppError::PeerRejected(_) | AppError::UnknownPeer(_)) => {
-                return Err(Status::permission_denied("peer or target denied"))
-            }
-            Err(AppError::RateLimited(_)) => return Err(Status::resource_exhausted("rate limit")),
-            Err(AppError::NotFound(_) | AppError::NotFoundDetail(_)) => {
-                return Err(Status::not_found("target"))
-            }
-            Err(AppError::Internal(_) | AppError::Unavailable(_)) => (),
-            Err(_) => return Err(Status::invalid_argument("submission refused")),
-        }
-        self.0
-            .current_peers()
-            .get_authenticated_peer_config(&source)
-            .map_err(denied)?;
-        Ok(Reply::new(receipt))
+        submit(self.0.clone(), source, request.into_inner(), false)
+            .await
+            .map(Reply::new)
     }
 }
 
-pub async fn serve(
+pub(super) async fn submit(
+    state: Arc<FedState>,
+    source: Arc<AuthenticatedPeer>,
+    request: SubmitRequest,
+    lookup_only: bool,
+) -> Result<CommitReceipt, Status> {
+    let message = envelope(request, state.max_body)?;
+    let origin = state
+        .current_peers()
+        .canonical_name(&source.name)
+        .unwrap_or(&source.name)
+        .to_owned();
+    if message.origin.node != origin {
+        return Err(Status::permission_denied(
+            "origin does not match authenticated peer",
+        ));
+    }
+    if message.to.r#ref.contains('@') {
+        return Err(Status::invalid_argument(
+            "direct submit requires a local target",
+        ));
+    }
+    let mut receipt = CommitReceipt {
+        origin,
+        intent_id: message.id.clone(),
+        acceptance: Acceptance::Unknown.into(),
+        delivery: Delivery::Unknown.into(),
+        ..Default::default()
+    };
+    match fed_send_message(
+        state.clone(),
+        source.clone(),
+        false,
+        message,
+        None,
+        None,
+        lookup_only,
+    )
+    .await
+    {
+        Ok(result) => {
+            receipt.commit_id = result
+                .commit
+                .ok_or_else(|| Status::internal("missing direct commit"))?;
+            receipt.acceptance = Acceptance::Committed.into();
+            receipt.delivery = match result.delivery.outcome.as_deref() {
+                Some("delivered") => Delivery::Delivered,
+                Some("queued") => Delivery::Queued,
+                Some("accepted") => Delivery::Pending,
+                Some("delivery_failed") => Delivery::Failed,
+                Some("delivery_gap") => Delivery::Gap,
+                _ => Delivery::Unknown,
+            }
+            .into();
+        }
+        Err(AppError::AcceptanceGap) => receipt.acceptance = Acceptance::Gap.into(),
+        Err(AppError::Conflict(_)) => return Err(Status::already_exists("intent conflict")),
+        Err(AppError::OpDenied(_) | AppError::PeerRejected(_) | AppError::UnknownPeer(_)) => {
+            return Err(Status::permission_denied("peer or target denied"))
+        }
+        Err(AppError::RateLimited(_)) => return Err(Status::resource_exhausted("rate limit")),
+        Err(AppError::NotFound(_) | AppError::NotFoundDetail(_)) => {
+            return Err(Status::not_found("target"))
+        }
+        Err(AppError::Internal(_) | AppError::Unavailable(_)) => (),
+        Err(_) => return Err(Status::invalid_argument("submission refused")),
+    }
+    state
+        .current_peers()
+        .get_authenticated_peer_config(&source)
+        .map_err(denied)?;
+    Ok(receipt)
+}
+
+pub(super) fn incoming(
     listener: tokio::net::TcpListener,
     state: Arc<FedState>,
-) -> Result<(), tonic::transport::Error> {
+) -> impl futures_util::Stream<
+    Item = std::io::Result<tokio_rustls::server::TlsStream<tokio::net::TcpStream>>,
+> {
     let tls = state.clone();
-    let incoming = TcpListenerStream::new(listener)
+    TcpListenerStream::new(listener)
         .map(move |socket| {
             let state = tls.clone();
             async move {
@@ -197,7 +219,14 @@ pub async fn serve(
             }
         })
         .buffer_unordered(32)
-        .filter_map(|stream| async move { stream.map(Ok::<_, std::io::Error>) });
+        .filter_map(|stream| async move { stream.map(Ok::<_, std::io::Error>) })
+}
+
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    state: Arc<FedState>,
+) -> Result<(), tonic::transport::Error> {
+    let incoming = incoming(listener, state.clone());
     let max = state.max_body.saturating_add(4096);
     tonic::transport::Server::builder()
         .add_service(MessagingServer::new(Direct(state)).max_decoding_message_size(max))

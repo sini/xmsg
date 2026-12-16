@@ -22,6 +22,12 @@ continues any queue recovery. Choose a new ID only to send another message.
 The staged gRPC adapter exercises this same contract in tests. No production
 listener or relay configuration changes.
 
+The [outbound-only source fixture](https://github.com/sini/xmsg/blob/main/proto/README.md#outbound-only-source-through-one-hub)
+exercises one sender behind a hub. After an interrupted submit it checks the
+original intent at the destination. Trusting the hub alone cannot establish
+the sender's identity. Both endpoints need independently provisioned evidence.
+Existing hub-only deployments still use the current federation protocol.
+
 ## Self-authenticating node names
 
 xmsg makes a node's name from its cryptographic identity or its OS identity. You cannot set the
