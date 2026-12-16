@@ -294,9 +294,9 @@ def main():
     os.environ.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
     with tempfile.TemporaryDirectory(prefix="tailnet-discovery-mutants-") as directory:
         tree = Path(directory)
-        for name in ("Cargo.toml", "Cargo.lock"):
+        for name in ("Cargo.toml", "Cargo.lock", "build.rs"):
             shutil.copyfile(ROOT / name, tree / name)
-        for name in ("src", "tests", "assets"):
+        for name in ("src", "tests", "assets", "proto/generated/rust", "proto/xmsg"):
             shutil.copytree(ROOT / name, tree / name)
         shutil.copytree(ROOT / "web/mc-roster/src", tree / "web/mc-roster/src")
         for name in names:
