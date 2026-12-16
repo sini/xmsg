@@ -3980,6 +3980,42 @@ def cell_both_transport_identity_requires_transcript_grant(run):
         BODIES.pop(mid, None)
 
 
+def cell_both_mixed_generation_transport_identity(run):
+    run.fx.reply_id_cap = True
+    ids = ("pushed-history", "pushed-live", "parent-history", "parent-live")
+    pushed_history, pushed_live, parent_history, parent_live = ids
+    for mid in (pushed_history, pushed_live):
+        BODIES[mid] = f"Synthetic plain {mid}"
+    for mid in (parent_history, parent_live):
+        REPLIES[mid] = f"Synthetic reply {mid}"
+
+    def stage(seq, kind, mid, **fields):
+        return {"kind": "exchange", "node": BOX, "event": event(
+            seq, NOW, kind, BUILD, LEAD, mid, "retained_at_capture", **fields)}
+
+    run.fx.history_pages = {None: ([
+        stage(1, "message_recorded", pushed_history),
+        stage(2, "reply_recorded", parent_history, reply_id=1, pushed_id=pushed_live),
+    ], None)}
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        stream = page.locator("[data-stream]")
+        expect(stream.locator(f"[data-item='msg:{pushed_history}:']")).to_have_attribute("data-scope", "history")
+        expect(stream.locator(f"[data-item='msg:{parent_history}:1']")).to_have_attribute("data-scope", "history")
+        run.fx.push(stage(3, "reply_recorded", parent_live, reply_id=1, pushed_id=pushed_history))
+        run.fx.push(stage(4, "message_recorded", pushed_live))
+        expect(stream.locator(f"[data-item='msg:{parent_live}:1']")).to_have_attribute("data-scope", "bound")
+        expect(stream.locator(f"[data-item='msg:{pushed_live}:']")).to_have_attribute("data-scope", "bound")
+        expect(stream.locator(f"[data-item='msg:{pushed_history}:']")).to_have_attribute("data-scope", "history")
+        expect(stream.locator(f"[data-item='msg:{parent_history}:1']")).to_have_attribute("data-scope", "history")
+    finally:
+        context.close()
+        for mid in (pushed_history, pushed_live):
+            BODIES.pop(mid, None)
+        for mid in (parent_history, parent_live):
+            REPLIES.pop(mid, None)
+
+
 def cell_both_verified_transport_identity(run):
     exercise_both_transport_identity(run, True)
 
@@ -5066,6 +5102,7 @@ CELLS = {
     "empty-session-history": cell_empty_session_history,
     "selected-session-history": cell_selected_session_history,
     "both-verified-transport-identity": cell_both_verified_transport_identity,
+    "both-mixed-generation-transport-identity": cell_both_mixed_generation_transport_identity,
     "both-legacy-transport-identity": cell_both_legacy_transport_identity,
     "both-transport-identity-no-transcript": cell_both_transport_identity_requires_transcript_grant,
     "selected-session-reconnect": cell_selected_session_reconnect,

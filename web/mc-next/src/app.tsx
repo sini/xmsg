@@ -1370,9 +1370,11 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   });
   const filter = chosen ?? "both";
   const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
-  const displayRows = filter === "both" && !rawTrace && filters.xmsgReply && filters.xmsgSend &&
-    access.transcript && client.has("reply_transport_ids") ? coalesceTransportRows(rows, textOf) : rows;
-  const { bound, history } = partition(displayRows, conv, client.bindings);
+  const { bound, history } = partition(rows, conv, client.bindings);
+  const mergeTransport = filter === "both" && !rawTrace && filters.xmsgReply && filters.xmsgSend &&
+    access.transcript && client.has("reply_transport_ids");
+  const shownBound = mergeTransport ? coalesceTransportRows(bound, textOf) : bound;
+  const shownHistory = mergeTransport ? coalesceTransportRows(history, textOf) : history;
 
   const preferred = harnessTarget(client, conv);
   const binding = JSON.stringify([conv.key, activity?.state_epoch]);
@@ -1467,8 +1469,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     ...(showXmsg && filters.xmsgSend ? outgoing.filter((send) => !observed.has(send)).map((send): Item => {
       const key = `send:${send.requestId}`;
       return { kind: "outgoing", scope: "bound", key, send, alias: send.alias, order: [send.at, conv.node, "xmsg", 0, key] };
-    }) : []),    ...(showXmsg ? readingItems(history, history.map((r) => textOf.get(r.key)!), "history", filters) : []),
-    ...(showXmsg ? readingItems(bound, bound.map((r) => textOf.get(r.key)!), "bound", filters) : []),
+    }) : []),    ...(showXmsg ? readingItems(shownHistory, shownHistory.map((r) => textOf.get(r.key)!), "history", filters) : []),
+    ...(showXmsg ? readingItems(shownBound, shownBound.map((r) => textOf.get(r.key)!), "bound", filters) : []),
     ...txSource.filter(({ ev }) => showHarness && filters[transcriptFilterKey(ev)]).map(({ ev, timestamp, offset, incarnation }): Item => {
       const ms = timestamp ? Date.parse(timestamp) : NaN;
       const key = `tx:${incarnation}:${offset}`;

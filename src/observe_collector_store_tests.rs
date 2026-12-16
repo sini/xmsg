@@ -772,6 +772,59 @@ fn independent_string_ranges_sequence_and_snapshot_guards() {
     assert_eq!(store.cursor("node").unwrap(), Cursor::default());
 }
 #[test]
+fn repeated_reply_can_gain_optional_transport_id_without_refreshing_retention() {
+    let (_dir, store, now) = fixture();
+    let mut original = page(1);
+    original.events[0].kind = EventKind::ReplyRecorded;
+    original.events[0].message_id = Some("parent".into());
+    original.events[0].reply_id = Some(1);
+    original.events[0].to = Some("sender@node".into());
+    store
+        .ingest_page("node", &Cursor::default(), original.clone())
+        .unwrap();
+    let cursor = store.cursor("node").unwrap();
+    now.store(NOW + 30, Ordering::SeqCst);
+    original.gaps.push(ExportGap {
+        reason: Reason::CursorAhead,
+        unknown_loss: true,
+    });
+    let mut enriched = original.clone();
+    enriched.events[0].pushed_id = Some("pushed".into());
+    assert_eq!(
+        store
+            .ingest_page("node", &cursor, enriched.clone())
+            .unwrap()
+            .inserted,
+        0
+    );
+    assert_eq!(
+        store
+            .ingest_page("node", &cursor, original)
+            .unwrap()
+            .inserted,
+        0
+    );
+
+    enriched.events[0].pushed_id = Some("conflicting".into());
+    assert!(matches!(
+        store.ingest_page("node", &cursor, enriched.clone()),
+        Err(StoreError::Invalid)
+    ));
+    enriched.events[0].pushed_id = None;
+    enriched.events[0].message_id = Some("different-parent".into());
+    assert!(matches!(
+        store.ingest_page("node", &cursor, enriched),
+        Err(StoreError::Invalid)
+    ));
+
+    let view = store.view(None, 100).unwrap().remove(0);
+    assert_eq!(view.events.len(), 1);
+    assert_eq!(view.events[0].event.pushed_id.as_deref(), Some("pushed"));
+    assert_eq!(view.events[0].received_at, NOW);
+    assert_eq!(store.cursor("node").unwrap(), cursor);
+}
+
+#[test]
 fn repeated_epoch_records_deduplicate_without_refresh() {
     let (_dir, store, now) = fixture();
     store
