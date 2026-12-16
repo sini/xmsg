@@ -1,10 +1,11 @@
 //! One protected mail operation per outbound attachment. No generic relay payloads.
 use super::*;
-use crate::e2e::suite::{self, EnvelopeKind, SecretKeyBytes};
-use crate::pairing::{
-    auth::{Operation, Resource},
-    ceremony, codec,
-};
+use crate::e2e::suite::{self, EnvelopeKind};
+use crate::e2e::transcript::RecordPayload;
+mod enrollment;
+use crate::pairing::auth::{Operation, Resource};
+use enrollment::Active;
+pub use enrollment::{dry_run, Keys};
 use messaging::wire::{CommitReceipt, SubmitRequest};
 use prost::Message;
 use tokio::time::timeout;
@@ -42,16 +43,6 @@ fn canonical(cert: &[u8]) -> Result<String, Status> {
     crate::node::node_name_from_cert(cert).map_err(|_| denied())
 }
 
-// Supplied by the endpoint's trusted enrollment, never learned from an Attach frame.
-pub struct Evidence {
-    pub certificate: Vec<u8>,
-    pub encryption_key: [u8; 32],
-}
-pub struct Keys {
-    pub local: SecretKeyBytes,
-    pub remote: Evidence,
-}
-
 fn binding(route: &Routing, request: Option<&Protected>) -> Vec<u8> {
     let mut aad = b"xmsg.federation.v1/mail\0".to_vec();
     aad.push(u8::from(request.is_some()));
@@ -63,6 +54,8 @@ fn binding(route: &Routing, request: Option<&Protected>) -> Vec<u8> {
     aad.extend_from_slice(&route.call_id.to_be_bytes());
     aad.extend_from_slice(&route.method.to_be_bytes());
     aad.extend_from_slice(&route.expires_unix_ms.to_be_bytes());
+    aad.extend_from_slice(&route.source_generation.to_be_bytes());
+    aad.extend_from_slice(&route.destination_generation.to_be_bytes());
     if let Some(call) = request {
         aad.extend_from_slice(&call.signature);
     }
@@ -70,25 +63,16 @@ fn binding(route: &Routing, request: Option<&Protected>) -> Vec<u8> {
 }
 
 fn seal(
-    state: &FedState,
-    recipient: &Evidence,
+    keys: &Active,
     kind: EnvelopeKind,
     aad: &[u8],
     payload: &impl Message,
 ) -> Result<Protected, Status> {
-    let (encapsulated_key, ciphertext) = suite::seal(
-        &recipient.encryption_key,
-        kind,
-        aad,
-        &payload.encode_to_vec(),
-    )
-    .map_err(|_| denied())?;
-    let signer = ceremony::ed25519_keypair_from_der(&state.key_der(), &state.cert_chain()[0])
+    let (encapsulated_key, ciphertext) =
+        suite::seal(&keys.remote.kem_pk, kind, aad, &payload.encode_to_vec())
+            .map_err(|_| denied())?;
+    let signature = suite::sign_envelope(&keys.signing, aad, &encapsulated_key, &ciphertext)
         .map_err(|_| denied())?;
-    let signature = signer
-        .sign(&suite::signing_payload(aad, &encapsulated_key, &ciphertext))
-        .as_ref()
-        .to_vec();
     Ok(Protected {
         encapsulated_key,
         ciphertext,
@@ -97,15 +81,13 @@ fn seal(
 }
 
 fn open<M: Message + Default>(
-    keys: &Keys,
+    keys: &Active,
     kind: EnvelopeKind,
     aad: &[u8],
     sealed: &Protected,
 ) -> Result<M, Status> {
-    let spki = ceremony::spki_der_from_cert(&keys.remote.certificate).map_err(|_| denied())?;
-    let public = codec::extract_ed25519_pubkey(&spki).map_err(|_| denied())?;
     suite::verify_envelope(
-        &public,
+        &keys.remote.sig_pk,
         aad,
         &sealed.encapsulated_key,
         &sealed.ciphertext,
@@ -113,7 +95,7 @@ fn open<M: Message + Default>(
     )
     .map_err(|_| denied())?;
     let bytes = suite::open(
-        &keys.local,
+        &keys.decryption,
         &sealed.encapsulated_key,
         kind,
         aad,
@@ -128,6 +110,8 @@ fn validate(call: &MailCall) -> Result<(&Routing, &Protected), Status> {
     let sealed = call.request.as_ref().ok_or_else(denied)?;
     let left = route.expires_unix_ms.saturating_sub(now_ms());
     if route.incarnation.len() != 16
+        || route.source_generation == 0
+        || route.destination_generation == 0
         || route.call_id == 0
         || route.method() == Method::Unspecified
         || !(1..=10_000).contains(&left)
@@ -144,9 +128,7 @@ async fn dial(state: &FedState, name: &str) -> Result<LinkClient<Channel>, Statu
         .current_peers()
         .get_peer_config(name)
         .ok_or_else(denied)?;
-    let pin = config.pin.ok_or_else(denied)?;
-    let connector =
-        make_tls_connector(&state.cert_chain()[0], &state.key_der(), &pin).map_err(|_| denied())?;
+    let connector = make_tls_connector_for_peer(state, &config).map_err(|_| denied())?;
     let mut config_tls = (**connector.config()).clone();
     config_tls.alpn_protocols = vec![b"h2".to_vec()];
     let tls = tokio_rustls::TlsConnector::from(Arc::new(config_tls));
@@ -192,22 +174,36 @@ fn authorize(state: &FedState, peer: &AuthenticatedPeer, op: Operation) -> Resul
         .map_err(|_| denied())?;
     Ok(peers
         .canonical_name(&peer.name)
-        .ok_or_else(denied)?
+        .unwrap_or(&peer.name)
         .to_owned())
 }
 
-fn enrolled(state: &FedState, remote: &Evidence) -> Result<Arc<AuthenticatedPeer>, Status> {
+fn enrolled(state: &FedState, remote: &RecordPayload) -> Result<Arc<AuthenticatedPeer>, Status> {
     let peers = state.current_peers();
-    let cert = CertificateDer::from(remote.certificate.as_slice());
+    let cert = CertificateDer::from(remote.cert_chain.first().ok_or_else(denied)?.as_slice());
+    let chain = remote.cert_chain[1..]
+        .iter()
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .collect::<Vec<_>>();
     let (cfg, uri) = peers
-        .resolve_incoming_peer(&cert, &[])
+        .resolve_incoming_peer(&cert, &chain)
         .map_err(|_| denied())?;
     // A hub's IP is no evidence of the original presenter's network.
-    if cfg.from.is_some() || uri.is_some() || cfg.pin.is_none() {
+    if cfg.from.is_some()
+        || peers.get(&cfg.name).is_none()
+        || !cfg.allow.iter().any(|op| op == "send")
+    {
         return Err(denied());
     }
-    let leaf_authority =
-        LeafAuthority::from_certificate(&cert, AdmissionMode::Pin).map_err(|_| denied())?;
+    let leaf_authority = LeafAuthority::from_certificate(
+        &cert,
+        if uri.is_some() {
+            AdmissionMode::Ca
+        } else {
+            AdmissionMode::Pin
+        },
+    )
+    .map_err(|_| denied())?;
     let peer = Arc::new(AuthenticatedPeer {
         name: cfg.name,
         pin: leaf_authority.pin.clone(),
@@ -226,6 +222,13 @@ fn enrolled(state: &FedState, remote: &Evidence) -> Result<Arc<AuthenticatedPeer
 #[tonic::async_trait]
 impl Link for Service {
     type AttachStream = tokio_stream::Once<Result<MailResult, Status>>;
+
+    async fn exchange_keys(
+        &self,
+        req: Request<wire::KeyPublication>,
+    ) -> Result<Reply<wire::KeyPublication>, Status> {
+        enrollment::exchange(self, req).await
+    }
 
     async fn attach(
         &self,
@@ -279,14 +282,23 @@ impl Link for Service {
             return Err(denied());
         }
         let (route, request) = validate(req.get_ref())?;
+        let active = keys.active(
+            &self.state,
+            Some(route.destination_generation),
+            Some(route.source_generation),
+        )?;
         if route.destination != canonical(&self.state.cert_chain()[0])?
-            || route.origin != canonical(&keys.remote.certificate)?
+            || route.origin != canonical(&active.remote.cert_chain[0])?
         {
             return Err(denied());
         }
-        let source = enrolled(&self.state, &keys.remote)?;
-        let intent: SubmitRequest =
-            open(keys, EnvelopeKind::Message, &binding(route, None), request)?;
+        let source = enrolled(&self.state, &active.remote)?;
+        let intent: SubmitRequest = open(
+            &active,
+            EnvelopeKind::Message,
+            &binding(route, None),
+            request,
+        )?;
         if intent.asserted_origin != route.origin {
             return Err(denied());
         }
@@ -294,12 +306,23 @@ impl Link for Service {
             self.state.clone(),
             source,
             intent,
-            route.method() == Method::Reconcile,
+            Some(mail::KeyFence {
+                issuer: &route.origin,
+                audience: &route.destination,
+                source_generation: route.source_generation,
+                destination_generation: route.destination_generation,
+                expires: active.local.expires_at.min(active.remote.expires_at),
+                lookup_only: route.method() == Method::Reconcile,
+            }),
         )
         .await?;
-        let sealed = seal(
+        let active = keys.active(
             &self.state,
-            &keys.remote,
+            Some(route.destination_generation),
+            Some(route.source_generation),
+        )?;
+        let sealed = seal(
+            &active,
             EnvelopeKind::Status,
             &binding(route, Some(request)),
             &receipt,
@@ -331,10 +354,11 @@ pub async fn serve(
 
 pub fn protect(
     state: &FedState,
-    destination: &Evidence,
+    keys: &Keys,
     request: &SubmitRequest,
     method: Method,
 ) -> Result<MailCall, Status> {
+    let active = keys.active(state, None, None)?;
     let origin = canonical(&state.cert_chain()[0])?;
     if request.asserted_origin != origin
         || request.body.len() > state.max_body
@@ -346,15 +370,16 @@ pub fn protect(
     getrandom::fill(&mut incarnation).map_err(|_| unavailable())?;
     let route = Routing {
         origin,
-        destination: canonical(&destination.certificate)?,
+        destination: canonical(&active.remote.cert_chain[0])?,
+        source_generation: active.local.gen,
+        destination_generation: active.remote.gen,
         incarnation,
         call_id: 1,
         method: method.into(),
         expires_unix_ms: now_ms() + 5000,
     };
     let sealed = seal(
-        state,
-        destination,
+        &active,
         EnvelopeKind::Message,
         &binding(&route, None),
         request,
@@ -366,19 +391,25 @@ pub fn protect(
 }
 
 pub fn verify(
+    state: &FedState,
     keys: &Keys,
     call: &MailCall,
     result: &MailResult,
     intent: &SubmitRequest,
 ) -> Result<CommitReceipt, Status> {
     let (route, request) = validate(call)?;
+    let active = keys.active(
+        state,
+        Some(route.source_generation),
+        Some(route.destination_generation),
+    )?;
     if result.route.as_ref() != Some(route)
-        || route.destination != canonical(&keys.remote.certificate)?
+        || route.destination != canonical(&active.remote.cert_chain[0])?
     {
         return Err(denied());
     }
     let receipt: CommitReceipt = open(
-        keys,
+        &active,
         EnvelopeKind::Status,
         &binding(route, Some(request)),
         result.receipt.as_ref().ok_or_else(denied)?,
@@ -434,7 +465,7 @@ async fn exchange(
         }
         let result = timeout(ATTEMPT, async {
             let mut client = dial(state, hub).await?;
-            let call = protect(state, &keys.remote, intent, method)?;
+            let call = protect(state, keys, intent, method)?;
             method = Method::Reconcile;
             let mut stream = client
                 .attach(tokio_stream::once(call.clone()))
@@ -445,7 +476,14 @@ async fn exchange(
                 return Err(unavailable());
             }
             let reply = stream.message().await?.ok_or_else(unavailable)?;
-            verify(keys, &call, &reply, intent)
+            let route = call.route.as_ref().ok_or_else(denied)?;
+            let latest = keys.active(state, None, None)?;
+            if latest.local.gen != route.source_generation
+                || latest.remote.gen != route.destination_generation
+            {
+                return Err(unavailable());
+            }
+            verify(state, keys, &call, &reply, intent)
         })
         .await;
         match result {

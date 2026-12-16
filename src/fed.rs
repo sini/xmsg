@@ -4255,7 +4255,7 @@ async fn fed_send_message_handler(
         envelope,
         None,
         None,
-        false,
+        None,
     )
     .await
     .map(IntoResponse::into_response)
@@ -4275,7 +4275,7 @@ async fn fed_owner_message_handler(
         packet.message,
         mark,
         None,
-        false,
+        None,
     )
     .await
     .map(IntoResponse::into_response)
@@ -4288,7 +4288,7 @@ async fn fed_send_message(
     envelope: FedEnvelope,
     mark: Option<Result<crate::owner_attested_send::Mark, serde_json::Error>>,
     recovery: Option<custody::Recovery>,
-    lookup_only: bool,
+    fence: Option<mail::KeyFence<'_>>,
 ) -> Result<mail::Submission, AppError> {
     let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
     if envelope.v != WIRE_VERSION && !service_only {
@@ -4394,7 +4394,7 @@ async fn fed_send_message(
         .unwrap_or(&peer.name)
         .to_string();
 
-    if (recovery.is_some() || lookup_only) && dest_host.is_some() {
+    if (recovery.is_some() || fence.is_some()) && dest_host.is_some() {
         return Err(AppError::OpDenied(
             "direct peer origin or destination mismatch".into(),
         ));
@@ -4610,6 +4610,9 @@ async fn fed_send_message(
         .transpose()?;
     if let Some(intent) = &intent {
         let db = fed_state.db.lock().map_err(mail::internal)?;
+        if let Some(fence) = &fence {
+            fence.check(&db)?;
+        }
         let existing = intent.replay(&db, peer_cfg.targets.as_deref())?;
         if let Some(job) = &recovery {
             if existing.as_ref().and_then(|r| r.commit.as_ref()) != Some(&job.commit) {
@@ -4617,7 +4620,7 @@ async fn fed_send_message(
             }
         } else if let Some(replay) = existing {
             return Ok(replay);
-        } else if lookup_only {
+        } else if fence.as_ref().is_some_and(|f| f.lookup_only) {
             return Err(AppError::AcceptanceGap);
         }
         crate::surface::validate_service_expiry(envelope.to.expires_at)?;
@@ -4847,6 +4850,9 @@ async fn fed_send_message(
         }
         let tx = crate::observe_effects::transaction(&fed_state.db, &db)
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        if let Some(fence) = &fence {
+            fence.check(&tx)?;
+        }
         received_refs(
             &fed_state,
             &tx,

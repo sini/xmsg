@@ -28,6 +28,14 @@ original intent at the destination. Trusting the hub alone cannot establish
 the sender's identity. Both endpoints need independently provisioned evidence.
 Existing hub-only deployments still use the current federation protocol.
 
+In the [staged enrollment workflow](https://github.com/sini/xmsg/blob/main/proto/README.md#endpoint-enrollment-and-rotation),
+each endpoint first approves the other node against an existing federation
+CA and exact URI or a verified pin. Grant Send only for the intended scope.
+Run the read-only inventory with the expected correspondents, including any
+hidden behind the hub. Enroll the receiver and then the leaf. During rotation,
+publish and verify the replacement before retiring the old generation.
+A disconnected peer learns the retirement only after synchronization.
+
 ## Self-authenticating node names
 
 xmsg makes a node's name from its cryptographic identity or its OS identity. You cannot set the

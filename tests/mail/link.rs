@@ -1,9 +1,9 @@
 use super::*;
-use xmsg::e2e::suite::generate_keypair;
+
 use xmsg::fed::link::{
     self,
     wire::{link_client::LinkClient, Method},
-    Evidence, Keys, Role,
+    Keys, Role,
 };
 
 fn entry(name: &str, creds: &Credentials, addr: SocketAddr, allow: &[&str]) -> PeerConfig {
@@ -23,14 +23,14 @@ struct Fleet {
     hub_id: Credentials,
     dest_addr: SocketAddr,
     keys: Keys,
+    receiver: Keys,
 }
 
 async fn fleet() -> Fleet {
     let leaf_id = generate_self_signed_ed25519("source").unwrap();
     let hub_id = generate_self_signed_ed25519("hub").unwrap();
     let dest_id = generate_self_signed_ed25519("dest").unwrap();
-    let (ls, lp) = generate_keypair().unwrap();
-    let (ds, dp) = generate_keypair().unwrap();
+
     let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hub_addr = hub_listener.local_addr().unwrap();
@@ -67,18 +67,27 @@ async fn fleet() -> Fleet {
         Some(dest_id.clone()),
     )
     .await;
+    let dest_name = xmsg::node::node_name_from_cert(&dest_id.0).unwrap();
+    let source_name = xmsg::node::node_name_from_cert(&leaf_id.0).unwrap();
+    let src = source.state.fed_state.as_ref().unwrap();
+    let dst = dest.state.fed_state.as_ref().unwrap();
+    let keys = Keys::new(source._tmp_dir.path().join("keys"), dest_name.clone());
+    let receiver = Keys::new(dest._tmp_dir.path().join("keys"), source_name);
+    let expiry = storage::now_epoch_secs() + 3600;
+    assert!(keys.rotate(src, expiry).is_err());
+    let mut policy = (*src.current_peers()).clone();
+    policy
+        .insert(entry("dest", &dest_id, dest_addr, &["send"]))
+        .unwrap();
+    src.fixture_replace_initial_peers(Arc::new(policy));
+    keys.rotate(src, expiry).unwrap();
+    receiver.rotate(dst, expiry).unwrap();
     tokio::spawn(link::serve(
         dest_listener,
         dest.state.fed_state.clone().unwrap(),
         Role::Destination {
             hub: xmsg::node::node_name_from_pin(&hub_id.2).unwrap(),
-            keys: Keys {
-                local: ds,
-                remote: Evidence {
-                    certificate: leaf_id.0.clone(),
-                    encryption_key: lp,
-                },
-            },
+            keys: receiver.clone(),
         },
     ));
     tokio::spawn(link::serve(
@@ -88,6 +97,7 @@ async fn fleet() -> Fleet {
             destination: "dest".into(),
         },
     ));
+    keys.synchronize(src, "hub").await.unwrap();
     Fleet {
         source,
         dest,
@@ -95,13 +105,8 @@ async fn fleet() -> Fleet {
         leaf_id,
         hub_id,
         dest_addr,
-        keys: Keys {
-            local: ls,
-            remote: Evidence {
-                certificate: dest_id.0,
-                encryption_key: dp,
-            },
-        },
+        keys,
+        receiver,
     }
 }
 
@@ -174,7 +179,7 @@ async fn relay_cannot_substitute_origin_or_receipt() {
     let f = fleet().await;
     let state = f.source.state.fed_state.as_ref().unwrap();
     let msg = request(&f.leaf_id, "proof");
-    let original = link::protect(state, &f.keys.remote, &msg, Method::Submit).unwrap();
+    let original = link::protect(state, &f.keys, &msg, Method::Submit).unwrap();
     let mut hub = LinkClient::new(channel(f.dest_addr, &f.hub_id, &f.dest.pin).await.unwrap());
     let mut changed = original.clone();
     changed.route.as_mut().unwrap().origin = xmsg::node::node_name_from_pin(&f.hub_id.2).unwrap();
@@ -191,16 +196,16 @@ async fn relay_cannot_substitute_origin_or_receipt() {
     assert_eq!(counts(&f.dest), (0, 0));
     let result = hub.forward(original.clone()).await.unwrap().into_inner();
     assert_eq!(
-        link::verify(&f.keys, &original, &result, &msg)
+        link::verify(state, &f.keys, &original, &result, &msg)
             .unwrap()
             .delivery(),
         Delivery::Delivered
     );
-    let newer = link::protect(state, &f.keys.remote, &msg, Method::Reconcile).unwrap();
-    assert!(link::verify(&f.keys, &newer, &result, &msg).is_err());
+    let newer = link::protect(state, &f.keys, &msg, Method::Reconcile).unwrap();
+    assert!(link::verify(state, &f.keys, &newer, &result, &msg).is_err());
     let mut altered = result;
     altered.receipt.as_mut().unwrap().ciphertext[0] ^= 1;
-    assert!(link::verify(&f.keys, &original, &altered, &msg).is_err());
+    assert!(link::verify(state, &f.keys, &original, &altered, &msg).is_err());
 }
 
 #[tokio::test]
@@ -260,4 +265,133 @@ async fn repeated_stream_loss_stops_and_only_looks_up() {
     let recovered = link::reconcile(state, "hub", &f.keys, &msg).await.unwrap();
     assert_eq!(recovered.delivery(), Delivery::Delivered);
     assert_eq!(http(&f.dest, &f.leaf_id, &msg).await, recovered.commit_id);
+}
+
+#[tokio::test]
+async fn overlap_then_revocation_survives_reopen() {
+    let f = fleet().await;
+    let src = f.source.state.fed_state.as_ref().unwrap();
+    let dst = f.dest.state.fed_state.as_ref().unwrap();
+    let msg = request(&f.leaf_id, "overlap");
+    let old = link::protect(src, &f.keys, &msg, Method::Submit).unwrap();
+    let mut relay = LinkClient::new(channel(f.dest_addr, &f.hub_id, &f.dest.pin).await.unwrap());
+    let until = storage::now_epoch_secs() + 1800;
+    assert_eq!(f.keys.rotate(src, until).unwrap(), 2);
+    assert_eq!(f.receiver.rotate(dst, until).unwrap(), 2);
+    f.keys.synchronize(src, "hub").await.unwrap();
+    let result = relay.forward(old.clone()).await.unwrap().into_inner();
+    let receipt = link::verify(src, &f.keys, &old, &result, &msg).unwrap();
+    assert_eq!(receipt.delivery(), Delivery::Delivered);
+    let new = link::protect(src, &f.keys, &msg, Method::Submit).unwrap();
+    let route = new.route.as_ref().unwrap();
+    assert_eq!(
+        (route.source_generation, route.destination_generation),
+        (2, 2)
+    );
+    f.keys.revoke_through(src, 1).unwrap();
+    f.receiver.revoke_through(dst, 1).unwrap();
+    f.keys.synchronize(src, "hub").await.unwrap();
+    for n in [&f.source, &f.dest] {
+        let file = n._tmp_dir.path().join("rotated.sqlite");
+        let mut db = n.db.lock().unwrap();
+        db.execute("VACUUM INTO ?1", [file.to_str().unwrap()])
+            .unwrap();
+        *db = rusqlite::Connection::open(file).unwrap();
+        storage::init_db(&db).unwrap();
+    }
+    assert!(f.keys.revoke_through(src, 0).is_err());
+    assert!(link::verify(src, &f.keys, &old, &result, &msg).is_err());
+    assert_eq!(
+        relay.forward(old).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        link::reconcile(src, "hub", &f.keys, &msg)
+            .await
+            .unwrap()
+            .commit_id,
+        receipt.commit_id
+    );
+    assert_eq!(counts(&f.dest), (1, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rotate_with_inflight_submit_uses_new_generation_for_lookup() {
+    let f = fleet().await;
+    let src = f.source.state.fed_state.as_ref().unwrap();
+    let dst = f.dest.state.fed_state.as_ref().unwrap();
+    let msg = request(&f.leaf_id, "rotate-during-submit");
+    let mut seen = vec![];
+    let mut committed = String::new();
+    let result = link::interrupt_stream(src, "hub", &f.keys, &msg, |call| {
+        let r = call.route.as_ref().unwrap();
+        seen.push((r.method(), r.source_generation, r.destination_generation));
+        if seen.len() != 1 {
+            return false;
+        }
+        committed = f
+            .dest
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT commit_id FROM mail_acceptance", [], |r| r.get(0))
+            .unwrap();
+        let until = storage::now_epoch_secs() + 1800;
+        f.keys.rotate(src, until).unwrap();
+        f.receiver.rotate(dst, until).unwrap();
+        f.keys.revoke_through(src, 1).unwrap();
+        f.receiver.revoke_through(dst, 1).unwrap();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(f.keys.synchronize(src, "hub"))
+        })
+        .unwrap();
+        false // Let the old response arrive after retirement.
+    })
+    .await
+    .unwrap();
+    assert_eq!(seen, [(Method::Submit, 1, 1), (Method::Reconcile, 2, 2)]);
+    assert_eq!(committed, result.commit_id);
+    assert_eq!(counts(&f.dest), (1, 1));
+}
+
+#[tokio::test]
+async fn stale_or_changed_publication_cannot_replace_an_installed_generation() {
+    use link::wire::KeyPublication;
+    use prost::Message;
+    let f = fleet().await;
+    let src = f.source.state.fed_state.as_ref().unwrap();
+    let dst = f.dest.state.fed_state.as_ref().unwrap();
+    let source_name = xmsg::node::node_name_from_cert(&f.leaf_id.0).unwrap();
+    let first: Vec<u8> = dst
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT publication FROM endpoint_publications WHERE issuer=?",
+            [&source_name],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let old = KeyPublication::decode(first.as_slice()).unwrap();
+    let mut hub = LinkClient::new(channel(f.dest_addr, &f.hub_id, &f.dest.pin).await.unwrap());
+    let mut changed = old.clone();
+    changed.nonce[0] ^= 1;
+    assert_eq!(
+        hub.exchange_keys(changed).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    f.keys
+        .rotate(src, storage::now_epoch_secs() + 1800)
+        .unwrap();
+    f.keys.synchronize(src, "hub").await.unwrap();
+    let before = xmsg::pairing::store::authority_revision(&dst.db.lock().unwrap()).unwrap();
+    assert_eq!(
+        hub.exchange_keys(old).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        xmsg::pairing::store::authority_revision(&dst.db.lock().unwrap()).unwrap(),
+        before
+    );
+    assert_eq!(counts(&f.dest), (0, 0));
 }

@@ -108,7 +108,7 @@ impl Messaging for Direct {
         request: Request<SubmitRequest>,
     ) -> Result<Reply<CommitReceipt>, Status> {
         let source = peer(&self.0, &request)?;
-        submit(self.0.clone(), source, request.into_inner(), false)
+        submit(self.0.clone(), source, request.into_inner(), None)
             .await
             .map(Reply::new)
     }
@@ -118,7 +118,7 @@ pub(super) async fn submit(
     state: Arc<FedState>,
     source: Arc<AuthenticatedPeer>,
     request: SubmitRequest,
-    lookup_only: bool,
+    fence: Option<mail::KeyFence<'_>>,
 ) -> Result<CommitReceipt, Status> {
     let message = envelope(request, state.max_body)?;
     let origin = state
@@ -150,7 +150,7 @@ pub(super) async fn submit(
         message,
         None,
         None,
-        lookup_only,
+        fence,
     )
     .await
     {
