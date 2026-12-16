@@ -4712,8 +4712,19 @@ def cell_catch_up_header(run):
                 expect(filters).to_have_attribute("aria-expanded", "false")
 
             details = open_session_details(page)
-            expect(page.locator("#mc-session-details [data-generation]")).to_be_visible()
-            expect(page.locator("#mc-session-details [data-coverage]")).to_be_visible()
+            expect(details).to_have_attribute("aria-expanded", "true")
+            page.wait_for_function("""async () => {
+                const selectors = ["[data-generation]", "[data-coverage]"];
+                const measure = selector => {
+                    const item = document.querySelector("#mc-session-details " + selector);
+                    if (!item || getComputedStyle(item).visibility !== "visible") return null;
+                    const {x, y, width, height} = item.getBoundingClientRect();
+                    return width > 0 && height > 0 ? [x, y, width, height].join(",") : null;
+                };
+                const before = selectors.map(measure);
+                await new Promise(requestAnimationFrame);
+                return before.every((box, index) => box !== null && box === measure(selectors[index]));
+            }""", timeout=5000)
             page.get_by_role("button", name="Tool calls", exact=True).focus()
             page.keyboard.press("Escape")
             expect(details).to_be_focused()
