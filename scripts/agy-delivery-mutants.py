@@ -42,23 +42,22 @@ CASES = {
         STALE_QUEUE_REARM,
     ),
     "M3-drop-or-error-instead-of-queue": (
-        "src/surface.rs",
-        """                        return Ok((session.session_id.clone(), "agy".to_string(), "delivered"));
-                    }
-                    Err(AppError::CredentialsStale(_)) => {}
-                    Err(e) => return Err(e),""",
-        """                        return Ok((session.session_id.clone(), "agy".to_string(), "delivered"));
-                    }
-                    Err(e) => return Err(e),""",
+        "src/agy.rs",
+        """            Ok(()) => return Ok(AgyDeliveryOutcome::Delivered),
+            Err(AppError::CredentialsStale(_)) => {}
+            Err(e) => return Err(e),""",
+        """            Ok(()) => return Ok(AgyDeliveryOutcome::Delivered),
+            Err(e) => return Err(e),""",
         STALE_QUEUE_REARM,
     ),
     "M4-push-reply-sender-gone-on-stale": (
         "src/surface.rs",
-        """                            Ok(()) => return ("pushed", None),
-                            Err(AppError::CredentialsStale(_)) => {}
-                            Err(e @ AppError::Gone { .. }) => {""",
-        """                            Ok(()) => return ("pushed", None),
-                            Err(e @ (AppError::CredentialsStale(_) | AppError::Gone { .. })) => {""",
+        """                        Ok(
+                            crate::agy::AgyDeliveryOutcome::Delivered
+                            | crate::agy::AgyDeliveryOutcome::Queued,
+                        ) => ("pushed", None),""",
+        """                        Ok(crate::agy::AgyDeliveryOutcome::Delivered) => ("pushed", None),
+                        Ok(crate::agy::AgyDeliveryOutcome::Queued) => ("sender_gone", None),""",
         STALE_QUEUE_REARM,
     ),
     "M5-proc-watcher-no-rearm-on-escrow": (
