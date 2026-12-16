@@ -51,3 +51,16 @@ first durable event, restarts both processes and verifies exact IDs and page end
 It also checks a changed scope and a missing Watch method. The node has one fixed
 public selection and a static event set. It exercises neither production admission
 nor real retention, epoch rotation or live Watch.
+
+## Session reads
+
+[Sessions](xmsg/sessions/v1/session.proto) owns execution identity and observed status.
+Lookup takes a nonempty (node, session_id). A status identifies the exact positive
+generation and, when active and known, the turn. GetExecution with no turn selects
+that generation, with a turn it must also match that turn. Return the exact retained
+status or STALE when superseded. Never report a successor as the requested execution.
+Generation must survive restarts without reuse. Denial, unsupported operation and
+missing session are separate failures. UNKNOWN means a known execution lacks
+current evidence. Missing or unspecified results never authorize an effect.
+An inbox without runtime evidence cannot claim RUNNING. The definitions are a
+provider contract. This repository's history fixture does not serve session reads.

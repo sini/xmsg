@@ -32,10 +32,10 @@ let
         mkdir "$TMPDIR/schema"
         cd "$TMPDIR/schema"
         ln -s ${./xmsg} xmsg
-        schema=xmsg/history/v1/history.proto
-        protoc -I. --prost_out="$out/rust" --es_out="$out/ts" --es_opt=target=ts "$schema"
-        rustfmt --edition 2021 "$out"/rust/xmsg/history/v1/xmsg.history.v1.rs
-        python -m grpc_tools.protoc -I. --python_out="$out/python" --grpc_python_out="$out/python" "$schema"
+        schemas=(xmsg/*/v*/*.proto)
+        protoc -I. --prost_out="$out/rust" --es_out="$out/ts" --es_opt=target=ts "''${schemas[@]}"
+        rustfmt --edition 2021 "$out"/rust/xmsg/*/v*/*.rs
+        python -m grpc_tools.protoc -I. --python_out="$out/python" --grpc_python_out="$out/python" "''${schemas[@]}"
       '';
 in
 {
