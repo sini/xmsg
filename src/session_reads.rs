@@ -84,7 +84,14 @@ impl<'a> Sessions<'a> {
             Err(reason) => return Ok(failure(reason)),
         };
         if let Some(exact) = exact {
-            if exact.generation != observed.generation {
+            if crate::client::exact_execution::matches(
+                exact.generation,
+                None,
+                observed.generation,
+                None,
+            )
+            .is_err()
+            {
                 return Ok(failure(ReadFailure::Stale));
             }
             if exact.turn_id.is_some() {

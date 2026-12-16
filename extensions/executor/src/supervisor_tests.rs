@@ -3403,6 +3403,10 @@ fn fixture_inherited_unknown_preserves_failure_without_stderr_panic() {
 #[ignore = "test-only subprocess fixture entrypoint; executed and reaped by parent cases"]
 fn fixture_process_entrypoint() {
     let role = std::env::var("XMSG_EXECUTOR_FIXTURE_ROLE").expect("fixture role required");
+    if role == "session-controls" {
+        session_controls_fixture::serve();
+        return;
+    }
     if role == "supervisor" {
         let manifest: ChildManifest =
             serde_json::from_str(&std::env::var("XMSG_EXECUTOR_FIXTURE_MANIFEST").unwrap())
@@ -5532,7 +5536,14 @@ struct ReplaceHarness {
     now: i64,
 }
 
+#[path = "session_controls_fixture.rs"]
+mod session_controls_fixture;
+
 fn replace_harness(delegated: bool) -> ReplaceHarness {
+    replace_harness_with(delegated, |_| {})
+}
+
+fn replace_harness_with(delegated: bool, edit: impl FnOnce(&mut OwnerConfig)) -> ReplaceHarness {
     use crate::runtime_config::{
         PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
     };
@@ -5588,6 +5599,7 @@ fn replace_harness(delegated: bool) -> ReplaceHarness {
             });
         }
     }
+    edit(&mut config);
     let resolved = &mut config.defaults[0].resolved;
     resolved.harness = pin.harness.clone();
     resolved.qualification.pin_id = pin.id.clone();
