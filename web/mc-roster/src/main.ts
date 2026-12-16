@@ -95,10 +95,14 @@ class MissionControlClient {
     session: string;
     key: string;
     pending?: number;
+    pendingCursor?: string;
+    retryPending?: boolean;
+    retryCursor?: string;
     page?: HarnessPage;
     error?: string;
     expanded: Set<number>;
   } | null = null;
+  private pendingHistoryRecovery: { before?: string; jump: boolean } | null = null;
   private offeredLive = false;
   /** The capabilities the last hello granted, across reconnects; a narrower hello is an authority drop. */
   private grantedCapabilities: string[] = [];
@@ -252,8 +256,12 @@ class MissionControlClient {
     const paneTarget = this.paneTarget();
     this.refreshPane(paneTarget);
     const target = this.harnessTarget();
-    if (this.harnessView && (!target || this.harnessView.key !== target.key ||
-        this.harnessView.node !== target.node || this.harnessView.session !== target.session)) this.harnessView = null;
+    const reconnecting = !this.store.wsOpen || this.continuityPending || this.readmit4401Active;
+    if (this.harnessView && (target
+        ? (this.harnessView.key !== target.key || this.harnessView.node !== target.node || this.harnessView.session !== target.session)
+        : !reconnecting)) {
+      this.harnessView = null;
+    }
     const oldHarness = this.liveRoot.querySelector<HTMLElement>("[data-harness-scroll]");
     const oldRow = oldHarness?.querySelector<HTMLElement>("[data-harness-row]");
     const row = Number(oldRow?.dataset.harnessRow);
@@ -538,6 +546,9 @@ class MissionControlClient {
     if (!view || !target || view.pending !== undefined || view.key !== target.key || view.node !== target.node ||
         view.session !== target.session || (cursor !== undefined && cursor !== view.page?.next_cursor)) return;
     view.pending = this.nextId++;
+    view.pendingCursor = cursor;
+    view.retryPending = false;
+    view.retryCursor = undefined;
     if (!cursor || !view.page?.newest_first) {
       view.page = undefined;
       view.expanded.clear();
@@ -562,6 +573,9 @@ class MissionControlClient {
       if (view && target && view.key === target.key && view.pending === msg.re && view.node === msg.node &&
           view.session === msg.session && target.node === msg.node && target.session === msg.session) {
         view.pending = undefined;
+        view.pendingCursor = undefined;
+        view.retryPending = false;
+        view.retryCursor = undefined;
         view.page = prependHarnessPage(view.page, msg.page);
         this.renderNow();
       }
@@ -577,6 +591,7 @@ class MissionControlClient {
     }
     if (view && view.pending !== undefined && view.pending === msg.re) {
       view.pending = undefined;
+      view.pendingCursor = undefined;
       view.error = msg.code;
       if (!retryableHarnessPageError(msg.code)) view.page = undefined;
       this.renderNow();
@@ -660,6 +675,20 @@ class MissionControlClient {
       before.some((cap) => !msg.capabilities.includes(cap));
   }
 
+  /** Suspend in-flight harness transcript paging across reconnect while keeping loaded pages. */
+  private suspendHarnessView(): void {
+    if (!this.harnessView) return;
+    if (this.harnessView.pending !== undefined) {
+      this.harnessView = {
+        ...this.harnessView,
+        pending: undefined,
+        retryPending: true,
+        retryCursor: this.harnessView.pendingCursor,
+        pendingCursor: undefined,
+      };
+    }
+  }
+
   /** Suspend in-flight text/panel reads across a lease_expired reconnect while retaining proven state. */
   private suspendGrantScopedReads(): void {
     this.textHalted = true;
@@ -668,13 +697,15 @@ class MissionControlClient {
     this.pendingTranscripts.clear();
     this.textBatch = null;
     this.textReads.clear();
-    this.harnessView = null;
+    this.suspendHarnessView();
     this.pane = null;
   }
 
   /** Forget grant-scoped content and abandon every in-flight read, so nothing read under the old grant renders. */
   private dropGrantScoped(keepSends = false, keepDrafts = false): void {
     this.suspendGrantScopedReads();
+    this.harnessView = null;
+    this.pendingHistoryRecovery = null;
     this.store.clearGrantScoped();
     if (!keepSends) this.clearSends();
     if (!keepDrafts) this.renderer.clearDrafts();
@@ -721,7 +752,40 @@ class MissionControlClient {
       this.sendByRequest.delete(state.requestId);
     }
     this.renderer.pruneDrafts((node, id) => visible(node) && readScopeAllows(masked.observe, node, id));
+    if (this.harnessView && (!caps.includes("harness_transcript") || !visible(this.harnessView.node) ||
+        !readScopeAllows(masked.observe, this.harnessView.node, `${this.harnessView.session}@${this.harnessView.node}`))) {
+      this.harnessView = null;
+    }
     if (!caps.includes("commands")) this.clearRequestControls();
+  }
+
+  private reissueInterruptedOlderReads(canReuseScope: boolean): void {
+    const pendingHistory = this.pendingHistoryRecovery;
+    this.pendingHistoryRecovery = null;
+    if (!this.viewer && !this.store.historyLoading) {
+      if (pendingHistory && canReuseScope) {
+        if (pendingHistory.jump) {
+          this.requestHistoryPage(undefined, true);
+        } else if (pendingHistory.before && pendingHistory.before === this.store.historyCursor) {
+          this.requestHistoryPage(pendingHistory.before, false);
+        } else if (!this.store.historyLoaded) {
+          this.requestHistoryPage();
+        }
+      } else if (!this.store.historyLoaded) {
+        this.requestHistoryPage();
+      }
+    }
+    if (canReuseScope && this.harnessView?.retryPending) {
+      const view = this.harnessView;
+      const target = this.harnessTarget();
+      if (target && target.key === view.key && target.node === view.node && target.session === view.session &&
+          (view.retryCursor === undefined || view.retryCursor === view.page?.next_cursor)) {
+        this.loadHarnessPage(view.retryCursor);
+      } else {
+        view.retryPending = false;
+        view.retryCursor = undefined;
+      }
+    }
   }
 
   private clearRequestControls(): void {
@@ -1823,6 +1887,8 @@ class MissionControlClient {
           this.continuityPending = false;
           this.pendingLegacyText.clear();
           this.pendingTranscripts.clear();
+          this.pendingHistoryRecovery = null;
+          this.harnessView = null;
           this.textBatch = null;
           this.textReads.clear();
           this.clearSends();
@@ -1834,7 +1900,8 @@ class MissionControlClient {
           if (fleet?.synced) {
             this.continuityPending = false;
             this.textHalted = false;
-            if (msg.read_scope && msg.read_scope.epoch === fleet.streamEpoch) {
+            const sameScope = Boolean(msg.read_scope && msg.read_scope.epoch === fleet.streamEpoch);
+            if (sameScope && msg.read_scope) {
               if (this.confirmedReadScope) {
                 this.pruneForReadmission(msg.read_scope, this.store.capabilities, this.confirmedReadScope);
               }
@@ -1852,9 +1919,7 @@ class MissionControlClient {
             this.readmit4403Active = false;
             this.reconcileSends();
             this.reconcileRequestControls();
-            if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) {
-              this.requestHistoryPage();
-            }
+            this.reissueInterruptedOlderReads(sameScope);
           }
         }
         if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") {
@@ -1865,6 +1930,7 @@ class MissionControlClient {
             this.readmit4403Active = false;
             this.reconcileSends();
             this.reconcileRequestControls();
+            this.reissueInterruptedOlderReads(true);
           }
         }
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
@@ -1908,6 +1974,12 @@ class MissionControlClient {
       if (this.ws !== ws) return;
       this.ws = null;
       this.store.wsOpen = false;
+      if (this.store.historyRequest) {
+        this.pendingHistoryRecovery = {
+          before: this.store.historyRequest.before,
+          jump: this.store.historyRequest.jump,
+        };
+      }
       this.store.cancelHistory();
       this.stopSendPolls();
       this.pendingSends.clear();
@@ -1917,7 +1989,7 @@ class MissionControlClient {
         }
       }
       this.pane = null;
-      this.harnessView = null;
+      this.suspendHarnessView();
       this.paneNodes.clear();
       this.paneInFlight = null;
       for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);

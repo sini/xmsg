@@ -167,6 +167,12 @@ class Fixture:
         self.held = []
         self.text_errors = {}
         self.rate_limit_once = set()
+        self.hold_history = False
+        self.held_history = []
+        self.history_before = None
+        self.harness_transcript = False
+        self.hold_harness = False
+        self.held_harness = []
         # Attention items served after the fixture's own, e.g. a request held by an unavailable agent.
         self.extra_attention = []
 
@@ -276,6 +282,7 @@ class Fixture:
                 + (["transcript", "message_body"] if self.body_caps else [])
                 + (["text_batch"] if self.batch_caps else [])
                 + (["read_continuity"] if self.read_scope is not None else [])
+                + (["harness_transcript", "harness_transcript_tail"] if self.harness_transcript else [])
                 + (["send"] if self.send_mode else []),
                 "connection": "c_1", "actor": {
                     "principal": self.principal, "display": "owner", "class": "browser",
@@ -285,9 +292,52 @@ class Fixture:
                 "limits": {"max_client_message_bytes": 16384, "max_server_message_bytes": 262144,
                            "max_json_depth": 16, "subscriptions_per_connection": 16, "tick_interval_ms": self.tick_interval_ms}}))
         elif t == "history":
+            with self.cond:
+                if self.hold_history:
+                    self.held_history.append((conn, msg))
+                    self.cond.notify_all()
+                    return
+            before_cursor = self.history_before if msg.get("before") is None else None
+            items = HISTORY + self.extra_history if msg.get("before") is None else [
+                (WS1, event(1, NOW - 1200, "message_recorded", ORCH, REVIEW, "m-older-hist", "not_recorded", thread_id="t-old", outcome="delivered")),
+            ]
             ws_send_text(conn, json.dumps({
-                "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000, "truncated": False,
-                "items": [{"kind": "exchange", "node": n, "event": e} for n, e in HISTORY + self.extra_history]}))
+                "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000,
+                "truncated": before_cursor is not None,
+                **({"before": before_cursor} if before_cursor is not None else {}),
+                "items": [{"kind": "exchange", "node": n, "event": e} for n, e in items]}))
+        elif t == "harness_transcript":
+            with self.cond:
+                if self.hold_harness:
+                    self.held_harness.append((conn, msg))
+                    self.cond.notify_all()
+                    return
+            empty = {
+                "ignored_records": 0, "oversized_records": 0, "malformed_records": 0,
+                "incomplete_tail": False, "earlier_window_omitted": True,
+            }
+            if msg.get("cursor") is None:
+                page = {
+                    **empty,
+                    "newest_first": True,
+                    "next_cursor": "a" * 32,
+                    "events": [
+                        {"kind": "message", "role": "user", "content": {"text": f"Turn {i}", "truncated": False}}
+                        for i in range(20)
+                    ],
+                }
+            else:
+                page = {
+                    **empty,
+                    "newest_first": True,
+                    "events": [
+                        {"kind": "message", "role": "user", "content": {"text": "Older archive turn", "truncated": False}},
+                    ],
+                }
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "harness_transcript", "re": msg["id"],
+                "node": msg["node"], "session": msg["session"], "page": page,
+            }))
         elif t == "text_batch":
             self.answer_batch(conn, msg)
         elif t in ("message_body", "transcript"):
@@ -2296,6 +2346,100 @@ def cell_unavailable_host(browser, origin, fx):
         context.close()
 
 
+def cell_older_page_reconnect_reissue(browser, origin, fx):
+    """In-flight older history or archive transcript page is reissued after same-scope reconnect."""
+    full_scope = {
+        "epoch": "e1",
+        "sources": [{"node": WS1, "via_hub": None, "origin": WS1}],
+        "observe": [{"kind": "node", "node": WS1}],
+        "body": [{"kind": "node", "node": WS1}],
+        "reply": [{"kind": "node", "node": WS1}],
+        "witnesses": [
+            {"endpoint": ORCH, "state_epoch": "e1", "incarnation": 1},
+            {"endpoint": REVIEW, "state_epoch": "e1", "incarnation": 1},
+        ],
+    }
+    fx.read_scope = full_scope
+    fx.continuity_scope = full_scope
+    fx.history_before = "cur-older-1"
+    fx.harness_transcript = True
+    context = None
+    try:
+        context, page = open_page(browser, origin, fx)
+        # 1. Hold an older xmsg history page across a 4401 same-scope reconnect.
+        page.locator("button[data-mc-view='channel']").click()
+        load_older = page.get_by_role("button", name="Load older")
+        expect(load_older).to_be_visible(timeout=5000)
+
+        fx.hold_history = True
+        fx.held_history = []
+        load_older.click()
+        wait_for(lambda: len(fx.held_history) == 1, ms=5000, what="held older history request")
+        assert fx.held_history[0][1].get("before") == "cur-older-1", fx.held_history
+
+        before_reconnect = len(fx.frames)
+        conns = len(fx.conns)
+        fx.hold_history = False
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="reconnect after held history")
+        wait_for(
+            lambda: any(
+                m.get("type") == "history" and m.get("before") == "cur-older-1"
+                for m in fx.frames[before_reconnect:]
+            ),
+            ms=5000,
+            what="reissued older history page with exact cursor",
+        )
+        expect(page.locator("[data-channel-message='m-older-hist']")).to_be_visible(timeout=5000)
+
+        # 2. Hold an older archive transcript page across a 4401 same-scope reconnect.
+        page.locator("button[data-mc-view='roster']").click()
+        tree = page.get_by_role("tree", name="Fleet")
+        node_row = tree.locator(f"[aria-level='2'][aria-label^='{WS1},']")
+        node_row.focus()
+        page.keyboard.press("ArrowRight")
+        node_row.locator("[aria-level='3'][aria-label*='docs-review-c1']").click()
+        section = page.locator("[data-harness-transcript]")
+        section.get_by_role("button", name="Open transcript").click()
+        body = section.locator(".mc-transcript-box")
+        expect(body.locator("[data-harness-row]")).to_have_count(20, timeout=5000)
+
+        fx.hold_harness = True
+        fx.held_harness = []
+        body.evaluate("el => { el.scrollTop = 12; el.dispatchEvent(new Event('scroll')); }")
+        wait_for(lambda: len(fx.held_harness) == 1, ms=5000, what="held older harness_transcript")
+        assert fx.held_harness[0][1].get("cursor") == "a" * 32, fx.held_harness
+
+        before_harness_reconn = len(fx.frames)
+        conns = len(fx.conns)
+        fx.hold_harness = False
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="reconnect after held harness")
+        wait_for(
+            lambda: any(
+                m.get("type") == "harness_transcript"
+                and m.get("node") == WS1
+                and m.get("cursor") == "a" * 32
+                for m in fx.frames[before_harness_reconn:]
+            ),
+            ms=5000,
+            what="reissued older harness_transcript page with exact cursor",
+        )
+        expect(body.locator("[data-harness-row]")).to_have_count(21, timeout=5000)
+        expect(body).to_contain_text("Older archive turn", timeout=5000)
+    finally:
+        fx.read_scope = None
+        fx.continuity_scope = None
+        fx.history_before = None
+        fx.hold_history = False
+        fx.held_history = []
+        fx.harness_transcript = False
+        fx.hold_harness = False
+        fx.held_harness = []
+        if context is not None:
+            context.close()
+
+
 CELLS = [
     ("names render instead of UUIDs", cell_names),
     ("detail follows the selection (no mixed node)", cell_selection),
@@ -2355,6 +2499,7 @@ CELLS = [
     ("unavailable: one with a pending request stays visible", cell_unavailable_held),
     ("unavailable: active sessions first, most recent activity first", cell_unavailable_order),
     ("unavailable: the host filter narrows both groups", cell_unavailable_host),
+    ("reconnect: an in-flight older history or archive transcript page is reissued after same-scope reconnect", cell_older_page_reconnect_reissue),
 ]
 
 
@@ -2362,6 +2507,8 @@ REPO = Path(__file__).resolve().parent.parent
 
 # (mutant, cell it must fail, file relative to web/mc-roster/src, exact text, replacement)
 MUTANTS = [
+    ("reconnect-discard-older-pages", "reconnect: an in-flight older history or archive transcript page is reissued after same-scope reconnect", "main.ts",
+     "      this.suspendHarnessView();", "      this.harnessView = null;"),
     ("control-terminal-clean-close", "control recovery clean", "main.ts",
      "    this.scheduleBackoff();\n  }\n\n  private stopForReauth", "    if (code !== 1000) this.scheduleBackoff();\n  }\n\n  private stopForReauth"),
     ("control-no-liveness", "control recovery silent", "socket-retry.ts",
