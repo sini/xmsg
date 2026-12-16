@@ -220,6 +220,14 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<(String, u64, Vec<StoredA
     Ok((epoch, rev, rows))
 }
 
+pub(super) fn next_revision(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.query_row(
+        "UPDATE session_activity_meta SET revision = revision + 1 WHERE singleton = 1 RETURNING revision",
+        [],
+        |row| row.get::<_, i64>(0).map(|revision| revision as u64),
+    )
+}
+
 /// Persist a transition and bump the node-wide `revision` in one transaction.
 /// Returns `Ok(None)` if adding a new row would exceed `ACTIVITY_MAX_ENDPOINTS` (1024).
 pub fn commit_row(
@@ -242,13 +250,11 @@ pub fn commit_row(
         }
     }
 
-    let next_rev = if bump_revision { cur_rev + 1 } else { cur_rev };
-    if bump_revision {
-        tx.execute(
-            "UPDATE session_activity_meta SET revision = ?1 WHERE singleton = 1",
-            params![next_rev as i64],
-        )?;
-    }
+    let next_rev = if bump_revision {
+        next_revision(&tx)?
+    } else {
+        cur_rev
+    };
     row.revision = next_rev;
 
     let corr_json = serde_json::to_string(&row.open_correlations).unwrap_or_else(|_| "[]".into());

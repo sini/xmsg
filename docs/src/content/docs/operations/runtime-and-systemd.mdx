@@ -78,6 +78,9 @@ poll-only plugin harnesses in a strict JSON file. Pure-bus deployments omit this
   (`POST /v1/harnesses/{name}/revoke` on local `http.sock`). Revocation closes active connections
   for that harness immediately without waiting for the drain window and rejects new connections
   with `denied`.
+- **Activity:** With `--activity` enabled, a declared poll plugin can send
+  [working and idle reports](/reference/http-and-sockets/#multiplexed-plugin-protocol-opencode-hermes-and-declared-harnesses)
+  through its existing registration connection. A descriptor alone leaves activity unknown.
 - **Coordinated upgrade:** Extending `observe_export::Harness` to accept validated declared harness
   names is a breaking observation-snapshot wire change. Upgrade the daemon, CLI/MCP clients, and
   `observe-collector` together before deploying declared harnesses.

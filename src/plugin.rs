@@ -62,6 +62,7 @@ pub const SCHEMA: &str = r#"
             registered_at INTEGER NOT NULL,
             pid INTEGER NOT NULL,
             reg TEXT NOT NULL DEFAULT '',
+            activity TEXT,
             UNIQUE (conn, session)
         );
         "#;
@@ -91,6 +92,12 @@ enum Frame {
     Release {
         request_id: String,
         session: String,
+    },
+    Activity {
+        request_id: String,
+        session: String,
+        address: String,
+        state: crate::activity::ActivityState,
     },
     UpdateContext {
         request_id: String,
@@ -341,7 +348,9 @@ fn detach(conn: &Connection, address: &str, harness: &str) -> rusqlite::Result<(
     )?;
     storage::subagent_park_for_parent(conn, address, now)?;
     crate::session_context::end(conn, address, harness)?;
-    storage::mark_live(conn, address, harness, now)
+    storage::mark_live(conn, address, harness, now)?;
+    crate::observe::inventory_changed(conn);
+    Ok(())
 }
 
 /// Permanently releases `address`: clears `reclaim_hash` so it answers `gone` from now on
@@ -763,6 +772,50 @@ where
                         .ok_or_else(|| not_held(&session))?;
                     release(&c, &s.session_id, &harness).map_err(db_err)?;
                     Ok(json!({ "status": "ok" }))
+                })();
+                let _ = tx.send(answer(res, &request_id));
+            }
+            Frame::Activity {
+                request_id,
+                session,
+                address,
+                state: activity,
+            } => {
+                let res = (|| {
+                    use crate::activity::ActivityState;
+                    if pinned.is_builtin() || crate::activity::runtime_for_db(db).is_none() {
+                        return Err(AppError::Denied(
+                            "declared poll activity is unavailable".into(),
+                        ));
+                    }
+                    if !matches!(activity, ActivityState::Working | ActivityState::Idle) {
+                        return Err(AppError::BadRequest(
+                            "poll activity must be working or idle".into(),
+                        ));
+                    }
+                    let id = address
+                        .strip_suffix(node)
+                        .and_then(|prefix| prefix.strip_suffix('@'))
+                        .ok_or_else(|| not_held(&session))?;
+                    let mut conn = db.lock().map_err(db_err)?;
+                    if !peer.is_alive(&state.agy_config.proc_root, &starttime)
+                        || !matches!(
+                            harnesses_reg.connection_state(&pinned, std::time::Instant::now()),
+                            crate::harnesses::ConnectionState::Active
+                        )
+                        || !crate::activity::record_poll_activity(
+                            &mut conn,
+                            &conn_id,
+                            &session,
+                            id,
+                            activity,
+                            now_epoch_secs(),
+                        )
+                        .map_err(db_err)?
+                    {
+                        return Err(not_held(&session));
+                    }
+                    Ok(json!({"status":"ok"}))
                 })();
                 let _ = tx.send(answer(res, &request_id));
             }
