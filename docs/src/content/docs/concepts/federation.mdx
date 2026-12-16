@@ -11,6 +11,17 @@ and Kubernetes pods. The nodes use mutual TLS ([mTLS](/glossary/#mtls)) on the `
 protocol. Each node lists the nodes it trusts, its [peers](/glossary/#peer), in a
 [peers file](/glossary/#peers-file).
 
+## Recovering a direct send
+
+<Status id="xmsg.direct-mail-receipt" />
+
+Retry the original intent after losing a response. The receiving node owns
+[acceptance and delivery state](/reference/http-and-sockets/#direct-federation-receipts).
+Once it commits the message, retrying retrieves that receipt. The destination
+continues any queue recovery. Choose a new ID only to send another message.
+The staged gRPC adapter exercises this same contract in tests. No production
+listener or relay configuration changes.
+
 ## Self-authenticating node names
 
 xmsg makes a node's name from its cryptographic identity or its OS identity. You cannot set the

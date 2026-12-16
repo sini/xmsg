@@ -614,6 +614,15 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-23',
 		note: 'The grant store and one-grant authorization exist; nothing creates a grant until the pairing ceremony lands.',
 	},
+	'xmsg.direct-mail-receipt': {
+		id: 'xmsg.direct-mail-receipt',
+		title: 'Direct federation acceptance and replay',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/storage.rs', anchor: 'CREATE TABLE IF NOT EXISTS mail_acceptance' },
+			{ path: 'src/fed/mail.rs', anchor: 'pub fn replay(' },
+		],
+	},
 	'xmsg.peer-mailbox': {
 		id: 'xmsg.peer-mailbox',
 		title: 'Bounded per-leaf stored peer_mailbox',
