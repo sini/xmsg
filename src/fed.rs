@@ -4895,20 +4895,24 @@ async fn fed_send_message(
         (marked, commit)
     };
 
-    if let Some(id) = &commit {
+    let claimed = if let Some(id) = &commit {
         #[cfg(feature = "test-hooks")]
         if let Some(hook) = MAIL_CUSTODY_CHECKPOINT.get() {
             hook(false);
         }
-        if !custody::claim(&fed_state, &envelope.id, id, "delivery_unknown")? {
+        let Some(claimed) = custody::claim(&fed_state, &envelope.id, id, "delivery_unknown")?
+        else {
             let db = fed_state.db.lock().map_err(mail::internal)?;
             return intent
                 .as_ref()
                 .ok_or(AppError::AcceptanceGap)?
                 .replay(&db, peer_cfg.targets.as_deref())?
                 .ok_or(AppError::AcceptanceGap);
-        }
-    }
+        };
+        Some(claimed)
+    } else {
+        None
+    };
     // 8. Deliver to local target session
     let deliver_res = crate::surface::deliver_federated_until(
         &fed_state.local(),
@@ -4963,6 +4967,21 @@ async fn fed_send_message(
                     bytes: body_len,
                     message_id: envelope.id,
                     outcome: Some(outcome_str.to_string()),
+                },
+            })
+        }
+        Err(AppError::InboxConnectUnavailable(_)) if claimed.is_some() => {
+            if let Some(claimed) = claimed {
+                claimed.restore_after_connect_failure(&fed_state)?;
+            }
+            Ok(mail::Submission {
+                commit,
+                delivery: DeliveryResponse {
+                    session_id: target_session_id,
+                    from_name,
+                    bytes: body_len,
+                    message_id: envelope.id,
+                    outcome: Some("accepted".into()),
                 },
             })
         }

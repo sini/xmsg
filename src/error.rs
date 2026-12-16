@@ -65,6 +65,9 @@ pub enum AppError {
     #[error("inbox unavailable: {0}")]
     InboxUnavailable(String),
 
+    #[error("inbox unavailable: {0}")]
+    InboxConnectUnavailable(String),
+
     #[error("inbox write timed out after 5s")]
     InboxTimeout,
 
@@ -138,7 +141,9 @@ impl AppError {
             AppError::PayloadTooLarge { .. } => {
                 (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
             }
-            AppError::InboxUnavailable(_) => (StatusCode::BAD_GATEWAY, "inbox_unavailable"),
+            AppError::InboxUnavailable(_) | AppError::InboxConnectUnavailable(_) => {
+                (StatusCode::BAD_GATEWAY, "inbox_unavailable")
+            }
             AppError::InboxTimeout => (StatusCode::GATEWAY_TIMEOUT, "inbox_timeout"),
             AppError::MessageCaptureDisabled => (StatusCode::FORBIDDEN, "capture_disabled"),
             AppError::Denied(_)
@@ -190,6 +195,7 @@ impl AppError {
             | AppError::ProcessAlreadyRegistered(d)
             | AppError::Conflict(d)
             | AppError::InboxUnavailable(d)
+            | AppError::InboxConnectUnavailable(d)
             | AppError::Denied(d)
             | AppError::NotRecipient(d)
             | AppError::OpDenied(d)
