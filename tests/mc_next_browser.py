@@ -3165,7 +3165,7 @@ def cell_send_codex(run):
         expect(page.locator("[data-send]")).to_be_enabled()
         type_draft(page, "Synthetic send to codex root.")
         page.locator("[data-send]").click()
-        expect(send_state(page)).to_have_attribute("data-send-state", "admitted", timeout=5000)
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
         prepared = frames_of(run.fx, "prepare")
         assert len(prepared) == 1 and prepared[0]["target"]["endpoint"] == BUILD, prepared
     finally:
