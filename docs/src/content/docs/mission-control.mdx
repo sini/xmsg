@@ -612,6 +612,11 @@ to populate **Channel** and **Graph**, with **Load older** paging and an explici
 `history before <time> is not retained` boundary when the store's retention
 floor is reached. Viewers do not receive history backfill.
 
+The [history continuity contract](https://github.com/sini/xmsg/blob/main/proto/README.md)
+is a separate development fixture. Run `nix build -L --no-link -f proto/default.nix check`
+from a checkout to see an independent reader resume after a dropped connection.
+The running collector still uses the WebSocket history protocol described above.
+
 ### Planned live Codex and Claude transcripts
 
 Open a session in the Mission Control preview to watch a
