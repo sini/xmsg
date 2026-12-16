@@ -577,25 +577,30 @@ async fn r4_remote_live_view_requires_owner_and_ends_on_withdrawal() {
         exchange(&mut ws, 2, subscription).await["type"],
         "subscribed"
     );
-    let mut rows = 0;
-    let gap = tokio::time::timeout(LIMIT, async {
+    let first = next_r4_update(&mut ws, "first live view page did not arrive").await;
+    assert_eq!(first["type"], "live_rows", "{first}");
+    assert_eq!(first["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(first["rows"][0]["text"], FIXTURE_ROW);
+
+    let gap = next_r4_update(&mut ws, "withdrawn live view did not end").await;
+    assert_eq!(gap["type"], "gap", "{gap}");
+    assert_eq!(gap["reason"], "scope_changed");
+    assert!(!gap.to_string().contains(FIXTURE_ROW));
+}
+
+async fn next_r4_update(ws: &mut BrowserSocket, stage: &str) -> Value {
+    tokio::time::timeout(LIMIT, async {
         loop {
-            if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+            if let Message::Text(text) = ws.next().await.expect(stage).expect(stage) {
                 let value: Value = serde_json::from_str(&text).unwrap();
-                if value["type"] == "live_rows" && value["sub"] == "r4" {
-                    assert_eq!(value["rows"][0]["text"], FIXTURE_ROW);
-                    rows += 1;
-                } else if value["type"] == "gap" && value["sub"] == "r4" {
-                    assert!(!text.contains(FIXTURE_ROW));
-                    break value;
+                if value["sub"] == "r4" {
+                    return value;
                 }
             }
         }
     })
     .await
-    .expect("withdrawn live view did not end");
-    assert_eq!(gap["reason"], "scope_changed");
-    assert_eq!(rows, 1);
+    .expect(stage)
 }
 
 struct GateR4 {
