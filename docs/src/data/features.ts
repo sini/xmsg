@@ -614,6 +614,16 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-23',
 		note: 'The grant store and one-grant authorization exist; nothing creates a grant until the pairing ceremony lands.',
 	},
+	'mission-control.contract-backend': {
+		id: 'mission-control.contract-backend',
+		title: 'Opt-in Next History, Directory and destination receipts',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/mission_control/grpc_read/edge.rs', anchor: 'History::watch(' },
+			{ path: 'src/mission_control/command/destination.rs', anchor: 'async fn refresh_destination(' },
+			{ path: 'src/mission_control/websocket.rs', anchor: 'writer.destination_receipts =' },
+		],
+	},
 	'fleet-observer.grpc-reads': {
 		id: 'fleet-observer.grpc-reads',
 		title: 'Opt-in collector History and Directory reads',

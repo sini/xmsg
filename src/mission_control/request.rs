@@ -100,6 +100,8 @@ pub(super) enum Request {
         id: u32,
         scope: Scope,
         before: Option<String>,
+        #[cfg(feature = "mc-contracts")]
+        resume: Option<String>,
         limit: Option<u32>,
     },
     HarnessTranscript {
