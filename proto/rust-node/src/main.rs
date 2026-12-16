@@ -211,6 +211,7 @@ impl Node {
             last = row.event.sequence;
             let id = serde_json::to_vec(&(&source.source_id, &epoch, last)).map_err(internal)?;
             frames.push(Item::Event(Event {
+                source_sequence: None,
                 event_id: Sha256::digest(id).to_vec(),
                 body: serde_json::to_vec(&row.event).map_err(internal)?,
                 after: token(last)?,
@@ -227,6 +228,9 @@ impl Node {
 type Frames = Pin<Box<dyn Stream<Item = Result<Frame, Status>> + Send>>;
 #[tonic::async_trait]
 impl History for Node {
+    async fn latest(&self, _: Request<LatestRequest>) -> Result<Response<Window>, Status> {
+        Err(Status::unimplemented("Latest requires the collector"))
+    }
     type PageStream = Frames;
     type WatchStream = Frames;
     async fn describe(&self, req: Request<Source>) -> Result<Response<Capabilities>, Status> {

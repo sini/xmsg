@@ -21,6 +21,10 @@ pub struct SubmitRequest {
     pub service_only: bool,
     #[prost(int64, optional, tag = "12")]
     pub expires_at: ::core::option::Option<i64>,
+    #[prost(message, optional, tag = "13")]
+    pub owner: ::core::option::Option<OwnerAttestation>,
+    #[prost(message, optional, tag = "14")]
+    pub exact_target: ::core::option::Option<ExactTarget>,
     #[prost(oneof = "submit_request::Principal", tags = "6, 7, 8")]
     pub principal: ::core::option::Option<submit_request::Principal>,
 }
@@ -33,6 +37,66 @@ pub mod submit_request {
         #[prost(string, tag = "7")]
         Service(::prost::alloc::string::String),
         #[prost(string, tag = "8")]
+        Anonymous(::prost::alloc::string::String),
+    }
+}
+/// The authenticated MC workload attests this pair. Display names never grant access.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OidcActor {
+    #[prost(string, tag = "1")]
+    pub issuer: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub subject: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "3")]
+    pub display_name: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ExactTarget {
+    #[prost(string, tag = "1")]
+    pub node: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub endpoint: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub state_epoch: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "4")]
+    pub incarnation: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OwnerAttestation {
+    #[prost(message, optional, tag = "1")]
+    pub actor: ::core::option::Option<OidcActor>,
+    #[prost(string, tag = "2")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub body_sha256: ::prost::alloc::vec::Vec<u8>,
+    #[prost(int64, tag = "4")]
+    pub issued_at: i64,
+    #[prost(int64, tag = "5")]
+    pub expires_at: i64,
+}
+/// Read-only. The caller must still have authority for this identity and target.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LookupRequest {
+    #[prost(string, tag = "1")]
+    pub asserted_origin: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub intent_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "6")]
+    pub actor: ::core::option::Option<OidcActor>,
+    #[prost(message, optional, tag = "7")]
+    pub exact_target: ::core::option::Option<ExactTarget>,
+    #[prost(oneof = "lookup_request::Principal", tags = "3, 4, 5")]
+    pub principal: ::core::option::Option<lookup_request::Principal>,
+}
+/// Nested message and enum types in `LookupRequest`.
+pub mod lookup_request {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Principal {
+        #[prost(string, tag = "3")]
+        InstanceId(::prost::alloc::string::String),
+        #[prost(string, tag = "4")]
+        Service(::prost::alloc::string::String),
+        #[prost(string, tag = "5")]
         Anonymous(::prost::alloc::string::String),
     }
 }
@@ -49,6 +113,12 @@ pub struct CommitReceipt {
     pub acceptance: i32,
     #[prost(enumeration = "Delivery", tag = "5")]
     pub delivery: i32,
+    #[prost(message, optional, tag = "6")]
+    pub actor: ::core::option::Option<OidcActor>,
+    #[prost(message, optional, tag = "7")]
+    pub exact_target: ::core::option::Option<ExactTarget>,
+    #[prost(string, optional, tag = "8")]
+    pub workload: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -57,6 +127,7 @@ pub enum Acceptance {
     Committed = 1,
     Gap = 2,
     Unknown = 3,
+    Refused = 4,
 }
 impl Acceptance {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -69,6 +140,7 @@ impl Acceptance {
             Self::Committed => "ACCEPTANCE_COMMITTED",
             Self::Gap => "ACCEPTANCE_GAP",
             Self::Unknown => "ACCEPTANCE_UNKNOWN",
+            Self::Refused => "ACCEPTANCE_REFUSED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -78,6 +150,7 @@ impl Acceptance {
             "ACCEPTANCE_COMMITTED" => Some(Self::Committed),
             "ACCEPTANCE_GAP" => Some(Self::Gap),
             "ACCEPTANCE_UNKNOWN" => Some(Self::Unknown),
+            "ACCEPTANCE_REFUSED" => Some(Self::Refused),
             _ => None,
         }
     }

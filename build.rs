@@ -1,4 +1,18 @@
 fn main() {
+    #[cfg(feature = "read-grpc")]
+    {
+        let schemas = [
+            "proto/xmsg/history/v1/history.proto",
+            "proto/xmsg/directory/v1/directory.proto",
+        ];
+        for schema in schemas {
+            println!("cargo:rerun-if-changed={schema}");
+        }
+        tonic_prost_build::configure()
+            .build_client(false)
+            .compile_protos(&schemas, &["proto"])
+            .expect("generate staged collector services");
+    }
     #[cfg(feature = "mail-grpc")]
     {
         let schema = "proto/xmsg/messaging/v1/messaging.proto";

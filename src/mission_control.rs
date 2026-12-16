@@ -32,6 +32,8 @@ mod community_tests;
 mod cursor;
 mod device;
 pub(crate) mod executor_wire;
+#[cfg(feature = "read-grpc")]
+pub(crate) mod grpc_read;
 mod harness_transcript;
 #[allow(
     dead_code,
@@ -623,7 +625,30 @@ pub(crate) struct Issuer {
     devices: device::Devices,
     refreshing: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     requests: Arc<tokio::sync::Semaphore>,
+    authority_slots: Arc<tokio::sync::Semaphore>,
     community: community_provider::Community,
+}
+
+struct AuthorityIo {
+    slot: Arc<tokio::sync::OwnedSemaphorePermit>,
+    authority: Arc<Authority>,
+}
+
+impl AuthorityIo {
+    async fn run<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&Arc<Authority>) -> Result<T, AuthorityError> + Send + 'static,
+    ) -> Result<T, AuthorityError> {
+        let slot = self.slot.clone();
+        let authority = self.authority.clone();
+        tokio::task::spawn_blocking(move || {
+            // Keep the slot until SQLite returns, even if the handshake times out.
+            let _slot = slot;
+            call(&authority)
+        })
+        .await
+        .map_err(|_| AuthorityError::Storage)?
+    }
 }
 
 pub(crate) struct Prepared {
@@ -937,8 +962,12 @@ impl Issuer {
             prepared.config.pending_handshakes_global,
         ));
         let community = community_provider::Community::new(&prepared.config, prepared.community);
+        let authority_slots = Arc::new(tokio::sync::Semaphore::new(
+            prepared.config.pending_handshakes_global,
+        ));
         Arc::new(Self {
             requests,
+            authority_slots,
             community,
             devices: device::Devices::default(),
             config: prepared.config,
@@ -1187,6 +1216,18 @@ impl Issuer {
         response
     }
 
+    fn authority_io(&self) -> Result<AuthorityIo, AuthorityError> {
+        let slot = self
+            .authority_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| AuthorityError::Busy)?;
+        Ok(AuthorityIo {
+            slot: Arc::new(slot),
+            authority: self.authority.clone(),
+        })
+    }
+
     async fn revalidate(&self, owner: &str, now: i64) -> Result<(), ()> {
         let Some(key) = &self.key else {
             return Ok(());
@@ -1202,14 +1243,21 @@ impl Issuer {
                 lock
             }
         };
-        let _guard = flight.lock().await;
-        let Some(refresh) = self.authority.refresh(owner).map_err(|_| ())? else {
+        let guard = flight.lock_owned().await;
+        let io = self.authority_io().map_err(|_| ())?;
+        let lookup_owner = owner.to_owned();
+        let Some(refresh) = io
+            .run(move |authority| authority.refresh(&lookup_owner))
+            .await
+            .map_err(|_| ())?
+        else {
             return Ok(());
         };
         if now.saturating_sub(refresh.checked_at) < self.config.upstream_revalidate_secs as i64 {
             return Ok(());
         }
         let token = decrypt(key, &refresh.encrypted).map_err(|_| ())?;
+        let owner = owner.to_owned();
         match self.provider.refresh(&token).await {
             Ok(rotated) => {
                 let encrypted = rotated
@@ -1217,14 +1265,20 @@ impl Issuer {
                     .map(|token| encrypt(key, token))
                     .transpose()
                     .map_err(|_| ())?;
-                self.authority
-                    .record_refresh(owner, &refresh, encrypted.as_deref())
-                    .map_err(|_| ())
+                io.run(move |authority| {
+                    let _guard = guard;
+                    authority.record_refresh(&owner, &refresh, encrypted.as_deref())
+                })
+                .await
+                .map_err(|_| ())
             }
             Err(web::RefreshError::InvalidGrant) => {
-                self.authority
-                    .invalidate_owner_refresh(owner, &refresh)
-                    .map_err(|_| ())?;
+                io.run(move |authority| {
+                    let _guard = guard;
+                    authority.invalidate_owner_refresh(&owner, &refresh)
+                })
+                .await
+                .map_err(|_| ())?;
                 Err(())
             }
             Err(web::RefreshError::Unavailable) => Ok(()),
