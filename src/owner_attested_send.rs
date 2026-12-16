@@ -126,7 +126,7 @@ pub(crate) struct Author {
     pub incarnation: u64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Mark {
     version: u8,
