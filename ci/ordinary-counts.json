@@ -217,6 +217,7 @@
       {"tests": 1, "desc": "idle managed Codex registration recovery test"},
       {"tests": 2, "desc": "Mission Control live transcript error negotiation and source classification tests"},
       {"tests": 1, "desc": "selected session history filters before the collector page limit"},
+      {"tests": 2, "desc": "Mission Control Codex/agy/Claude send admission and unsupported harness refusal tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

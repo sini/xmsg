@@ -388,9 +388,7 @@ def cell_composer_owner_claude(browser, origin, fx):
         assert sent[0]["target"]["incarnation"] == 2, sent[0]
         for node, eid in ((WS1, REVIEW), (LAP, NOLABEL)):
             agent(page, node, eid).click()
-            expect(page.locator(".mc-ws-pane form[data-composer='send'], .mc-ws-pane textarea")).to_have_count(0)
-            expect(page.locator(".mc-ws-pane [data-composer]")).to_have_text(
-                "Read-only: sending from Mission Control is not available yet.")
+            expect(page.locator(".mc-ws-pane form[data-composer='send']")).to_have_count(1)
         assert not page.errors, page.errors
     finally:
         fx.send_mode = None

@@ -422,6 +422,11 @@ use xmsg::observe_export::{
 const X: &str = "5a1e0c2d-0000-4000-8000-0000000000a1";
 const Y: &str = "5a1e0c2d-0000-4000-8000-0000000000b2";
 const PI: &str = "5a1e0c2d-0000-4000-8000-0000000000c3";
+const AGY: &str = "5a1e0c2d-0000-4000-8000-0000000000d4";
+const OPENCODE: &str = "5a1e0c2d-0000-4000-8000-0000000000e5";
+const HERMES: &str = "5a1e0c2d-0000-4000-8000-0000000000f6";
+const UNKNOWN_HARNESS: &str = "5a1e0c2d-0000-4000-8000-0000000000a7";
+const SEEN_CODEX: &str = "5a1e0c2d-0000-4000-8000-0000000000b8";
 const EPOCH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
 const INCARNATION: u64 = 5;
 const REQUEST_B: &str = "7a1e2d3c4b5a69788796a5b4c3d2e1f0";
@@ -434,7 +439,9 @@ fn http_child_entry() {
 
 struct Daemon {
     sessions: PathBuf,
+    codex_home: PathBuf,
     http_sock: PathBuf,
+    agent_sock: PathBuf,
     db: PathBuf,
     child: Child,
 }
@@ -453,11 +460,13 @@ impl Daemon {
         use std::os::unix::fs::PermissionsExt;
         let run = dir.join("run");
         let sessions = dir.join("sessions");
-        for d in [dir, run.as_path(), sessions.as_path()] {
+        let codex_home = dir.join("codex");
+        for d in [dir, run.as_path(), sessions.as_path(), codex_home.as_path()] {
             fs::create_dir_all(d).unwrap();
             fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let http_sock = run.join("http.sock");
+        let agent_sock = run.join("agent.sock");
         let fed: Vec<std::ffi::OsString> = fed.map_or_else(Vec::new, |(port, peers)| {
             vec![
                 "--fed-listen".into(),
@@ -466,10 +475,22 @@ impl Daemon {
                 peers.into(),
             ]
         });
+        let python_exe = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, sys; print(os.path.realpath(sys.executable))",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .unwrap_or_else(|| PathBuf::from("python3"));
         let mut child = spawn::command(BIN)
             .scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run)
             .env("HOME", dir)
+            .env("CODEX_HOME", &codex_home)
+            .env_remove("XMSG_CODEX_HOME")
             .arg("serve")
             .arg("--db-path")
             .arg(dir.join("xmsg.db"))
@@ -478,13 +499,17 @@ impl Daemon {
             .arg("--http-sock")
             .arg(&http_sock)
             .arg("--agent-sock")
-            .arg(run.join("agent.sock"))
+            .arg(&agent_sock)
             .arg("--register-sock")
             .arg(run.join("register.sock"))
             .arg("--fed-cert")
             .arg(cert)
             .arg("--fed-key")
             .arg(key)
+            .arg("--codex-exe")
+            .arg(&python_exe)
+            .arg("--codex-home")
+            .arg(&codex_home)
             .args(fed)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -494,7 +519,9 @@ impl Daemon {
             if std::os::unix::net::UnixStream::connect(&http_sock).is_ok() {
                 return Self {
                     sessions,
+                    codex_home,
                     http_sock,
+                    agent_sock,
                     db: dir.join("xmsg.db"),
                     child,
                 };
@@ -542,6 +569,67 @@ impl Daemon {
             session.to_string(),
         )
         .unwrap();
+    }
+
+    /// A real Codex root: a `bash` owner process holds the thread writer lock, writes the root
+    /// rollout, and registers via `xmsg register codex --hook --event SessionStart`. Returns the
+    /// live owner process (wrapped in `Child` — caller keeps it alive for the test).
+    fn codex_root(&self, root_id: &str) -> Child {
+        let lock_dir = self.codex_home.join("thread-writer-locks");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let lock_path = lock_dir.join(format!("{root_id}.lock"));
+
+        let rollout_dir = self.codex_home.join("sessions/2026/11/04");
+        fs::create_dir_all(&rollout_dir).unwrap();
+        let rollout_path = rollout_dir.join(format!("rollout-2026-11-04T12-00-00-{root_id}.jsonl"));
+        let line = json!({
+            "timestamp": "2026-11-04T12:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": root_id,
+                "session_id": root_id,
+                "cwd": "/w",
+            }
+        });
+        fs::write(&rollout_path, format!("{line}\n")).unwrap();
+
+        let ready_file = self.codex_home.join(format!("{root_id}.ready"));
+        let payload = json!({"session_id": root_id, "source": "startup", "cwd": "/w"}).to_string();
+        let mut child = spawn::command("python3")
+            .scrub_agy_env()
+            .env("CODEX_HOME", &self.codex_home)
+            .env_remove("XMSG_CODEX_HOME")
+            .env("XMSG_AGENT_SOCK", &self.agent_sock)
+            .env(
+                "XMSG_REGISTER_SOCK",
+                self.agent_sock.with_file_name("register.sock"),
+            )
+            .arg("-c")
+            .arg(
+                "import fcntl, os, subprocess, sys, time\n\
+fd = open(sys.argv[1], 'a+')\n\
+fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n\
+subprocess.run([sys.argv[3], 'register', 'codex', '--hook', '--event', 'SessionStart'], input=sys.argv[2].encode(), check=True)\n\
+open(sys.argv[4], 'w').close()\n\
+time.sleep(60)\n",
+            )
+            .arg(&lock_path)
+            .arg(&payload)
+            .arg(BIN)
+            .arg(&ready_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if ready_file.exists() {
+                return child;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("codex_root {root_id} never finished SessionStart hook");
     }
 
     async fn recipients(&self) -> Vec<String> {
@@ -735,6 +823,15 @@ impl Export {
                 descriptor(node, X, Harness::Claude),
                 descriptor(node, Y, Harness::Codex),
                 descriptor(node, PI, Harness::Pi),
+                descriptor(node, AGY, Harness::Agy),
+                descriptor(node, OPENCODE, Harness::Opencode),
+                descriptor(node, HERMES, Harness::Hermes),
+                descriptor(node, UNKNOWN_HARNESS, Harness::Unknown),
+                {
+                    let mut seen = descriptor(node, SEEN_CODEX, Harness::Codex);
+                    seen.state = RegistrationState::Seen;
+                    seen
+                },
                 descriptor(node, &format!("{X}~2"), Harness::Claude),
             ],
             truncated: false,
@@ -1681,12 +1778,12 @@ async fn s4b_non_matches_are_not_found() {
         ),
         ("other session", selector),
         (
-            "excluded harness (pi, verified activity)",
-            send.target(PI, INCARNATION),
+            "excluded harness (unknown)",
+            send.target(UNKNOWN_HARNESS, INCARNATION),
         ),
         (
-            "Codex thread (excluded in this slice)",
-            send.target(Y, INCARNATION),
+            "unregistered codex (seen)",
+            send.target(SEEN_CODEX, INCARNATION),
         ),
         ("fork address", send.target(&format!("{X}~2"), INCARNATION)),
         ("case-only difference", upper),
@@ -1705,6 +1802,87 @@ async fn s4b_non_matches_are_not_found() {
         assert!(refused.get("intent").is_none(), "S4b {arm}");
     }
     assert_eq!(send.counted.count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_agy_and_claude_owner_send_and_replacement_refused() {
+    let send = Send::start().await;
+    let node = send.export.node.clone();
+    let mut codex_owner = send.daemon.codex_root(Y);
+    send.daemon.wait_recipient(&format!("{Y}@{node}")).await;
+
+    // Live owner send to exact registered Codex root Y succeeds and delivers to the Codex root.
+    let (status, prepared) = send
+        .prepare(&send.handle, REQUEST_ID, &send.target(Y, INCARNATION))
+        .await;
+    assert_eq!(status, StatusCode::OK, "codex prepare: {prepared}");
+    assert_eq!(prepared["type"], "prepared", "{prepared}");
+    let (cstatus, committed) = send.commit(&send.handle, &prepared).await;
+    assert_eq!(cstatus, StatusCode::OK, "codex commit: {committed}");
+    let receipt = send.settled(&send.handle, REQUEST_ID).await;
+    assert_eq!(receipt["outcome"], "admitted", "{receipt}");
+    assert_eq!(send.counted.count.load(Ordering::SeqCst), 1);
+    let (_, message) = send
+        .daemon
+        .http(
+            "GET",
+            &format!(
+                "/v1/messages/{}",
+                receipt["message"]["id"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(message["sessionId"], Y, "codex message: {message}");
+
+    // Claude and Agy also prepare cleanly within the per-session rate limit.
+    for (idx, id) in [X, AGY].into_iter().enumerate() {
+        let req_id = format!("1000000000000000000000000000000{idx}");
+        let (st, prep) = send
+            .prepare(&send.handle, &req_id, &send.target(id, INCARNATION))
+            .await;
+        assert_eq!(st, StatusCode::OK, "harness {id}: {prep}");
+        assert_eq!(prep["type"], "prepared", "harness {id}: {prep}");
+    }
+
+    // Replacement between selection (prepare) and admission (commit) is fenced with target_changed
+    // and never misdelivers to the replaced incarnation.
+    let (_, stale_prep) = send
+        .prepare(&send.handle, REQUEST_B, &send.target(Y, INCARNATION))
+        .await;
+    assert_eq!(stale_prep["type"], "prepared", "{stale_prep}");
+    let mut moved = activity(INCARNATION + 1);
+    moved.revision = 2;
+    send.export.activity_changed(Y, moved);
+    send.export.polled(2).await;
+    let (_, _) = send.commit(&send.handle, &stale_prep).await;
+    let replaced_receipt = send.settled(&send.handle, REQUEST_B).await;
+    assert_eq!(replaced_receipt["outcome"], "refused", "{replaced_receipt}");
+    assert_eq!(
+        replaced_receipt["code"], "target_changed",
+        "{replaced_receipt}"
+    );
+    assert_eq!(
+        send.counted.count.load(Ordering::SeqCst),
+        1,
+        "replaced target must not post"
+    );
+    let _ = codex_owner.kill();
+    let _ = codex_owner.wait();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_harnesses_are_refused() {
+    let send = Send::start().await;
+    for (idx, id) in [PI, OPENCODE, HERMES].into_iter().enumerate() {
+        let req_id = format!("2000000000000000000000000000000{idx}");
+        let (st, refused) = send
+            .prepare(&send.handle, &req_id, &send.target(id, INCARNATION))
+            .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "harness {id}: {refused}");
+        assert_eq!(refused["code"], "not_found_or_denied", "{refused}");
+        assert!(refused.get("intent").is_none());
+    }
 }
 
 /// S5: (a) a repeated commit and a repeated prepare of one request make one POST and return one

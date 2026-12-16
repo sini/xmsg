@@ -284,6 +284,7 @@ class Fixture:
         self.send_lookup_denied = False
         self.send_mode = "admit"
         self.send_requests = set()
+        self.send_targets = {}
         self.transcript_events = None
 
     def caps(self):
@@ -432,6 +433,7 @@ class Fixture:
                     "at": NOW_MS + 400, "outcome": "refused", "code": "target_changed"}))
                 return
             self.send_requests.add(msg["request_id"])
+            self.send_targets[msg["request_id"]] = msg["target"]["endpoint"]
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                 "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "c" * 64, "expires_at": NOW_MS + 60000,
@@ -443,7 +445,7 @@ class Fixture:
         if mode.startswith("refuse:"):
             settled = {**receipt, "outcome": "refused", "code": mode.split(":", 1)[1]}
         else:
-            settled = {**receipt, "outcome": "admitted", "message": {"id": SENT_MID, "address": LEAD}}
+            settled = {**receipt, "outcome": "admitted", "message": {"id": SENT_MID, "address": self.send_targets.get(rid, LEAD)}}
         if mode == "hold":
             self.held.append(settled)
         else:
@@ -3149,9 +3151,25 @@ def cell_send_no_capability(run):
         expect(page.locator("[data-draft]")).to_have_value("Synthetic draft with no send grant.")
         expect(send_state(page)).to_have_count(0)
         run.fx.send_cap = True
-        _, other = run.page(conv_hash(BOX, BUILD), context=context)
+        run.fx.ended = True
+        _, other = run.page(conv_hash(WS1, OLD), context=context)
         expect(other.locator("[data-send-blocked='target']")).to_contain_text("no browser send for this session", timeout=8000)
         expect(other.locator("[data-send]")).to_be_disabled()
+    finally:
+        context.close()
+
+
+def cell_send_codex(run):
+    """The Next composer admits a verified Codex root (`BUILD`) with an enabled composer and send flow."""
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        expect(page.locator("[data-send-blocked]")).to_have_count(0)
+        expect(page.locator("[data-send]")).to_be_enabled()
+        type_draft(page, "Synthetic send to codex root.")
+        page.locator("[data-send]").click()
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
+        prepared = frames_of(run.fx, "prepare")
+        assert len(prepared) == 1 and prepared[0]["target"]["endpoint"] == BUILD, prepared
     finally:
         context.close()
 
@@ -5045,6 +5063,7 @@ CELLS = {
     "send-lookup-denied": cell_send_lookup_denied,
     "send-draft-survives": cell_send_draft_survives,
     "send-no-capability": cell_send_no_capability,
+    "send-codex": cell_send_codex,
     "send-unavailable": cell_send_unavailable,
     "send-revoke": cell_send_revoke,
     "send-timeline": cell_send_timeline,

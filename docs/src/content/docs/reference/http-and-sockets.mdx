@@ -1333,13 +1333,21 @@ verb for a conversation the collector observes:
 The `selector` is optional for `send` only; when present, its `session_id` must
 be the conversation's id and its `generation` the incarnation. The target binds
 by exact equality against the collector's current, healthy view of that node:
-one Claude endpoint whose id is a plain uuid at that node, with current
-activity that is not `unknown` for `contradictory`, `unverified`,
-`registry_unavailable`, `incarnation_ended` or `evidence_lost`. Any other target
-is `not_found_or_denied` with no intent. A matching endpoint whose
-`state_epoch` or `incarnation` differs is a `refused` receipt with
-`target_changed`. A `text` whose JSON encoding is over 32 KiB is `bad_message`. Without
-`send`, prepare returns `unavailable`.
+one `registered` `instance` endpoint for a supported harness (`claude`, `codex`,
+`agy`) whose id is a plain uuid root at that node,
+with current activity that is not `unknown` for `contradictory`, `unverified`,
+`registry_unavailable`, `incarnation_ended` or `evidence_lost`. Forks (`~N`),
+subagents (`/child`), `service` endpoints, `seen`/non-registered rows, and
+unsupported/unknown harnesses (`pi`, `opencode`, `hermes`, `unknown`, declared)
+are `not_found_or_denied` with no intent. A
+matching endpoint whose `state_epoch` or `incarnation` differs is a `refused`
+receipt with `target_changed`. A `text` whose JSON encoding is over 32 KiB is
+`bad_message`. Without `send`, prepare returns `unavailable`. When the UI
+composer is disabled for a selected conversation, it displays the concrete
+reason (missing send permission, non-instance endpoint, fork/subagent,
+unverified harness, inactive registration, missing/stale activity, or unverified
+activity state), and refused sends distinguish target changed, temporarily
+unavailable, and authorization denied.
 
 The hello offers `send` (with `commands`) to a record that could send. It is a
 display hint only. A commit returns `effect_unknown` while the post is in
