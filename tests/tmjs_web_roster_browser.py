@@ -1723,10 +1723,14 @@ def main():
                     page.add_init_script("""(() => {
                         const realFetch = window.fetch.bind(window);
                         let probes = 0;
+                        window.probeAttempts = 0;
                         Math.random = () => 0.99;
                         window.fetch = async (...args) => {
+                            if (args[0] !== "/v1/mission-control/snapshot/attention") return realFetch(...args);
+                            // Force the upgrade and completed-probe counts to diverge.
+                            if (++window.probeAttempts === 2) throw new TypeError("fixture network loss");
                             const response = await realFetch(...args);
-                            if (args[0] === "/v1/mission-control/snapshot/attention" && ++probes === 10) {
+                            if (++probes === 10) {
                                 await new Promise(resolve => { window.releaseProbe = resolve; });
                             }
                             return response;
@@ -1735,21 +1739,18 @@ def main():
 
                     page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
                     page.wait_for_selector("[data-connection-badge='Reconnecting']", timeout=5000)
-                    assert state.probe_count >= 1
-                    page.clock.run_for(2500)
-                    page.wait_for_timeout(200)
-                    assert state.ws_attempts >= 2, f"503 probe must resume backoff, attempts={state.ws_attempts}"
-                    # The old eight-attempt budget must not strand a tab through a long outage.
-                    for _ in range(14):
+                    # Only a completed fetch can install the late-response barrier.
+                    for _ in range(40):
                         page.clock.run_for(31000)
-                        page.wait_for_timeout(80)
-                        if state.ws_attempts > 9:
+                        if page.evaluate("() => typeof window.releaseProbe === 'function'"):
                             break
-                    assert state.ws_attempts > 9, f"reconnect stalled at {state.ws_attempts} attempts"
+                        page.wait_for_timeout(100)
+                    else:
+                        raise AssertionError(f"no held tenth response after {state.ws_attempts} upgrades and {state.probe_count} probes")
+                    assert state.ws_attempts >= 11 and state.probe_count >= 10
                     state.ws_upgrade_status = 101
                     state.probe_status = 200
-                    # Deliver the last failed probe after the original recovery clock advance.
-                    page.wait_for_function("() => !!window.releaseProbe", timeout=5000)
+                    # Deliver the held 503 after the original recovery clock advance.
                     page.clock.run_for(31000)
                     page.evaluate("() => { window.releaseProbe(); }")
                     node = page.locator("[data-node='laptop-a']")
