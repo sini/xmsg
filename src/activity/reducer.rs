@@ -1,5 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
 
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -9,7 +8,6 @@ use super::model::{
     ActivityDescriptor, ActivityFrame, ActivityHarness, ActivityReason, ActivityState,
     ActivityStatus, BackgroundPresence, BlockKind, OwnerProof, SnapshotActivity, WakePresence,
     ACTIVITY_FRESH_PERSIST_INTERVAL_SECS, ACTIVITY_INGEST_QUEUE_CAP, ACTIVITY_MAX_CORRELATIONS,
-    ACTIVITY_STALE_BLOCKED_SECS, ACTIVITY_STALE_WORKING_SECS,
 };
 use super::store::{
     apply_restart_policy, commit_row, ensure_meta, load_all, reset_meta, update_fresh_at,
@@ -940,20 +938,10 @@ impl ActivityEngine {
             let fresh_at_mono = self.fresh_mono.get(&addr).copied().unwrap_or(now_mono);
             let elapsed = now_mono.saturating_duration_since(fresh_at_mono);
             let next = match row.state {
-                ActivityState::Working => {
-                    if elapsed >= Duration::from_secs(ACTIVITY_STALE_WORKING_SECS) {
-                        Some((ActivityState::Unknown, None, Some(ActivityReason::Aged)))
-                    } else {
-                        None
-                    }
-                }
-                ActivityState::Blocked => {
-                    if elapsed >= Duration::from_secs(ACTIVITY_STALE_BLOCKED_SECS) {
-                        Some((ActivityState::Unknown, None, Some(ActivityReason::Aged)))
-                    } else {
-                        None
-                    }
-                }
+                ActivityState::Working | ActivityState::Blocked => row
+                    .state
+                    .evidence_expired(elapsed)
+                    .then_some((ActivityState::Unknown, None, Some(ActivityReason::Aged))),
                 ActivityState::Idle => {
                     let live = row.owner.is_some_and(|o| resolver.is_owner_live(o));
                     if live {

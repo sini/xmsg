@@ -127,29 +127,41 @@ pub(crate) fn scan_at(
         });
     // Drop the `state.db` guard before `runtime_snapshot_state` re-locks it for activity reads.
     let plugin_rows = match state.db.try_lock() {
-        Ok(db) => {
+        Ok(mut db) => {
             let result = (|| -> rusqlite::Result<Vec<PluginSessionRow>> {
-                let mut statement = db.prepare(
-                    "SELECT substr(address,1,513),substr(harness,1,33),registered_at,substr(session,1,257),
-                            CASE WHEN json_extract(activity,'$.state_epoch') =
-                              (SELECT state_epoch FROM session_activity_meta WHERE singleton = 1)
-                              THEN activity END
-                     FROM plugin_sessions ORDER BY registered_at DESC LIMIT 201",
-                )?;
-                let mut rows = statement.query([])?;
-                let mut out = Vec::new();
-                while let Some(row) = rows.next()? {
-                    out.push(PluginSessionRow {
-                        id: row.get(0)?,
-                        source: row.get(1)?,
-                        source_at: row.get(2)?,
-                        stored: row.get(3)?,
-                        activity: row
-                            .get::<_, Option<String>>(4)?
-                            .and_then(|value| serde_json::from_str(&value).ok()),
-                    });
-                }
-                Ok(out)
+                let rows = {
+                    let mut statement = db.prepare(
+                        "SELECT substr(address,1,513),substr(harness,1,33),registered_at,substr(session,1,257),
+                                CASE WHEN json_extract(activity,'$.descriptor.state_epoch') =
+                                  (SELECT state_epoch FROM session_activity_meta WHERE singleton = 1)
+                                  THEN activity END
+                         FROM plugin_sessions ORDER BY registered_at DESC LIMIT 201",
+                    )?;
+                    let rows = statement.query_map([], |row| {
+                        Ok((
+                            PluginSessionRow {
+                                id: row.get(0)?,
+                                source: row.get(1)?,
+                                source_at: row.get(2)?,
+                                stored: row.get(3)?,
+                                activity: None,
+                            },
+                            row.get::<_, Option<String>>(4)?,
+                        ))
+                    })?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                rows.into_iter()
+                    .map(|(mut row, report)| {
+                        row.activity = crate::activity::project_poll_activity(
+                            &mut db,
+                            &row.id,
+                            report.as_deref(),
+                            now,
+                        )?;
+                        Ok(row)
+                    })
+                    .collect()
             })();
             match result {
                 Ok(rows) => {
