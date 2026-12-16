@@ -291,8 +291,6 @@ class Fixture:
             return base
         if self.harness_tail:
             base.append("harness_transcript_tail")
-        if self.session_history_pages is not None:
-            base.append("session_history_v1")
         return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
                 + (["harness_live_lane"] if self.harness_live else [])
                 + (["harness_live_history"] if self.harness_live_history else [])
@@ -482,6 +480,8 @@ class Fixture:
                     if self.harness_live else []) if "harness_live" in offered else self.caps()
             if "harness_live_timestamps" not in (offered or []):
                 caps = [cap for cap in caps if cap != "harness_live_timestamps"]
+            if not self.viewer and self.session_history_pages is not None and "session_history_v1" in offered:
+                caps.append("session_history_v1")
             if not self.viewer and "send_attribution" in (offered or []):
                 caps.append("send_attribution")
             if not self.viewer and "read_continuity" in (offered or []):
@@ -3945,20 +3945,25 @@ def cell_empty_session_history(run):
         BODIES.pop(matched, None)
 
 
-def cell_anchored_history_window(run):
+def cell_anchored_history_window(run, scoped=False):
     """At capacity, continue paging to the start while the live tail advances."""
     def item(n):
         mid = f"window-{n}"
         BODIES[mid] = f"History entry {n}"
         return {"kind": "exchange", "node": WS1, "event": event(
             n, NOW - 3000 + n, "message_recorded", LEAD, BUILD, mid, "retained_at_capture")}
-    run.fx.history_pages = {
+    pages = {
         None if last == 2600 else str(last): (
             [item(n) for n in range(last - 199, last + 1)],
             str(last - 200) if last > 200 else None,
         )
         for last in range(2600, 0, -200)
     }
+    if scoped:
+        run.fx.history_pages = {None: ([], None)}
+        run.fx.session_history_pages = pages
+    else:
+        run.fx.history_pages = pages
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
         click_session_option(page, page.get_by_role("button", name="Messages", exact=True))
@@ -3976,9 +3981,16 @@ def cell_anchored_history_window(run):
                 stream.scrollTop += el.getBoundingClientRect().top - stream.getBoundingClientRect().top;
             }""")
             expect(anchor).to_be_in_viewport()
-            expect(earlier, f"request before {last}").to_be_enabled()
-            earlier.evaluate("button => button.click()")
+            # The scroll can request this page before the manual affordance is used.
+            region.evaluate("""stream => {
+                const button = [...stream.querySelectorAll("button")].find(
+                    candidate => /^(Load earlier|Load more)$/.test(candidate.textContent.trim()));
+                if (button && !button.disabled) button.click();
+            }""")
             expect(row(last - 199)).to_be_attached()
+            requests = [frame for frame in frames_of(run.fx, "history") if frame.get("before") == str(last)]
+            assert len(requests) == 1, (last, requests)
+            assert requests[0]["scope"]["kind"] == ("session" if scoped else "fleet")
             expect(anchor).to_be_in_viewport()
             if last <= 600:
                 run.fx.push(item(3000 - last // 200))
@@ -4015,6 +4027,7 @@ def cell_anchored_history_window(run):
             assert run.fx.cond.wait_for(lambda: len(frames_of(run.fx, "history")) > requests, timeout=5)
         held = frames_of(run.fx, "history")[-1]
         assert "before" not in held
+        assert held["scope"]["kind"] == ("session" if scoped else "fleet")
         run.fx.send({"v": 1, "type": "error", "re": held["id"], "code": "unavailable", "fatal": False})
         retry = page.get_by_role("button", name="Retry jump to latest")
         expect(retry).to_be_enabled()
@@ -4823,6 +4836,7 @@ CELLS = {
     "merged-timeline": cell_merged_timeline,
     "merged-pages": cell_merged_pages,
     "anchored-history-window": cell_anchored_history_window,
+    "selected-session-window": lambda run: cell_anchored_history_window(run, scoped=True),
     "empty-session-history": cell_empty_session_history,
     "selected-session-history": cell_selected_session_history,
     "control-recovery-clean": lambda run: cell_control_recovery(run, "clean"),

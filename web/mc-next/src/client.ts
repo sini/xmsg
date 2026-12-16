@@ -1621,8 +1621,7 @@ export class Client {
     const view = this.sessionHistory;
     if (!view || view.pending === undefined || !("re" in msg) || msg.re !== view.pending) return false;
     if (msg.type === "error") {
-      view.store.failHistory(msg.re);
-      view.error = msg.code;
+      if (view.store.failHistory(msg.re) === "page") view.error = msg.code;
     } else if (msg.type === "history_page") {
       view.store.applyMessage(msg, 0, Date.now());
     } else return false;
