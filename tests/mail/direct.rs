@@ -533,6 +533,9 @@ async fn crash_case(after_call: bool, change: Option<&str>) {
 #[path = "link.rs"]
 mod link_tests;
 
+#[path = "cutover_rollback.rs"]
+mod cutover_rollback;
+
 #[tokio::test]
 async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {
     owner_receipts("mission-control").await;
