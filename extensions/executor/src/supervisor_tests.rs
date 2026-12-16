@@ -11657,8 +11657,8 @@ fn s11_f2_stop_escalates_sigterm_when_supervisor_unreachable_and_settles_stopped
     let (_identity, stop_id) = setup_dummy_stop_execution(&f, pid, start, boot);
 
     let obs = stop_admitted(&f.runtime.root, &f.service, stop_id, 101).unwrap();
-    let _ = dummy.wait();
     if start.is_some() && boot_id().is_some() {
+        let _ = dummy.wait();
         assert_eq!(obs.state, ExecutionState::Stopped);
         let attempted: i64 = f
             .service

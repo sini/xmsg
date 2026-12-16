@@ -640,6 +640,7 @@ fn content_registration_recovers_after_daemon_socket_restart() {
                 }
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let mut reader = BufReader::new(stream.try_clone().unwrap());
                         let mut line = String::new();
                         let _ = reader.read_line(&mut line);
