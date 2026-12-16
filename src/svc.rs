@@ -1066,6 +1066,38 @@ pub async fn run_leaf_register_server_with_listener(
 /// not pushed it. That window is a local insert; a record older than this is an orphan.
 const LEAF_REPLY_IN_FLIGHT_SECS: i64 = 60;
 
+async fn retry_ack_with_backoff<F, Fut>(peer_name: &str, message_id: &str, context: &str, mut op: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), AppError>>,
+{
+    let mut backoff =
+        crate::backoff::Backoff::new(Duration::from_millis(100), Duration::from_millis(5000));
+    loop {
+        match op().await {
+            Ok(()) => break,
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to ack {context} {message_id} to hub {peer_name}: {e}, retrying"
+                );
+                tokio::time::sleep(backoff.delay()).await;
+            }
+        }
+    }
+}
+
+async fn ack_federated_inbox_with_backoff(
+    fed_state: &crate::fed::FedState,
+    peer_name: &str,
+    message_id: &str,
+    context: &str,
+) {
+    retry_ack_with_backoff(peer_name, message_id, context, || {
+        crate::fed::ack_federated_inbox(fed_state, peer_name, message_id)
+    })
+    .await;
+}
+
 pub async fn run_leaf_inbox_task(
     fed_state: Arc<crate::fed::FedState>,
     peer_name: String,
@@ -1199,22 +1231,13 @@ pub async fn run_leaf_inbox_task(
                         );
                     }
 
-                    let mut ack_backoff = 100u64;
-                    loop {
-                        match crate::fed::ack_federated_inbox(&fed_state, &peer_name, &msg.id).await
-                        {
-                            Ok(()) => break,
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to ack rejected message {} to hub {}: {e}, retrying",
-                                    msg.id,
-                                    peer_name
-                                );
-                                tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
-                                ack_backoff = (ack_backoff * 2).min(5000);
-                            }
-                        }
-                    }
+                    ack_federated_inbox_with_backoff(
+                        &fed_state,
+                        &peer_name,
+                        &msg.id,
+                        "rejected message",
+                    )
+                    .await;
                     continue;
                 }
 
@@ -1417,21 +1440,7 @@ pub async fn run_leaf_inbox_task(
                     tokio::select! {_ = ack=>{}, _ = legacy_controls=>{}}
                 }
 
-                let mut ack_backoff = 100u64;
-                loop {
-                    match crate::fed::ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
-                        Ok(()) => break,
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to ack message {} to hub {}: {e}, retrying",
-                                msg.id,
-                                peer_name
-                            );
-                            tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
-                            ack_backoff = (ack_backoff * 2).min(5000);
-                        }
-                    }
-                }
+                ack_federated_inbox_with_backoff(&fed_state, &peer_name, &msg.id, "message").await;
             }
             Ok(None) => {
                 backoff.reset();
@@ -1639,5 +1648,23 @@ mod leaf_ack_tests {
         tokio::time::advance(LEAF_ACK_POLL).await;
         assert!(poll_once(wait.as_mut()).await.is_ready());
         assert!(services.stalled_leaf_ack_ages(32).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_ack_with_backoff_retries_until_ok() {
+        let mut attempts = 0usize;
+        retry_ack_with_backoff("hub-a", "msg-1", "message", || {
+            attempts += 1;
+            let attempt = attempts;
+            async move {
+                if attempt < 3 {
+                    Err(AppError::ServiceUnavailable("transient".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert_eq!(attempts, 3);
     }
 }

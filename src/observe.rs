@@ -841,7 +841,7 @@ fn persist(
 fn writer(shared: Arc<Shared>, path: PathBuf, node: String, config: Config) {
     let mut connection = None;
     let mut retry = Instant::now();
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
     let mut maintenance = Instant::now();
     let mut class = None;
     let mut loaded_base = false;
@@ -870,7 +870,7 @@ fn writer(shared: Arc<Shared>, path: PathBuf, node: String, config: Config) {
                         loaded_base = true;
                     }
                     connection = Some(conn);
-                    backoff = Duration::from_secs(1);
+                    backoff.reset();
                     maintenance = Instant::now();
                 }
                 Err(_) => {
@@ -878,8 +878,7 @@ fn writer(shared: Arc<Shared>, path: PathBuf, node: String, config: Config) {
                         tracing::warn!(class = "open", "observation journal unavailable");
                         class = Some("open");
                     }
-                    retry = Instant::now() + backoff;
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    retry = Instant::now() + backoff.delay();
                     continue;
                 }
             }
@@ -940,8 +939,7 @@ fn writer(shared: Arc<Shared>, path: PathBuf, node: String, config: Config) {
                     tracing::warn!(class = "persist", "observation journal unavailable");
                     class = Some("persist");
                 }
-                retry = Instant::now() + backoff;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                retry = Instant::now() + backoff.delay();
                 continue;
             }
             #[cfg(test)]
