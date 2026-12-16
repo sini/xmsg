@@ -161,7 +161,7 @@ pub async fn recover_pending_mail(state: Arc<FedState>) -> Result<usize, AppErro
             job.envelope,
             job.attestation.map(Ok),
             Some(recovery),
-            false,
+            None,
         )
         .await
         {

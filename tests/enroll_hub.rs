@@ -702,3 +702,164 @@ async fn queue_classifies_admitted_and_concrete_leaves_for_global_budget() {
         0
     );
 }
+
+#[cfg(feature = "mail-grpc")]
+#[tokio::test]
+async fn endpoint_publications_follow_enrolled_node_authority() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::{
+        io::AsyncReadExt,
+        net::{TcpListener, UnixListener},
+    };
+    use xmsg::fed::{
+        link::{self, Keys, Role},
+        messaging::wire::{submit_request::Principal, Delivery, SubmitRequest},
+    };
+
+    let roots = Roots::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = || {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        storage::init_db(&c).unwrap();
+        Arc::new(std::sync::Mutex::new(c))
+    };
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap();
+    let dest_addr = dest_listener.local_addr().unwrap();
+    let hub_uri = "spiffe://example.org/host/hub/user/fleet";
+    let src_uri = "spiffe://example.org/host/lap/user/carol";
+    let dst_uri = "spiffe://example.org/host/desk/user/bob";
+    let (hc, hk) = roots.cert_key(false, hub_uri);
+    let (sc, sk) = roots.cert_key(true, src_uri);
+    let (dc, dk) = roots.cert_key(false, dst_uri);
+    let hub_policy = json!({"peers":{"bob.desk":{"address":dest_addr.to_string(),"ca":roots.fleet,"identities":[dst_uri],"allow":["send"]}},
+        "hub":{"patterns":[{"pattern":"spiffe://example.org/host/*/user/carol","ca":roots.enroll}],
+        "rules":[{"pattern":"spiffe://example.org/host/*/user/carol","allow":["send","forward"],"leaf":true}]}});
+    let hub = node_state(
+        "fleet.hub",
+        Arc::new(PeersMap::load_from_json(&hub_policy.to_string()).unwrap()),
+        hc,
+        hk,
+        db(),
+        dir.path(),
+    );
+    let mut source = node_state(
+        "carol.lap",
+        leaf_peers(&roots, hub_addr),
+        sc,
+        sk,
+        db(),
+        dir.path(),
+    );
+    Arc::get_mut(&mut source).unwrap().is_leaf = true;
+    let dest = node_state(
+        "bob.desk",
+        leaf_peers(&roots, hub_addr),
+        dc,
+        dk,
+        db(),
+        dir.path(),
+    );
+    let local = Keys::new(dir.path().join("leaf-keys"), "bob.desk".into());
+    let remote = Keys::new(dir.path().join("dest-keys"), "carol.lap".into());
+    let expiry = storage::now_epoch_secs() + 1800;
+    let before = xmsg::pairing::store::authority_revision(&source.db.lock().unwrap()).unwrap();
+    let inventory = link::dry_run(&source, &["bob.desk".into()]).unwrap();
+    assert!(inventory
+        .iter()
+        .any(|(name, step)| name == "bob.desk" && step.contains("approve")));
+    assert_eq!(
+        before,
+        xmsg::pairing::store::authority_revision(&source.db.lock().unwrap()).unwrap()
+    );
+    assert!(local.rotate(&source, expiry).is_err());
+    assert!(remote.rotate(&dest, expiry).is_err());
+
+    let hub_entry = json!({"address":hub_addr.to_string(),"ca":roots.fleet,"identities":[hub_uri],"allow":["send","relayed"]});
+    let leaf_config = json!({"fleet.hub":hub_entry,"bob.desk":{"address":"127.0.0.1:1","ca":roots.fleet,"identities":[dst_uri],"allow":["send"]}});
+    source.fixture_replace_initial_peers(Arc::new(
+        PeersMap::load_from_json(&leaf_config.to_string()).unwrap(),
+    ));
+    local.enroll(&source, expiry, None).await.unwrap();
+    tokio::spawn(link::serve(
+        hub_listener,
+        hub.clone(),
+        Role::Hub {
+            destination: "bob.desk".into(),
+        },
+    ));
+    tokio::spawn(link::serve(
+        dest_listener,
+        dest.clone(),
+        Role::Destination {
+            hub: "fleet.hub".into(),
+            keys: remote.clone(),
+        },
+    ));
+    assert!(local.synchronize(&source, "fleet.hub").await.is_err());
+    let target_policy = json!({"fleet.hub":hub_entry,"carol.lap":{"address":"127.0.0.1:1","ca":roots.enroll,"identities":[src_uri],"allow":["send"]}});
+    dest.fixture_replace_initial_peers(Arc::new(
+        PeersMap::load_from_json(&target_policy.to_string()).unwrap(),
+    ));
+    remote.enroll(&dest, expiry, None).await.unwrap();
+    local
+        .enroll(&source, expiry, Some("fleet.hub"))
+        .await
+        .unwrap();
+    let inventory = link::dry_run(&source, &["bob.desk".into()]).unwrap();
+    assert!(inventory
+        .iter()
+        .any(|(name, step)| name == "bob.desk" && step.starts_with("both")));
+    let target = "22222222-2222-4222-8222-222222222222";
+    let pid = std::process::id();
+    let socket = dir.path().join("inbox.sock");
+    let inbox = UnixListener::bind(&socket).unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let start =
+        xmsg::process::starttime(&dest.agy_config.proc_root, pid).unwrap_or_else(|_| "0".into());
+    std::fs::write(sessions.join(format!("{pid}.json")),json!({
+        "pid":pid,"sessionId":target,"name":"worker","cwd":"/workspace","kind":"interactive",
+        "status":"idle","startedAt":1000,"updatedAt":2000,"procStart":start,"messagingSocketPath":socket
+    }).to_string()).unwrap();
+    let intent = SubmitRequest {
+        asserted_origin: "carol.lap".into(),
+        target: target.into(),
+        intent_id: "ca-1".into(),
+        thread_id: "ca-1".into(),
+        principal: Some(Principal::InstanceId("sender".into())),
+        body: b"enrolled mail".to_vec(),
+        created_at: storage::now_epoch_secs(),
+        ..Default::default()
+    };
+    let receipt = link::submit(&source, "fleet.hub", &local, &intent)
+        .await
+        .unwrap();
+    assert_eq!(receipt.delivery(), Delivery::Delivered);
+    assert_eq!(receipt.origin, "carol.lap");
+    let mut body = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        inbox
+            .accept()
+            .await
+            .unwrap()
+            .0
+            .read_to_string(&mut body)
+            .await
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(body.contains("enrolled mail"));
+    let rows: i64 = hub
+        .db
+        .lock()
+        .unwrap()
+        .query_row("SELECT count(*) FROM endpoint_publications", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0);
+}

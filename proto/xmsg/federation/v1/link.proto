@@ -6,6 +6,7 @@ package xmsg.federation.v1;
 service Link {
   rpc Attach(stream MailCall) returns (stream MailResult);
   rpc Forward(MailCall) returns (MailResult);
+  rpc ExchangeKeys(KeyPublication) returns (KeyPublication);
 }
 
 enum Method {
@@ -21,6 +22,8 @@ message Routing {
   uint64 call_id = 4;
   Method method = 5;
   int64 expires_unix_ms = 6;
+  uint64 source_generation = 7;
+  uint64 destination_generation = 8;
 }
 
 message Protected {
@@ -40,4 +43,14 @@ message MailCall {
 message MailResult {
   Routing route = 1;
   Protected receipt = 2;
+}
+
+// COSE Sign1 over the public endpoint record using the enrolled federation
+// identity. External AAD binds the audience, retirement floor and challenge.
+message KeyPublication {
+  string origin = 1;
+  string destination = 2;
+  uint64 revoked_through = 3;
+  bytes nonce = 4;
+  bytes signed_record = 5;
 }
