@@ -2015,7 +2015,7 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
     let Query(query) =
         Query::<SnapshotQuery>::try_from_uri(request.uri()).map_err(|_| bad_query())?;
     query.validate().map_err(|_| bad_query())?;
-    let scope = Scope::new(
+    let mut scope = Scope::new(
         &state.fed.node_name,
         &admission.peer,
         admission.config.targets.as_deref(),
@@ -2029,6 +2029,13 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
             .is_some_and(|value| value == "1"),
         admission.config.observe_transcript,
     );
+    if request
+        .headers()
+        .get(crate::observe_export::TRANSCRIPT_PAGE_HEADER)
+        .is_some_and(|value| value == "1")
+    {
+        scope.transcript_page = Some(crate::harness_transcript::page_providers(&state.fed.db));
+    }
     let reservation = state.slots.clone().try_acquire_owned();
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.read_decision(reservation.is_ok());

@@ -204,6 +204,7 @@ fn snapshot() -> ExportSnapshot {
         scope: "a".repeat(64),
         observed_at: NOW,
         endpoints: vec![EndpointDescriptor {
+            transcript_page: None,
             id: "bot@node".into(),
             node: "node".into(),
             kind: EndpointKind::Service,

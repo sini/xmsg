@@ -6,7 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey, bodyTextKey, selectReceiptBody } from "../web/mc-roster/src/projection.ts";
-import { DecodeError, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
+import { DecodeError, decodeDescriptor, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 import { formatPendingAction } from "../web/mc-roster/src/status.ts";
 import { sourceForSinkCheck } from "../web/mc-roster/sink-check.mjs";
 import { ConversationsView, listAgents, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
@@ -20,6 +20,15 @@ const vecDir = path.join(repoRoot, "tests/vectors/mission-control/v1");
 function loadVec(name) {
   return fs.readFileSync(path.join(vecDir, `${name}.json`), "utf8");
 }
+
+test("the negotiated descriptor declares one closed transcript page capability", () => {
+  const golden = JSON.parse(loadVec("transcript-page-descriptor"));
+  assert.equal(decodeDescriptor(golden).transcript_page, "page_v1");
+  const { transcript_page, ...old } = golden;
+  assert.equal(decodeDescriptor(old).transcript_page, undefined);
+  assert.equal(decodeDescriptor({ ...old, transcript_page: "unavailable" }).transcript_page, "unavailable");
+  assert.throws(() => decodeDescriptor({ ...old, transcript_page: "execute" }), DecodeError);
+});
 
 test("WR-2 static banned-sink check on web/mc-roster/src", () => {
   const srcDir = path.join(repoRoot, "web/mc-roster/src");

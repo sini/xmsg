@@ -26,7 +26,40 @@ pub struct Config {
     pub agy_conversations: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PageProviders {
+    codex: bool,
+    claude: bool,
+    agy: bool,
+}
+
+impl PageProviders {
+    pub(crate) fn supports(self, harness: &crate::observe_export::Harness) -> bool {
+        use crate::observe_export::Harness;
+        match harness {
+            Harness::Codex => self.codex,
+            Harness::Claude => self.claude,
+            Harness::Agy => self.agy,
+            _ => false,
+        }
+    }
+}
+
+pub(crate) fn page_providers(db: &Arc<Db>) -> PageProviders {
+    service(db)
+        .map(|node| node.config.page_providers())
+        .unwrap_or_default()
+}
+
 impl Config {
+    fn page_providers(&self) -> PageProviders {
+        PageProviders {
+            codex: self.codex,
+            claude: !(self.claude_projects.is_empty() && self.claude_project_roots.is_empty()),
+            agy: self.agy_conversations.is_some(),
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         use std::io::Read;
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -283,16 +316,14 @@ impl Node {
             crate::claim::get_active_claims_for_id(&db, session)
                 .map_err(|_| ReadError::Unavailable)?
         };
+        use crate::observe_export::Harness;
+        let providers = self.config.page_providers();
         match (codex, claims.as_slice(), agy) {
-            (Some(generation), [], None) if self.config.codex => Ok(Binding::Codex(generation)),
-            (None, [], Some(reg)) if self.config.agy_conversations.is_some() => {
-                Ok(Binding::Agy(reg))
+            (Some(generation), [], None) if providers.supports(&Harness::Codex) => {
+                Ok(Binding::Codex(generation))
             }
-            (None, [claim], None)
-                if claim.suffix == 1
-                    && !(self.config.claude_projects.is_empty()
-                        && self.config.claude_project_roots.is_empty()) =>
-            {
+            (None, [], Some(reg)) if providers.supports(&Harness::Agy) => Ok(Binding::Agy(reg)),
+            (None, [claim], None) if claim.suffix == 1 && providers.supports(&Harness::Claude) => {
                 let proc_root = &fs.agy_config.proc_root;
                 if !crate::registry::is_pid_live_in(proc_root, claim.pid, &claim.proc_start) {
                     return Err(ReadError::Unavailable);

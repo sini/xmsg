@@ -220,6 +220,7 @@
       {"tests": 1, "desc": "opt-in reply transport ID export compatibility and collector serialization"},
       {"tests": 1, "desc": "collector reply replay enriches optional transport identity without refreshing retention"},
       {"tests": 1, "desc": "source transcript grant removal purges retained reply transport identities"},
+      {"tests": 1, "desc": "negotiated source transcript page descriptor matches its golden vector"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

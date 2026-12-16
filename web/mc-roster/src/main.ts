@@ -1,6 +1,6 @@
 import { ExecutorRetry } from "./executor-retry.ts";
 import { reconnectDelay, watchControlSocket } from "./socket-retry.ts";
-import { harnessRowTop, prependHarnessPage, retryableHarnessPageError } from "./harness-pages.ts";
+import { harnessRowTop, prependHarnessPage, retryableHarnessPageError, transcriptPageTarget } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
 import { approvalDecisionKey, choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
@@ -524,12 +524,9 @@ class MissionControlClient {
         this.store.nodes.get(node)?.status !== "healthy" ||
         !this.store.capabilities.includes("harness_transcript")) return null;
     const descriptor = sessionPanel(this.store, node, selection, false)?.endpoint?.descriptor;
-    if (!descriptor || descriptor.kind !== "instance" || descriptor.state !== "registered" ||
-        !["codex", "claude", "agy"].includes(descriptor.harness)) return null;
-    const session = descriptor.id.slice(0, -(node.length + 1));
-    if (!descriptor.id.endsWith(`@${node}`) ||
-        !/^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$/.test(session)) return null;
-    return { node, session, key: selection.key };
+    if (!descriptor) return null;
+    const target = transcriptPageTarget(descriptor, node, true);
+    return typeof target === "string" ? null : { node, session: target.session, key: selection.key };
   }
 
   private loadHarnessPage(cursor?: string): void {
@@ -1546,6 +1543,7 @@ class MissionControlClient {
               "transcript",
               "harness_transcript",
               "harness_transcript_tail",
+              "endpoint_transcript_page",
               "message_body",
               "text_batch",
               "body_capture_reasons",

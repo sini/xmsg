@@ -799,6 +799,7 @@ fn ae17_ae22_ae24_restart_two_connection_replay_and_disable_fence() {
         scope: "a".repeat(64),
         observed_at: 4010,
         endpoints: vec![EndpointDescriptor {
+            transcript_page: None,
             id: ep_id.clone(),
             node: "node-a".into(),
             kind: EndpointKind::Instance,
@@ -1304,6 +1305,7 @@ fn ao1_ao8_ao9_ao10_opt_in_snapshot_authority_and_crash_recovery() {
         observed_at: 100,
         endpoints: vec![
             EndpointDescriptor {
+                transcript_page: None,
                 id: ep_a.into(),
                 node: "node-a".into(),
                 kind: EndpointKind::Instance,
@@ -1324,6 +1326,7 @@ fn ao1_ao8_ao9_ao10_opt_in_snapshot_authority_and_crash_recovery() {
                 }),
             },
             EndpointDescriptor {
+                transcript_page: None,
                 id: ep_b.into(),
                 node: "node-a".into(),
                 kind: EndpointKind::Instance,

@@ -234,6 +234,7 @@ async fn snapshot_response(
     let masked = issuer.authority.masked_nodes()?;
     let projection = Projection {
         reply_transport_ids: false,
+        endpoint_pages: false,
         viewer: record.grants.is_coarse_projection(record.class),
         scope: &scope,
         grants,

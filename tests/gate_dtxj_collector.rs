@@ -121,6 +121,7 @@ fn fixture_arrival_controls() {
             scope: "a".repeat(64),
             observed_at: 1000,
             endpoints: vec![EndpointDescriptor {
+                transcript_page: None,
                 id: format!("fixture@{node}"),
                 node: node.into(),
                 kind: EndpointKind::Service,
@@ -287,6 +288,7 @@ async fn cli_fixture(ca_mode: bool) {
         scope: scope.fingerprint().into(),
         observed_at: now,
         endpoints: vec![EndpointDescriptor {
+            transcript_page: None,
             id: endpoint.clone(),
             node: node.clone(),
             kind: EndpointKind::Service,

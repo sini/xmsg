@@ -7,6 +7,7 @@
 import { bodyTextKey, exactReplyKey, selectReceiptBody, transcriptKey } from "../../mc-roster/src/projection.ts";
 import type { ChannelMessageRow, RosterStore } from "../../mc-roster/src/projection.ts";
 import type { EndpointEntry, ExecutorPendingAction, ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
+import { transcriptPageTarget, transcriptSessionId } from "../../mc-roster/src/harness-pages.ts";
 import { listAgents } from "../../mc-roster/src/conversations.ts";
 import type { Agent } from "../../mc-roster/src/conversations.ts";
 import type { Client, DecideTarget, FetchJob } from "./client.ts";
@@ -82,17 +83,12 @@ export function pickerGroups(store: RosterStore, conversations: Conversation[]):
   return { active: active.sort(byRecent), inactive: inactive.sort(byRecent) };
 }
 
-const UUID = /^[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}$/;
-
-/**
- * The `harness_transcript` target for a session, or why it has none. Mirrors what the server
- * serves (and the current view asks for): a registered Codex, Claude or agy instance on a healthy node.
- */
 export const HARNESS_TARGET_REASONS = {
   viewer: "Observers do not receive harness transcripts.",
   no_transcript_grant: "This sign-in has no harness transcript grant.",
   not_instance: "Harness transcripts require a session instance.",
-  unsupported_harness: "Harness transcripts are read from Codex, Claude and agy sessions only.",
+  page_unavailable: "The source has no transcript page provider for this session.",
+  page_unknown: "The source has not advertised transcript page support for this session.",
   invalid_session_id: "Harness transcripts require a valid session ID on this host.",
   session_not_registered: "The session is not registered.",
   source_unhealthy: "The source host is not reporting healthy.",
@@ -105,12 +101,18 @@ export function harnessTarget(client: Client, c: Conversation, preferLive = true
   const live = preferLive && client.has("harness_live_lane") &&
     (d.harness === "codex" || (d.harness === "claude" && client.has("harness_live_claude")));
   if (!live && !client.has("harness_transcript")) return "no_transcript_grant";
-  if (d.kind !== "instance") return "not_instance";
-  if (!["codex", "claude", "agy"].includes(d.harness)) return "unsupported_harness";
-  const session = d.id.endsWith(`@${c.node}`) ? d.id.slice(0, -(c.node.length + 1)) : "";
-  if (!UUID.test(session)) return "invalid_session_id";
-  if (d.state !== "registered" && !(live && d.harness === "codex" && d.state === "seen")) {
-    return "session_not_registered";
+  let session;
+  if (!live) {
+    const page = transcriptPageTarget(d, c.node);
+    if (typeof page === "string") return page;
+    session = page.session;
+  } else {
+    if (d.kind !== "instance") return "not_instance";
+    session = transcriptSessionId(d.id, c.node);
+    if (!session) return "invalid_session_id";
+    if (d.state !== "registered" && !(d.harness === "codex" && d.state === "seen")) {
+      return "session_not_registered";
+    }
   }
   if (client.store.nodes.get(c.node)?.status !== "healthy") return "source_unhealthy";
   return { node: c.node, session, live };

@@ -317,6 +317,7 @@ async fn open(
     let mask = issuer.authority.masked_nodes()?;
     let projection = Projection {
         reply_transport_ids: false,
+        endpoint_pages: false,
         viewer: false,
         scope: &scope,
         grants: grants(&record),
@@ -466,6 +467,7 @@ impl Reader {
             let masked = self.issuer.authority.masked_nodes().ok()?;
             let projection = Projection {
                 reply_transport_ids: false,
+                endpoint_pages: false,
                 viewer: false,
                 scope: &self.scope,
                 grants: grants(&self.record),

@@ -263,6 +263,7 @@ fn allows_endpoint(scope: &Scope, node: &str, id: &str) -> bool {
 
 pub(super) struct Projection<'a> {
     pub(super) reply_transport_ids: bool,
+    pub(super) endpoint_pages: bool,
     pub viewer: bool,
     pub scope: &'a Scope,
     pub grants: &'a [Scope],
@@ -475,6 +476,7 @@ impl Projection<'_> {
             });
             return Endpoint {
                 descriptor: EndpointDescriptor {
+                    transcript_page: None,
                     id: source.id.clone(),
                     node: node.to_owned(),
                     kind: source.kind,
@@ -502,6 +504,9 @@ impl Projection<'_> {
             };
         }
         let mut endpoint = endpoint.clone();
+        if !self.endpoint_pages {
+            endpoint.descriptor.transcript_page = None;
+        }
         if !self.activity {
             endpoint.activity = None;
             endpoint.activity_stale = None;
@@ -605,6 +610,8 @@ impl Projection<'_> {
         }
         if !self.activity {
             projected.activity_authority = None;
+        }
+        if !self.activity || !self.endpoint_pages {
             for endpoint in &mut projected.endpoints {
                 *endpoint = self.project_endpoint(name, endpoint);
             }
@@ -735,6 +742,7 @@ mod tests {
         ] {
             let projection = Projection {
                 reply_transport_ids: false,
+                endpoint_pages: false,
                 viewer: principal.class == Class::Viewer,
                 scope,
                 grants: grants(principal),
@@ -776,6 +784,7 @@ mod tests {
 
         let projection = Projection {
             reply_transport_ids: false,
+            endpoint_pages: false,
             viewer: false,
             scope: &a,
             grants: grants(&operator),
@@ -848,6 +857,7 @@ mod tests {
         ] {
             let projection = Projection {
                 reply_transport_ids: false,
+                endpoint_pages: false,
                 viewer: false,
                 scope: &session,
                 grants,

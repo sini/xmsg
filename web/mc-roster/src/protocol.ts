@@ -317,7 +317,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -419,6 +419,7 @@ export interface EndpointDescriptor {
   node: string;
   kind: "instance" | "subagent" | "service" | "unknown";
   harness: string;
+  transcript_page?: "page_v1" | "unavailable";
   state: "registered" | "released" | "seen" | "unknown";
   source_at?: number;
   label?: string;
@@ -1042,7 +1043,7 @@ export type ServerMessage =
 
 const SESSION_CTX_KEYS = new Set(["repo", "branch", "worktree", "task", "pr", "updated_at", "generation", "stale"]);
 const ACTIVITY_KEYS = new Set(["state", "block", "reason", "state_epoch", "incarnation", "revision", "changed_at", "fresh_at"]);
-const DESCRIPTOR_KEYS = new Set(["id", "node", "kind", "harness", "state", "source_at", "label", "context", "activity"]);
+const DESCRIPTOR_KEYS = new Set(["transcript_page", "id", "node", "kind", "harness", "state", "source_at", "label", "context", "activity"]);
 const ENDPOINT_ENTRY_KEYS = new Set(["descriptor", "activity", "activity_stale"]);
 const EXPORT_EVENT_KEYS = new Set([
   "sequence",
@@ -1128,6 +1129,12 @@ export function decodeDescriptor(v: unknown): EndpointDescriptor {
     harness: asString(o.harness, "descriptor.harness"),
     state: asEnum(o.state, REG_STATE, "descriptor.state"),
   };
+  if (o.transcript_page !== undefined) {
+    if (o.transcript_page !== "page_v1" && o.transcript_page !== "unavailable") {
+      throw new DecodeError("descriptor.transcript_page: invalid capability");
+    }
+    out.transcript_page = o.transcript_page;
+  }
   if (o.source_at !== undefined) out.source_at = asInt(o.source_at, "descriptor.source_at", 0);
   if (o.label !== undefined) out.label = asString(o.label, "descriptor.label");
   if (o.context !== undefined) out.context = decodeSessionContext(o.context);

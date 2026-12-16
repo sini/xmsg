@@ -657,6 +657,7 @@ fn activity(incarnation: u64) -> xmsg::activity::ActivityDescriptor {
 
 fn descriptor(node: &str, id: &str, harness: Harness) -> EndpointDescriptor {
     EndpointDescriptor {
+        transcript_page: None,
         id: format!("{id}@{node}"),
         node: node.into(),
         kind: EndpointKind::Instance,

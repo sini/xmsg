@@ -23,6 +23,7 @@ pub(crate) const REPLY_ID_HEADER: &str = "x-xmsg-observe-reply-id";
 pub struct Scope {
     pub(crate) reply_transport_ids: bool,
     pub(crate) reply_transport_ids_requested: bool,
+    pub(crate) transcript_page: Option<crate::harness_transcript::PageProviders>,
     pub(crate) recipient_receipts: bool,
     node: String,
     targets: Option<BTreeSet<String>>,
@@ -69,6 +70,7 @@ impl Scope {
             recipient_receipts: false,
             reply_transport_ids: false,
             reply_transport_ids_requested: false,
+            transcript_page: None,
             node: node.into(),
             targets,
             effective_labels,
@@ -745,6 +747,15 @@ pub struct SnapshotRecord {
     pub context: Option<crate::session_context::SessionContext>,
     pub activity: Option<crate::activity::ActivityDescriptor>,
 }
+pub(crate) const TRANSCRIPT_PAGE_HEADER: &str = "x-xmsg-observe-transcript-page";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptPageCapability {
+    PageV1,
+    Unavailable,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointDescriptor {
@@ -753,6 +764,8 @@ pub struct EndpointDescriptor {
     pub kind: EndpointKind,
     pub harness: Harness,
     pub state: RegistrationState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_page: Option<TranscriptPageCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1369,6 +1382,16 @@ pub fn project_snapshot_with_activity(
             kind: candidate.kind,
             harness: candidate.harness.clone(),
             state: candidate.state,
+            transcript_page: scope.transcript_page.map(|providers| {
+                if candidate.kind == EndpointKind::Instance
+                    && candidate.state == RegistrationState::Registered
+                    && providers.supports(&candidate.harness)
+                {
+                    TranscriptPageCapability::PageV1
+                } else {
+                    TranscriptPageCapability::Unavailable
+                }
+            }),
             source_at,
             label,
             context: candidate.context,
@@ -1394,11 +1417,15 @@ pub fn project_snapshot_with_activity(
                 && inactive(descriptor.state);
             if registered {
                 previous.state = RegistrationState::Registered;
+                previous.transcript_page = descriptor.transcript_page;
                 previous.label = descriptor.label.clone().or(previous.label.take());
             } else if identity_conflict || (previous.state != descriptor.state && !superseded) {
                 previous.kind = EndpointKind::Unknown;
                 previous.harness = Harness::Unknown;
                 previous.state = RegistrationState::Unknown;
+                previous.transcript_page = scope
+                    .transcript_page
+                    .map(|_| TranscriptPageCapability::Unavailable);
                 previous.label = None;
                 partial = true;
             } else if previous.label.is_none() {
@@ -2229,6 +2256,44 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(out).unwrap()["available"], "partial");
     }
+    #[test]
+    fn source_transcript_page_advertisement_matches_negotiated_descriptor() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../tests/vectors/mission-control/v1/transcript-page-descriptor.json"
+        ))
+        .unwrap();
+        let db = std::sync::Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        crate::harness_transcript::install(
+            &db,
+            crate::harness_transcript::Config {
+                codex: true,
+                claude_projects: BTreeMap::new(),
+                claude_project_roots: BTreeMap::new(),
+                agy_conversations: None,
+            },
+        );
+        let mut source = candidate(vector["id"].as_str().unwrap());
+        source.harness = Harness::Codex;
+        source.source_at = None;
+        let mut scope = scope(None, false);
+        let older = project_snapshot(&scope, vec![source.clone()], NOW, false).unwrap();
+        assert!(serde_json::to_value(&older.endpoints[0])
+            .unwrap()
+            .get("transcript_page")
+            .is_none());
+        scope.transcript_page = Some(crate::harness_transcript::page_providers(&db));
+        let current = project_snapshot(&scope, vec![source.clone()], NOW, false).unwrap();
+        assert_eq!(serde_json::to_value(&current.endpoints[0]).unwrap(), vector);
+        source.harness = Harness::Claude;
+        let disabled = project_snapshot(&scope, vec![source], NOW, false).unwrap();
+        assert_eq!(
+            disabled.endpoints[0].transcript_page,
+            Some(TranscriptPageCapability::Unavailable)
+        );
+    }
+
     #[test]
     fn snapshot_labels_require_effective_opt_in_and_utf8_bound() {
         let mut c = candidate(ID);

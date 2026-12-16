@@ -1454,6 +1454,7 @@ impl Issuer {
                             let scope = authority::Scope::Fleet;
                             let projection = protocol::Projection {
                                 reply_transport_ids: false,
+                                endpoint_pages: false,
                                 scope: &scope,
                                 grants,
                                 masked: &|node| masked.contains(node),

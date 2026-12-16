@@ -238,6 +238,8 @@ class Fixture:
         self.activity = {}          # endpoint id -> activity override
         self.lead_incarnation = 1
         self.ended = False          # add an ended (released) session on the workstation, active a moment ago
+        self.endpoint_page_connections = set()
+        self.endpoint_page_overrides = {}
         self.harness_tail = False
         self.harness_tail_legacy = False
         self.harness_tail_short = False
@@ -488,6 +490,9 @@ class Fixture:
             if self.reply_id_cap and "transcript" in caps and "reply_transport_ids" in offered:
                 caps.append("reply_transport_ids")
                 self.reply_id_connections.add(conn)
+            if not self.viewer and "endpoint_transcript_page" in (offered or []):
+                caps.append("endpoint_transcript_page")
+                self.endpoint_page_connections.add(conn)
             if not self.viewer and "send_attribution" in (offered or []):
                 caps.append("send_attribution")
             if not self.viewer and "read_continuity" in (offered or []):
@@ -765,6 +770,14 @@ class Fixture:
                 if kind == "fleet":
                     snap["nodes"] = [node for node in self.nodes() if node["node"] not in self.masked_nodes and
                                      (self.visible_nodes is None or node["node"] in self.visible_nodes)]
+                    if conn in self.endpoint_page_connections:
+                        for node in snap["nodes"]:
+                            for entry in node["endpoints"]:
+                                descriptor = entry["descriptor"]
+                                page = self.endpoint_page_overrides.get(descriptor["id"],
+                                    "page_v1" if descriptor["harness"] in ("codex", "claude", "agy") else "unavailable")
+                                if page is not None:
+                                    descriptor["transcript_page"] = page
                 elif kind == "attention":
                     snap["attention"] = self.attention
                 ws_send_text(conn, json.dumps(snap))
@@ -1762,6 +1775,41 @@ def cell_picker_host_filter(run):
         assert sessions(page, "active") == [conv_key(WS1, LEAD), conv_key(WS1, QUIET)], sessions(page, "active")
     finally:
         context.close()
+
+
+def cell_advertised_transcript_page(run):
+    caps = run.fx.caps
+    nodes = run.fx.nodes
+    def declared_nodes():
+        current = nodes()
+        for node in current:
+            for entry in node["endpoints"]:
+                if entry["descriptor"]["id"] == LEAD:
+                    entry["descriptor"]["harness"] = "declared-fixture"
+        return current
+    run.fx.nodes = declared_nodes
+    try:
+        for cap, denied, reason in (("page_v1", False, None),
+                                    (None, False, "page_unknown"),
+                                    ("unavailable", False, "page_unavailable"),
+                                    ("page_v1", True, "no_transcript_grant")):
+            run.fx.endpoint_page_overrides[LEAD] = cap
+            run.fx.caps = (lambda: [c for c in caps() if c != "harness_transcript"]) if denied else caps
+            start = len(run.fx.frames)
+            context, page = run.page(conv_hash(WS1, LEAD))
+            try:
+                if reason:
+                    expect(page.locator(f"[data-source-transcript-status='{reason}']")).to_be_visible()
+                    assert not [frame for frame in run.fx.frames[start:] if frame["type"] == "harness_transcript"]
+                else:
+                    expect(page.locator("[data-transcript-pane]")).to_contain_text(TX_USER)
+                    requests = [frame for frame in run.fx.frames[start:] if frame["type"] == "harness_transcript"]
+                    assert [(frame["node"], frame["session"]) for frame in requests] == [(WS1, LEAD.split("@")[0])]
+            finally:
+                context.close()
+    finally:
+        run.fx.caps = caps
+        run.fx.nodes = nodes
 
 
 def cell_empty_opens_transcript(run):
@@ -5154,6 +5202,7 @@ CELLS = {
     "picker-attention": cell_picker_attention,
     "picker-host-filter": cell_picker_host_filter,
     "empty-opens-transcript": cell_empty_opens_transcript,
+    "advertised-transcript-page": cell_advertised_transcript_page,
     "transcript-readonly": cell_transcript_readonly,
     "transcript-tail-anchor": cell_transcript_tail_anchor,
     "transcript-tail-retry": cell_transcript_tail_retry,

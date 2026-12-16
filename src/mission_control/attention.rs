@@ -201,6 +201,7 @@ mod tests {
         };
         node.endpoints.push(Endpoint {
             descriptor: EndpointDescriptor {
+                transcript_page: None,
                 id: "claude@laptop".into(),
                 node: "laptop".into(),
                 kind: EndpointKind::Instance,

@@ -1866,6 +1866,7 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
             activity_authority: Some(protocol::ActivityAuthority::Disabled),
             endpoints: vec![protocol::Endpoint {
                 descriptor: EndpointDescriptor {
+                    transcript_page: None,
                     id: "bad<id>\"@node-a".to_owned(),
                     node: "node-a".to_owned(),
                     kind: EndpointKind::Instance,
@@ -1897,6 +1898,7 @@ async fn populated_ssr_escaping_assets_and_fetch_metadata_edges() {
             activity_authority: Some(protocol::ActivityAuthority::Disabled),
             endpoints: vec![protocol::Endpoint {
                 descriptor: EndpointDescriptor {
+                    transcript_page: None,
                     id: "secret-agent@node-masked".to_owned(),
                     node: "fixture.node".to_owned(),
                     kind: EndpointKind::Instance,
@@ -3259,6 +3261,7 @@ async fn exercise_u6_collector(canary: &str) {
                 scope: "0".repeat(64),
                 observed_at: now,
                 endpoints: vec![EndpointDescriptor {
+                    transcript_page: None,
                     id: format!("{SESSION}@{node}"),
                     node: node.clone(),
                     kind: EndpointKind::Instance,
@@ -4573,6 +4576,7 @@ async fn scoped_harness_reviewer_redeems_and_fences_every_read() {
                 scope: "0".repeat(64),
                 observed_at: now,
                 endpoints: vec![EndpointDescriptor {
+                    transcript_page: None,
                     id: format!("{SESSION}@{node}"),
                     node: node.clone(),
                     kind: EndpointKind::Instance,

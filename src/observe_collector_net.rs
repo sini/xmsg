@@ -1698,6 +1698,9 @@ impl Client {
             if reply_transport_ids {
                 request = request.header(crate::observe_export::REPLY_ID_HEADER, "1");
             }
+            if direct_snapshot {
+                request = request.header(crate::observe_export::TRANSCRIPT_PAGE_HEADER, "1");
+            }
             let request = request
                 .body(Full::new(Bytes::from(body.unwrap_or_default())))
                 .map_err(|_| Error::Configuration)?;

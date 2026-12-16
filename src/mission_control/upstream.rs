@@ -489,6 +489,7 @@ impl ReadHub {
         // query by endpoint, not by the node that happened to report an exchange.
         let proj = Projection {
             reply_transport_ids: true,
+            endpoint_pages: false,
             viewer: false,
             scope: if session.is_some() {
                 &Scope::Fleet
@@ -658,7 +659,8 @@ impl ReadHub {
                             && d.state == RegistrationState::Registered)
                 } else {
                     d.state == RegistrationState::Registered
-                        && matches!(d.harness, Harness::Codex | Harness::Claude | Harness::Agy)
+                        && d.transcript_page
+                            != Some(crate::observe_export::TranscriptPageCapability::Unavailable)
                 }
         })?;
         let endpoint = &entry.descriptor;
@@ -786,6 +788,7 @@ impl ReadHub {
         };
         let proj = Projection {
             reply_transport_ids: false,
+            endpoint_pages: false,
             viewer: false,
             scope: &scope,
             grants,
@@ -855,6 +858,7 @@ impl ReadHub {
             let endpoints = (0..200)
                 .map(|index| Endpoint {
                     descriptor: EndpointDescriptor {
+                        transcript_page: None,
                         id: format!("agent-{index:03}@{name}"),
                         node: name.clone(),
                         kind: EndpointKind::Instance,
@@ -1356,6 +1360,7 @@ mod tests {
         };
         let projection = Projection {
             reply_transport_ids: false,
+            endpoint_pages: false,
             viewer: false,
             scope: &Scope::Fleet,
             grants: &[Scope::Fleet],
