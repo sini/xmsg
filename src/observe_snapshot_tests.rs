@@ -1040,6 +1040,19 @@ async fn declared_poll_activity_follows_the_live_registration() {
 
     let working = frame(&mut socket, report(address, "working")).await;
     assert_eq!(working["status"], "ok", "{working}");
+    let cutoff = crate::activity::model::ACTIVITY_STALE_WORKING_SECS as i64;
+    let address_id = address.split_once('@').unwrap().0;
+    fed.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE plugin_sessions SET activity = json_set(activity,
+            '$.descriptor.fresh_at', json_extract(activity, '$.descriptor.fresh_at') - ?1,
+            '$.descriptor.changed_at', json_extract(activity, '$.descriptor.changed_at') - ?1
+        ) WHERE address = ?2",
+            rusqlite::params![cutoff, address_id],
+        )
+        .unwrap();
     let (_, snapshot) = fixture.snapshot("?v=2").await;
     let active = endpoint(snapshot.clone(), address)["activity"].clone();
     assert_eq!(active["state"], "working", "{active}");
@@ -1061,9 +1074,17 @@ async fn declared_poll_activity_follows_the_live_registration() {
         .unwrap();
     let later_snapshot = serde_json::from_value(snapshot).unwrap();
 
-    let after_cutoff = std::time::Instant::now()
-        + Duration::from_secs(crate::activity::model::ACTIVITY_STALE_WORKING_SECS);
-    let (records, partial) = crate::observe_snapshot::scan_at(fed, after_cutoff);
+    fed.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE plugin_sessions SET activity = json_set(activity,
+            '$.reported_ms', json_extract(activity, '$.reported_ms') - ?1
+        ) WHERE address = ?2",
+            rusqlite::params![cutoff * 1000, address_id],
+        )
+        .unwrap();
+    let (records, partial) = crate::observe_snapshot::scan_at(fed, std::time::Instant::now());
     let silent = records
         .iter()
         .find(|record| format!("{}@{}", record.id, fed.node_name) == address)
@@ -1096,6 +1117,17 @@ async fn declared_poll_activity_follows_the_live_registration() {
     )
     .await;
 
+    assert_eq!(
+        frame(&mut socket, report(address, "working")).await["status"],
+        "ok"
+    );
+    let (_, snapshot) = fixture.snapshot("?v=2").await;
+    let fresh = endpoint(snapshot, address)["activity"].clone();
+    assert_eq!(fresh["state"], "working");
+    assert!(fresh["reason"].is_null());
+    assert!(fresh["revision"].as_u64().unwrap() > aged_revision);
+    assert!(fresh["fresh_at"].as_i64().unwrap() > active["fresh_at"].as_i64().unwrap());
+
     let idle = frame(&mut socket, report(address, "idle")).await;
     assert_eq!(idle["status"], "ok", "{idle}");
     let (_, snapshot) = fixture.snapshot("?v=2").await;
@@ -1103,7 +1135,7 @@ async fn declared_poll_activity_follows_the_live_registration() {
     assert_eq!(idle["state"], "idle", "{idle}");
     assert_eq!(idle["incarnation"], active["incarnation"]);
     assert_eq!(idle["state_epoch"], active["state_epoch"]);
-    assert!(idle["revision"].as_u64().unwrap() > aged_revision);
+    assert!(idle["revision"].as_u64().unwrap() > fresh["revision"].as_u64().unwrap());
 
     assert_eq!(
         frame(
