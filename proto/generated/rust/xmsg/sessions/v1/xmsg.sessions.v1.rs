@@ -107,4 +107,140 @@ impl ReadFailure {
         }
     }
 }
+/// Scoped by the authenticated actor at the owning session manager.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct OperationKey {
+    #[prost(string, tag = "1")]
+    pub operation_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Command {
+    #[prost(message, optional, tag = "1")]
+    pub key: ::core::option::Option<OperationKey>,
+    #[prost(oneof = "command::Action", tags = "2, 3")]
+    pub action: ::core::option::Option<command::Action>,
+}
+/// Nested message and enum types in `Command`.
+pub mod command {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Action {
+        #[prost(message, tag = "2")]
+        Stop(super::ExecutionRef),
+        #[prost(message, tag = "3")]
+        Interrupt(super::ExecutionRef),
+    }
+}
+/// Echo exactly the reviewed command and the authority-issued opaque intent.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Approval {
+    #[prost(message, optional, tag = "1")]
+    pub command: ::core::option::Option<Command>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub intent: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "3")]
+    pub expires_unix_ms: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandReceipt {
+    #[prost(message, optional, tag = "1")]
+    pub command: ::core::option::Option<Command>,
+    #[prost(enumeration = "Effect", tag = "2")]
+    pub effect: i32,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CommandResult {
+    #[prost(oneof = "command_result::Result", tags = "1, 2, 3")]
+    pub result: ::core::option::Option<command_result::Result>,
+}
+/// Nested message and enum types in `CommandResult`.
+pub mod command_result {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Prepared(super::Approval),
+        #[prost(message, tag = "2")]
+        Receipt(super::CommandReceipt),
+        #[prost(enumeration = "super::CommandFailure", tag = "3")]
+        Failure(i32),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum Effect {
+    Unspecified = 0,
+    Unknown = 1,
+    Admitted = 2,
+    Confirmed = 3,
+    Refused = 4,
+}
+impl Effect {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "EFFECT_UNSPECIFIED",
+            Self::Unknown => "EFFECT_UNKNOWN",
+            Self::Admitted => "EFFECT_ADMITTED",
+            Self::Confirmed => "EFFECT_CONFIRMED",
+            Self::Refused => "EFFECT_REFUSED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "EFFECT_UNSPECIFIED" => Some(Self::Unspecified),
+            "EFFECT_UNKNOWN" => Some(Self::Unknown),
+            "EFFECT_ADMITTED" => Some(Self::Admitted),
+            "EFFECT_CONFIRMED" => Some(Self::Confirmed),
+            "EFFECT_REFUSED" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum CommandFailure {
+    Unspecified = 0,
+    NotFound = 1,
+    Conflict = 2,
+    Stale = 3,
+    Expired = 4,
+    Denied = 5,
+    Unsupported = 6,
+    Invalid = 7,
+}
+impl CommandFailure {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "COMMAND_FAILURE_UNSPECIFIED",
+            Self::NotFound => "COMMAND_FAILURE_NOT_FOUND",
+            Self::Conflict => "COMMAND_FAILURE_CONFLICT",
+            Self::Stale => "COMMAND_FAILURE_STALE",
+            Self::Expired => "COMMAND_FAILURE_EXPIRED",
+            Self::Denied => "COMMAND_FAILURE_DENIED",
+            Self::Unsupported => "COMMAND_FAILURE_UNSUPPORTED",
+            Self::Invalid => "COMMAND_FAILURE_INVALID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "COMMAND_FAILURE_UNSPECIFIED" => Some(Self::Unspecified),
+            "COMMAND_FAILURE_NOT_FOUND" => Some(Self::NotFound),
+            "COMMAND_FAILURE_CONFLICT" => Some(Self::Conflict),
+            "COMMAND_FAILURE_STALE" => Some(Self::Stale),
+            "COMMAND_FAILURE_EXPIRED" => Some(Self::Expired),
+            "COMMAND_FAILURE_DENIED" => Some(Self::Denied),
+            "COMMAND_FAILURE_UNSUPPORTED" => Some(Self::Unsupported),
+            "COMMAND_FAILURE_INVALID" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
 // @@protoc_insertion_point(module)
