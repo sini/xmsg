@@ -52,6 +52,7 @@ in
         diff -ru expected ${./generated}
         export PYTHONPATH=${generated}/python
         python ${./client}/fixture.py
+        python ${./client}/controls.py
         touch "$out"
       '';
 }
