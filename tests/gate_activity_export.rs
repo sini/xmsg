@@ -1428,7 +1428,7 @@ fn serve_with_activity_answers_list_after_ingesting_hook_frames() {
     std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let run = tmp.path().join("run");
     let sessions = tmp.path().join("sessions");
-    for d in [&run, &sessions] {
+    for d in [tmp.path(), run.as_path(), sessions.as_path()] {
         std::fs::create_dir_all(d).unwrap();
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -1503,4 +1503,307 @@ fn serve_with_activity_answers_list_after_ingesting_hook_frames() {
         });
         assert_eq!(status.as_u16(), 200, "{body}");
     }
+}
+
+/// Onboarding proof: register an unseen declared harness (`onboarding-probe`) through the stock
+/// `register.sock` and a stock service (`onboarding-svc`) through the shared client
+/// (`xmsg::client::RegisteredService`) with zero production edits; verify canonical recipients,
+/// ordinary send + idempotent exact outcome/ID, poll/ack, reply correlation, and unauthorized negatives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn onboarding_proof_declared_harness_and_stock_service() {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use xmsg::client::{ClientOptions, ListQuery, RegisteredService};
+
+    let tmp = TempDir::new().unwrap();
+    let run = tmp.path().join("run");
+    let sessions = tmp.path().join("sessions");
+    for d in [tmp.path(), run.as_path(), sessions.as_path()] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let harnesses_file = tmp.path().join("harnesses.json");
+    std::fs::write(
+        &harnesses_file,
+        json!({
+            "harnesses": {
+                "onboarding-probe": {
+                    "delivery_mode": "poll",
+                    "id_pattern": "^[A-Za-z0-9._:-]{1,64}$",
+                    "capabilities": { "attachments": false }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let http_sock = run.join("http.sock");
+    let agent_sock = run.join("agent.sock");
+    let register_sock = run.join("register.sock");
+    let exe = std::env::current_exe().unwrap();
+    struct Guard(std::process::Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut _daemon = Guard(
+        spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+            .scrub_agy_env()
+            .env("HOME", tmp.path())
+            .env("XDG_RUNTIME_DIR", &run)
+            .env_remove("XMSG_HOST_LABEL")
+            .arg("serve")
+            .arg("--db-path")
+            .arg(tmp.path().join("xmsg.db"))
+            .arg("--sessions-dir")
+            .arg(&sessions)
+            .arg("--http-sock")
+            .arg(&http_sock)
+            .arg("--agent-sock")
+            .arg(&agent_sock)
+            .arg("--register-sock")
+            .arg(&register_sock)
+            .arg("--harnesses-file")
+            .arg(&harnesses_file)
+            .arg("--svc-exe")
+            .arg(format!("onboarding-svc={}", exe.display()))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn xmsg serve"),
+    );
+
+    for _ in 0..1200 {
+        if UnixStream::connect(&register_sock).is_ok()
+            && UnixStream::connect(&agent_sock).is_ok()
+            && UnixStream::connect(&http_sock).is_ok()
+        {
+            break;
+        }
+        if let Ok(Some(st)) = _daemon.0.try_wait() {
+            panic!("xmsg serve exited early: {st}");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let send_line = |stream: &mut UnixStream,
+                     reader: &mut std::io::BufReader<UnixStream>,
+                     val: serde_json::Value|
+     -> serde_json::Value {
+        let mut raw = serde_json::to_vec(&val).unwrap();
+        raw.push(b'\n');
+        stream.write_all(&raw).unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // 1. Unauthorized negatives: undeclared harness on register.sock and unconfigured service.
+    {
+        let mut bad_stream = UnixStream::connect(&register_sock).unwrap();
+        let mut bad_reader = std::io::BufReader::new(bad_stream.try_clone().unwrap());
+        let err = send_line(
+            &mut bad_stream,
+            &mut bad_reader,
+            json!({ "harness": "unseen-undeclared" }),
+        );
+        assert_eq!(err["status"], "error", "undeclared harness: {err}");
+        assert_eq!(err["error"], "bad_request", "undeclared harness: {err}");
+    }
+    let bad_svc_err = RegisteredService::register(ClientOptions {
+        register_socket: register_sock.clone(),
+        agent_socket: agent_sock.clone(),
+        max_frame_bytes: 400_000,
+        operation_timeout: Duration::from_secs(5),
+        service: "unauthorized-svc".into(),
+        expected_node: None,
+        daemon_uid: xmsg::client::current_uid(),
+    })
+    .await;
+    assert!(
+        bad_svc_err.is_err(),
+        "unconfigured service registration must be refused"
+    );
+
+    // 2. Register unseen declared harness `onboarding-probe` over stock register.sock in its own
+    //    child process so caller attribution has distinct PIDs for the harness and the service.
+    let mut probe_child = Guard(
+        spawn::command("python3")
+            .arg("-u")
+            .arg("-c")
+            .arg(
+                r#"import json, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5.0)
+s.connect(sys.argv[1])
+f = s.makefile('rw', encoding='utf-8', buffering=1)
+for line in sys.stdin:
+    f.write(line)
+    f.flush()
+    resp = f.readline()
+    if not resp:
+        sys.exit(1)
+    sys.stdout.write(resp)
+    sys.stdout.flush()
+"#,
+            )
+            .arg(&register_sock)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn onboarding-probe child"),
+    );
+    let mut probe_in = probe_child.0.stdin.take().unwrap();
+    let mut probe_out = std::io::BufReader::new(probe_child.0.stdout.take().unwrap());
+    let probe_rpc = |pin: &mut std::process::ChildStdin,
+                     pout: &mut std::io::BufReader<std::process::ChildStdout>,
+                     val: serde_json::Value|
+     -> serde_json::Value {
+        let mut raw = serde_json::to_vec(&val).unwrap();
+        raw.push(b'\n');
+        pin.write_all(&raw).unwrap();
+        pin.flush().unwrap();
+        let mut line = String::new();
+        pout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let hello = probe_rpc(
+        &mut probe_in,
+        &mut probe_out,
+        json!({ "harness": "onboarding-probe" }),
+    );
+    assert_eq!(hello["status"], "ok", "declared harness hello: {hello}");
+    let reg = probe_rpc(
+        &mut probe_in,
+        &mut probe_out,
+        json!({ "action": "register", "request_id": "r1", "session": "ses_onboard" }),
+    );
+    assert_eq!(reg["status"], "ok", "declared harness register: {reg}");
+    let probe_addr = reg["address"].as_str().unwrap().to_owned();
+
+    // 3. Register stock service `onboarding-svc` through shared client.
+    let mut svc = RegisteredService::register(ClientOptions {
+        register_socket: register_sock.clone(),
+        agent_socket: agent_sock.clone(),
+        max_frame_bytes: 400_000,
+        operation_timeout: Duration::from_secs(5),
+        service: "onboarding-svc".into(),
+        expected_node: None,
+        daemon_uid: xmsg::client::current_uid(),
+    })
+    .await
+    .unwrap();
+    let svc_addr = svc.address().unwrap().to_owned();
+
+    // 4. Canonical recipients list includes both the declared harness and stock service.
+    let listed = svc.list(ListQuery::default()).await.unwrap();
+    assert!(
+        listed.recipients.iter().any(|r| r.address == probe_addr
+            && r.kind == "instance"
+            && r.harness.as_deref() == Some("onboarding-probe")),
+        "missing declared harness in recipients: {:?}",
+        listed.recipients
+    );
+    assert!(
+        listed
+            .recipients
+            .iter()
+            .any(|r| r.address == svc_addr && r.kind == "service"),
+        "missing stock service in recipients: {:?}",
+        listed.recipients
+    );
+
+    // 5. Ordinary send from stock service to declared harness, with idempotency (exact outcome & id once).
+    let sent1 = svc
+        .send(&probe_addr, "hello onboarding-probe", Some("onboard-k1"))
+        .await
+        .unwrap();
+    assert_eq!(sent1.address, probe_addr);
+    let sent2 = svc
+        .send(&probe_addr, "hello onboarding-probe", Some("onboard-k1"))
+        .await
+        .unwrap();
+    assert_eq!(sent2.message_id, sent1.message_id);
+
+    // 6. Declared harness polls, receives once, and acks over register.sock.
+    let (probe_in, probe_out) = tokio::task::spawn_blocking({
+        let msg_id = sent1.message_id.clone();
+        let svc_addr = svc_addr.clone();
+        move || {
+            let delivered = probe_rpc(
+                &mut probe_in,
+                &mut probe_out,
+                json!({ "action": "poll", "request_id": "p1", "wait": 2 }),
+            );
+            assert_eq!(delivered["action"], "deliver", "{delivered}");
+            assert_eq!(delivered["message_id"], msg_id);
+            assert_eq!(delivered["from_name"], svc_addr);
+            assert_eq!(delivered["text"], "hello onboarding-probe");
+            let ack = probe_rpc(
+                &mut probe_in,
+                &mut probe_out,
+                json!({
+                    "action": "ack",
+                    "request_id": "a1",
+                    "session": "ses_onboard",
+                    "message_id": msg_id
+                }),
+            );
+            assert_eq!(ack["status"], "ok", "{ack}");
+            let empty = probe_rpc(
+                &mut probe_in,
+                &mut probe_out,
+                json!({ "action": "poll", "request_id": "p2", "wait": 0 }),
+            );
+            assert_eq!(empty["action"], "timeout", "{empty}");
+            (probe_in, probe_out)
+        }
+    })
+    .await
+    .unwrap();
+
+    // 7. Declared harness replies to original message; stock service polls & acks reply.
+    let (mut probe_in, mut probe_out) = (probe_in, probe_out);
+    let reply_id = tokio::task::spawn_blocking({
+        let msg_id = sent1.message_id.clone();
+        move || {
+            let rep = probe_rpc(
+                &mut probe_in,
+                &mut probe_out,
+                json!({
+                    "action": "reply",
+                    "request_id": "rep1",
+                    "session": "ses_onboard",
+                    "message_id": msg_id,
+                    "text": "reply from onboarding-probe"
+                }),
+            );
+            assert_eq!(rep["status"], "ok", "declared reply failed: {rep}");
+            assert_eq!(rep["reply"]["pushOutcome"], "pushed", "{rep}");
+            rep["reply"]["pushedMessageId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing pushedMessageId in {rep}"))
+                .to_owned()
+        }
+    })
+    .await
+    .unwrap();
+
+    let delivered_reply = svc
+        .poll(2)
+        .await
+        .unwrap()
+        .expect("expected reply at service");
+    assert_eq!(delivered_reply.message_id(), reply_id);
+    assert_eq!(
+        delivered_reply.in_reply_to(),
+        Some(sent1.message_id.as_str())
+    );
+    svc.ack(&reply_id).await.unwrap();
 }
