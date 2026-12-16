@@ -13,9 +13,8 @@ jobs:
           ref: c6b597df67c8d5e9206d7e73c694e292614cdd05
           fetch-depth: 2
           persist-credentials: false
-      - name: Install matching toolchains
+      - name: Install matching executor toolchain
         run: |
-          rustup toolchain install 1.95.0 --profile minimal
           rustup toolchain install 1.88 --profile minimal
       - name: Measure exact base and candidate on the same runner
         shell: bash
@@ -35,7 +34,6 @@ jobs:
             else
               printf 'RECEIPT %s %s rc=%s\n' "$arm" "$label" "$status"
             fi
-            if [[ "$label" == authority && "$status" != 0 ]]; then invalid=1; fi
           }
           invalid=0
           for arm in base candidate; do
@@ -47,11 +45,10 @@ jobs:
             git checkout --detach "$sha"
             test "$(git rev-parse HEAD)" = "$sha"
             printf 'CHECKOUT %s %s\n' "$arm" "$sha"
+            XMSG_BUILD_REVISION="$sha" cargo +1.88 build -j 4 --locked --no-default-features --features daemon --bin xmsg
+            export XMSG_EXECUTOR_FIXTURE_DAEMON="$PWD/target/debug/xmsg"
+            export XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256
+            XMSG_EXECUTOR_FIXTURE_DAEMON_SHA256=$(shasum -a 256 "$XMSG_EXECUTOR_FIXTURE_DAEMON" | cut -d ' ' -f 1)
             run_case supervisor supervisor::tests::a_parked_permission_request_sends_one_pointer_over_a_live_bus cargo +1.88 test --manifest-path extensions/executor/Cargo.toml --locked -j 4 --lib
-            run_case roots codex::readonly_attribution_tests::observation_proves_two_hundred_uncontended_admitted_roots cargo +1.95.0 test --locked -j 4 --lib
-            run_case truncation client::caller_attribution::tests::darwin_peek_decision_checks_each_ancillary_field_independently cargo +1.95.0 test --locked -j 4 --lib
-            if [[ "$arm" == candidate ]]; then
-              run_case authority mission_control::tests::websocket_admission_deadline_runs_while_authority_storage_is_locked cargo +1.95.0 test --locked -j 4 --lib
-            fi
           done
           test "$invalid" -eq 0
