@@ -1551,7 +1551,7 @@ fn o3_claude_codex_agy_holders_and_lifecycle() {
         "O1a codex holder must be listed: {cx_list}"
     );
 
-    // Healthy restart keeps all 8 codex:1 tag rows in session_tag (precondition for O3g)
+    // Healthy restart keeps all 8 same-owner tag rows in session_tag (precondition for O3g)
     d.stop();
     d.spawn(BIN);
     {
@@ -1569,7 +1569,7 @@ fn o3_claude_codex_agy_holders_and_lifecycle() {
         );
     }
 
-    // O3g + O3e: park (exit owner) and resume on new owner -> generation increments to codex:2;
+    // O3g + O3e: park (exit owner) and resume on new owner -> replacement generation increments;
     // none of the 8 old tags is listed; re-add "t" succeeds with tags == ["t"] (O3e); 8 fresh adds succeed and 9th is refused (O3g, kills M3-gen).
     writeln!(codex_in1, "quit").unwrap();
     drop(codex_in1);
