@@ -1,0 +1,97 @@
+syntax = "proto3";
+
+package xmsg.directory.v1;
+
+service Directory {
+  rpc Snapshot(Selection) returns (Inventory);
+  rpc Watch(Resume) returns (stream Update);
+}
+
+message Selection {
+  string source_id = 1;
+  string scope_id = 2;
+}
+
+message Resume {
+  Selection selection = 1;
+  bytes after = 2;
+}
+
+enum TranscriptPage {
+  TRANSCRIPT_PAGE_UNSPECIFIED = 0;
+  TRANSCRIPT_PAGE_UNAVAILABLE = 1;
+  TRANSCRIPT_PAGE_V1 = 2;
+}
+
+enum Kind {
+  KIND_UNKNOWN = 0;
+  KIND_INSTANCE = 1;
+  KIND_SUBAGENT = 2;
+  KIND_SERVICE = 3;
+}
+
+enum Registration {
+  REGISTRATION_UNKNOWN = 0;
+  REGISTRATION_REGISTERED = 1;
+  REGISTRATION_RELEASED = 2;
+  REGISTRATION_SEEN = 3;
+}
+
+message Activity {
+  enum State {
+    STATE_UNKNOWN = 0;
+    STATE_IDLE = 1;
+    STATE_WORKING = 2;
+    STATE_BLOCKED = 3;
+  }
+  State state = 1;
+  string state_epoch = 2;
+  uint64 incarnation = 3;
+  uint64 revision = 4;
+  int64 changed_at = 5;
+  int64 fresh_at = 6;
+  optional string block = 7;
+  optional string reason = 8;
+}
+
+message Endpoint {
+  string id = 1;
+  string node = 2;
+  Kind kind = 3;
+  string harness = 4;
+  Registration registration = 5;
+  // Absent means no evidence. Never infer this value from harness.
+  optional TranscriptPage transcript_page = 6;
+  Activity activity = 7;
+  optional int64 source_at = 8;
+  optional string label = 9;
+}
+
+message Inventory {
+  enum Coverage {
+    COVERAGE_UNKNOWN = 0;
+    COVERAGE_COMPLETE = 1;
+    COVERAGE_PARTIAL = 2;
+    COVERAGE_UNAVAILABLE = 3;
+  }
+  repeated Endpoint endpoints = 1;
+  bytes after = 2;
+  int64 observed_at = 3;
+  Coverage coverage = 4;
+  bool activity_complete = 5;
+  bool truncated = 6;
+}
+
+message Update {
+  enum Gap {
+    GAP_UNSPECIFIED = 0;
+    GAP_RESET_REQUIRED = 1;
+    GAP_EPOCH_CHANGED = 2;
+    GAP_LAGGED = 3;
+  }
+  oneof result {
+    Inventory replacement = 1;
+    Gap gap = 2;
+    bytes ready = 3;
+  }
+}
