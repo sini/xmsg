@@ -237,6 +237,7 @@
       {"tests": 3, "desc": "MCP team spawn resolves ambiguity by lookup, reports effect_unknown, recovers late commit"},
       {"tests": 2, "desc": "MC executor carrier retries pre-commit contention and returns executor_busy"},
       {"tests": 1, "desc": "shared Sessions contract conformance for Codex and declared poll"},
+      {"tests": 1, "desc": "direct mail intent digest binds origin and deadline"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
