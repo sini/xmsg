@@ -9908,11 +9908,37 @@ fn asserted_spawn_lead_has_no_binding_or_inbox_delivery() {
         stop.store(true, Ordering::Release);
         servers.join().unwrap();
         assert_eq!(
-            control["structuredContent"]["lead"]["address"], caller,
+            control["structuredContent"]["code"], "replyable_brief_unsupported",
             "{control}"
         );
         refused
     });
+
+    // The headless fixture cannot hand back a brief. Exercise its notice path
+    // through the existing owner lifecycle API after both MCP spawns refused.
+    {
+        let journal = service.journal.lock().unwrap();
+        let count: u32 = journal
+            .db
+            .query_row("SELECT COUNT(*) FROM stall_lead_bindings", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+    let (stream, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let control = service
+        .lifecycle_from_frame(
+            &stream,
+            crate::control::LifecycleCall {
+                request: ControlRequest::dispatch("control".into(), "fixture".into()),
+                caller_context: None,
+            },
+            None,
+            Some(&caller),
+        )
+        .unwrap();
+    assert_eq!(control.lead_address.as_deref(), Some(caller.as_str()));
 
     let now = crate::runtime_process::unix_now().unwrap();
     let (bindings, caller_execution) = {
