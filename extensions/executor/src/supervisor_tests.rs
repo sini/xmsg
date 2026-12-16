@@ -3312,7 +3312,8 @@ fn spawn_broker(f: &Fixture, point: &str, backend: Option<PathBuf>) -> (FixtureD
 }
 fn broker_at_barrier(f: &Fixture, point: &str) -> (FixtureDaemon, UnixStream, serde_json::Value) {
     let (mut broker, parent) = spawn_broker(f, point, None);
-    let event = match read_frame(&parent) {
+    let event = match read_frame_until(&parent, std::time::Instant::now() + Duration::from_secs(30))
+    {
         Ok(event) => event,
         Err(error) => {
             let status = broker.try_wait().unwrap();
