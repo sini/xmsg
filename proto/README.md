@@ -176,11 +176,12 @@ with protoc available. No daemon setting starts this route.
    The associated data starts with ASCII `xmsg.federation.v1/mail`, NUL and one
    byte (0 request, 1 result), then source and destination UTF-8 strings each
    prefixed by a u32 byte length, a random 16-byte link incarnation, u64 call ID,
-   i32 method and i64 Unix expiry in milliseconds. All integers are big-endian.
+   i32 method, i64 Unix expiry in milliseconds and two u64 endpoint generations
+   (source, destination). All integers are big-endian.
    Append the exact 64-byte request signature for a result. Sign the existing
    envelope transcript (domain, associated data, encapsulated key and SHA-256
-   of ciphertext) with the endpoint's Ed25519 key. The remote certificate and
-   X25519 encryption key come from trusted endpoint configuration. An unverified
+   of ciphertext) with the endpoint's dedicated Ed25519 key. Both generations
+   come from verified, peer-scoped endpoint records. An unverified
    transport error is never a destination receipt.
 3. The staged server admits at most 16 active operations per listener. A frame
    is limited to the node body limit plus 8192 bytes. The caller gives each
@@ -190,13 +191,65 @@ with protoc available. No daemon setting starts this route.
    permitted. It checks the same sealed intent and reads existing custody state
    without resolving a target or enqueuing work. An absent record yields GAP.
    Exhaustion leaves the outcome unresolved. Resume later with `link::reconcile`.
-4. Cutover requires endpoint evidence in both directions. A leaf with only a
-   hub route needs the destination signing certificate and encryption key. The
-   destination needs the source certificate, encryption key and a current Send
-   grant for that source, even if it already grants the hub relaying rights.
-   The hub needs a pinned, reachable destination. This slice has no endpoint-key
-   distribution or rotation workflow. CA-only endpoints, original-source IP
-   predicates, intermediary filters requiring plaintext, a destination behind
-   another outbound-only link and multi-hop delivery require separate support.
-   Preserve those constraints until equivalent enforcement exists. Do not cut
-   those profiles over on the strength of the pinned one-hop fixture.
+4. Overlap permits an outstanding call to use its original generation until
+   retirement or expiry. If either end rotates while Submit is in flight,
+   discard the stale response and reconcile the same intent under current keys.
+   An old operation never re-enters Submit to recover a receipt.
+
+## Endpoint enrollment and rotation
+
+This is an opt-in library workflow for one hub and two endpoints. The existing
+federation certificate attests the node. Neither the hub's word nor a human
+login can enroll another node. Existing principal and target checks still apply
+when the destination processes mail.
+
+1. **Inventory first.** Call `link::dry_run(&state, &intended_nodes)` on each
+   endpoint with canonical remote node names, including correspondents hidden
+   behind a default route. The result covers configured peers, admitted leaves
+   and those names. It reads policy and publication metadata without issuing keys
+   or contacting peers. Ignore an intermediary's own entry if it only forwards.
+   It cannot infer who uses an unknown remote mailbox or prove route availability.
+2. **Approve both correspondents.** A leaf knowing only its hub needs the exact
+   destination federation identity. A destination knowing only its hub needs the
+   source identity. Use the existing trusted CA bundle plus exact URI or the
+   existing verified pin and grant Send for the necessary principal and target.
+   Keep forward and relayed permissions on the respective hops. A route cannot
+   supply a trust anchor. Leave original-IP requirements, relay plaintext filters,
+   multi-hop and outbound-only destinations on their supported paths until
+   equivalent enforcement is available.
+3. **Enroll once per endpoint.** Construct `link::Keys::new(private_dir, peer)`
+   with the canonical peer name. At the receiver call
+   `keys.enroll(&state, expires_at, None).await`, then on the outbound source
+   call `keys.enroll(&state, expires_at, Some("hub")).await`. Expiry is absolute
+   Unix seconds within the issuing certificate's validity. A repeated enrollment
+   keeps the installed generation. ExchangeKeys forwards only public, signed
+   records, no private material. The hub can delay the exchange but cannot
+   substitute its own binding. Endpoints store private files in an owner-only
+   directory, separate from the public records in the pairing authority database.
+4. **Rotate with overlap.** Call `keys.rotate(&state, expires_at)` at the
+   rotating end. Run `keys.synchronize(&state, "hub").await` from the source
+   and verify the new generations before retirement. Then call
+   `keys.revoke_through(&state, old_generation)` on the issuer and synchronize
+   again. Retirement is local until a peer receives the signed update. A
+   disconnected peer cannot learn an immediate revocation. Never treat a
+   failed sync as fleet-wide retirement. The authority keeps the high-water
+   mark and rejects rollback, same-generation key changes and retired generations
+   across reopen. Retirement disables use and does not erase local private files.
+   A federation certificate replacement requires fresh endpoint publication.
+5. **Verify.** With protoc available, run `cargo test --locked --features mail-grpc --test enroll_hub endpoint_publications` and the LINK tests above. The first
+   uses separate federation CA bundles, a dynamically admitted outbound-only
+   leaf and a real destination inbox. The second covers pinned peers, overlap,
+   retirement, lost responses and rotation during Submit. No fleet activation
+   or automatic peer approval is included.
+
+### Public record format
+
+KeyPublication carries the existing deterministic CBOR RecordPayload in tagged
+COSE Sign1, using ES256 or Ed25519 under the current federation identity. External
+AAD is ASCII `xmsg-e2e-record/1/link`, NUL, then origin and destination prefixed by
+their u32 UTF-8 lengths, the u64 retirement floor and a 32-byte exchange nonce.
+Integers are big-endian. The response echoes the nonce under its own signature.
+The node's URI (or pinned canonical name), certificate chain, lifetime, separate
+X25519 and Ed25519 public keys, key IDs and generation are inside the signed
+record. No delegation entries are accepted. Endpoints reject a missing or stale
+record rather than deriving mail keys from a hop credential.
