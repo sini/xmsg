@@ -3892,6 +3892,7 @@ fn teams_mcp_synthetic_agy_parent() {
     exercise_teams_parent("agy");
 }
 
+#[cfg(target_os = "linux")]
 fn teams_fixture_bus(
     root: &Path,
     register: &str,
@@ -3907,6 +3908,7 @@ fn teams_fixture_bus(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn exercise_teams_parent(harness: &str) {
     use std::io::{BufRead, BufReader};
 
