@@ -1041,13 +1041,29 @@ async fn declared_poll_activity_follows_the_live_registration() {
     let working = frame(&mut socket, report(address, "working")).await;
     assert_eq!(working["status"], "ok", "{working}");
     let (_, snapshot) = fixture.snapshot("?v=2").await;
-    let active = endpoint(snapshot, address)["activity"].clone();
+    let active = endpoint(snapshot.clone(), address)["activity"].clone();
     assert_eq!(active["state"], "working", "{active}");
     assert!(active["fresh_at"].as_i64().is_some_and(|at| at > 0));
 
+    let active_snapshot = serde_json::from_value(snapshot).unwrap();
+    let unrelated = frame(
+        &mut socket,
+        json!({"action":"register","request_id":"unrelated","session":"other-thread"}),
+    )
+    .await;
+    let unrelated = unrelated["address"].as_str().unwrap();
+    let mut unrelated_update = report(unrelated, "idle");
+    unrelated_update["session"] = json!("other-thread");
+    assert_eq!(frame(&mut socket, unrelated_update).await["status"], "ok");
+    let (_, snapshot) = fixture.snapshot("?v=2").await;
+    let unrelated_revision = endpoint(snapshot.clone(), unrelated)["activity"]["revision"]
+        .as_u64()
+        .unwrap();
+    let later_snapshot = serde_json::from_value(snapshot).unwrap();
+
     let after_cutoff = std::time::Instant::now()
         + Duration::from_secs(crate::activity::model::ACTIVITY_STALE_WORKING_SECS);
-    let (records, _) = crate::observe_snapshot::scan_at(fed, after_cutoff);
+    let (records, partial) = crate::observe_snapshot::scan_at(fed, after_cutoff);
     let silent = records
         .iter()
         .find(|record| format!("{}@{}", record.id, fed.node_name) == address)
@@ -1059,20 +1075,26 @@ async fn declared_poll_activity_follows_the_live_registration() {
     assert_eq!(silent.reason, Some(crate::activity::ActivityReason::Aged));
     assert!(silent.revision > active["revision"].as_u64().unwrap());
 
-    let (_, snapshot) = fixture.snapshot("?v=2").await;
-    let aged = endpoint(snapshot, address)["activity"].clone();
-    assert_eq!(aged["state"], "unknown");
-    assert_eq!(aged["reason"], "aged");
-    assert_eq!(aged["fresh_at"], active["fresh_at"]);
+    assert_eq!(silent.fresh_at, active["fresh_at"].as_i64().unwrap());
 
-    assert_eq!(
-        frame(&mut socket, report(address, "working")).await["status"],
-        "ok"
-    );
-    let (_, snapshot) = fixture.snapshot("?v=2").await;
-    let recovered = endpoint(snapshot, address)["activity"].clone();
-    assert_eq!(recovered["state"], "working");
-    assert!(recovered["revision"].as_u64().unwrap() > aged["revision"].as_u64().unwrap());
+    assert!(silent.revision < unrelated_revision);
+    let aged_revision = silent.revision;
+    let scope =
+        crate::observe_export::Scope::new(&fed.node_name, "collector", None, false).unwrap();
+    let aged_snapshot = crate::observe_export::project_snapshot_with_activity(
+        &scope,
+        records,
+        crate::storage::now_epoch_secs(),
+        partial,
+        crate::activity::runtime_snapshot_activity(&fed.db),
+    )
+    .unwrap();
+    check_poll_activity_watch(
+        [active_snapshot, later_snapshot, aged_snapshot],
+        address,
+        unrelated,
+    )
+    .await;
 
     let idle = frame(&mut socket, report(address, "idle")).await;
     assert_eq!(idle["status"], "ok", "{idle}");
@@ -1081,7 +1103,7 @@ async fn declared_poll_activity_follows_the_live_registration() {
     assert_eq!(idle["state"], "idle", "{idle}");
     assert_eq!(idle["incarnation"], active["incarnation"]);
     assert_eq!(idle["state_epoch"], active["state_epoch"]);
-    assert!(idle["revision"].as_u64().unwrap() > recovered["revision"].as_u64().unwrap());
+    assert!(idle["revision"].as_u64().unwrap() > aged_revision);
 
     assert_eq!(
         frame(
@@ -1116,4 +1138,161 @@ async fn declared_poll_activity_follows_the_live_registration() {
     assert!(endpoint(snapshot, next_address)["activity"].is_null());
 
     server.abort();
+}
+
+async fn check_poll_activity_watch(
+    [active, later, aged]: [crate::observe_export::ExportSnapshot; 3],
+    address: &str,
+    unrelated: &str,
+) {
+    use crate::observe_collector_store::{CachedSnapshot, NodeStatus, NodeView};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    let now = crate::storage::now_epoch_secs();
+    let oidc = crate::enroll_oidc::signed_fixture::Fixture::new_at(now).await;
+    let directory = tempfile::tempdir().unwrap();
+    let node = active.node.clone();
+    let settings = crate::mission_control::tests::config(&oidc.issuer());
+    let (issuer, _, owner) = crate::mission_control::tests::remote_command_fixture(
+        &oidc,
+        &directory,
+        settings,
+        &node,
+        "poll-owner",
+    )
+    .await;
+    let collector = crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+    let hub = collector.command_read_hub();
+    let publish = |snapshot, at| {
+        hub.accept_poll(
+            NodeView {
+                failure: None,
+                origin_hub: None,
+                history_hidden: false,
+                has_stored_history: false,
+                node: node.clone(),
+                status: NodeStatus::Healthy,
+                events: vec![],
+                latest_snapshot: Some(CachedSnapshot {
+                    origin_hub: None,
+                    snapshot,
+                    received_at: at,
+                    source_age_seconds: 0,
+                    receipt_age_seconds: 0,
+                }),
+                cursor: None,
+                gaps: vec![],
+                truncated: false,
+                backfill: false,
+                last_activity: None,
+            },
+            Some(at),
+            false,
+            at,
+        )
+        .unwrap();
+    };
+
+    let connect = async |cursor: Option<String>| {
+        let mut upgrade = format!(
+            "{}/v1/mission-control/session",
+            collector.url.replacen("http", "ws", 1)
+        )
+        .into_client_request()
+        .unwrap();
+        let headers = upgrade.headers_mut();
+        headers.insert("origin", issuer.config().public_origin.parse().unwrap());
+        headers.insert(
+            "sec-websocket-protocol",
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        headers.insert(
+            "cookie",
+            format!("__Host-mc_session={}", owner.handle)
+                .parse()
+                .unwrap(),
+        );
+        let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+        let mut subscribe =
+            json!({"v":1,"type":"subscribe","id":2,"sub":"watch","scope":{"kind":"fleet"}});
+        if let Some(cursor) = cursor {
+            subscribe["cursor"] = json!(cursor);
+        }
+        for body in [
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["observe","activity"]}),
+            subscribe,
+        ] {
+            socket
+                .send(Message::Text(body.to_string().into()))
+                .await
+                .unwrap();
+        }
+        socket
+    };
+    async fn read(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        found: impl Fn(&Value) -> bool,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Message::Text(text) = socket.next().await.unwrap().unwrap() {
+                    let frame: Value = serde_json::from_str(&text).unwrap();
+                    assert_ne!(frame["type"], "error", "{frame}");
+                    if found(&frame) {
+                        return frame;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected observation frame")
+    }
+    let changed = |endpoint: &str| {
+        let endpoint = endpoint.to_owned();
+        move |frame: &Value| {
+            frame["type"] == "event" && frame["delta"]["descriptor"]["id"] == endpoint
+        }
+    };
+    let page = |frame: &Value| frame["type"] == "snapshot" && frame["nodes"][0]["node"] == node;
+    let page_state = |frame: &Value| {
+        frame["nodes"][0]["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|endpoint| endpoint["descriptor"]["id"] == address)
+            .unwrap_or_else(|| panic!("endpoint missing from {frame}"))["activity"]["state"]
+            .clone()
+    };
+
+    publish(active, now);
+    let mut watching = connect(None).await;
+    assert_eq!(page_state(&read(&mut watching, page).await), "working");
+    publish(later, now + 1);
+    let later_event = read(&mut watching, changed(unrelated)).await;
+    let cursor = later_event["cursor"].as_str().unwrap().to_owned();
+    publish(aged, now + 2);
+    let aged_event = read(&mut watching, changed(address)).await;
+    assert_eq!(aged_event["delta"]["activity"]["state"], "unknown");
+    assert_eq!(aged_event["delta"]["activity"]["reason"], "aged");
+    assert!(
+        aged_event["delta"]["activity"]["revision"]
+            .as_u64()
+            .unwrap()
+            < later_event["delta"]["activity"]["revision"]
+                .as_u64()
+                .unwrap()
+    );
+    drop(watching);
+
+    let mut reconnect = connect(Some(cursor)).await;
+    let mode = read(&mut reconnect, |frame| frame["type"] == "subscribed").await;
+    assert_eq!(mode["mode"], "resume");
+    let replay = read(&mut reconnect, changed(address)).await;
+    assert_eq!(replay["delta"]["activity"], aged_event["delta"]["activity"]);
+
+    let mut fresh_page = connect(None).await;
+    assert_eq!(page_state(&read(&mut fresh_page, page).await), "unknown");
 }
