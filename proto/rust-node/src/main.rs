@@ -10,6 +10,9 @@ use tokio_stream::{wrappers::TcpListenerStream, Stream, StreamExt};
 use tonic::{Request, Response, Status};
 use xmsg::observe_collector_store::{NodePolicy, Store};
 
+mod directory;
+mod watch;
+
 mod wire {
     tonic::include_proto!("xmsg.history.v1");
 }
@@ -19,14 +22,18 @@ use wire::{
     *,
 };
 
+#[derive(Clone)]
 struct Node {
-    store: Store,
+    store: Arc<Store>,
+    changes: tokio::sync::broadcast::Sender<()>,
     tokens: PathBuf,
     stall: bool,
 }
 
 fn seed(dir: &Path, mode: &str) -> Store {
     let (advance, last, epoch) = match mode {
+        "live" => (0, 4, "ep1"),
+        "resume" => (3600, 6, "ep1"),
         "stall" => (0, 4, "ep1"),
         "late" => (3600, 6, "ep1"),
         "expire" => (9 * 86400, 7, "ep1"),
@@ -47,6 +54,19 @@ fn seed(dir: &Path, mode: &str) -> Store {
     .unwrap();
     let before = store.cursor("journal").unwrap();
     let start = if mode == "rotate" { 0 } else { before.next };
+    let last = if mode == "expire" {
+        start + 1
+    } else {
+        last.max(start)
+    };
+    ingest(&store, start, last, epoch, now);
+    directory::seed(&store, last, now);
+    store.maintain().unwrap();
+    store
+}
+
+fn ingest(store: &Store, start: i64, last: i64, epoch: &str, now: i64) {
+    let before = store.cursor("journal").unwrap();
     let events: Vec<_> = (start + 1..=last)
         .map(|seq| {
             serde_json::json!({
@@ -62,8 +82,40 @@ fn seed(dir: &Path, mode: &str) -> Store {
     }))
     .unwrap();
     store.ingest_page("journal", &before, page).unwrap();
-    store.maintain().unwrap();
-    store
+}
+
+fn drive(node: Node) {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            if tx.blocking_send(line.unwrap()).is_err() {
+                return;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(command) = rx.recv().await {
+            let count = match command.as_str() {
+                "append" => 1,
+                "burst" => watch::BUFFER * 2,
+                _ => panic!("unknown fixture command"),
+            };
+            for _ in 0..count {
+                let before = node.store.cursor("journal").unwrap();
+                let now = node.store.epoch_now();
+                ingest(
+                    &node.store,
+                    before.next,
+                    before.next + 1,
+                    before.epoch.as_deref().unwrap(),
+                    now,
+                );
+                directory::seed(&node.store, before.next + 1, now);
+                let _ = node.changes.send(());
+            }
+            println!("APPLIED {}", node.store.cursor("journal").unwrap().next);
+        }
+    });
 }
 
 fn internal(_: impl std::fmt::Debug) -> Status {
@@ -104,6 +156,9 @@ impl Node {
         let cursor = view
             .cursor
             .ok_or_else(|| Status::unavailable("no cursor"))?;
+        if cursor.scope.as_deref() != Some(&"a".repeat(64)) {
+            return Ok(gap(Gap::ResetRequired));
+        }
         let epoch = cursor
             .epoch
             .ok_or_else(|| Status::unavailable("no epoch"))?;
@@ -179,7 +234,7 @@ impl History for Node {
             return Err(Status::not_found("selection"));
         }
         Ok(Response::new(Capabilities {
-            supported: vec![Operation::Page.into()],
+            supported: vec![Operation::Page.into(), Operation::Watch.into()],
         }))
     }
     async fn page(&self, req: Request<PageRequest>) -> Result<Response<Frames>, Status> {
@@ -196,8 +251,55 @@ impl History for Node {
         }
         Ok(Response::new(Box::pin(stream)))
     }
-    async fn watch(&self, _: Request<Resume>) -> Result<Response<Frames>, Status> {
-        Err(Status::unimplemented("Watch"))
+    async fn watch(&self, request: Request<Resume>) -> Result<Response<Frames>, Status> {
+        let mut pos = request.into_inner();
+        let changes = self.changes.subscribe();
+        let node = self.clone();
+        let mut starting = true;
+        let frame = |result| Frame {
+            result: Some(result),
+        };
+        let stream = watch::subscribe(
+            changes,
+            move || {
+                let items = if pos.after.is_empty() {
+                    gap(Gap::ResetRequired)
+                } else {
+                    node.read(PageRequest {
+                        position: Some(pos.clone()),
+                        limit: watch::BUFFER as u32,
+                    })?
+                };
+                let mut batch = watch::Batch {
+                    frames: vec![],
+                    more: false,
+                    terminal: false,
+                };
+                for item in items {
+                    match item {
+                        Item::Event(event) => {
+                            pos.after = event.after.clone();
+                            batch.frames.push(frame(Item::Event(event)));
+                        }
+                        Item::End(end) => {
+                            batch.more = end.has_more;
+                            if starting && !batch.more {
+                                batch.frames.push(frame(Item::Ready(pos.after.clone())));
+                                starting = false;
+                            }
+                        }
+                        Item::Gap(reason) => {
+                            batch.terminal = true;
+                            batch.frames.push(frame(Item::Gap(reason)));
+                        }
+                        Item::Ready(_) => unreachable!(),
+                    }
+                }
+                Ok(batch)
+            },
+            frame(Item::Gap(Gap::Lagged.into())),
+        );
+        Ok(Response::new(Box::pin(stream)))
     }
 }
 
@@ -207,16 +309,22 @@ async fn main() {
     let mode = std::env::args().nth(2).unwrap();
     let tokens = dir.join("tokens.db");
     Connection::open(&tokens).unwrap().execute_batch(
-        "CREATE TABLE IF NOT EXISTS tokens(token BLOB PRIMARY KEY,source TEXT,scope TEXT,epoch TEXT,seq INTEGER,UNIQUE(source,scope,epoch,seq))"
+        "CREATE TABLE IF NOT EXISTS tokens(token BLOB PRIMARY KEY,source TEXT,scope TEXT,epoch TEXT,seq INTEGER,UNIQUE(source,scope,epoch,seq));
+         CREATE TABLE IF NOT EXISTS directory_tokens(token BLOB PRIMARY KEY,source TEXT,scope TEXT,epoch TEXT,digest BLOB,UNIQUE(source,scope,epoch,digest))"
     ).unwrap();
     let node = Node {
-        store: seed(&dir, &mode),
+        store: Arc::new(seed(&dir, &mode)),
+        changes: tokio::sync::broadcast::channel(watch::BUFFER).0,
         tokens,
         stall: mode == "stall",
     };
+    if matches!(mode.as_str(), "live" | "resume") {
+        drive(node.clone());
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("{}", listener.local_addr().unwrap());
     tonic::transport::Server::builder()
+        .add_service(directory::server(node.clone()))
         .add_service(HistoryServer::new(node))
         .serve_with_incoming(TcpListenerStream::new(listener))
         .await
