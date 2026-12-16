@@ -74,13 +74,14 @@ class Owner(rpc.ControlsServicer):
         self.effects.append(original.command)
         if self.lose_response:
             context.abort(grpc.StatusCode.UNAVAILABLE, "response lost after handoff")
-        self.confirm(original.command)
+        if original.command.HasField("stop"):
+            self.observe_end(original.command.stop)
         return result
 
-    def confirm(self, command):
-        approval, result = self.records[command.key.operation_id]
-        if result.HasField("receipt") and approval.command == command:
-            result.receipt.effect = c.EFFECT_CONFIRMED
+    def observe_end(self, execution):
+        for approval, result in self.records.values():
+            if result.HasField("receipt") and approval.command.HasField("stop") and approval.command.stop == execution:
+                result.receipt.effect = c.EFFECT_CONFIRMED
 
 
 def exercise(owner, target):
@@ -122,20 +123,17 @@ def exercise(owner, target):
     with grpc.insecure_channel(target) as channel:
         stub = rpc.ControlsStub(channel)
         owner.current.generation = 3
-        owner.confirm(changed)
-        assert stub.Lookup(valid.key, timeout=3).receipt.effect == c.EFFECT_UNKNOWN
-        assert stub.Commit(approval, timeout=3).receipt.effect == c.EFFECT_UNKNOWN
-        owner.confirm(valid)
-        receipt = c.CommandReceipt(command=valid, effect=c.EFFECT_CONFIRMED)
+        receipt = c.CommandReceipt(command=valid, effect=c.EFFECT_UNKNOWN)
         assert stub.Lookup(valid.key, timeout=3).receipt == receipt
         assert stub.Commit(approval, timeout=3).receipt == receipt
         assert owner.effects == [valid]
-        print("PASS conflict, lost response, UNKNOWN, matching late confirmation, one interrupt")
+        print("PASS conflict, lost response, UNKNOWN without quiescence, one interrupt")
         owner.lose_response = False
         latest = s.ExecutionRef(session=first.session, generation=3)
         final = command("new", "stop", latest)
         prepared = stub.Prepare(final, timeout=3).prepared
         assert stub.Commit(prepared, timeout=3).receipt.effect == c.EFFECT_CONFIRMED
+        assert stub.Lookup(valid.key, timeout=3).receipt == receipt
         assert owner.effects == [valid, final]
         print("PASS explicit fresh stop reaches only the selected generation")
 
