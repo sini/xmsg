@@ -5788,8 +5788,8 @@ MUTANTS = [
      '        this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
      '        this.setSend({ ...state, stage: "sent" });\n'),
     ("send-refused-as-unknown", "send-refused", "client.ts",
-     '      } else if (msg.outcome === "refused") {\n        this.setSend({ ...state, stage: "refused"',
-     '      } else if (msg.outcome === "refused_never") {\n        this.setSend({ ...state, stage: "refused"'),
+     '          this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });',
+     '          this.setSend({ ...state, stage: "unknown", code: msg.code ?? "denied" });'),
     ("send-clear-on-submit", "send-refused-keeps-draft", "app.tsx",
      "    if (text) this.props.client.sendMessage(this.props.conv, text);",
      '    if (text) { this.props.client.sendMessage(this.props.conv, text); this.box!.value = ""; this.props.place.draft = ""; }'),
@@ -5819,8 +5819,8 @@ MUTANTS = [
     ("send-actor-key-by-name", "send-attribution-history", "app.tsx",
      "data-outgoing-actor={actor?.key}", "data-outgoing-actor={actor?.name}"),
     ("send-skip-reconnect-lookup", "send-reconnect-lookup", "client.ts",
-     'if (state.stage === "committing" && this.sendTargetCurrent(state)) {\n        this.lookUpSend(state.requestId);',
-     'if (false) {\n        this.lookUpSend(state.requestId);'),
+     '  private reconcileSends(): void {',
+     '  private reconcileSends(): void { return;'),
     ("send-pending-as-unknown", "send-receipt", "client.ts",
      'msg.code === "outcome_unknown"', 'msg.code === "outcome_unknown" || msg.code === "pending"'),
     ("filter-meta-on-by-default", "stream-filter-defaults", "model.ts",
@@ -5973,6 +5973,10 @@ def main():
         transport = p._impl_obj._connection._transport
         transport.on_error_future.add_done_callback(lambda _: fatal("Playwright connection closed"))
         if args.mutants:
+            for name, _, fname, find, _ in MUTANTS:
+                hits = (REPO / "web/mc-next/src" / fname).read_text().count(find)
+                if hits != 1:
+                    raise SystemExit(f"mutant {name}: anchor found {hits} times in {fname}")
             survived = []
             for name, cell, fname, find, replace in MUTANTS:
                 edits = [(fname, find, replace)]
