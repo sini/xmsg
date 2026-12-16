@@ -55,6 +55,17 @@ async fn create_test_node(
     peers: Vec<PeerConfig>,
     creds_opt: Option<(Vec<u8>, Vec<u8>, String)>,
 ) -> TestNode {
+    create_node(name, session_uuid, session_label, peers, creds_opt, true).await
+}
+
+async fn create_node(
+    name: &str,
+    session_uuid: &str,
+    session_label: &str,
+    peers: Vec<PeerConfig>,
+    creds_opt: Option<(Vec<u8>, Vec<u8>, String)>,
+    listen: bool,
+) -> TestNode {
     let tmp = TempDir::new().unwrap();
     let sessions_dir = tmp.path().join("sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
@@ -151,7 +162,7 @@ async fn create_test_node(
         svc_notify_tx: svc_notify_tx.clone(),
         notify_tx: notify_tx.clone(),
         max_body: 65536,
-        is_leaf: false,
+        is_leaf: !listen,
         leaf_principal: None,
         outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
         dynamic_tls: Default::default(),
@@ -160,12 +171,18 @@ async fn create_test_node(
         plugin_snapshot_cache: Default::default(),
     });
 
-    let fed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let fed_addr = fed_listener.local_addr().unwrap();
-    let fs_clone = fed_state.clone();
-    tokio::spawn(async move {
-        let _ = run_fed_listener(fed_listener, fs_clone).await;
-    });
+    let fed_addr = if listen {
+        let fed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fed_addr = fed_listener.local_addr().unwrap();
+        let fs_clone = fed_state.clone();
+        tokio::spawn(async move {
+            let _ = run_fed_listener(fed_listener, fs_clone).await;
+        });
+
+        fed_addr
+    } else {
+        "127.0.0.1:0".parse().unwrap()
+    };
 
     let app_state = Arc::new(AppState {
         max_attachment_bytes: 8 * 1024 * 1024,
