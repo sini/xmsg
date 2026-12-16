@@ -89,6 +89,9 @@ pub enum AppError {
     #[error("insecure socket directory: {0}")]
     InsecureSocketDir(String),
 
+    #[error("acceptance history gap")]
+    AcceptanceGap,
+
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("unknown peer: {0}")]
@@ -128,6 +131,7 @@ impl AppError {
             AppError::ProcessAlreadyRegistered(_) => {
                 (StatusCode::CONFLICT, "process_already_registered")
             }
+            AppError::AcceptanceGap => (StatusCode::CONFLICT, "acceptance_gap"),
             AppError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             AppError::Gone { .. } | AppError::GoneDetail(_) => (StatusCode::GONE, "gone"),
             AppError::Integrity(_) => (StatusCode::BAD_GATEWAY, "integrity"),
@@ -159,7 +163,7 @@ impl AppError {
     /// The human-readable detail that goes with the code.
     pub fn detail(&self) -> String {
         match self {
-            AppError::MessageCaptureDisabled => self.to_string(),
+            AppError::MessageCaptureDisabled | AppError::AcceptanceGap => self.to_string(),
             AppError::NotFound(r) => format!("no live recipient matches '{r}'"),
             AppError::UnknownPeer(n) => {
                 format!("unknown node '{n}' (omit 'node' to list all nodes)")
