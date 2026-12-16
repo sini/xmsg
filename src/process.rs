@@ -39,6 +39,21 @@ fn stat_fields(proc_root: &Path, pid: u32) -> io::Result<Vec<String>> {
         .collect())
 }
 
+/// Returns the effective UID of `pid` from the kernel or synthetic `proc_root`.
+pub fn owner_uid(proc_root: &Path, pid: u32) -> io::Result<u32> {
+    if is_live(proc_root) {
+        #[cfg(target_os = "macos")]
+        return macos::bsdinfo(pid).and_then(|info| {
+            if info.pbi_status == libc::SZOMB {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "zombie process"));
+            }
+            Ok(info.pbi_uid)
+        });
+    }
+    use std::os::unix::fs::MetadataExt;
+    Ok(fs::metadata(proc_root.join(pid.to_string()))?.uid())
+}
+
 /// Returns the start time of `pid`, an opaque token stable for the process lifetime.
 pub fn starttime(proc_root: &Path, pid: u32) -> io::Result<String> {
     if is_live(proc_root) {
@@ -280,6 +295,41 @@ fn pidfd_state(fd: &std::os::fd::OwnedFd) -> PidfdState {
         }
     }
     PidfdState::Dead
+}
+
+/// Opens a `pidfd` for `pid` when running against live Linux `/proc`, if supported.
+pub fn open_pidfd(proc_root: &Path, pid: u32) -> Option<std::os::fd::OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::FromRawFd;
+        if !is_live(proc_root) {
+            return None;
+        }
+        // SAFETY: `SYS_pidfd_open` takes `(pid_t, unsigned int flags=0)` and returns an fd or -1.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if raw >= 0 {
+            return Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as libc::c_int) });
+        }
+    }
+    let _ = (proc_root, pid);
+    None
+}
+
+/// Returns `true` when `fd` still refers to a live process matching `expected_pid`.
+pub fn pidfd_is_alive(fd: &std::os::fd::OwnedFd, expected_pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        match pidfd_state(fd) {
+            PidfdState::Visible(pid) => pid == expected_pid,
+            PidfdState::Dead => false,
+            PidfdState::Unmapped | PidfdState::Unreadable => true,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, expected_pid);
+        true
+    }
 }
 
 #[cfg(target_os = "linux")]

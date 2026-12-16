@@ -1324,6 +1324,8 @@ pub struct CodexRootEntry {
     pub codex_home: PathBuf,
     pub owner_pid: u32,
     pub owner_starttime: String,
+    pub owner_boot_id: Option<String>,
+    pub owner_uid: Option<u32>,
     pub generation: u64,
     pub label: String,
     pub cwd: Option<String>,
@@ -1341,6 +1343,8 @@ impl CodexRootEntry {
             codex_home: self.codex_home.clone(),
             owner_pid: self.owner_pid,
             owner_starttime: self.owner_starttime.clone(),
+            owner_boot_id: self.owner_boot_id.clone(),
+            owner_uid: self.owner_uid,
             generation: self.generation,
             label: self.label.clone(),
             cwd: self.cwd.clone(),
@@ -1413,6 +1417,8 @@ pub struct CodexRootSnapshot {
     pub codex_home: PathBuf,
     pub owner_pid: u32,
     pub owner_starttime: String,
+    pub owner_boot_id: Option<String>,
+    pub owner_uid: Option<u32>,
     pub generation: u64,
     pub label: String,
     pub cwd: Option<String>,
@@ -1778,12 +1784,17 @@ impl CodexStore {
                     fallback.as_deref(),
                 );
                 self.noted_unavailable_roots.remove(root_id);
+                let owner_boot_id =
+                    crate::process_identity::boot_id_for_proc_root(&config.proc_root);
+                let owner_uid = crate::process::owner_uid(&config.proc_root, owner_pid).ok();
                 let entry = CodexRootEntry {
                     rollout_path: rollout_meta.path,
                     root_id: root_id.to_string(),
                     codex_home: canon_home,
                     owner_pid,
                     owner_starttime: owner_starttime.to_string(),
+                    owner_boot_id,
+                    owner_uid,
                     generation,
                     label: final_label,
                     cwd: final_cwd,
@@ -1936,12 +1947,16 @@ impl CodexStore {
         self.children.retain(|(p, _), _| p != root_id);
         self.noted_unavailable_roots.remove(root_id);
 
+        let owner_boot_id = crate::process_identity::boot_id_for_proc_root(&config.proc_root);
+        let owner_uid = crate::process::owner_uid(&config.proc_root, owner_pid).ok();
         let entry = CodexRootEntry {
             rollout_path: rollout_meta.path,
             root_id: root_id.to_string(),
             codex_home: canon_home,
             owner_pid,
             owner_starttime: owner_starttime.to_string(),
+            owner_boot_id,
+            owner_uid,
             generation,
             label: final_label,
             cwd: final_cwd,
@@ -2477,7 +2492,7 @@ fn finish_restart_recovery(
 
 pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root_id: &str) {
     let runtime = for_db(local.db);
-    let (candidate, managed_launch) = {
+    let (candidate, managed_launch, waiting_without_work) = {
         let mut rt = runtime.lock().unwrap();
         let Some(candidate) = rt.restart.get(root_id).cloned() else {
             return;
@@ -2495,7 +2510,7 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
             )
             .ok()
             .flatten()
-            .is_none()
+                != Some(candidate.generation)
         {
             rt.restart.remove(root_id);
             return;
@@ -2520,18 +2535,22 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
         ) else {
             return;
         };
-        if waiting_without_work && !managed_launch {
-            return;
-        }
         rt.restart.get_mut(root_id).unwrap().in_progress = true;
-        (candidate, managed_launch)
+        (candidate, managed_launch, waiting_without_work)
     };
     let mut attempt = RestartAttemptGuard {
         runtime: runtime.clone(),
         root_id: root_id.to_string(),
         armed: true,
     };
-    let result = attempt_restart_recovery(local, root_id, &candidate, managed_launch).await;
+    let result = attempt_restart_recovery(
+        local,
+        root_id,
+        &candidate,
+        managed_launch,
+        waiting_without_work,
+    )
+    .await;
     attempt.armed = false;
     match result {
         Ok(()) => finish_restart_recovery(local, root_id, &candidate, "recovered", false),
@@ -2542,7 +2561,12 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
             class,
             matches!(
                 class,
-                "owner_changed" | "revoked" | "managed_launch_changed"
+                "owner_changed"
+                    | "revoked"
+                    | "managed_launch_changed"
+                    | "identity_proof_missing"
+                    | "boot_changed"
+                    | "uid_changed"
             ),
         ),
         Err((class, false)) => {
@@ -2554,16 +2578,56 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
     }
 }
 
+fn verify_interactive_restart_identity(
+    config: &CodexConfig,
+    owner_pid: u32,
+    expected_boot: Option<&str>,
+    expected_uid: Option<u32>,
+    require_proof: bool,
+) -> Result<(), &'static str> {
+    let current_boot = crate::process_identity::boot_id_for_proc_root(&config.proc_root);
+    let current_uid = crate::process::owner_uid(&config.proc_root, owner_pid).ok();
+    match (expected_boot, expected_uid) {
+        (Some(boot), Some(uid)) => {
+            if current_boot.as_deref() != Some(boot) {
+                return Err("boot_changed");
+            }
+            if current_uid != Some(uid) || uid != effective_uid() {
+                return Err("uid_changed");
+            }
+            Ok(())
+        }
+        _ if require_proof => Err("identity_proof_missing"),
+        (Some(boot), None) => {
+            if current_boot.as_deref() != Some(boot) {
+                Err("boot_changed")
+            } else {
+                Ok(())
+            }
+        }
+        (None, Some(uid)) => {
+            if current_uid != Some(uid) || uid != effective_uid() {
+                Err("uid_changed")
+            } else {
+                Ok(())
+            }
+        }
+        (None, None) => Ok(()),
+    }
+}
+
 async fn attempt_restart_recovery(
     local: &crate::surface::Local<'_>,
     root_id: &str,
     candidate: &RestartRecovery,
     managed_launch: bool,
+    waiting_without_work: bool,
 ) -> Result<(), (&'static str, bool)> {
     let runtime = for_db(local.db);
     let snap = {
         let mut rt = runtime.lock().unwrap();
         let config = rt.config.clone();
+        let pidfd = crate::process::open_pidfd(&config.proc_root, candidate.owner_pid);
         if crate::process::starttime(&config.proc_root, candidate.owner_pid)
             .ok()
             .as_deref()
@@ -2580,7 +2644,7 @@ async fn attempt_restart_recovery(
             .db
             .lock()
             .map_err(|_| ("storage_unavailable", false))?;
-        let generation = crate::storage::codex_startup_pending_generation(
+        let (generation, saved_boot, saved_uid) = crate::storage::codex_startup_pending_row(
             &conn,
             root_id,
             candidate.owner_pid,
@@ -2588,6 +2652,19 @@ async fn attempt_restart_recovery(
         )
         .map_err(|_| ("storage_unavailable", false))?
         .ok_or(("eligibility_changed", true))?;
+        if generation != candidate.generation {
+            return Err(("eligibility_changed", true));
+        }
+        if !managed_launch {
+            verify_interactive_restart_identity(
+                &config,
+                candidate.owner_pid,
+                saved_boot.as_deref(),
+                saved_uid,
+                waiting_without_work,
+            )
+            .map_err(|class| (class, true))?;
+        }
         let launch_nonce = if managed_launch {
             let bytes = crate::process::environ(&config.proc_root, candidate.owner_pid)
                 .map_err(|_| ("managed_launch_unavailable", false))?;
@@ -2642,12 +2719,53 @@ async fn attempt_restart_recovery(
                     false,
                 )
             })?;
+        // Recheck liveness, identity, and revocation at publication time.
+        if pidfd
+            .as_ref()
+            .is_some_and(|fd| !crate::process::pidfd_is_alive(fd, candidate.owner_pid))
+            || crate::process::starttime(&config.proc_root, candidate.owner_pid)
+                .ok()
+                .as_deref()
+                != Some(&candidate.owner_starttime)
+            || is_trusted_codex_owner_step(&config, candidate.owner_pid, &candidate.owner_starttime)
+                .is_none()
+        {
+            rt.store.park_root_for_resume(root_id);
+            return Err(("owner_changed", true));
+        }
+        if rt.store.is_revoked(root_id) {
+            rt.store.park_root_for_resume(root_id);
+            return Err(("revoked", true));
+        }
+        if !managed_launch {
+            if let Err(class) = verify_interactive_restart_identity(
+                &config,
+                candidate.owner_pid,
+                saved_boot.as_deref(),
+                saved_uid,
+                waiting_without_work,
+            ) {
+                rt.store.park_root_for_resume(root_id);
+                return Err((class, true));
+            }
+        }
+        let required_identity = if !managed_launch && waiting_without_work {
+            Some((
+                saved_boot
+                    .as_deref()
+                    .ok_or(("identity_proof_missing", true))?,
+                saved_uid.ok_or(("identity_proof_missing", true))?,
+            ))
+        } else {
+            None
+        };
         if snap.generation != generation
             && !crate::storage::rebind_startup_codex_root_with_launch(
                 &conn,
                 &snap,
                 generation,
                 launch_nonce.as_deref(),
+                required_identity,
             )
             .map_err(|_| ("storage_unavailable", false))?
         {
@@ -3792,6 +3910,8 @@ mod readonly_attribution_tests {
                 codex_home: f.home.clone(),
                 owner_pid: pid,
                 owner_starttime: "42".into(),
+                owner_boot_id: None,
+                owner_uid: None,
                 generation,
                 label: "fixture".into(),
                 cwd: None,
