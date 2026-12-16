@@ -5561,6 +5561,17 @@ def cell_node_view(run):
         expect(view.get_by_text(re.compile(f"older@{WS1} →"))).to_have_count(1, timeout=12000)
         assert len([f for f in frames_of(run.fx, "history") if f["scope"] == scope and f.get("before") == "node-older"]) == 2
 
+        page.goto(f"{run.origin}{action}")
+        expect(page.locator("[data-next-requests]").get_by_text("Review", exact=True)).to_be_visible()
+        original_binding = run.fx.exec[WS1]["sessions"][0]["binding"]
+        run.fx.exec[WS1]["sessions"][0]["binding"] = bound(QUIET)
+        run.fx.push_exec(WS1)
+        expect(page.get_by_text("This exact request is no longer pending or available.")).to_be_visible()
+        run.fx.exec[WS1]["sessions"][0]["binding"] = original_binding
+        run.fx.push_exec(WS1)
+        page.goto(url)
+        expect(view.get_by_role("link", name="Review request")).to_have_count(1)
+
         run.fx.activity[LEAD] = {**act("working", NOW, rev=9), "state_epoch": "e2"}
         run.fx.push({"kind": "endpoint_upserted", "node": WS1,
                      **endpoint(LEAD, WS1, "claude", "design-lead", run.fx.activity[LEAD])})
@@ -5750,7 +5761,9 @@ MUTANTS = [
     ("node-link-follows-replacement", "node-view", "app.tsx",
      " && (!exactRoute || exactConversationHash(c) === location)", ""),
     ("node-review-ignores-grant", "node-view", "app.tsx",
-     "approval?.approval_ref && client.canDecide(node)", "approval?.approval_ref"),
+     ' && client.canDecide(c.node)', ""),
+    ("node-review-follows-rebound-execution", "node-view", "app.tsx",
+     "nodeRequestKey(client, witnessed, r, serverNow) === requestsRoute", "true"),
     ("node-history-widens", "node-view", "client.ts",
      ' : { kind: "node", node },',
      ' : { kind: "fleet" },'),

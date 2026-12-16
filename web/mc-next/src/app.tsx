@@ -8,7 +8,7 @@ import { Component, Fragment, h } from "preact";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/chat-text.ts";
-import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
+import type { ExecutorSessionRow, HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
 import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady } from "../../mc-roster/src/commands.ts";
@@ -1830,6 +1830,18 @@ function RequestsView({ client, conversations, selectedKey, now }: {
   );
 }
 
+function nodeRequestKey(client: Client, c: Conversation, row: ExecutorSessionRow, now: number): string | undefined {
+  if (c.entry.activity_stale || attestedGeneration(row, c.entry) !== c.generation) return;
+  const choice = row.pending_choice;
+  if (choice && row.turn_id && choice.expires_at * 1000 > now && client.canChoose(c.node)) {
+    return choiceRequestKey(c.node, row.session_id, row.generation, row.turn_id, choice.choice_id);
+  }
+  const approval = row.attention.pending_approval;
+  if (approval?.approval_ref && approval.expires_at * 1000 > now && client.canDecide(c.node)) {
+    return decisionKey(c.node, row.session_id, row.generation, approval.approval_ref);
+  }
+}
+
 function NodeView({ client, node, conversations, now }: {
   client: Client; node: string; conversations: Conversation[]; now: number;
 }) {
@@ -1864,12 +1876,7 @@ function NodeView({ client, node, conversations, now }: {
     {execution ? <ul>{execution.map((r) => {
       const c = endpointRows.find((item) => item.id === r.binding?.endpoint && !item.entry.activity_stale &&
         attestedGeneration(r, item.entry) === item.generation);
-      const choice = r.pending_choice;
-      const approval = r.attention.pending_approval;
-      const key = c && choice && r.turn_id && client.canChoose(node) && choice.expires_at * 1000 > now
-        ? choiceRequestKey(node, r.session_id, r.generation, r.turn_id, choice.choice_id)
-        : c && approval?.approval_ref && client.canDecide(node) && approval.expires_at * 1000 > now
-          ? decisionKey(node, r.session_id, r.generation, approval.approval_ref) : null;
+      const key = c && nodeRequestKey(client, c, r, now);
       const exact = c && exactConversationHash(c);
       const controls = c && (!client.sessionActionUnavailable(c, "stop") ||
         !client.sessionActionUnavailable(c, "interrupt"));
@@ -1996,7 +2003,10 @@ export function App({ client }: { client: Client }) {
     main = node ? <NodeView key={node} client={client} node={node} conversations={all} now={serverNow} />
       : <p data-node-view role="status">Node unavailable to this sign-in.</p>;
   } else if (requestsRoute !== null) {
-    main = requestWitness && !all.some((c) => exactConversationHash(c) === requestWitness)
+    const witnessed = requestWitness && all.find((c) => exactConversationHash(c) === requestWitness);
+    const current = witnessed && store.executors.get(witnessed.node)?.sessions.some((r) =>
+      nodeRequestKey(client, witnessed, r, serverNow) === requestsRoute);
+    main = requestWitness && !current
       ? <p role="status">This exact request is no longer pending or available.</p>
       : <RequestsView client={client} conversations={all} selectedKey={requestsRoute} now={serverNow} />;
   } else if (selected) {
