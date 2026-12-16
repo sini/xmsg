@@ -142,16 +142,16 @@ pub(super) fn projected_attribution(
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
+/// Supported Mission Control browser send harnesses.
+///
+/// Immutable-ID evidence per enabled route:
+/// - `Claude`: `<session_uuid>@<node>` (per-session UUID v4).
+/// - `Codex`: `<root_id>@<node>` (`codex.rs` enforces `root_id == session_id` and UUID shape).
+/// - `Agy`: `<conversation_id>@<node>` (per-conversation UUID v4).
+///
+/// `Pi`, `Opencode`, and `Hermes` stay disabled until their native-id and route follow-up.
 fn sendable_harness(harness: &Harness) -> bool {
-    matches!(
-        harness,
-        Harness::Claude
-            | Harness::Codex
-            | Harness::Agy
-            | Harness::Pi
-            | Harness::Opencode
-            | Harness::Hermes
-    )
+    matches!(harness, Harness::Claude | Harness::Codex | Harness::Agy)
 }
 
 /// Resolves a plane-A target against the collector's current record of its node. `Ok` is the
@@ -686,17 +686,11 @@ mod tests {
         let mut stale = node(vec![endpoint(&x, Harness::Claude)]);
         stale.status = Status::Stale;
         assert_eq!(resolve(Some(&stale), &target(&x)), Err("denied"));
-        for harness in [
-            Harness::Codex,
-            Harness::Agy,
-            Harness::Pi,
-            Harness::Opencode,
-            Harness::Hermes,
-        ] {
+        for harness in [Harness::Codex, Harness::Agy] {
             let valid = node(vec![endpoint(&x, harness)]);
             assert_eq!(resolve(Some(&valid), &target(&x)), Ok(x.clone()));
         }
-        // Unverified / non-registered Codex or unknown/declared/service targets fail closed.
+        // Unverified / non-registered Codex or unsupported/unknown/declared/service targets fail closed.
         let mut seen_codex = endpoint(&x, Harness::Codex);
         seen_codex.descriptor.state = RegistrationState::Seen;
         assert_eq!(
@@ -709,7 +703,13 @@ mod tests {
             resolve(Some(&node(vec![service_ep])), &target(&x)),
             Err("denied")
         );
-        for harness in [Harness::Unknown, Harness::Declared("custom".into())] {
+        for harness in [
+            Harness::Pi,
+            Harness::Opencode,
+            Harness::Hermes,
+            Harness::Unknown,
+            Harness::Declared("custom".into()),
+        ] {
             let other = node(vec![endpoint(&x, harness)]);
             assert_eq!(resolve(Some(&other), &target(&x)), Err("denied"));
         }

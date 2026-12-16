@@ -439,7 +439,9 @@ fn http_child_entry() {
 
 struct Daemon {
     sessions: PathBuf,
+    codex_home: PathBuf,
     http_sock: PathBuf,
+    agent_sock: PathBuf,
     db: PathBuf,
     child: Child,
 }
@@ -458,11 +460,13 @@ impl Daemon {
         use std::os::unix::fs::PermissionsExt;
         let run = dir.join("run");
         let sessions = dir.join("sessions");
-        for d in [dir, run.as_path(), sessions.as_path()] {
+        let codex_home = dir.join("codex");
+        for d in [dir, run.as_path(), sessions.as_path(), codex_home.as_path()] {
             fs::create_dir_all(d).unwrap();
             fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let http_sock = run.join("http.sock");
+        let agent_sock = run.join("agent.sock");
         let fed: Vec<std::ffi::OsString> = fed.map_or_else(Vec::new, |(port, peers)| {
             vec![
                 "--fed-listen".into(),
@@ -471,10 +475,22 @@ impl Daemon {
                 peers.into(),
             ]
         });
+        let python_exe = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, sys; print(os.path.realpath(sys.executable))",
+            ])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .unwrap_or_else(|| PathBuf::from("python3"));
         let mut child = spawn::command(BIN)
             .scrub_agy_env()
             .env("XDG_RUNTIME_DIR", &run)
             .env("HOME", dir)
+            .env("CODEX_HOME", &codex_home)
+            .env_remove("XMSG_CODEX_HOME")
             .arg("serve")
             .arg("--db-path")
             .arg(dir.join("xmsg.db"))
@@ -483,13 +499,17 @@ impl Daemon {
             .arg("--http-sock")
             .arg(&http_sock)
             .arg("--agent-sock")
-            .arg(run.join("agent.sock"))
+            .arg(&agent_sock)
             .arg("--register-sock")
             .arg(run.join("register.sock"))
             .arg("--fed-cert")
             .arg(cert)
             .arg("--fed-key")
             .arg(key)
+            .arg("--codex-exe")
+            .arg(&python_exe)
+            .arg("--codex-home")
+            .arg(&codex_home)
             .args(fed)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -499,7 +519,9 @@ impl Daemon {
             if std::os::unix::net::UnixStream::connect(&http_sock).is_ok() {
                 return Self {
                     sessions,
+                    codex_home,
                     http_sock,
+                    agent_sock,
                     db: dir.join("xmsg.db"),
                     child,
                 };
@@ -547,6 +569,65 @@ impl Daemon {
             session.to_string(),
         )
         .unwrap();
+    }
+
+    /// A real Codex root: a `bash` owner process holds the thread writer lock, writes the root
+    /// rollout, and registers via `xmsg register codex --hook --event SessionStart`. Returns the
+    /// live owner process (wrapped in `Child` — caller keeps it alive for the test).
+    fn codex_root(&self, root_id: &str) -> Child {
+        let lock_dir = self.codex_home.join("thread-writer-locks");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let lock_path = lock_dir.join(format!("{root_id}.lock"));
+
+        let rollout_dir = self.codex_home.join("sessions/2026/11/04");
+        fs::create_dir_all(&rollout_dir).unwrap();
+        let rollout_path = rollout_dir.join(format!("rollout-2026-11-04T12-00-00-{root_id}.jsonl"));
+        let line = json!({
+            "timestamp": "2026-11-04T12:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": root_id,
+                "session_id": root_id,
+                "cwd": "/w",
+            }
+        });
+        fs::write(&rollout_path, format!("{line}\n")).unwrap();
+
+        let ready_file = self.codex_home.join(format!("{root_id}.ready"));
+        let payload = json!({"session_id": root_id, "source": "startup", "cwd": "/w"}).to_string();
+        let child = spawn::command("python3")
+            .scrub_agy_env()
+            .env("CODEX_HOME", &self.codex_home)
+            .env_remove("XMSG_CODEX_HOME")
+            .env("XMSG_AGENT_SOCK", &self.agent_sock)
+            .env(
+                "XMSG_REGISTER_SOCK",
+                self.agent_sock.with_file_name("register.sock"),
+            )
+            .arg("-c")
+            .arg(
+                "import fcntl, os, subprocess, sys, time\n\
+fd = open(sys.argv[1], 'a+')\n\
+fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n\
+subprocess.run([sys.argv[3], 'register', 'codex', '--hook', '--event', 'SessionStart'], input=sys.argv[2].encode(), check=True)\n\
+open(sys.argv[4], 'w').close()\n\
+time.sleep(60)\n",
+            )
+            .arg(&lock_path)
+            .arg(&payload)
+            .arg(BIN)
+            .arg(&ready_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        for _ in 0..200 {
+            if ready_file.exists() {
+                return child;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("codex_root {root_id} never finished SessionStart hook");
     }
 
     async fn recipients(&self) -> Vec<String> {
@@ -1725,13 +1806,10 @@ async fn s4b_non_matches_are_not_found() {
 async fn codex_agy_and_claude_owner_send_and_replacement_refused() {
     let send = Send::start().await;
     let node = send.export.node.clone();
-    let recipient = Sleeper::new();
-    let recipient_inbox = inbox();
-    send.daemon
-        .claude("codex-target", recipient.0.id(), Y, &recipient_inbox.sock);
+    let mut codex_owner = send.daemon.codex_root(Y);
     send.daemon.wait_recipient(&format!("{Y}@{node}")).await;
 
-    // Live owner send to exact registered Codex root Y succeeds and delivers.
+    // Live owner send to exact registered Codex root Y succeeds and delivers to the Codex root.
     let (status, prepared) = send
         .prepare(&send.handle, REQUEST_ID, &send.target(Y, INCARNATION))
         .await;
@@ -1742,6 +1820,18 @@ async fn codex_agy_and_claude_owner_send_and_replacement_refused() {
     let receipt = send.settled(&send.handle, REQUEST_ID).await;
     assert_eq!(receipt["outcome"], "admitted", "{receipt}");
     assert_eq!(send.counted.count.load(Ordering::SeqCst), 1);
+    let (_, message) = send
+        .daemon
+        .http(
+            "GET",
+            &format!(
+                "/v1/messages/{}",
+                receipt["message"]["id"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(message["sessionId"], Y, "codex message: {message}");
 
     // Claude and Agy also prepare cleanly within the per-session rate limit.
     for (idx, id) in [X, AGY].into_iter().enumerate() {
@@ -1775,18 +1865,21 @@ async fn codex_agy_and_claude_owner_send_and_replacement_refused() {
         1,
         "replaced target must not post"
     );
+    let _ = codex_owner.kill();
+    let _ = codex_owner.wait();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pi_opencode_and_hermes_owner_send_prepare() {
+async fn unsupported_harnesses_are_refused() {
     let send = Send::start().await;
     for (idx, id) in [PI, OPENCODE, HERMES].into_iter().enumerate() {
         let req_id = format!("2000000000000000000000000000000{idx}");
-        let (st, prep) = send
+        let (st, refused) = send
             .prepare(&send.handle, &req_id, &send.target(id, INCARNATION))
             .await;
-        assert_eq!(st, StatusCode::OK, "harness {id}: {prep}");
-        assert_eq!(prep["type"], "prepared", "harness {id}: {prep}");
+        assert_eq!(st, StatusCode::NOT_FOUND, "harness {id}: {refused}");
+        assert_eq!(refused["code"], "not_found_or_denied", "{refused}");
+        assert!(refused.get("intent").is_none());
     }
 }
 

@@ -62,7 +62,7 @@ export interface SendView {
 }
 
 const PLAIN_UUID = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/;
-const SENDABLE_HARNESSES = new Set(["claude", "codex", "agy", "pi", "opencode", "hermes"]);
+const SENDABLE_HARNESSES = new Set(["claude", "codex", "agy"]);
 const BLOCKED_ACTIVITY_REASONS = new Set([
   "contradictory",
   "unverified",
