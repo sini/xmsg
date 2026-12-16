@@ -438,7 +438,9 @@ pub(crate) const SCHEMA_N: &str = r#"
             rollout_ino INTEGER NOT NULL DEFAULT 0,
             active INTEGER NOT NULL DEFAULT 1,
             revoked INTEGER NOT NULL DEFAULT 0,
-            restart_pending INTEGER NOT NULL DEFAULT 0
+            restart_pending INTEGER NOT NULL DEFAULT 0,
+            owner_boot_id TEXT,
+            owner_uid INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS codex_handoff (
@@ -581,6 +583,8 @@ pub fn init_db(conn: &Connection) -> Result<()> {
             ("rollout_ino", "INTEGER NOT NULL DEFAULT 0"),
             ("active", "INTEGER NOT NULL DEFAULT 1"),
             ("restart_pending", "INTEGER NOT NULL DEFAULT 0"),
+            ("owner_boot_id", "TEXT"),
+            ("owner_uid", "INTEGER"),
         ] {
             let has_col: bool = conn.query_row(
                 "SELECT COUNT(*) > 0 FROM pragma_table_info('codex_roots') WHERE name = ?1",
@@ -3253,6 +3257,8 @@ pub struct PersistedStaleCodexRoot {
     pub root_id: String,
     pub owner_pid: u32,
     pub owner_starttime: String,
+    pub owner_boot_id: Option<String>,
+    pub owner_uid: Option<u32>,
     pub restart_pending: bool,
     pub codex_home: std::path::PathBuf,
     pub rollout_dev: u64,
@@ -3303,12 +3309,14 @@ pub fn startup_invalidate_codex(
         i64,
         u32,
         String,
+        Option<String>,
+        Option<u32>,
         bool,
         bool,
     );
     let rows: Vec<CodexRootRow> = {
         let mut stmt = tx.prepare(
-            "SELECT root_id, codex_home, rollout_dev, rollout_ino, label, cwd, generation, revoked, owner_pid, owner_starttime, restart_pending, active FROM codex_roots",
+            "SELECT root_id, codex_home, rollout_dev, rollout_ino, label, cwd, generation, revoked, owner_pid, owner_starttime, owner_boot_id, owner_uid, restart_pending, active FROM codex_roots",
         )?;
         let mapped = stmt.query_map([], |r| {
             Ok((
@@ -3322,8 +3330,11 @@ pub fn startup_invalidate_codex(
                 r.get::<_, i64>(7).unwrap_or(0),
                 r.get::<_, u32>(8)?,
                 r.get::<_, String>(9)?,
-                r.get::<_, bool>(10)?,
-                r.get::<_, bool>(11)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, Option<i64>>(11)?
+                    .and_then(|u| u32::try_from(u).ok()),
+                r.get::<_, bool>(12)?,
+                r.get::<_, bool>(13)?,
             ))
         })?;
         mapped.collect::<Result<Vec<_>>>()?
@@ -3339,6 +3350,8 @@ pub fn startup_invalidate_codex(
         rev,
         owner_pid,
         owner_starttime,
+        owner_boot_id,
+        owner_uid,
         restart_pending,
         was_active,
     ) in rows
@@ -3378,6 +3391,8 @@ pub fn startup_invalidate_codex(
                     root_id: id,
                     owner_pid,
                     owner_starttime,
+                    owner_boot_id,
+                    owner_uid,
                     restart_pending,
                     codex_home: std::path::PathBuf::from(home),
                     rollout_dev: r_dev.max(0) as u64,
@@ -3453,8 +3468,8 @@ pub fn upsert_codex_root(conn: &Connection, snap: &crate::codex::CodexRootSnapsh
     record_codex_registration(&tx, snap)?;
     let now = now_epoch_secs();
     tx.execute(
-        "INSERT INTO codex_roots (root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, rollout_dev, rollout_ino, active, revoked) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0) \
+        "INSERT INTO codex_roots (root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, rollout_dev, rollout_ino, active, revoked, owner_boot_id, owner_uid) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, ?11, ?12) \
          ON CONFLICT(root_id) DO UPDATE SET \
              codex_home = excluded.codex_home, \
              owner_pid = excluded.owner_pid, \
@@ -3467,7 +3482,9 @@ pub fn upsert_codex_root(conn: &Connection, snap: &crate::codex::CodexRootSnapsh
              rollout_ino = excluded.rollout_ino, \
              active = 1, \
              revoked = CASE WHEN codex_roots.revoked = 1 THEN 1 ELSE 0 END, \
-             restart_pending = 0",
+             restart_pending = 0, \
+             owner_boot_id = excluded.owner_boot_id, \
+             owner_uid = excluded.owner_uid",
         params![
             snap.root_id,
             snap.codex_home.to_string_lossy().as_ref(),
@@ -3479,6 +3496,8 @@ pub fn upsert_codex_root(conn: &Connection, snap: &crate::codex::CodexRootSnapsh
             snap.registered_at,
             snap.rollout_dev as i64,
             snap.rollout_ino as i64,
+            snap.owner_boot_id,
+            snap.owner_uid.map(i64::from),
         ],
     )?;
     mark_live(&tx, &snap.root_id, "codex", now)?;
@@ -3527,8 +3546,8 @@ fn rebind_codex_root_in(
     record_codex_registration(tx, snap)?;
     let now = now_epoch_secs();
     tx.execute(
-        "INSERT INTO codex_roots (root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, rollout_dev, rollout_ino, active, revoked) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0) \
+        "INSERT INTO codex_roots (root_id, codex_home, owner_pid, owner_starttime, generation, label, cwd, registered_at, rollout_dev, rollout_ino, active, revoked, owner_boot_id, owner_uid) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, ?11, ?12) \
          ON CONFLICT(root_id) DO UPDATE SET \
              codex_home = excluded.codex_home, \
              owner_pid = excluded.owner_pid, \
@@ -3541,7 +3560,9 @@ fn rebind_codex_root_in(
              rollout_ino = excluded.rollout_ino, \
              active = 1, \
              revoked = CASE WHEN codex_roots.revoked = 1 THEN 1 ELSE 0 END, \
-             restart_pending = 0",
+             restart_pending = 0, \
+             owner_boot_id = excluded.owner_boot_id, \
+             owner_uid = excluded.owner_uid",
         params![
             snap.root_id,
             snap.codex_home.to_string_lossy().as_ref(),
@@ -3553,6 +3574,8 @@ fn rebind_codex_root_in(
             snap.registered_at,
             snap.rollout_dev as i64,
             snap.rollout_ino as i64,
+            snap.owner_boot_id,
+            snap.owner_uid.map(i64::from),
         ],
     )?;
     if let Some((old_pid, old_starttime, old_gen, old_revoked)) = prior {
@@ -3592,7 +3615,7 @@ pub fn rebind_startup_codex_root(
     snap: &crate::codex::CodexRootSnapshot,
     old_generation: u64,
 ) -> Result<bool> {
-    rebind_startup_codex_root_with_launch(conn, snap, old_generation, None)
+    rebind_startup_codex_root_with_launch(conn, snap, old_generation, None, None)
 }
 
 pub(crate) fn rebind_startup_codex_root_with_launch(
@@ -3600,13 +3623,28 @@ pub(crate) fn rebind_startup_codex_root_with_launch(
     snap: &crate::codex::CodexRootSnapshot,
     old_generation: u64,
     launch_nonce: Option<&str>,
+    required_identity: Option<(&str, u32)>,
 ) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
-    let eligible: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM codex_roots WHERE root_id = ?1 AND owner_pid = ?2 AND owner_starttime = ?3 AND generation = ?4 AND revoked = 0 AND restart_pending = 1)",
-        params![snap.root_id, snap.owner_pid, snap.owner_starttime, old_generation as i64],
-        |r| r.get(0),
-    )?;
+    let eligible: bool = match required_identity {
+        Some((boot_id, uid)) => tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_roots WHERE root_id = ?1 AND owner_pid = ?2 AND owner_starttime = ?3 AND generation = ?4 AND owner_boot_id = ?5 AND owner_uid = ?6 AND revoked = 0 AND restart_pending = 1)",
+            params![
+                snap.root_id,
+                snap.owner_pid,
+                snap.owner_starttime,
+                old_generation as i64,
+                boot_id,
+                i64::from(uid)
+            ],
+            |r| r.get(0),
+        )?,
+        None => tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM codex_roots WHERE root_id = ?1 AND owner_pid = ?2 AND owner_starttime = ?3 AND generation = ?4 AND revoked = 0 AND restart_pending = 1)",
+            params![snap.root_id, snap.owner_pid, snap.owner_starttime, old_generation as i64],
+            |r| r.get(0),
+        )?,
+    };
     if !eligible {
         return Ok(false);
     }
@@ -3655,10 +3693,30 @@ pub fn codex_startup_pending_generation(
     owner_pid: u32,
     owner_starttime: &str,
 ) -> Result<Option<u64>> {
+    Ok(codex_startup_pending_row(conn, root_id, owner_pid, owner_starttime)?.map(|(g, _, _)| g))
+}
+
+pub type CodexStartupPendingRow = (u64, Option<String>, Option<u32>);
+
+pub fn codex_startup_pending_row(
+    conn: &Connection,
+    root_id: &str,
+    owner_pid: u32,
+    owner_starttime: &str,
+) -> Result<Option<CodexStartupPendingRow>> {
     conn.query_row(
-        "SELECT generation FROM codex_roots WHERE root_id = ?1 AND owner_pid = ?2 AND owner_starttime = ?3 AND revoked = 0 AND restart_pending = 1",
-        params![root_id, owner_pid, owner_starttime], |r| r.get::<_, i64>(0),
-    ).optional().map(|g| g.map(|g| g.max(0) as u64))
+        "SELECT generation, owner_boot_id, owner_uid FROM codex_roots WHERE root_id = ?1 AND owner_pid = ?2 AND owner_starttime = ?3 AND revoked = 0 AND restart_pending = 1",
+        params![root_id, owner_pid, owner_starttime],
+        |r| {
+            Ok((
+                r.get::<_, i64>(0)?.max(0) as u64,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?
+                    .and_then(|u| u32::try_from(u).ok()),
+            ))
+        },
+    )
+    .optional()
 }
 
 pub fn codex_startup_has_pending(conn: &Connection, root_id: &str, ttl: u64) -> Result<bool> {
@@ -4187,6 +4245,8 @@ mod queue_tests {
             codex_home: std::path::PathBuf::from("/codex"),
             owner_pid: 10,
             owner_starttime: "100".into(),
+            owner_boot_id: None,
+            owner_uid: None,
             generation: 1,
             label: "worker".into(),
             cwd: Some("/work".into()),
@@ -4565,6 +4625,8 @@ mod queue_tests {
                 codex_home: std::path::PathBuf::from("/tmp/codex"),
                 owner_pid: 123,
                 owner_starttime: "start-1".to_owned(),
+                owner_boot_id: None,
+                owner_uid: None,
                 generation: 4,
                 label: "root".to_owned(),
                 cwd: Some("/tmp".to_owned()),
@@ -4724,6 +4786,8 @@ mod queue_tests {
             codex_home: std::path::PathBuf::from("/tmp/codex-home"),
             owner_pid: 100,
             owner_starttime: "100".to_string(),
+            owner_boot_id: None,
+            owner_uid: None,
             generation: 1,
             label: "lbl".to_string(),
             cwd: Some("/tmp".to_string()),

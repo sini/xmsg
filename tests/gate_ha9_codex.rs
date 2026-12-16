@@ -6794,6 +6794,364 @@ async fn restart_root_queues_before_tool_call_and_explicit_revoke_stays_gone() {
     ));
 }
 
+fn write_fake_boot_id(env: &CodexTestEnv, boot_id: &str) {
+    let dir = env.proc_root.join("sys/kernel/random");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("boot_id"), format!("{boot_id}\n")).unwrap();
+}
+
+#[tokio::test]
+async fn idle_interactive_codex_root_recovers_after_restart_and_delivers_fresh_send_once() {
+    let env = CodexTestEnv::new();
+    write_fake_boot_id(&env, "boot-ng136-1");
+    let root = "019a0000-0000-7000-8000-000000000511";
+    let pid = std::process::id();
+    let start = xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid).unwrap();
+    env.write_fake_proc(pid, 1, &start, &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    let peer = env.peer(pid);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id":root,"source":"startup"}),
+    )
+    .await
+    .unwrap();
+
+    restart_codex_fixture(&env);
+    xmsg::codex::recover_restart_roots(&env.state).await;
+
+    let (active, restart_pending): (i64, i64) = env
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT active, restart_pending FROM codex_roots WHERE root_id = ?1",
+            [root],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((active, restart_pending), (1, 0));
+    assert!(xmsg::codex::resolve_codex_root(&env.state.db, root).is_some());
+
+    let mut relay = tokio::spawn(va41_accept_turn(va41_listener(&env), root));
+    let sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("fixture".into()),
+        root,
+        "IDLE_INTERACTIVE_FRESH_SEND",
+        None,
+    )
+    .await
+    .unwrap();
+    let turn = tokio::time::timeout(Duration::from_secs(4), &mut relay)
+        .await
+        .expect("fresh send must deliver to recovered idle interactive root")
+        .unwrap();
+    assert!(turn["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("IDLE_INTERACTIVE_FRESH_SEND"));
+    va41_wait_accepted(&env, &sent.message_id).await;
+
+    let hook = handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "UserPromptSubmit",
+        None,
+        &json!({"session_id":root}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        hook.handoff_ids.is_empty(),
+        "fresh send must be delivered exactly once"
+    );
+}
+
+#[tokio::test]
+async fn idle_interactive_codex_root_wrong_boot_or_starttime_never_publishes_and_keeps_queue() {
+    // 1. Wrong boot_id
+    {
+        let env = CodexTestEnv::new();
+        write_fake_boot_id(&env, "boot-ng136-a");
+        let root = "019a0000-0000-7000-8000-000000000512";
+        let pid = 7512;
+        env.write_fake_proc(pid, 1, "7512", &env.codex_exe);
+        env.create_writer_lock(&env.codex_home, pid, root, 3);
+        env.write_root_rollout(&env.codex_home, root, "/workspace");
+        handle_codex_hook_frame(
+            &env.state,
+            &env.peer(pid),
+            "SessionStart",
+            None,
+            &json!({"session_id":root,"source":"startup"}),
+        )
+        .await
+        .unwrap();
+        restart_codex_fixture(&env);
+        write_fake_boot_id(&env, "boot-ng136-b");
+        let sent = xmsg::surface::send(
+            &env.state,
+            &xmsg::surface::Sender::Anonymous("fixture".into()),
+            root,
+            "BOOT_MISMATCH_QUEUED",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.outcome, "queued");
+        xmsg::codex::recover_restart_roots(&env.state).await;
+        assert!(xmsg::codex::resolve_codex_root(&env.state.db, root).is_none());
+        let (active, restart_pending): (i64, i64) = env
+            .state
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT active, restart_pending FROM codex_roots WHERE root_id = ?1",
+                [root],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((active, restart_pending), (0, 0));
+        assert!(
+            storage::codex_startup_has_pending(&env.state.db.lock().unwrap(), root, 3600).unwrap()
+        );
+    }
+
+    // 2. Wrong start time
+    {
+        let env = CodexTestEnv::new();
+        write_fake_boot_id(&env, "boot-ng136-a");
+        let root = "019a0000-0000-7000-8000-000000000513";
+        let pid = 7513;
+        env.write_fake_proc(pid, 1, "7513", &env.codex_exe);
+        env.create_writer_lock(&env.codex_home, pid, root, 3);
+        env.write_root_rollout(&env.codex_home, root, "/workspace");
+        handle_codex_hook_frame(
+            &env.state,
+            &env.peer(pid),
+            "SessionStart",
+            None,
+            &json!({"session_id":root,"source":"startup"}),
+        )
+        .await
+        .unwrap();
+        restart_codex_fixture(&env);
+        env.write_fake_proc(pid, 1, "751399", &env.codex_exe);
+        let sent = xmsg::surface::send(
+            &env.state,
+            &xmsg::surface::Sender::Anonymous("fixture".into()),
+            root,
+            "START_MISMATCH_QUEUED",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.outcome, "queued");
+        xmsg::codex::recover_restart_roots(&env.state).await;
+        assert!(xmsg::codex::resolve_codex_root(&env.state.db, root).is_none());
+        assert!(
+            storage::codex_startup_has_pending(&env.state.db.lock().unwrap(), root, 3600).unwrap()
+        );
+    }
+
+    // 3. Older record lacking boot/uid proof falls back to parked without publishing
+    {
+        let env = CodexTestEnv::new();
+        write_fake_boot_id(&env, "boot-ng136-a");
+        let root = "019a0000-0000-7000-8000-000000000514";
+        let pid = 7514;
+        env.write_fake_proc(pid, 1, "7514", &env.codex_exe);
+        env.create_writer_lock(&env.codex_home, pid, root, 3);
+        env.write_root_rollout(&env.codex_home, root, "/workspace");
+        handle_codex_hook_frame(
+            &env.state,
+            &env.peer(pid),
+            "SessionStart",
+            None,
+            &json!({"session_id":root,"source":"startup"}),
+        )
+        .await
+        .unwrap();
+        env.state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE codex_roots SET owner_boot_id = NULL, owner_uid = NULL WHERE root_id = ?1",
+                [root],
+            )
+            .unwrap();
+        restart_codex_fixture(&env);
+        xmsg::codex::recover_restart_roots(&env.state).await;
+        assert!(xmsg::codex::resolve_codex_root(&env.state.db, root).is_none());
+        let sent = xmsg::surface::send(
+            &env.state,
+            &xmsg::surface::Sender::Anonymous("fixture".into()),
+            root,
+            "LEGACY_FALLBACK_QUEUED",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.outcome, "queued");
+    }
+}
+
+#[tokio::test]
+async fn idle_interactive_codex_root_revoked_or_stale_generation_never_publishes() {
+    // 1. Revoked root
+    {
+        let env = CodexTestEnv::new();
+        write_fake_boot_id(&env, "boot-ng136-rev");
+        let root = "019a0000-0000-7000-8000-000000000515";
+        let pid = 7515;
+        env.write_fake_proc(pid, 1, "7515", &env.codex_exe);
+        env.create_writer_lock(&env.codex_home, pid, root, 3);
+        env.write_root_rollout(&env.codex_home, root, "/workspace");
+        handle_codex_hook_frame(
+            &env.state,
+            &env.peer(pid),
+            "SessionStart",
+            None,
+            &json!({"session_id":root,"source":"startup"}),
+        )
+        .await
+        .unwrap();
+        restart_codex_fixture(&env);
+        xmsg::codex::for_state(&env.state)
+            .lock()
+            .unwrap()
+            .store
+            .revoke_by_operator(root);
+        storage::invalidate_codex_root(&env.state.db.lock().unwrap(), root).unwrap();
+        xmsg::codex::recover_restart_roots(&env.state).await;
+        assert!(xmsg::codex::resolve_codex_root(&env.state.db, root).is_none());
+    }
+
+    // 2. Stale generation
+    {
+        let env = CodexTestEnv::new();
+        write_fake_boot_id(&env, "boot-ng136-gen");
+        let root = "019a0000-0000-7000-8000-000000000516";
+        let pid = 7516;
+        env.write_fake_proc(pid, 1, "7516", &env.codex_exe);
+        env.create_writer_lock(&env.codex_home, pid, root, 3);
+        env.write_root_rollout(&env.codex_home, root, "/workspace");
+        handle_codex_hook_frame(
+            &env.state,
+            &env.peer(pid),
+            "SessionStart",
+            None,
+            &json!({"session_id":root,"source":"startup"}),
+        )
+        .await
+        .unwrap();
+        restart_codex_fixture(&env);
+        env.state
+            .db
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE codex_roots SET generation = generation + 10 WHERE root_id = ?1",
+                [root],
+            )
+            .unwrap();
+        let sent = xmsg::surface::send(
+            &env.state,
+            &xmsg::surface::Sender::Anonymous("fixture".into()),
+            root,
+            "STALE_GEN_QUEUED",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent.outcome, "queued");
+        xmsg::codex::recover_restart_roots(&env.state).await;
+        assert!(xmsg::codex::resolve_codex_root(&env.state.db, root).is_none());
+        assert!(
+            storage::codex_startup_has_pending(&env.state.db.lock().unwrap(), root, 3600).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn idle_interactive_codex_root_not_yet_ready_followup_defers_without_wrong_route_then_recovers(
+) {
+    let env = CodexTestEnv::new();
+    write_fake_boot_id(&env, "boot-ng136-ready");
+    let root = "019a0000-0000-7000-8000-000000000517";
+    let pid = std::process::id();
+    let start = xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid).unwrap();
+    env.write_fake_proc(pid, 1, &start, &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    let rollout_path = env.write_root_rollout(&env.codex_home, root, "/workspace");
+    handle_codex_hook_frame(
+        &env.state,
+        &env.peer(pid),
+        "SessionStart",
+        None,
+        &json!({"session_id":root,"source":"startup"}),
+    )
+    .await
+    .unwrap();
+
+    // Simulate rollout not yet ready on restart recovery's first attempt.
+    let rollout_bytes = fs::read(&rollout_path).unwrap();
+    fs::remove_file(&rollout_path).unwrap();
+    restart_codex_fixture(&env);
+    xmsg::codex::recover_restart_roots(&env.state).await;
+    assert!(xmsg::codex::resolve_codex_root(&env.state.db, root).is_none());
+
+    let sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("fixture".into()),
+        root,
+        "FOLLOWUP_WHILE_NOT_READY",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.outcome, "queued");
+
+    // Once rollout becomes ready and backoff elapses, recovery completes and delivers once.
+    fs::write(&rollout_path, rollout_bytes).unwrap();
+    let mut relay = tokio::spawn(va41_accept_turn(va41_listener(&env), root));
+    let scheduler = tokio::spawn(xmsg::codex::run_restart_recovery(env.state.clone()));
+    let turn = tokio::time::timeout(Duration::from_secs(4), &mut relay).await;
+    if turn.is_err() {
+        relay.abort();
+    } else {
+        va41_wait_accepted(&env, &sent.message_id).await;
+    }
+    scheduler.abort();
+    let turn = turn
+        .expect("follow-up send must deliver once recovery becomes ready")
+        .unwrap();
+    assert!(turn["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("FOLLOWUP_WHILE_NOT_READY"));
+    let (active, restart_pending): (i64, i64) = env
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT active, restart_pending FROM codex_roots WHERE root_id = ?1",
+            [root],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((active, restart_pending), (1, 0));
+}
+
 #[tokio::test]
 async fn parked_codex_reply_reregisters_fifo_once_with_stable_id_and_ttl() {
     let env = CodexTestEnv::new();
@@ -7167,6 +7525,8 @@ async fn federated_parked_reply_preserves_attested_return_path_and_stages_once()
         codex_home: env.codex_home.clone(),
         owner_pid: 1,
         owner_starttime: "1".into(),
+        owner_boot_id: None,
+        owner_uid: None,
         generation: 1,
         label: "peer".into(),
         cwd: None,
@@ -8625,8 +8985,9 @@ async fn scratch_daemon_restart_reports_parked_reply_custody_before_handoff() {
     };
     for (index, root) in [ROOT, REPLIER].into_iter().enumerate() {
         env.create_writer_lock(&env.codex_home, std::process::id(), root, 3 + index as u32);
-        env.write_root_rollout(&env.codex_home, root, "/workspace");
     }
+    let root_rollout = env.write_root_rollout(&env.codex_home, ROOT, "/workspace");
+    env.write_root_rollout(&env.codex_home, REPLIER, "/workspace");
     let mut daemon = start();
     ready().await;
     for root in [ROOT, REPLIER] {
@@ -8651,6 +9012,10 @@ async fn scratch_daemon_restart_reports_parked_reply_custody_before_handoff() {
     daemon.0.kill().unwrap();
     daemon.0.wait().unwrap();
     drop(daemon);
+
+    // Hold ROOT's rollout aside across restart so ROOT remains parked until REPLIER queues replies.
+    let root_rollout_bytes = fs::read(&root_rollout).unwrap();
+    fs::remove_file(&root_rollout).unwrap();
 
     let _daemon = start();
     ready().await;
@@ -8691,10 +9056,13 @@ async fn scratch_daemon_restart_reports_parked_reply_custody_before_handoff() {
     let id = first["reply"]["pushedMessageId"].as_str().unwrap();
     assert_eq!(replay["reply"]["pushedMessageId"], id);
     let db = Connection::open(&db_path).unwrap();
-    let generation = db.query_row(
-        "SELECT generation FROM codex_roots WHERE root_id=?1 AND active=1 AND restart_pending=1",
-        [ROOT], |row| row.get::<_, i64>(0),
-    ).expect("scheduler re-attested the owner but is still waiting for its relay");
+    let generation = db
+        .query_row(
+            "SELECT generation FROM codex_roots WHERE root_id=?1",
+            [ROOT],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
     assert_eq!(
         storage::get_codex_handoff_state(&db, id).unwrap().unwrap(),
         ("pending".into(), "none".into(), generation as u64)
@@ -8706,6 +9074,7 @@ async fn scratch_daemon_restart_reports_parked_reply_custody_before_handoff() {
     let second = parked_reply_agent(&agent, second_reply).await;
     assert_eq!(second["reply"]["pushOutcome"], "queued_for_parked");
 
+    fs::write(&root_rollout, root_rollout_bytes).unwrap();
     let listener = va41_listener(&env);
     tokio::time::timeout(Duration::from_secs(7), async {
         for body in ["parked reply", "reply still awaiting handoff"] {
