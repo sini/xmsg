@@ -318,8 +318,17 @@ def pump():
             return
 
 
+def scr_len():
+    with scr_lock:
+        return len(scr)
+
+
 def type_line(text):
+    before = scr_len()
     os.write(hermes_fd, text.encode())
+    # Wait for the CLI pty loop to actually read and echo the input before sending Enter,
+    # otherwise under load the kernel pty coalesces text + \r into a paste instead of submit.
+    wait_until(lambda: scr_len() > before, 30, f"pty echo of {text!r}")
     time.sleep(0.4)  # past the CLI's rapid-input window, so Enter submits
     os.write(hermes_fd, b"\r")
 
@@ -328,10 +337,29 @@ def turn(text, secs=60):
     """Submit `text` and wait until the model has answered it and the CLI is idle again."""
     n = len(requests)
     type_line(text)
-    wait_until(lambda: any(r["done"] and not r.get("slow") for r in requests[n:]
-                           if r["messages"] and any(text in text_of(m) for m in r["messages"])), secs,
-               f"the model's answer to {text!r}")
-    time.sleep(2)
+    # Wait for the mock to receive the request; if the first \r was absorbed as a newline
+    # during startup or a load stall, re-send \r until the mock sees it.
+    end = time.time() + secs
+    next_cr = time.time() + 2.0
+    while time.time() < end:
+        with req_lock:
+            seen_req = any(
+                r["messages"] and any(text in text_of(m) for m in r["messages"])
+                for r in requests[n:]
+            )
+            done = any(
+                r["done"] and not r.get("slow")
+                for r in requests[n:]
+                if r["messages"] and any(text in text_of(m) for m in r["messages"])
+            )
+        if done:
+            time.sleep(2)
+            return
+        if not seen_req and time.time() >= next_cr:
+            os.write(hermes_fd, b"\r")
+            next_cr = time.time() + 2.0
+        time.sleep(0.1)
+    fail(f"timed out after {secs}s waiting for the model's answer to {text!r}")
 
 
 # --- run ---------------------------------------------------------------------------------
