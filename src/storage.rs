@@ -180,6 +180,12 @@ pub(crate) const SCHEMA_N: &str = r#"
             return_host TEXT NOT NULL DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS mail_pending (
+            intent_id TEXT PRIMARY KEY NOT NULL,
+            commit_id TEXT UNIQUE NOT NULL,
+            job BLOB NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS mail_acceptance (
             intent_id TEXT PRIMARY KEY NOT NULL,
             origin TEXT NOT NULL,
@@ -1132,7 +1138,7 @@ pub fn purge_replies(conn: &Connection, ttl_secs: u64) -> Result<usize> {
 pub fn purge_messages(conn: &Connection, ttl_secs: u64) -> Result<usize> {
     let cutoff = now_epoch_secs() - (ttl_secs as i64);
     conn.execute(
-        "DELETE FROM messages WHERE created_at < ?1",
+        "DELETE FROM messages WHERE created_at < ?1 AND NOT EXISTS (SELECT 1 FROM mail_pending WHERE intent_id=messages.id)",
         params![cutoff],
     )
 }

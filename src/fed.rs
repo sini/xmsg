@@ -532,13 +532,13 @@ impl DenyPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AdmissionMode {
     Pin,
     Ca,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeafAuthority {
     pub pin: String,
     pub uris: Vec<String>,
@@ -3787,7 +3787,7 @@ impl ListQueries {
 // Authenticated Peer Context
 // -----------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthenticatedPeer {
     pub leaf_authority: LeafAuthority,
     pub name: String,
@@ -4232,7 +4232,11 @@ pub fn build_fed_router(fed_state: Arc<FedState>) -> Router {
         .merge(relay)
 }
 
+mod custody;
 mod mail;
+pub use custody::{recover_pending_mail, run_mail_recovery};
+#[cfg(feature = "test-hooks")]
+pub static MAIL_CUSTODY_CHECKPOINT: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
 #[cfg(feature = "mail-grpc")]
 pub mod messaging;
 
@@ -4248,7 +4252,7 @@ async fn fed_send_message_handler(
         headers.contains_key(LIVE_ONLY_HEADER),
         envelope,
         None,
-        false,
+        None,
     )
     .await
     .map(IntoResponse::into_response)
@@ -4267,7 +4271,7 @@ async fn fed_owner_message_handler(
         headers.contains_key(LIVE_ONLY_HEADER),
         packet.message,
         mark,
-        false,
+        None,
     )
     .await
     .map(IntoResponse::into_response)
@@ -4279,7 +4283,7 @@ async fn fed_send_message(
     live_only: bool,
     envelope: FedEnvelope,
     mark: Option<Result<crate::owner_attested_send::Mark, serde_json::Error>>,
-    direct_only: bool,
+    recovery: Option<custody::Recovery>,
 ) -> Result<mail::Submission, AppError> {
     let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
     if envelope.v != WIRE_VERSION && !service_only {
@@ -4385,7 +4389,7 @@ async fn fed_send_message(
         .unwrap_or(&peer.name)
         .to_string();
 
-    if direct_only && (dest_host.is_some() || envelope.origin.node != sender_node) {
+    if recovery.is_some() && dest_host.is_some() {
         return Err(AppError::OpDenied(
             "direct peer origin or destination mismatch".into(),
         ));
@@ -4590,14 +4594,23 @@ async fn fed_send_message(
         None => (None, None),
     };
 
+    if recovery.is_some() {
+        check_peer_source(&peer_cfg, &peer.remote_ip)?;
+    }
+    let owner_mark = recovery.as_ref().map_or(mark.is_some(), |r| r.owner_mark);
     let intent = envelope
         .forwarded
         .is_none()
-        .then(|| mail::Intent::new(&origin, &sender_node, &envelope, target_ref, mark.is_some()))
+        .then(|| mail::Intent::new(&origin, &sender_node, &envelope, target_ref, owner_mark))
         .transpose()?;
     if let Some(intent) = &intent {
         let db = fed_state.db.lock().map_err(mail::internal)?;
-        if let Some(replay) = intent.replay(&db, peer_cfg.targets.as_deref())? {
+        let existing = intent.replay(&db, peer_cfg.targets.as_deref())?;
+        if let Some(job) = &recovery {
+            if existing.as_ref().and_then(|r| r.commit.as_ref()) != Some(&job.commit) {
+                return Err(AppError::AcceptanceGap);
+            }
+        } else if let Some(replay) = existing {
             return Ok(replay);
         }
         crate::surface::validate_service_expiry(envelope.to.expires_at)?;
@@ -4639,6 +4652,9 @@ async fn fed_send_message(
             t
         }
         Err(err) => {
+            if recovery.is_some() {
+                return Err(err);
+            }
             if let Some(ref allowed_targets) = peer_cfg.targets {
                 if !target_ref_could_match(target_ref, allowed_targets) {
                     return Err(AppError::OpDenied(
@@ -4694,10 +4710,11 @@ async fn fed_send_message(
         }
     };
 
-    // 4. Rate limiting: consume rate limit for authorized, resolved target
-    if !fed_state
-        .rate_limiter
-        .check_and_consume(&peer.name, Some(&principal_key))
+    // Recovery spends the original admission.
+    if recovery.is_none()
+        && !fed_state
+            .rate_limiter
+            .check_and_consume(&peer.name, Some(&principal_key))
     {
         return Err(AppError::RateLimited("Rate limit exceeded".to_string()));
     }
@@ -4776,7 +4793,12 @@ async fn fed_send_message(
         return_host: Some(peer.name.clone()),
         thread_id: envelope.thread_id.clone(),
     };
-    let (marked, commit) = {
+    let (marked, commit) = if let Some(job) = recovery {
+        if job.binding != custody::Binding::of(&target) {
+            return Err(AppError::OpDenied("original mail target changed".into()));
+        }
+        (false, Some(job.commit))
+    } else {
         let db = fed_state
             .db
             .lock()
@@ -4836,10 +4858,27 @@ async fn fed_send_message(
             .as_ref()
             .map(|i| i.record(&tx, &pre_record, target_filter_key(&target)))
             .transpose()?;
+        if let Some(id) = &commit {
+            custody::enqueue(&tx, id, &peer, &envelope, &target, owner_mark, live_only)?;
+        }
         tx.commit().map_err(mail::internal)?;
         (marked, commit)
     };
 
+    if let Some(id) = &commit {
+        #[cfg(feature = "test-hooks")]
+        if let Some(hook) = MAIL_CUSTODY_CHECKPOINT.get() {
+            hook(false);
+        }
+        if !custody::claim(&fed_state, &envelope.id, id, "delivery_unknown")? {
+            let db = fed_state.db.lock().map_err(mail::internal)?;
+            return intent
+                .as_ref()
+                .ok_or(AppError::AcceptanceGap)?
+                .replay(&db, peer_cfg.targets.as_deref())?
+                .ok_or(AppError::AcceptanceGap);
+        }
+    }
     // 8. Deliver to local target session
     let deliver_res = crate::surface::deliver_federated_until(
         &fed_state.local(),
@@ -4854,6 +4893,10 @@ async fn fed_send_message(
     )
     .await;
 
+    #[cfg(feature = "test-hooks")]
+    if let Some(hook) = MAIL_CUSTODY_CHECKPOINT.get() {
+        hook(true);
+    }
     match deliver_res {
         Ok((target_session_id, _harness, outcome_str)) => {
             {
