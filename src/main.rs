@@ -3013,6 +3013,12 @@ async fn run_serve(
         }
     }
 
+    if let Some(federation) = &fed_state {
+        bg_tasks.push(tokio::spawn(xmsg::fed::run_mail_recovery(
+            federation.clone(),
+        )));
+    }
+
     let find_endpoint_lock =
         |ep_path: &std::path::Path| -> Option<&xmsg::runtime_lock::EndpointLock> {
             let lp = xmsg::runtime_lock::EndpointLock::lock_path_for(ep_path).ok()?;

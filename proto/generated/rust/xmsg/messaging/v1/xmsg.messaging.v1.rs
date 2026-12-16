@@ -91,6 +91,7 @@ pub enum Delivery {
     Delivered = 3,
     Failed = 4,
     Gap = 5,
+    Pending = 6,
 }
 impl Delivery {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -105,6 +106,7 @@ impl Delivery {
             Self::Delivered => "DELIVERY_DELIVERED",
             Self::Failed => "DELIVERY_FAILED",
             Self::Gap => "DELIVERY_GAP",
+            Self::Pending => "DELIVERY_PENDING",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -116,6 +118,7 @@ impl Delivery {
             "DELIVERY_DELIVERED" => Some(Self::Delivered),
             "DELIVERY_FAILED" => Some(Self::Failed),
             "DELIVERY_GAP" => Some(Self::Gap),
+            "DELIVERY_PENDING" => Some(Self::Pending),
             _ => None,
         }
     }

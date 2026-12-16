@@ -141,6 +141,13 @@ for the real HTTP and tonic listeners on disposable loopback peers.
    missing acceptance evidence, or missing delivery history when the commit ID
    survives. FAILED permits a deliberate resend under a new ID. Never infer an
    exactly-once effect from acceptance. Before acceptance a retry can still act.
-4. The receipt index retains the digest and routing metadata independently of the
+4. Atomic custody includes a pending destination job with the payload, peer and
+   target binding. PENDING means it can still be claimed by the destination. On
+   restart the destination rechecks peer policy, target identity and deadline.
+   A claim consumes that job and records UNKNOWN before the provider call.
+   A crash after claim, including between claim and first I/O, cannot establish
+   whether the provider acted. Without an idempotent provider recovery contract
+   there is no automatic second invocation. Provider queues keep their own work.
+5. The receipt index retains the digest and routing metadata independently of the
    ordinary message TTL. It does not retain body text. Pruning this index needs a
    separate replay horizon contract. No automatic pruning is provided here.
