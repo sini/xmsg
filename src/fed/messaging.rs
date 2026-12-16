@@ -170,6 +170,7 @@ pub(super) async fn submit(
                 crate::owner_attested_send::permits_actor(
                     &state.current_peers(),
                     &source,
+                    workload.as_deref(),
                     &a.issuer,
                     &a.subject,
                 )

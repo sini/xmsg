@@ -457,6 +457,34 @@ programs.xmsg.observeCollector = {
 };
 ```
 
+## Next contract backend
+
+<Status id="mission-control.contract-backend" />
+
+This staged option requires a build with `--features mc-contracts` and
+`protoc`. Existing configurations keep their current behavior. In an isolated
+test environment, add `--messaging-grpc-listen 127.0.0.1:9430` to a daemon
+already configured for federation. This listener uses the daemon's federation
+identity and peer policy. The collector needs a direct source for that same
+node with its normal certificate verification. Within `mission_control`,
+select the following send transport, replacing the example node with the
+canonical source name.
+
+```json
+{"send":{"contracts":{"node-a":"127.0.0.1:9430"}}}
+```
+
+The collector also uses its federation client certificate for Messaging.
+Configure that workload as a trusted leaf at the destination, with the
+existing Send grant, target and approved owner identities. The browser keeps
+its ordinary sign-in. History and Directory run inside the collector through
+the generated service interfaces. They need no separate read listener or
+bearer. The staged backend supports direct destinations only. A failed
+contract call never falls back to another send transport.
+
+To return to the existing backend, restore the previous send configuration
+and omit the additional listener. Reconcile outstanding sends before switching.
+
 ## Native collector reads
 
 <Status id="fleet-observer.grpc-reads" />

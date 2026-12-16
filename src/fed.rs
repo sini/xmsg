@@ -4791,7 +4791,12 @@ async fn fed_send_message(
             activity.as_ref(),
             storage::now_epoch_secs(),
         )
-        .then(|| crate::owner_attested_send::delivery_label(mark))
+        .then(|| {
+            crate::owner_attested_send::delivery_label(
+                mark,
+                envelope.origin.service.as_deref().unwrap_or_default(),
+            )
+        })
     };
     let marked_at_admission = checked_owner_label().is_some();
     if required && !marked_at_admission {
