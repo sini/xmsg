@@ -317,7 +317,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -683,7 +683,7 @@ export type CommandReceipt = {
   lookup?: boolean;
   executor?: unknown;
   /** An admitted send's message, as the daemon recorded it. */
-  message?: { id: string; address: string };
+  message?: { id: string; address: string; commit_id?: string; delivery?: string };
 };
 
 export interface LiveRow {
@@ -1021,6 +1021,8 @@ export type ServerMessage =
   | {
       v: 1;
       type: "history_page";
+      watch?: string;
+      update?: boolean;
       re: number;
       items: { kind: "exchange"; node: string; event: ExportEvent; outgoing?: OutgoingAttribution }[];
       before?: string;
@@ -1776,7 +1778,13 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       if (!commands) throw new DecodeError("unsolicited command receipt");
       asObject(o, "receipt", new Set(["v", "type", "re", "request_id", "receipt_id", "outcome", "transport_phase", "code", "at", "lookup", "executor", "message"]));
       const message = o.message === undefined ? undefined
-        : asObject(o.message, "receipt.message", new Set(["id", "address"]));
+        : asObject(o.message, "receipt.message", new Set(["id", "address", "commit_id", "delivery"]));
+      if (message && (message.commit_id !== undefined || message.delivery !== undefined)) {
+        if (!asString(message.commit_id, "destination commit") ||
+            !["queued", "delivered", "pending", "unknown", "failed", "gap"].includes(asString(message.delivery, "delivery"))) {
+          throw new DecodeError("invalid destination receipt");
+        }
+      }
       return {
         v: 1,
         type: "receipt",
@@ -1791,7 +1799,8 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         lookup: o.lookup === undefined ? undefined : asBool(o.lookup, "receipt.lookup"),
         executor: o.executor,
         ...(message === undefined ? {} : {
-          message: { id: asString(message.id, "receipt.message.id"), address: asString(message.address, "receipt.message.address") },
+          message: { id: asString(message.id, "receipt.message.id"), address: asString(message.address, "receipt.message.address"),
+            ...(message.commit_id === undefined ? {} : { commit_id: message.commit_id as string, delivery: message.delivery as string }) },
         }),
       };
     }
@@ -1905,7 +1914,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       };
     }
     case "history_page": {
-      asObject(o, "history_page", new Set(["v", "type", "re", "items", "before", "retained_from", "truncated"]));
+      asObject(o, "history_page", new Set(["v", "type", "re", "items", "before", "retained_from", "truncated", "watch", "update"]));
       const items = asArray(o.items, "history_page.items").map((raw) => {
         const item = asObject(raw, "history_page.items[]", new Set(["kind", "node", "event", "outgoing"]));
         if (item.kind !== "exchange") throw new DecodeError(`history_page.items[].kind invalid: ${String(item.kind)}`);
@@ -1919,6 +1928,8 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       return {
         v: 1,
         type: "history_page",
+        ...(o.watch === undefined ? {} : { watch: asString(o.watch, "history checkpoint") }),
+        ...(o.update === undefined ? {} : { update: asBool(o.update, "history update") }),
         re: asInt(o.re, "history_page.re", 1),
         items,
         before: o.before === undefined ? undefined : asString(o.before, "history_page.before"),

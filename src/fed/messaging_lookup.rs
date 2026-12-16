@@ -31,10 +31,13 @@ pub(super) fn lookup(
     let actor = match (&req.actor, &req.exact_target) {
         (None, None) => None,
         (Some(a), Some(t))
-            if origin.service.as_deref() == Some("mission-control")
-                && crate::owner_attested_send::permits_actor(
-                    &peers, peer, &a.issuer, &a.subject,
-                ) =>
+            if crate::owner_attested_send::permits_actor(
+                &peers,
+                peer,
+                origin.service.as_deref(),
+                &a.issuer,
+                &a.subject,
+            ) =>
         {
             Some((
                 a.issuer.as_str(),
@@ -62,6 +65,21 @@ pub(super) fn lookup(
             .authorize_peer_op(&peers, peer, Operation::Send, &resource)
             .is_ok()
     };
+    // Refuse an unauthorized selection before looking for the intent.
+    let requested = match &req.exact_target {
+        Some(t) => match t.endpoint.rsplit_once('@') {
+            Some((key, node)) if node == state.node_name && node == t.node && !key.is_empty() => {
+                Some(key)
+            }
+            _ => return Ok(receipt),
+        },
+        None if cfg.targets.is_some() => return Ok(receipt),
+        None => None,
+    };
+    if !grant(requested, 0) {
+        return Ok(receipt);
+    }
+    receipt.acceptance = Acceptance::Gap.into();
     let db = state
         .db
         .lock()
@@ -84,18 +102,15 @@ pub(super) fn lookup(
         .optional();
     let (commit, target, bytes, stored) = match row {
         Ok(Some(row)) => row,
-        Ok(None) => {
-            drop(db);
-            if grant(None, 0) {
-                receipt.acceptance = Acceptance::Gap.into();
-            }
-            return Ok(receipt);
-        }
+        Ok(None) => return Ok(receipt),
         Err(_) => {
             receipt.acceptance = Acceptance::Unknown.into();
             return Ok(receipt);
         }
     };
+    if stored.as_deref() != Some(holder.as_slice()) || requested.is_some_and(|key| key != target) {
+        return Ok(receipt);
+    }
     let outcome = mail::outcome(&db, &receipt.intent_id, &commit);
     drop(db);
     if !grant(Some(&target), bytes as u64)
@@ -104,13 +119,7 @@ pub(super) fn lookup(
             .as_ref()
             .is_some_and(|targets| !targets.contains(&target))
     {
-        return Ok(receipt);
-    }
-    let Some(stored) = stored else {
-        receipt.acceptance = Acceptance::Gap.into();
-        return Ok(receipt);
-    };
-    if stored != holder {
+        receipt.acceptance = Acceptance::Refused.into();
         return Ok(receipt);
     }
     receipt.commit_id = commit;

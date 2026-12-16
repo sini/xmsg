@@ -535,24 +535,31 @@ mod link_tests;
 
 #[tokio::test]
 async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {
+    owner_receipts("mission-control").await;
+    owner_receipts("independent-client").await;
+}
+
+async fn owner_receipts(workload: &str) {
     use sha2::{Digest, Sha256};
     use xmsg::fed::messaging::wire::{
         lookup_request, ExactTarget, LookupRequest, OidcActor, OwnerAttestation,
     };
     let (node, addr, creds) = setup().await;
     let state = node.state.fed_state.as_ref().unwrap();
-    let policy = PeersMap::load_from_json(
+    let policy = |target: &str| {
+        PeersMap::load_from_json(
         &json!({
-            "peers":{"node-a":{"address":"127.0.0.1:1","pin":creds.2,"leaf":true,"allow":["send"]}},
-            "owner_attested_send":{"accept":{"leaf":creds.2,"owners":[
+            "peers":{"node-a":{"address":"127.0.0.1:1","pin":creds.2,"leaf":true,"allow":["send"],"targets":[target],"principals":[workload]}},
+            "owner_attested_send":{"accept":{"leaf":creds.2,"workload":workload,"owners":[
                 {"issuer":"https://issuer.test","subject":"one"},
                 {"issuer":"https://issuer.test","subject":"two"}
             ]}}
         })
         .to_string(),
     )
-    .unwrap();
-    state.fixture_replace_initial_peers(Arc::new(policy));
+    .unwrap()
+    };
+    state.fixture_replace_initial_peers(Arc::new(policy(TARGET)));
     let root = &state.agy_config.proc_root;
     let pid = std::process::id();
     let start: i64 = xmsg::process::starttime(root, pid)
@@ -577,7 +584,7 @@ async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {
         subject: "one".into(),
         display_name: Some("Owner One".into()),
     };
-    m.principal = Some(Principal::Service("mission-control".into()));
+    m.principal = Some(Principal::Service(workload.into()));
     m.exact_target = Some(ExactTarget {
         node: "peer-b".into(),
         endpoint: format!("{TARGET}@peer-b"),
@@ -596,7 +603,7 @@ async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {
         intent_id: m.intent_id.clone(),
         actor: Some(user.clone()),
         exact_target: m.exact_target.clone(),
-        principal: Some(lookup_request::Principal::Service("mission-control".into())),
+        principal: Some(lookup_request::Principal::Service(workload.into())),
     };
     assert_eq!(
         client
@@ -628,7 +635,7 @@ async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {
     let first = client.submit(m.clone()).await.unwrap().into_inner();
     assert_eq!(first.delivery(), Delivery::Delivered);
     assert_eq!(first.actor.as_ref(), Some(&user));
-    assert_eq!(first.workload.as_deref(), Some("mission-control"));
+    assert_eq!(first.workload.as_deref(), Some(workload));
     let mut other = m.clone();
     other
         .owner
@@ -645,7 +652,7 @@ async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {
     let mut wrong = query.clone();
     wrong.actor.as_mut().unwrap().subject = "two".into();
     let refused = client.lookup(wrong).await.unwrap().into_inner();
-    assert_eq!(refused.acceptance(), Acceptance::Refused);
+    assert_eq!(refused.acceptance(), Acceptance::Gap);
     assert!(refused.commit_id.is_empty());
     let mut wrong = query.clone();
     wrong.exact_target.as_mut().unwrap().incarnation = 2;
@@ -656,7 +663,7 @@ async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {
             .unwrap()
             .into_inner()
             .acceptance(),
-        Acceptance::Refused
+        Acceptance::Gap
     );
     let mut wrong = query.clone();
     wrong.principal = Some(lookup_request::Principal::InstanceId("one".into()));
@@ -682,6 +689,24 @@ async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {
         assert_eq!(got.delivery(), expected);
         assert_eq!(got.actor.unwrap().subject, "one");
     }
+    state.fixture_replace_initial_peers(Arc::new(policy("other")));
+    let mut missing = query.clone();
+    missing.intent_id = "missing".into();
+    for key in [query.clone(), missing.clone()] {
+        let hidden = fresh.lookup(key).await.unwrap().into_inner();
+        assert_eq!(hidden.acceptance(), Acceptance::Refused);
+        assert!(hidden.commit_id.is_empty());
+    }
+    state.fixture_replace_initial_peers(Arc::new(policy(TARGET)));
+    let mut foreign = query.clone();
+    foreign.actor.as_mut().unwrap().subject = "two".into();
+    let mut unknown = foreign.clone();
+    unknown.intent_id = "missing".into();
+    let absent = fresh.lookup(unknown).await.unwrap().into_inner();
+    let mut masked = fresh.lookup(foreign).await.unwrap().into_inner();
+    masked.intent_id = absent.intent_id.clone();
+    assert_eq!(masked, absent);
+    assert_eq!(masked.acceptance(), Acceptance::Gap);
     storage::delete_message(&node.db.lock().unwrap(), &m.intent_id).unwrap();
     let gap = fresh.lookup(query).await.unwrap().into_inner();
     assert_eq!(gap.delivery(), Delivery::Gap);

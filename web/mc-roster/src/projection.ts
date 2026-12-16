@@ -362,6 +362,8 @@ export class RosterStore {
   historyCursor: string | undefined = undefined;
   historyRetainedFrom: number | undefined = undefined;
   historyTruncated = false;
+  watchToken?: string;
+  watchRequest?: number;
   historyRequest?: { id: number; before?: string; older: boolean; jump: boolean; refresh: boolean };
   historyJumpFailed = false;
   historyWindow = 0;
@@ -694,6 +696,13 @@ export class RosterStore {
         return false;
       }
       case "history_page": {
+        if (msg.update) {
+          if (!msg.watch || this.watchRequest !== msg.re || !this.capabilities.includes("history_watch")) return false;
+          for (const item of msg.items) this.recordChannelExchange(item.node, item.event, item.outgoing);
+          this.trimChannel();
+          this.watchToken = msg.watch;
+          return true;
+        }
         const request = this.historyRequest;
         if (request?.id !== msg.re) return false;
         this.cancelHistory();
@@ -709,12 +718,18 @@ export class RosterStore {
         }
         this.historyLoaded = true;
         if (!request.refresh) this.historyCursor = msg.before;
-        this.historyRetainedFrom = msg.retained_from;
-        this.historyTruncated = msg.truncated;
+        if (!request.refresh || !msg.watch) {
+          this.historyRetainedFrom = msg.retained_from;
+          this.historyTruncated = msg.truncated;
+        }
         for (const item of msg.items) {
           this.recordChannelExchange(item.node, item.event, item.outgoing, true);
         }
         this.trimChannel(request.older);
+        if (msg.watch && this.capabilities.includes("history_watch")) {
+          this.watchRequest = msg.re;
+          this.watchToken = msg.watch;
+        }
         return true;
       }
       case "transcript": {
@@ -1016,6 +1031,8 @@ export class RosterStore {
     this.historyTruncated = false;
     this.cancelHistory();
     this.historyJumpFailed = false;
+    this.watchToken = undefined;
+    this.watchRequest = undefined;
     this.historyLoaded = false;
   }
 

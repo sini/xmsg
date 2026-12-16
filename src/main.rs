@@ -349,6 +349,21 @@ pub struct RegisterAgyArgs {
     pub label: String,
 }
 
+#[derive(clap::Args, Debug)]
+pub struct FederationListeners {
+    /// Federation listen address (IP:PORT), e.g. <ts-ip>:7788
+    #[arg(long, env = "XMSG_FED_LISTEN")]
+    pub fed_listen: Option<String>,
+    /// Opt in to the staged destination Messaging listener using federation mTLS.
+    #[cfg(feature = "mc-contracts")]
+    #[arg(long)]
+    pub messaging_grpc_listen: Option<std::net::SocketAddr>,
+
+    /// Federation observation projection requests per minute per peer.
+    #[arg(long, env = "XMSG_OBSERVE_PER_MINUTE", default_value_t = xmsg::fed::DEFAULT_OBSERVE_PER_MINUTE, value_parser = clap::value_parser!(u32).range(1..))]
+    pub observe_per_minute: u32,
+}
+
 #[derive(Parser, Debug)]
 pub struct ServeArgs {
     /// Explicit node-local sources for Mission Control harness transcripts.
@@ -543,13 +558,8 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_HARNESSES_FILE")]
     pub harnesses_file: Option<PathBuf>,
 
-    /// Federation listen address (IP:PORT), e.g. <ts-ip>:7788
-    #[arg(long, env = "XMSG_FED_LISTEN")]
-    pub fed_listen: Option<String>,
-
-    /// Federation observation projection requests per minute per peer.
-    #[arg(long, env = "XMSG_OBSERVE_PER_MINUTE", default_value_t = xmsg::fed::DEFAULT_OBSERVE_PER_MINUTE, value_parser = clap::value_parser!(u32).range(1..))]
-    pub observe_per_minute: u32,
+    #[command(flatten)]
+    pub federation_listeners: FederationListeners,
 
     /// Path to federation TLS certificate (PEM)
     #[arg(long, env = "XMSG_FED_CERT")]
@@ -2011,7 +2021,7 @@ async fn run_serve(
         return Err("an embedded server must be a leaf".into());
     }
     if args.leaf {
-        if args.fed_listen.is_some() {
+        if args.federation_listeners.fed_listen.is_some() {
             return Err(
                 "`--leaf` cannot be used with `--fed-listen` (leaf mode is outbound-only)"
                     .to_string()
@@ -2130,7 +2140,8 @@ async fn run_serve(
         .unwrap_or_default();
     let leaf_reg_sock_path = resolved.leaf_register_sock.as_ref().map(|e| e.path.clone());
 
-    let fed_listen_addr: Option<std::net::SocketAddr> = match &args.fed_listen {
+    let fed_listen_addr: Option<std::net::SocketAddr> = match &args.federation_listeners.fed_listen
+    {
         Some(s) => Some(
             s.parse()
                 .map_err(|e| format!("invalid --fed-listen address '{s}': {e}"))?,
@@ -2340,7 +2351,7 @@ async fn run_serve(
     let mut bg_tasks = ServeBackground::default();
     let mailbox_ttl = args.reply_ttl;
 
-    if (args.peers_file.is_some() || args.fed_listen.is_some())
+    if (args.peers_file.is_some() || args.federation_listeners.fed_listen.is_some())
         && (args.fed_cert.is_none() || args.fed_key.is_none())
     {
         return Err(
@@ -2349,7 +2360,7 @@ async fn run_serve(
                 .into(),
         );
     }
-    if args.fed_listen.is_some() && args.peers_file.is_none() {
+    if args.federation_listeners.fed_listen.is_some() && args.peers_file.is_none() {
         return Err("--fed-listen requires --peers-file".to_string().into());
     }
 
@@ -2656,7 +2667,7 @@ async fn run_serve(
             key_der: key_der.clone(),
             rate_limiter: Arc::new(
                 xmsg::fed::RateLimiter::new(60, 20)
-                    .with_observe_limit(args.observe_per_minute)
+                    .with_observe_limit(args.federation_listeners.observe_per_minute)
                     .with_observe_text_limit(args.observe_text_per_minute),
             ),
             db: db.clone(),
@@ -3013,6 +3024,16 @@ async fn run_serve(
         }
     }
 
+    #[cfg(feature = "mc-contracts")]
+    if let Some(addr) = args.federation_listeners.messaging_grpc_listen {
+        let state = fed_state.clone().ok_or("Messaging requires federation")?;
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(e) = xmsg::fed::messaging::serve(listener, state).await {
+                eprintln!("Messaging listener stopped: {e}");
+            }
+        }));
+    }
     if let Some(federation) = &fed_state {
         bg_tasks.push(tokio::spawn(xmsg::fed::run_mail_recovery(
             federation.clone(),

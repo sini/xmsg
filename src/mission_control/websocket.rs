@@ -52,6 +52,8 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "commands",
     "send",
     "send_attribution",
+    "destination_receipts",
+    "history_watch",
     "reply_transport_ids",
     "read_continuity",
     "endpoint_transcript_page",
@@ -302,7 +304,15 @@ async fn session(
         })
         .filter(|name| *name != "executor" || observe_executor)
         .filter(|name| *name != "commands" || commands)
+        .filter(|name| {
+            *name != "history_watch"
+                || (issuer.commands.contracts() && record.grants == super::authority::Grants::Owner)
+        })
         .filter(|name| *name != "send" || sends)
+        .filter(|name| {
+            *name != "destination_receipts"
+                || (sends && issuer.commands.contracts() && offered.iter().any(|n| n == "send"))
+        })
         .filter(|name| {
             !matches!(*name, "send_attribution" | "read_continuity")
                 || record.class == super::authority::Class::Browser
@@ -357,6 +367,19 @@ async fn session(
     let observe_activity = capabilities.contains(&"activity");
     let observe_executor = capabilities.contains(&"executor");
     let commands = capabilities.contains(&"commands");
+    writer.destination_receipts = capabilities.contains(&"destination_receipts");
+    #[cfg(feature = "mc-contracts")]
+    if capabilities.contains(&"history_watch") {
+        let Some(edge) =
+            super::grpc_read::edge::Edge::new(issuer.clone(), hub.clone(), &record, &writer)
+        else {
+            return;
+        };
+        writer.reads = Some(edge);
+    }
+    let mut updates = tokio::sync::mpsc::channel::<(u32, Result<(Value, Vec<String>), Code>)>(8);
+    #[cfg(feature = "mc-contracts")]
+    let mut watches = tokio::task::JoinSet::new();
     let send_attribution = capabilities.contains(&"send_attribution");
     let reply_transport_ids = capabilities.contains(&"reply_transport_ids");
     let live_view = live_view.filter(|_| capabilities.contains(&"live_view"));
@@ -502,6 +525,15 @@ async fn session(
                 let Some(reply) = reply else { break };
                 if send_command_push(&mut socket, &writer, reply).await.is_err() { break; }
             }
+            Some((id,item))=updates.1.recv()=>{
+                match item{
+                    Ok((body,names))=>{
+                        let refs:Vec<_>=names.iter().map(String::as_str).collect();
+                        if send(&mut socket,&writer,&refs,None,body.to_string()).await.is_err(){break;}
+                    }
+                    Err(code)=>{let _=send_error(&mut socket,Some(id),code,false).await;break;}
+                }
+            }
             Some(Ok((id, target, result))) = pane_reads.join_next(), if !pane_reads.is_empty() => {
                 let refused = match result {
                     Ok(snapshot) => match send_pane(&mut socket, &writer, &issuer, &record, id, &target, snapshot).await {
@@ -626,6 +658,11 @@ async fn session(
                                 break;
                             }
                             Ok(ClientMessage::Unsubscribe { id, sub, .. }) => {
+                                #[cfg(feature="mc-contracts")]
+                                if subscriptions.get(&sub).is_some_and(|s|s.scope==Scope::Fleet){
+                                    watches.shutdown().await;
+                                    while updates.1.try_recv().is_ok() {}
+                                }
                                 subscriptions.remove(&sub);
                                 public.remove(&sub);
                                 live.remove(&sub);
@@ -655,20 +692,39 @@ async fn session(
                                     (id, target, result)
                                 });
                             }
-                            Ok(ClientMessage::History { id, scope, before, limit, .. }) => {
+                            Ok(query @ ClientMessage::History { .. }) => {
+                                #[cfg(feature="mc-contracts")]
+                                let resume=match &query{ClientMessage::History{resume,..}=>resume.as_deref(),_=>None};
+                                let ClientMessage::History{id,ref scope,ref before,limit,..}=query else{unreachable!()};
+                                let scope=scope.clone();
                                 let Ok(masked) = issuer.authority.masked_nodes() else {
                                     if send_error(&mut socket, Some(id), Code::Internal, false).await.is_err() {
                                         break;
                                     }
                                     continue;
                                 };
-                                match hub.history_page(
+                                let legacy=||hub.history_page(
                                     grants(&record),
                                     &scope,
                                     before.as_deref(),
                                     limit.unwrap_or(200) as usize,
                                     &masked,
-                                ) {
+                                );
+                                #[cfg(not(feature="mc-contracts"))]
+                                let watch_token:Option<String>=None;
+                                #[cfg(feature="mc-contracts")]
+                                let mut watch_token:Option<String>=None;
+                                #[cfg(feature="mc-contracts")]
+                                let page=if let Some(edge)=&writer.reads {
+                                    if before.is_none() && scope==Scope::Fleet {
+                                        watches.shutdown().await;
+                                        while updates.1.try_recv().is_ok() {}
+                                    }
+                                    edge.page(&scope,before.as_deref(),limit.unwrap_or(200),resume,id,&mut watch_token,&mut watches,&updates.0).await
+                                }else if resume.is_some(){Err(Code::Unsupported)}else{legacy()};
+                                #[cfg(not(feature="mc-contracts"))]
+                                let page=legacy();
+                                match page {
                                     Ok(mut page) => {
                                         if !reply_transport_ids {
                                             for super::upstream::HistoryItem::Exchange { event, .. } in &mut page.items {
@@ -682,6 +738,7 @@ async fn session(
                                             "items": page.items,
                                             "truncated": page.truncated,
                                         });
+                                        if let Some(checkpoint)=watch_token{body["watch"]=json!(checkpoint);}
                                         if send_attribution {
                                             if let (Ok(authority), Some(items)) =
                                                 (issuer.authority.locked(), body["items"].as_array_mut())
@@ -700,9 +757,8 @@ async fn session(
                                         if let Some(retained_from) = page.retained_from {
                                             body["retained_from"] = json!(retained_from);
                                         }
-                                        if send_value(&mut socket, &writer, body).await.is_err() {
-                                            break;
-                                        }
+                                        let names:Vec<_>=page.items.iter().map(|super::upstream::HistoryItem::Exchange{node,..}|node.as_str()).collect();
+                                        if send(&mut socket,&writer,&names,None,body.to_string()).await.is_err() {break;}
                                     }
                                     Err(code) => {
                                         if send_error(&mut socket, Some(id), code, false).await.is_err() {
@@ -1116,7 +1172,7 @@ async fn session(
                                 let reply = issuer.command_network(&record, &connection, command).await;
                                 match reply {
                                     Ok(reply) => {
-                                        match send_checked(&mut socket, &writer, &[], None, reply.body.to_string(),
+                                        match send_checked(&mut socket, &writer, &[], None, receipt_body(&writer,reply.body),
                                             Some((&issuer, &record, reply.request.as_ref())), None).await {
                                             Ok(()) => {}
                                             Err(WriteFailure::Ended) => break,
@@ -1860,6 +1916,23 @@ async fn send(
     send_checked(socket, writer, nodes, source, payload, None, None).await
 }
 
+fn receipt_body(writer: &SessionWriter, mut body: Value) -> String {
+    if !writer.destination_receipts {
+        if let Some(message) = body.get_mut("message").and_then(Value::as_object_mut) {
+            message.remove("commit_id");
+            if message.remove("delivery").is_some_and(|v| v != "delivered") {
+                body.as_object_mut().unwrap().remove("message");
+                body["outcome"] = json!("effect_unknown");
+                body["code"] = json!("outcome_unknown");
+            }
+        }
+        if body["code"] == "destination_gap" {
+            body["code"] = json!("outcome_unknown");
+        }
+    }
+    body.to_string()
+}
+
 async fn send_command_push(
     socket: &mut Socket,
     writer: &SessionWriter,
@@ -1871,7 +1944,7 @@ async fn send_command_push(
         writer,
         &[],
         None,
-        reply.body.to_string(),
+        receipt_body(writer, reply.body),
         Some((&reader.issuer, &reader.record, reply.request.as_ref())),
         None,
     )
@@ -2153,6 +2226,8 @@ async fn begin_subscription(
             .map_err(|_| ())?;
     }
     let partition = partition(&scope, record).map_err(|_| ())?;
+    #[cfg(feature = "mc-contracts")]
+    let cursor = cursor.filter(|_| writer.reads.is_none() || scope != Scope::Fleet);
     let resume = cursor
         .as_deref()
         .map(|cursor| hub.resume(cursor, &partition));
@@ -2342,6 +2417,13 @@ async fn drain(
             send_value(socket, writer, json!({"v":1,"type":"gap","sub":sub,"reason":"coalesced","unknown_loss":false,"reset":false})).await?;
         }
         for event in batch.events {
+            #[cfg(feature = "mc-contracts")]
+            if writer.reads.is_some()
+                && state.scope == Scope::Fleet
+                && matches!(&event.delta, super::protocol::Delta::Exchange { .. })
+            {
+                continue;
+            }
             let cursor = hub.cursor(event.seq, &state.partition)?;
             let seq = if projection.viewer {
                 state.viewer_seq + 1
@@ -2455,6 +2537,19 @@ async fn parts(
         .iter()
         .filter_map(|node| projection.project_node(node))
     {
+        #[cfg(feature = "mc-contracts")]
+        let node = if let Some(edge) = &writer.reads {
+            if *projection.scope == Scope::Fleet
+                && !node.history_hidden
+                && node.status != super::protocol::Status::RemovedRetained
+            {
+                edge.roster(node).await?
+            } else {
+                node
+            }
+        } else {
+            node
+        };
         let frame = format(std::slice::from_ref(&node), None, None, number, false, None)?;
         if frame.len() > writer.limits.max_server_message_bytes
             || used.saturating_add(frame.len())
