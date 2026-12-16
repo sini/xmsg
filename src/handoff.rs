@@ -223,12 +223,14 @@ async fn settle(state: Arc<AppState>, fs: Arc<FedState>, key: String, id: String
         }
         Err(e) => return db_err(&e),
     }
-    let (mut attempts, mut backoff) = (0, RETRY_INTERVAL);
+    let mut attempts = 0;
+    let mut backoff = crate::backoff::Backoff::new(RETRY_INTERVAL, MAX_BACKOFF);
     loop {
         match step(&state, &fs, &key, &id).await {
             Ok(Step::Done) => break,
             Ok(Step::Again) => {
-                (attempts, backoff) = (0, RETRY_INTERVAL);
+                attempts = 0;
+                backoff.reset();
                 continue;
             }
             Ok(Step::Retry) => {}
@@ -258,8 +260,7 @@ async fn settle(state: Arc<AppState>, fs: Arc<FedState>, key: String, id: String
             if storage::now_epoch_secs() >= owed.until {
                 break;
             }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(MAX_BACKOFF);
+            tokio::time::sleep(backoff.delay()).await;
         }
     }
     match state.db.lock() {

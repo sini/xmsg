@@ -686,7 +686,8 @@ fn call_agent_read(
     const RECONNECT_WINDOW: Duration = Duration::from_secs(3);
     let deadline = std::time::Instant::now() + timeout + RECONNECT_WINDOW;
     let mut recovery_deadline = None;
-    let mut backoff_ms = 50u64;
+    let mut backoff =
+        crate::backoff::Backoff::new(Duration::from_millis(50), Duration::from_millis(1000));
     loop {
         let time = remaining(deadline).map_err(|error| {
             AgentFailure::io(error, "agent read recovery deadline elapsed".into(), false)
@@ -701,11 +702,7 @@ fn call_agent_read(
                 if budget.is_zero() {
                     return Err(failure);
                 }
-                let delay = Duration::from_millis(
-                    backoff_ms / 2 + getrandom::u64().unwrap_or(0) % (backoff_ms / 2),
-                );
-                std::thread::sleep(delay.min(budget));
-                backoff_ms = (backoff_ms * 2).min(1000);
+                std::thread::sleep(backoff.delay().min(budget));
             }
             Err(failure) => return Err(failure),
         }
@@ -2125,5 +2122,37 @@ mod restart_tests {
         }));
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(result["content"][0]["text"], "denied: fixture denial");
+    }
+
+    #[test]
+    fn call_agent_read_retries_interrupted_with_backoff() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (conn1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(conn1);
+            let mut line = String::new();
+            let _ = r1.read_line(&mut line);
+            drop(r1);
+
+            let (mut conn2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(conn2.try_clone().unwrap());
+            let mut line2 = String::new();
+            let _ = r2.read_line(&mut line2);
+            writeln!(conn2, "{{\"status\":\"ok\",\"retried\":true}}").unwrap();
+        });
+
+        let resp = call_agent_read(&sock, &json!({"action":"list"}), Duration::from_secs(2))
+            .unwrap_or_else(|e| panic!("call_agent_read failed: {}", e.detail));
+        assert_eq!(resp["status"], "ok");
+        assert_eq!(resp["retried"], true);
+        server.join().unwrap();
     }
 }
