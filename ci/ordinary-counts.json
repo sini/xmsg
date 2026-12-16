@@ -228,6 +228,7 @@
       {"tests": 3, "desc": "Send vs Reply parity tests for Pi queue-full detail, Claude owner omission, and Svc expiry"},
       {"tests": 1, "desc": "shared Sessions contract conformance for Codex and declared poll"},
       {"tests": 1, "desc": "direct mail intent digest binds origin and deadline"},
+      {"tests": 1, "desc": "unified Sessions and Controls provider conformance across Codex, DeclaredPoll, Agy, and Claude"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
