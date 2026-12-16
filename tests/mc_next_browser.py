@@ -260,6 +260,7 @@ class Fixture:
         self.reply_id_connections = set()
         self.exact_reply_texts = {}
         self.hold_latest_history = False
+        self.hold_older_history = False
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
         self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
                      BOX: exec_view(BOX, [exec_row("build-session", 3, BUILD)]),
@@ -510,6 +511,8 @@ class Fixture:
         elif t == "history":
             before = msg.get("before")
             if before is None and self.hold_latest_history:
+                return
+            if before is not None and self.hold_older_history:
                 return
             if msg["scope"]["kind"] == "session" and self.session_history_pages is not None:
                 items, next_before = self.session_history_pages[before]
@@ -5135,7 +5138,91 @@ def cell_catch_up_anchor(run):
             BODIES.pop(mid, None)
 
 
+def cell_older_page_reconnect_reissue(run):
+    """In-flight older xmsg/session history and archive transcript pages reissue after same-scope continuity_ready."""
+    run.fx.harness_tail = True
+    run.fx.history_before = "older"
+    run.fx.earlier_history = [
+        {"kind": "exchange", "node": WS1, "event": event(1, NOW - 1200, "message_recorded", LEAD, QUIET, "m-next-older", "not_recorded", thread_id="t-old", outcome="delivered")},
+    ]
+    context = run.browser.new_context(viewport={"width": 390, "height": 844})
+    page = context.new_page()
+    page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
+    try:
+        region = page.locator("[data-stream]")
+        tx = region.locator("[data-lane='harness'][data-item]")
+        expect(tx).to_have_count(42)
+        anchor = region.locator('[data-harness-row="-20"]')
+        anchor.evaluate("el => el.scrollIntoView({block:'start'})")
+        measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
+        before_pos = anchor.evaluate(measure)
+
+        # 1. Hold both an older archive transcript page AND an older xmsg history page across 4401.
+        run.fx.hold_earlier_transcript = True
+        run.fx.hold_older_history = True
+        region.get_by_role("button", name="Load earlier").evaluate("button => button.click()")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "harness_transcript" and f.get("cursor") == "a" * 32 for f in run.fx.frames)
+                and any(f.get("type") == "history" and f.get("before") == "older" for f in run.fx.frames),
+                timeout=5,
+            )
+
+        reconn_start = len(run.fx.frames)
+        run.fx.hold_earlier_transcript = False
+        run.fx.hold_older_history = False
+        run.fx.hold_continuity_ready = True
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(run.fx.held_continuity), timeout=8)
+
+        # No paging allowed before continuity_ready confirms final read_scope.
+        assert not any(
+            f.get("type") == "harness_transcript" and f.get("cursor") == "a" * 32
+            for f in run.fx.frames[reconn_start:]
+        ), f"archive cursor reissued before continuity_ready: {run.fx.frames[reconn_start:]}"
+        assert not any(
+            f.get("type") == "history" and f.get("before") == "older"
+            for f in run.fx.frames[reconn_start:]
+        ), f"history cursor reissued before continuity_ready: {run.fx.frames[reconn_start:]}"
+
+        conn, ready = run.fx.held_continuity.pop()
+        run.fx.hold_continuity_ready = False
+        ws_send_text(conn, json.dumps(ready))
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "harness_transcript" and f.get("cursor") == "a" * 32 for f in run.fx.frames[reconn_start:])
+                and any(f.get("type") == "history" and f.get("before") == "older" for f in run.fx.frames[reconn_start:]),
+                timeout=5,
+            )
+        expect(tx).to_have_count(43)
+        expect(region.locator("[data-item='msg:m-next-older:']")).to_have_count(1)
+        assert abs(anchor.evaluate(measure) - before_pos) <= 2
+
+        # 2. Scope loss (read_scope: None) never reissues an old cursor.
+        run.fx.hold_older_history = True
+        run.fx.history_before = "older-2"
+        # Re-open with a fresh older cursor by setting scope loss on continuity_ready.
+        loss_start = len(run.fx.frames)
+        run.fx.hold_continuity_ready = True
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(run.fx.held_continuity), timeout=8)
+        conn_l, ready_l = run.fx.held_continuity.pop()
+        run.fx.hold_continuity_ready = False
+        run.fx.hold_older_history = False
+        ws_send_text(conn_l, json.dumps({**ready_l, "read_scope": None}))
+        page.wait_for_timeout(200)
+        assert not any(
+            f.get("type") == "harness_transcript" and f.get("cursor") == "a" * 32
+            for f in run.fx.frames[loss_start:]
+        )
+    finally:
+        context.close()
+
+
 CELLS = {
+    "older-page-reconnect-reissue": cell_older_page_reconnect_reissue,
     "catch-up-order": cell_catch_up_order,
     "catch-up-request": cell_catch_up_request,
     "catch-up-request-backscrolled": cell_catch_up_request_backscrolled,
@@ -5282,7 +5369,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("older-page-reconnect-reissue", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
@@ -5295,8 +5382,10 @@ MUTANTS = [
      '    const page = ["codex", "claude", "agy"].includes(d.harness) ? transcriptPageTarget(d, c.node) : "page_unavailable";'),
     ("both-ignore-verified-transport", "both-verified-transport-identity", "app.tsx",
      'client.has("reply_transport_ids")', 'client.has("reply_transport_ids_disabled")'),
+    ("older-page-drop-on-suspend", "older-page-reconnect-reissue", "client.ts",
+     "        retryPending: true,", "        retryPending: false,"),
     ("catch-up-miss-offscreen-request", "catch-up-request-backscrolled", "app.tsx",
-     "else outside.add(key);", "else outside.delete(key);"),
+ "else outside.add(key);", "else outside.delete(key);"),
     ("catch-up-tools-ungrouped", "catch-up-order", "app.tsx",
      "(rawTrace ? items : groupToolRows(items)).map", "items.map"),
 

@@ -133,6 +133,9 @@ export interface HarnessView {
   node: string;
   session: string;
   pending?: number;
+  pendingCursor?: string;
+  retryPending?: boolean;
+  retryCursor?: string;
   page?: HarnessPage;
   error?: string;
 }
@@ -168,7 +171,17 @@ export class Client {
   /** Why protected content was last cleared (a revocation, a policy change, an expired lease). */
   authorityLost: string | null = null;
   historyError?: string;
-  sessionHistory: { key: string; store: RosterStore; pending?: number; error?: string; refreshNeeded?: boolean } | null = null;
+  sessionHistory: {
+    key: string;
+    node?: string;
+    endpoint?: string;
+    store: RosterStore;
+    pending?: number;
+    error?: string;
+    refreshNeeded?: boolean;
+    retryHistory?: { before?: string; jump: boolean };
+  } | null = null;
+  private pendingHistoryRecovery: { before?: string; jump: boolean } | null = null;
   /** Set when the client stopped: "auth" needs a new sign-in, "incompatible" a newer client. */
   stopped: "auth" | "incompatible" | null = null;
   /** Bumped whenever protected content is cleared; a reply from an older epoch is dropped. */
@@ -462,10 +475,14 @@ export class Client {
 
   private suspendReads(): void {
     if (this.sessionHistory) {
+      const req = this.sessionHistory.store.historyRequest;
+      if (req && (req.before !== undefined || req.jump)) {
+        this.sessionHistory.retryHistory = { before: req.before, jump: req.jump };
+      }
       this.sessionHistory.pending = undefined;
       this.sessionHistory.store.cancelHistory();
-      if (!this.sessionHistory.store.historyLoaded) this.sessionHistory = null;
-      else this.sessionHistory.refreshNeeded = true;
+      if (!this.sessionHistory.store.historyLoaded && !this.sessionHistory.retryHistory) this.sessionHistory = null;
+      else if (this.sessionHistory.store.historyLoaded) this.sessionHistory.refreshNeeded = true;
     }
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
@@ -483,14 +500,29 @@ export class Client {
     this.inFlight = null;
     this.batch = null;
     this.textReads.clear();
+    if (this.store.historyRequest && (this.store.historyRequest.before !== undefined || this.store.historyRequest.jump)) {
+      this.pendingHistoryRecovery = {
+        before: this.store.historyRequest.before,
+        jump: this.store.historyRequest.jump,
+      };
+    }
     this.store.cancelHistory();
-    if (this.harness?.pending !== undefined) this.harness = { ...this.harness, pending: undefined };
+    if (this.harness?.pending !== undefined) {
+      this.harness = {
+        ...this.harness,
+        pending: undefined,
+        retryPending: true,
+        retryCursor: this.harness.pendingCursor,
+        pendingCursor: undefined,
+      };
+    }
     this.pauseHarnessLive();
   }
 
   private hideUnprovenReads(): void {
     this.sessionHistory = null;
     this.clearSends();
+    this.pendingHistoryRecovery = null;
     this.store.clearGrantScoped();
     this.store.clearChannel();
     this.harness = null;
@@ -603,6 +635,7 @@ export class Client {
   /** Clears everything the grant protected: rows, names, bodies and replies, and pending fetches. */
   private dropProtected(reason: string): void {
     this.sessionHistory = null;
+    this.pendingHistoryRecovery = null;
     this.halted = true;
     this.epoch++;
     this.authorityLost = reason;
@@ -648,6 +681,7 @@ export class Client {
    */
   private resetScope(): void {
     this.sessionHistory = null;
+    this.pendingHistoryRecovery = null;
     this.executorRetry.clear();
     this.epoch++;
     this.queue = [];
@@ -759,6 +793,7 @@ export class Client {
         if (msg.type === "error") {
           const historyFailure = this.store.failHistory(msg.re);
           if (historyFailure) {
+            this.pendingHistoryRecovery = null;
             if (historyFailure === "page") this.historyError = msg.code;
             this.emit("data");
             return;
@@ -832,13 +867,16 @@ export class Client {
           } else {
             this.confirmedReadScope = undefined;
           }
+          const canReuseScope = msg.type === "continuity_ready"
+            ? Boolean(msg.read_scope && msg.read_scope.epoch === fleet?.streamEpoch)
+            : true;
           progress(this.store.tickIntervalMs, true);
           this.attempt = 0;
           this.readmitting = false;
           this.authorityLost = null;
           this.store.wsOpen = true;
           this.store.reconnecting = false;
-          if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) this.requestHistory();
+          this.reissueInterruptedOlderReads(canReuseScope);
           this.syncExecutors();
           this.reconcile();
           this.reconcileSends();
@@ -1436,7 +1474,7 @@ export class Client {
       ? this.harness : undefined;
     const timing = previous?.timing ?? { startedAt: performance.now(), requests: 0 };
     timing.requests++;
-    this.harness = { binding, node, session, liveBefore, pending: id, page: previous?.page, timing };
+    this.harness = { binding, node, session, liveBefore, pending: id, pendingCursor: cursor, page: previous?.page, timing };
     this.send({ v: 1, type: "harness_transcript", id, node, session, ...(cursor ? { cursor } : {}),
       ...(this.has("harness_transcript_tail") ? { tail_v1: true } : {}),
       ...(liveBefore ? { live_before: liveBefore } : {}) });
@@ -1606,9 +1644,12 @@ export class Client {
     if (this.viewer || !this.store.wsOpen || !this.has("session_history_v1")
       || this.store.nodes.get(conv.node)?.history_hidden) return;
     if (this.sessionHistory?.key !== conv.key) {
-      this.sessionHistory = { key: conv.key, store: new RosterStore() };
+      this.sessionHistory = { key: conv.key, node: conv.node, endpoint: conv.id, store: new RosterStore() };
     }
     const view = this.sessionHistory;
+    view.node = conv.node;
+    view.endpoint = conv.id;
+    view.retryHistory = undefined;
     if (view.pending !== undefined) return;
     const id = this.nextId++;
     view.pending = id;
@@ -1626,6 +1667,7 @@ export class Client {
     const view = this.sessionHistory;
     if (!view || view.pending === undefined || !("re" in msg) || msg.re !== view.pending) return false;
     if (msg.type === "error") {
+      view.retryHistory = undefined;
       const failed = view.store.failHistory(msg.re);
       if (failed === "page" || failed === "refresh") view.error = msg.code;
       if (failed === "refresh") view.refreshNeeded = true;
@@ -1635,6 +1677,44 @@ export class Client {
     view.pending = undefined;
     this.emit("data");
     return true;
+  }
+
+  private reissueInterruptedOlderReads(canReuseScope: boolean): void {
+    const pendingHistory = this.pendingHistoryRecovery;
+    this.pendingHistoryRecovery = null;
+    if (!this.viewer && !this.store.historyLoading) {
+      if (pendingHistory && canReuseScope) {
+        if (pendingHistory.jump) {
+          this.requestHistory(undefined, true);
+        } else if (pendingHistory.before && pendingHistory.before === this.store.historyCursor) {
+          this.requestHistory(pendingHistory.before, false);
+        } else if (!this.store.historyLoaded) {
+          this.requestHistory();
+        }
+      } else if (!this.store.historyLoaded) {
+        this.requestHistory();
+      }
+    }
+    if (canReuseScope && this.sessionHistory?.retryHistory) {
+      const sh = this.sessionHistory;
+      const retry = sh.retryHistory;
+      sh.retryHistory = undefined;
+      if (retry && sh.node && sh.endpoint && this.has("session_history_v1") && !this.store.nodes.get(sh.node)?.history_hidden) {
+        if (retry.jump) {
+          this.requestSessionHistory({ key: sh.key, node: sh.node, id: sh.endpoint } as Conversation, undefined, true);
+        } else if (retry.before && retry.before === sh.store.historyCursor) {
+          this.requestSessionHistory({ key: sh.key, node: sh.node, id: sh.endpoint } as Conversation, retry.before, false);
+        }
+      }
+    }
+    if (canReuseScope && this.harness?.retryPending) {
+      const h = this.harness;
+      if (h.retryCursor === undefined || h.retryCursor === h.page?.next_cursor) {
+        this.readHarness(h.binding, h.node, h.session, h.retryCursor, h.liveBefore);
+      } else {
+        this.harness = { ...h, retryPending: false, retryCursor: undefined };
+      }
+    }
   }
 
   requestHistory(before?: string, jump = false): void {
