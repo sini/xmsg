@@ -4,6 +4,7 @@ package xmsg.messaging.v1;
 
 service Messaging {
   rpc Submit(SubmitRequest) returns (CommitReceipt);
+  rpc Lookup(LookupRequest) returns (CommitReceipt);
 }
 
 // The destination derives the origin node from the peer, never from the assertion.
@@ -22,6 +23,43 @@ message SubmitRequest {
   int64 created_at = 10;
   bool service_only = 11;
   optional int64 expires_at = 12;
+  OwnerAttestation owner = 13;
+  ExactTarget exact_target = 14;
+}
+
+// The authenticated MC workload attests this pair. Display names never grant access.
+message OidcActor {
+  string issuer = 1;
+  string subject = 2;
+  optional string display_name = 3;
+}
+
+message ExactTarget {
+  string node = 1;
+  string endpoint = 2;
+  string state_epoch = 3;
+  uint64 incarnation = 4;
+}
+
+message OwnerAttestation {
+  OidcActor actor = 1;
+  string message_id = 2;
+  bytes body_sha256 = 3;
+  int64 issued_at = 4;
+  int64 expires_at = 5;
+}
+
+// Read-only. The caller must still have authority for this identity and target.
+message LookupRequest {
+  string asserted_origin = 1;
+  string intent_id = 2;
+  oneof principal {
+    string instance_id = 3;
+    string service = 4;
+    string anonymous = 5;
+  }
+  OidcActor actor = 6;
+  ExactTarget exact_target = 7;
 }
 
 // Only a committed acceptance has a commit_id. Delivery is a separate observation.
@@ -31,6 +69,9 @@ message CommitReceipt {
   string commit_id = 3;
   Acceptance acceptance = 4;
   Delivery delivery = 5;
+  OidcActor actor = 6;
+  ExactTarget exact_target = 7;
+  optional string workload = 8;
 }
 
 enum Acceptance {
@@ -38,6 +79,7 @@ enum Acceptance {
   ACCEPTANCE_COMMITTED = 1;
   ACCEPTANCE_GAP = 2;
   ACCEPTANCE_UNKNOWN = 3;
+  ACCEPTANCE_REFUSED = 4;
 }
 
 enum Delivery {

@@ -1,3 +1,5 @@
+#[cfg(feature = "read-grpc")]
+pub(crate) mod reads;
 use crate::observe_export::{
     ExportEvent, ExportGap, ExportPage, ExportSnapshot, Reason, Scope, SnapshotAvailability,
 };
@@ -179,6 +181,8 @@ struct RemovedNodeState {
     last_activity_mono: u64,
 }
 struct Inner {
+    #[cfg(feature = "read-grpc")]
+    changes: tokio::sync::watch::Sender<u64>,
     connection: Option<Connection>,
     nodes: BTreeMap<String, NodeState>,
     removed: BTreeMap<String, RemovedNodeState>,
@@ -517,11 +521,17 @@ fn transaction<T>(
     f: impl FnOnce(&Connection) -> Result<T, StoreError>,
 ) -> Result<T, StoreError> {
     let c = inner.connection.as_ref().ok_or(StoreError::Storage)?;
+    #[cfg(feature = "read-grpc")]
+    let before = c.total_changes();
     c.execute_batch("BEGIN IMMEDIATE")?;
     let result = f(c).and_then(|v| {
         c.execute_batch("COMMIT")?;
         Ok(v)
     });
+    #[cfg(feature = "read-grpc")]
+    if result.is_ok() && c.total_changes() != before {
+        inner.changes.send_modify(|v| *v = v.wrapping_add(1));
+    }
     if result.is_err() && !c.is_autocommit() && c.execute_batch("ROLLBACK").is_err() {
         inner.connection.take();
     }
@@ -777,6 +787,8 @@ impl Store {
             return Err(StoreError::Storage);
         }
         let mut inner = Inner {
+            #[cfg(feature = "read-grpc")]
+            changes: tokio::sync::watch::channel(0).0,
             connection: Some(c),
             nodes: inventory,
             removed: BTreeMap::new(),
@@ -1051,6 +1063,10 @@ impl Store {
         Ok(false)
     }
     fn finish<T>(&self, inner: &mut Inner, node: &str, result: &Result<T, StoreError>) {
+        #[cfg(feature = "read-grpc")]
+        if result.is_err() {
+            inner.changes.send_modify(|v| *v = v.wrapping_add(1));
+        }
         if let Some(state) = inner.nodes.get_mut(node) {
             if result.is_ok() {
                 state.validated = true;
@@ -1159,6 +1175,8 @@ impl Store {
         let state = inner.nodes.get_mut(node).ok_or(StoreError::Node)?;
         state.validated = false;
         state.status = NodeStatus::Denied;
+        #[cfg(feature = "read-grpc")]
+        inner.changes.send_modify(|v| *v = v.wrapping_add(1));
         transaction(&mut inner, |c| purge(c, &key))
     }
     pub fn unavailable(&self, node: &str, kind: UnavailableKind) -> Result<(), StoreError> {
@@ -1176,6 +1194,8 @@ impl Store {
                 };
             }
         }
+        #[cfg(feature = "read-grpc")]
+        inner.changes.send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
     fn retain(&self, c: &Connection, node: &str, now: i64) -> Result<(), StoreError> {
@@ -1224,6 +1244,8 @@ impl Store {
         let now = self.now()?;
         let mono_now = (self.mono_clock)();
         let mut inner = self.lock()?;
+        #[cfg(feature = "read-grpc")]
+        reads::prune(inner.connection.as_ref().ok_or(StoreError::Storage)?, now)?;
         let expired: Vec<String> = inner
             .removed
             .iter()

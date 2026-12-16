@@ -457,6 +457,39 @@ programs.xmsg.observeCollector = {
 };
 ```
 
+## Native collector reads
+
+<Status id="fleet-observer.grpc-reads" />
+
+This staged native gRPC listener requires Mission Control and a build with
+`--features read-grpc` and `protoc` available. It is off by default. For an
+isolated local collector, add the loopback listener when starting the process.
+
+```bash
+xmsg observe-collector --config collector.json --state-dir ./collector-state \
+  --listen 127.0.0.1:9428 --read-grpc-listen 127.0.0.1:9429
+```
+
+Use a trusted local environment. The additional listener is plaintext on
+loopback and refuses non-loopback addresses. Never expose it through a public
+forwarder. Native clients supply an existing Mission Control bearer in gRPC
+authorization metadata. No browser session or new principal is issued here.
+
+Select a configured node by source ID. Use `node` for its authorized projection
+or `session/<endpoint@node>` to narrow it. The original reader's `public` label
+is an alias for the node selection and always requires admission and grants.
+A coarse observer can receive a restricted Directory without History. The
+service never infers transcript availability from the provider name.
+
+The collector retains at most 8,192 recent opaque checkpoints across readers
+for up to 15 minutes from issuance. They survive restart in collector.sqlite.
+A changed authority record, grant generation, source scope or visibility mask
+invalidates the previous binding. Denying a source clears its checkpoints.
+Expired, evicted or unrecognized tokens require a reset. If notified of lag,
+retry from the last applied checkpoint. Do not silently skip a retention gap.
+A filtered page can contain no visible events and still have more data.
+Always save the final page checkpoint after successful completion.
+
 ## Admit the owner
 
 For the collector introspection configuration, configure ingress OIDC to enforce the exact issuer/subject allowlist, strip public
