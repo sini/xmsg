@@ -1,0 +1,63 @@
+syntax = "proto3";
+
+package xmsg.history.v1;
+
+// A page is complete only after PageEnd and successful RPC termination.
+service History {
+  rpc Describe(Source) returns (Capabilities);
+  rpc Page(PageRequest) returns (stream Frame);
+  // Optional live continuation after a completed page.
+  rpc Watch(Resume) returns (stream Frame);
+}
+
+message Source {
+  string source_id = 1;
+  string scope_id = 2;
+}
+
+enum Operation {
+  OPERATION_UNSPECIFIED = 0;
+  OPERATION_PAGE = 1;
+  OPERATION_WATCH = 2;
+}
+
+message Capabilities {
+  repeated Operation supported = 1;
+}
+
+message Resume {
+  Source source = 1;
+  // Empty starts Page at the earliest retained visible event.
+  bytes after = 2;
+}
+
+message PageRequest {
+  Resume position = 1;
+  uint32 limit = 2;
+}
+
+message Event {
+  bytes event_id = 1;
+  bytes body = 2;
+  bytes after = 3;
+}
+
+message PageEnd {
+  bytes after = 1;
+  bool has_more = 2;
+}
+
+enum Gap {
+  GAP_UNSPECIFIED = 0;
+  GAP_RETENTION = 1;
+  GAP_EPOCH_CHANGED = 2;
+  GAP_RESET_REQUIRED = 3;
+}
+
+message Frame {
+  oneof result {
+    Event event = 1;
+    PageEnd end = 2;
+    Gap gap = 3;
+  }
+}
