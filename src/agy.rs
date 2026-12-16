@@ -2070,6 +2070,13 @@ pub enum AgyDeliveryOutcome {
     Queued,
 }
 
+/// Typed failure from `deliver_or_queue` so callers can map delivery vs queue errors distinctly.
+#[derive(Debug)]
+pub enum AgyDeliverOrQueueError {
+    Delivery(AppError),
+    Queue(AppError),
+}
+
 fn has_creds(store: &AgyStore, session: &Session) -> bool {
     let store_lock = store.read().unwrap();
     store_lock
@@ -2096,12 +2103,12 @@ pub async fn deliver_or_queue(
     from_name: &str,
     text: &str,
     envelope: String,
-) -> Result<AgyDeliveryOutcome, AppError> {
+) -> Result<AgyDeliveryOutcome, AgyDeliverOrQueueError> {
     if has_creds(store, session) {
         match deliver_agy_envelope(config, store, session, from_name, &envelope).await {
             Ok(()) => return Ok(AgyDeliveryOutcome::Delivered),
             Err(AppError::CredentialsStale(_)) => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(AgyDeliverOrQueueError::Delivery(e)),
         }
     }
     let agy_msg = crate::storage::AgyPendingMessage {
@@ -2114,11 +2121,11 @@ pub async fn deliver_or_queue(
         envelope,
         delivered_at: None,
     };
-    let conn = db
-        .lock()
-        .map_err(|_| AppError::Internal("db lock poisoned".to_string()))?;
+    let conn = db.lock().map_err(|_| {
+        AgyDeliverOrQueueError::Queue(AppError::Internal("db lock poisoned".into()))
+    })?;
     crate::storage::insert_agy_message(&conn, &agy_msg)
-        .map_err(|e| AppError::Internal(format!("db error: {e}")))?;
+        .map_err(|e| AgyDeliverOrQueueError::Queue(AppError::Internal(format!("db error: {e}"))))?;
     Ok(AgyDeliveryOutcome::Queued)
 }
 

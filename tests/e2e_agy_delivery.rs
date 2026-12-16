@@ -1854,4 +1854,33 @@ exit 0
     .await;
     assert_eq!(gone_reply, "sender_gone");
     assert!(gone_err.is_some());
+
+    // 6. Queue DB failure on Reply preserves the fixed public detail without leaking DB error.
+    let _ = fs::remove_file(&fail_non_auth);
+    agy_store
+        .write()
+        .unwrap()
+        .get_mut(&session_key)
+        .unwrap()
+        .credentials = None;
+    db.lock()
+        .unwrap()
+        .execute("DROP TABLE agy_pending_messages", [])
+        .unwrap();
+    let (qfail_reply, qfail_err) = xmsg::surface::push_reply_with_error(
+        &state.local(),
+        "agy",
+        conv_id,
+        &direct_send.message_id,
+        "01M9H2ROQFAILRPLY000000001",
+        "claude-orch",
+        xmsg::client::Origin::anonymous("claude-orch", "test-host"),
+        "queue fail reply",
+    )
+    .await;
+    assert_eq!(qfail_reply, "push_failed");
+    assert_eq!(
+        qfail_err.as_deref(),
+        Some("internal: failed to queue agy reply")
+    );
 }

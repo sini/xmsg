@@ -1814,8 +1814,11 @@ async fn deliver_impl(
                 body,
                 envelope_text(),
             )
-            .await?
-            {
+            .await
+            .map_err(|e| match e {
+                crate::agy::AgyDeliverOrQueueError::Delivery(err)
+                | crate::agy::AgyDeliverOrQueueError::Queue(err) => err,
+            })? {
                 crate::agy::AgyDeliveryOutcome::Delivered => "delivered",
                 crate::agy::AgyDeliveryOutcome::Queued => "queued",
             };
@@ -2268,10 +2271,16 @@ pub(crate) async fn push_reply_presented(
                             crate::agy::AgyDeliveryOutcome::Delivered
                             | crate::agy::AgyDeliveryOutcome::Queued,
                         ) => ("pushed", None),
-                        Err(e @ AppError::Gone { .. }) => {
-                            ("sender_gone", Some(format_app_error(&e)))
+                        Err(crate::agy::AgyDeliverOrQueueError::Delivery(
+                            e @ AppError::Gone { .. },
+                        )) => ("sender_gone", Some(format_app_error(&e))),
+                        Err(crate::agy::AgyDeliverOrQueueError::Delivery(e)) => {
+                            ("push_failed", Some(format_app_error(&e)))
                         }
-                        Err(e) => ("push_failed", Some(format_app_error(&e))),
+                        Err(crate::agy::AgyDeliverOrQueueError::Queue(_)) => (
+                            "push_failed",
+                            Some("internal: failed to queue agy reply".to_string()),
+                        ),
                     }
                 }
                 Ok(None) => (
