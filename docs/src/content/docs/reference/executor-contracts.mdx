@@ -327,6 +327,20 @@ to session stop/kill. A failed or synthetic cancelled response leaves the turn
 uncertain until independently qualified quiescence is observed. Silence and
 background work without a structured ask do not become `awaiting_approval`.
 
+### Planned typed session controls
+
+The staged in-process Controls adapter prepares execution-scoped Stop and
+turn-scoped Interrupt against the executor journal. It binds the exact execution
+and turn, authenticated principal, operation ID and expiring approval. Commit
+rechecks the current executor grant and exact target before admission. If the
+connection loses the response, look up the original operation ID.
+
+A Stop receipt confirms only when the journal links that Stop reservation to
+the exact owned execution that the supervisor observed stopped. ACP Interrupt
+can remain Unknown after submission because a cancelled prompt does not prove
+quiescence. Multiplexer-backed sessions do not support turn Interrupt. The
+adapter has no production listener in this slice.
+
 Reconnect observes the **same owned lease**, generation, native session and
 transport epoch, rechecking caller and adapter eligibility before and after the
 probe. It does not initialize a new session, replay a prompt or launch a

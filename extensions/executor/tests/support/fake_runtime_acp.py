@@ -64,6 +64,7 @@ ignore_eof = len(sys.argv) > 3 and sys.argv[3] == "close-ignore-eof"
 idle_notify = len(sys.argv) > 3 and sys.argv[3] == "idlenotify"
 content_flood = len(sys.argv) > 3 and sys.argv[3] == "content-flood"
 prompt_id = None
+awaiting_cancel = False
 
 def configuration():
     return {"configOptions": [
@@ -125,7 +126,11 @@ for raw in sys.stdin:
             with socket.socket(socket.AF_UNIX) as barrier:
                 barrier.connect(sys.argv[2])
                 barrier.sendall(b"P")
-                if barrier.recv(1) != b"R":
+                instruction = barrier.recv(1)
+                if instruction == b"I":
+                    awaiting_cancel = True
+                    continue
+                if instruction != b"R":
                     sys.exit(2)
         if close_self:
             with socket.socket(socket.AF_UNIX) as lifecycle:
@@ -177,6 +182,10 @@ for raw in sys.stdin:
                 sys.exit(4)
             continue
         result = {"stopReason": "end_turn"}
+    elif method == "session/cancel" and awaiting_cancel:
+        awaiting_cancel = False
+        print(json.dumps({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "cancelled"}}), flush=True)
+        continue
     elif method == "session/close" and close_advertised:
         if frame["params"] != {"sessionId": session}:
             sys.exit(5)

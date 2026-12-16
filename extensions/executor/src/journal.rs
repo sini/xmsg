@@ -15,6 +15,10 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+#[path = "session_controls.rs"]
+#[allow(dead_code)]
+pub(crate) mod session_controls;
+
 type PendingRecord = (String, i64, String, String, String, i64, String, bool);
 
 pub(crate) struct Journal {
@@ -185,6 +189,8 @@ impl Journal {
              );",
         )
         .map_err(metadata_error)?;
+        db.execute_batch(session_controls::SCHEMA)
+            .map_err(metadata_error)?;
         let mut db = db;
         {
             let migration = db
@@ -2113,15 +2119,23 @@ pub(crate) fn admit_new(
         {
             return Err(ErrorCode::NotSupported);
         }
-        if let Target::Execution { generation, .. } | Target::Turn { generation, .. } = target {
-            if *generation != current.0 {
-                return Err(ErrorCode::StaleGeneration);
-            }
-        }
-        if let Target::Turn { turn_id, .. } = target {
-            if current.1.as_ref() != Some(turn_id) {
-                return Err(ErrorCode::StaleTurn);
-            }
+        let exact = match target {
+            Target::Execution { generation, .. } => Some((*generation, None)),
+            Target::Turn {
+                generation,
+                turn_id,
+                ..
+            } => Some((*generation, Some(turn_id.as_str()))),
+            _ => None,
+        };
+        if let Some((generation, turn)) = exact {
+            use xmsg::client::exact_execution::{matches, Mismatch};
+            matches(generation, turn, current.0, current.1.as_deref()).map_err(|reason| {
+                match reason {
+                    Mismatch::Generation => ErrorCode::StaleGeneration,
+                    Mismatch::Turn => ErrorCode::StaleTurn,
+                }
+            })?;
         }
         if let Action::Send(args) = &request.action {
             if args
