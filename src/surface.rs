@@ -1105,20 +1105,6 @@ pub(crate) async fn listing(
 // Local delivery
 // -----------------------------------------------------------------------------
 
-fn agy_has_creds(store: &crate::agy::AgyStore, session: &Session) -> bool {
-    let store_lock = store.read().unwrap();
-    store_lock
-        .get(&session.session_id)
-        .or_else(|| {
-            store_lock.values().find(|info| {
-                info.conversation_id == session.session_id
-                    || session.name.as_deref() == Some(&info.conversation_id)
-            })
-        })
-        .map(|info| info.has_credentials())
-        .unwrap_or(false)
-}
-
 /// Attempt to hand off an already-enqueued Codex root message (`message_id`) via the
 /// internal restricted relay (`src/codex_relay.rs`), transitioning its `codex_handoff`
 /// state atomically per §2.4 & §2.5.
@@ -1818,36 +1804,22 @@ async fn deliver_impl(
             }
         }
         ResolvedTarget::Agy(session) => {
-            if agy_has_creds(local.agy_store, session) {
-                let res = crate::agy::deliver_agy_envelope(
-                    local.agy_config,
-                    local.agy_store,
-                    session,
-                    from_name,
-                    &envelope_text(),
-                )
-                .await;
-                match res {
-                    Ok(_) => {
-                        return Ok((session.session_id.clone(), "agy".to_string(), "delivered"));
-                    }
-                    Err(AppError::CredentialsStale(_)) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            let agy_msg = storage::AgyPendingMessage {
-                id: message_id.to_string(),
-                session_id: session.session_id.clone(),
-                created_at: storage::now_epoch_secs(),
-                from_name: from_name.to_string(),
-                bytes: body.len(),
-                text: body.to_string(),
-                envelope: envelope_text(),
-                delivered_at: None,
+            let outcome = match crate::agy::deliver_or_queue(
+                local.agy_config,
+                local.agy_store,
+                local.db,
+                session,
+                message_id,
+                from_name,
+                body,
+                envelope_text(),
+            )
+            .await?
+            {
+                crate::agy::AgyDeliveryOutcome::Delivered => "delivered",
+                crate::agy::AgyDeliveryOutcome::Queued => "queued",
             };
-            let db = local.db.lock().map_err(db_err)?;
-            storage::insert_agy_message(&db, &agy_msg).map_err(db_err)?;
-            Ok((session.session_id.clone(), "agy".to_string(), "queued"))
+            Ok((session.session_id.clone(), "agy".to_string(), outcome))
         }
         ResolvedTarget::ParkedCodex {
             session,
@@ -2280,42 +2252,26 @@ pub(crate) async fn push_reply_presented(
             match crate::agy::resolve_agy_session(local.agy_config, local.agy_store, ret_session_id)
             {
                 Ok(Some(session)) => {
-                    if agy_has_creds(local.agy_store, &session) {
-                        match crate::agy::deliver_agy_envelope(
-                            local.agy_config,
-                            local.agy_store,
-                            &session,
-                            replier_label,
-                            &envelope,
-                        )
-                        .await
-                        {
-                            Ok(()) => return ("pushed", None),
-                            Err(AppError::CredentialsStale(_)) => {}
-                            Err(e @ AppError::Gone { .. }) => {
-                                return ("sender_gone", Some(format_app_error(&e)));
-                            }
-                            Err(e) => return ("push_failed", Some(format_app_error(&e))),
-                        }
-                    }
-                    let agy_msg = storage::AgyPendingMessage {
-                        id: reply_id.to_string(),
-                        session_id: session.session_id.clone(),
-                        created_at: storage::now_epoch_secs(),
-                        from_name: replier_label.to_string(),
-                        bytes: text.len(),
-                        text: text.to_string(),
+                    match crate::agy::deliver_or_queue(
+                        local.agy_config,
+                        local.agy_store,
+                        local.db,
+                        &session,
+                        reply_id,
+                        replier_label,
+                        text,
                         envelope,
-                        delivered_at: None,
-                    };
-                    match local.db.lock() {
-                        Ok(db) if storage::insert_agy_message(&db, &agy_msg).is_ok() => {
-                            ("pushed", None)
+                    )
+                    .await
+                    {
+                        Ok(
+                            crate::agy::AgyDeliveryOutcome::Delivered
+                            | crate::agy::AgyDeliveryOutcome::Queued,
+                        ) => ("pushed", None),
+                        Err(e @ AppError::Gone { .. }) => {
+                            ("sender_gone", Some(format_app_error(&e)))
                         }
-                        _ => (
-                            "push_failed",
-                            Some("internal: failed to queue agy reply".to_string()),
-                        ),
+                        Err(e) => ("push_failed", Some(format_app_error(&e))),
                     }
                 }
                 Ok(None) => (
