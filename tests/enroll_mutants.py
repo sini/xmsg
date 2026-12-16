@@ -37,10 +37,10 @@ def command(args, cwd, env, seconds, log):
 
 def source_copy(destination):
     destination.mkdir()
-    for name in ("Cargo.toml", "Cargo.lock"):
+    for name in ("Cargo.toml", "Cargo.lock", "build.rs"):
         shutil.copyfile(ROOT / name, destination / name)
     # Every tree a crate target reads through include_str!/include_bytes!.
-    for name in ("src", "tests", "assets", "extensions", "ci", "web/mc-roster/src"):
+    for name in ("src", "tests", "assets", "extensions", "ci", "web/mc-roster/src", "proto/generated/rust", "proto/xmsg"):
         shutil.copytree(ROOT / name, destination / name,
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "node_modules"))
 

@@ -76,8 +76,8 @@ def main():
     evidence = args.evidence.resolve()
     evidence.mkdir(parents=True, exist_ok=False)
     excluded = {'target', '.artifacts', '__pycache__', '.git'}
-    files = [root / 'Cargo.toml', root / 'Cargo.lock', Path(__file__).resolve(), args.manifest.resolve()]
-    for directory in ['src','tests','assets']:
+    files = [root / 'Cargo.toml', root / 'Cargo.lock', root / 'build.rs', Path(__file__).resolve(), args.manifest.resolve()]
+    for directory in ['src','tests','assets','proto/generated/rust','proto/xmsg']:
         files += [p for p in (root/directory).rglob('*') if p.is_file() and not excluded.intersection(p.relative_to(root).parts)]
     files += [root/'ci/tests/module.nix',root/'nix/modules/home-manager.nix']
     originals = {str(file.relative_to(root)): file.read_bytes() for file in sorted(set(files))}
