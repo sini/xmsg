@@ -115,6 +115,13 @@ pub enum AppError {
 }
 
 impl AppError {
+    pub(crate) fn without_inbox_write_phase(self) -> Self {
+        match self {
+            Self::InboxConnectUnavailable(detail) => Self::InboxUnavailable(detail),
+            other => other,
+        }
+    }
+
     /// The wire code and HTTP status, one vocabulary on every surface (A13): the
     /// addressing errors `not_found`, `ambiguous`, `denied`, `gone`, `unavailable` and a
     /// cache-routed send's `not_live`, and the transport errors. `unknown_peer` and `unregistered` fold into `not_found`; a refusal by a

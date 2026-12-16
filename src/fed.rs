@@ -5002,7 +5002,7 @@ async fn fed_send_message(
                 storage::update_message_outcome(conn, &envelope.id, outcome)
             });
             if commit.is_none() {
-                return Err(err);
+                return Err(err.without_inbox_write_phase());
             }
             Ok(mail::Submission {
                 commit,

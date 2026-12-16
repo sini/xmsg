@@ -222,7 +222,9 @@ pub(crate) fn encode_transport_line_with_owner(
 
 /// Delivers a single newline-delimited JSON line to the target Unix domain socket.
 pub async fn deliver_to_socket(socket_path: &Path, line: &str) -> Result<(), AppError> {
-    deliver_to_socket_checked(socket_path, || Ok(std::borrow::Cow::Borrowed(line))).await
+    deliver_to_socket_checked(socket_path, || Ok(std::borrow::Cow::Borrowed(line)))
+        .await
+        .map_err(AppError::without_inbox_write_phase)
 }
 
 pub(crate) async fn deliver_to_socket_checked<'a>(
