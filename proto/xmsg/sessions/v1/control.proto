@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package xmsg.sessions.v1;
+
+import "xmsg/sessions/v1/session.proto";
+
+// A prepared command never follows a session to a replacement execution.
+service Controls {
+  rpc Prepare(Command) returns (CommandResult);
+  rpc Commit(Approval) returns (CommandResult);
+  rpc Lookup(OperationKey) returns (CommandResult);
+}
+
+// Scoped by the authenticated actor at the owning session manager.
+message OperationKey {
+  string operation_id = 1;
+}
+
+message Command {
+  OperationKey key = 1;
+  oneof action {
+    ExecutionRef stop = 2;
+    ExecutionRef interrupt = 3;
+  }
+}
+
+// Echo exactly the reviewed command and the authority-issued opaque intent.
+message Approval {
+  Command command = 1;
+  bytes intent = 2;
+  uint64 expires_unix_ms = 3;
+}
+
+enum Effect {
+  EFFECT_UNSPECIFIED = 0;
+  EFFECT_UNKNOWN = 1;
+  EFFECT_ADMITTED = 2;
+  EFFECT_CONFIRMED = 3;
+  EFFECT_REFUSED = 4;
+}
+
+message CommandReceipt {
+  Command command = 1;
+  Effect effect = 2;
+}
+
+enum CommandFailure {
+  COMMAND_FAILURE_UNSPECIFIED = 0;
+  COMMAND_FAILURE_NOT_FOUND = 1;
+  COMMAND_FAILURE_CONFLICT = 2;
+  COMMAND_FAILURE_STALE = 3;
+  COMMAND_FAILURE_EXPIRED = 4;
+  COMMAND_FAILURE_DENIED = 5;
+  COMMAND_FAILURE_UNSUPPORTED = 6;
+  COMMAND_FAILURE_INVALID = 7;
+}
+
+message CommandResult {
+  oneof result {
+    Approval prepared = 1;
+    CommandReceipt receipt = 2;
+    CommandFailure failure = 3;
+  }
+}
