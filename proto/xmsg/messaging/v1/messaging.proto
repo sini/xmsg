@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package xmsg.messaging.v1;
+
+service Messaging {
+  rpc Submit(SubmitRequest) returns (CommitReceipt);
+}
+
+// The destination derives the origin node from the peer, never from the assertion.
+message SubmitRequest {
+  string asserted_origin = 1;
+  string intent_id = 2;
+  bytes body = 3;
+  string target = 4;
+  string thread_id = 5;
+  oneof principal {
+    string instance_id = 6;
+    string service = 7;
+    string anonymous = 8;
+  }
+  optional string label = 9;
+  int64 created_at = 10;
+  bool service_only = 11;
+  optional int64 expires_at = 12;
+}
+
+// Only a committed acceptance has a commit_id. Delivery is a separate observation.
+message CommitReceipt {
+  string origin = 1;
+  string intent_id = 2;
+  string commit_id = 3;
+  Acceptance acceptance = 4;
+  Delivery delivery = 5;
+}
+
+enum Acceptance {
+  ACCEPTANCE_UNSPECIFIED = 0;
+  ACCEPTANCE_COMMITTED = 1;
+  ACCEPTANCE_GAP = 2;
+  ACCEPTANCE_UNKNOWN = 3;
+}
+
+enum Delivery {
+  DELIVERY_UNSPECIFIED = 0;
+  DELIVERY_UNKNOWN = 1;
+  DELIVERY_QUEUED = 2;
+  DELIVERY_DELIVERED = 3;
+  DELIVERY_FAILED = 4;
+  DELIVERY_GAP = 5;
+}

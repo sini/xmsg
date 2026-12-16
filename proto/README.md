@@ -116,3 +116,31 @@ the actual collector Store view and uses a separate SQLite token map. Its gap
 check assumes the fixture's contiguous unfiltered sequence. It does not model
 filtered production views, admission, concurrent writes or token reclamation.
 The Rust service is a test binary and adds no listener to the daemon.
+
+## Direct Messaging.Submit
+
+[Messaging v1](xmsg/messaging/v1/messaging.proto) is a staged library adapter.
+Build with `--features mail-grpc` and protoc available. No production configuration
+starts it. Run `cargo test --locked --features mail-grpc --test gate_xf5_fed_send_retry_trace`
+for the real HTTP and tonic listeners on disposable loopback peers.
+
+1. The authenticated peer's canonical node must match asserted_origin. A local
+   nickname is insufficient. Current peer membership, source address, Send,
+   principal and target policy apply on replay too. The body is UTF-8. Supply
+   a principal, nonempty intent ID, target and thread. A service-only expiry is
+   absolute Unix time in seconds. No forwarding, attachments or ACKs on this RPC.
+2. The destination commits the message and receipt in one SQLite transaction
+   before handoff. The operation key is origin plus intent ID, subject to the
+   existing globally unique message ID. A different origin cannot reuse an ID.
+   Bind the principal and label, target, body, thread, service mode and deadline.
+   Transport creation time can change. Changed intent returns ALREADY_EXISTS.
+3. Recover by repeating Submit unchanged, including after a dropped response.
+   COMMITTED returns the same commit ID and current delivery observation. Another
+   Submit never invokes the provider again for a committed intent. Queued work
+   remains owned by its original queue. UNKNOWN cannot prove failure. GAP means
+   missing acceptance evidence, or missing delivery history when the commit ID
+   survives. FAILED permits a deliberate resend under a new ID. Never infer an
+   exactly-once effect from acceptance. Before acceptance a retry can still act.
+4. The receipt index retains the digest and routing metadata independently of the
+   ordinary message TTL. It does not retain body text. Pruning this index needs a
+   separate replay horizon contract. No automatic pruning is provided here.
