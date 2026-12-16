@@ -288,6 +288,8 @@ async fn session(
             .filter(|name| SERVER_CAPABILITIES.contains(&name.as_str()))
             .all(|name| matches!(name.as_str(), "harness_live" | "harness_live_errors"));
     let private_harness_transcript = !community && super::harness_transcript::entitled(&record, "");
+    let private_harness_live =
+        private_harness_transcript && record.class == super::authority::Class::Browser;
     let capabilities: Vec<_> = SERVER_CAPABILITIES
         .iter()
         .copied()
@@ -328,14 +330,14 @@ async fn session(
                 || private_harness_transcript
         })
         .filter(|name| match *name {
-            "harness_live" | "harness_live_errors" => transcript_lane && private_harness_transcript,
+            "harness_live" | "harness_live_errors" => transcript_lane && private_harness_live,
             "harness_live_claude" => {
                 !transcript_lane
-                    && private_harness_transcript
+                    && private_harness_live
                     && record.grants == super::authority::Grants::Owner
             }
             "harness_live_lane" | "harness_live_history" | "harness_live_timestamps" => {
-                !transcript_lane && private_harness_transcript
+                !transcript_lane && private_harness_live
             }
             _ => !transcript_lane,
         })
