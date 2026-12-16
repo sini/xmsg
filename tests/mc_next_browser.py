@@ -799,8 +799,11 @@ def make_handler(fx: Fixture):
                         if op == 0x1 and not closing:
                             msg = json.loads(data)
                             if msg.get("type") == "fixture_close":
-                                ws_send_close(conn, 1000, "idle")
                                 closing = True
+                                if msg.get("invalid_credentials"):
+                                    ws_send_close(conn, 4401, "invalid credentials")
+                                else:
+                                    ws_send_close(conn, 1000, "idle")
                                 continue
                             with fx.cond:
                                 fx.frames.append(msg)
@@ -4212,12 +4215,31 @@ def cell_mobile_unproven_outgoing(run):
 
 def cell_mobile_nonlease_expiry(run):
     run.fx.harness_tail = True
-    context, page = run.page(conv_hash(WS1, LEAD))
+    context = run.browser.new_context(viewport=run.viewport)
+    context.add_init_script("""(() => {
+        window.WebSocket = class extends WebSocket {
+            constructor(...args) {
+                super(...args);
+                if (window.controlSocket) return;
+                window.controlSocket = this;
+                this.addEventListener("close", event => {
+                    window.controlClose = [event.code, event.reason];
+                });
+            }
+        };
+    })()""")
+    context, page = run.page(conv_hash(WS1, LEAD), context=context)
     try:
         expect(page.locator('[data-harness-row="-20"]')).to_be_attached()
-        ws_send_close(run.fx.conns[-1], 4401, "invalid credentials")
+        # Queue a read behind the close so the handler must suppress its response.
+        page.evaluate("""() => {
+            const socket = window.controlSocket;
+            socket.send(JSON.stringify({type: "fixture_close", invalid_credentials: true}));
+            socket.send(JSON.stringify({v: 1, type: "history", id: 999, scope: {kind: "fleet"}}));
+        }""")
         expect(page.locator('[data-harness-row="-20"]')).to_have_count(0)
         expect(page.get_by_role("link", name="Sign in again")).to_be_visible()
+        assert page.evaluate("window.controlClose") == [4401, "invalid credentials"]
         assert len(frames_of(run.fx, "hello")) == 1
     finally:
         context.close()
