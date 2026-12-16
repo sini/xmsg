@@ -16,7 +16,13 @@ required-features = ["daemon"]
 name = "xmsg"
 path = "src/lib.rs"
 
+[build-dependencies]
+tonic-prost-build = { version = "=0.14.11", optional = true }
+
 [dependencies]
+tonic = { version = "=0.14.11", features = ["tls-ring"], optional = true }
+tonic-prost = { version = "=0.14.11", optional = true }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
 prost = { version = "=0.14.4", optional = true }
 openidconnect = { optional = true, version = "=4.1.0", default-features = false, features = ["reqwest", "rustls-tls", "accept-string-booleans"] }
 time = { optional = true, version = "0.3", features = ["parsing", "formatting"] }
@@ -71,6 +77,7 @@ tokio-tungstenite = { version = "=0.30.0", default-features = false, features = 
 [features]
 default = ["daemon", "mdns"]
 client = []
+mail-grpc = ["daemon", "dep:tonic", "dep:tonic-prost", "dep:tonic-prost-build", "dep:tokio-stream"]
 daemon = ["client", "dep:prost", "dep:tokio-tungstenite", "dep:futures-util", "dep:toml", "dep:openidconnect", "dep:time", "dep:chrono", "dep:jiff", "dep:axum", "dep:clap", "dep:tracing", "dep:tracing-subscriber", "dep:gethostname", "dep:unicode-general-category", "dep:regex", "dep:rusqlite", "dep:ulid", "dep:reqwest", "dep:rustls", "dep:tokio-rustls", "dep:rcgen", "dep:sha2", "dep:hex", "dep:base64", "dep:http-body-util", "dep:tower", "dep:hyper-util", "dep:x509-parser", "dep:bytes", "dep:hyper", "dep:webpki", "dep:getrandom", "dep:subtle", "dep:ring", "dep:data-encoding", "dep:ciborium", "dep:coset", "dep:hpke", "dep:aead-stream", "dep:chacha20poly1305", "dep:zeroize", "dep:socket2"]
 test-hooks = []
 mdns = ["daemon", "dep:mdns-sd", "dep:if-addrs"]
