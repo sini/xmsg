@@ -320,7 +320,7 @@ record rather than deriving mail keys from a hop credential.
 
 ## Messaging actor and destination lookup
 
-Staged schema. A node is authenticated by federation. A workload occupies the
+The staged Messaging service authenticates a node through federation. A workload occupies the
 principal field. An OIDC user is the issuer and subject inside the workload's
 attestation, never an instance principal. For an owner send the approved
 Mission Control workload binds the message ID, SHA-256 body digest, validity
@@ -332,4 +332,18 @@ original origin, principal, user and target. Only COMMITTED carries a destinatio
 commit ID. An accepted job may be pending, queued, delivered, failed, unresolved
 or missing delivery evidence. REFUSED is an explicit rejection. UNKNOWN and
 GAP do not establish failure or authorize a new delivery. Display names are
-presentation fields. This schema pin alone does not enable the operation.
+presentation fields. Only the configured Mission Control leaf may assert
+an approved issuer/subject pair on its mission-control service principal.
+This uses the same trust relationship as the owner-attested v1 route.
+No free-form label or instance ID proves a human identity. Both typed fields
+must be present together. The target uses the source's exact activity binding.
+The final check runs after connecting and before writing the provider line.
+
+Lookup needs the original origin, principal, intent ID and, for an owner send,
+the original issuer/subject pair and target. No message body or new Submit is
+needed. The destination binds a digest of the receipt holder in the acceptance
+transaction. It rechecks the current peer and Send policy before returning the
+commit ID. Reads after target replacement describe the old intent only. A
+missing historical binding yields GAP. A verified holder may still see the
+commit ID with DELIVERY_GAP after message expiry. A refused read never returns
+a commit ID. No second acceptance or provider invocation occurs on Lookup.

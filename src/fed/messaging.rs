@@ -13,6 +13,9 @@ use wire::{
     Acceptance, CommitReceipt, Delivery, SubmitRequest,
 };
 
+#[path = "messaging_lookup.rs"]
+mod receipts;
+
 struct Direct(Arc<FedState>);
 
 fn denied(_: AppError) -> Status {
@@ -105,9 +108,15 @@ fn envelope(req: SubmitRequest, limit: usize) -> Result<FedEnvelope, Status> {
 impl Messaging for Direct {
     async fn lookup(
         &self,
-        _: Request<wire::LookupRequest>,
+        request: Request<wire::LookupRequest>,
     ) -> Result<Reply<CommitReceipt>, Status> {
-        Err(Status::unimplemented("staged contract only"))
+        let source = peer(&self.0, &request)?;
+        let receipt = receipts::lookup(&self.0, &source, request.into_inner())?;
+        self.0
+            .current_peers()
+            .get_authenticated_peer_config(&source)
+            .map_err(denied)?;
+        Ok(Reply::new(receipt))
     }
 
     async fn submit(
@@ -124,10 +133,13 @@ impl Messaging for Direct {
 pub(super) async fn submit(
     state: Arc<FedState>,
     source: Arc<AuthenticatedPeer>,
-    request: SubmitRequest,
+    mut request: SubmitRequest,
     fence: Option<mail::KeyFence<'_>>,
 ) -> Result<CommitReceipt, Status> {
+    let proof = request.owner.take();
+    let target = request.exact_target.take();
     let message = envelope(request, state.max_body)?;
+    let workload = message.origin.service.clone();
     let origin = state
         .current_peers()
         .canonical_name(&source.name)
@@ -150,12 +162,36 @@ pub(super) async fn submit(
         delivery: Delivery::Unknown.into(),
         ..Default::default()
     };
+    let mark = match (&proof, &target) {
+        (None, None) => None,
+        (Some(p), Some(t)) => {
+            let mark = crate::owner_attested_send::Mark::from_submit(p, t, &message);
+            let authorized = p.actor.as_ref().is_some_and(|a| {
+                crate::owner_attested_send::permits_actor(
+                    &state.current_peers(),
+                    &source,
+                    &a.issuer,
+                    &a.subject,
+                )
+            });
+            if !authorized || mark.is_none() {
+                receipt.acceptance = Acceptance::Refused.into();
+                return Ok(receipt);
+            }
+            mark.map(Ok)
+        }
+        _ => {
+            return Err(Status::invalid_argument(
+                "owner and exact target required together",
+            ))
+        }
+    };
     match fed_send_message(
         state.clone(),
         source.clone(),
         false,
         message,
-        None,
+        mark,
         None,
         fence,
     )
@@ -166,18 +202,19 @@ pub(super) async fn submit(
                 .commit
                 .ok_or_else(|| Status::internal("missing direct commit"))?;
             receipt.acceptance = Acceptance::Committed.into();
-            receipt.delivery = match result.delivery.outcome.as_deref() {
-                Some("delivered") => Delivery::Delivered,
-                Some("queued") => Delivery::Queued,
-                Some("accepted") => Delivery::Pending,
-                Some("delivery_failed") => Delivery::Failed,
-                Some("delivery_gap") => Delivery::Gap,
-                _ => Delivery::Unknown,
-            }
-            .into();
+            receipt.delivery = delivery(result.delivery.outcome.as_deref()).into();
+            receipt.workload = workload;
+            receipt.actor = proof.and_then(|p| p.actor);
+            receipt.exact_target = target;
         }
         Err(AppError::AcceptanceGap) => receipt.acceptance = Acceptance::Gap.into(),
         Err(AppError::Conflict(_)) => return Err(Status::already_exists("intent conflict")),
+        Err(
+            AppError::OpDenied(_)
+            | AppError::NotFound(_)
+            | AppError::NotFoundDetail(_)
+            | AppError::Gone { .. },
+        ) if proof.is_some() => receipt.acceptance = Acceptance::Refused.into(),
         Err(AppError::OpDenied(_) | AppError::PeerRejected(_) | AppError::UnknownPeer(_)) => {
             return Err(Status::permission_denied("peer or target denied"))
         }
@@ -239,4 +276,15 @@ pub async fn serve(
         .add_service(MessagingServer::new(Direct(state)).max_decoding_message_size(max))
         .serve_with_incoming(incoming)
         .await
+}
+
+fn delivery(outcome: Option<&str>) -> Delivery {
+    match outcome {
+        Some("delivered") => Delivery::Delivered,
+        Some("queued") => Delivery::Queued,
+        Some("accepted") => Delivery::Pending,
+        Some("delivery_failed") => Delivery::Failed,
+        Some("delivery_gap") => Delivery::Gap,
+        _ => Delivery::Unknown,
+    }
 }
