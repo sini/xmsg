@@ -2492,7 +2492,7 @@ fn finish_restart_recovery(
 
 pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root_id: &str) {
     let runtime = for_db(local.db);
-    let (candidate, managed_launch, waiting_without_work) = {
+    let (candidate, managed_launch) = {
         let mut rt = runtime.lock().unwrap();
         let Some(candidate) = rt.restart.get(root_id).cloned() else {
             return;
@@ -2515,18 +2515,6 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
             rt.restart.remove(root_id);
             return;
         }
-        let ttl = local.reply_ttl.as_secs();
-        let waiting_without_work = !crate::storage::codex_startup_has_pending(&conn, root_id, ttl)
-            .unwrap_or(false)
-            && !matches!(
-                crate::storage::parked_codex_generation(
-                    &conn,
-                    root_id,
-                    crate::storage::now_epoch_secs(),
-                    ttl.min(i64::MAX as u64) as i64,
-                ),
-                Ok(None)
-            );
         let Ok(managed_launch) = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM executor_launch_tags
              WHERE address=?1 AND harness='codex' AND registration=?2)",
@@ -2536,21 +2524,14 @@ pub(crate) async fn recover_restart_root(local: &crate::surface::Local<'_>, root
             return;
         };
         rt.restart.get_mut(root_id).unwrap().in_progress = true;
-        (candidate, managed_launch, waiting_without_work)
+        (candidate, managed_launch)
     };
     let mut attempt = RestartAttemptGuard {
         runtime: runtime.clone(),
         root_id: root_id.to_string(),
         armed: true,
     };
-    let result = attempt_restart_recovery(
-        local,
-        root_id,
-        &candidate,
-        managed_launch,
-        waiting_without_work,
-    )
-    .await;
+    let result = attempt_restart_recovery(local, root_id, &candidate, managed_launch).await;
     attempt.armed = false;
     match result {
         Ok(()) => finish_restart_recovery(local, root_id, &candidate, "recovered", false),
@@ -2583,37 +2564,19 @@ fn verify_interactive_restart_identity(
     owner_pid: u32,
     expected_boot: Option<&str>,
     expected_uid: Option<u32>,
-    require_proof: bool,
 ) -> Result<(), &'static str> {
+    let (Some(boot), Some(uid)) = (expected_boot, expected_uid) else {
+        return Err("identity_proof_missing");
+    };
     let current_boot = crate::process_identity::boot_id_for_proc_root(&config.proc_root);
-    let current_uid = crate::process::owner_uid(&config.proc_root, owner_pid).ok();
-    match (expected_boot, expected_uid) {
-        (Some(boot), Some(uid)) => {
-            if current_boot.as_deref() != Some(boot) {
-                return Err("boot_changed");
-            }
-            if current_uid != Some(uid) || uid != effective_uid() {
-                return Err("uid_changed");
-            }
-            Ok(())
-        }
-        _ if require_proof => Err("identity_proof_missing"),
-        (Some(boot), None) => {
-            if current_boot.as_deref() != Some(boot) {
-                Err("boot_changed")
-            } else {
-                Ok(())
-            }
-        }
-        (None, Some(uid)) => {
-            if current_uid != Some(uid) || uid != effective_uid() {
-                Err("uid_changed")
-            } else {
-                Ok(())
-            }
-        }
-        (None, None) => Ok(()),
+    if current_boot.as_deref() != Some(boot) {
+        return Err("boot_changed");
     }
+    let current_uid = crate::process::owner_uid(&config.proc_root, owner_pid).ok();
+    if current_uid != Some(uid) || uid != effective_uid() {
+        return Err("uid_changed");
+    }
+    Ok(())
 }
 
 async fn attempt_restart_recovery(
@@ -2621,7 +2584,6 @@ async fn attempt_restart_recovery(
     root_id: &str,
     candidate: &RestartRecovery,
     managed_launch: bool,
-    waiting_without_work: bool,
 ) -> Result<(), (&'static str, bool)> {
     let runtime = for_db(local.db);
     let snap = {
@@ -2661,7 +2623,6 @@ async fn attempt_restart_recovery(
                 candidate.owner_pid,
                 saved_boot.as_deref(),
                 saved_uid,
-                waiting_without_work,
             )
             .map_err(|class| (class, true))?;
         }
@@ -2743,34 +2704,49 @@ async fn attempt_restart_recovery(
                 candidate.owner_pid,
                 saved_boot.as_deref(),
                 saved_uid,
-                waiting_without_work,
             ) {
                 rt.store.park_root_for_resume(root_id);
                 return Err((class, true));
             }
         }
-        let required_identity = if !managed_launch && waiting_without_work {
+        let required_identity = if !managed_launch {
             Some((
-                saved_boot
-                    .as_deref()
-                    .ok_or(("identity_proof_missing", true))?,
-                saved_uid.ok_or(("identity_proof_missing", true))?,
+                match saved_boot.as_deref() {
+                    Some(boot) => boot,
+                    None => {
+                        rt.store.park_root_for_resume(root_id);
+                        return Err(("identity_proof_missing", true));
+                    }
+                },
+                match saved_uid {
+                    Some(uid) => uid,
+                    None => {
+                        rt.store.park_root_for_resume(root_id);
+                        return Err(("identity_proof_missing", true));
+                    }
+                },
             ))
         } else {
             None
         };
-        if snap.generation != generation
-            && !crate::storage::rebind_startup_codex_root_with_launch(
+        if snap.generation != generation {
+            match crate::storage::rebind_startup_codex_root_with_launch(
                 &conn,
                 &snap,
                 generation,
                 launch_nonce.as_deref(),
                 required_identity,
-            )
-            .map_err(|_| ("storage_unavailable", false))?
-        {
-            rt.store.park_root_for_resume(root_id);
-            return Err(("eligibility_changed", true));
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    rt.store.park_root_for_resume(root_id);
+                    return Err(("eligibility_changed", true));
+                }
+                Err(_) => {
+                    rt.store.park_root_for_resume(root_id);
+                    return Err(("storage_unavailable", false));
+                }
+            }
         }
         if let Some(current) = rt.restart.get_mut(root_id) {
             current.generation = snap.generation;

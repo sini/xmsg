@@ -1558,14 +1558,14 @@ fn o3_claude_codex_agy_holders_and_lifecycle() {
         let db = rusqlite::Connection::open(&d.dir.db).unwrap();
         let kept: i64 = db
             .query_row(
-                "SELECT COUNT(*) FROM session_tag WHERE id = ?1 AND harness = 'codex' AND reg = 'codex:1'",
+                "SELECT COUNT(*) FROM session_tag t JOIN codex_roots r ON r.root_id = t.id WHERE t.id = ?1 AND t.harness = 'codex' AND t.reg = 'codex:' || r.generation",
                 [codex_root],
                 |r| r.get(0),
             )
             .unwrap();
         assert_eq!(
             kept, 8,
-            "O3g precondition: healthy restart must preserve all 8 codex:1 tag rows"
+            "O3g precondition: healthy restart must preserve all 8 current-generation codex tag rows"
         );
     }
 

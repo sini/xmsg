@@ -296,6 +296,14 @@ impl CodexTestEnv {
         let codex_home = base_dir.join("codex-home");
         let bin_dir = base_dir.join("bin");
         fs::create_dir_all(&proc_root).unwrap();
+        fs::create_dir_all(proc_root.join("sys/kernel/random")).unwrap();
+        let boot_id =
+            xmsg::process_identity::launch_boot_id().unwrap_or_else(|| "test-boot-id".to_string());
+        fs::write(
+            proc_root.join("sys/kernel/random/boot_id"),
+            format!("{boot_id}\n"),
+        )
+        .unwrap();
         fs::create_dir_all(codex_home.join("thread-writer-locks")).unwrap();
         fs::create_dir_all(codex_home.join("sessions/2026/11/04")).unwrap();
         fs::create_dir_all(&bin_dir).unwrap();
@@ -7150,6 +7158,185 @@ async fn idle_interactive_codex_root_not_yet_ready_followup_defers_without_wrong
         )
         .unwrap();
     assert_eq!((active, restart_pending), (1, 0));
+}
+
+#[tokio::test]
+async fn idle_interactive_codex_root_legacy_null_with_queued_send_never_autobinds() {
+    let env = CodexTestEnv::new();
+    write_fake_boot_id(&env, "boot-ng136-legacy-q");
+    let root = "019a0000-0000-7000-8000-000000000518";
+    let pid = 7518;
+    env.write_fake_proc(pid, 1, "7518", &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    let peer = env.peer(pid);
+    handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id":root,"source":"startup"}),
+    )
+    .await
+    .unwrap();
+    env.state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE codex_roots SET owner_boot_id = NULL, owner_uid = NULL WHERE root_id = ?1",
+            [root],
+        )
+        .unwrap();
+    restart_codex_fixture(&env);
+
+    let sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("fixture".into()),
+        root,
+        "LEGACY_NULL_QUEUED",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.outcome, "queued");
+
+    xmsg::codex::recover_restart_roots(&env.state).await;
+    assert!(xmsg::codex::resolve_codex_root(&env.state.db, root).is_none());
+    let (active, restart_pending): (i64, i64) = env
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT active, restart_pending FROM codex_roots WHERE root_id = ?1",
+            [root],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((active, restart_pending), (0, 0));
+    assert!(storage::codex_startup_has_pending(&env.state.db.lock().unwrap(), root, 3600).unwrap());
+
+    // Client's authenticated resume path still works and refreshes the proof columns.
+    let resumed = handle_codex_hook_frame(
+        &env.state,
+        &peer,
+        "SessionStart",
+        None,
+        &json!({"session_id":root,"source":"resume"}),
+    )
+    .await
+    .unwrap();
+    assert!(resumed.stdout.contains("LEGACY_NULL_QUEUED"));
+    let (boot_after, uid_after): (Option<String>, Option<i64>) = env
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT owner_boot_id, owner_uid FROM codex_roots WHERE root_id = ?1",
+            [root],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(boot_after.as_deref(), Some("boot-ng136-legacy-q"));
+    assert!(uid_after.is_some());
+}
+
+#[tokio::test]
+async fn idle_interactive_codex_root_persistence_failure_undoes_binding_and_keeps_queue() {
+    let env = CodexTestEnv::new();
+    write_fake_boot_id(&env, "boot-ng136-persist");
+    let root = "019a0000-0000-7000-8000-000000000519";
+    let pid = std::process::id();
+    let start = xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), pid).unwrap();
+    env.write_fake_proc(pid, 1, &start, &env.codex_exe);
+    env.create_writer_lock(&env.codex_home, pid, root, 3);
+    env.write_root_rollout(&env.codex_home, root, "/workspace");
+    handle_codex_hook_frame(
+        &env.state,
+        &env.peer(pid),
+        "SessionStart",
+        None,
+        &json!({"session_id":root,"source":"startup"}),
+    )
+    .await
+    .unwrap();
+    restart_codex_fixture(&env);
+
+    // Inject a durable persistence failure on codex_roots insert/update before send+recovery.
+    env.state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER inject_codex_rebind_fail_ins BEFORE INSERT ON codex_roots
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected_storage_failure');
+             END;
+             CREATE TRIGGER inject_codex_rebind_fail_upd BEFORE UPDATE ON codex_roots
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected_storage_failure');
+             END;",
+        )
+        .unwrap();
+
+    let sent = xmsg::surface::send(
+        &env.state,
+        &xmsg::surface::Sender::Anonymous("fixture".into()),
+        root,
+        "PERSIST_FAIL_QUEUED",
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent.outcome, "queued");
+
+    xmsg::codex::recover_restart_roots(&env.state).await;
+    assert!(
+        xmsg::codex::resolve_codex_root(&env.state.db, root).is_none(),
+        "persistence failure must undo tentative live binding"
+    );
+    let (active, restart_pending): (i64, i64) = env
+        .state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT active, restart_pending FROM codex_roots WHERE root_id = ?1",
+            [root],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((active, restart_pending), (0, 1));
+    assert!(storage::codex_startup_has_pending(&env.state.db.lock().unwrap(), root, 3600).unwrap());
+
+    // Clear the injected failure and verify subsequent recovery delivers the queued message once.
+    env.state
+        .db
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER inject_codex_rebind_fail_ins;
+             DROP TRIGGER inject_codex_rebind_fail_upd;",
+        )
+        .unwrap();
+    let mut relay = tokio::spawn(va41_accept_turn(va41_listener(&env), root));
+    let scheduler = tokio::spawn(xmsg::codex::run_restart_recovery(env.state.clone()));
+    let turn = tokio::time::timeout(Duration::from_secs(4), &mut relay).await;
+    if turn.is_err() {
+        relay.abort();
+    } else {
+        va41_wait_accepted(&env, &sent.message_id).await;
+    }
+    scheduler.abort();
+    let turn = turn
+        .expect("queued send must deliver after persistence recovers")
+        .unwrap();
+    assert!(turn["params"]["input"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("PERSIST_FAIL_QUEUED"));
 }
 
 #[tokio::test]
