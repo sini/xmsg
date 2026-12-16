@@ -526,7 +526,11 @@ struct AgentSockConn {
 }
 
 fn remaining(deadline: std::time::Instant) -> io::Result<Duration> {
-    let time = deadline.saturating_duration_since(std::time::Instant::now());
+    remaining_from(std::time::Instant::now(), deadline)
+}
+
+fn remaining_from(now: std::time::Instant, deadline: std::time::Instant) -> io::Result<Duration> {
+    let time = deadline.saturating_duration_since(now);
     if time < Duration::from_micros(1) {
         return Err(io::Error::from(io::ErrorKind::TimedOut));
     }
@@ -1850,6 +1854,13 @@ mod attachment_tests {
 
     #[test]
     fn expired_or_submicrosecond_deadline_reports_timeout_not_einval() {
+        let now = std::time::Instant::now();
+        let sub_us = remaining_from(now, now + Duration::from_nanos(100));
+        assert_eq!(
+            sub_us.unwrap_err().kind(),
+            io::ErrorKind::TimedOut,
+            "sub-microsecond remaining budget must time out before setsockopt"
+        );
         let home = tempfile::tempdir().unwrap();
         std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let sock = home.path().join("agent.sock");
