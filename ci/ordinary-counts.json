@@ -225,6 +225,7 @@
       {"tests": 1, "desc": "agy deliver_or_queue seam preserves direct delivery, credential fallback, retry idempotency, and Send/Reply failures"},
       {"tests": 1, "desc": "declared poll activity follows authenticated registration"},
       {"tests": 1, "desc": "shared Sessions contract conformance for Codex and declared poll"},
+      {"tests": 1, "desc": "direct mail intent digest binds origin and deadline"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
