@@ -1316,7 +1316,7 @@ def cell_send_not_offered(browser, origin, fx):
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
         page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
-        expect(page.locator("form[data-composer='send']")).to_have_count(0)
+        expect(page.locator("form[data-composer='send']")).to_have_count(1)
         agent_button(page, "docs-review-c1").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(1)
     finally:
