@@ -9,16 +9,15 @@ export function transcriptSessionId(id: string, node: string): string | undefine
   return SESSION_UUID.test(session) ? session : undefined;
 }
 
-export function transcriptPageTarget(d: EndpointDescriptor, node: string, allowUnknown = false):
-  { session: string } | "not_instance" | "session_not_registered" | "invalid_session_id" |
-  "page_unavailable" | "page_unknown" {
+export function transcriptPageTarget(d: EndpointDescriptor, node: string):
+  { session: string; pageUnknown: boolean } | "not_instance" | "session_not_registered" |
+  "invalid_session_id" | "page_unavailable" {
   if (d.kind !== "instance") return "not_instance";
   if (d.state !== "registered") return "session_not_registered";
   const session = transcriptSessionId(d.id, node);
   if (!session) return "invalid_session_id";
   if (d.transcript_page === "unavailable") return "page_unavailable";
-  if (!d.transcript_page && !allowUnknown) return "page_unknown";
-  return { session };
+  return { session, pageUnknown: d.transcript_page === undefined };
 }
 
 import type { HarnessPage } from "./protocol.ts";

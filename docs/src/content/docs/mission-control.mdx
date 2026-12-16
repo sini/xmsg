@@ -754,9 +754,10 @@ request with `x-xmsg-observe-transcript-page: 1`. A Mission Control WebSocket
 client offers `endpoint_transcript_page` in its hello to receive the optional
 `transcript_page` descriptor field. The source advertises `page_v1` for a
 registered endpoint with a configured page reader or `unavailable` when it
-cannot provide that operation. An absent field means support is unknown. Next
-shows that state beside Transcript. Classic can still make an explicit page
-request for a registered legacy endpoint.
+cannot provide that operation. An absent field means support is unknown. For a
+selected legacy endpoint, Next shows the uncertainty while it requests one page
+through the existing authorization path. Classic supports an explicit legacy
+page request.
 
 The declaration describes endpoint support. The existing page request checks the
 caller’s grant, target, and source binding independently. The negotiated

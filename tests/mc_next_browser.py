@@ -1790,7 +1790,7 @@ def cell_advertised_transcript_page(run):
     run.fx.nodes = declared_nodes
     try:
         for cap, denied, reason in (("page_v1", False, None),
-                                    (None, False, "page_unknown"),
+                                    (None, False, None),
                                     ("unavailable", False, "page_unavailable"),
                                     ("page_v1", True, "no_transcript_grant")):
             run.fx.endpoint_page_overrides[LEAD] = cap
@@ -1803,6 +1803,8 @@ def cell_advertised_transcript_page(run):
                     assert not [frame for frame in run.fx.frames[start:] if frame["type"] == "harness_transcript"]
                 else:
                     expect(page.locator("[data-transcript-pane]")).to_contain_text(TX_USER)
+                    if cap is None:
+                        expect(page.locator("[data-transcript-page-support='unknown']")).to_be_visible()
                     requests = [frame for frame in run.fx.frames[start:] if frame["type"] == "harness_transcript"]
                     assert [(frame["node"], frame["session"]) for frame in requests] == [(WS1, LEAD.split("@")[0])]
             finally:
@@ -5285,6 +5287,9 @@ WEBKIT_CELLS = ("catch-up-order", "catch-up-request", "catch-up-request-backscro
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("transcript-page-refuse-unknown", "advertised-transcript-page", "../../mc-roster/src/harness-pages.ts",
+     '  if (d.transcript_page === "unavailable") return "page_unavailable";',
+     '  if (!d.transcript_page || d.transcript_page === "unavailable") return "page_unavailable";'),
     ("transcript-page-hardcoded-harness", "advertised-transcript-page", "model.ts",
      "    const page = transcriptPageTarget(d, c.node);",
      '    const page = ["codex", "claude", "agy"].includes(d.harness) ? transcriptPageTarget(d, c.node) : "page_unavailable";'),

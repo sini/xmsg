@@ -88,24 +88,25 @@ export const HARNESS_TARGET_REASONS = {
   no_transcript_grant: "This sign-in has no harness transcript grant.",
   not_instance: "Harness transcripts require a session instance.",
   page_unavailable: "The source has no transcript page provider for this session.",
-  page_unknown: "The source has not advertised transcript page support for this session.",
   invalid_session_id: "Harness transcripts require a valid session ID on this host.",
   session_not_registered: "The session is not registered.",
   source_unhealthy: "The source host is not reporting healthy.",
 } as const;
 
 export function harnessTarget(client: Client, c: Conversation, preferLive = true):
-  { node: string; session: string; live: boolean } | keyof typeof HARNESS_TARGET_REASONS {
+  { node: string; session: string; live: boolean; pageUnknown?: boolean } | keyof typeof HARNESS_TARGET_REASONS {
   if (client.viewer) return "viewer";
   const d = c.entry.descriptor;
   const live = preferLive && client.has("harness_live_lane") &&
     (d.harness === "codex" || (d.harness === "claude" && client.has("harness_live_claude")));
   if (!live && !client.has("harness_transcript")) return "no_transcript_grant";
   let session;
+  let pageUnknown = false;
   if (!live) {
     const page = transcriptPageTarget(d, c.node);
     if (typeof page === "string") return page;
     session = page.session;
+    pageUnknown = page.pageUnknown;
   } else {
     if (d.kind !== "instance") return "not_instance";
     session = transcriptSessionId(d.id, c.node);
@@ -115,7 +116,7 @@ export function harnessTarget(client: Client, c: Conversation, preferLive = true
     }
   }
   if (client.store.nodes.get(c.node)?.status !== "healthy") return "source_unhealthy";
-  return { node: c.node, session, live };
+  return { node: c.node, session, live, pageUnknown };
 }
 
 export function rowsFor(store: RosterStore, id: string): ChannelMessageRow[] {

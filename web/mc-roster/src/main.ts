@@ -525,7 +525,7 @@ class MissionControlClient {
         !this.store.capabilities.includes("harness_transcript")) return null;
     const descriptor = sessionPanel(this.store, node, selection, false)?.endpoint?.descriptor;
     if (!descriptor) return null;
-    const target = transcriptPageTarget(descriptor, node, true);
+    const target = transcriptPageTarget(descriptor, node);
     return typeof target === "string" ? null : { node, session: target.session, key: selection.key };
   }
 

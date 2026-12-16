@@ -1534,6 +1534,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         transcriptSource = { code: "read_failed", label: `unavailable — ${plainWhy(`transcript:${error}`)}` };
       } else if (target.live && live?.state === "gap") transcriptSource = { code: "gap", label: "history gap" };
       else if (target.live && live?.state === "reconnecting") transcriptSource = { code: "reconnecting", label: "reconnecting" };
+      else if (target.pageUnknown && !mine?.page) transcriptSource = { code: "page_unknown", label: "support unknown; reading a legacy page" };
       else if (target.live ? live?.state !== "live" : !mine?.page) transcriptSource = { code: "loading", label: "loading" };
       else if ((target.live ? live?.rows.length : mine?.page?.events.length) === 0) {
         transcriptSource = { code: "empty", label: "no entries in this window" };
@@ -1561,14 +1562,17 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
                   : live?.state === "reconnecting" ? "Live stream disconnected; reconnecting automatically…"
                   : "Loading the live transcript…"}
               </span>
-            : <span data-transcript-state={mine?.error ? "error" : mine?.page ? "ready" : "loading"}>
+            : <span data-transcript-page-support={target.pageUnknown ? "unknown" : "page_v1"}
+                data-transcript-state={mine?.error ? "error" : mine?.page ? "ready" : "loading"}>
                 {mine?.error && !mine.page ? <>
                   {mine.error === "stale_cursor" ? "The transcript changed since its last page."
                     : `Harness transcript unavailable: ${plainWhy(`transcript:${mine.error}`)}.`}
                   {" "}<button type="button" class="mc-btn" onClick={restartHarness}>
                     {mine.error === "stale_cursor" ? "Start over" : "Try again"}
                   </button>
-                </> : mine?.page ? "Harness transcript · read-only" : "Loading the harness transcript…"}
+                </> : mine?.page ? "Harness transcript · read-only"
+                  : target.pageUnknown ? "Transcript support is unknown. Reading the legacy page…"
+                  : "Loading the harness transcript…"}
               </span>}
           {mine?.error && mine.page ? <span> Earlier transcript could not be loaded.</span> : null}
           {mine?.page?.earlier_window_omitted ? <span> Earlier transcript omitted.</span> : null}
