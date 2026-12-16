@@ -187,17 +187,30 @@ impl ContentServiceHandle {
             key: key.into(),
             outcome,
         };
-        let notices = self
-            .registration
-            .borrow()
-            .as_ref()
-            .map(|live| live.notices.clone());
+        let notices = self.wait_for_notices(SDK_TIMEOUT);
         if notices.is_none_or(|notices| notices.try_send(notice).is_err()) {
             return crate::approval::NoticeOutcome::BusUnavailable;
         }
         received
             .recv_timeout(SDK_TIMEOUT + Duration::from_millis(500))
             .unwrap_or(crate::approval::NoticeOutcome::Unknown)
+    }
+
+    fn wait_for_notices(&self, bound: Duration) -> Option<mpsc::SyncSender<Notice>> {
+        let deadline = std::time::Instant::now() + bound;
+        loop {
+            if let Some(live) = self.registration.borrow().as_ref() {
+                return Some(live.notices.clone());
+            }
+            if self.stop.load(Ordering::Acquire)
+                || self.registration.has_changed().is_err()
+                || self.refusal.borrow().is_some()
+                || std::time::Instant::now() >= deadline
+            {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
     pub(crate) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
