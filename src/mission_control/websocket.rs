@@ -53,6 +53,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "send",
     "send_attribution",
     "read_continuity",
+    "session_history_v1",
     "live_view",
     "pane_view",
     "transcript",

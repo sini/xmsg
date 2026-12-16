@@ -168,6 +168,7 @@ export class Client {
   /** Why protected content was last cleared (a revocation, a policy change, an expired lease). */
   authorityLost: string | null = null;
   historyError?: string;
+  sessionHistory: { key: string; store: RosterStore; pending?: number; error?: string } | null = null;
   /** Set when the client stopped: "auth" needs a new sign-in, "incompatible" a newer client. */
   stopped: "auth" | "incompatible" | null = null;
   /** Bumped whenever protected content is cleared; a reply from an older epoch is dropped. */
@@ -460,6 +461,11 @@ export class Client {
   }
 
   private suspendReads(): void {
+    if (this.sessionHistory) {
+      this.sessionHistory.pending = undefined;
+      this.sessionHistory.store.cancelHistory();
+      if (!this.sessionHistory.store.historyLoaded) this.sessionHistory = null;
+    }
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
     const pending = [...(this.batch?.jobs.values() ?? [])];
@@ -482,6 +488,7 @@ export class Client {
   }
 
   private hideUnprovenReads(): void {
+    this.sessionHistory = null;
     this.clearSends();
     this.store.clearGrantScoped();
     this.store.clearChannel();
@@ -512,11 +519,19 @@ export class Client {
       return textSourceCurrent(node) &&
         witness?.state_epoch === stateEpoch && witness?.incarnation === incarnation;
     };
-    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, (receipt) =>
-      caps.includes("recipient_body") && witnessed(
-        receipt.recipient.split("@").at(-1)!, receipt.recipient, receipt.state_epoch, receipt.incarnation));
-    const retained = new Set(this.store.channelRows.flatMap((row) =>
-      row.rowKind === "message" ? [row.message_id] : []));
+    const recipientCurrent = (receipt: RecipientReceipt) => caps.includes("recipient_body") && witnessed(
+      receipt.recipient.split("@").at(-1)!, receipt.recipient, receipt.state_epoch, receipt.incarnation);
+    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, recipientCurrent);
+    if (this.sessionHistory) {
+      const [node, endpoint] = JSON.parse(this.sessionHistory.key) as [string, string, number];
+      if (!caps.includes("session_history_v1") || !visible(node) || !readScopeAllows(proof.observe, node, endpoint)) {
+        this.sessionHistory = null;
+      } else {
+        this.sessionHistory.store.restrictRetainedReads(proof, visible, textSourceCurrent, recipientCurrent);
+      }
+    }
+    const retained = new Set([...this.store.channelRows, ...(this.sessionHistory?.store.channelRows ?? [])]
+      .flatMap((row) => row.rowKind === "message" ? [row.message_id] : []));
     this.queue = this.queue.filter((job) => {
       if (!visible(job.node) || !retained.has(job.messageId)) return false;
       if (job.receipt) {
@@ -585,6 +600,7 @@ export class Client {
 
   /** Clears everything the grant protected: rows, names, bodies and replies, and pending fetches. */
   private dropProtected(reason: string): void {
+    this.sessionHistory = null;
     this.halted = true;
     this.epoch++;
     this.authorityLost = reason;
@@ -629,6 +645,7 @@ export class Client {
    * them go. Reads continue on this connection.
    */
   private resetScope(): void {
+    this.sessionHistory = null;
     this.executorRetry.clear();
     this.epoch++;
     this.queue = [];
@@ -684,7 +701,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution", "read_continuity"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution", "read_continuity", "session_history_v1"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -736,6 +753,7 @@ export class Client {
         } else if (!this.admitted) {
           return;
         }
+        if (this.settleSessionHistory(msg)) return;
         if (msg.type === "error") {
           const historyFailure = this.store.failHistory(msg.re);
           if (historyFailure) {
@@ -773,6 +791,7 @@ export class Client {
             ...(att.cursor ? { cursor: att.cursor } : {}) });
         }
         if (msg.type === "gap" && msg.sub === "fleet" && msg.reset) {
+          this.sessionHistory = null;
           this.store.wsOpen = false;
           this.store.reconnecting = true;
           if (msg.reason === "scope_changed") {
@@ -780,6 +799,11 @@ export class Client {
             this.helloReadScope = undefined;
             this.resetScope();
           }
+        }
+        if (msg.type === "event" && msg.delta.kind === "node_status" && typeof msg.delta.node === "string" &&
+          (msg.delta.history_hidden === true || msg.delta.status === "removed_retained")) {
+          const prior = this.store.nodes.get(msg.delta.node);
+          if (prior && !prior.history_hidden && prior.status !== "removed_retained") this.sessionHistory = null;
         }
         this.bind(msg);
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
@@ -1574,6 +1598,37 @@ export class Client {
 
   jumpToLatestHistory(): void {
     this.requestHistory(undefined, true);
+  }
+
+  requestSessionHistory(conv: Conversation, before?: string, jump = false): void {
+    if (this.viewer || !this.store.wsOpen || !this.has("session_history_v1")
+      || this.store.nodes.get(conv.node)?.history_hidden) return;
+    if (this.sessionHistory?.key !== conv.key) {
+      this.sessionHistory = { key: conv.key, store: new RosterStore() };
+    }
+    const view = this.sessionHistory;
+    if (view.pending !== undefined) return;
+    const id = this.nextId++;
+    view.pending = id;
+    view.error = undefined;
+    view.store.beginHistory(id, before, jump);
+    this.send({ v: 1, type: "history", id, scope: { kind: "session", node: conv.node, endpoint: conv.id },
+      limit: 200, ...(before ? { before } : {}) });
+    this.emit("data");
+  }
+
+  private settleSessionHistory(msg: ServerMessage): boolean {
+    const view = this.sessionHistory;
+    if (!view || view.pending === undefined || !("re" in msg) || msg.re !== view.pending) return false;
+    if (msg.type === "error") {
+      view.store.failHistory(msg.re);
+      view.error = msg.code;
+    } else if (msg.type === "history_page") {
+      view.store.applyMessage(msg, 0, Date.now());
+    } else return false;
+    view.pending = undefined;
+    this.emit("data");
+    return true;
   }
 
   requestHistory(before?: string, jump = false): void {

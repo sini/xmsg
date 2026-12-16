@@ -481,9 +481,19 @@ impl ReadHub {
         ) {
             return Err(Code::NotFoundOrDenied);
         }
+        let session = match scope {
+            Scope::Session { node, endpoint } => Some((node.as_str(), endpoint.as_str())),
+            _ => None,
+        };
+        // Row disclosure is the same as fleet history. The session narrows the
+        // query by endpoint, not by the node that happened to report an exchange.
         let proj = Projection {
             viewer: false,
-            scope,
+            scope: if session.is_some() {
+                &Scope::Fleet
+            } else {
+                scope
+            },
             grants,
             masked: &|node| masked.contains(node),
             activity: false,
@@ -509,6 +519,11 @@ impl ReadHub {
                 }
             }
             let nodes = state.hub.nodes_ref();
+            if let Some((node, endpoint)) = session {
+                if !proj.endpoint_allowed(node, endpoint) {
+                    return Err(Code::NotFoundOrDenied);
+                }
+            }
             if let Scope::Node { node } | Scope::Session { node, .. } = scope {
                 let Some(nv) = nodes.get(node) else {
                     return Err(Code::NotFoundOrDenied);
@@ -547,7 +562,12 @@ impl ReadHub {
             });
         };
         let raw = store
-            .history_events(&allowed_nodes, parsed_before.as_ref(), limit)
+            .history_events(
+                &allowed_nodes,
+                session.map(|(_, endpoint)| endpoint),
+                parsed_before.as_ref(),
+                limit,
+            )
             .map_err(|_| Code::Unavailable)?;
         let mut items = Vec::with_capacity(raw.items.len());
         for row in raw.items {

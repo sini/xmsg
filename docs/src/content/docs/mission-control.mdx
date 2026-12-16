@@ -340,8 +340,9 @@ In this first version you can:
   additional entry filters, generation and coverage. **Actions** stays separate. Filters persist
   across sessions and reloads. Scroll up or choose **Load earlier** to request older entries from
   each visible source with more history. The view keeps your place as pages arrive.
-  Planned: if the first fleet page has no messages for the selected session, Next searches up to
-  two earlier pages and reports when more history remains unread. When you are
+  Planned: Next requests the selected session’s newest retained messages separately from fleet
+  history. With an older collector, it searches up to two earlier fleet pages if the first page
+  has no messages for the selection. The transcript keeps its own paging position. When you are
   away from the bottom, **New messages** takes you back to the tail. At the tab's 2,000-row xmsg
   limit, loading earlier entries keeps the reading window contiguous and drops rows from its
   newest end. **Jump to latest** keeps your place until the newest xmsg page arrives.

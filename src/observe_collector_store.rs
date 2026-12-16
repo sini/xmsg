@@ -1449,6 +1449,7 @@ impl Store {
     pub(crate) fn history_events(
         &self,
         allowed_nodes: &std::collections::BTreeSet<String>,
+        endpoint: Option<&str>,
         before: Option<&HistoryCursor>,
         limit: usize,
     ) -> Result<HistoryPageRaw, StoreError> {
@@ -1489,6 +1490,13 @@ impl Store {
         let mut query_params: Vec<rusqlite::types::Value> =
             keys.iter().cloned().map(Into::into).collect();
         query_params.push(cutoff.into());
+        let endpoint_clause = if let Some(endpoint) = endpoint {
+            query_params.push(endpoint.to_owned().into());
+            query_params.push(endpoint.to_owned().into());
+            " AND (json_extract(CAST(json AS TEXT), '$.from') = ? OR json_extract(CAST(json AS TEXT), '$.to') = ?)"
+        } else {
+            ""
+        };
         let before_clause = if let Some(b) = before {
             query_params.push(b.receipt.into());
             query_params.push(b.node_key.clone().into());
@@ -1501,7 +1509,7 @@ impl Store {
         let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
         query_params.push(fetch.into());
         let sql = format!(
-            "SELECT node, epoch, sequence, json, receipt FROM events WHERE node IN ({placeholders}) AND base >= ?{before_clause} ORDER BY receipt DESC, node DESC, epoch DESC, sequence DESC LIMIT ?"
+            "SELECT node, epoch, sequence, json, receipt FROM events WHERE node IN ({placeholders}) AND base >= ?{endpoint_clause}{before_clause} ORDER BY receipt DESC, node DESC, epoch DESC, sequence DESC LIMIT ?"
         );
         let mut stmt = c.prepare(&sql)?;
         let mut rows = stmt

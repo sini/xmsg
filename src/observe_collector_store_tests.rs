@@ -2876,3 +2876,41 @@ fn dtxj9_lowering_capacity_past_existing_db_size_refuses_open() {
     let collector_err = crate::observe_collector::Error::from(err);
     assert_eq!(collector_err.to_string(), msg);
 }
+
+#[test]
+fn session_history_matches_endpoint_before_limit_without_changing_fleet() {
+    let (_dir, store, _) = fixture();
+    for first in (1..=1001).step_by(200) {
+        let last = i64::min(first + 199, 1001);
+        let mut batch = page(last);
+        batch.events = (first..=last)
+            .map(|seq| {
+                let mut event = batch.events[0].clone();
+                event.sequence = seq;
+                if seq == 1 {
+                    event.to = Some("quiet@other".into());
+                }
+                event
+            })
+            .collect();
+        store
+            .ingest_page("node", &store.cursor("node").unwrap(), batch)
+            .unwrap();
+    }
+    let nodes = ["node".to_owned()].into_iter().collect();
+    let fleet = store.history_events(&nodes, None, None, 200).unwrap();
+    assert_eq!(fleet.items.len(), 200);
+    assert_eq!(fleet.items[0].event.sequence, 1001);
+    assert!(fleet.items.iter().all(|row| row.event.sequence > 1));
+    let selected = store
+        .history_events(&nodes, Some("quiet@other"), None, 200)
+        .unwrap();
+    assert_eq!(selected.items.len(), 1);
+    assert_eq!(selected.items[0].node, "node");
+    assert_eq!(selected.items[0].event.sequence, 1);
+    assert!(selected.next_before.is_none());
+    let wrong = store
+        .history_events(&nodes, Some("another@other"), None, 200)
+        .unwrap();
+    assert!(wrong.items.is_empty());
+}

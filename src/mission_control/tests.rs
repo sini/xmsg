@@ -2379,7 +2379,7 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
 
     let hub = upstream::ReadHub::new(&limits::ReadLimits::default()).unwrap();
     hub.set_history_store(store.clone());
-    hub.seed_nodes_for_test(vec![
+    let nodes = vec![
         protocol::Node {
             node: "n1".into(),
             status: protocol::Status::Healthy,
@@ -2410,7 +2410,8 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
             exchanges: vec![],
             source_gaps: vec![],
         },
-    ]);
+    ];
+    hub.seed_nodes_for_test(nodes.clone());
 
     // 1. Viewer cannot decode a history request.
     let err = request::decode_for_role(
@@ -2468,6 +2469,39 @@ fn x6_history_page_projects_counterparts_pages_backward_and_blocks_viewers_and_r
     let upstream::HistoryItem::Exchange { event: oldest, .. } = &page2.items[0];
     assert_eq!(oldest.message_id.as_deref(), Some("m-1"));
     assert_eq!(oldest.to.as_deref(), Some("c@n2"));
+    let session = authority::Scope::Session {
+        node: "n2".into(),
+        endpoint: "c@n2".into(),
+    };
+    hub.seed_nodes_for_test(vec![protocol::Node {
+        status: protocol::Status::Healthy,
+        delivery: protocol::Delivery::Live,
+        ..nodes[1].clone()
+    }]);
+    let unmasked = std::collections::HashSet::new();
+    let cross_origin = hub
+        .history_page(&[authority::Scope::Fleet], &session, None, 1, &unmasked)
+        .unwrap();
+    assert_eq!(cross_origin.items.len(), 1);
+    let upstream::HistoryItem::Exchange { event, .. } = &cross_origin.items[0];
+    assert_eq!(event.message_id.as_deref(), Some("m-3"));
+    assert_eq!(event.from.as_deref(), Some("a@n1"));
+    assert_eq!(event.to.as_deref(), Some("c@n2"));
+    let masked_origin = std::collections::HashSet::from(["n1".into()]);
+    let masked = hub
+        .history_page(
+            &[authority::Scope::Fleet],
+            &session,
+            None,
+            1,
+            &masked_origin,
+        )
+        .unwrap();
+    assert!(masked.items.is_empty());
+    let selected_only = hub
+        .history_page(std::slice::from_ref(&session), &session, None, 1, &unmasked)
+        .unwrap();
+    assert!(selected_only.items.is_empty());
 }
 
 #[test]

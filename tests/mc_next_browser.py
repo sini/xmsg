@@ -253,6 +253,7 @@ class Fixture:
         self.harness_live_unsupported = False
         self.history_before = None
         self.history_pages = None
+        self.session_history_pages = None
         self.hold_latest_history = False
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
         self.exec = {WS1: exec_view(WS1, [exec_row("lead-session", 1, LEAD)]),
@@ -290,6 +291,8 @@ class Fixture:
             return base
         if self.harness_tail:
             base.append("harness_transcript_tail")
+        if self.session_history_pages is not None:
+            base.append("session_history_v1")
         return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
                 + (["harness_live_lane"] if self.harness_live else [])
                 + (["harness_live_history"] if self.harness_live_history else [])
@@ -497,7 +500,9 @@ class Fixture:
             before = msg.get("before")
             if before is None and self.hold_latest_history:
                 return
-            if self.history_pages is not None:
+            if msg["scope"]["kind"] == "session" and self.session_history_pages is not None:
+                items, next_before = self.session_history_pages[before]
+            elif self.history_pages is not None:
                 items, next_before = self.history_pages[before]
             else:
                 items = history() + self.extra_history + (self.earlier_history if before else [])
@@ -3859,6 +3864,33 @@ def cell_merged_follow_untimed_tail(run):
         context.close()
 
 
+def cell_selected_session_history(run):
+    selected = "quiet-retained-cross-origin"
+    BODIES[selected] = "Synthetic old message from another recording node."
+    run.fx.history_pages = {None: ([
+        {"kind": "exchange", "node": BOX, "event": event(seq, NOW - seq, "message_recorded",
+            BUILD, AUDIT, f"busy-{seq}", "not_recorded")}
+        for seq in range(1, 201)
+    ], "fleet-older")}
+    run.fx.session_history_pages = {
+        None: ([{"kind": "exchange", "node": BOX, "event": event(
+            1001, NOW - 1001, "message_recorded", BUILD, LEAD, selected, "retained_at_capture")}], None)
+    }
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        expect(page.locator(f"[data-item='msg:{selected}:']")).to_contain_text(BODIES[selected])
+        reads = frames_of(run.fx, "history")
+        assert len(reads) == 2 and not any("before" in frame for frame in reads), reads
+        assert {json.dumps(frame["scope"], sort_keys=True) for frame in reads} == {
+            json.dumps({"kind": "fleet"}, sort_keys=True),
+            json.dumps({"kind": "session", "node": WS1, "endpoint": LEAD}, sort_keys=True),
+        }, reads
+        assert all(frame["limit"] == 200 for frame in reads), reads
+    finally:
+        BODIES.pop(selected, None)
+        context.close()
+
+
 def cell_empty_session_history(run):
     matched = "hidden-session-message"
     BODIES[matched] = "Synthetic retained message after the busy fleet page."
@@ -4792,6 +4824,7 @@ CELLS = {
     "merged-pages": cell_merged_pages,
     "anchored-history-window": cell_anchored_history_window,
     "empty-session-history": cell_empty_session_history,
+    "selected-session-history": cell_selected_session_history,
     "control-recovery-clean": lambda run: cell_control_recovery(run, "clean"),
     "control-recovery-drop": lambda run: cell_control_recovery(run, "drop"),
     "control-recovery-silent": lambda run: cell_control_recovery(run, "silent"),

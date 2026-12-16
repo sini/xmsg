@@ -1267,12 +1267,18 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   // An unknown generation keeps and resumes nothing: no draft, no selection, no position.
   const unknown = conv.generation === 0;
   const place = useRef<Place>(unknown ? { anchor: null, selection: null, draft: "" } : loadPlace(conv.key)).current;
-  const historyView = useRef(store.historyWindow);
-  if (historyView.current !== store.historyWindow) {
-    historyView.current = store.historyWindow;
-    place.anchor = null;
-    place.selection = null;
-    if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place);
+  const scopedHistory = client.sessionHistory?.key === conv.key ? client.sessionHistory : null;
+  const sessionHistoryEnabled = !client.viewer && client.has("session_history_v1");
+  const messageHistory = sessionHistoryEnabled ? scopedHistory?.store : store;
+  const windowId = messageHistory?.historyWindow ?? 0;
+  const historyView = useRef(windowId);
+  if (historyView.current !== windowId) {
+    historyView.current = windowId;
+    if (windowId > 0) {
+      place.anchor = null;
+      place.selection = null;
+      if (!unknown && client.epoch === epoch.current) savePlace(conv.key, place);
+    }
   }
   const saveTimer = useRef<number | null>(null);
   const save = () => {
@@ -1302,7 +1308,13 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const admitted = new Map(outgoing.flatMap((send) => send.messageId ? [[send.messageId, send] as const] : []));
   const observed = new Set<SendState>();
   const localTexts = new Map<string, string>();
-  const rows = rowsFor(store, conv.id).flatMap((row) => {
+  const historyError = sessionHistoryEnabled ? scopedHistory?.error : client.historyError;
+  const scopedRows = scopedHistory ? rowsFor(scopedHistory.store, conv.id) : [];
+  const combined = new Map(scopedRows.map((row) => [row.key, row]));
+  for (const row of rowsFor(store, conv.id)) {
+    if (!scopedHistory?.store.channelNewerGap || combined.has(row.key)) combined.set(row.key, row);
+  }
+  const rows = [...combined.values()].flatMap((row) => {
     if (row.reply_id !== undefined || row.to !== conv.id || !missionControlSender(row)) return [row];
     const attribution = row.outgoing;
     const pending = attribution?.mine && attribution.state_epoch === activity?.state_epoch &&
@@ -1339,13 +1351,18 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const showHarness = filter !== "xmsg" && hasAnyTranscriptFilter(filters);
   const searchedHistory = useRef(new Set<string>());
   useEffect(() => {
+    if (sessionHistoryEnabled) {
+      if (showXmsg && store.wsOpen && !scopedHistory) client.requestSessionHistory(conv);
+      return;
+    }
     const cursor = store.historyCursor;
     if (client.viewer || !store.wsOpen || !showXmsg || rows.length || !cursor
       || store.historyLoading || client.historyError || searchedHistory.current.size >= 2
       || searchedHistory.current.has(cursor)) return;
     searchedHistory.current.add(cursor);
     client.requestHistory(cursor);
-  }, [client, client.historyError, rows.length, showXmsg, store.wsOpen, store.historyCursor, store.historyLoading]);
+  }, [client, client.historyError, conv, rows.length, scopedHistory, sessionHistoryEnabled, showXmsg,
+    store.wsOpen, store.historyCursor, store.historyLoading]);
   const wsOpen = store.wsOpen;
   useEffect(() => {
     if (!wsOpen) return;
@@ -1370,17 +1387,21 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       (!mine?.page || mine.page.next_cursor) &&
       (!mine?.error || mine.error === "unavailable" || mine.error === "rate_limited"))
     : !!mine?.page?.next_cursor);
-  const canPageXmsg = showXmsg && !!store.historyCursor;
-  const paging = (canPageXmsg && store.historyLoading) || (canPageHarness && mine?.pending !== undefined);
+  const canPageXmsg = showXmsg && !!messageHistory?.historyCursor;
+  const paging = (canPageXmsg && messageHistory?.historyLoading) || (canPageHarness && mine?.pending !== undefined);
   const reverseHarness = canPageHarness && typeof target !== "string" && (target.live || mine?.page?.newest_first);
   const loadEarlierHarness = () => {
     if (canPageHarness && typeof target !== "string") {
       client.readHarness(binding, target.node, target.session, mine?.page?.next_cursor, target.live ? liveBefore : undefined);
     }
   };
+  const requestMoreMessages = () => {
+    if (sessionHistoryEnabled) client.requestSessionHistory(conv, messageHistory?.historyCursor);
+    else client.requestHistory(messageHistory?.historyCursor);
+  };
   const loadEarlier = (automatic = false) => {
     if (paging) return;
-    if (canPageXmsg) client.requestHistory(store.historyCursor);
+    if (canPageXmsg) requestMoreMessages();
     if (!automatic || reverseHarness) loadEarlierHarness();
   };
   const restartHarness = () => {
@@ -1421,8 +1442,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   if (untimed >= 0) items.splice(untimed, 0, { kind: "section", scope: "bound", key: "section:tx-untimed",
     label: "Harness transcript · untimed (in offset order)" });
   const xmsgGaps = store.channelRows.some((row) => row.rowKind === "gap" && row.node === conv.node);
-  const xmsgUnresolved = showXmsg && !client.viewer && (!store.historyLoaded || store.historyLoading ||
-    !!client.historyError || xmsgGaps || store.nodes.get(conv.node)?.status !== "healthy" || store.fleetTruncated);
+  const xmsgUnresolved = showXmsg && !client.viewer && (!messageHistory?.historyLoaded || messageHistory?.historyLoading ||
+    !!historyError || xmsgGaps || store.nodes.get(conv.node)?.status !== "healthy" || store.fleetTruncated);
   const harnessUnresolved = showHarness && (typeof target === "string" || mine?.pending !== undefined ||
     !!mine?.error || !!mine?.page?.earlier_window_omitted ||
     (target.live ? live?.state !== "live" : !mine?.page?.newest_first));
@@ -1430,7 +1451,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const earlierControl = canPageXmsg || canPageHarness ? (
     <button type="button" class="mc-btn" disabled={!wsOpen || paging} onClick={() => loadEarlier()}
       data-harness-retry={mine?.error ? "" : undefined}>
-      {mine?.error || client.historyError ? "Try again" : mine?.page && !mine.page.newest_first ? "Load more" : "Load earlier"}
+      {mine?.error || historyError ? "Try again" : mine?.page && !mine.page.newest_first ? "Load more" : "Load earlier"}
     </button>
   ) : null;
   const byId = new Map(all.map((c) => [c.id, c.name]));
@@ -1444,10 +1465,10 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
 
   let state: ComponentChildren = null;
   if (client.viewer) state = <p class="mc-state" data-state="hidden">Observers do not receive message traffic.</p>;
-  else if (rows.length === 0 && !store.historyLoaded) state = <p class="mc-state" data-state="loading">Loading message history… Reading retained messages from Mission Control; wait a moment.</p>;
-  else if (rows.length === 0 && store.historyCursor) state = (
+  else if (rows.length === 0 && !messageHistory?.historyLoaded) state = <p class="mc-state" data-state="loading">Loading message history… Reading retained messages from Mission Control; wait a moment.</p>;
+  else if (rows.length === 0 && messageHistory?.historyCursor) state = (
     <p class="mc-state" data-state="history-incomplete">
-      {store.historyLoading ? "Looking in older retained history for this session."
+      {messageHistory?.historyLoading ? "Looking in older retained history for this session."
         : "No messages for this session in the pages loaded so far. More history is available."}
     </p>
   );
@@ -1478,9 +1499,9 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       }
     }
   }
-  const messageSource = !showXmsg || client.viewer ? null : client.historyError ? "unavailable"
-    : !store.historyLoaded || (rows.length === 0 && store.historyLoading) ? "loading"
-      : rows.length === 0 && store.historyCursor ? "older history available"
+  const messageSource = !showXmsg || client.viewer ? null : historyError ? "unavailable"
+    : !messageHistory?.historyLoaded || (rows.length === 0 && messageHistory?.historyLoading) ? "loading"
+      : rows.length === 0 && messageHistory?.historyCursor ? "older history available"
       : rows.length === 0 ? "no entries in this window" : null;
 
   const sourceFailure = !!transcriptSource && ((typeof target === "string" && transcriptSource.code === target)
@@ -1519,8 +1540,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         {store.reconnecting ? "Reconnecting. Showing retained entries."
           : provisional ? "Timeline incomplete. Available entries are provisional." : null}
         {showXmsg && xmsgGaps ? <p>xmsg history has a gap on this node.</p> : null}
-        {xmsgUnresolved && client.historyError
-          ? <p>xmsg history unavailable. <button type="button" class="mc-btn" onClick={() => client.requestHistory(store.historyCursor)}>Retry xmsg history</button></p>
+        {xmsgUnresolved && historyError
+          ? <p>xmsg history unavailable. <button type="button" class="mc-btn" onClick={requestMoreMessages}>Retry xmsg history</button></p>
           : null}
       </div>
       {showXmsg ? state : null}
@@ -1576,12 +1597,12 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
             Transcript pages · {mine.page.events.length} events · first events in {mine.timing.firstMs} ms · {mine.timing.requests} request{mine.timing.requests === 1 ? "" : "s"} · source tail: {mine.page.newest_first ? "yes" : "no"}
           </p> : null}
           <p class="mc-muted">
-            {store.historyRetainedFrom !== undefined
-              ? `Mission Control keeps history from ${formatWhen(store.historyRetainedFrom, serverNow)}; each node keeps its own window.`
+            {messageHistory?.historyRetainedFrom !== undefined
+              ? `Mission Control keeps history from ${formatWhen(messageHistory?.historyRetainedFrom, serverNow)}; each node keeps its own window.`
               : "History window not reported yet; Mission Control has not finished loading the retention boundary. Wait a moment."}
-            {store.channelTruncated ? " Older rows beyond this tab's limit were dropped to keep the view responsive; load older history on the node if needed." : ""}
+            {messageHistory?.channelTruncated ? " Older rows beyond this tab's limit were dropped to keep the view responsive; load older history on the node if needed." : ""}
           </p>
-          {store.historyCursor
+          {messageHistory?.historyCursor
             ? <button type="button" class="mc-btn" onClick={() => loadEarlier()}>Load older history</button>
             : null}
         </details>
@@ -1631,21 +1652,23 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       <SessionActionStatus client={client} conv={conv} />
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
-        {showXmsg && store.channelNewerGap ? <p class="mc-muted" role="status">Newer xmsg messages are outside this window.{" "}
-          {store.historyJumpFailed ? "Could not load the latest page. " : null}
-          <button type="button" class="mc-btn" disabled={!wsOpen || store.historyLoading}
-            onClick={() => client.jumpToLatestHistory()}>{store.historyJumpFailed ? "Retry jump to latest" : "Jump to latest"}</button></p> : null}
+        {showXmsg && messageHistory?.channelNewerGap ? <p class="mc-muted" role="status">Newer xmsg messages are outside this window.{" "}
+          {messageHistory.historyJumpFailed ? "Could not load the latest page. " : null}
+          <button type="button" class="mc-btn" disabled={!wsOpen || messageHistory.historyLoading}
+            onClick={() => sessionHistoryEnabled ? client.requestSessionHistory(conv, undefined, true) : client.jumpToLatestHistory()}>
+            {messageHistory.historyJumpFailed ? "Retry jump to latest" : "Jump to latest"}
+          </button></p> : null}
         {pinTranscriptNotice ? transcriptNotice : null}
         {transcriptSource?.code === "older_page_failed" ? <div class="mc-tx-status" role="status"
           data-pinned-transcript-notice data-source-transcript-status={transcriptSource.code}>
           Transcript: {transcriptSource.label}.
         </div> : null}
-        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${client.historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${store.historyCursor}`}
+        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${messageHistory?.historyCursor}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus}
           after={<RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />}
           requestShortcut={requests.length ? <RequestShortcut client={client} requests={requests} /> : null}
-          onEarlier={wsOpen && !paging && !mine?.error && !client.historyError && (canPageXmsg || reverseHarness)
+          onEarlier={wsOpen && !paging && !mine?.error && !historyError && (canPageXmsg || reverseHarness)
             ? () => loadEarlier(true) : undefined}
           onUnderfill={wsOpen && !paging && !mine?.error && reverseHarness ? loadEarlierHarness : undefined}
           rawTrace={rawTrace} live={showHarness && !!live && typeof target !== "string" && target.live} />
