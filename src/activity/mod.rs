@@ -254,6 +254,9 @@ pub(crate) fn record_poll_activity(
     }) {
         return Ok(true);
     }
+    // Reserve the next revision for Working expiry so inventory never writes SQLite.
+    let reserves_expiry = state == ActivityState::Working;
+    let revision = store::advance_revision(&tx, if reserves_expiry { 2 } else { 1 })?;
     let report = PollActivity {
         descriptor: ActivityDescriptor {
             state,
@@ -261,7 +264,7 @@ pub(crate) fn record_poll_activity(
             reason: None,
             state_epoch: epoch,
             incarnation: 1,
-            revision: store::next_revision(&tx)?,
+            revision: revision - u64::from(reserves_expiry),
             changed_at: previous.map_or(now, |value| value.descriptor.changed_at),
             fresh_at: now,
         },
@@ -273,28 +276,35 @@ pub(crate) fn record_poll_activity(
     Ok(true)
 }
 
-pub(crate) fn project_poll_activity(
-    conn: &mut Connection,
-    address: &str,
-    raw: Option<&str>,
-    at: std::time::Instant,
-) -> rusqlite::Result<Option<ActivityDescriptor>> {
-    let Some(mut report) = raw.and_then(|value| serde_json::from_str::<PollActivity>(value).ok())
-    else {
+pub(crate) fn poll_snapshot_epoch(db: &Arc<Mutex<Connection>>) -> Result<Option<String>, ()> {
+    let Some(runtime) = runtime_for_db(db) else {
         return Ok(None);
     };
+    let engine = runtime.engine.try_lock().map_err(|_| ())?;
+    Ok(Some(engine.state_epoch.clone()))
+}
+
+pub(crate) fn project_poll_activity(
+    raw: &str,
+    epoch: &str,
+    at: std::time::Instant,
+) -> Option<ActivityDescriptor> {
+    let report: PollActivity = serde_json::from_str(raw).ok()?;
+    let mut descriptor = report.descriptor;
+    if descriptor.state_epoch != epoch {
+        return None;
+    }
     let elapsed =
         std::time::Duration::from_millis(poll_clock(at).saturating_sub(report.reported_ms));
-    if report.descriptor.state.evidence_expired(elapsed) {
-        let tx = conn.transaction()?;
-        report.descriptor.state = ActivityState::Unknown;
-        report.descriptor.reason = Some(ActivityReason::Aged);
-        report.descriptor.changed_at = crate::storage::now_epoch_secs();
-        report.descriptor.revision = store::next_revision(&tx)?;
-        save_poll_activity(&tx, address, &report)?;
-        tx.commit()?;
+    if descriptor.state.evidence_expired(elapsed) {
+        descriptor.state = ActivityState::Unknown;
+        descriptor.reason = Some(ActivityReason::Aged);
+        descriptor.changed_at = descriptor
+            .fresh_at
+            .saturating_add(model::ACTIVITY_STALE_WORKING_SECS as i64);
+        descriptor.revision += 1;
     }
-    Ok(Some(report.descriptor))
+    Some(descriptor)
 }
 
 pub fn runtime_snapshot_state(
