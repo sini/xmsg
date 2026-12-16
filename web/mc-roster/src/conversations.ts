@@ -62,16 +62,72 @@ export interface SendView {
 }
 
 const PLAIN_UUID = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/;
+const SENDABLE_HARNESSES = new Set(["claude", "codex", "agy", "pi", "opencode", "hermes"]);
+const BLOCKED_ACTIVITY_REASONS = new Set([
+  "contradictory",
+  "unverified",
+  "registry_unavailable",
+  "incarnation_ended",
+  "evidence_lost",
+]);
 
 /**
- * UX only: the conversations a send can name (a Claude session's own uuid address with a
- * current activity reading). The server binds and authorizes every send itself.
+ * UX only: why a conversation cannot currently accept a Mission Control send, or `null` when
+ * the target meets the client-side preconditions. The server binds and authorizes every send.
+ */
+export function sendUnavailableReason(agent: Agent, canSend = true): string | null {
+  if (!canSend) return "Read-only: your session does not have send permission.";
+  if (agent.entry.descriptor.kind !== "instance") {
+    return "Unavailable: only registered agent instances can be messaged.";
+  }
+  const at = agent.id.lastIndexOf("@");
+  if (at <= 0 || agent.id.slice(at + 1) !== agent.node) {
+    return "Unavailable: target address does not match this node.";
+  }
+  const key = agent.id.slice(0, at);
+  if (key.includes("~") || key.includes("/")) {
+    return "Unavailable: forks and subagents cannot be messaged directly.";
+  }
+  if (!SENDABLE_HARNESSES.has(agent.harness)) {
+    return "Unavailable: harness is not verified for Mission Control send.";
+  }
+  if (!PLAIN_UUID.test(key)) {
+    return "Unavailable: target session id is not a verified root UUID.";
+  }
+  if (agent.entry.descriptor.state !== "registered") {
+    return "Unavailable: session registration is not active.";
+  }
+  const activity = agent.entry.activity;
+  if (!activity) return "Unavailable: waiting for a verified activity reading.";
+  if (agent.entry.activity_stale === true) return "Unavailable: activity reading is stale.";
+  if (activity.state === "unknown" && BLOCKED_ACTIVITY_REASONS.has(activity.reason ?? "")) {
+    return "Unavailable: session activity could not be verified.";
+  }
+  return null;
+}
+
+export function sendRefusedLabel(code?: string): string {
+  switch (code) {
+    case "target_changed":
+      return "Not sent: target changed (session restarted or replaced).";
+    case "unavailable":
+    case "executor_unreachable":
+      return "Not sent: target is temporarily unavailable.";
+    case "not_found_or_denied":
+    case "forbidden":
+    case "unauthorized":
+    case "unattested":
+      return "Not sent: authorization denied or target unverified.";
+    default:
+      return `Not sent: ${(code ?? "refused").replaceAll("_", " ")}.`;
+  }
+}
+
+/**
+ * UX only: the conversations a send can name. The server binds and authorizes every send itself.
  */
 export function sendable(agent: Agent): boolean {
-  const at = agent.id.lastIndexOf("@");
-  return agent.harness === "claude" && at > 0 &&
-    agent.id.slice(at + 1) === agent.node && PLAIN_UUID.test(agent.id.slice(0, at)) &&
-    agent.entry.activity !== undefined;
+  return sendUnavailableReason(agent, true) === null;
 }
 
 const HIDDEN = new Set(["removed_retained", "denied"]);
@@ -410,8 +466,9 @@ export class ConversationsView {
     label = "Message to this conversation",
   ): HTMLElement | null {
     if (!cb.viewer && agent && cb.canSend && cb.onSend && sendable(agent)) return this.renderComposer(agent, allRows, cb, label);
-    if (cb.viewer || !selected) return null;
-    const note = el("p", "mc-readonly-note", "Read-only: sending from Mission Control is not available yet.");
+    if (cb.viewer || !selected || !agent) return null;
+    const reason = sendUnavailableReason(agent, cb.canSend) ?? "Read-only: sending from Mission Control is not available.";
+    const note = el("p", "mc-readonly-note", reason);
     note.dataset.composer = "";
     return note;
   }
@@ -467,7 +524,7 @@ export class ConversationsView {
         sending: "Sending…",
         admitted: "Sent: the daemon accepted the message. A reply appears in this conversation when it arrives.",
         replied: "Sent, and the conversation replied.",
-        refused: `Not sent: ${(state.code ?? "refused").replaceAll("_", " ")}.`,
+        refused: sendRefusedLabel(state.code),
         unknown: "Outcome unknown: Mission Control cannot confirm the effect. Check the conversation or the recipient before sending the same text again.",
       }[shown]);
       status.setAttribute("role", "status");

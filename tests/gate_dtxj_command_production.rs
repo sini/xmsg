@@ -422,6 +422,11 @@ use xmsg::observe_export::{
 const X: &str = "5a1e0c2d-0000-4000-8000-0000000000a1";
 const Y: &str = "5a1e0c2d-0000-4000-8000-0000000000b2";
 const PI: &str = "5a1e0c2d-0000-4000-8000-0000000000c3";
+const AGY: &str = "5a1e0c2d-0000-4000-8000-0000000000d4";
+const OPENCODE: &str = "5a1e0c2d-0000-4000-8000-0000000000e5";
+const HERMES: &str = "5a1e0c2d-0000-4000-8000-0000000000f6";
+const UNKNOWN_HARNESS: &str = "5a1e0c2d-0000-4000-8000-0000000000a7";
+const SEEN_CODEX: &str = "5a1e0c2d-0000-4000-8000-0000000000b8";
 const EPOCH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
 const INCARNATION: u64 = 5;
 const REQUEST_B: &str = "7a1e2d3c4b5a69788796a5b4c3d2e1f0";
@@ -735,6 +740,15 @@ impl Export {
                 descriptor(node, X, Harness::Claude),
                 descriptor(node, Y, Harness::Codex),
                 descriptor(node, PI, Harness::Pi),
+                descriptor(node, AGY, Harness::Agy),
+                descriptor(node, OPENCODE, Harness::Opencode),
+                descriptor(node, HERMES, Harness::Hermes),
+                descriptor(node, UNKNOWN_HARNESS, Harness::Unknown),
+                {
+                    let mut seen = descriptor(node, SEEN_CODEX, Harness::Codex);
+                    seen.state = RegistrationState::Seen;
+                    seen
+                },
                 descriptor(node, &format!("{X}~2"), Harness::Claude),
             ],
             truncated: false,
@@ -1681,12 +1695,12 @@ async fn s4b_non_matches_are_not_found() {
         ),
         ("other session", selector),
         (
-            "excluded harness (pi, verified activity)",
-            send.target(PI, INCARNATION),
+            "excluded harness (unknown)",
+            send.target(UNKNOWN_HARNESS, INCARNATION),
         ),
         (
-            "Codex thread (excluded in this slice)",
-            send.target(Y, INCARNATION),
+            "unregistered codex (seen)",
+            send.target(SEEN_CODEX, INCARNATION),
         ),
         ("fork address", send.target(&format!("{X}~2"), INCARNATION)),
         ("case-only difference", upper),
@@ -1705,6 +1719,75 @@ async fn s4b_non_matches_are_not_found() {
         assert!(refused.get("intent").is_none(), "S4b {arm}");
     }
     assert_eq!(send.counted.count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codex_agy_and_claude_owner_send_and_replacement_refused() {
+    let send = Send::start().await;
+    let node = send.export.node.clone();
+    let recipient = Sleeper::new();
+    let recipient_inbox = inbox();
+    send.daemon
+        .claude("codex-target", recipient.0.id(), Y, &recipient_inbox.sock);
+    send.daemon.wait_recipient(&format!("{Y}@{node}")).await;
+
+    // Live owner send to exact registered Codex root Y succeeds and delivers.
+    let (status, prepared) = send
+        .prepare(&send.handle, REQUEST_ID, &send.target(Y, INCARNATION))
+        .await;
+    assert_eq!(status, StatusCode::OK, "codex prepare: {prepared}");
+    assert_eq!(prepared["type"], "prepared", "{prepared}");
+    let (cstatus, committed) = send.commit(&send.handle, &prepared).await;
+    assert_eq!(cstatus, StatusCode::OK, "codex commit: {committed}");
+    let receipt = send.settled(&send.handle, REQUEST_ID).await;
+    assert_eq!(receipt["outcome"], "admitted", "{receipt}");
+    assert_eq!(send.counted.count.load(Ordering::SeqCst), 1);
+
+    // Claude and Agy also prepare cleanly within the per-session rate limit.
+    for (idx, id) in [X, AGY].into_iter().enumerate() {
+        let req_id = format!("1000000000000000000000000000000{idx}");
+        let (st, prep) = send
+            .prepare(&send.handle, &req_id, &send.target(id, INCARNATION))
+            .await;
+        assert_eq!(st, StatusCode::OK, "harness {id}: {prep}");
+        assert_eq!(prep["type"], "prepared", "harness {id}: {prep}");
+    }
+
+    // Replacement between selection (prepare) and admission (commit) is fenced with target_changed
+    // and never misdelivers to the replaced incarnation.
+    let (_, stale_prep) = send
+        .prepare(&send.handle, REQUEST_B, &send.target(Y, INCARNATION))
+        .await;
+    assert_eq!(stale_prep["type"], "prepared", "{stale_prep}");
+    let mut moved = activity(INCARNATION + 1);
+    moved.revision = 2;
+    send.export.activity_changed(Y, moved);
+    send.export.polled(2).await;
+    let (_, _) = send.commit(&send.handle, &stale_prep).await;
+    let replaced_receipt = send.settled(&send.handle, REQUEST_B).await;
+    assert_eq!(replaced_receipt["outcome"], "refused", "{replaced_receipt}");
+    assert_eq!(
+        replaced_receipt["code"], "target_changed",
+        "{replaced_receipt}"
+    );
+    assert_eq!(
+        send.counted.count.load(Ordering::SeqCst),
+        1,
+        "replaced target must not post"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pi_opencode_and_hermes_owner_send_prepare() {
+    let send = Send::start().await;
+    for (idx, id) in [PI, OPENCODE, HERMES].into_iter().enumerate() {
+        let req_id = format!("2000000000000000000000000000000{idx}");
+        let (st, prep) = send
+            .prepare(&send.handle, &req_id, &send.target(id, INCARNATION))
+            .await;
+        assert_eq!(st, StatusCode::OK, "harness {id}: {prep}");
+        assert_eq!(prep["type"], "prepared", "harness {id}: {prep}");
+    }
 }
 
 /// S5: (a) a repeated commit and a repeated prepare of one request make one POST and return one

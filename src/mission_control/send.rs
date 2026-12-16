@@ -13,7 +13,7 @@ use super::command_wire::Target;
 use super::executor_wire::{ExecutorBinding, HarnessAddressMirror, HarnessAddressState};
 use super::protocol::{Node, Status};
 use crate::activity::model::{ActivityReason, ActivityState};
-use crate::observe_export::Harness;
+use crate::observe_export::{EndpointKind, Harness, RegistrationState};
 
 /// `mission_control.send`: where a plane-A send is posted. Exactly one transport.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -142,10 +142,22 @@ pub(super) fn projected_attribution(
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
+fn sendable_harness(harness: &Harness) -> bool {
+    matches!(
+        harness,
+        Harness::Claude
+            | Harness::Codex
+            | Harness::Agy
+            | Harness::Pi
+            | Harness::Opencode
+            | Harness::Hermes
+    )
+}
+
 /// Resolves a plane-A target against the collector's current record of its node. `Ok` is the
 /// descriptor id the message goes to; `denied` is every non-match (absent, ambiguous, excluded
-/// class, uncertain activity, other session); `target_changed` is an exact match whose activity
-/// pair moved.
+/// class, unverified registration, uncertain activity, other session); `target_changed` is an
+/// exact match whose activity pair moved.
 pub(super) fn resolve(node: Option<&Node>, target: &Target) -> Result<String, &'static str> {
     // A restored or lagging view is `Stale`, never `Healthy`.
     let node = node
@@ -166,10 +178,10 @@ pub(super) fn resolve(node: Option<&Node>, target: &Target) -> Result<String, &'
         .filter(|(_, at)| *at == target.node)
         .map(|(key, _)| key)
         .ok_or("denied")?;
-    // Only a Claude session's address is shown to name one conversation (Codex root reuse is not
-    // yet tested, so it stays out); a plain uuid excludes forks, subaddresses and services.
     if descriptor.node != target.node
-        || !matches!(descriptor.harness, Harness::Claude)
+        || descriptor.kind != EndpointKind::Instance
+        || descriptor.state != RegistrationState::Registered
+        || !sendable_harness(&descriptor.harness)
         || !crate::client::is_uuid_shaped(key)
     {
         return Err("denied");
@@ -589,14 +601,33 @@ mod tests {
             bind(mirror("resolved", &x1, Some(&"f".repeat(32)), Some(3))),
             None
         );
-        // Non-Claude harness, `~N` fork, or stale node on the same node: no binding.
-        let non_claude = std::collections::BTreeMap::from([(
+        // Codex and agy roots with verified registration and activity resolve just like Claude;
+        // `~N` forks, `Unknown` harness, `Seen` registration, and stale nodes stay unbound.
+        let codex = std::collections::BTreeMap::from([(
             "n1".to_owned(),
             std::sync::Arc::new(node(vec![endpoint(&x1, Harness::Codex)])),
         )]);
         assert_eq!(
             executor_binding(
-                &non_claude,
+                &codex,
+                "n1",
+                Some(&mirror("resolved", &x1, Some(EPOCH), Some(3)))
+            ),
+            Some(ExecutorBinding {
+                endpoint: x1.clone(),
+                state_epoch: EPOCH.to_owned(),
+                incarnation: 3,
+            })
+        );
+        let mut seen_codex = endpoint(&x1, Harness::Codex);
+        seen_codex.descriptor.state = RegistrationState::Seen;
+        let seen_only = std::collections::BTreeMap::from([(
+            "n1".to_owned(),
+            std::sync::Arc::new(node(vec![seen_codex])),
+        )]);
+        assert_eq!(
+            executor_binding(
+                &seen_only,
                 "n1",
                 Some(&mirror("resolved", &x1, Some(EPOCH), Some(3)))
             ),
@@ -657,16 +688,39 @@ mod tests {
         assert_eq!(resolve(Some(&stale), &target(&x)), Err("denied"));
         for harness in [
             Harness::Codex,
-            Harness::Pi,
             Harness::Agy,
+            Harness::Pi,
             Harness::Opencode,
-            Harness::Unknown,
+            Harness::Hermes,
         ] {
+            let valid = node(vec![endpoint(&x, harness)]);
+            assert_eq!(resolve(Some(&valid), &target(&x)), Ok(x.clone()));
+        }
+        // Unverified / non-registered Codex or unknown/declared/service targets fail closed.
+        let mut seen_codex = endpoint(&x, Harness::Codex);
+        seen_codex.descriptor.state = RegistrationState::Seen;
+        assert_eq!(
+            resolve(Some(&node(vec![seen_codex])), &target(&x)),
+            Err("denied")
+        );
+        let mut service_ep = endpoint(&x, Harness::Codex);
+        service_ep.descriptor.kind = EndpointKind::Service;
+        assert_eq!(
+            resolve(Some(&node(vec![service_ep])), &target(&x)),
+            Err("denied")
+        );
+        for harness in [Harness::Unknown, Harness::Declared("custom".into())] {
             let other = node(vec![endpoint(&x, harness)]);
             assert_eq!(resolve(Some(&other), &target(&x)), Err("denied"));
         }
-        for id in [format!("{ID}~2@n1"), format!("{ID}/child@n1")] {
-            let fork = node(vec![endpoint(&id, Harness::Claude)]);
+        for (harness, id) in [
+            (Harness::Claude, format!("{ID}~2@n1")),
+            (Harness::Claude, format!("{ID}/child@n1")),
+            (Harness::Opencode, format!("{ID}/ses_1@n1")),
+            (Harness::Hermes, "20261216_002602_1ee3d4@n1".to_owned()),
+            (Harness::Pi, "pi-non-uuid@n1".to_owned()),
+        ] {
+            let fork = node(vec![endpoint(&id, harness)]);
             assert_eq!(resolve(Some(&fork), &target(&id)), Err("denied"), "{id}");
         }
         let twice = node(vec![
