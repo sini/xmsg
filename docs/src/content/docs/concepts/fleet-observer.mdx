@@ -10,6 +10,17 @@ collector and browser view (<Status id="fleet-observer.collector" />) collect on
 stored metadata into a separate bounded cache; a node can carry the export
 without running a collector.
 
+## Resuming a collector read
+
+<Status id="fleet-observer.grpc-reads" />
+
+The opt-in [native read listener](/operations/fleet-observer/#native-collector-reads)
+serves retained History and scoped Directory inventories. The collector checks
+Mission Control identity, visibility and current read permissions. A checkpoint
+belongs to one reader's authorized view. It carries no permission by itself.
+After a disconnect, reconnect with the last checkpoint committed alongside your
+local data. A reset or retention gap requires an explicit new starting point.
+
 ## Passive metadata
 
 The export reads the node's [observation journal](/reference/http-and-sockets/#local-observation-journal)
