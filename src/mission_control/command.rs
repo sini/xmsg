@@ -1373,15 +1373,16 @@ impl Issuer {
                 .choice_view(record, id, node, session_id, generation, turn_id, choice_id)
                 .await;
         }
-        if carrier != "http" && self.remote_decide_prepare(&message) {
-            let issuer = Arc::clone(self);
-            let record = record.clone();
-            let carrier = carrier.to_owned();
-            return tokio::task::spawn_blocking(move || issuer.command(&record, &carrier, message))
-                .await
-                .map_err(|_| Refusal::UNAVAILABLE)?;
-        }
-        self.command(record, carrier, message)
+        let io = self.authority_io().map_err(|_| Refusal::UNAVAILABLE)?;
+        let issuer = Arc::clone(self);
+        let record = record.clone();
+        let carrier = carrier.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _slot = io;
+            issuer.command(&record, &carrier, message)
+        })
+        .await
+        .map_err(|_| Refusal::UNAVAILABLE)?
     }
 
     /// Reads a pending choice's live form for an entitled record, checked before any executor
@@ -2864,30 +2865,43 @@ impl Issuer {
             .ok_or(ApprovalChannelError::Unreachable)?;
         let approval = &frozen.approval;
         let actor = {
-            let state = self.authority.locked().map_err(|_| denied.clone())?;
+            let io = self.authority_io().map_err(|_| denied.clone())?;
+            let issuer = Arc::clone(self);
+            let record_id = row.record_id.clone();
+            let principal = row.principal.clone();
+            let row_request_id = row.request_id.clone();
+            let request_id = request_id.to_owned();
+            let node = node.to_owned();
+            let session_id = approval.session_id.clone();
+            let generation = approval.generation;
+            let expires_at = approval.expires_at;
             let actor = frozen.remote_actor.clone().ok_or_else(|| denied.clone())?;
-            if self
-                .remote_decide_actor(
-                    &state,
-                    &row.record_id,
-                    node,
-                    Some((&approval.session_id, approval.generation)),
-                )
-                .as_ref()
-                != Some(&actor)
-            {
-                return Err(denied);
-            }
-            let now = self.commands.now() / 1000;
-            if now >= approval.expires_at {
-                return Err(ApprovalChannelError::Refused("expired"));
-            }
-            state.conn.execute(
-                "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,outcome)
-                 VALUES (?1,'remote_executor_intent',?2,?3,?4,'decide',?5,?6,'started')",
-                rusqlite::params![now, row.principal, row.record_id, node, row.request_id, request_id],
-            ).map_err(|_| denied)?;
-            actor
+            tokio::task::spawn_blocking(move || -> Result<_, ApprovalChannelError> {
+                let _slot = io;
+                let state = issuer.authority.locked().map_err(|_| denied.clone())?;
+                if issuer
+                    .remote_decide_actor(&state, &record_id, &node, Some((&session_id, generation)))
+                    .as_ref()
+                    != Some(&actor)
+                {
+                    return Err(denied);
+                }
+                let now = issuer.commands.now() / 1000;
+                if now >= expires_at {
+                    return Err(ApprovalChannelError::Refused("expired"));
+                }
+                state
+                    .conn
+                    .execute(
+                        "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,outcome)
+                         VALUES (?1,'remote_executor_intent',?2,?3,?4,'decide',?5,?6,'started')",
+                        rusqlite::params![now, principal, record_id, node, row_request_id, request_id],
+                    )
+                    .map_err(|_| denied)?;
+                Ok(actor)
+            })
+            .await
+            .map_err(|_| ApprovalChannelError::Refused("denied"))??
         };
         let mut args = json!({
             "approval_id": approval.approval_id,
@@ -2960,19 +2974,44 @@ impl Issuer {
             };
         };
         let actor = {
-            let Ok(state) = self.authority.locked() else {
+            let Ok(io) = self.authority_io() else {
                 return denied;
             };
-            let Some(actor) = self.remote_actor(&state, &row.record_id, request) else {
+            let issuer = Arc::clone(self);
+            let record_id = row.record_id.clone();
+            let principal = row.principal.clone();
+            let row_request_id = row.request_id.clone();
+            let request_id = request_id.to_owned();
+            let node = node.to_owned();
+            let frozen = request.clone();
+            let Ok(Ok(actor)) = tokio::task::spawn_blocking(move || -> Result<_, ()> {
+                let _slot = io;
+                let state = issuer.authority.locked().map_err(|_| ())?;
+                let actor = issuer
+                    .remote_actor(&state, &record_id, &frozen)
+                    .ok_or(())?;
+                state
+                    .conn
+                    .execute(
+                        "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,outcome)
+                         VALUES (?1,'remote_executor_intent',?2,?3,?4,?5,?6,?7,'started')",
+                        rusqlite::params![
+                            issuer.commands.now() / 1000,
+                            principal,
+                            record_id,
+                            node,
+                            frozen.verb_str(),
+                            row_request_id,
+                            request_id
+                        ],
+                    )
+                    .map_err(|_| ())?;
+                Ok(actor)
+            })
+            .await
+            else {
                 return denied;
             };
-            if state.conn.execute(
-                "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,outcome)
-                VALUES (?1,'remote_executor_intent',?2,?3,?4,?5,?6,?7,'started')",
-                rusqlite::params![self.commands.now()/1000,row.principal,row.record_id,node,request.verb_str(),row.request_id,request_id],
-            ).is_err() {
-                return denied;
-            }
             actor
         };
         let issuer = self.clone();

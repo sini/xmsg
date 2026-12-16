@@ -627,13 +627,13 @@ pub(crate) struct Issuer {
     community: community_provider::Community,
 }
 
-struct AuthorityIo {
+pub(super) struct AuthorityIo {
     slot: Arc<tokio::sync::OwnedSemaphorePermit>,
     authority: Arc<Authority>,
 }
 
 impl AuthorityIo {
-    async fn run<T: Send + 'static>(
+    pub(super) async fn run<T: Send + 'static>(
         &self,
         call: impl FnOnce(&Arc<Authority>) -> Result<T, AuthorityError> + Send + 'static,
     ) -> Result<T, AuthorityError> {
@@ -1044,10 +1044,12 @@ impl Issuer {
             let tick = timer.tick().await;
             let at = command::now_ms();
             let cutoff = at.saturating_sub(self.config.receipt_retention_secs as i64 * 1_000);
-            {
-                let state = self.authority.locked().map_err(|_| Error::Unavailable)?;
+            let prune_audits = tick >= next_read_audit_prune;
+            let authority = self.authority.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), Error> {
+                let state = authority.locked().map_err(|_| Error::Unavailable)?;
                 command_store::compact(&state.conn, cutoff, at).map_err(|_| Error::Unavailable)?;
-                if tick >= next_read_audit_prune {
+                if prune_audits {
                     let oldest = (at / 1_000).saturating_sub(7 * 86_400);
                     state
                         .conn
@@ -1056,11 +1058,25 @@ impl Issuer {
                             [oldest],
                         )
                         .map_err(|_| Error::Unavailable)?;
-                    next_read_audit_prune = tick + std::time::Duration::from_secs(hour());
                 }
+                Ok(())
+            })
+            .await
+            .map_err(|_| Error::Unavailable)??;
+            if prune_audits {
+                next_read_audit_prune = tick + std::time::Duration::from_secs(hour());
             }
-            self.sweep_command_holds(&mut cursor, at)
-                .map_err(|_| Error::Unavailable)?;
+            let issuer = self.clone();
+            let next_cursor = tokio::task::spawn_blocking(move || -> Result<i64, Error> {
+                let mut cursor = cursor;
+                issuer
+                    .sweep_command_holds(&mut cursor, at)
+                    .map_err(|_| Error::Unavailable)?;
+                Ok(cursor)
+            })
+            .await
+            .map_err(|_| Error::Unavailable)??;
+            cursor = next_cursor;
         }
     }
 
@@ -1171,14 +1187,24 @@ impl Issuer {
             Ok(refresh) => refresh,
             Err(_) => return unavailable(),
         };
-        let issued = match self.authority.login_with_grants(
-            &login.claims,
-            &self.config.issuer,
-            login.groups_claim.as_deref(),
-            login.grants_groups_claim.as_deref(),
-            &login.grants_groups,
-            refresh.as_deref(),
-        ) {
+        let claims = login.claims;
+        let issuer = self.config.issuer.clone();
+        let groups_claim = login.groups_claim;
+        let grants_groups_claim = login.grants_groups_claim;
+        let grants_groups = login.grants_groups;
+        let issued = match self
+            .run_authority(move |authority| {
+                authority.login_with_grants(
+                    &claims,
+                    &issuer,
+                    groups_claim.as_deref(),
+                    grants_groups_claim.as_deref(),
+                    &grants_groups,
+                    refresh.as_deref(),
+                )
+            })
+            .await
+        {
             Ok(issued) => issued,
             Err(AuthorityError::RoleConflict) => {
                 return response(StatusCode::FORBIDDEN, "text/plain", "role_conflict\n");
@@ -1214,7 +1240,7 @@ impl Issuer {
         response
     }
 
-    fn authority_io(&self) -> Result<AuthorityIo, AuthorityError> {
+    pub(super) fn authority_io(&self) -> Result<AuthorityIo, AuthorityError> {
         let slot = self
             .authority_slots
             .clone()
@@ -1224,6 +1250,13 @@ impl Issuer {
             slot: Arc::new(slot),
             authority: self.authority.clone(),
         })
+    }
+
+    pub(super) async fn run_authority<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&Arc<Authority>) -> Result<T, AuthorityError> + Send + 'static,
+    ) -> Result<T, AuthorityError> {
+        self.authority_io()?.run(call).await
     }
 
     async fn revalidate(&self, owner: &str, now: i64) -> Result<(), ()> {
@@ -1288,10 +1321,18 @@ impl Issuer {
     }
 
     async fn admit_at(&self, handle: &str, carrier: Carrier, now: i64) -> Result<Record, ()> {
-        let record = self.authority.admit(handle, carrier).map_err(|_| ())?;
+        let initial_handle = handle.to_owned();
+        let record = self
+            .run_authority(move |authority| authority.admit(&initial_handle, carrier))
+            .await
+            .map_err(|_| ())?;
         if matches!(record.class, Class::Browser | Class::Native) {
             self.revalidate(&record.principal, now).await?;
-            return self.authority.admit(handle, carrier).map_err(|_| ());
+            let retry_handle = handle.to_owned();
+            return self
+                .run_authority(move |authority| authority.admit(&retry_handle, carrier))
+                .await
+                .map_err(|_| ());
         }
         Ok(record)
     }
@@ -1468,7 +1509,10 @@ impl Issuer {
                 if record.grants != authority::Grants::Owner {
                     return forbidden();
                 }
-                let Ok(pruned) = self.authority.community_reads_pruned() else {
+                let Ok(pruned) = self
+                    .run_authority(|authority| authority.community_reads_pruned())
+                    .await
+                else {
                     return unavailable();
                 };
                 response(
@@ -1484,13 +1528,16 @@ impl Issuer {
                         web_shell::sec_fetch_site(request.headers()),
                         Some("same-origin" | "none")
                     ) {
+                        let audit_record = record.clone();
                         if self
-                            .authority
-                            .audit_grant_use(
-                                &record,
-                                "grant_roster",
-                                Some(&authority::Scope::Fleet),
-                            )
+                            .run_authority(move |authority| {
+                                authority.audit_grant_use(
+                                    &audit_record,
+                                    "grant_roster",
+                                    Some(&authority::Scope::Fleet),
+                                )
+                            })
+                            .await
                             .is_err()
                         {
                             return unavailable();
@@ -1532,13 +1579,23 @@ impl Issuer {
                                     snapshot.as_ref(),
                                 )
                             } else {
+                                let invite_record = record.clone();
+                                let (can_invite, not_reviewer) = self
+                                    .run_authority(move |authority| {
+                                        Ok((
+                                            authority.can_manage_invites(&invite_record.record_id),
+                                            !authority.is_reviewer(&invite_record).unwrap_or(true),
+                                        ))
+                                    })
+                                    .await
+                                    .unwrap_or((false, false));
                                 web_shell::authenticated_shell(
                                     &csrf(&handle),
                                     snapshot.as_ref(),
                                     record.class == authority::Class::Browser
                                         && record.grants == authority::Grants::Owner,
-                                    self.authority.can_manage_invites(&record.record_id),
-                                    !self.authority.is_reviewer(&record).unwrap_or(true),
+                                    can_invite,
+                                    not_reviewer,
                                 )
                             },
                         )
@@ -1578,7 +1635,7 @@ impl Issuer {
         }
         let origin = match self.owner_origin(request.headers()) {
             Ok(origin) => origin,
-            Err(origin) => return self.logout_refused(None, "origin_mismatch", origin),
+            Err(origin) => return self.logout_refused(None, "origin_mismatch", origin).await,
         };
         let mut signed_out = redirect("/");
         set_cookie(&mut signed_out, SESSION_COOKIE, "", "Strict", 0);
@@ -1587,11 +1644,14 @@ impl Issuer {
         // trusted alongside a live session's token, so it gets no such cleanup.
         let Some((handle, record)) = self.browser_reader(request.headers()).await else {
             if origin != OriginClass::Exact {
-                return self.logout_refused(None, "no_session", origin);
+                return self.logout_refused(None, "no_session", origin).await;
             }
+            let origin_str = origin.as_str().to_owned();
             if self
-                .authority
-                .audit_logout("logout_stale_cleared", None, None, origin.as_str())
+                .run_authority(move |authority| {
+                    authority.audit_logout("logout_stale_cleared", None, None, &origin_str)
+                })
+                .await
                 .is_err()
             {
                 return unavailable();
@@ -1599,12 +1659,19 @@ impl Issuer {
             return signed_out;
         };
         let Some(payload): Option<Logout> = form(request).await else {
-            return self.logout_refused(Some(&record), "bad_form", origin);
+            return self.logout_refused(Some(&record), "bad_form", origin).await;
         };
         if !self.synchronizer(&handle, &payload.csrf) {
-            return self.logout_refused(Some(&record), "csrf_mismatch", origin);
+            return self
+                .logout_refused(Some(&record), "csrf_mismatch", origin)
+                .await;
         }
-        if self.authority.revoke(&record.record_id).is_err() {
+        let record_id = record.record_id.clone();
+        if self
+            .run_authority(move |authority| authority.revoke(&record_id))
+            .await
+            .is_err()
+        {
             return unavailable();
         }
         signed_out
@@ -1768,17 +1835,23 @@ impl Issuer {
             ps::Activation::Forward => "forward",
             ps::Activation::Backfill => "backfill",
         };
+        let audit_record = record.clone();
+        let audit_node = payload.node.clone();
+        let audit_session = payload.session_id.clone();
+        let audit_gen = payload.generation.clone();
         if self
-            .authority
-            .audit_public_override(
-                &record,
-                &payload.node,
-                &payload.session_id,
-                &payload.generation,
-                action_str,
-                activation_str,
-                "requested",
-            )
+            .run_authority(move |authority| {
+                authority.audit_public_override(
+                    &audit_record,
+                    &audit_node,
+                    &audit_session,
+                    &audit_gen,
+                    action_str,
+                    activation_str,
+                    "requested",
+                )
+            })
+            .await
             .is_err()
         {
             return unavailable();
@@ -1825,17 +1898,20 @@ impl Issuer {
     }
 
     /// Audits and logs a refused sign-out by reason and Origin class; never the token or handle.
-    fn logout_refused(
+    async fn logout_refused(
         &self,
         record: Option<&Record>,
         reason: &'static str,
         origin: OriginClass,
     ) -> WebResponse {
-        let origin = origin.as_str();
-        tracing::warn!(reason, origin, "Mission Control sign-out refused");
+        let origin = origin.as_str().to_owned();
+        let record = record.cloned();
+        tracing::warn!(reason, origin = %origin, "Mission Control sign-out refused");
         if self
-            .authority
-            .audit_logout("logout_refused", record, Some(reason), origin)
+            .run_authority(move |authority| {
+                authority.audit_logout("logout_refused", record.as_ref(), Some(reason), &origin)
+            })
+            .await
             .is_err()
         {
             return unavailable();
