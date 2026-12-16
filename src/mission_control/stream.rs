@@ -336,7 +336,8 @@ async fn open(
         &record,
         abort.ok_or(Refusal::UNAVAILABLE)?,
         Duration::from_secs(issuer.config.session_limits.lease_max_secs),
-    )?;
+    )
+    .await?;
     issuer
         .authority
         .audit_grant_use(&record, "grant_stream", Some(&scope))?;
