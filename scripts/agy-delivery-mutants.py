@@ -45,9 +45,9 @@ CASES = {
         "src/agy.rs",
         """            Ok(()) => return Ok(AgyDeliveryOutcome::Delivered),
             Err(AppError::CredentialsStale(_)) => {}
-            Err(e) => return Err(e),""",
+            Err(e) => return Err(AgyDeliverOrQueueError::Delivery(e)),""",
         """            Ok(()) => return Ok(AgyDeliveryOutcome::Delivered),
-            Err(e) => return Err(e),""",
+            Err(e) => return Err(AgyDeliverOrQueueError::Delivery(e)),""",
         STALE_QUEUE_REARM,
     ),
     "M4-push-reply-sender-gone-on-stale": (
