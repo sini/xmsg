@@ -1997,6 +1997,40 @@ pub async fn push_reply(
     .0
 }
 
+fn queue_pi_reply(
+    local: &Local<'_>,
+    pi_msg: &storage::PiPendingMessage,
+    notify_session_id: Option<&str>,
+) -> (&'static str, Option<String>) {
+    let inserted = match local.db.lock() {
+        Ok(db) => storage::insert_pi_message(&db, pi_msg),
+        Err(_) => {
+            return (
+                "push_failed",
+                Some("internal: failed to queue pi reply".to_string()),
+            );
+        }
+    };
+    match inserted {
+        Ok(true) => {
+            if let Some(id) = notify_session_id {
+                let _ = local.pi_notify_tx.send(id.to_string());
+            }
+            ("pushed", None)
+        }
+        Ok(false) => (
+            "push_failed",
+            Some(format_app_error(&AppError::ServiceUnavailable(
+                "pi session message queue is full".to_string(),
+            ))),
+        ),
+        Err(_) => (
+            "push_failed",
+            Some("internal: failed to queue pi reply".to_string()),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn push_reply_with_error(
     local: &Local<'_>,
@@ -2221,6 +2255,9 @@ pub(crate) async fn push_reply_presented(
             .await
             {
                 Ok((_session, socket_path)) if socket_path.exists() => {
+                    // Deliberate parity: local Send (`deliver_with_in_reply_to_until`) passes
+                    // `|| None` for `check_owner` (only `deliver_federated_until` attaches an owner
+                    // tag), so local Claude Reply uses `encode_transport_line` (`owner = None`).
                     let Ok(line) = inbox::encode_transport_line(replier_label, &envelope) else {
                         return (
                             "push_failed",
@@ -2363,16 +2400,7 @@ pub(crate) async fn push_reply_presented(
                         envelope,
                         delivered_at: None,
                     };
-                    let inserted = match local.db.lock() {
-                        Ok(db) => storage::insert_pi_message(&db, &pi_msg).unwrap_or(false),
-                        Err(_) => false,
-                    };
-                    if inserted {
-                        let _ = local.pi_notify_tx.send(session.session_id);
-                        ("pushed", None)
-                    } else {
-                        ("push_failed", None)
-                    }
+                    queue_pi_reply(local, &pi_msg, Some(&session.session_id))
                 }
                 Ok(None) => {
                     let now = storage::now_epoch_secs();
@@ -2400,15 +2428,7 @@ pub(crate) async fn push_reply_presented(
                             envelope,
                             delivered_at: None,
                         };
-                        let inserted = match local.db.lock() {
-                            Ok(db) => storage::insert_pi_message(&db, &pi_msg).unwrap_or(false),
-                            Err(_) => false,
-                        };
-                        if inserted {
-                            ("pushed", None)
-                        } else {
-                            ("push_failed", None)
-                        }
+                        queue_pi_reply(local, &pi_msg, None)
                     } else {
                         ("sender_gone", None)
                     }
@@ -2438,6 +2458,8 @@ pub(crate) async fn push_reply_presented(
                 origin: replier_origin,
                 in_reply_to: Some(in_reply_to.to_string()),
             };
+            // Deliberate parity: Reply has no `expires_at` deadline (only `SendMode::Service`
+            // carries an explicit deadline; ordinary `Send` also has `expires_at = None`).
             let cap = storage::svc_queue_cap_for_db(local.db);
             let inserted = match local.db.lock() {
                 Ok(db) => storage::insert_svc_message_with_cap(&db, &svc_msg, cap).unwrap_or(false),
@@ -4984,5 +5006,234 @@ mod delivery_envelope_tests {
             envelope.render("Fixture notice", false),
             "[xmsg] notice for message_id=message-0 — message_id=notice-1\n[xmsg] from=\"xmsg\"\n[xmsg] origin_node=source.node\n\nFixture notice"
         );
+    }
+}
+
+#[cfg(test)]
+mod zcan_parity_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use tokio::sync::broadcast;
+
+    fn test_state(proc_root: PathBuf, sess_dir: PathBuf) -> Arc<AppState> {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        storage::init_db(&conn).unwrap();
+        Arc::new(AppState {
+            max_attachment_bytes: 8 * 1024 * 1024,
+            sessions_dirs: vec![sess_dir],
+            agy_config: crate::agy::AgyConfig {
+                proc_root,
+                ..Default::default()
+            },
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: broadcast::channel(16).0,
+            node_name: "test-host".to_string(),
+            max_body: 65536,
+            request_counter: AtomicU64::new(1),
+            db: Arc::new(Mutex::new(conn)),
+            notify_tx: broadcast::channel(16).0,
+            reply_ttl: Duration::from_secs(3600),
+            idempotency_ttl: Duration::from_secs(86400),
+            long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+            fed_state: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn zcan_pi_reply_queue_full_returns_actionable_detail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let pid = std::process::id();
+        let pid_dir = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        std::fs::write(
+            pid_dir.join("stat"),
+            format!("{pid} (pi) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 100 0 0 0 0 0 0 0 0 0 0\n"),
+        )
+        .unwrap();
+
+        let state = test_state(proc_root, tmp.path().join("sessions"));
+        let now = storage::now_epoch_secs();
+        let pi_id = "pi-zcan-full";
+        state.pi_store.write().unwrap().insert(
+            pi_id.into(),
+            crate::pi::PiSessionInfo {
+                session_id: pi_id.into(),
+                name: Some("pi-full".into()),
+                pid,
+                starttime: "100".into(),
+                cwd: "/tmp".into(),
+                registered_at: now,
+                reg: "reg-1".into(),
+            },
+        );
+        {
+            let db = state.db.lock().unwrap();
+            for i in 0..storage::MAX_PI_QUEUE_PER_SESSION {
+                assert!(storage::insert_pi_message(
+                    &db,
+                    &storage::PiPendingMessage {
+                        id: format!("fill-{i}"),
+                        session_id: pi_id.into(),
+                        created_at: now,
+                        from_name: "sender".into(),
+                        bytes: 2,
+                        text: "hi".into(),
+                        envelope: "hi".into(),
+                        delivered_at: None,
+                    },
+                )
+                .unwrap());
+            }
+        }
+
+        let (outcome, err) = push_reply_with_error(
+            &state.local(),
+            "pi",
+            pi_id,
+            "orig-1",
+            "rep-full-1",
+            "replier",
+            Origin::anonymous("replier", "test-host"),
+            "overflow",
+        )
+        .await;
+        assert_eq!(outcome, "push_failed");
+        assert_eq!(
+            err.as_deref(),
+            Some("service_unavailable: pi session message queue is full")
+        );
+
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE pi_pending_messages", [])
+            .unwrap();
+        let (db_outcome, db_err) = push_reply_with_error(
+            &state.local(),
+            "pi",
+            pi_id,
+            "orig-1",
+            "rep-full-2",
+            "replier",
+            Origin::anonymous("replier", "test-host"),
+            "db fail",
+        )
+        .await;
+        assert_eq!(db_outcome, "push_failed");
+        assert_eq!(
+            db_err.as_deref(),
+            Some("internal: failed to queue pi reply")
+        );
+    }
+
+    #[tokio::test]
+    async fn zcan_claude_local_send_and_reply_both_omit_owner_tag() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("claude.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let state = test_state(tmp.path().join("proc"), tmp.path().join("sessions"));
+        let session = Session {
+            session_id: "claude-zcan".into(),
+            name: None,
+            pid: std::process::id(),
+            cwd: "/tmp".into(),
+            status: "live".into(),
+            kind: "interactive".into(),
+            entrypoint: None,
+            version: None,
+            started_at: 100,
+            updated_at: 100,
+            harness: "claude".into(),
+            registered: Some(true),
+        };
+        let target = ResolvedTarget::Claude(session, sock.clone());
+
+        let reader = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(conn).read_line(&mut line).unwrap();
+            line
+        });
+
+        let (_, _, outcome) = deliver_with_in_reply_to_until(
+            &state.local(),
+            &target,
+            "sender",
+            "msg-1",
+            "hello",
+            Origin::anonymous("sender", "test-host"),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, "delivered");
+        let send_line = reader.join().unwrap();
+        let reply_line = inbox::encode_transport_line("sender", "hello").unwrap();
+        assert!(!send_line.contains("owner="));
+        assert!(!reply_line.contains("owner="));
+    }
+
+    #[tokio::test]
+    async fn zcan_svc_reply_queues_without_service_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proc_root = tmp.path().join("proc");
+        let pid = std::process::id();
+        let pid_dir = proc_root.join(pid.to_string());
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        std::fs::write(
+            pid_dir.join("stat"),
+            format!("{pid} (svc) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 100 0 0 0 0 0 0 0 0 0 0\n"),
+        )
+        .unwrap();
+
+        let state = test_state(proc_root, tmp.path().join("sessions"));
+        state.svc_store.write().unwrap().insert(
+            "svc-zcan".into(),
+            crate::svc::SvcSessionInfo {
+                session_id: "svc-zcan".into(),
+                name: "svc-zcan".into(),
+                pid,
+                starttime: "100".into(),
+                cwd: "/tmp".into(),
+                registered_at: 100,
+                token: 1,
+                liveness: None,
+            },
+        );
+
+        let (outcome, err) = push_reply_with_error(
+            &state.local(),
+            "svc",
+            "svc-zcan",
+            "orig-svc-1",
+            "rep-svc-1",
+            "replier",
+            Origin::anonymous("replier", "test-host"),
+            "reply to service",
+        )
+        .await;
+        assert_eq!(outcome, "pushed", "err={err:?}");
+        assert!(err.is_none());
+        let expires_at: Option<i64> = state
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT expires_at FROM svc_pending_messages WHERE id = 'rep-svc-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(expires_at, None);
     }
 }
