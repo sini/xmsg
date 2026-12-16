@@ -394,6 +394,21 @@ longer held. After release, disconnect, or replacement, use the new registration
 address for subsequent reports. The frame grants no delivery or control permissions.
 
 
+### Planned Sessions provider reads
+
+The in-process Sessions service reads the exact execution generation for a
+local node and session. Lookup resolves the current generation. GetExecution
+returns the requested generation when retained, or a stale result when it has
+been superseded. Use a positive generation and omit the turn for execution-level
+reads. Neither provider in this slice can prove an exact turn.
+
+Codex uses the durable root generation and current admitted-root evidence.
+Declared poll uses the daemon-issued address split into node and session ID.
+Each declared registration has generation 1, and a replacement gets a new
+address even when it reuses the native session label. Activity can confirm
+runtime evidence but cannot create a session or change its generation.
+These provider reads have no public listener in this slice.
+
 ---
 
 ## Federated `/fed/v2` wire routes
