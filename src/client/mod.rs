@@ -1,6 +1,7 @@
 //! Bounded, same-process service transport shared by xmsg consumers.
 
 pub mod caller_attribution;
+pub mod exact_execution;
 mod health;
 mod origin;
 pub(crate) mod wire;
