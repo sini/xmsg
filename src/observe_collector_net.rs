@@ -358,6 +358,8 @@ pub struct Source {
 }
 
 pub struct Client {
+    #[cfg(feature = "mc-contracts")]
+    pub(crate) origin: Option<String>,
     pub sources: Vec<Source>,
     pub observe_poll_interval: Duration,
     pub(crate) snapshot_interval: Duration,
@@ -639,6 +641,36 @@ impl EventConnection {
     }
 }
 
+#[cfg(feature = "mc-contracts")]
+impl Source {
+    pub(crate) async fn messaging_channel(
+        &self,
+        addr: std::net::SocketAddr,
+    ) -> Option<tonic::transport::Channel> {
+        if self.relay.is_some() || !self.supported || self.server_name != self.node {
+            return None;
+        }
+        let mut config = (**self.connector.as_ref()?.config()).clone();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = tokio_rustls::TlsConnector::from(Arc::new(config));
+        let name = ServerName::try_from(self.server_name.clone()).ok()?;
+        tonic::transport::Endpoint::from_static("http://messaging.invalid")
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .connect_with_connector(tower::service_fn(move |_| {
+                let tls = tls.clone();
+                let name = name.clone();
+                async move {
+                    let tcp = tokio::net::TcpStream::connect(addr).await?;
+                    tls.connect(name, tcp)
+                        .await
+                        .map(hyper_util::rt::TokioIo::new)
+                }
+            }))
+            .await
+            .ok()
+    }
+}
 impl Client {
     fn projection_now(&self) -> Instant {
         #[cfg(test)]
@@ -745,6 +777,8 @@ impl Client {
             });
         }
         Ok(Self {
+            #[cfg(feature = "mc-contracts")]
+            origin: crate::node::node_name_from_cert(&chain[0]).ok(),
             sources,
             slots: Arc::new(Semaphore::new(8)),
             harness_live_slots: Arc::new(Semaphore::new(4)),

@@ -184,7 +184,7 @@ pub(crate) struct ReadHub {
     pub(super) public_poll:
         tokio::sync::watch::Sender<std::sync::Arc<super::public_projection::Poll>>,
     pub(super) budgets: std::sync::Arc<super::budgets::Budgets>,
-    history_store: Mutex<Option<std::sync::Arc<crate::observe_collector_store::Store>>>,
+    pub(super) history_store: Mutex<Option<std::sync::Arc<crate::observe_collector_store::Store>>>,
     transcript_fetcher: Mutex<Option<std::sync::Arc<dyn TranscriptFetcher>>>,
     harness_client: Mutex<Option<std::sync::Arc<crate::observe_collector_net::Client>>>,
     harness_refresh: Mutex<Option<std::sync::Arc<HarnessRefresh>>>,

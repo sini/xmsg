@@ -141,10 +141,27 @@ class SourceNodeState:
         self.events_hits = 0
 
 
-def start_source_node(pki: dict, state: SourceNodeState) -> tuple[socketserver.ThreadingTCPServer, int]:
+def start_source_node(pki: dict, state: SourceNodeState, *, node="live-j5", endpoint="agent-xss@live-j5", events=None) -> tuple[socketserver.ThreadingTCPServer, int]:
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
+
+        def do_POST(self):
+            if events is None or self.path != "/fed/v2/observe/texts":
+                self.send_error(501)
+                return
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            items = [{
+                "message_id": item["message_id"], "status": "ok",
+                "body": {"created_at": int(time.time()), "text": item["message_id"], "truncated": False},
+                "endpoints": ["bot@" + node, endpoint],
+            } for item in request["items"]]
+            body = json.dumps({"v": 2, "node": node, "items": items}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_GET(self):
             now = int(time.time())
@@ -153,13 +170,13 @@ def start_source_node(pki: dict, state: SourceNodeState) -> tuple[socketserver.T
                 state.snapshot_hits += 1
                 body = json.dumps({
                     "v": 2,
-                    "node": "live-j5",
+                    "node": node,
                     "scope": state.scope,
                     "observed_at": now,
                     "endpoints": [
                         {
-                            "id": "agent-xss@live-j5",
-                            "node": "live-j5",
+                            "id": endpoint,
+                            "node": node,
                             "kind": "instance",
                             "harness": "claude",
                             # A registered session, as a real collector exports it.
@@ -186,13 +203,14 @@ def start_source_node(pki: dict, state: SourceNodeState) -> tuple[socketserver.T
                 }).encode("utf-8")
             elif parsed.path == "/fed/v2/observe/events":
                 state.events_hits += 1
+                rows, position = events(parsed, now) if events else ([], 0)
                 body = json.dumps({
                     "v": 2,
-                    "node": "live-j5",
+                    "node": node,
                     "epoch": "epoch-1",
                     "scope": state.scope,
-                    "events": [],
-                    "next": 0,
+                    "events": rows,
+                    "next": position,
                     "has_more": False,
                     "gaps": [],
                     "available": True,
@@ -307,7 +325,7 @@ def start_oidc_idp(pki: dict, issuer_origin: str, port: int, hits: list) -> sock
     return srv
 
 
-def start_reverse_proxy(pki: dict, proxy_port: int, backend_port: int, mutant: str) -> socketserver.ThreadingTCPServer:
+def start_reverse_proxy(pki: dict, proxy_port: int, backend_port: int, mutant: str, *, upgrades=None) -> socketserver.ThreadingTCPServer:
     """Loopback HTTPS reverse proxy forwarding HTTP + WebSocket upgrades to observe-collector."""
 
     def read_http_head(sock) -> tuple[bytes, bytes]:
@@ -357,6 +375,8 @@ def start_reverse_proxy(pki: dict, proxy_port: int, backend_port: int, mutant: s
                 hdr_lines = [l for l in lines[1:] if l]
                 is_upgrade = any(l.lower().startswith("upgrade:") and "websocket" in l.lower() for l in hdr_lines)
 
+                if is_upgrade and upgrades is not None:
+                    upgrades.append(client)
                 if mutant == "proxy-drop-upgrade" and is_upgrade:
                     hdr_lines = [
                         l for l in hdr_lines

@@ -1949,3 +1949,41 @@ test("temporary executor subscription refusals back off and stop at four retries
     globalThis.window = saved;
   }
 });
+
+test("destination commit and delivery arrive together or both remain absent", () => {
+  const decode = (fields) => decodeServerMessage(JSON.stringify({
+    v: 1, type: "receipt", request_id: "r", receipt_id: "local", outcome: "admitted", at: 1,
+    message: { id: "intent", address: "a@n1", ...fields },
+  }), undefined, true);
+  assert.deepEqual(decode({}).message, { id: "intent", address: "a@n1" });
+  for (const delivery of ["pending", "queued", "failed", "delivered", "unknown", "gap"]) {
+    const { message } = decode({ commit_id: "destination", delivery });
+    assert.equal(message.commit_id, "destination");
+    assert.equal(message.delivery, delivery);
+  }
+  for (const fields of [{ delivery: "queued" }, { commit_id: "destination" },
+    { commit_id: "", delivery: "pending" }, { commit_id: "destination", delivery: "made-up" }]) {
+    assert.throws(() => decode(fields), DecodeError);
+  }
+});
+
+test("a delayed watch cannot overwrite a replacement checkpoint or the older page cursor", () => {
+  const store = new RosterStore();
+  store.capabilities = ["history_watch"];
+  const apply = (re, watch, update = false) => store.applyMessage(decodeServerMessage(JSON.stringify({
+    v: 1, type: "history_page", re, items: [], watch, update, truncated: false,
+    ...(update ? {} : { before: "older" }),
+  })), 100, 1);
+  store.beginHistory(1);
+  assert.equal(apply(1, "a"), true);
+  store.beginHistory(2);
+  assert.equal(apply(2, "b"), true);
+  assert.equal(apply(1, "old", true), false);
+  assert.equal(store.watchToken, "b");
+  assert.equal(apply(2, "c", true), true);
+  assert.equal(store.historyCursor, "older");
+  assert.equal(store.watchToken, "c");
+  store.clearChannel();
+  assert.equal(apply(2, "late", true), false);
+  assert.equal(store.watchToken, undefined);
+});

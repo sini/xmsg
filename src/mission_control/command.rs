@@ -19,6 +19,8 @@ use super::executor_wire::{
     LocalExecutorSubmitter, RemoteActorConfig, RemoteExecutorConfig, TransportPhase,
 };
 use super::send::{self as plane_a, SendOutcome};
+#[cfg(feature = "mc-contracts")]
+mod destination;
 use super::Issuer;
 
 pub(super) struct UnattestedSubmitter;
@@ -441,9 +443,23 @@ impl Commands {
         self.leaf.read().ok().and_then(|router| router.clone())
     }
 
-    /// A submitter that can take a send now: the daemon socket, or an embedded leaf that is up.
+    pub(super) fn contracts(&self) -> bool {
+        #[cfg(feature = "mc-contracts")]
+        {
+            matches!(self.send, Some(plane_a::SendConfig::Contracts(_)))
+        }
+        #[cfg(not(feature = "mc-contracts"))]
+        {
+            false
+        }
+    }
+
     pub(super) fn send_ready(&self) -> bool {
         match &self.send {
+            #[cfg(feature = "mc-contracts")]
+            Some(plane_a::SendConfig::Contracts(nodes)) => {
+                !nodes.is_empty() && self.remote_client.get().is_some()
+            }
             Some(plane_a::SendConfig::HttpSocket(_)) => true,
             Some(plane_a::SendConfig::Leaf(_)) => self.leaf_router().is_some(),
             None => false,
@@ -1373,16 +1389,25 @@ impl Issuer {
                 .choice_view(record, id, node, session_id, generation, turn_id, choice_id)
                 .await;
         }
+        #[cfg(feature = "mc-contracts")]
+        let refresh = self.commands.contracts() && matches!(message, CommandRequest::Lookup { .. });
         let io = self.authority_io().map_err(|_| Refusal::UNAVAILABLE)?;
         let issuer = Arc::clone(self);
-        let record = record.clone();
+        let owned_record = record.clone();
         let carrier = carrier.to_owned();
-        tokio::task::spawn_blocking(move || {
+        let reply = tokio::task::spawn_blocking(move || {
             let _slot = io;
-            issuer.command(&record, &carrier, message)
+            issuer.command(&owned_record, &carrier, message)
         })
         .await
-        .map_err(|_| Refusal::UNAVAILABLE)?
+        .map_err(|_| Refusal::UNAVAILABLE)?;
+        #[cfg(feature = "mc-contracts")]
+        if refresh {
+            let mut reply = reply?;
+            self.refresh_destination(record, &mut reply).await?;
+            return Ok(reply);
+        }
+        reply
     }
 
     /// Reads a pending choice's live form for an entitled record, checked before any executor
@@ -2422,6 +2447,17 @@ impl Issuer {
             let outcome = match (to, issuer.commands.send.as_ref()) {
                 (Err(code), _) => SendOutcome::Refused(code),
                 (Ok(_), None) => SendOutcome::Refused("unattested"),
+                #[cfg(feature = "mc-contracts")]
+                (Ok((_, Some(author))), Some(plane_a::SendConfig::Contracts(_))) => {
+                    issuer
+                        .commands
+                        .destination(&key, author, Some(&send.params.text))
+                        .await
+                }
+                #[cfg(feature = "mc-contracts")]
+                (Ok((_, None)), Some(plane_a::SendConfig::Contracts(_))) => {
+                    SendOutcome::Refused("denied")
+                }
                 (Ok((to, _)), Some(plane_a::SendConfig::HttpSocket(socket))) => {
                     let socket = socket.clone();
                     let (text, key) = (send.params.text.clone(), key.clone());
@@ -2460,6 +2496,10 @@ impl Issuer {
                 None,
                 Some(json!({"id": id, "address": address})),
             ),
+            #[cfg(feature = "mc-contracts")]
+            SendOutcome::Destination(message) => (Phase::Admitted, None, Some(message)),
+            #[cfg(feature = "mc-contracts")]
+            SendOutcome::Gap => (Phase::EffectUnknown, Some("destination_gap"), None),
             SendOutcome::Refused(code) => (Phase::Refused, Some(code), None),
             SendOutcome::EffectUnknown => (Phase::EffectUnknown, None, None),
         };

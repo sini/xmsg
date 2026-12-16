@@ -871,6 +871,14 @@ const SEND_NOT_SENT: Record<string, string> = {
 
 /** Exactly where a send stands: committed is not settled, and only a receipt settles it. */
 function sendText(s: SendState): string {
+  if (s.code === "lookup_refused") return "Receipt lookup refused. Delivery remains unknown.";
+  if (s.commitId && s.stage !== "refused") {
+    const status = s.delivery === "delivered" ? "Sent" : s.delivery === "failed" ? "Delivery failed"
+      : s.delivery === "gap" ? "Delivery record unavailable" : s.delivery === "queued" ? "Queued"
+      : s.delivery === "pending" ? "Delivery pending" : "Delivery unknown";
+    return `${status}. Message ${s.messageId}. Destination commit ${s.commitId}.`;
+  }
+  if (s.delivery === "gap" && s.stage === "unknown") return "Receipt unavailable. Check with the recipient before sending again.";
   switch (s.stage) {
     case "preparing": return "Sending: preparing; nothing is committed yet.";
     case "committing": return "Sending: committed, waiting for the receipt. Not settled.";
