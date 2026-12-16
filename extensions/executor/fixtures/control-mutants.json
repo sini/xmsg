@@ -49,17 +49,17 @@
   },
   {
     "id": "stale-generation",
-    "file": "extensions/executor/src/journal.rs",
-    "needle": "if *generation != current.0 {",
-    "replacement": "if false && *generation != current.0 {",
+    "file": "src/client/exact_execution.rs",
+    "needle": "if generation != current_generation {",
+    "replacement": "if false && generation != current_generation {",
     "test": "stale_generation_has_no_admission_effect",
     "assertion": "unauthorized admission effect reached journal"
   },
   {
     "id": "stale-turn",
-    "file": "extensions/executor/src/journal.rs",
-    "needle": "if current.1.as_ref() != Some(turn_id) {",
-    "replacement": "if false && current.1.as_ref() != Some(turn_id) {",
+    "file": "src/client/exact_execution.rs",
+    "needle": "if turn.is_some() && turn != current_turn {",
+    "replacement": "if false && turn.is_some() && turn != current_turn {",
     "test": "stale_turn_has_no_admission_effect",
     "assertion": "unauthorized admission effect reached journal"
   },
