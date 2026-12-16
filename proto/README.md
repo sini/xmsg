@@ -86,7 +86,10 @@ approval unchanged. No browser connection ID, role or provider name is an actor.
    cannot establish failure. Reconnect and look up the same key. Never automatically
    reissue an uncertain effect. UNKNOWN may settle on matching provider evidence.
    ADMITTED records acceptance only. CONFIRMED requires positive evidence of the
-   requested effect. REFUSED establishes that the provider declined without acting.
+   requested effect. Interrupt can remain UNKNOWN indefinitely without evidence
+   that the targeted turn is quiescent. A cancelled response alone cannot prove
+   this. Stop requires an observed end of the exact execution for confirmation.
+   A successor stopping never settles the earlier interrupt. REFUSED establishes that the provider declined without acting.
    Missing and unspecified outcomes are never successful.
 
 The loopback control fixture uses synthetic time, identity and provider evidence.
