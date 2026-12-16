@@ -381,8 +381,10 @@ Send `working` when a turn starts and `idle` when it ends, for example:
 Send the frame on the connection that registered the session and echo the address
 verbatim from that registration's response. The daemon supplies the timestamps
 and revision. An explicit `idle` reports a current lifecycle state. A registration
-with no report has unknown activity, and the collector treats evidence retained
-from an incomplete snapshot as stale. Neither case implies idle.
+with no report has unknown activity. Working evidence ages to unknown after
+30 minutes without a report, even if the socket stays connected. A plugin can
+report working again during a long turn to refresh it. The collector treats
+evidence retained from an incomplete snapshot as stale. Neither case implies idle.
 
 An older daemon returns `bad_request` for the unknown action and keeps the
 connection open. If the action is unknown, omit activity reports for that

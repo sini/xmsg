@@ -197,6 +197,33 @@ pub fn runtime_for_db(db: &Arc<Mutex<Connection>>) -> Option<ActivityRuntime> {
         .and_then(|map| map.get(&(Arc::as_ptr(db) as usize)).cloned())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PollActivity {
+    descriptor: ActivityDescriptor,
+    reported_ms: u64,
+}
+
+fn poll_clock(at: std::time::Instant) -> u64 {
+    static ORIGIN: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+    at.saturating_duration_since(*ORIGIN).as_millis() as u64
+}
+
+fn save_poll_activity(
+    conn: &Connection,
+    address: &str,
+    report: &PollActivity,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE plugin_sessions SET activity = ?1 WHERE address = ?2",
+        params![
+            serde_json::to_string(report)
+                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?,
+            address
+        ],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn record_poll_activity(
     conn: &mut Connection,
     connection: &str,
@@ -217,35 +244,57 @@ pub(crate) fn record_poll_activity(
         return Ok(false);
     };
     let (epoch, _) = store::ensure_meta(&tx)?;
+    let reported_ms = poll_clock(std::time::Instant::now());
     let previous = previous
-        .and_then(|value| serde_json::from_str::<ActivityDescriptor>(&value).ok())
-        .filter(|value| value.state_epoch == epoch && value.state == state);
+        .and_then(|value| serde_json::from_str::<PollActivity>(&value).ok())
+        .filter(|value| value.descriptor.state_epoch == epoch && value.descriptor.state == state);
     if previous.as_ref().is_some_and(|value| {
-        now.saturating_sub(value.fresh_at) < model::ACTIVITY_FRESH_PERSIST_INTERVAL_SECS
+        reported_ms.saturating_sub(value.reported_ms)
+            < (model::ACTIVITY_FRESH_PERSIST_INTERVAL_SECS as u64) * 1000
     }) {
         return Ok(true);
     }
-    let descriptor = ActivityDescriptor {
-        state,
-        block: None,
-        reason: None,
-        state_epoch: epoch,
-        incarnation: 1,
-        revision: store::next_revision(&tx)?,
-        changed_at: previous.map_or(now, |value| value.changed_at),
-        fresh_at: now,
+    let report = PollActivity {
+        descriptor: ActivityDescriptor {
+            state,
+            block: None,
+            reason: None,
+            state_epoch: epoch,
+            incarnation: 1,
+            revision: store::next_revision(&tx)?,
+            changed_at: previous.map_or(now, |value| value.descriptor.changed_at),
+            fresh_at: now,
+        },
+        reported_ms,
     };
-    tx.execute(
-        "UPDATE plugin_sessions SET activity = ?1 WHERE address = ?2",
-        params![
-            serde_json::to_string(&descriptor)
-                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?,
-            address
-        ],
-    )?;
+    save_poll_activity(&tx, address, &report)?;
     tx.commit()?;
     crate::observe::inventory_changed(conn);
     Ok(true)
+}
+
+pub(crate) fn project_poll_activity(
+    conn: &mut Connection,
+    address: &str,
+    raw: Option<&str>,
+    at: std::time::Instant,
+) -> rusqlite::Result<Option<ActivityDescriptor>> {
+    let Some(mut report) = raw.and_then(|value| serde_json::from_str::<PollActivity>(value).ok())
+    else {
+        return Ok(None);
+    };
+    let elapsed =
+        std::time::Duration::from_millis(poll_clock(at).saturating_sub(report.reported_ms));
+    if report.descriptor.state.evidence_expired(elapsed) {
+        let tx = conn.transaction()?;
+        report.descriptor.state = ActivityState::Unknown;
+        report.descriptor.reason = Some(ActivityReason::Aged);
+        report.descriptor.changed_at = crate::storage::now_epoch_secs();
+        report.descriptor.revision = store::next_revision(&tx)?;
+        save_poll_activity(&tx, address, &report)?;
+        tx.commit()?;
+    }
+    Ok(Some(report.descriptor))
 }
 
 pub fn runtime_snapshot_state(

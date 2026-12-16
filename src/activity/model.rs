@@ -31,6 +31,15 @@ pub enum ActivityState {
 }
 
 impl ActivityState {
+    pub(super) fn evidence_expired(self, elapsed: std::time::Duration) -> bool {
+        let limit = match self {
+            Self::Working => ACTIVITY_STALE_WORKING_SECS,
+            Self::Blocked => ACTIVITY_STALE_BLOCKED_SECS,
+            Self::Idle | Self::Unknown => return false,
+        };
+        elapsed >= std::time::Duration::from_secs(limit)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",

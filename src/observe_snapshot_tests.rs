@@ -1045,6 +1045,35 @@ async fn declared_poll_activity_follows_the_live_registration() {
     assert_eq!(active["state"], "working", "{active}");
     assert!(active["fresh_at"].as_i64().is_some_and(|at| at > 0));
 
+    let after_cutoff = std::time::Instant::now()
+        + Duration::from_secs(crate::activity::model::ACTIVITY_STALE_WORKING_SECS);
+    let (records, _) = crate::observe_snapshot::scan_at(fed, after_cutoff);
+    let silent = records
+        .iter()
+        .find(|record| format!("{}@{}", record.id, fed.node_name) == address)
+        .expect("silent registration remains addressable")
+        .activity
+        .as_ref()
+        .expect("aged activity reports unknown");
+    assert_eq!(silent.state, crate::activity::ActivityState::Unknown);
+    assert_eq!(silent.reason, Some(crate::activity::ActivityReason::Aged));
+    assert!(silent.revision > active["revision"].as_u64().unwrap());
+
+    let (_, snapshot) = fixture.snapshot("?v=2").await;
+    let aged = endpoint(snapshot, address)["activity"].clone();
+    assert_eq!(aged["state"], "unknown");
+    assert_eq!(aged["reason"], "aged");
+    assert_eq!(aged["fresh_at"], active["fresh_at"]);
+
+    assert_eq!(
+        frame(&mut socket, report(address, "working")).await["status"],
+        "ok"
+    );
+    let (_, snapshot) = fixture.snapshot("?v=2").await;
+    let recovered = endpoint(snapshot, address)["activity"].clone();
+    assert_eq!(recovered["state"], "working");
+    assert!(recovered["revision"].as_u64().unwrap() > aged["revision"].as_u64().unwrap());
+
     let idle = frame(&mut socket, report(address, "idle")).await;
     assert_eq!(idle["status"], "ok", "{idle}");
     let (_, snapshot) = fixture.snapshot("?v=2").await;
@@ -1052,7 +1081,7 @@ async fn declared_poll_activity_follows_the_live_registration() {
     assert_eq!(idle["state"], "idle", "{idle}");
     assert_eq!(idle["incarnation"], active["incarnation"]);
     assert_eq!(idle["state_epoch"], active["state_epoch"]);
-    assert!(idle["revision"].as_u64().unwrap() > active["revision"].as_u64().unwrap());
+    assert!(idle["revision"].as_u64().unwrap() > recovered["revision"].as_u64().unwrap());
 
     assert_eq!(
         frame(
