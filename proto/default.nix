@@ -39,7 +39,8 @@ let
       '';
 in
 {
-  inherit generated;
+  inherit generated python;
+  inherit (pkgs) protobuf;
   check =
     pkgs.runCommand "history-conformance"
       {
