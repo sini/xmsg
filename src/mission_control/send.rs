@@ -23,6 +23,8 @@ pub enum SendConfig {
     Leaf(LeafSendConfig),
     /// The same-UID daemon's `http.sock`.
     HttpSocket(PathBuf),
+    #[cfg(feature = "mc-contracts")]
+    Contracts(std::collections::BTreeMap<String, std::net::SocketAddr>),
 }
 
 /// The embedded leaf's federation identity and storage.
@@ -245,7 +247,14 @@ pub(super) fn executor_binding(
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SendOutcome {
-    Admitted { id: String, address: String },
+    Admitted {
+        id: String,
+        address: String,
+    },
+    #[cfg(feature = "mc-contracts")]
+    Destination(serde_json::Value),
+    #[cfg(feature = "mc-contracts")]
+    Gap,
     Refused(&'static str),
     EffectUnknown,
 }

@@ -1514,6 +1514,32 @@ an unsettled durable request. Keep the original request ID and look it up
 after reconnect, without resubmitting the send. The terminal
 `code: "outcome_unknown"` means the collector cannot establish the effect.
 
+## Contract negotiation on the browser socket
+
+<Status id="mission-control.contract-backend" />
+
+The optional `history_watch` capability enables owner fleet reads across one
+to eight visible sources. A latest `history_page` contains up to 64 entries,
+a backward `before` token when available and a `watch` checkpoint. Apply the
+page before saving its checkpoint. Further pages with `update: true` and the
+same `re` advance the live view. Supply the last applied checkpoint as
+`resume` on a fresh fleet history request. Never combine it with `before`.
+A stale cursor requires a new latest window. Existing scope and session
+checks apply at release. Other clients keep their established read path.
+
+With `destination_receipts`, a committed receipt's `message` includes the
+destination's `commit_id` separately from `id`, alongside `delivery` (pending,
+queued, delivered, failed, unknown or gap). A lookup without acceptance
+evidence yields `effect_unknown` with `destination_gap`. A revoked target
+grant yields refusal even when no record exists. An authorized caller sees
+the same gap for another holder's record and for an absent record. The
+browser never supplies the attested user or workload.
+
+The receiver can set `owner_attested_send.accept.workload` to the exact
+service name of a different trusted leaf application. The default is
+`mission-control`. The configured peer identity, workload grant, verified
+issuer and subject, and exact endpoint generation must all match.
+
 ## Planned direct owner-attested send
 
 The embedded Mission Control leaf can use `POST /fed/v2/messages/owner-attestation` on a

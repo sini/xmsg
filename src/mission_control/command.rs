@@ -19,6 +19,8 @@ use super::executor_wire::{
     LocalExecutorSubmitter, RemoteActorConfig, RemoteExecutorConfig, TransportPhase,
 };
 use super::send::{self as plane_a, SendOutcome};
+#[cfg(feature = "mc-contracts")]
+mod destination;
 use super::Issuer;
 
 pub(super) struct UnattestedSubmitter;
@@ -441,9 +443,23 @@ impl Commands {
         self.leaf.read().ok().and_then(|router| router.clone())
     }
 
-    /// A submitter that can take a send now: the daemon socket, or an embedded leaf that is up.
+    pub(super) fn contracts(&self) -> bool {
+        #[cfg(feature = "mc-contracts")]
+        {
+            matches!(self.send, Some(plane_a::SendConfig::Contracts(_)))
+        }
+        #[cfg(not(feature = "mc-contracts"))]
+        {
+            false
+        }
+    }
+
     pub(super) fn send_ready(&self) -> bool {
         match &self.send {
+            #[cfg(feature = "mc-contracts")]
+            Some(plane_a::SendConfig::Contracts(nodes)) => {
+                !nodes.is_empty() && self.remote_client.get().is_some()
+            }
             Some(plane_a::SendConfig::HttpSocket(_)) => true,
             Some(plane_a::SendConfig::Leaf(_)) => self.leaf_router().is_some(),
             None => false,
@@ -1380,6 +1396,12 @@ impl Issuer {
             return tokio::task::spawn_blocking(move || issuer.command(&record, &carrier, message))
                 .await
                 .map_err(|_| Refusal::UNAVAILABLE)?;
+        }
+        #[cfg(feature = "mc-contracts")]
+        if self.commands.contracts() && matches!(message, CommandRequest::Lookup { .. }) {
+            let mut reply = self.command(record, carrier, message)?;
+            self.refresh_destination(record, &mut reply).await?;
+            return Ok(reply);
         }
         self.command(record, carrier, message)
     }
@@ -2421,6 +2443,17 @@ impl Issuer {
             let outcome = match (to, issuer.commands.send.as_ref()) {
                 (Err(code), _) => SendOutcome::Refused(code),
                 (Ok(_), None) => SendOutcome::Refused("unattested"),
+                #[cfg(feature = "mc-contracts")]
+                (Ok((_, Some(author))), Some(plane_a::SendConfig::Contracts(_))) => {
+                    issuer
+                        .commands
+                        .destination(&key, author, Some(&send.params.text))
+                        .await
+                }
+                #[cfg(feature = "mc-contracts")]
+                (Ok((_, None)), Some(plane_a::SendConfig::Contracts(_))) => {
+                    SendOutcome::Refused("denied")
+                }
                 (Ok((to, _)), Some(plane_a::SendConfig::HttpSocket(socket))) => {
                     let socket = socket.clone();
                     let (text, key) = (send.params.text.clone(), key.clone());
@@ -2459,6 +2492,10 @@ impl Issuer {
                 None,
                 Some(json!({"id": id, "address": address})),
             ),
+            #[cfg(feature = "mc-contracts")]
+            SendOutcome::Destination(message) => (Phase::Admitted, None, Some(message)),
+            #[cfg(feature = "mc-contracts")]
+            SendOutcome::Gap => (Phase::EffectUnknown, Some("destination_gap"), None),
             SendOutcome::Refused(code) => (Phase::Refused, Some(code), None),
             SendOutcome::EffectUnknown => (Phase::EffectUnknown, None, None),
         };

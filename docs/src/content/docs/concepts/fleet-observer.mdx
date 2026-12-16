@@ -10,6 +10,21 @@ collector and browser view (<Status id="fleet-observer.collector" />) collect on
 stored metadata into a separate bounded cache; a node can carry the export
 without running a collector.
 
+## Next read and send behavior
+
+<Status id="mission-control.contract-backend" />
+
+The [opt-in backend](/operations/fleet-observer/#next-contract-backend)
+keeps the browser WebSocket. Signed-in owners can read a fenced latest window,
+page backward and continue from the last applied checkpoint after a disconnect.
+A scope change or retention gap invalidates that checkpoint. Reload latest
+to establish a new window. A fresh roster alone cannot prove history continuity.
+
+A destination commit records custody. Delivery may still be queued, pending,
+failed or unknown. A missing receipt cannot establish whether delivery happened.
+Next looks up the original intent when it reconnects and never resends it
+automatically. Sending a new intent is a separate decision.
+
 ## Resuming a collector read
 
 <Status id="fleet-observer.grpc-reads" />

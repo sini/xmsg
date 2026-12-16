@@ -108,6 +108,8 @@ export interface SendState {
   alias?: string;
   code?: string;
   messageId?: string;
+  commitId?: string;
+  delivery?: string;
   /** Set once the composer has handled a confirmed send's draft. */
   cleared?: boolean;
 }
@@ -194,6 +196,7 @@ export class Client {
     refreshNeeded?: boolean;
     retryHistory?: { before?: string; jump: boolean };
   } | null = null;
+  private resumeAfterOlder = false;
   private pendingHistoryRecovery: { before?: string; jump: boolean } | null = null;
   /** Set when the client stopped: "auth" needs a new sign-in, "incompatible" a newer client. */
   stopped: "auth" | "incompatible" | null = null;
@@ -769,7 +772,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution", "read_continuity", "session_history_v1", "reply_transport_ids"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -821,11 +824,22 @@ export class Client {
         } else if (!this.admitted) {
           return;
         }
+        if (msg.type === "error" && msg.re !== undefined && this.has("history_watch") &&
+            (msg.re === this.store.watchRequest || msg.code === "stale_cursor")) {
+          this.store.watchToken = undefined;
+          this.store.watchRequest = undefined;
+          this.store.channelNewerGap = true;
+          this.historyError = msg.code;
+        }
         if (this.settleSessionHistory(msg)) return;
         if (msg.type === "error") {
           const historyFailure = this.store.failHistory(msg.re);
           if (historyFailure) {
             this.pendingHistoryRecovery = null;
+            if (this.resumeAfterOlder) {
+              this.resumeAfterOlder = false;
+              this.requestHistory();
+            }
             if (historyFailure === "page") this.historyError = msg.code;
             this.emit("data");
             return;
@@ -877,6 +891,10 @@ export class Client {
         }
         this.bind(msg);
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
+        if (this.resumeAfterOlder && msg.type === "history_page" && changed && !this.store.historyLoading) {
+          this.resumeAfterOlder = false;
+          this.requestHistory();
+        }
         if (changed) {
           this.syncExecutors();
           for (const key of this.choiceLookupOnReconnect) this.checkChoice(key);
@@ -1546,7 +1564,7 @@ export class Client {
 
   private reconcileSends(): void {
     for (const state of this.outgoing.values()) {
-      if (state.stage === "committing" && this.sendTargetCurrent(state)) {
+      if ((state.stage === "committing" || (state.stage === "unknown" && this.has("destination_receipts") && state.delivery !== "failed")) && this.sendTargetCurrent(state)) {
         this.lookUpSend(state.requestId);
         this.pollSend(state.requestId);
       }
@@ -1582,11 +1600,22 @@ export class Client {
           !(state.stage === "preparing" && msg.outcome === "refused")) return true;
       const [, endpoint] = JSON.parse(state.conversation) as [string, string, number];
       if (msg.outcome === "admitted" && msg.message?.id && msg.message.address === endpoint) {
-        this.setSend({ ...state, stage: "sent", messageId: msg.message.id });
+        const { commit_id, delivery } = msg.message;
+        if (this.has("destination_receipts") !== Boolean(commit_id) || (state.commitId && state.commitId !== commit_id)) {
+          this.setSend({ ...state, stage: "unknown" });
+        } else {
+          const stage = !delivery || delivery === "delivered" ? "sent"
+            : delivery === "pending" || delivery === "queued" ? "committing" : "unknown";
+          this.setSend({ ...state, stage, messageId: msg.message.id, commitId: commit_id, delivery, code: undefined });
+        }
       } else if (msg.outcome === "refused") {
-        this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });
-      } else if (msg.code === "outcome_unknown") {
-        this.setSend({ ...state, stage: "unknown" });
+        if (msg.lookup && this.has("destination_receipts")) {
+          this.setSend({ ...state, stage: "unknown", code: "lookup_refused", delivery: "unknown" });
+        } else {
+          this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });
+        }
+      } else if (msg.code === "outcome_unknown" || msg.code === "destination_gap") {
+        this.setSend({ ...state, stage: "unknown", delivery: msg.code === "destination_gap" ? "gap" : "unknown" });
       }
     } else if (state.stage === "preparing") {
       this.setSend({ ...state, stage: "refused", code: msg.code });
@@ -1847,6 +1876,7 @@ export class Client {
   }
 
   private reissueInterruptedOlderReads(canReuseScope: boolean): void {
+    this.resumeAfterOlder = false;
     const pendingHistory = this.pendingHistoryRecovery;
     this.pendingHistoryRecovery = null;
     if (!this.viewer && !this.store.historyLoading) {
@@ -1854,11 +1884,12 @@ export class Client {
         if (pendingHistory.jump) {
           this.requestHistory(undefined, true);
         } else if (pendingHistory.before && pendingHistory.before === this.store.historyCursor) {
+          this.resumeAfterOlder = this.has("history_watch");
           this.requestHistory(pendingHistory.before, false);
-        } else if (!this.store.historyLoaded) {
+        } else if (!this.store.historyLoaded || this.has("history_watch")) {
           this.requestHistory();
         }
-      } else if (!this.store.historyLoaded) {
+      } else if (!this.store.historyLoaded || this.has("history_watch")) {
         this.requestHistory();
       }
     }
@@ -1884,8 +1915,9 @@ export class Client {
     if (this.viewer || !this.store.wsOpen || this.store.historyLoading || window.location.hash.startsWith("#/node/")) return;
     const id = this.nextId++;
     this.historyError = undefined;
-    this.store.beginHistory(id, before, jump);
-    this.send({ v: 1, type: "history", id, scope: { kind: "fleet" }, limit: 200, ...(before ? { before } : {}) });
+    const resume = !before && !jump && this.has("history_watch") && this.store.historyLoaded ? this.store.watchToken : undefined;
+    this.store.beginHistory(id, before, jump, !!resume);
+    this.send({ v: 1, type: "history", id, scope: { kind: "fleet" }, limit: 200, ...(before ? { before } : {}), ...(resume ? { resume } : {}) });
     this.emit("data");
   }
 }

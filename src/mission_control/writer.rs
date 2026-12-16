@@ -39,6 +39,9 @@ pub(super) struct SessionWriter {
     pub lease_at: i64,
     pub limits: super::limits::ReadLimits,
     pub commands: Option<CommandReader>,
+    pub destination_receipts: bool,
+    #[cfg(feature = "mc-contracts")]
+    pub reads: Option<super::grpc_read::edge::Edge>,
     #[cfg(test)]
     gate: Option<std::sync::Arc<ProjectionGate>>,
 }
@@ -68,6 +71,9 @@ impl SessionWriter {
             lease_at: lease_at.saturating_mul(1000),
             limits: issuer.config.session_limits.clone(),
             commands: None,
+            destination_receipts: false,
+            #[cfg(feature = "mc-contracts")]
+            reads: None,
             #[cfg(test)]
             gate: issuer.authority.projection_gate(),
         })
@@ -100,9 +106,19 @@ impl SessionWriter {
         write: impl FnOnce() -> T,
     ) -> io::Result<T> {
         self.live
-            .authorize_payload(
+            .authorize_payload_by_state(
                 nodes,
-                || source.is_none_or(|(hub, sequence)| hub.current(sequence)),
+                |_state| {
+                    #[cfg(feature = "mc-contracts")]
+                    if self
+                        .reads
+                        .as_ref()
+                        .is_some_and(|edge| !edge.current(_state))
+                    {
+                        return false;
+                    }
+                    source.is_none_or(|(hub, sequence)| hub.current(sequence))
+                },
                 write,
             )
             .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "session write fenced"))

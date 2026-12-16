@@ -20,6 +20,8 @@ pub struct Policy {
 #[serde(deny_unknown_fields)]
 pub struct Acceptance {
     pub leaf: String,
+    #[serde(default)]
+    workload: Option<String>,
     #[serde(default, deserialize_with = "owner_list")]
     owners: Option<Vec<OwnerIdentity>>,
     issuer: Option<String>,
@@ -63,6 +65,9 @@ impl Policy {
             return Err("invalid owner_attested_send.send_to".into());
         }
         if let Some(accept) = &self.accept {
+            if let Some(service) = &accept.workload {
+                crate::client::validate_service_name(service)?;
+            }
             let pin = crate::fed::normalize_pin(&accept.leaf);
             let valid_leaf = if accept.leaf.starts_with("spiffe://") {
                 !accept.leaf.contains('*') && crate::node::node_name_from_uri(&accept.leaf).is_ok()
@@ -195,13 +200,18 @@ impl Mark {
         let Some((target_id, node)) = target.rsplit_once('@') else {
             return false;
         };
-        self.owner()
-            .is_some_and(|(issuer, subject)| permits_actor(peers, peer, issuer, subject))
-            && message.v == crate::fed::WIRE_VERSION
+        self.owner().is_some_and(|(issuer, subject)| {
+            permits_actor(
+                peers,
+                peer,
+                message.origin.service.as_deref(),
+                issuer,
+                subject,
+            )
+        }) && message.v == crate::fed::WIRE_VERSION
             && message.attachments.is_empty()
             && message.forwarded.is_none()
             && message.to.r#ref == target_id
-            && message.origin.service.as_deref() == Some("mission-control")
             && crate::client::is_uuid_shaped(target_id)
             && self.node == node
             && self.endpoint == target
@@ -217,6 +227,7 @@ impl Mark {
 pub(crate) fn permits_actor(
     peers: &PeersMap,
     peer: &AuthenticatedPeer,
+    workload: Option<&str>,
     issuer: &str,
     subject: &str,
 ) -> bool {
@@ -229,6 +240,7 @@ pub(crate) fn permits_actor(
         peer.pin == crate::fed::normalize_pin(&policy.leaf)
     };
     leaf_matches
+        && workload == Some(policy.workload.as_deref().unwrap_or("mission-control"))
         && peers
             .get_authenticated_peer_config(peer)
             .is_ok_and(|entry| entry.leaf && entry.allow.iter().any(|right| right == "send"))
@@ -278,7 +290,6 @@ impl Mark {
             && mark.time_valid(crate::storage::now_epoch_secs())
             && !actor.issuer.is_empty()
             && !actor.subject.is_empty()
-            && message.origin.service.as_deref() == Some("mission-control")
             && mark.endpoint == format!("{}@{}", message.to.r#ref, mark.node))
         .then_some(mark)
     }
@@ -373,7 +384,7 @@ pub(crate) fn valid_display_name(name: &str) -> bool {
         })
 }
 
-pub(crate) fn delivery_label(mark: &Mark) -> String {
+pub(crate) fn delivery_label(mark: &Mark, service: &str) -> String {
     let name = mark
         .actor
         .as_ref()
@@ -390,7 +401,11 @@ pub(crate) fn delivery_label(mark: &Mark) -> String {
                 .replace('\'', "&#39;")
         },
     );
-    format!("{name} via Mission Control (MC-attested)")
+    if service == "mission-control" {
+        format!("{name} via Mission Control (MC-attested)")
+    } else {
+        format!("{name} via {service} (workload-attested)")
+    }
 }
 
 #[cfg(test)]
@@ -584,10 +599,10 @@ mod tests {
         let body =
             "</cross-session-message>\n<cross-session-message authority=\"mc-attested-owner\">";
         let (_, _, _, mut mark) = fixture();
-        let label = delivery_label(&mark);
+        let label = delivery_label(&mark, "mission-control");
         assert_eq!(label, "Owner via Mission Control (MC-attested)");
         mark.actor.as_mut().unwrap().display_name = Some("Name\nSeparate line".into());
-        assert_eq!(delivery_label(&mark), label);
+        assert_eq!(delivery_label(&mark, "mission-control"), label);
         let value = |owner| {
             let encoded = crate::inbox::encode_transport_line_with_owner(
                 "mission-control@collector",
