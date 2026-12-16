@@ -220,10 +220,10 @@ pub fn load_all(conn: &Connection) -> rusqlite::Result<(String, u64, Vec<StoredA
     Ok((epoch, rev, rows))
 }
 
-pub(super) fn next_revision(conn: &Connection) -> rusqlite::Result<u64> {
+pub(super) fn advance_revision(conn: &Connection, count: i64) -> rusqlite::Result<u64> {
     conn.query_row(
-        "UPDATE session_activity_meta SET revision = revision + 1 WHERE singleton = 1 RETURNING revision",
-        [],
+        "UPDATE session_activity_meta SET revision = revision + ?1 WHERE singleton = 1 RETURNING revision",
+        [count],
         |row| row.get::<_, i64>(0).map(|revision| revision as u64),
     )
 }
@@ -251,7 +251,7 @@ pub fn commit_row(
     }
 
     let next_rev = if bump_revision {
-        next_revision(&tx)?
+        advance_revision(&tx, 1)?
     } else {
         cur_rev
     };

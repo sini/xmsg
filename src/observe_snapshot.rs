@@ -127,41 +127,33 @@ pub(crate) fn scan_at(
         });
     // Drop the `state.db` guard before `runtime_snapshot_state` re-locks it for activity reads.
     let plugin_rows = match state.db.try_lock() {
-        Ok(mut db) => {
+        Ok(db) => {
+            let epoch = match crate::activity::poll_snapshot_epoch(&state.db) {
+                Ok(epoch) => epoch,
+                Err(()) => {
+                    partial = true;
+                    None
+                }
+            };
             let result = (|| -> rusqlite::Result<Vec<PluginSessionRow>> {
-                let rows = {
-                    let mut statement = db.prepare(
-                        "SELECT substr(address,1,513),substr(harness,1,33),registered_at,substr(session,1,257),
-                                CASE WHEN json_extract(activity,'$.descriptor.state_epoch') =
-                                  (SELECT state_epoch FROM session_activity_meta WHERE singleton = 1)
-                                  THEN activity END
-                         FROM plugin_sessions ORDER BY registered_at DESC LIMIT 201",
-                    )?;
-                    let rows = statement.query_map([], |row| {
-                        Ok((
-                            PluginSessionRow {
-                                id: row.get(0)?,
-                                source: row.get(1)?,
-                                source_at: row.get(2)?,
-                                stored: row.get(3)?,
-                                activity: None,
+                let mut statement = db.prepare(
+                    "SELECT substr(address,1,513),substr(harness,1,33),registered_at,substr(session,1,257),activity FROM plugin_sessions ORDER BY registered_at DESC LIMIT 201",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    let report: Option<String> = row.get(4)?;
+                    Ok(PluginSessionRow {
+                        id: row.get(0)?,
+                        source: row.get(1)?,
+                        source_at: row.get(2)?,
+                        stored: row.get(3)?,
+                        activity: report.as_deref().zip(epoch.as_deref()).and_then(
+                            |(report, epoch)| {
+                                crate::activity::project_poll_activity(report, epoch, now)
                             },
-                            row.get::<_, Option<String>>(4)?,
-                        ))
-                    })?;
-                    rows.collect::<rusqlite::Result<Vec<_>>>()?
-                };
-                rows.into_iter()
-                    .map(|(mut row, report)| {
-                        row.activity = crate::activity::project_poll_activity(
-                            &mut db,
-                            &row.id,
-                            report.as_deref(),
-                            now,
-                        )?;
-                        Ok(row)
+                        ),
                     })
-                    .collect()
+                })?;
+                rows.collect()
             })();
             match result {
                 Ok(rows) => {
