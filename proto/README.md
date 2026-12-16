@@ -92,3 +92,24 @@ approval unchanged. No browser connection ID, role or provider name is an actor.
 The loopback control fixture uses synthetic time, identity and provider evidence.
 It tests the wire boundary and state transitions only. No production command,
 admission, storage or WebSocket behavior changes.
+
+## Rust interoperability fixture
+
+Run `proto/rust-node/check.sh` from the repository root with Nix, Cargo and
+a C toolchain. The standalone locked crate builds a tonic node against the
+local xmsg library. Nix supplies protoc and the generated Python environment.
+Cargo may fetch locked crates on first use. Set `CARGO_NET_OFFLINE=true` to
+require a populated cache. This heavier cross-language test runs separately
+from the fast generation check.
+
+The driver creates disposable storage, kills the Rust process after the first
+commit and restarts it with the same collector and a newer simulated clock.
+The unchanged Python reader sees retained rows and late arrivals. An older
+checkpoint crosses a real retention deletion, while a caught-up reader can
+still continue. Rotating the source epoch invalidates the earlier token.
+
+Only loopback and one synthetic public selection are served. The adapter reads
+the actual collector Store view and uses a separate SQLite token map. Its gap
+check assumes the fixture's contiguous unfiltered sequence. It does not model
+filtered production views, admission, concurrent writes or token reclamation.
+The Rust service is a test binary and adds no listener to the daemon.
