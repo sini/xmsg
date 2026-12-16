@@ -64,3 +64,31 @@ missing session are separate failures. UNKNOWN means a known execution lacks
 current evidence. Missing or unspecified results never authorize an effect.
 An inbox without runtime evidence cannot claim RUNNING. The definitions are a
 provider contract. This repository's history fixture does not serve session reads.
+
+## Session controls
+
+[Controls](xmsg/sessions/v1/control.proto) uses the same ExecutionRef as Sessions.
+The session manager owns targeting, permission, expiry, effect and reconciliation.
+Mission Control displays the owner's prepared command and sends the reviewed
+approval unchanged. No browser connection ID, role or provider name is an actor.
+
+1. Prepare has no runtime effect. Require a nonempty operation ID and an exact
+   execution. Stop omits the turn. Interrupt requires the current nonempty turn.
+   Key the record by authenticated actor and operation ID across reconnects.
+   Compare the action, node, session, generation and turn presence/value as domain
+   fields. Identical prepare returns the existing state. Changed intent conflicts.
+2. Commit requires the exact issued approval. Before first handoff, recheck
+   permission, expiry (now must precede expiry), generation and turn at the
+   resource owner. A stale or expired approval causes zero effects. Freeze the
+   target at handoff and persist the reservation before calling the provider.
+   A duplicate commit returns existing state, even after target replacement.
+3. Lookup requires current read authority. A missing response or missing record
+   cannot establish failure. Reconnect and look up the same key. Never automatically
+   reissue an uncertain effect. UNKNOWN may settle on matching provider evidence.
+   ADMITTED records acceptance only. CONFIRMED requires positive evidence of the
+   requested effect. REFUSED establishes that the provider declined without acting.
+   Missing and unspecified outcomes are never successful.
+
+The loopback control fixture uses synthetic time, identity and provider evidence.
+It tests the wire boundary and state transitions only. No production command,
+admission, storage or WebSocket behavior changes.
