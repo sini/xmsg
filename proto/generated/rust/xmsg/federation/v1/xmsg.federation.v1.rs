@@ -14,6 +14,10 @@ pub struct Routing {
     pub method: i32,
     #[prost(int64, tag = "6")]
     pub expires_unix_ms: i64,
+    #[prost(uint64, tag = "7")]
+    pub source_generation: u64,
+    #[prost(uint64, tag = "8")]
+    pub destination_generation: u64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Protected {
@@ -40,6 +44,21 @@ pub struct MailResult {
     pub route: ::core::option::Option<Routing>,
     #[prost(message, optional, tag = "2")]
     pub receipt: ::core::option::Option<Protected>,
+}
+/// COSE Sign1 over the public endpoint record using the enrolled federation
+/// identity. External AAD binds the audience, retirement floor and challenge.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct KeyPublication {
+    #[prost(string, tag = "1")]
+    pub origin: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub destination: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub revoked_through: u64,
+    #[prost(bytes = "vec", tag = "4")]
+    pub nonce: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "5")]
+    pub signed_record: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

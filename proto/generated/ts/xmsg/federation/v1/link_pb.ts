@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/federation/v1/link.proto.
  */
 export const file_xmsg_federation_v1_link: GenFile = /*@__PURE__*/
-  fileDesc("Ch14bXNnL2ZlZGVyYXRpb24vdjEvbGluay5wcm90bxISeG1zZy5mZWRlcmF0aW9uLnYxIpkBCgdSb3V0aW5nEg4KBm9yaWdpbhgBIAEoCRITCgtkZXN0aW5hdGlvbhgCIAEoCRITCgtpbmNhcm5hdGlvbhgDIAEoDBIPCgdjYWxsX2lkGAQgASgEEioKBm1ldGhvZBgFIAEoDjIaLnhtc2cuZmVkZXJhdGlvbi52MS5NZXRob2QSFwoPZXhwaXJlc191bml4X21zGAYgASgDIkwKCVByb3RlY3RlZBIYChBlbmNhcHN1bGF0ZWRfa2V5GAEgASgMEhIKCmNpcGhlcnRleHQYAiABKAwSEQoJc2lnbmF0dXJlGAMgASgMImYKCE1haWxDYWxsEioKBXJvdXRlGAEgASgLMhsueG1zZy5mZWRlcmF0aW9uLnYxLlJvdXRpbmcSLgoHcmVxdWVzdBgCIAEoCzIdLnhtc2cuZmVkZXJhdGlvbi52MS5Qcm90ZWN0ZWQiaAoKTWFpbFJlc3VsdBIqCgVyb3V0ZRgBIAEoCzIbLnhtc2cuZmVkZXJhdGlvbi52MS5Sb3V0aW5nEi4KB3JlY2VpcHQYAiABKAsyHS54bXNnLmZlZGVyYXRpb24udjEuUHJvdGVjdGVkKkkKBk1ldGhvZBIWChJNRVRIT0RfVU5TUEVDSUZJRUQQABIRCg1NRVRIT0RfU1VCTUlUEAESFAoQTUVUSE9EX1JFQ09OQ0lMRRACMpsBCgRMaW5rEkoKBkF0dGFjaBIcLnhtc2cuZmVkZXJhdGlvbi52MS5NYWlsQ2FsbBoeLnhtc2cuZmVkZXJhdGlvbi52MS5NYWlsUmVzdWx0KAEwARJHCgdGb3J3YXJkEhwueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxDYWxsGh4ueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxSZXN1bHRiBnByb3RvMw");
+  fileDesc("Ch14bXNnL2ZlZGVyYXRpb24vdjEvbGluay5wcm90bxISeG1zZy5mZWRlcmF0aW9uLnYxItQBCgdSb3V0aW5nEg4KBm9yaWdpbhgBIAEoCRITCgtkZXN0aW5hdGlvbhgCIAEoCRITCgtpbmNhcm5hdGlvbhgDIAEoDBIPCgdjYWxsX2lkGAQgASgEEioKBm1ldGhvZBgFIAEoDjIaLnhtc2cuZmVkZXJhdGlvbi52MS5NZXRob2QSFwoPZXhwaXJlc191bml4X21zGAYgASgDEhkKEXNvdXJjZV9nZW5lcmF0aW9uGAcgASgEEh4KFmRlc3RpbmF0aW9uX2dlbmVyYXRpb24YCCABKAQiTAoJUHJvdGVjdGVkEhgKEGVuY2Fwc3VsYXRlZF9rZXkYASABKAwSEgoKY2lwaGVydGV4dBgCIAEoDBIRCglzaWduYXR1cmUYAyABKAwiZgoITWFpbENhbGwSKgoFcm91dGUYASABKAsyGy54bXNnLmZlZGVyYXRpb24udjEuUm91dGluZxIuCgdyZXF1ZXN0GAIgASgLMh0ueG1zZy5mZWRlcmF0aW9uLnYxLlByb3RlY3RlZCJoCgpNYWlsUmVzdWx0EioKBXJvdXRlGAEgASgLMhsueG1zZy5mZWRlcmF0aW9uLnYxLlJvdXRpbmcSLgoHcmVjZWlwdBgCIAEoCzIdLnhtc2cuZmVkZXJhdGlvbi52MS5Qcm90ZWN0ZWQidAoOS2V5UHVibGljYXRpb24SDgoGb3JpZ2luGAEgASgJEhMKC2Rlc3RpbmF0aW9uGAIgASgJEhcKD3Jldm9rZWRfdGhyb3VnaBgDIAEoBBINCgVub25jZRgEIAEoDBIVCg1zaWduZWRfcmVjb3JkGAUgASgMKkkKBk1ldGhvZBIWChJNRVRIT0RfVU5TUEVDSUZJRUQQABIRCg1NRVRIT0RfU1VCTUlUEAESFAoQTUVUSE9EX1JFQ09OQ0lMRRACMvMBCgRMaW5rEkoKBkF0dGFjaBIcLnhtc2cuZmVkZXJhdGlvbi52MS5NYWlsQ2FsbBoeLnhtc2cuZmVkZXJhdGlvbi52MS5NYWlsUmVzdWx0KAEwARJHCgdGb3J3YXJkEhwueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxDYWxsGh4ueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxSZXN1bHQSVgoMRXhjaGFuZ2VLZXlzEiIueG1zZy5mZWRlcmF0aW9uLnYxLktleVB1YmxpY2F0aW9uGiIueG1zZy5mZWRlcmF0aW9uLnYxLktleVB1YmxpY2F0aW9uYgZwcm90bzM");
 
 /**
  * @generated from message xmsg.federation.v1.Routing
@@ -45,6 +45,16 @@ export type Routing = Message<"xmsg.federation.v1.Routing"> & {
    * @generated from field: int64 expires_unix_ms = 6;
    */
   expiresUnixMs: bigint;
+
+  /**
+   * @generated from field: uint64 source_generation = 7;
+   */
+  sourceGeneration: bigint;
+
+  /**
+   * @generated from field: uint64 destination_generation = 8;
+   */
+  destinationGeneration: bigint;
 };
 
 /**
@@ -131,6 +141,46 @@ export const MailResultSchema: GenMessage<MailResult> = /*@__PURE__*/
   messageDesc(file_xmsg_federation_v1_link, 3);
 
 /**
+ * COSE Sign1 over the public endpoint record using the enrolled federation
+ * identity. External AAD binds the audience, retirement floor and challenge.
+ *
+ * @generated from message xmsg.federation.v1.KeyPublication
+ */
+export type KeyPublication = Message<"xmsg.federation.v1.KeyPublication"> & {
+  /**
+   * @generated from field: string origin = 1;
+   */
+  origin: string;
+
+  /**
+   * @generated from field: string destination = 2;
+   */
+  destination: string;
+
+  /**
+   * @generated from field: uint64 revoked_through = 3;
+   */
+  revokedThrough: bigint;
+
+  /**
+   * @generated from field: bytes nonce = 4;
+   */
+  nonce: Uint8Array;
+
+  /**
+   * @generated from field: bytes signed_record = 5;
+   */
+  signedRecord: Uint8Array;
+};
+
+/**
+ * Describes the message xmsg.federation.v1.KeyPublication.
+ * Use `create(KeyPublicationSchema)` to create a new message.
+ */
+export const KeyPublicationSchema: GenMessage<KeyPublication> = /*@__PURE__*/
+  messageDesc(file_xmsg_federation_v1_link, 4);
+
+/**
  * @generated from enum xmsg.federation.v1.Method
  */
 export enum Method {
@@ -177,6 +227,14 @@ export const Link: GenService<{
     methodKind: "unary";
     input: typeof MailCallSchema;
     output: typeof MailResultSchema;
+  },
+  /**
+   * @generated from rpc xmsg.federation.v1.Link.ExchangeKeys
+   */
+  exchangeKeys: {
+    methodKind: "unary";
+    input: typeof KeyPublicationSchema;
+    output: typeof KeyPublicationSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_xmsg_federation_v1_link, 0);
