@@ -18,14 +18,22 @@ import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roste
 import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt, ReadContinuity } from "../../mc-roster/src/protocol.ts";
 import { TextReadRetry } from "../../mc-roster/src/text-read.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey, readScopeAllows } from "../../mc-roster/src/projection.ts";
-import { interruptReason, reviewMatches } from "../../mc-roster/src/commands.ts";
-import type { ExecutorCommand } from "../../mc-roster/src/commands.ts";
+import { choiceAnswers, choiceSubmitReady, executorAllowsCommand, interruptReason, reviewMatches } from "../../mc-roster/src/commands.ts";
+import type { ChoiceUi, ExecutorCommand } from "../../mc-roster/src/commands.ts";
 import type { PreparedCommand } from "../../mc-roster/src/protocol.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
-import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, decisionKey, hasUsableAction } from "./model.ts";
+import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, choiceRequestKey, decisionKey, hasUsableAction } from "./model.ts";
 import type { Conversation } from "./model.ts";
 import type { ExecutorBinding, ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
+
+export type ChoiceTarget = Pick<ChoiceUi, "node" | "session_id" | "generation" | "turn_id" | "choice_id"> & {
+  expires_at: number;
+};
+
+type ClosedChoiceCommit = ChoiceTarget & { stage: "committing"; requestId: string; correlation: number };
+type NextChoiceUi = (Exclude<ChoiceUi, { stage: "committing" }> | ClosedChoiceCommit) &
+  { expires_at: number; correlation?: number };
 
 export type SessionAction = "stop" | "interrupt";
 type SessionCommand = Extract<ExecutorCommand, { verb: SessionAction }>;
@@ -66,6 +74,11 @@ function sameBinding(echoed: unknown, shown: ExecutorBinding): boolean {
   const e = echoed as Partial<ExecutorBinding> | null | undefined;
   return typeof e === "object" && e !== null && e.endpoint === shown.endpoint &&
     e.state_epoch === shown.state_epoch && e.incarnation === shown.incarnation;
+}
+
+function sameActionFields(current: ExecutorPendingAction, shown: ExecutorPendingAction | undefined): boolean {
+  return shown !== undefined && Object.keys(current).every((key) => key === "subject" || key === "more" || key === "withheld") &&
+    current.subject === shown.subject && current.more === shown.more && current.withheld === shown.withheld;
 }
 
 /** A decision in these states blocks another for the same approval: in flight, admitted, or not settled. */
@@ -216,6 +229,9 @@ export class Client {
   private pendingSubs = new Map<number, string>();
   private subscriptionLimit = 16;
   /** In-flight decide frames by correlation id, and by request id for a pushed receipt. */
+  readonly choices = new Map<string, NextChoiceUi>();
+  private readonly choiceLookupOnReconnect = new Set<string>();
+
   private decideById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny"; target: DecideTarget }>();
   private decideByRequest = new Map<string, { key: string; choice: "approve" | "deny" }>();
   /** Lookups of an unsettled decision's original receipt, by correlation id; and requests already looked up. */
@@ -523,6 +539,11 @@ export class Client {
     this.sessionHistory = null;
     this.clearSends();
     this.pendingHistoryRecovery = null;
+    for (const [key, choice] of this.choices) {
+      if (choice.stage === "unknown" || choice.stage === "checking" || choice.stage === "committing") {
+        this.choices.set(key, { ...choice, stage: "unknown" });
+      } else this.choices.delete(key);
+    }
     this.store.clearGrantScoped();
     this.store.clearChannel();
     this.harness = null;
@@ -560,6 +581,13 @@ export class Client {
         this.sessionHistory = null;
       } else {
         this.sessionHistory.store.restrictRetainedReads(proof, visible, textSourceCurrent, recipientCurrent);
+      }
+    }
+    for (const [key, choice] of this.choices) {
+      if (!visible(choice.node) || !readScopeAllows(proof.observe, choice.node) ||
+          !caps.includes("executor") || !caps.includes("commands")) {
+        this.choices.delete(key);
+        this.choiceLookupOnReconnect.delete(key);
       }
     }
     const scopedRows = this.sessionHistory?.store.channelRows ?? [];
@@ -637,6 +665,8 @@ export class Client {
     this.sessionHistory = null;
     this.pendingHistoryRecovery = null;
     this.halted = true;
+    this.choices.clear();
+    this.choiceLookupOnReconnect.clear();
     this.epoch++;
     this.authorityLost = reason;
     this.confirmedReadScope = undefined;
@@ -683,6 +713,8 @@ export class Client {
     this.sessionHistory = null;
     this.pendingHistoryRecovery = null;
     this.executorRetry.clear();
+    this.choices.clear();
+    this.choiceLookupOnReconnect.clear();
     this.epoch++;
     this.queue = [];
     this.inFlight = null;
@@ -804,13 +836,15 @@ export class Client {
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
         if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript" || msg.type === "harness_live" || msg.type === "harness_live_end" || msg.type === "text_item" || msg.type === "text_batch_done") return;
         if (this.receiveSend(msg) || this.receiveSessionAction(msg)) return;
-        if (this.receiveExecutor(msg)) return;
+        if (this.receiveChoice(msg) || this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
           if (this.harnessLivePrincipal !== msg.actor.principal || !msg.capabilities.includes("harness_live_lane")) {
             this.closeHarnessLive();
           }
           if (this.harnessLivePrincipal !== msg.actor.principal) {
             this.sessionActions.clear();
+            this.choices.clear();
+            this.choiceLookupOnReconnect.clear();
             this.clearSends();
           }
           this.harnessLivePrincipal = msg.actor.principal;
@@ -846,6 +880,7 @@ export class Client {
         const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
         if (changed) {
           this.syncExecutors();
+          for (const key of this.choiceLookupOnReconnect) this.checkChoice(key);
         }
         const fleet = this.store.subs.get("fleet");
         const confirmed = msg.type === "continuity_ready" && msg.sub === "fleet" && fleet?.synced;
@@ -935,6 +970,13 @@ export class Client {
    */
   private closeExecutors(): void {
     for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
+    for (const [key, ui] of this.choices) {
+      if (ui.stage === "committing" || ui.stage === "checking") {
+        this.choices.set(key, { ...ui, stage: "unknown" });
+        this.choiceLookupOnReconnect.add(key);
+      } else if (ui.stage === "unknown") this.choiceLookupOnReconnect.add(key);
+      else if (ui.stage !== "receipt") this.choices.delete(key);
+    }
     this.executorRetry.clear();
     this.executorSubs.clear();
     this.pendingSubs.clear();
@@ -1100,6 +1142,125 @@ export class Client {
     return false;
   }
 
+  canChoose(node: string): boolean {
+    return this.admitted && !this.viewer && this.executorRead(node) === "ok" &&
+      executorAllowsCommand(this.store, node, "choose");
+  }
+
+  private choiceCurrent(target: ChoiceTarget): boolean {
+    const row = this.store.executors.get(target.node)?.sessions.find((r) =>
+      r.session_id === target.session_id && r.generation === target.generation);
+    return this.canChoose(target.node) && row?.turn_id === target.turn_id &&
+      row.pending_choice?.choice_id === target.choice_id &&
+      row.pending_choice.expires_at === target.expires_at &&
+      this.store.nowServerMs(Date.now()) < target.expires_at * 1000;
+  }
+
+  openChoice(target: ChoiceTarget): void {
+    const { node, session_id, generation, turn_id, choice_id } = target;
+    const key = choiceRequestKey(node, session_id, generation, turn_id, choice_id);
+    if (!this.choiceCurrent(target) || this.choices.has(key)) return;
+    const id = this.nextId++;
+    this.choices.set(key, { ...target, stage: "reading", correlation: id });
+    this.send({ v: 1, type: "choice_view", id, node, session_id, generation, turn_id, choice_id });
+    this.emit("data");
+  }
+
+  pickChoice(key: string, name: string, value: string, on: boolean): void {
+    const ui = this.choices.get(key);
+    if (ui?.stage !== "form" || !this.choiceCurrent(ui)) return;
+    const select = ui.form.selects.find((s) => s.name === name);
+    if (!select?.options.some((o) => o.value === value)) return;
+    const rest = (ui.picks[name] ?? []).filter((v) => v !== value);
+    const picks = { ...ui.picks, [name]: select.multi ? (on ? [...rest, value] : rest) : (on ? [value] : []) };
+    this.choices.set(key, { ...ui, picks });
+    this.emit("data");
+  }
+
+  prepareChoice(key: string): void {
+    const ui = this.choices.get(key);
+    if (ui?.stage !== "form" || !this.choiceCurrent(ui) || !choiceSubmitReady(ui.form, ui.picks)) return;
+    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const id = this.nextId++;
+    const frame = {
+      v: 1, type: "prepare", id, request_id: requestId, verb: "choose",
+      requested_at: Math.floor(this.store.nowServerMs(Date.now())),
+      target: { node: ui.node, selector: { kind: "turn", session_id: ui.session_id, generation: ui.generation, turn_id: ui.turn_id } },
+      params: { choice_id: ui.choice_id, answers: choiceAnswers(ui.form, ui.picks) },
+    };
+    if (utf8ByteLength(JSON.stringify(frame)) > this.maxClientMessageBytes) {
+      this.choices.set(key, { ...ui, stage: "error", message: "The answer exceeds the server's message limit." });
+    } else {
+      this.choices.set(key, { ...ui, stage: "preparing", correlation: id, requestId });
+      this.send(frame);
+    }
+    this.emit("data");
+  }
+
+  confirmChoice(key: string): void {
+    const ui = this.choices.get(key);
+    if (ui?.stage !== "review") return;
+    if (!this.choiceCurrent(ui) || this.store.nowServerMs(Date.now()) >= ui.prepared.expires_at) {
+      this.choices.set(key, { ...ui, stage: "closed", code: "target_changed" });
+    } else {
+      const correlation = this.nextId++;
+      const { node, session_id, generation, turn_id, choice_id, expires_at, requestId } = ui;
+      this.choices.set(key, { node, session_id, generation, turn_id, choice_id, expires_at, requestId,
+        stage: "committing", correlation });
+      this.send({ v: 1, type: "commit", id: correlation, request_id: ui.requestId,
+        intent: ui.prepared.intent, digest: ui.prepared.digest });
+    }
+    this.emit("data");
+  }
+
+  checkChoice(key: string): void {
+    const ui = this.choices.get(key);
+    if (!ui || !this.canChoose(ui.node) || ui.stage !== "unknown") return;
+    const correlation = this.nextId++;
+    this.choiceLookupOnReconnect.delete(key);
+    // Local correlation stays on the pending lookup even when the receipt omits its frame ID.
+    this.choices.set(key, { ...ui, stage: "checking", correlation });
+    this.send({ v: 1, type: "lookup", id: correlation, request_id: ui.requestId });
+    this.emit("data");
+  }
+
+  private receiveChoice(msg: ServerMessage): boolean {
+    for (const [key, ui] of this.choices) {
+      const correlated = "re" in msg && "correlation" in ui && msg.re === ui.correlation;
+      if (msg.type === "choice_view" && correlated && ui.stage === "reading") {
+        const exact = msg.node === ui.node && msg.session_id === ui.session_id && msg.generation === ui.generation &&
+          msg.turn_id === ui.turn_id && msg.choice_id === ui.choice_id;
+        this.choices.set(key, exact && msg.choice && msg.choice.choice_id === ui.choice_id &&
+            msg.choice.expires_at === ui.expires_at && this.choiceCurrent(ui)
+          ? { ...ui, stage: "form", form: msg.choice, picks: {} }
+          : { ...ui, stage: "closed", code: msg.code ?? "target_changed" });
+      } else if (msg.type === "prepared" && correlated && ui.stage === "preparing" && msg.request_id === ui.requestId) {
+        const p = msg.presentation;
+        const answers = choiceAnswers(ui.form, ui.picks);
+        const exact = p.verb === "choose" && p.node === ui.node && p.selector.kind === "turn" &&
+          p.selector.session_id === ui.session_id && p.selector.generation === ui.generation &&
+          p.selector.turn_id === ui.turn_id && p.params.length === Object.keys(answers).length &&
+          Object.entries(answers).every(([name, values]) => p.params.filter((param) =>
+            param.name === name && JSON.stringify(param.value) === JSON.stringify(values)).length === 1);
+        this.choices.set(key, exact && this.choiceCurrent(ui)
+          ? { ...ui, stage: "review", prepared: msg }
+          : { ...ui, stage: "closed", code: "target_changed" });
+      } else if (msg.type === "receipt" && "requestId" in ui && msg.request_id === ui.requestId &&
+          (ui.stage === "committing" || ui.stage === "checking" || ui.stage === "unknown")) {
+        this.choices.set(key, msg.outcome === "effect_unknown"
+          ? { ...ui, stage: "unknown" }
+          : { ...ui, stage: "receipt", receipt: msg });
+      } else if (msg.type === "error" && correlated) {
+        this.choices.set(key, ui.stage === "committing" || ui.stage === "checking"
+          ? { ...ui, stage: "unknown" }
+          : { ...ui, stage: "closed", code: msg.code });
+      } else continue;
+      this.emit("data");
+      return true;
+    }
+    return false;
+  }
+
   canDecide(node: string): boolean {
     return this.admitted && !this.viewer && this.store.wsOpen && this.has("commands") &&
       this.executorRead(node) === "ok" && this.store.executors.get(node)?.commands?.includes("decide") === true;
@@ -1116,7 +1277,7 @@ export class Client {
     const entry = row?.binding ? this.store.nodes.get(t.node)?.endpoints.find((e) => e.descriptor.id === row.binding?.endpoint) : undefined;
     return this.canDecide(t.node) && row?.attention.state === "awaiting_approval" &&
       pa?.approval_ref === t.approvalRef && pa.tool_label === t.toolLabel && pa.expires_at === t.expiresAt &&
-      hasUsableAction(pa.action) && JSON.stringify(pa.action) === JSON.stringify(t.action) &&
+      hasUsableAction(pa.action) && sameActionFields(pa.action, t.action) &&
       pa.expires_at * 1000 > this.store.nowServerMs(Date.now()) &&
       sameBinding(row.binding, t.binding) && entry !== undefined &&
       attestedGeneration(row, entry) === t.convGeneration;
@@ -1179,7 +1340,7 @@ export class Client {
           param("decision") !== d.choice || param("approval_ref") !== d.target.approvalRef ||
           param("tool_label") !== d.target.toolLabel || param("expires_at") !== d.target.expiresAt ||
           !sameBinding(param("binding"), d.target.binding) ||
-          !hasUsableAction(action) || JSON.stringify(action) !== JSON.stringify(d.target.action);
+          !hasUsableAction(action) || !sameActionFields(action, d.target.action);
       // Re-checked at commit time: the session may have been replaced, or the approval answered,
       // changed or expired, while the prepare was in flight. Nothing is committed then.
       const changed = !mismatch && !this.stillCurrent(d.target);

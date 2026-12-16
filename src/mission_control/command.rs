@@ -5024,11 +5024,26 @@ pub(super) mod tests {
     // executor request ID derived from the principal and request ID; a repeated commit replays.
     #[tokio::test]
     async fn mc_choose_submits_the_frozen_binding_once() {
+        assert_choice_submits_once(false).await;
+    }
+
+    #[tokio::test]
+    async fn mc_browser_choose_submits_the_frozen_binding_once() {
+        assert_choice_submits_once(true).await;
+    }
+
+    async fn assert_choice_submits_once(browser_ws: bool) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
         let dir = tempfile::tempdir().unwrap();
         let (issuer, listener) = interrupt_issuer(&oidc, &dir, &["choose"]).await;
-        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let (browser, native, _) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let (record, carrier) = if browser_ws {
+            (&browser.record, "ws")
+        } else {
+            (&native.record, "http")
+        };
         let mut expires = 0;
         let mut digest = String::new();
         observe_choice(&issuer, |row| {
@@ -5038,12 +5053,12 @@ pub(super) mod tests {
         });
         let approved = prepare(
             &issuer,
-            &native.record,
-            "http",
+            record,
+            carrier,
             executor_choose(20, 1, "turn-2", CHOICE, alpha()),
         )
         .unwrap();
-        let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
+        let pending = commit(&issuer, record, carrier, &approved).unwrap();
         let (stream, _) =
             tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
                 .await
@@ -5063,7 +5078,7 @@ pub(super) mod tests {
             json!({"choice_id":CHOICE,"request_digest":digest,"policy_revision":"1",
                    "expires_at":expires,"answers":{"question_0":["Alpha 1"]}})
         );
-        let id = executor_request_id(&native.record.principal, &format!("{:032x}", 20));
+        let id = executor_request_id(&record.principal, &format!("{:032x}", 20));
         assert_eq!(call["request"]["request_id"], id);
         let vector =
             include_str!("../../tests/vectors/executor-lifecycle/v1/choose_admitted_reply.json");
@@ -5071,11 +5086,11 @@ pub(super) mod tests {
         assert_ne!(reply, vector);
         stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
         let receipt = issuer
-            .await_executor_receipt(&native.record, pending)
+            .await_executor_receipt(record, pending)
             .await
             .unwrap();
         assert_eq!(receipt.body["outcome"], "admitted", "{}", receipt.body);
-        let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
+        let replay = commit(&issuer, record, carrier, &approved).unwrap();
         assert_eq!(replay.body["executor"], receipt.body["executor"]);
         assert!(
             no_connection(&listener).await,

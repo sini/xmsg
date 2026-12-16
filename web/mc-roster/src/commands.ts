@@ -42,15 +42,16 @@ export interface LaunchDraft {
   brief: string;
 }
 
+export function executorAllowsCommand(store: RosterStore, node: string, verb: ExecutorVerb): boolean {
+  const view = store.executors.get(node);
+  return store.wsOpen && store.capabilities.includes("executor") && store.capabilities.includes("commands") &&
+    view?.available.state === "ok" && view.commands?.includes(verb) === true;
+}
+
 export function executorCommandEnabled(store: RosterStore, node: string, verb: ExecutorVerb): boolean {
   const subscription = store.selectedExecutorSub && store.subs.get(store.selectedExecutorSub);
-  const view = store.executors.get(node);
-  return Boolean(
-    store.wsOpen && store.selectedNode === node && subscription &&
-    subscription.node === node && subscription.active && subscription.synced &&
-    store.capabilities.includes("executor") && store.capabilities.includes("commands") &&
-    view?.available.state === "ok" && view.commands?.includes(verb),
-  );
+  return Boolean(store.selectedNode === node && subscription && subscription.node === node &&
+    subscription.active && subscription.synced && executorAllowsCommand(store, node, verb));
 }
 
 export function reviewMatches(request: ExecutorCommand, prepared: PreparedCommand): boolean {
