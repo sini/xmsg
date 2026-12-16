@@ -284,6 +284,7 @@ class Fixture:
         self.send_lookup_denied = False
         self.send_mode = "admit"
         self.send_requests = set()
+        self.send_targets = {}
         self.transcript_events = None
 
     def caps(self):
@@ -432,6 +433,7 @@ class Fixture:
                     "at": NOW_MS + 400, "outcome": "refused", "code": "target_changed"}))
                 return
             self.send_requests.add(msg["request_id"])
+            self.send_targets[msg["request_id"]] = msg["target"]["endpoint"]
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                 "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "c" * 64, "expires_at": NOW_MS + 60000,
@@ -443,7 +445,7 @@ class Fixture:
         if mode.startswith("refuse:"):
             settled = {**receipt, "outcome": "refused", "code": mode.split(":", 1)[1]}
         else:
-            settled = {**receipt, "outcome": "admitted", "message": {"id": SENT_MID, "address": LEAD}}
+            settled = {**receipt, "outcome": "admitted", "message": {"id": SENT_MID, "address": self.send_targets.get(rid, LEAD)}}
         if mode == "hold":
             self.held.append(settled)
         else:
