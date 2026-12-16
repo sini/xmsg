@@ -1,0 +1,49 @@
+syntax = "proto3";
+
+package xmsg.sessions.v1;
+
+service Sessions {
+  // Resolve the current execution once. Never use Lookup to retarget an effect.
+  rpc Lookup(SessionRef) returns (ExecutionResult);
+  rpc GetExecution(ExecutionRef) returns (ExecutionResult);
+}
+
+message SessionRef {
+  string node = 1;
+  string session_id = 2;
+}
+
+// Generation is positive and never reused within a session, including after restart.
+// Omit turn_id for execution-level operations. A present turn_id must be nonempty.
+message ExecutionRef {
+  SessionRef session = 1;
+  uint64 generation = 2;
+  optional string turn_id = 3;
+}
+
+enum ExecutionState {
+  EXECUTION_STATE_UNSPECIFIED = 0;
+  EXECUTION_STATE_RUNNING = 1;
+  EXECUTION_STATE_EXITED = 2;
+  EXECUTION_STATE_UNKNOWN = 3;
+}
+
+message ExecutionStatus {
+  ExecutionRef execution = 1;
+  ExecutionState state = 2;
+}
+
+enum ReadFailure {
+  READ_FAILURE_UNSPECIFIED = 0;
+  READ_FAILURE_NOT_FOUND = 1;
+  READ_FAILURE_STALE = 2;
+  READ_FAILURE_UNSUPPORTED = 3;
+  READ_FAILURE_DENIED = 4;
+}
+
+message ExecutionResult {
+  oneof result {
+    ExecutionStatus status = 1;
+    ReadFailure failure = 2;
+  }
+}
