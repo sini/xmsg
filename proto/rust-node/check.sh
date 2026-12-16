@@ -9,5 +9,6 @@ protoc=$(build protobuf)
 bindings=$(build generated)
 python=$(build python)
 export PROTOC="$protoc/bin/protoc"
+cargo test --locked -j 4
 cargo build --locked -j 4
 PYTHONPATH="$bindings/python" "$python/bin/python" interop.py "$CARGO_TARGET_DIR/debug/history-node"

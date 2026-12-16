@@ -45,7 +45,7 @@ pub struct PageEnd {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Frame {
-    #[prost(oneof = "frame::Result", tags = "1, 2, 3")]
+    #[prost(oneof = "frame::Result", tags = "1, 2, 3, 4")]
     pub result: ::core::option::Option<frame::Result>,
 }
 /// Nested message and enum types in `Frame`.
@@ -58,6 +58,9 @@ pub mod frame {
         End(super::PageEnd),
         #[prost(enumeration = "super::Gap", tag = "3")]
         Gap(i32),
+        /// Catch-up finished. Never advance past unapplied events.
+        #[prost(bytes, tag = "4")]
+        Ready(::prost::alloc::vec::Vec<u8>),
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -96,6 +99,7 @@ pub enum Gap {
     Retention = 1,
     EpochChanged = 2,
     ResetRequired = 3,
+    Lagged = 4,
 }
 impl Gap {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -108,6 +112,7 @@ impl Gap {
             Self::Retention => "GAP_RETENTION",
             Self::EpochChanged => "GAP_EPOCH_CHANGED",
             Self::ResetRequired => "GAP_RESET_REQUIRED",
+            Self::Lagged => "GAP_LAGGED",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -117,6 +122,7 @@ impl Gap {
             "GAP_RETENTION" => Some(Self::Retention),
             "GAP_EPOCH_CHANGED" => Some(Self::EpochChanged),
             "GAP_RESET_REQUIRED" => Some(Self::ResetRequired),
+            "GAP_LAGGED" => Some(Self::Lagged),
             _ => None,
         }
     }
