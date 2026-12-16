@@ -779,7 +779,7 @@ pub(super) async fn open_live(
     ),
     Code,
 > {
-    if !entitled_session(record, &node, &selection.session) {
+    if record.class != Class::Browser || !entitled_session(record, &node, &selection.session) {
         return Err(Code::Forbidden);
     }
     let (client, route, registration) = hub

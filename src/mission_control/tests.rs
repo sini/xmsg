@@ -3917,7 +3917,8 @@ async fn exercise_u6_collector(canary: &str) {
         .send(Message::Text(
             json!({
                 "v":1,"type":"hello","id":1,"protocol":1,
-                "capabilities":["observe","harness_transcript"]
+                "capabilities":["observe","harness_transcript","harness_transcript_tail",
+                    "harness_live_lane","harness_live_claude","harness_live_history"]
             })
             .to_string()
             .into(),
@@ -3927,15 +3928,24 @@ async fn exercise_u6_collector(canary: &str) {
     let hello = receive(native_socket.next().await.unwrap().unwrap());
     assert_eq!(
         hello["capabilities"],
-        json!(["observe", "harness_transcript"])
+        json!(["observe", "harness_transcript", "harness_transcript_tail"])
     );
 
-    source.set_response("200 OK", "", body.as_bytes());
-    for (id, session) in [(2, SESSION), (3, "44444444-4444-4444-8444-444444444444")] {
+    let mut tail_body = serde_json::from_str::<Value>(&body).unwrap();
+    tail_body["newest_first"] = json!(true);
+    let tail_body = tail_body.to_string();
+    for (id, session, newest_first) in [
+        (2, SESSION, false),
+        (3, SESSION, true),
+        (4, "44444444-4444-4444-8444-444444444444", false),
+    ] {
+        let response_body = if newest_first { &tail_body } else { &body };
+        source.set_response("200 OK", "", response_body.as_bytes());
         native_socket
             .send(Message::Text(
                 json!({
-                    "v":1,"type":"harness_transcript","id":id,"node":node,"session":session
+                    "v":1,"type":"harness_transcript","id":id,"node":node,"session":session,
+                    "tail_v1":newest_first
                 })
                 .to_string()
                 .into(),
@@ -3952,8 +3962,11 @@ async fn exercise_u6_collector(canary: &str) {
         })
         .await
         .unwrap();
-        if id == 2 {
+        if session == SESSION {
             assert_eq!(frame["type"], "harness_transcript", "{frame}");
+            if newest_first {
+                assert_eq!(frame["page"]["newest_first"], true, "{frame}");
+            }
             assert_eq!(frame["page"]["events"][0]["content"]["text"], canary);
         } else {
             assert_eq!(frame["code"], "not_found_or_denied", "{frame}");
