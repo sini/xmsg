@@ -38,6 +38,8 @@ struct Pending {
     envelope: FedEnvelope,
     binding: Binding,
     owner_mark: bool,
+    #[serde(default)]
+    attestation: Option<crate::owner_attested_send::Mark>,
     live_only: bool,
 }
 
@@ -53,14 +55,15 @@ pub(super) fn enqueue(
     peer: &AuthenticatedPeer,
     envelope: &FedEnvelope,
     target: &crate::http::ResolvedTarget,
-    owner_mark: bool,
+    owner: (bool, Option<&crate::owner_attested_send::Mark>),
     live_only: bool,
 ) -> Result<(), AppError> {
     let job = Pending {
         peer: peer.clone(),
         envelope: envelope.clone(),
         binding: Binding::of(target),
-        owner_mark,
+        owner_mark: owner.0,
+        attestation: owner.1.cloned(),
         live_only,
     };
     let bytes = serde_json::to_vec(&job).map_err(internal)?;
@@ -138,6 +141,14 @@ pub async fn recover_pending_mail(state: Arc<FedState>) -> Result<usize, AppErro
         if job.envelope.id != id || job.envelope.forwarded.is_some() {
             return Err(AppError::AcceptanceGap);
         }
+        let prior =
+            storage::get_message(&*state.db.lock().map_err(internal)?, &id).map_err(internal)?;
+        if prior
+            .is_some_and(|m| matches!(m.outcome.as_str(), "gone" | "not_found" | "delivery_failed"))
+        {
+            claim(&state, &id, &commit, "delivery_failed")?;
+            continue;
+        }
         let recovery = Recovery {
             commit: commit.clone(),
             binding: job.binding,
@@ -148,7 +159,7 @@ pub async fn recover_pending_mail(state: Arc<FedState>) -> Result<usize, AppErro
             Arc::new(job.peer),
             job.live_only,
             job.envelope,
-            None,
+            job.attestation.map(Ok),
             Some(recovery),
         )
         .await
@@ -159,6 +170,9 @@ pub async fn recover_pending_mail(state: Arc<FedState>) -> Result<usize, AppErro
                 | AppError::OpDenied(_)
                 | AppError::PeerRejected(_)
                 | AppError::UnknownPeer(_)
+                | AppError::NotFound(_)
+                | AppError::NotFoundDetail(_)
+                | AppError::GoneDetail(_)
                 | AppError::Gone { .. },
             ) => {
                 claim(&state, &id, &commit, "delivery_failed")?;
