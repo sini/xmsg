@@ -4232,13 +4232,26 @@ pub fn build_fed_router(fed_state: Arc<FedState>) -> Router {
         .merge(relay)
 }
 
+mod mail;
+#[cfg(feature = "mail-grpc")]
+pub mod messaging;
+
 async fn fed_send_message_handler(
     State(fed_state): State<Arc<FedState>>,
     Extension(peer): Extension<Arc<AuthenticatedPeer>>,
     headers: axum::http::HeaderMap,
     Json(envelope): Json<FedEnvelope>,
 ) -> Result<Response, AppError> {
-    fed_send_message(fed_state, peer, headers, envelope, None).await
+    fed_send_message(
+        fed_state,
+        peer,
+        headers.contains_key(LIVE_ONLY_HEADER),
+        envelope,
+        None,
+        false,
+    )
+    .await
+    .map(IntoResponse::into_response)
 }
 
 async fn fed_owner_message_handler(
@@ -4248,17 +4261,26 @@ async fn fed_owner_message_handler(
     Json(packet): Json<crate::owner_attested_send::Inbound>,
 ) -> Result<Response, AppError> {
     let mark = packet.attestation.map(serde_json::from_value);
-    fed_send_message(fed_state, peer, headers, packet.message, mark).await
+    fed_send_message(
+        fed_state,
+        peer,
+        headers.contains_key(LIVE_ONLY_HEADER),
+        packet.message,
+        mark,
+        false,
+    )
+    .await
+    .map(IntoResponse::into_response)
 }
 
 async fn fed_send_message(
     fed_state: Arc<FedState>,
     peer: Arc<AuthenticatedPeer>,
-    headers: axum::http::HeaderMap,
+    live_only: bool,
     envelope: FedEnvelope,
     mark: Option<Result<crate::owner_attested_send::Mark, serde_json::Error>>,
-) -> Result<Response, AppError> {
-    let live_only = headers.contains_key(LIVE_ONLY_HEADER);
+    direct_only: bool,
+) -> Result<mail::Submission, AppError> {
     let service_only = envelope.v == SERVICE_ONLY_WIRE_VERSION;
     if envelope.v != WIRE_VERSION && !service_only {
         return Err(AppError::BadRequest(format!(
@@ -4267,9 +4289,7 @@ async fn fed_send_message(
         )));
     }
 
-    if service_only {
-        crate::surface::validate_service_expiry(envelope.to.expires_at)?;
-    } else if envelope.to.expires_at.is_some() {
+    if !service_only && envelope.to.expires_at.is_some() {
         return Err(AppError::BadRequest(
             "a delivery deadline requires a service-only send".into(),
         ));
@@ -4359,12 +4379,20 @@ async fn fed_send_message(
         crate::client::validate_service_name(target_ref).map_err(AppError::BadRequest)?;
     }
     // The canonical name this node knows the sender by; it is what crosses the wire.
-    let peers = fed_state.current_peers();
+    let peers = init_peers;
     let sender_node = peers
         .canonical_name(&peer.name)
         .unwrap_or(&peer.name)
         .to_string();
 
+    if direct_only && (dest_host.is_some() || envelope.origin.node != sender_node) {
+        return Err(AppError::OpDenied(
+            "direct peer origin or destination mismatch".into(),
+        ));
+    }
+    if service_only && (dest_host.is_some() || envelope.forwarded.is_some()) {
+        crate::surface::validate_service_expiry(envelope.to.expires_at)?;
+    }
     if let Some(dest) = dest_host {
         let dest = peers.key_for(dest).unwrap_or(dest);
         // One-hop rule: cannot forward an already forwarded message
@@ -4425,17 +4453,16 @@ async fn fed_send_message(
                     )));
                 }
                 return match existing.outcome.as_str() {
-                    "delivered" | "queued" | "accepted" => Ok((
-                        StatusCode::ACCEPTED,
-                        Json(DeliveryResponse {
+                    "delivered" | "queued" | "accepted" => Ok(mail::Submission {
+                        commit: None,
+                        delivery: DeliveryResponse {
                             session_id: existing.session_id,
                             from_name: existing.from_name,
                             bytes: existing.bytes,
                             message_id: existing.id,
                             outcome: Some(existing.outcome),
-                        }),
-                    )
-                        .into_response()),
+                        },
+                    }),
                     "not_found" => Err(AppError::NotFound(existing.session_id)),
                     "ambiguous" => Err(AppError::Ambiguous(existing.session_id)),
                     "gone" => Err(AppError::Gone {
@@ -4539,7 +4566,10 @@ async fn fed_send_message(
             observed.settled(&db);
         }
 
-        return Ok((StatusCode::ACCEPTED, Json(delivery_resp)).into_response());
+        return Ok(mail::Submission {
+            delivery: delivery_resp,
+            commit: None,
+        });
     }
 
     if target_ref.contains('@') {
@@ -4560,6 +4590,18 @@ async fn fed_send_message(
         None => (None, None),
     };
 
+    let intent = envelope
+        .forwarded
+        .is_none()
+        .then(|| mail::Intent::new(&origin, &sender_node, &envelope, target_ref, mark.is_some()))
+        .transpose()?;
+    if let Some(intent) = &intent {
+        let db = fed_state.db.lock().map_err(mail::internal)?;
+        if let Some(replay) = intent.replay(&db, peer_cfg.targets.as_deref())? {
+            return Ok(replay);
+        }
+        crate::surface::validate_service_expiry(envelope.to.expires_at)?;
+    }
     let resolved = if service_only {
         crate::http::resolve_service_target(
             &fed_state.agy_config.proc_root,
@@ -4633,6 +4675,17 @@ async fn fed_send_message(
                 thread_id: envelope.thread_id.clone(),
             };
             if let Ok(db) = fed_state.db.lock() {
+                if let Some(intent) = &intent {
+                    if let Some(replay) = intent.replay(&db, peer_cfg.targets.as_deref())? {
+                        return Ok(replay);
+                    }
+                }
+                if storage::get_message(&db, &envelope.id)
+                    .map_err(mail::internal)?
+                    .is_some()
+                {
+                    return Err(err);
+                }
                 let _ = crate::observe_effects::autocommit_registered(&db, |observed_connection| {
                     crate::storage::upsert_message(observed_connection, &pre_record)
                 });
@@ -4709,11 +4762,7 @@ async fn fed_send_message(
     };
     let marked_at_admission = checked_owner_label().is_some();
 
-    // 6. Idempotent delivery (X1): an ID recorded as delivered, queued or being delivered
-    // is answered from its record, never delivered again. An ID recorded as a failure was
-    // not delivered, so it is delivered again (a keyed retry keeps its message ID).
-    // Checked and recorded `accepted` under one lock, so two concurrent deliveries of one ID
-    // deliver it once.
+    // Recheck under the writer lock after asynchronous resolution.
     let pre_record = MessageRecord {
         id: envelope.id.clone(),
         created_at: envelope.created_at,
@@ -4727,26 +4776,40 @@ async fn fed_send_message(
         return_host: Some(peer.name.clone()),
         thread_id: envelope.thread_id.clone(),
     };
-    let marked = {
+    let (marked, commit) = {
         let db = fed_state
             .db
             .lock()
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        let existing = storage::get_message(&db, &envelope.id)
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if let Some(intent) = &intent {
+            if let Some(replay) = intent.replay(&db, peer_cfg.targets.as_deref())? {
+                return Ok(replay);
+            }
+        }
+        let existing = storage::get_message(&db, &envelope.id).map_err(mail::internal)?;
         let first_admission = existing.is_none();
-        if let Some(existing) = existing.filter(|m| storage::outcome_reached(&m.outcome)) {
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(DeliveryResponse {
-                    session_id: existing.session_id,
-                    from_name: existing.from_name,
-                    bytes: existing.bytes,
-                    message_id: existing.id,
-                    outcome: Some(existing.outcome),
-                }),
-            )
-                .into_response());
+        if let Some(existing) = existing {
+            if existing.return_host.as_deref() != Some(peer.name.as_str()) {
+                return Err(AppError::Conflict("message id already in use".into()));
+            }
+            if intent.is_some()
+                && (storage::outcome_reached(&existing.outcome)
+                    || existing.outcome == "delivery_failed")
+            {
+                return Err(AppError::AcceptanceGap);
+            }
+            if storage::outcome_reached(&existing.outcome) {
+                return Ok(mail::Submission {
+                    commit: None,
+                    delivery: DeliveryResponse {
+                        session_id: existing.session_id,
+                        from_name: existing.from_name,
+                        bytes: existing.bytes,
+                        message_id: existing.id,
+                        outcome: Some(existing.outcome),
+                    },
+                });
+            }
         }
         let tx = crate::observe_effects::transaction(&fed_state.db, &db)
             .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -4769,8 +4832,12 @@ async fn fed_send_message(
             storage::insert_forwarded_message(&tx, &envelope.id, &peer.name, envelope.created_at)
                 .map_err(|e| AppError::Internal(e.to_string()))?;
         }
-        tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
-        marked
+        let commit = intent
+            .as_ref()
+            .map(|i| i.record(&tx, &pre_record, target_filter_key(&target)))
+            .transpose()?;
+        tx.commit().map_err(mail::internal)?;
+        (marked, commit)
     };
 
     // 8. Deliver to local target session
@@ -4815,31 +4882,46 @@ async fn fed_send_message(
                     });
                 }
             }
-            Ok((
-                StatusCode::ACCEPTED,
-                Json(DeliveryResponse {
+            Ok(mail::Submission {
+                commit,
+                delivery: DeliveryResponse {
                     session_id: target_session_id,
                     from_name,
                     bytes: body_len,
                     message_id: envelope.id,
                     outcome: Some(outcome_str.to_string()),
-                }),
-            )
-                .into_response())
+                },
+            })
         }
         Err(err) => {
             let db = fed_state
                 .db
                 .lock()
                 .map_err(|e| AppError::Internal(e.to_string()))?;
-            let _ = crate::observe_effects::autocommit_registered(&db, |observed_connection| {
-                storage::update_message_outcome(
-                    observed_connection,
-                    &envelope.id,
-                    "delivery_failed",
-                )
+            let outcome = match err {
+                AppError::Gone { .. }
+                | AppError::NotFound(_)
+                | AppError::BadRequest(_)
+                | AppError::OpDenied(_) => "delivery_failed",
+                _ if commit.is_some() => "delivery_unknown",
+                _ => "delivery_failed",
+            };
+            let _ = crate::observe_effects::autocommit_registered(&db, |conn| {
+                storage::update_message_outcome(conn, &envelope.id, outcome)
             });
-            Err(err)
+            if commit.is_none() {
+                return Err(err);
+            }
+            Ok(mail::Submission {
+                commit,
+                delivery: DeliveryResponse {
+                    session_id: target_session_id,
+                    from_name,
+                    bytes: body_len,
+                    message_id: envelope.id,
+                    outcome: Some(outcome.into()),
+                },
+            })
         }
     }
 }
@@ -7171,6 +7253,12 @@ async fn send_federated_message_request(
                     }
                     _ if err.error == "not_live" => Err(AppError::NotLive(err.detail)),
                     StatusCode::NOT_FOUND => Err(AppError::NotFoundDetail(err.detail)),
+                    StatusCode::CONFLICT if err.error == "acceptance_gap" => {
+                        Err(AppError::AcceptanceGap)
+                    }
+                    StatusCode::CONFLICT if err.error == "conflict" => {
+                        Err(AppError::Conflict(err.detail))
+                    }
                     StatusCode::CONFLICT => Err(AppError::Ambiguous(err.detail)),
                     StatusCode::GONE => Err(AppError::Gone {
                         session_id: err.detail,

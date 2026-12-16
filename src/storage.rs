@@ -180,6 +180,17 @@ pub(crate) const SCHEMA_N: &str = r#"
             return_host TEXT NOT NULL DEFAULT ''
         );
 
+        CREATE TABLE IF NOT EXISTS mail_acceptance (
+            intent_id TEXT PRIMARY KEY NOT NULL,
+            origin TEXT NOT NULL,
+            digest BLOB NOT NULL,
+            commit_id TEXT UNIQUE NOT NULL,
+            target_key TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            from_name TEXT NOT NULL,
+            bytes INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS awaited_replies (
             message_id TEXT PRIMARY KEY,
             closed INTEGER NOT NULL DEFAULT 0,
