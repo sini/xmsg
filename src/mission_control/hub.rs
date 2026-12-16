@@ -687,6 +687,7 @@ mod tests {
 
         let grants = [Scope::Node { node: "a".into() }];
         let fleet = Projection {
+            reply_transport_ids: false,
             viewer: true,
             scope: &Scope::Fleet,
             grants: &grants,
@@ -756,6 +757,7 @@ mod tests {
         };
         hub.append(event(), 12, now).unwrap();
         let snapshot = hub.snapshot(&Projection {
+            reply_transport_ids: false,
             viewer: false,
             scope: &Scope::Fleet,
             grants: &[Scope::Fleet],
@@ -792,6 +794,7 @@ mod tests {
         .unwrap();
         let now = Instant::now();
         let projection = Projection {
+            reply_transport_ids: false,
             viewer: false,
             scope: &Scope::Fleet,
             grants: &[Scope::Fleet],
@@ -815,6 +818,7 @@ mod tests {
                 to: Some("worker@laptop".into()),
                 message_id: None,
                 reply_id: None,
+                pushed_id: None,
                 thread_id: None,
                 outcome: None,
                 reason: None,
@@ -843,6 +847,7 @@ mod tests {
             endpoint: "agent@laptop".into(),
         };
         let scoped = Projection {
+            reply_transport_ids: false,
             viewer: false,
             scope: &Scope::Fleet,
             grants: std::slice::from_ref(&restricted),

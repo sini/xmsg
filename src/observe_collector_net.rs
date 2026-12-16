@@ -802,6 +802,7 @@ impl Client {
             url.query().unwrap_or_default()
         ))
         .header("host", &source.server_name)
+        .header(crate::observe_export::REPLY_ID_HEADER, "1")
         .body(Full::new(Bytes::new()))
         .map_err(|_| Error::Configuration)?;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1594,6 +1595,8 @@ impl Client {
             return Err(Error::Unsupported);
         }
         let body_read = path.starts_with("/fed/v2/observe/message?");
+        let reply_transport_ids =
+            source.relay.is_none() && path.starts_with("/fed/v2/observe/events?");
         let direct_snapshot =
             source.relay.is_none() && path.starts_with("/fed/v2/observe/snapshot?");
         let text_batch = path == "/fed/v2/observe/texts";
@@ -1685,14 +1688,18 @@ impl Client {
                 .handshake(hyper_util::rt::TokioIo::new(tls))
                 .await
                 .map_err(|_| Error::Unavailable)?;
-            let request = if body.is_some() {
+            let mut request = if body.is_some() {
                 hyper::Request::post(path).header("content-type", "application/json")
             } else {
                 hyper::Request::get(path)
             }
-            .header("host", &source.server_name)
-            .body(Full::new(Bytes::from(body.unwrap_or_default())))
-            .map_err(|_| Error::Configuration)?;
+            .header("host", &source.server_name);
+            if reply_transport_ids {
+                request = request.header(crate::observe_export::REPLY_ID_HEADER, "1");
+            }
+            let request = request
+                .body(Full::new(Bytes::from(body.unwrap_or_default())))
+                .map_err(|_| Error::Configuration)?;
             let read_response = async move {
                 let response = sender.send_request(request).await.map_err(|error| {
                     if resumable_read && interrupted_read(&error) {

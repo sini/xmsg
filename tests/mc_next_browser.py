@@ -254,6 +254,8 @@ class Fixture:
         self.history_before = None
         self.history_pages = None
         self.session_history_pages = None
+        self.reply_id_cap = False
+        self.reply_id_connections = set()
         self.exact_reply_texts = {}
         self.hold_latest_history = False
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
@@ -483,6 +485,9 @@ class Fixture:
                 caps = [cap for cap in caps if cap != "harness_live_timestamps"]
             if not self.viewer and self.session_history_pages is not None and "session_history_v1" in offered:
                 caps.append("session_history_v1")
+            if self.reply_id_cap and "transcript" in caps and "reply_transport_ids" in offered:
+                caps.append("reply_transport_ids")
+                self.reply_id_connections.add(conn)
             if not self.viewer and "send_attribution" in (offered or []):
                 caps.append("send_attribution")
             if not self.viewer and "read_continuity" in (offered or []):
@@ -510,6 +515,9 @@ class Fixture:
                 next_before = self.history_before if before is None else None
             items = [item for item in items if item["node"] not in self.masked_nodes and
                      (self.visible_nodes is None or item["node"] in self.visible_nodes)]
+            if conn not in self.reply_id_connections:
+                items = [{**item, "event": {key: value for key, value in item["event"].items() if key != "pushed_id"}}
+                         for item in items]
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000,
                 "truncated": False, "items": items,
@@ -3869,6 +3877,117 @@ def cell_merged_follow_untimed_tail(run):
         context.close()
 
 
+def exercise_both_transport_identity(run, verified):
+    run.fx.reply_id_cap = True
+    run.fx.batch = True
+    distinct_reply = "A second reply to the same parent."
+    sending = "Synthetic outbound projected once as a send and once as a reply."
+    receiving = "Synthetic inbound projected as a send, a reply and a harness row."
+    repeated = "Synthetic text deliberately sent twice."
+    pairs = [
+        ("pushed-out", "parent-out", LEAD, BUILD, sending),
+        ("pushed-in", "parent-in", BUILD, LEAD, receiving),
+    ]
+    entries = []
+    for seq, (pushed, parent, sender, receiver, body) in enumerate(pairs):
+        BODIES[pushed] = body
+        REPLIES[parent] = body
+        entries.extend([
+            {"kind": "exchange", "node": BOX, "event": event(
+                seq * 2 + 1, NOW, "message_recorded", sender, receiver, pushed, "retained_at_capture")},
+            {"kind": "exchange", "node": BOX, "event": event(
+                seq * 2 + 2, NOW, "reply_recorded", sender, receiver, parent, "retained_at_capture", reply_id=1,
+                **({"pushed_id": pushed} if verified else {}))},
+        ])
+    for seq, message in enumerate(("real-send-one", "real-send-two"), 10):
+        BODIES[message] = repeated
+        entries.append({"kind": "exchange", "node": BOX, "event": event(
+            seq, NOW, "message_recorded", BUILD, LEAD, message, "retained_at_capture")})
+    run.fx.exact_reply_texts["parent-in", 2] = distinct_reply
+    entries.append({"kind": "exchange", "node": BOX, "event": event(
+        20, NOW, "reply_recorded", BUILD, LEAD, "parent-in", "retained_at_capture", reply_id=2)})
+    plain = [entry for entry in entries if entry["event"]["kind"] == "message_recorded"]
+    replies = [entry for entry in entries if entry["event"]["kind"] == "reply_recorded"]
+    run.fx.history_pages = {None: (plain, "reply-projections"), "reply-projections": (replies, None)}
+    run.fx.transcript_events = [
+        {"kind": "message", "role": "user", "content": {
+            "text": "[xmsg] Synthetic injection: " + receiving, "truncated": False}},
+    ]
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        stream = page.locator("[data-stream]")
+        messages = stream.locator("[data-lane='xmsg']")
+        expect(messages.get_by_text(sending, exact=True)).to_have_count(1)
+        expect(messages.get_by_text(receiving, exact=True)).to_have_count(1)
+        stream.get_by_role("button", name=re.compile(r"^Load (earlier|more)$")).click(timeout=5000)
+        history_count = 1 if verified else 2
+        for _ in range(2):
+            expect(stream.get_by_role("button", name=re.compile(r"^Load (earlier|more)$"))).to_have_count(0)
+            expect(messages.get_by_text(sending, exact=True)).to_have_count(history_count)
+            expect(messages.get_by_text(receiving, exact=True)).to_have_count(history_count)
+            expect(messages.get_by_text(repeated, exact=True)).to_have_count(2)
+            expect(messages.get_by_text(distinct_reply, exact=True)).to_have_count(1)
+            expect(stream.locator("[data-lane='harness']").get_by_text("[xmsg] Synthetic injection: " + receiving)).to_have_count(1)
+            if len(frames_of(run.fx,"hello")) == 1:
+                run.fx.conns[-1].shutdown(2)
+                with run.fx.cond:
+                    assert run.fx.cond.wait_for(lambda: len(frames_of(run.fx,"hello")) == 2, timeout=8)
+                expect(page.locator("[data-send]")).to_be_enabled()
+        assert [frame.get("before") for frame in frames_of(run.fx,"history")] == [None, "reply-projections"]
+        if verified:
+            expect(stream.locator("[data-item='msg:pushed-out:']")).to_contain_text("reply")
+            expect(stream.locator("[data-item='msg:pushed-in:']")).to_contain_text("reply")
+            page.get_by_role("button", name="Show individual tool calls").click()
+            expect(messages.get_by_text(sending, exact=True)).to_have_count(2)
+            expect(messages.get_by_text(receiving, exact=True)).to_have_count(2)
+        click_session_option(page, page.get_by_role("button", name="Transcript", exact=True))
+        expect(messages).to_have_count(0)
+        expect(stream.locator("[data-lane='harness']").get_by_text("[xmsg] Synthetic injection: " + receiving)).to_have_count(1)
+    finally:
+        context.close()
+        for message in ("pushed-out", "pushed-in", "real-send-one", "real-send-two"):
+            BODIES.pop(message, None)
+        for parent in ("parent-out", "parent-in"):
+            REPLIES.pop(parent, None)
+
+
+
+def cell_both_transport_identity_requires_transcript_grant(run):
+    caps = run.fx.caps
+    run.fx.caps = lambda: [cap for cap in caps() if cap not in ("transcript", "harness_transcript")]
+    run.fx.reply_id_cap = True
+    mid = "pushed-private-reply"
+    BODIES[mid] = "Synthetic authorized plain message."
+    run.fx.history_pages = {None: ([
+        {"kind": "exchange", "node": BOX, "event": event(
+            31, NOW, "message_recorded", BUILD, LEAD, mid, "retained_at_capture")},
+        {"kind": "exchange", "node": BOX, "event": event(
+            32, NOW, "reply_recorded", BUILD, LEAD, "parent-private-reply", "retained_at_capture",
+            reply_id=1, pushed_id=mid)},
+    ], None)}
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        row = page.locator(f"[data-item='msg:{mid}:']")
+        expect(row).to_contain_text(BODIES[mid])
+        expect(row.locator(".mc-tag").get_by_text("reply", exact=True)).to_have_count(0)
+        expect(page.locator("[data-lane='harness']")).to_have_count(0)
+        assert not run.fx.reply_id_connections
+        assert not frames_of(run.fx, "harness_transcript")
+        assert not frames_of(run.fx, "transcript")
+    finally:
+        context.close()
+        run.fx.caps = caps
+        BODIES.pop(mid, None)
+
+
+def cell_both_verified_transport_identity(run):
+    exercise_both_transport_identity(run, True)
+
+
+def cell_both_legacy_transport_identity(run):
+    exercise_both_transport_identity(run, False)
+
+
 def cell_selected_session_history(run):
     selected = "quiet-retained-cross-origin"
     BODIES[selected] = "Synthetic old message from another recording node."
@@ -4946,6 +5065,9 @@ CELLS = {
     "selected-session-window": lambda run: cell_anchored_history_window(run, scoped=True),
     "empty-session-history": cell_empty_session_history,
     "selected-session-history": cell_selected_session_history,
+    "both-verified-transport-identity": cell_both_verified_transport_identity,
+    "both-legacy-transport-identity": cell_both_legacy_transport_identity,
+    "both-transport-identity-no-transcript": cell_both_transport_identity_requires_transcript_grant,
     "selected-session-reconnect": cell_selected_session_reconnect,
     "control-recovery-clean": lambda run: cell_control_recovery(run, "clean"),
     "control-recovery-drop": lambda run: cell_control_recovery(run, "drop"),

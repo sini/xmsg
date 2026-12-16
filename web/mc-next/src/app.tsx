@@ -236,7 +236,7 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
 /** "history": read-only rows at the address that no generation binding ties to this conversation. */
 type Scope = "history" | "bound";
 
-type ReadingRow = ChannelMessageRow & { localSendAlias?: string };
+type ReadingRow = ChannelMessageRow & { localSendAlias?: string; projectedReply?: boolean };
 
 type FoldRowEntry = { row: ReadingRow; text: Extract<RowText, { kind: "none" | "pending" }> };
 
@@ -290,6 +290,29 @@ function displayKey(item: Exclude<Item, { kind: "section" }>): DisplayKey {
 
 /** Rows with text stay in the reading stream; each non-text run with at least one settled reason
  * folds into one line so transient pending reads never split a fold. */
+function coalesceTransportRows(rows: ReadingRow[], text: Map<string, RowText>): ReadingRow[] {
+  const replies = new Map<string, ReadingRow | null>();
+  for (const row of rows) {
+    if (row.reply_id !== undefined && row.pushed_id) {
+      replies.set(row.pushed_id, replies.has(row.pushed_id) ? null : row);
+    }
+  }
+  const consumed = new Set<string>();
+  const merged = rows.map((row) => {
+    if (row.reply_id !== undefined || !row.message_id || !row.from || !row.to ||
+        row.from === "other node" || row.to === "other node") return row;
+    const reply = replies.get(row.message_id);
+    if (!reply || reply.from !== row.from || reply.to !== row.to || consumed.has(reply.key)) return row;
+    consumed.add(reply.key);
+    const plainText = text.get(row.key);
+    const replyText = text.get(reply.key);
+    if (replyText && (plainText?.kind === "none" ||
+        (replyText.kind === "text" && plainText?.kind !== "text"))) text.set(row.key, replyText);
+    return { ...row, stages: mergeChannelMessageRows(row, reply).stages, projectedReply: true };
+  });
+  return merged.filter((row) => !consumed.has(row.key));
+}
+
 export function readingItems(
   rows: ReadingRow[],
   texts: RowText[],
@@ -332,7 +355,7 @@ function signature(items: Item[], names: string): string {
     : it.kind === "section" ? `${it.key}:${it.label}`
     : it.kind === "outgoing" ? `${it.key}:${it.send.stage}:${it.send.code ?? ""}`
     : it.kind === "tx" ? `${it.key}:${it.ev.kind}`
-    : `${it.row.key}:${it.row.outgoing?.actor?.key ?? ""}:${it.row.outgoing?.actor?.name ?? ""}:${it.row.outgoing?.mine ?? ""}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
+    : `${it.row.key}:${it.row.outgoing?.actor?.key ?? ""}:${it.row.outgoing?.actor?.name ?? ""}:${it.row.outgoing?.mine ?? ""}:${it.row.projectedReply ?? false}:${it.text.kind}:${it.text.kind === "text" ? it.text.text.length : ""}`).join("|");
 }
 
 interface ListProps {
@@ -704,7 +727,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
     : actor?.name ?? "via Mission Control";
   const hue = actor ? Number.parseInt(actor.key.slice(0, 8), 16) % 360 : undefined;
   return (
-    <li class={`mc-msg${isOutgoing ? " mc-outgoing" : ""}${row.reply_id !== undefined ? " mc-reply" : ""}${text.kind === "pending" ? " mc-pending" : ""}`}
+    <li class={`mc-msg${isOutgoing ? " mc-outgoing" : ""}${(row.reply_id !== undefined || row.projectedReply) ? " mc-reply" : ""}${text.kind === "pending" ? " mc-pending" : ""}`}
       data-outgoing-actor={actor?.key} style={hue === undefined ? undefined : { "--mc-actor-hue": hue }}
       data-item={row.key} data-lane="xmsg" data-scope={scope} data-pending={text.kind === "pending" ? "" : undefined}
       aria-busy={text.kind === "pending" ? "true" : undefined}>
@@ -713,7 +736,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
         <span class="mc-who" title={from.title}>{isOutgoing ? label : from.text}</span>
         <span class="mc-arrow" aria-hidden="true">→</span>
         <span class="mc-who" title={to.title}>{to.text}</span>
-        {row.reply_id !== undefined ? <span class="mc-tag">reply</span> : null}
+        {row.reply_id !== undefined || row.projectedReply ? <span class="mc-tag">reply</span> : null}
         <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
       </div>
       {text.kind === "text"
@@ -753,7 +776,7 @@ function FoldRow({ item, names, serverNow, folds }: {
             const to = names(row.to);
             return (
               <li key={row.key}><span title={from.title}>{from.text}</span> → <span title={to.title}>{to.text}</span> · {formatWhen(row.first_at * 1000, serverNow)}
-                {row.reply_id !== undefined ? " · reply" : ""}{text.kind === "none" ? (whys.size > 1 ? ` · ${plainWhy(text.why)}` : "") : " · loading"}</li>
+                {row.reply_id !== undefined || row.projectedReply ? " · reply" : ""}{text.kind === "none" ? (whys.size > 1 ? ` · ${plainWhy(text.why)}` : "") : " · loading"}</li>
             );
           })}
         </ul>
@@ -1345,8 +1368,11 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     const text = localTexts.get(row.key);
     return text !== undefined ? { kind: "text", text, truncated: false } : rowText(store, row, access, conv.id);
   });
-  const { bound, history } = partition(rows, conv, client.bindings);
+  const filter = chosen ?? "both";
   const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
+  const displayRows = filter === "both" && !rawTrace && filters.xmsgReply && filters.xmsgSend &&
+    access.transcript && client.has("reply_transport_ids") ? coalesceTransportRows(rows, textOf) : rows;
+  const { bound, history } = partition(displayRows, conv, client.bindings);
 
   const preferred = harnessTarget(client, conv);
   const binding = JSON.stringify([conv.key, activity?.state_epoch]);
@@ -1358,7 +1384,6 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
     : read.node === target.node && read.session === target.session &&
       (target.live ? !!read.liveBefore && read.liveBefore.incarnation === live?.checkpoint?.incarnation : !read.liveBefore))
     ? read : null;
-  const filter = chosen ?? "both";
   const showXmsg = filter !== "transcript";
   const showHarness = filter !== "xmsg" && hasAnyTranscriptFilter(filters);
   const searchedHistory = useRef(new Set<string>());

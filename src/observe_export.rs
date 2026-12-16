@@ -17,8 +17,11 @@ pub enum Error {
     InvalidSource,
 }
 
+pub(crate) const REPLY_ID_HEADER: &str = "x-xmsg-observe-reply-id";
+
 #[derive(Clone, Debug)]
 pub struct Scope {
+    pub(crate) reply_transport_ids: bool,
     pub(crate) recipient_receipts: bool,
     node: String,
     targets: Option<BTreeSet<String>>,
@@ -63,6 +66,7 @@ impl Scope {
         let fingerprint = hex::encode(Sha256::digest(encoded));
         Ok(Self {
             recipient_receipts: false,
+            reply_transport_ids: false,
             node: node.into(),
             targets,
             effective_labels,
@@ -682,6 +686,8 @@ pub struct ExportEvent {
     pub message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -797,7 +803,7 @@ fn canonical_endpoint(value: &str, local_node: &str) -> Option<String> {
 fn valid_time(value: i64) -> bool {
     (0..=MAX_TIME).contains(&value)
 }
-fn correlation(value: &Option<String>) -> Option<String> {
+pub(crate) fn correlation(value: &Option<String>) -> Option<String> {
     value
         .as_ref()
         .filter(|value| {
@@ -1041,6 +1047,12 @@ pub fn project_page(
             observed_at: event.observed_at,
             persisted_at: event.persisted_at,
             kind: ev_kind,
+            pushed_id: (scope.reply_transport_ids
+                && from.is_some()
+                && to.is_some()
+                && observation.reply_id.is_some_and(|id| id > 0))
+            .then(|| correlation(&observation.pushed_id))
+            .flatten(),
             from,
             to,
             message_id: correlation(&observation.message_id),
@@ -1449,6 +1461,7 @@ mod tests {
                 to: Some("svc:bot".into()),
                 message_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FAV".into()),
                 reply_id: Some(42),
+                pushed_id: None,
                 thread_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FAX".into()),
                 outcome: Some("delivered".into()),
                 reason: None,
@@ -1912,6 +1925,35 @@ mod tests {
         );
         assert_eq!(w["next"].as_i64().unwrap() + 1, out.events.len() as i64 + 1);
     }
+    #[test]
+    fn reply_transport_id_is_opt_in_and_survives_collector_canonicalization() {
+        let mut source = event(1);
+        source.observation.kind = "reply_recorded".into();
+        source.observation.pushed_id = Some("pushed-reply-id".into());
+        let mut grant = scope(None, false);
+        let legacy = wire(vec![source.clone()], &grant);
+        assert!(legacy["events"][0].get("pushed_id").is_none());
+
+        grant.reply_transport_ids = true;
+        let annotated = wire(vec![source], &grant);
+        assert_eq!(annotated["events"][0]["pushed_id"], "pushed-reply-id");
+        let page =
+            crate::observe_collector_decode::decode_page(&serde_json::to_vec(&annotated).unwrap())
+                .unwrap();
+        assert_eq!(
+            page.page.events[0].pushed_id.as_deref(),
+            Some("pushed-reply-id")
+        );
+        let stored = crate::observe_collector_decode::decode_event(
+            &serde_json::to_vec(&page.page.events[0]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored.event.pushed_id.as_deref(), Some("pushed-reply-id"));
+        assert!(String::from_utf8(stored.canonical)
+            .unwrap()
+            .contains("pushed-reply-id"));
+    }
+
     #[test]
     fn correlation_ids_are_bounded_opaque_bus_tokens() {
         let s = scope(None, false);

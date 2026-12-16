@@ -42,6 +42,7 @@ fn page(sequence: i64) -> ExportPage {
             to: None,
             message_id: None,
             reply_id: None,
+            pushed_id: None,
             thread_id: None,
             outcome: None,
             reason: None,

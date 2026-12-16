@@ -320,6 +320,7 @@ async fn cli_fixture(ca_mode: bool) {
             to: Some(endpoint.clone()),
             message_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FAV".into()),
             reply_id: None,
+            pushed_id: None,
             thread_id: None,
             outcome: Some(Outcome::Queued),
             reason: None,

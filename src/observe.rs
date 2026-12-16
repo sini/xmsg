@@ -61,6 +61,8 @@ pub struct Observation {
     pub to: Option<String>,
     pub message_id: Option<String>,
     pub reply_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_id: Option<String>,
     pub thread_id: Option<String>,
     pub outcome: Option<String>,
     pub reason: Option<String>,
@@ -100,6 +102,7 @@ impl Observation {
                 self.from.as_deref(),
                 self.to.as_deref(),
                 self.message_id.as_deref(),
+                self.pushed_id.as_deref(),
                 self.thread_id.as_deref(),
                 self.outcome.as_deref(),
                 self.reason.as_deref(),

@@ -262,6 +262,7 @@ fn allows_endpoint(scope: &Scope, node: &str, id: &str) -> bool {
 }
 
 pub(super) struct Projection<'a> {
+    pub(super) reply_transport_ids: bool,
     pub viewer: bool,
     pub scope: &'a Scope,
     pub grants: &'a [Scope],
@@ -375,6 +376,9 @@ impl Projection<'_> {
             }
             _ => false,
         });
+        if redacted || !self.reply_transport_ids {
+            projected.pushed_id = None;
+        }
         if redacted {
             projected.recipient_receipt = None;
         }
@@ -658,6 +662,7 @@ mod tests {
             to: Some("private@n2".into()),
             message_id: Some("m1".into()),
             reply_id: None,
+            pushed_id: None,
             thread_id: Some("m1".into()),
             outcome: None,
             reason: None,
@@ -729,6 +734,7 @@ mod tests {
             ("viewer embargo", &viewer, &a, false, None),
         ] {
             let projection = Projection {
+                reply_transport_ids: false,
                 viewer: principal.class == Class::Viewer,
                 scope,
                 grants: grants(principal),
@@ -769,6 +775,7 @@ mod tests {
         }
 
         let projection = Projection {
+            reply_transport_ids: false,
             viewer: false,
             scope: &a,
             grants: grants(&operator),
@@ -823,6 +830,7 @@ mod tests {
             to: Some("private@laptop".into()),
             message_id: None,
             reply_id: None,
+            pushed_id: None,
             thread_id: None,
             outcome: None,
             reason: None,
@@ -839,6 +847,7 @@ mod tests {
             (&[Scope::Fleet][..], true, false),
         ] {
             let projection = Projection {
+                reply_transport_ids: false,
                 viewer: false,
                 scope: &session,
                 grants,

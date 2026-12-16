@@ -75,6 +75,7 @@ fn hostile_view() -> NodeView {
             to: Some("svc:one@fixture.node".into()),
             message_id: Some("message".into()),
             reply_id: None,
+            pushed_id: None,
             thread_id: None,
             outcome: None,
             reason: None,

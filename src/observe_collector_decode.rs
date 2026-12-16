@@ -99,6 +99,12 @@ fn decode_value(mut value: Value) -> Result<DecodedEvent, DecodeError> {
         }
     };
     let event: ExportEvent = serde_json::from_value(value).map_err(|_| DecodeError)?;
+    if event.pushed_id.is_some()
+        && (event.reply_id.is_none_or(|id| id <= 0)
+            || crate::observe_export::correlation(&event.pushed_id).is_none())
+    {
+        return Err(DecodeError);
+    }
     let canonical = canonical_event(&event, &kind)?;
     if canonical.len() > MAX_EVENT_BYTES {
         return Err(DecodeError);
@@ -124,6 +130,8 @@ fn canonical_event(event: &ExportEvent, kind: &str) -> Result<Vec<u8>, DecodeErr
         #[serde(skip_serializing_if = "Option::is_none")]
         reply_id: Option<i64>,
         #[serde(skip_serializing_if = "Option::is_none")]
+        pushed_id: &'a Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         thread_id: &'a Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         outcome: Option<crate::observe_export::Outcome>,
@@ -145,6 +153,7 @@ fn canonical_event(event: &ExportEvent, kind: &str) -> Result<Vec<u8>, DecodeErr
         to: &event.to,
         message_id: &event.message_id,
         reply_id: event.reply_id,
+        pushed_id: &event.pushed_id,
         thread_id: &event.thread_id,
         outcome: event.outcome,
         reason: event.reason,
