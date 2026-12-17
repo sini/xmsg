@@ -193,17 +193,26 @@ impl State {
         node: &str,
         community: bool,
     ) -> bool {
-        !self.node_masked(node)
-            && self.command_record(&record.record_id).is_ok_and(|current| {
+        if self.node_masked(node) {
+            return false;
+        }
+        if community {
+            self.community_enabled
+                && self.records.get(&record.record_id).is_some_and(|entry| {
+                    !entry.record.revoked
+                        && fresh(&entry.record, now())
+                        && entry.record.policy_generation == record.policy_generation
+                        && entry.record.grants == record.grants
+                        && entry.record.class == Class::Community
+                })
+        } else {
+            self.command_record(&record.record_id).is_ok_and(|current| {
                 current.policy_generation == record.policy_generation
                     && current.grants == record.grants
-                    && if community {
-                        self.community_entitled(&current).unwrap_or(false)
-                    } else {
-                        current.class != Class::Viewer
-                            && current.grants.allows_transcript_node(node)
-                    }
+                    && current.class != Class::Viewer
+                    && current.grants.allows_transcript_node(node)
             })
+        }
     }
 }
 
