@@ -2994,7 +2994,7 @@ impl SendMode {
 pub(crate) fn validate_service_not_expired(expires_at: Option<i64>) -> Result<(), AppError> {
     if let Some(deadline) = expires_at {
         if deadline <= storage::now_epoch_secs() {
-            return Err(AppError::BadRequest(
+            return Err(AppError::AcceptanceExpired(
                 "service delivery deadline has expired".to_string(),
             ));
         }
@@ -3008,7 +3008,7 @@ pub(crate) fn validate_service_expiry(expires_at: Option<i64>) -> Result<(), App
     };
     let now = storage::now_epoch_secs();
     if expires_at <= now {
-        return Err(AppError::BadRequest(
+        return Err(AppError::AcceptanceExpired(
             "service delivery deadline has expired".into(),
         ));
     }
