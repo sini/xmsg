@@ -8221,6 +8221,153 @@ async fn legacy_leaf_can_refuse_the_batch_as_one_control() {
     assert_eq!(xmsg::observe_relay::test_hooks::pending(&f.state), 0);
 }
 
+#[derive(Default)]
+struct TextAuditCommitState {
+    attempts: std::sync::atomic::AtomicUsize,
+    release: Mutex<bool>,
+    wake: std::sync::Condvar,
+    hold_at: Option<usize>,
+    reject: bool,
+}
+
+struct TextAuditCommitProbe<'a> {
+    db: &'a Mutex<rusqlite::Connection>,
+    state: Box<TextAuditCommitState>,
+}
+
+impl<'a> TextAuditCommitProbe<'a> {
+    fn install(f: &'a RelayFixture, hold_at: Option<usize>, reject: bool) -> Self {
+        let probe = Self {
+            db: &f.leaf_state.db,
+            state: Box::new(TextAuditCommitState {
+                hold_at,
+                reject,
+                ..Default::default()
+            }),
+        };
+        let db = probe.db.lock().unwrap();
+        // The boxed callback state stays alive and the hook is removed under the same DB guard.
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(
+                db.handle(),
+                Some(probe_text_audit_commit),
+                std::ptr::from_ref(probe.state.as_ref()).cast_mut().cast(),
+            );
+        }
+        probe
+    }
+
+    fn attempts(&self) -> usize {
+        self.state
+            .attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+unsafe extern "C" fn probe_text_audit_commit(context: *mut std::ffi::c_void) -> std::ffi::c_int {
+    let state = unsafe { &*context.cast::<TextAuditCommitState>() };
+    let attempt = state
+        .attempts
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        + 1;
+    if state.hold_at == Some(attempt) {
+        let released = state.release.lock().unwrap();
+        let _wait = state
+            .wake
+            .wait_timeout_while(released, Duration::from_secs(10), |released| !*released);
+    }
+    i32::from(state.reject)
+}
+
+impl Drop for TextAuditCommitProbe<'_> {
+    fn drop(&mut self) {
+        *self.state.release.lock().unwrap() = true;
+        self.state.wake.notify_all();
+        let db = self.db.lock().unwrap();
+        unsafe {
+            rusqlite::ffi::sqlite3_commit_hook(db.handle(), None, std::ptr::null_mut());
+        }
+    }
+}
+
+async fn request_text_batch(f: &RelayFixture, query: Vec<u8>) -> (u16, Vec<u8>) {
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        f.request(&f.collector, "POST", &f.texts_uri(), query, &[]),
+    )
+    .await
+    .expect("text batch did not return within the fixture bound")
+}
+
+fn seed_text_audit_body(f: &RelayFixture) {
+    let db = f.leaf_state.db.lock().unwrap();
+    xmsg::message_body::install(&db, Some(3600)).unwrap();
+    db.execute(
+        "INSERT INTO message_bodies VALUES ('m-one', ?1, 'kept inside the leaf', 0)",
+        [xmsg::storage::now_epoch_secs()],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn text_batch_audit_commit_failure_never_releases_items() {
+    let (f, _, _listener) = push_fixture(false).await;
+    seed_text_audit_body(&f);
+    let query = br#"{"v":2,"items":[{"message_id":"m-one"}]}"#.to_vec();
+    {
+        let probe = TextAuditCommitProbe::install(&f, None, true);
+        let (status, response) = request_text_batch(&f, query.clone()).await;
+        assert_eq!(probe.attempts(), 1);
+        assert_eq!(status, 503);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response).unwrap(),
+            json!({"error":"unreachable"})
+        );
+    }
+    {
+        let db = f.leaf_state.db.lock().unwrap();
+        let rows: i64 = db
+            .query_row("SELECT count(*) FROM message_body_audit", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+    let (status, bytes) = request_text_batch(&f, query).await;
+    assert_eq!(status, 200);
+    let page: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(page["items"][0]["body"]["text"], "kept inside the leaf");
+}
+
+#[tokio::test]
+async fn text_batch_stalled_audit_commit_releases_hub_slot() {
+    let (f, _, _listener) = push_fixture(false).await;
+    seed_text_audit_body(&f);
+    let query = br#"{"v":2,"items":[{"message_id":"m-one"}]}"#.to_vec();
+    let metrics = xmsg::observe_relay::test_hooks::controls(&f.state);
+    {
+        let probe = TextAuditCommitProbe::install(&f, Some(1), false);
+        let (status, bytes) = request_text_batch(&f, query.clone()).await;
+        assert_eq!(probe.attempts(), 1);
+        assert_eq!(status, 503);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"unreachable"})
+        );
+        assert_eq!(
+            metrics
+                .deadline_expiries
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            xmsg::observe_relay::test_hooks::reservations(&f.state),
+            (0, 0)
+        );
+    }
+    assert_eq!(request_text_batch(&f, query).await.0, 200);
+}
+
 #[tokio::test]
 async fn text_batch_above_legacy_push_cap_uses_its_own_ingress() {
     let (f, address, _listener) = push_fixture(false).await;
@@ -8243,16 +8390,11 @@ async fn text_batch_above_legacy_push_cap_uses_its_own_ingress() {
     assert_eq!(send_push_raw(address, &f.hub, &f.leaf, &raw).await.0, 400);
 
     let metrics = xmsg::observe_relay::test_hooks::controls(&f.state);
+    let probe = TextAuditCommitProbe::install(&f, Some(2), false);
     let started = std::time::Instant::now();
-    let (status, bytes) = f
-        .request(
-            &f.collector,
-            "POST",
-            &f.texts_uri(),
-            query.into_bytes(),
-            &[],
-        )
-        .await;
+    let (status, bytes) = request_text_batch(&f, query.into_bytes()).await;
+    let commits = probe.attempts();
+    drop(probe);
     assert_eq!(
         status,
         200,
@@ -8264,7 +8406,31 @@ async fn text_batch_above_legacy_push_cap_uses_its_own_ingress() {
             > 0,
         String::from_utf8_lossy(&bytes)
     );
+    assert_eq!(commits, 1);
     let page: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(page["node"], f.leaf.node);
     assert_eq!(page["items"].as_array().unwrap().len(), 100);
+    let db = f.leaf_state.db.lock().unwrap();
+    let mut statement = db
+        .prepare(
+            "SELECT peer, route, message_id, disposition, response_bytes
+         FROM message_body_audit ORDER BY sequence",
+        )
+        .unwrap();
+    let mut rows = statement.query([]).unwrap();
+    for item in &items {
+        let row = rows.next().unwrap().expect("one audit row per text item");
+        assert_eq!(row.get::<_, String>(0).unwrap(), f.collector.node);
+        assert_eq!(
+            row.get::<_, String>(1).unwrap(),
+            format!("relay:{}", f.hub.full())
+        );
+        assert_eq!(
+            row.get::<_, String>(2).unwrap(),
+            item["message_id"].as_str().unwrap()
+        );
+        assert_eq!(row.get::<_, String>(3).unwrap(), "disabled");
+        assert_eq!(row.get::<_, i64>(4).unwrap(), 0);
+    }
+    assert!(rows.next().unwrap().is_none());
 }
