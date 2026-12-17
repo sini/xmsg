@@ -49,9 +49,9 @@ def b64url(data: bytes) -> str:
 
 
 def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
 
 
 def openssl_gen_pki(work: Path) -> dict:
@@ -351,6 +351,8 @@ def start_oidc_idp(pki: dict, issuer_origin: str, port: int, hits: list) -> sock
             self.wfile.write(tok)
 
     srv = socketserver.ThreadingTCPServer(("127.0.0.1", port), Handler)
+    if port == 0:
+        issuer_origin = f"{issuer_origin}:{srv.server_address[1]}"
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(str(pki["idp_crt"]), str(pki["idp_key"]))
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
@@ -358,7 +360,7 @@ def start_oidc_idp(pki: dict, issuer_origin: str, port: int, hits: list) -> sock
     return srv
 
 
-def start_reverse_proxy(pki: dict, proxy_port: int, backend_port: int, mutant: str, *, upgrades=None) -> socketserver.ThreadingTCPServer:
+def start_reverse_proxy(pki: dict, proxy_port: int, backend_port: int | None, mutant: str, *, upgrades=None) -> socketserver.ThreadingTCPServer:
     """Loopback HTTPS reverse proxy forwarding HTTP + WebSocket upgrades to observe-collector."""
 
     def read_http_head(sock) -> tuple[bytes, bytes]:
@@ -427,7 +429,9 @@ def start_reverse_proxy(pki: dict, proxy_port: int, backend_port: int, mutant: s
                         break
                     body.extend(chunk)
 
-                backend = socket.create_connection(("127.0.0.1", backend_port), timeout=10)
+                if self.server.backend_port is None:
+                    return
+                backend = socket.create_connection(("127.0.0.1", self.server.backend_port), timeout=10)
                 raw_req = (req_line + "\r\n" + "\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin-1") + bytes(body)
                 backend.sendall(raw_req)
 
@@ -531,6 +535,7 @@ def start_reverse_proxy(pki: dict, proxy_port: int, backend_port: int, mutant: s
                         pass
 
     srv = ProxyServer(("127.0.0.1", proxy_port), Handler)
+    srv.backend_port = backend_port
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(str(pki["proxy_crt"]), str(pki["proxy_key"]))
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
@@ -684,24 +689,17 @@ def main() -> int:
         src_state.multi = args.next_multi
         src_srv, src_port = start_source_node(pki, src_state)
 
-        idp_port = free_port()
         # A different site from the proxy origin, so the callback is a cross-site navigation.
-        idp_origin = f"https://localhost:{idp_port}"
         idp_hits = []
-        idp_srv = start_oidc_idp(pki, idp_origin, idp_port, idp_hits)
-        # A second mock issuer as a community-only provider. It issues the owner's allowlisted
-        # email and the same sub, which must still sign in as a community observer only.
-        community_port = free_port()
-        community_origin = f"https://127.0.0.1:{community_port}"
+        idp_srv = start_oidc_idp(pki, "https://localhost", 0, idp_hits)
+        idp_origin = f"https://localhost:{idp_srv.server_address[1]}"
+        # A second mock issuer, admitted only as a community observer.
         community_hits = []
-        community_srv = start_oidc_idp(pki, community_origin, community_port, community_hits)
+        community_srv = start_oidc_idp(pki, "https://127.0.0.1", 0, community_hits)
+        community_origin = f"https://127.0.0.1:{community_srv.server_address[1]}"
 
-        # Reserve the collector port until the proxy has bound its own port.
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            collector_port = reservation.getsockname()[1]
-            proxy_srv = start_reverse_proxy(pki, 0, collector_port, args.mutant)
-            proxy_port = proxy_srv.server_address[1]
+        proxy_srv = start_reverse_proxy(pki, 0, None, args.mutant)
+        proxy_port = proxy_srv.server_address[1]
         proxy_origin = f"https://127.0.0.1:{proxy_port}"
 
         secret_file = work / "oidc-secret"
@@ -757,7 +755,7 @@ def main() -> int:
                 args.xmsg_bin, "observe-collector",
                 "--config", str(cfg_path),
                 "--state-dir", str(state_dir),
-                "--listen", f"127.0.0.1:{collector_port}",
+                "--listen", "127.0.0.1:0",
             ],
             env=env,
             stdout=collector_log.open("wb"),
@@ -767,9 +765,20 @@ def main() -> int:
             # Wait for collector HTTP listener & initial source poll
             deadline = time.monotonic() + 20
             ready = False
+            collector_port = None
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     raise RuntimeError(f"observe-collector exited early ({proc.returncode}) idp_hits={idp_hits}:\n{collector_log.read_text()}")
+                if collector_port is None:
+                    for line in collector_log.read_text().splitlines():
+                        host, _, port = line.partition(":")
+                        if host == "127.0.0.1" and port.isdecimal() and 0 < int(port) <= 65535:
+                            collector_port = int(port)
+                            proxy_srv.backend_port = collector_port
+                            break
+                    if collector_port is None:
+                        time.sleep(0.15)
+                        continue
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{collector_port}/", timeout=2) as r:
                         if r.status == 200 and src_state.snapshot_hits >= 1:
@@ -959,6 +968,7 @@ def main() -> int:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait()
             src_srv.shutdown()
             idp_srv.shutdown()
             community_srv.shutdown()
