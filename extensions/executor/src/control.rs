@@ -819,6 +819,7 @@ impl ControlService {
                         | Verb::Stop
                         | Verb::Events
                         | Verb::Interrupt
+                        | Verb::Lookup
                 )
             {
                 return Err(ErrorCode::NotSupported);

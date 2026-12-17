@@ -893,3 +893,56 @@ fn remote_interrupt_and_replace_are_fresh_replayable_remote_effects() {
         assert_eq!(old["code"], "deadline_expired", "{verb}: {old}");
     }
 }
+
+#[test]
+fn remote_lookup_only_returns_same_issuer_requests_with_no_existence_leak() {
+    let f = base();
+    let other_remote = "remote:collector.fixture/https://issuer.other#subject-2";
+    let c = configuration(
+        &f,
+        true,
+        vec![
+            grant(REMOTE, Verb::Dispatch, team()),
+            grant(other_remote, Verb::Dispatch, team()),
+        ],
+    );
+    let service = service(&c);
+    let admitted = as_remote(&service, dispatch_request("remote-op-1"));
+    assert_eq!(state(&admitted), "allowed", "{admitted}");
+    let lookup_req = |id: &str| {
+        json!({
+            "version": 1,
+            "request_id": id,
+            "target": null,
+            "verb": "lookup",
+            "args": {"request_id": id},
+            "deadline": null,
+        })
+    };
+    let same = as_remote(&service, lookup_req("remote-op-1"));
+    assert_eq!(same["status"], "ok", "{same}");
+    assert_eq!(same["result"]["receipt"], admitted["result"]["receipt"]);
+    let other = as_remote_at(
+        &service,
+        other_remote,
+        NOW * 1000,
+        lookup_req("remote-op-1"),
+    );
+    let missing = as_remote_at(
+        &service,
+        other_remote,
+        NOW * 1000,
+        lookup_req("does-not-exist"),
+    );
+    assert_eq!(other["status"], "error", "{other}");
+    assert_eq!(other["code"], "not_found", "{other}");
+    assert_eq!(other, missing, "different issuer must not leak existence");
+    let rows: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row("SELECT COUNT(*) FROM admissions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "lookup must stay read-only");
+}

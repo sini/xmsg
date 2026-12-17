@@ -653,7 +653,7 @@ pub(crate) struct OperationReceipt {
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum LifecycleTarget {
+pub(super) enum LifecycleTarget {
     Team {
         team_id: String,
     },
@@ -1714,7 +1714,7 @@ struct LifecycleCommandCall<'a> {
 struct LifecycleCommandRequest<'a> {
     version: u16,
     request_id: &'a str,
-    target: &'a LifecycleTarget,
+    target: Option<&'a LifecycleTarget>,
     #[serde(flatten)]
     action: LifecycleVerb<'a>,
     deadline: Option<i64>,
@@ -1742,6 +1742,9 @@ enum LifecycleVerb<'a> {
         expires_at: i64,
         answers: &'a std::collections::BTreeMap<String, Vec<String>>,
     },
+    Lookup {
+        request_id: &'a str,
+    },
 }
 
 #[derive(Serialize)]
@@ -1762,19 +1765,56 @@ impl LocalExecutorSubmitter {
         request_id: &str,
         action: ExecutorAction<'_>,
     ) -> ExecutorOutcome {
-        submit_executor_action(request_id, action, |call| {
-            let socket = self.socket.clone();
-            async move {
-                let payload = encode(&call);
-                tokio::task::spawn_blocking(move || {
-                    payload.and_then(|payload| exchange(&socket, &payload))
-                })
-                .await
-                .unwrap_or(Err(ExchangeError::Ambiguous))
-            }
+        submit_executor_action(request_id, action, |call| self.exchange_call(call)).await
+    }
+
+    pub(super) async fn lookup(
+        &self,
+        request_id: &str,
+        target: &LifecycleTarget,
+        dispatch: bool,
+    ) -> ExecutorOutcome {
+        lookup_executor_action(request_id, target, dispatch, |call| {
+            self.exchange_call(call)
         })
         .await
     }
+
+    async fn exchange_call(
+        &self,
+        call: serde_json::Value,
+    ) -> Result<WireReply<ControlReply>, ExchangeError> {
+        let socket = self.socket.clone();
+        let payload = encode(&call);
+        tokio::task::spawn_blocking(move || payload.and_then(|payload| exchange(&socket, &payload)))
+            .await
+            .unwrap_or(Err(ExchangeError::Ambiguous))
+    }
+}
+
+pub(super) async fn lookup_executor_action<F>(
+    request_id: &str,
+    target: &LifecycleTarget,
+    dispatch: bool,
+    mut exchange: impl FnMut(serde_json::Value) -> F,
+) -> ExecutorOutcome
+where
+    F: std::future::Future<Output = Result<WireReply<ControlReply>, ExchangeError>>,
+{
+    let call = LifecycleCommandCall {
+        request: LifecycleCommandRequest {
+            version: 1,
+            request_id,
+            target: None,
+            action: LifecycleVerb::Lookup { request_id },
+            deadline: None,
+        },
+    };
+    let Ok(value) = serde_json::to_value(&call) else {
+        return refused("executor_refused", Some("malformed_frame".into()));
+    };
+    let reply = exchange(value).await;
+    classify(reply, request_id, target, dispatch)
 }
 
 const PRECOMMIT_RETRY_ATTEMPTS: usize = 4;
@@ -1880,7 +1920,7 @@ where
         request: LifecycleCommandRequest {
             version: 1,
             request_id,
-            target: &target,
+            target: Some(&target),
             action,
             deadline: None,
         },

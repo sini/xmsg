@@ -4424,6 +4424,35 @@ def cell_interrupt_turn_replaced(run):
         context.close()
 
 
+def cell_interrupt_refreshed_to_not_written(run):
+    """An admitted interrupt that later settles to unknown then not_written updates in place."""
+    offer_interrupt(run.fx, "turn-1")
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        open_session_menu(page, "actions")
+        page.get_by_role("button", name="Review interrupt").click()
+        review = page.get_by_role("group", name="Confirm interrupt")
+        review.get_by_role("button", name="Confirm interrupt").click()
+        rid = frames_of(run.fx, "commit")[0]["request_id"]
+        expect(page.locator("[data-interrupt-state='admitted']")).to_contain_text("Cancel requested")
+        run.fx.send({
+            "v": 1, "type": "receipt", "request_id": rid, "receipt_id": "receipt_" + rid,
+            "at": NOW_MS + 500, "outcome": "admitted",
+            "executor": {"receipt": {"submission": "unknown"}},
+        })
+        unknown = page.locator("[data-interrupt-state='unknown']")
+        expect(unknown).to_contain_text("unknown (executor didn't confirm)")
+        expect(unknown).to_contain_text(rid)
+        run.fx.send({
+            "v": 1, "type": "receipt", "request_id": rid, "receipt_id": "receipt_" + rid,
+            "at": NOW_MS + 600, "outcome": "admitted",
+            "executor": {"receipt": {"submission": "not_written"}},
+        })
+        expect(page.locator("[data-interrupt-state='not_written']")).to_contain_text("Nothing was sent")
+    finally:
+        context.close()
+
+
 def cell_merged_timeline(run):
     """A delayed harness lane remains provisional while xmsg is visible, then interleaves."""
     run.fx.harness_live = True
@@ -7353,6 +7382,7 @@ CELLS = {
     "addr-service-name": cell_addr_service_name,
     "addr-unknown-short": cell_addr_unknown_short,
     "addr-masked-outside": cell_addr_masked_outside,
+    "interrupt-refreshed-to-not-written": cell_interrupt_refreshed_to_not_written,
     "a11y-keyboard-and-roles": cell_a11y_keyboard_and_roles,
     "phone-portrait": cell_phone_portrait,
     "phone-landscape": cell_phone_landscape,

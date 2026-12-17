@@ -106,6 +106,15 @@ pub(super) struct Commands {
     remotes: Vec<RemoteExecutorConfig>,
     remote_client: std::sync::OnceLock<Arc<crate::observe_collector_net::Client>>,
     transport_phases: Arc<Mutex<HashMap<String, watch::Sender<TransportPhase>>>>,
+    executor_refreshes: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+    #[cfg(test)]
+    executor_refresh_timing: Mutex<
+        Option<(
+            std::time::Duration,
+            std::time::Duration,
+            std::time::Duration,
+        )>,
+    >,
     approval_channel: Option<ApprovalChannelConfig>,
     send: Option<plane_a::SendConfig>,
     leaf: plane_a::LeafRouter,
@@ -281,6 +290,9 @@ impl Commands {
             remotes: Vec::new(),
             remote_client: std::sync::OnceLock::new(),
             transport_phases: Arc::default(),
+            executor_refreshes: Arc::default(),
+            #[cfg(test)]
+            executor_refresh_timing: Mutex::default(),
             approval_channel: None,
             send: None,
             leaf: plane_a::LeafRouter::default(),
@@ -1106,6 +1118,57 @@ fn executor_request_id(principal: &str, request_id: &str) -> String {
     format!("mc-{}", hex::encode(&digest.finalize()[..16]))
 }
 
+fn executor_receipt_needs_refresh(executor_json: Option<&str>) -> bool {
+    executor_json
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .is_some_and(|value| value["receipt"]["submission"].as_str() == Some("not_attempted"))
+}
+
+fn executor_value_can_settle(value: &Value) -> bool {
+    matches!(
+        value["receipt"]["submission"].as_str(),
+        Some("not_attempted" | "unknown")
+    )
+}
+
+fn executor_target_and_dispatch(
+    request: &StoredCommandRequest,
+) -> Option<(super::executor_wire::LifecycleTarget, bool, &str)> {
+    use super::executor_wire::LifecycleTarget;
+    let executor = match request {
+        StoredCommandRequest::Send(s)
+        | StoredCommandRequest::Dispatch(s)
+        | StoredCommandRequest::Stop(s)
+        | StoredCommandRequest::Interrupt(s)
+        | StoredCommandRequest::Replace(s)
+        | StoredCommandRequest::Choose(s) => s.executor.as_ref()?,
+        StoredCommandRequest::Decide(_) => return None,
+    };
+    let target = match &executor.target.selector {
+        ExecutorSelector::Team { team_id } => LifecycleTarget::Team {
+            team_id: team_id.clone(),
+        },
+        ExecutorSelector::Execution {
+            session_id,
+            generation,
+        } => LifecycleTarget::Execution {
+            session_id: session_id.clone(),
+            generation: *generation,
+        },
+        ExecutorSelector::Turn {
+            session_id,
+            generation,
+            turn_id,
+        } => LifecycleTarget::Turn {
+            session_id: session_id.clone(),
+            generation: *generation,
+            turn_id: turn_id.clone(),
+        },
+    };
+    let is_dispatch = matches!(request, StoredCommandRequest::Dispatch(_));
+    Some((target, is_dispatch, &executor.target.node))
+}
+
 fn store_error(_: rusqlite::Error) -> Refusal {
     Refusal::UNAVAILABLE
 }
@@ -1389,8 +1452,9 @@ impl Issuer {
                 .choice_view(record, id, node, session_id, generation, turn_id, choice_id)
                 .await;
         }
+        let is_lookup = matches!(message, CommandRequest::Lookup { .. });
         #[cfg(feature = "mc-contracts")]
-        let refresh = self.commands.contracts() && matches!(message, CommandRequest::Lookup { .. });
+        let refresh = self.commands.contracts() && is_lookup;
         let io = self.authority_io().map_err(|_| Refusal::UNAVAILABLE)?;
         let issuer = Arc::clone(self);
         let owned_record = record.clone();
@@ -1406,6 +1470,12 @@ impl Issuer {
             let mut reply = reply?;
             self.refresh_destination(record, &mut reply).await?;
             return Ok(reply);
+        }
+        if is_lookup {
+            if let Ok(mut reply) = reply {
+                self.refresh_executor_lookup(record, &mut reply).await;
+                return Ok(reply);
+            }
         }
         reply
     }
@@ -3088,7 +3158,7 @@ impl Issuer {
     }
 
     fn settle_executor(
-        &self,
+        self: &Arc<Self>,
         row: Reservation,
         request: StoredCommandRequest,
         request_id: String,
@@ -3162,11 +3232,302 @@ impl Issuer {
         }
         if let Ok(Some(settled)) = store::reservation(&state.conn, &row.principal, &row.request_id)
         {
+            let needs_refresh = phase == Phase::Admitted
+                && executor_receipt_needs_refresh(settled.executor_json.as_deref());
             state.publish_command(
                 &row.record_id,
-                stored(&self.commands, None, &settled, false, request),
+                stored(&self.commands, None, &settled, false, request.clone()),
             );
+            drop(state);
+            if needs_refresh && tokio::runtime::Handle::try_current().is_ok() {
+                self.spawn_executor_refresh(settled, request, request_id);
+            }
         }
+    }
+
+    pub(super) fn resume_admitted_refreshes(self: &Arc<Self>) {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let rows = {
+            let Ok(state) = self.authority.locked() else {
+                return;
+            };
+            store::admitted_reservations(&state.conn).unwrap_or_default()
+        };
+        for row in rows {
+            let Ok(request) = decode(&row.request_json) else {
+                continue;
+            };
+            if request.is_executor() && executor_receipt_needs_refresh(row.executor_json.as_deref())
+            {
+                let request_id = executor_request_id(&row.principal, &row.request_id);
+                self.spawn_executor_refresh(row, request, request_id);
+            }
+        }
+    }
+
+    async fn refresh_executor_lookup(self: &Arc<Self>, record: &Record, reply: &mut Reply) {
+        let Some(request) = reply
+            .request
+            .as_ref()
+            .filter(|request| request.is_executor())
+            .cloned()
+        else {
+            return;
+        };
+        if reply.body["outcome"] != "admitted"
+            || !executor_value_can_settle(&reply.body["executor"])
+        {
+            return;
+        }
+        let row = {
+            let Ok(state) = self.authority.locked() else {
+                return;
+            };
+            let Ok(Some(row)) =
+                store::reservation(&state.conn, &record.principal, request.request_id())
+            else {
+                return;
+            };
+            row
+        };
+        let request_id = executor_request_id(&row.principal, &row.request_id);
+        let ExecutorOutcome::Admitted {
+            receipt,
+            session_id,
+        } = self.lookup_executor_once(&row, &request_id, &request).await
+        else {
+            return;
+        };
+        if receipt["submission"].as_str() == Some("not_attempted") {
+            return;
+        }
+        let mut body = json!({"request_id": request_id, "receipt": receipt});
+        if let Some(session_id) = session_id {
+            body["session_id"] = json!(session_id);
+        }
+        if let Some(updated) = self.publish_refreshed_executor(&row, &request, &body) {
+            let lookup = reply.body["lookup"] == true;
+            let id = reply.body["re"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok());
+            *reply = stored(&self.commands, id, &updated, lookup, request);
+        }
+    }
+
+    fn spawn_executor_refresh(
+        self: &Arc<Self>,
+        row: Reservation,
+        request: StoredCommandRequest,
+        request_id: String,
+    ) {
+        let key = (row.principal.clone(), row.request_id.clone());
+        {
+            let Ok(mut active) = self.commands.executor_refreshes.lock() else {
+                return;
+            };
+            if !active.insert(key.clone()) {
+                return;
+            }
+        }
+        let issuer = Arc::clone(self);
+        tokio::spawn(async move {
+            struct RefreshGuard {
+                active: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+                key: (String, String),
+            }
+            impl Drop for RefreshGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut active) = self.active.lock() {
+                        active.remove(&self.key);
+                    }
+                }
+            }
+            let _guard = RefreshGuard {
+                active: Arc::clone(&issuer.commands.executor_refreshes),
+                key,
+            };
+            let (base, cap, max_age) = issuer.executor_refresh_timing();
+            let elapsed_ms = issuer
+                .commands
+                .now()
+                .saturating_sub(row.requested_at)
+                .max(0) as u64;
+            let remaining = max_age.saturating_sub(std::time::Duration::from_millis(elapsed_ms));
+            let deadline = tokio::time::Instant::now() + remaining;
+            let mut attempt: usize = 0;
+            loop {
+                attempt = attempt.saturating_add(1);
+                match issuer
+                    .lookup_executor_once(&row, &request_id, &request)
+                    .await
+                {
+                    ExecutorOutcome::Admitted {
+                        receipt,
+                        session_id,
+                    } if receipt["submission"].as_str() != Some("not_attempted") => {
+                        let mut body = json!({"request_id": request_id, "receipt": receipt});
+                        if let Some(session_id) = session_id {
+                            body["session_id"] = json!(session_id);
+                        }
+                        issuer.publish_refreshed_executor(&row, &request, &body);
+                        return;
+                    }
+                    ExecutorOutcome::Admitted { .. }
+                    | ExecutorOutcome::Refused {
+                        code: "executor_unreachable" | "executor_busy",
+                        ..
+                    }
+                    | ExecutorOutcome::EffectUnknown => {}
+                    ExecutorOutcome::Refused { .. } => {}
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    if let Some(mut body) = row
+                        .executor_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    {
+                        if body["receipt"]["submission"].as_str() == Some("not_attempted") {
+                            body["receipt"]["submission"] = json!("unknown");
+                            issuer.publish_refreshed_executor(&row, &request, &body);
+                        }
+                    }
+                    return;
+                }
+                let delay = crate::backoff::jittered_backoff(base, cap, attempt)
+                    .min(deadline.saturating_duration_since(now));
+                tokio::time::sleep(delay).await;
+            }
+        });
+    }
+
+    fn executor_refresh_timing(
+        &self,
+    ) -> (
+        std::time::Duration,
+        std::time::Duration,
+        std::time::Duration,
+    ) {
+        #[cfg(test)]
+        if let Ok(guard) = self.commands.executor_refresh_timing.lock() {
+            if let Some(timing) = *guard {
+                return timing;
+            }
+        }
+        (
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(120),
+        )
+    }
+
+    fn publish_refreshed_executor(
+        &self,
+        row: &Reservation,
+        request: &StoredCommandRequest,
+        body: &Value,
+    ) -> Option<Reservation> {
+        let state = self.authority.locked().ok()?;
+        let updated = store::update_executor_receipt(
+            &state.conn,
+            &row.receipt_id,
+            &body.to_string(),
+            self.commands.now(),
+        )
+        .ok()?;
+        if !updated {
+            return None;
+        }
+        let settled = store::reservation(&state.conn, &row.principal, &row.request_id)
+            .ok()
+            .flatten()?;
+        state.publish_command(
+            &row.record_id,
+            stored(&self.commands, None, &settled, false, request.clone()),
+        );
+        Some(settled)
+    }
+
+    async fn lookup_executor_once(
+        self: &Arc<Self>,
+        row: &Reservation,
+        request_id: &str,
+        request: &StoredCommandRequest,
+    ) -> ExecutorOutcome {
+        let Some((target, is_dispatch, node)) = executor_target_and_dispatch(request) else {
+            return ExecutorOutcome::Refused {
+                code: "unattested",
+                executor_code: None,
+            };
+        };
+        if self.commands.is_remote(node) {
+            let Some(client) = self.commands.remote_client.get() else {
+                return ExecutorOutcome::Refused {
+                    code: "executor_unreachable",
+                    executor_code: None,
+                };
+            };
+            let actor = {
+                let Ok(state) = self.authority.locked() else {
+                    return ExecutorOutcome::Refused {
+                        code: "executor_unreachable",
+                        executor_code: None,
+                    };
+                };
+                let Some(actor) = self.remote_actor(&state, &row.record_id, request) else {
+                    return ExecutorOutcome::Refused {
+                        code: "denied",
+                        executor_code: None,
+                    };
+                };
+                actor
+            };
+            let issuer = Arc::clone(self);
+            let record_id = row.record_id.clone();
+            let frozen = request.clone();
+            let guard_actor = actor.clone();
+            let recheck = move || {
+                issuer.authority.locked().is_ok_and(|state| {
+                    issuer.remote_actor(&state, &record_id, &frozen).as_ref() == Some(&guard_actor)
+                })
+            };
+            return super::executor_wire::lookup_executor_action(
+                request_id,
+                &target,
+                is_dispatch,
+                |call| {
+                    let actor = actor.clone();
+                    let client = client.clone();
+                    let recheck = recheck.clone();
+                    async move {
+                        let body = json!({
+                            "actor":{"iss":actor.iss,"sub":actor.sub,"class":"owner","grant":"execute"},
+                            "requested_at":row.requested_at,
+                            "call":call,
+                        });
+                        let reply = client.executor_guarded_read(node, &body, recheck).await;
+                        super::executor_wire::remote_effect_reply(reply)
+                    }
+                },
+            )
+            .await;
+        }
+        let Some(config) = self
+            .commands
+            .executor
+            .as_ref()
+            .filter(|config| config.node == node)
+        else {
+            return ExecutorOutcome::Refused {
+                code: "unattested",
+                executor_code: None,
+            };
+        };
+        LocalExecutorSubmitter::new(config.lifecycle_socket.clone())
+            .lookup(request_id, &target, is_dispatch)
+            .await
     }
 
     pub(super) async fn await_executor_receipt(
@@ -4362,11 +4723,6 @@ pub(super) mod tests {
         issuer.observe_executor(&mut view);
         let retry = prepare(&issuer, &native.record, "http", dispatch).unwrap();
         assert_eq!(retry.body["type"], "prepared");
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]
@@ -4433,6 +4789,334 @@ pub(super) mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    fn mock_admitted_dispatch_reply(exec_req_id: &str, submission: &str) -> String {
+        serde_json::json!({
+            "status": "ok",
+            "result": {
+                "request_id": exec_req_id,
+                "replayed": submission != "not_attempted",
+                "historical": submission != "not_attempted",
+                "receipt": {
+                    "request_id": exec_req_id,
+                    "target": {"kind": "team", "team_id": "team-a"},
+                    "authorization": {"state": "allowed", "policy_revision": "rev-1"},
+                    "admission": {"state": "durable", "admission_id": "adm-1", "generation": 1},
+                    "submission": submission,
+                    "observed_effect": {"state": "not_observed"}
+                },
+                "dispatch": {
+                    "session_id": "session-1",
+                    "resolved": {
+                        "harness": "codex",
+                        "model": {"provider": "openai", "name": "gpt-5"},
+                        "environment": {},
+                        "profile": {},
+                        "qualification": {},
+                        "workspace": {},
+                        "required_capabilities": [],
+                        "budget": {}
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn admitted_executor_action_refreshes_by_same_id_to_not_written_and_never_replays() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let socket = dir.path().canonicalize().unwrap().join("executor.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: socket.clone(),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5000,
+            approval_socket: None,
+            approval_credential_file: None,
+        }));
+        *commands.executor_refresh_timing.lock().unwrap() = Some((
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(5),
+        ));
+        Arc::get_mut(&mut issuer).unwrap().commands = commands;
+        issuer.observe_executor(&mut attested_view());
+        let req_id = format!("{:032x}", 101);
+        let exec_req_id = executor_request_id(&native.record.principal, &req_id);
+        let seen_verbs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_clone = Arc::clone(&seen_verbs);
+        drop(listener);
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let exec_id_clone = exec_req_id.clone();
+        let server = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let call: Value = serde_json::from_str(&line).unwrap();
+                let verb = call["request"]["verb"].as_str().unwrap().to_owned();
+                let rid = call["request"]["request_id"].as_str().unwrap().to_owned();
+                seen_clone.lock().unwrap().push((verb, rid));
+                let reply = if idx == 0 {
+                    mock_admitted_dispatch_reply(&exec_id_clone, "not_attempted")
+                } else {
+                    mock_admitted_dispatch_reply(&exec_id_clone, "not_written")
+                };
+                let mut stream = reader.into_inner();
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                stream.write_all(b"\n").await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_dispatch(101, now_ms()),
+        )
+        .unwrap();
+        let _submitted = commit(&issuer, &native.record, "http", &approved).unwrap();
+        server.await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let current = lookup(&issuer, &native.record, "http", &req_id).unwrap();
+            if current.body["executor"]["receipt"]["submission"] == "not_written" {
+                assert_eq!(current.body["outcome"], "admitted");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected not_written, got {}",
+                current.body
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let verbs = seen_verbs.lock().unwrap();
+        assert_eq!(
+            *verbs,
+            vec![
+                ("dispatch".into(), exec_req_id.clone()),
+                ("lookup".into(), exec_req_id),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn admitted_executor_refresh_stays_pending_when_unreachable_then_resolves_after_reconnect(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let socket = dir.path().canonicalize().unwrap().join("executor.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: socket.clone(),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5000,
+            approval_socket: None,
+            approval_credential_file: None,
+        }));
+        *commands.executor_refresh_timing.lock().unwrap() = Some((
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_secs(5),
+        ));
+        Arc::get_mut(&mut issuer).unwrap().commands = commands;
+        issuer.observe_executor(&mut attested_view());
+        let req_id = format!("{:032x}", 102);
+        let exec_req_id = executor_request_id(&native.record.principal, &req_id);
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_dispatch(102, now_ms()),
+        )
+        .unwrap();
+        let _submitted = commit(&issuer, &native.record, "http", &approved).unwrap();
+        {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let mut stream = reader.into_inner();
+            stream
+                .write_all(mock_admitted_dispatch_reply(&exec_req_id, "not_attempted").as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(b"\n").await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        drop(listener);
+        std::fs::remove_file(&socket).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let while_down = lookup(&issuer, &native.record, "http", &req_id).unwrap();
+        assert_eq!(while_down.body["outcome"], "admitted");
+        assert_eq!(
+            while_down.body["executor"]["receipt"]["submission"],
+            "not_attempted"
+        );
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let call: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(call["request"]["verb"], "lookup");
+        let mut stream = reader.into_inner();
+        stream
+            .write_all(mock_admitted_dispatch_reply(&exec_req_id, "not_written").as_bytes())
+            .await
+            .unwrap();
+        stream.write_all(b"\n").await.unwrap();
+        stream.shutdown().await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let settled = lookup(&issuer, &native.record, "http", &req_id).unwrap();
+            if settled.body["executor"]["receipt"]["submission"] == "not_written" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_executor_refresh_rearms_after_restart_and_marks_unknown_at_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let socket = dir.path().canonicalize().unwrap().join("executor.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let commands = Commands::configured(Some(ExecutorConfig {
+            lifecycle_socket: socket.clone(),
+            node: "fixture.node".into(),
+            observe: true,
+            commands: vec!["dispatch".into()],
+            poll_ms: 5000,
+            approval_socket: None,
+            approval_credential_file: None,
+        }));
+        *commands.executor_refresh_timing.lock().unwrap() = Some((
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(10),
+            std::time::Duration::from_millis(40),
+        ));
+        Arc::get_mut(&mut issuer).unwrap().commands = commands;
+        issuer.observe_executor(&mut attested_view());
+        let req_id = format!("{:032x}", 103);
+        let exec_req_id = executor_request_id(&native.record.principal, &req_id);
+        let approved = prepare(
+            &issuer,
+            &native.record,
+            "http",
+            executor_dispatch(103, now_ms()),
+        )
+        .unwrap();
+        let _submitted = commit(&issuer, &native.record, "http", &approved).unwrap();
+        {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let mut stream = reader.into_inner();
+            stream
+                .write_all(mock_admitted_dispatch_reply(&exec_req_id, "not_attempted").as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(b"\n").await.unwrap();
+            stream.shutdown().await.unwrap();
+        }
+        // Wait for deadline expiry -> "unknown", then simulate restart by resetting to not_attempted
+        // and calling recover_commands(), and verify re-arming + eventual explicit Lookup settlement.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let current = lookup(&issuer, &native.record, "http", &req_id).unwrap();
+            if current.body["executor"]["receipt"]["submission"] == "unknown" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let state = issuer.authority.locked().unwrap();
+            let receipt_id: String = state
+                .conn
+                .query_row(
+                    "SELECT receipt_id FROM command_reservations WHERE request_id = ?1",
+                    [&req_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let reset_body = json!({
+                "request_id": exec_req_id,
+                "receipt": serde_json::from_str::<Value>(&mock_admitted_dispatch_reply(&exec_req_id, "not_attempted")).unwrap()["result"]["receipt"],
+            });
+            store::update_executor_receipt(
+                &state.conn,
+                &receipt_id,
+                &reset_body.to_string(),
+                now_ms(),
+            )
+            .unwrap();
+        }
+        drop(listener);
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let exec_id_clone = exec_req_id.clone();
+        let responder = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let call: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(call["request"]["verb"], "lookup");
+            let mut stream = reader.into_inner();
+            stream
+                .write_all(mock_admitted_dispatch_reply(&exec_id_clone, "not_written").as_bytes())
+                .await
+                .unwrap();
+            stream.write_all(b"\n").await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+        issuer.recover_commands().unwrap();
+        responder.await.unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let current = lookup(&issuer, &native.record, "http", &req_id).unwrap();
+            if current.body["executor"]["receipt"]["submission"] == "not_written" {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     fn fail_commit_audit(issuer: &Issuer) {
