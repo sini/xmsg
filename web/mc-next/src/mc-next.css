@@ -186,7 +186,7 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
 .mc-tool-block ol { padding-inline-start: 1rem; list-style: none; }
 form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: .25rem .5rem; padding: .4rem .75rem; }
 .mc-composer textarea { min-height: 2.3rem; max-height: 15dvh; resize:none; line-height:1.35; }
-.mc-composer:focus-within #mc-draft-help {position:static;width:auto;height:auto;clip:auto;grid-column:1/-1;font-size:.75rem;color:var(--muted);margin:0}
+.mc-composer:has(textarea:focus) #mc-draft-help {grid-row:1;position:static;width:auto;height:auto;clip:auto;grid-column:1/-1;font-size:.75rem;color:var(--muted);margin:0}
 .mc-send { display: contents; }
 .mc-send > p:not(.mc-sr) { grid-column: 1/-1; margin: 0; }
 @media (max-width: 47.99rem), (max-height: 30rem) {
