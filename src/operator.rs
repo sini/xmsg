@@ -269,6 +269,7 @@ pub fn send(args: SendArgs) -> Result<()> {
         Err(err) if is_timeout(err.as_ref()) => resolve_timed_out_send(
             &args.options,
             &key,
+            &args.from,
             err,
             Duration::from_secs(30),
             Duration::from_millis(200),
@@ -296,6 +297,7 @@ fn is_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
 fn resolve_timed_out_send(
     options: &Options,
     key: &str,
+    from: &str,
     original_err: Box<dyn std::error::Error>,
     window: Duration,
     poll_interval: Duration,
@@ -304,9 +306,12 @@ fn resolve_timed_out_send(
         Some(socket) => socket.clone(),
         None => xmsg::http::default_http_sock_path()?,
     };
-    let path = endpoint(&["v1", "messages", "idempotency", key])
-        .path()
-        .to_owned();
+    let mut url = endpoint(&["v1", "messages", "idempotency", key]);
+    url.query_pairs_mut().append_pair("from", from);
+    let path = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
+    };
     let deadline = std::time::Instant::now() + window;
     let mut saw_pending = false;
     let mut saw_not_found = false;
@@ -360,7 +365,7 @@ fn resolve_timed_out_send(
             }
             if saw_not_found {
                 return Err(format!(
-                    "send timed out and was not admitted (idempotency_key={key}); safe to resend under a new key"
+                    "send timed out with unknown outcome (no visible record yet for idempotency_key={key}); check or retry with the same --idempotency-key {key}"
                 )
                 .into());
             }

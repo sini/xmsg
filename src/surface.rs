@@ -3238,15 +3238,10 @@ pub async fn send_status_by_idempotency_key(
     let principal = sender.idempotency_principal();
     let ttl = state.idempotency_ttl.as_secs();
     let db = state.db.lock().map_err(db_err)?;
-    let record = match storage::get_idempotency_record(&db, &principal, key, ttl).map_err(db_err)? {
-        Some(record) => record,
-        None if matches!(sender, Sender::Anonymous(s) if s.is_empty()) => {
-            match storage::get_unique_anon_idempotency_record(&db, key, ttl).map_err(db_err)? {
-                Some(record) => record,
-                None => return Ok(None),
-            }
-        }
-        None => return Ok(None),
+    let Some(record) =
+        storage::get_idempotency_record(&db, &principal, key, ttl).map_err(db_err)?
+    else {
+        return Ok(None);
     };
     let outcome = match record.outcome.as_str() {
         "queued" => storage::get_message(&db, &record.message_id)

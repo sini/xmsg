@@ -653,10 +653,10 @@ async fn idempotency_lookup_is_scoped_to_authenticated_sender() {
     let agent_resp: serde_json::Value = serde_json::from_str(&agent_line).unwrap();
     assert_eq!(agent_resp["status"], "ok");
 
-    // 2. An anonymous HTTP caller querying that key gets 404 (not yours == never admitted).
+    // 2. An anonymous HTTP caller querying that key gets 404 (even if ?from= names the session).
     let lookup_res = client
         .get(format!(
-            "{}/v1/messages/idempotency/auth-scope-key",
+            "{}/v1/messages/idempotency/auth-scope-key?from=0199cecf-1234-7000-8000-000000001234",
             harness.base_url
         ))
         .send()
@@ -664,58 +664,53 @@ async fn idempotency_lookup_is_scoped_to_authenticated_sender() {
         .unwrap();
     assert_eq!(lookup_res.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // 3. Anonymous HTTP send with `from: "cli"` can be looked up by an anonymous local caller.
-    let cli_post = client
+    // 3. Same-UID distinct anonymous principals: alice's key is 404 to bob, 200 to alice.
+    let alice_post = client
         .post(format!("{}/v1/messages", harness.base_url))
         .json(&serde_json::json!({
             "to": "target-worker",
-            "from": "cli",
-            "text": "anon cli payload",
-            "idempotency_key": "anon-cli-key"
+            "from": "alice",
+            "text": "anon alice payload",
+            "idempotency_key": "anon-alice-key"
         }))
         .send()
         .await
         .unwrap();
-    assert_eq!(cli_post.status(), reqwest::StatusCode::ACCEPTED);
-    let cli_json: serde_json::Value = cli_post.json().await.unwrap();
+    assert_eq!(alice_post.status(), reqwest::StatusCode::ACCEPTED);
+    let alice_json: serde_json::Value = alice_post.json().await.unwrap();
 
-    let cli_lookup = client
+    let bob_lookup = client
         .get(format!(
-            "{}/v1/messages/idempotency/anon-cli-key",
+            "{}/v1/messages/idempotency/anon-alice-key?from=bob",
             harness.base_url
         ))
         .send()
         .await
         .unwrap();
-    assert_eq!(cli_lookup.status(), reqwest::StatusCode::OK);
-    let lookup_json: serde_json::Value = cli_lookup.json().await.unwrap();
-    assert_eq!(lookup_json["message_id"], cli_json["message_id"]);
-    assert_eq!(lookup_json["outcome"], cli_json["outcome"]);
+    assert_eq!(bob_lookup.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // 4. If two distinct anonymous `from` labels share the same key, GET refuses ambiguity (404).
-    for caller in ["alice", "bob"] {
-        let res = client
-            .post(format!("{}/v1/messages", harness.base_url))
-            .json(&serde_json::json!({
-                "to": "target-worker",
-                "from": caller,
-                "text": "shared anon key",
-                "idempotency_key": "ambiguous-anon-key"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), reqwest::StatusCode::ACCEPTED);
-    }
-    let ambiguous_lookup = client
+    let bare_lookup = client
         .get(format!(
-            "{}/v1/messages/idempotency/ambiguous-anon-key",
+            "{}/v1/messages/idempotency/anon-alice-key",
             harness.base_url
         ))
         .send()
         .await
         .unwrap();
-    assert_eq!(ambiguous_lookup.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(bare_lookup.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let alice_lookup = client
+        .get(format!(
+            "{}/v1/messages/idempotency/anon-alice-key?from=alice",
+            harness.base_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_lookup.status(), reqwest::StatusCode::OK);
+    let lookup_json: serde_json::Value = alice_lookup.json().await.unwrap();
+    assert_eq!(lookup_json["message_id"], alice_json["message_id"]);
+    assert_eq!(lookup_json["outcome"], alice_json["outcome"]);
 }
 
 #[tokio::test]
@@ -827,4 +822,183 @@ async fn cli_send_resolves_timeout_via_idempotency_lookup_without_resending() {
         1,
         "must deliver exactly once without resending"
     );
+}
+
+#[tokio::test]
+async fn cli_send_deadline_reports_unknown_with_key_then_late_settlement_is_found() {
+    let sess_dir = tempdir().expect("tempdir for sessions");
+    let sock_dir = tempdir().expect("tempdir for socket");
+    fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let received_lines = Arc::new(Mutex::new(Vec::new()));
+    let stop_signal = Arc::new(AtomicBool::new(false));
+
+    let inbox_sock = sock_dir.path().join("inbox.sock");
+    setup_mock_socket(&inbox_sock, received_lines.clone(), stop_signal.clone());
+    // Use a separate live child PID for the recipient session so neither the test
+    // process nor `xmsg send` is traced as `target-worker` (keeping both anonymous).
+    let mut target_proc = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn target-worker sleep");
+    let target_pid = target_proc.id();
+    let target_proc_start =
+        xmsg::process::starttime(Path::new(xmsg::process::LIVE_PROC_ROOT), target_pid)
+            .expect("target starttime");
+    fs::write(
+        sess_dir.path().join(format!("{target_pid}.json")),
+        format!(
+            r#"{{
+                "pid": {target_pid},
+                "sessionId": "0199cecf-1234-7000-8000-000000009999",
+                "name": "target-worker",
+                "cwd": "/workspace/project-a",
+                "status": "idle",
+                "kind": "interactive",
+                "startedAt": 1000,
+                "updatedAt": 2000,
+                "procStart": "{target_proc_start}",
+                "messagingSocketPath": "{}"
+            }}"#,
+            inbox_sock.display()
+        ),
+    )
+    .unwrap();
+
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    xmsg::storage::init_db(&conn).unwrap();
+    let db = Arc::new(std::sync::Mutex::new(conn));
+    let (notify_tx, _) = tokio::sync::broadcast::channel(16);
+    let (pi_notify_tx, _) = tokio::sync::broadcast::channel(16);
+
+    let app_state = Arc::new(AppState {
+        max_attachment_bytes: 8 * 1024 * 1024,
+        sessions_dirs: vec![sess_dir.path().to_path_buf()],
+        agy_config: xmsg::agy::AgyConfig {
+            presence_dir: sess_dir.path().join("presence"),
+            proc_locks_path: sess_dir.path().join("proc_locks"),
+            proc_root: PathBuf::from(xmsg::process::LIVE_PROC_ROOT),
+            agy_bin: "agy".to_string(),
+            trusted_agy_exes: Vec::new(),
+            brain_dir: std::path::PathBuf::new(),
+            ..Default::default()
+        },
+        agy_store: xmsg::agy::new_agy_store(),
+        pi_store: xmsg::pi::new_pi_store(),
+        pi_notify_tx,
+        svc_store: xmsg::svc::new_svc_store(),
+        svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+        node_name: "test-host".to_string(),
+        max_body: 65536,
+        request_counter: AtomicU64::new(1),
+        db,
+        notify_tx,
+        reply_ttl: Duration::from_secs(604800),
+        idempotency_ttl: Duration::from_secs(86400),
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+        fed_state: None,
+    });
+
+    // Gate POST /v1/messages with a Notify so it settles only AFTER the 35s CLI deadline.
+    let release_post = Arc::new(tokio::sync::Notify::new());
+    let settled = Arc::new(tokio::sync::Notify::new());
+    let release_for_mw = release_post.clone();
+    let settled_for_mw = settled.clone();
+    let delayed_router = build_router(app_state.clone()).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let release = release_for_mw.clone();
+            let settled = settled_for_mw.clone();
+            async move {
+                if req.method() == axum::http::Method::POST && req.uri().path() == "/v1/messages" {
+                    let handle = tokio::spawn(async move {
+                        release.notified().await;
+                        let resp = next.run(req).await;
+                        settled.notify_waiters();
+                        resp
+                    });
+                    return handle.await.unwrap();
+                }
+                next.run(req).await
+            }
+        },
+    ));
+
+    let http_sock = sock_dir.path().join("http.sock");
+    let ucred_listener =
+        xmsg::http::bind_ucred_unix_listener(&http_sock, xmsg::agy::current_uid(), None).unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(
+            ucred_listener,
+            delayed_router.into_make_service_with_connect_info::<xmsg::http::HttpPeer>(),
+        )
+        .await;
+    });
+
+    for _ in 0..100 {
+        if std::os::unix::net::UnixStream::connect(&http_sock).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let key = "late-settle-control-key";
+    let http_sock_cli = http_sock.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_xmsg"))
+            .env("XMSG_HTTP_SOCK", &http_sock_cli)
+            .args([
+                "send",
+                "target-worker",
+                "late settlement",
+                "--from",
+                "cli",
+                "--idempotency-key",
+                key,
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+
+    assert!(
+        !output.status.success(),
+        "xmsg send must fail at deadline when no record is visible yet"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unknown outcome"), "stderr={stderr}");
+    assert!(stderr.contains(key), "stderr must preserve key: {stderr}");
+    assert!(
+        !stderr.contains("safe to resend under a new key"),
+        "stderr must not advise a new key: {stderr}"
+    );
+
+    // Release the delayed POST and confirm late settlement becomes visible via lookup.
+    release_post.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), settled.notified())
+        .await
+        .unwrap();
+
+    let (status, body) = tokio::task::spawn_blocking(move || {
+        xmsg::http::http_request_unix_within(
+            &http_sock,
+            "GET",
+            &format!("/v1/messages/idempotency/{key}?from=cli"),
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+
+    stop_signal.store(true, Ordering::Relaxed);
+    server_task.abort();
+    let _ = target_proc.kill();
+    let _ = target_proc.wait();
+
+    assert_eq!(status, reqwest::StatusCode::OK, "body={body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["outcome"], "delivered", "{json}");
+    assert_eq!(received_lines.lock().await.len(), 1);
 }

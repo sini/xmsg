@@ -1602,46 +1602,6 @@ pub fn get_idempotency_record(
     }
 }
 
-/// Looks up an anonymous (`anon:*`) idempotency record by `key` when the caller is an
-/// un-traced local UID process (`Sender::Anonymous("")`), returning `None` if zero or
-/// multiple `anon:*` principals hold `key`.
-pub fn get_unique_anon_idempotency_record(
-    conn: &Connection,
-    key: &str,
-    ttl_secs: u64,
-) -> Result<Option<IdempotencyRecord>> {
-    let now = now_epoch_secs();
-    let cutoff = now.saturating_sub(ttl_secs as i64);
-    let mut stmt = conn.prepare(
-        "SELECT principal, key, body, message_id, session_id, from_name, bytes, outcome, created_at, to_ref, refs_digest
-         FROM idempotency_keys
-         WHERE principal LIKE 'anon:%' AND key = ?1 AND created_at >= ?2
-         LIMIT 2",
-    )?;
-    let mut rows = stmt.query(params![key, cutoff])?;
-    let Some(first) = rows.next()? else {
-        return Ok(None);
-    };
-    let bytes_i64: i64 = first.get(6)?;
-    let rec = IdempotencyRecord {
-        principal: first.get(0)?,
-        key: first.get(1)?,
-        body: first.get(2)?,
-        message_id: first.get(3)?,
-        session_id: first.get(4)?,
-        from_name: first.get(5)?,
-        bytes: bytes_i64 as usize,
-        outcome: first.get(7)?,
-        created_at: first.get(8)?,
-        to_ref: first.get(9)?,
-        refs_digest: first.get(10)?,
-    };
-    if rows.next()?.is_some() {
-        return Ok(None);
-    }
-    Ok(Some(rec))
-}
-
 /// A key's state while its send is delivered: `pending` until the send settles, `failed`
 /// once it failed (the next send with the key delivers again, under the same message ID).
 pub const KEY_PENDING: &str = "pending";
