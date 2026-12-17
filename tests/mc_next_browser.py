@@ -1368,6 +1368,16 @@ def cell_return_exact_delayed(run):
             return [r.dataset.item, Math.round(r.getBoundingClientRect().top - top)]; }"""
         place = stream.evaluate(probe)
         page.close()
+        context.add_init_script("""
+            window.ResizeObserver = class extends ResizeObserver {
+                constructor(callback) {
+                    super((entries, observer) => {
+                        for (const entry of entries) window.resizeWitness?.add(entry.target);
+                        callback.call(observer, entries, observer);
+                    });
+                }
+            };
+        """)
         run.fx.delay = {"m-1": 1.5, "m-0": 3.0}
         _, again = run.page(context=context)
         expect(again.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
@@ -1383,16 +1393,25 @@ def cell_return_exact_delayed(run):
         before_notice = saved.evaluate(measure)
         assert abs(before_notice - place[1]) <= 2, (place, before_notice)
         growth = again.locator("[data-timeline-coverage]").evaluate("""el => {
+            window.resizeWitness = new Set();
             const previous = el.getBoundingClientRect().height;
             const notice = document.createElement("p");
             notice.textContent = "Synthetic detail for an unavailable source. ".repeat(45);
             el.append(notice);
+            // A concurrent items resize can restore the offset even without notice observation.
+            const spacer = document.createElement("li");
+            spacer.style.height = "50px";
+            el.closest("[data-stream]").querySelector(".mc-items").append(spacer);
             return el.getBoundingClientRect().height - previous;
         }""")
         assert growth > 50, growth
         again.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         after_notice = saved.evaluate(measure)
         assert abs(after_notice - place[1]) <= 2, (place, after_notice)
+        for selector in (".mc-items", "[data-stream-notices]"):
+            assert again.locator("[data-stream] " + selector).evaluate(
+                "el => window.resizeWitness.has(el)"
+            ), f"missing resize notification for {selector}"
         expect(again.locator("[data-item='msg:m-1:'] [data-text]")).to_have_text(send_text(1), timeout=5000)
         post = saved.evaluate(measure)
         assert abs(post - place[1]) <= 2, (place, post)
@@ -1406,6 +1425,15 @@ def cell_return_exact_delayed(run):
         expect(again.locator("[data-item='msg:m-0:'] [data-text]")).to_have_text(send_text(0), timeout=6000)
         held = again.locator("[data-stream]").evaluate(probe)
         assert held[0] == moved[0] and abs(held[1] - moved[1]) <= 2, f"snapped back after drag: {moved} -> {held}"
+        # Once the items settle, a notice alone must preserve the reader's new position.
+        again.locator("[data-stream-notices]").evaluate("""el => {
+            const detail = document.createElement("div");
+            detail.style.height = "80px";
+            el.append(detail);
+        }""")
+        again.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        final = again.locator("[data-stream]").evaluate(probe)
+        assert final[0] == held[0] and abs(final[1] - held[1]) <= 2, f"notice moved reader: {held} -> {final}"
     finally:
         context.close()
 
