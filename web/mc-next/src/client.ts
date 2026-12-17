@@ -247,6 +247,17 @@ export class Client {
   readonly outgoing = new Map<string, SendState>();
   private unsettledDrafts = new Map<string, string>();
   sendDisplay?: string;
+  launchActor?: { principal: string; display: string };
+  receiveLaunch?: (msg: ServerMessage) => boolean;
+
+  launchFrame(frame: Record<string, unknown>): number | undefined {
+    if (!this.store.wsOpen || !this.has("commands")) return;
+    const id = this.nextId++;
+    const message = { ...frame, v: 1, id };
+    if (utf8ByteLength(JSON.stringify(message)) > this.maxClientMessageBytes) return;
+    this.send(message);
+    return id;
+  }
   private sendScope?: string;
   private confirmedReadScope?: ReadContinuity;
   private helloReadScope?: ReadContinuity;
@@ -674,6 +685,7 @@ export class Client {
     this.choiceLookupOnReconnect.clear();
     this.epoch++;
     this.authorityLost = reason;
+    this.launchActor = this.receiveLaunch = undefined;
     this.confirmedReadScope = undefined;
     this.helloReadScope = undefined;
     this.queue = [];
@@ -715,6 +727,7 @@ export class Client {
    * them go. Reads continue on this connection.
    */
   private resetScope(): void {
+    this.receiveLaunch = undefined;
     this.sessionHistory = null;
     this.pendingHistoryRecovery = null;
     this.executorRetry.clear();
@@ -853,6 +866,7 @@ export class Client {
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
         if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript" || msg.type === "harness_live" || msg.type === "harness_live_end" || msg.type === "text_item" || msg.type === "text_batch_done") return;
         if (this.receiveSend(msg) || this.receiveSessionAction(msg)) return;
+        if (this.receiveLaunch?.(msg)) { this.emit("data"); return; }
         if (this.receiveChoice(msg) || this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
           if (this.harnessLivePrincipal !== msg.actor.principal || !msg.capabilities.includes("harness_live_lane")) {
@@ -866,6 +880,7 @@ export class Client {
           }
           this.harnessLivePrincipal = msg.actor.principal;
           this.sendDisplay = msg.actor.send_alias;
+          this.launchActor = msg.actor;
           if (!msg.capabilities.includes("send") || this.sendScope !== msg.actor.send_scope) this.clearSends();
           this.sendScope = msg.actor.send_scope;
           adoptPrincipal(msg.actor.principal);
