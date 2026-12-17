@@ -6383,6 +6383,68 @@ def cell_lazy_workspace_cold_link(run):
         context.close()
 
 
+def cell_live_transient_refusal_recovers(run: Run):
+    run.fx.harness_live = True
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        first = wait_live_open(run.fx, 1)
+        run.fx.send({"v": 1, "type": "error", "re": first["id"], "code": "unavailable", "fatal": False})
+        pane = page.locator("[data-transcript-pane]")
+        expect(pane.locator("[data-live-transcript-state='reconnecting']")).to_be_visible(timeout=5000)
+        second = wait_live_open(run.fx, 2)
+        assert second["query"]["checkpoint"] is None, second
+        epoch = "01J00000000000000000000001"
+        live_frame(run.fx, second, epoch, [(1, "Recovered live text")], 1, snapshot=True)
+        expect(pane.get_by_text("Recovered live text")).to_have_count(1, timeout=5000)
+    finally:
+        context.close()
+
+
+def cell_live_stalled_watchdog_and_session_switch(run: Run):
+    run.fx.harness_live = True
+    run.fx.harness_live_claude = True
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        first = wait_live_open(run.fx, 1)
+        epoch = "01J00000000000000000000001"
+        live_frame(run.fx, first, epoch, [(4, "Snap row")], 4, snapshot=True)
+        pane = page.locator("[data-transcript-pane]")
+        expect(pane.get_by_text("Snap row")).to_have_count(1)
+        # Stall on a healthy socket: watchdog must re-subscribe from checkpoint with no duplicates.
+        second = wait_live_open(run.fx, 2)
+        assert second["query"]["checkpoint"] == {"incarnation": epoch, "offset": 4}, second
+        live_frame(run.fx, second, epoch, [(4, "Snap row"), (5, "After stall")], 5)
+        expect(pane.get_by_text("Snap row")).to_have_count(1)
+        expect(pane.get_by_text("After stall")).to_have_count(1)
+
+        # Put BOX/BUILD mid-backoff, then switch to WS1/LEAD in-app: new lane starts fresh & old lane's frames are ignored.
+        run.fx.send({"v": 1, "type": "error", "re": second["id"], "code": "unavailable", "fatal": False})
+        expect(pane.locator("[data-live-transcript-state='reconnecting']")).to_be_visible(timeout=5000)
+        page.locator("nav").get_by_role("link", name=re.compile(r"design-lead")).click()
+        third = wait_live_open(run.fx, 3)
+        assert third["query"]["session"] == LEAD.split("@")[0], third
+        live_frame(run.fx, second, epoch, [(6, "Stale old lane text")], 6, node=BOX)
+        live_frame(run.fx, third, epoch, [(1, "New lane fresh text")], 1, snapshot=True, node=WS1)
+        expect(pane.get_by_text("New lane fresh text")).to_have_count(1, timeout=5000)
+        expect(pane.get_by_text("Stale old lane text")).to_have_count(0)
+    finally:
+        context.close()
+
+
+def cell_live_forbidden_terminal_no_retry(run: Run):
+    run.fx.harness_live = True
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        first = wait_live_open(run.fx, 1)
+        run.fx.send({"v": 1, "type": "error", "re": first["id"], "code": "forbidden", "fatal": False})
+        pane = page.locator("[data-transcript-pane]")
+        expect(pane.locator("[data-live-transcript-state='error']")).to_be_visible(timeout=5000)
+        page.wait_for_timeout(3500)
+        assert len(frames_of(run.fx, "harness_live")) == 1, "forbidden must stay terminal"
+    finally:
+        context.close()
+
+
 def cell_sub_ack_dropped_recovers(run: Run):
     offer_interrupt(run.fx, "turn-1")
     run.fx.drop_sub_acks[f"executor:{WS1}"] = 1
@@ -6464,6 +6526,9 @@ CELLS = {
     "next-workspace": cell_next_workspace,
     "next-restart": cell_next_restart,
     "next-launch": cell_next_launch,
+    "live-transient-refusal-recovers": cell_live_transient_refusal_recovers,
+    "live-stalled-watchdog-and-session-switch": cell_live_stalled_watchdog_and_session_switch,
+    "live-forbidden-terminal-no-retry": cell_live_forbidden_terminal_no_retry,
     "sub-ack-dropped-recovers": cell_sub_ack_dropped_recovers,
     "sub-late-ack-ignored": cell_sub_late_ack_ignored,
     "sub-terminal-refusal-no-retry": cell_sub_terminal_refusal_no_retry,
@@ -6626,7 +6691,8 @@ CELLS = {
 WEBKIT_CELLS = ("lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape",
-                "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers")
+                "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",
+                "live-transient-refusal-recovers", "live-stalled-watchdog-and-session-switch", "live-forbidden-terminal-no-retry")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
     ("account-hides-reviewer-entry", "next-account", "app.tsx",
@@ -6644,6 +6710,9 @@ MUTANTS = [
     ("launch-filters-before-server", "next-launch", "lifecycle-review.tsx",
      'if (op || !actor || !online || !form.reportValidity()) return;',
      'if (!view?.commands?.includes("dispatch") || op || !actor || !online || !form.reportValidity()) return;'),
+    ("live-transient-goes-terminal", "live-transient-refusal-recovers", "client.ts",
+     'const retryable = TRANSIENT_LIVE.has(msg.code) || (msg.code === "not_found_or_denied" && stillAuthorized);',
+     'const retryable = msg.code === "rate_limited" || (msg.code === "not_found_or_denied" && view.checkpoint !== undefined);'),
     ("sub-deadline-removed", "sub-ack-dropped-recovers", "client.ts",
      "this.executorRetry.track(node, id, () => {", "if (false) this.executorRetry.track(node, id, () => {"),
     ("graph-infers-hidden-endpoints", "traffic-graph", "traffic.tsx",
