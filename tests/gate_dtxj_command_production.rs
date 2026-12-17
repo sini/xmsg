@@ -3162,5 +3162,5 @@ async fn l12_hub_list_does_not_wait_on_absent_leaves() {
 }
 
 #[cfg(feature = "read-grpc")]
-#[path = "collector_read.rs"]
+#[path = "support/collector_read.rs"]
 mod collector_read;
