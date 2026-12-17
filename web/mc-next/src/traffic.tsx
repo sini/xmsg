@@ -74,7 +74,10 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
         {endpoints.slice(0, 4).map((endpoint, j) => {
           const cx = x + 23, cy = y + 49 + j * 32;
           positions.set(endpoint.id, { x: cx, y: cy });
+          const chosen = selected?.from === endpoint.id || selected?.to === endpoint.id;
           return <g key={endpoint.id} data-map-endpoint={endpoint.id}>
+            <rect x={cx - 12} y={cy - 13} width="194" height="26" rx="5" fill="var(--panel)"
+              stroke={chosen ? "var(--accent)" : "var(--line)"} />
             {endpoint.kind === "service"
               ? <path d={`M${cx},${cy - 8}l8,8 -8,8 -8,-8Z`} fill="var(--accent)" />
               : <circle cx={cx} cy={cy} r="7" stroke="var(--accent)" fill="var(--panel)" />}
@@ -90,14 +93,14 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
     }
     return <figure class="mc-map">
       <svg aria-hidden="true" font-size="13" fill="var(--ink)" viewBox={`0 0 704 ${Math.max(100, Math.ceil(entries.length / 2) * 186)}`}>
-        <defs><marker id="mc-route-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-          <path d="M 0 0 L 10 5 L 0 10 Z" fill="context-stroke" />
+        <defs><marker id="mc-route-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto">
+          <path d="M 0 0 L 10 5 L 0 10 Z" fill="var(--muted)" />
         </marker></defs>
         {tiles}
         {drawn.map((edge) => {
           const a = positions.get(edge.from)!, b = positions.get(edge.to)!;
-          const s = a.x <= b.x ? a.x + 182 : a.x - 8;
-          const t = a.x < b.x ? b.x - 8 : b.x + 182;
+          const s = a.x <= b.x ? a.x + 182 : a.x - 12;
+          const t = a.x < b.x ? b.x - 12 : b.x + 182;
           const bend = a.x === b.x ? s + (a.y <= b.y ? 38 : 65) : (s + t) / 2;
           const d = a === b ? `M${s},${a.y - 2} c38,-32 38,40 0,8`
             : `M${s},${a.y} C${bend},${a.y - 18} ${bend},${b.y + 18} ${t},${b.y}`;
@@ -162,7 +165,7 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
     const label = (address: string) => endpointName(endpoints.get(address)!);
     const nodeLink = (address: string) => {
       const name = addressNode(address)!;
-      return <a href={nodeHash(name)}>{name}</a>;
+      return <a class="mc-btn" href={nodeHash(name)}>{name}</a>;
     };
 
     return <section class="mc-split" data-traffic={channel ? "channel" : "graph"}>
@@ -177,8 +180,8 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
           {!configured ? <button type="button" class="mc-btn" disabled={!selected} aria-pressed={isolated}
             onClick={() => apply("isolate", isolated ? "0" : "1")}>Isolate route</button> : null}
         </div>}
-        <p>Retained observations only. Logical total unknown.</p>
-        {validInterval ? <p>{formatWhen(end - windowMs, now)} – {formatWhen(end, now)}</p> : null}
+        <p>Retained observations only. Logical total unknown.
+          {validInterval ? <span>{" · "}{formatWhen(end - windowMs, now)} – {formatWhen(end, now)}</span> : null}</p>
         {store.historyCursor || store.historyTruncated || store.channelTruncated || store.channelNewerGap || store.fleetTruncated
           ? <p>Retained coverage incomplete.</p> : null}
         {nodes.some((n) => store.isNodeUnreachable(n.node) || n.status.startsWith("unsupported_") || n.status === "storage_full") ? <p>Some sources are unavailable.</p> : null}
@@ -235,7 +238,7 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
           : selected ? <div>
             <p>{label(selected.from)} → {label(selected.to)}</p>
             <p>{nodeLink(selected.from)} → {nodeLink(selected.to)}</p>
-            <p>Verified projection joins: {joinedProjections(selected.rows)}</p>
+            {joinedProjections(selected.rows) ? <p>Verified projection joins: {joinedProjections(selected.rows)}</p> : null}
             <ol>{selected.rows.slice(-8).map((row) => {
               const href = exchangeHref(client, row);
               return <li key={row.key}>{formatWhen(row.first_at * 1000, now)}{" "}
