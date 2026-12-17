@@ -223,6 +223,8 @@ export class Client {
    * so history and replayed rows stay unbound.
    */
   readonly bindings = new Map<string, Map<string, number>>();
+  readonly arrivals = new WeakMap<Map<string, number>, number>();
+  arrival = 0;
   /** Executor subscriptions on this connection, by node; and subscribe ids awaiting an answer. */
   private readonly executorRetry = new ExecutorRetry();
   private executorSubs = new Map<string, string>();
@@ -735,6 +737,7 @@ export class Client {
     if (!ev.message_id) return;
     const key = `msg:${ev.message_id}:${ev.reply_id ?? ""}`;
     const bound = this.bindings.get(key) ?? new Map<string, number>();
+    if (!this.bindings.has(key)) this.arrivals.set(bound, ++this.arrival);
     for (const address of [ev.from, ev.to]) {
       if (!address || bound.has(address)) continue;
       const node = address.slice(address.lastIndexOf("@") + 1);

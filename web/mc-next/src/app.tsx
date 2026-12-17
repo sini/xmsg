@@ -364,7 +364,9 @@ function signature(items: Item[], names: string): string {
 }
 
 interface ListProps {
-  windowRows: ChannelMessageRow[];
+  watermark: number;
+  arrival: (key: string) => number;
+  liveOffset?: number;
   items: Item[];
   sig: string;
   place: Place;
@@ -510,14 +512,14 @@ export class MessageList extends Component<ListProps, ReadingState> {
     let submitted: string | null = null;
     if (previous.sig !== this.props.sig) {
       const oldKeys = new Set(previous.items.map(key));
-      for (const row of previous.windowRows) oldKeys.add(row.key);
+
       for (const item of this.props.items) {
         if (oldKeys.has(key(item))) continue;
         if (item.kind === "outgoing") submitted = item.key;
         if (
           item.kind === "outgoing" ||
-          item.kind === "tx" && item.order[3] > 0 && this.props.live ||
-          item.kind === "msg" && item.scope === "bound"
+          item.kind === "tx" && item.order[3] > (previous.liveOffset ?? Infinity) && this.props.live ||
+          item.kind === "msg" && item.scope === "bound" && this.props.arrival(item.row.key) > previous.watermark
         ) { arrival = key(item); count++; }
       }
     }
@@ -1794,7 +1796,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           data-pinned-transcript-notice data-source-transcript-status={transcriptSource.code}>
           Transcript: {transcriptSource.label}.
         </div> : null}
-        <MessageList key={historyView.current} items={items} windowRows={windowRows} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${messageHistory?.historyCursor}`}
+        <MessageList key={historyView.current} items={items} watermark={client.arrival} liveOffset={live?.checkpoint?.offset}
+          arrival={key => client.arrivals.get(client.bindings.get(key)!) ?? 0} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${messageHistory?.historyCursor}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus}
           after={<RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />}
@@ -1861,10 +1864,11 @@ function RequestsView({ client, conversations, selectedKey, now }: {
   const coverage = requestCoverage(client);
   const decision = selected?.request?.decide;
   const queue = (verified: boolean) => [...pending].filter(([,r]) =>
-    Boolean(r.request?.decide || r.choice && client.canChoose(r.choice.node)) === verified)
+    Boolean(r.request?.decide) === verified)
     .map(([key, row]) => <li key={key}><a href={requestsHref(key)}
       aria-current={selectedKey === key ? "page" : undefined}>{row.label}</a></li>);
   const unverified = queue(false);
+  const verified = queue(true);
   const saved = client.choices.get(selectedKey);
   const ui = saved && client.executorRead(saved.node) === "ok" ? saved : undefined;
   const choice = selected?.choice;
@@ -1876,9 +1880,8 @@ function RequestsView({ client, conversations, selectedKey, now }: {
     <section class="mc-requests-inbox mc-split" aria-label="Requests" data-next-requests>
       <nav aria-label="Pending requests">
         <h2>Inbox</h2>
-        <h3>Needs you</h3>
-        <ul>{queue(true)}</ul>
-        {unverified.length ? <><h3>Unverified or view only</h3><ul>{unverified}</ul></> : null}
+        {verified.length ? <><h3>Needs you</h3><ul>{verified}</ul></> : null}
+        {unverified.length ? <><h3>Other requests</h3><p class="mc-muted">Personal attention unverified</p><ul>{unverified}</ul></> : null}
         {!pending.size ? <p>No visible pending requests.</p> : null}
         {!coverage.complete ? <p class="mc-muted">Partial coverage · {coverage.unread.join(", ")}</p> : null}
       </nav>
