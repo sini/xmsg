@@ -59,7 +59,7 @@ trait Provider: Sync {
     }
 }
 
-const PROVIDERS: &[&dyn Provider] = &[&Codex, &DeclaredPoll, &Agy, &Claude];
+const PROVIDERS: &[&dyn Provider] = &[&Codex, &DeclaredPoll, &Agy, &Claude, &ExecutorLaunch];
 
 pub struct Sessions<'a> {
     local: LocalView<'a>,
@@ -501,6 +501,19 @@ impl Provider for Claude {
     }
 }
 
+struct ExecutorLaunch;
+
+impl Provider for ExecutorLaunch {
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
+        let Some((generation, state)) =
+            crate::session_launches::execution_observation(local.db, id)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Ok(Observation { generation, state })))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -824,5 +837,123 @@ mod tests {
                 Some(Output::Failure(ReadFailure::Unsupported.into()))
             );
         }
+    }
+
+    #[test]
+    fn launch_then_get_execution_by_receipt_id_is_found() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sock = tmp.path().join("exec.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let status_state = Arc::new(Mutex::new("running".to_string()));
+        let status_state_srv = status_state.clone();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let verb = req["request"]["verb"].as_str().unwrap_or("");
+                let resp = if verb == "dispatch" {
+                    serde_json::json!({
+                        "status": "ok",
+                        "result": {
+                            "receipt": {
+                                "authorization": {"state": "admitted"},
+                                "admission": {"generation": 1}
+                            },
+                            "dispatch": {"session_id": "session-1"}
+                        }
+                    })
+                } else {
+                    let st = status_state_srv.lock().unwrap().clone();
+                    serde_json::json!({
+                        "status": "ok",
+                        "result": {
+                            "receipt": {"admission": {"generation": 1}},
+                            "status": {"state": st}
+                        }
+                    })
+                };
+                writeln!(stream, "{resp}").unwrap();
+            }
+        });
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        crate::session_launches::init_for_db(
+            &db,
+            crate::session_launches::LaunchExecutorConfig {
+                lifecycle_socket: sock.clone(),
+            },
+        );
+        let state = Arc::new(crate::http::AppState {
+            max_attachment_bytes: 8 * 1024 * 1024,
+            sessions_dirs: vec![],
+            agy_config: crate::agy::AgyConfig::default(),
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: broadcast::channel(16).0,
+            node_name: "test-node".into(),
+            max_body: 65536,
+            request_counter: std::sync::atomic::AtomicU64::new(1),
+            db: db.clone(),
+            notify_tx: broadcast::channel(16).0,
+            reply_ttl: Duration::from_secs(3600),
+            idempotency_ttl: Duration::from_secs(86400),
+            long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+            fed_state: None,
+        });
+
+        let launch_res = crate::session_launches::create_launch(
+            &db,
+            "test-node",
+            "lead-node",
+            Some(&sock),
+            true,
+            &wire::LaunchRequest {
+                key: Some(wire::OperationKey {
+                    operation_id: "op-launch-status".into(),
+                }),
+                node: "test-node".into(),
+                template_id: "codex-worker".into(),
+                brief: Some("run".into()),
+                lead_address: None,
+            },
+        );
+        let Some(wire::launch_result::Result::Receipt(receipt)) = launch_res.result else {
+            panic!("expected launch receipt, got {:?}", launch_res.result);
+        };
+        let execution = receipt
+            .execution
+            .expect("admitted launch must carry execution");
+
+        let reader = Sessions::local(&state);
+        assert_eq!(
+            reader.get_execution(&execution).unwrap().result,
+            expected(&execution, ExecutionState::Running)
+        );
+        *status_state.lock().unwrap() = "exited".to_string();
+        assert_eq!(
+            reader.get_execution(&execution).unwrap().result,
+            expected(&execution, ExecutionState::Exited)
+        );
+
+        srv.join().unwrap();
     }
 }

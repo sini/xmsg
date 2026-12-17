@@ -4929,6 +4929,24 @@ pub fn run_codex_hook<W: std::io::Write>(
     label: Option<&str>,
     input: &str,
     agent_sock: Option<&Path>,
+    stdout_writer: W,
+) -> Result<(), String> {
+    run_codex_hook_with_launch(
+        event,
+        label,
+        input,
+        agent_sock,
+        own_executor_launch(),
+        stdout_writer,
+    )
+}
+
+fn run_codex_hook_with_launch<W: std::io::Write>(
+    event: &str,
+    label: Option<&str>,
+    input: &str,
+    agent_sock: Option<&Path>,
+    executor_launch: Option<String>,
     mut stdout_writer: W,
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
@@ -4955,27 +4973,30 @@ pub fn run_codex_hook<W: std::io::Write>(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let executor_launched = executor_launch.is_some();
     let fail_open_or_err = |reason: String,
                             sock_opt: Option<&Path>,
                             server_note_decision: Option<bool>,
                             writer: &mut W|
      -> Result<(), String> {
         eprintln!("xmsg register codex notice: {reason}");
-        if let Some(note_json) = codex_unavailable_hook_stdout(event) {
-            let should_emit = match server_note_decision {
-                Some(decision) => {
-                    if decision {
-                        let _ = take_client_unavailable_note(sock_opt, session_id);
+        if !executor_launched {
+            if let Some(note_json) = codex_unavailable_hook_stdout(event) {
+                let should_emit = match server_note_decision {
+                    Some(decision) => {
+                        if decision {
+                            let _ = take_client_unavailable_note(sock_opt, session_id);
+                        }
+                        decision
                     }
-                    decision
+                    None => take_client_unavailable_note(sock_opt, session_id),
+                };
+                if should_emit {
+                    let out_bytes = format!("{note_json}\n");
+                    let _ = writer
+                        .write_all(out_bytes.as_bytes())
+                        .and_then(|()| writer.flush());
                 }
-                None => take_client_unavailable_note(sock_opt, session_id),
-            };
-            if should_emit {
-                let out_bytes = format!("{note_json}\n");
-                let _ = writer
-                    .write_all(out_bytes.as_bytes())
-                    .and_then(|()| writer.flush());
             }
         }
         Ok(())
@@ -5039,7 +5060,7 @@ pub fn run_codex_hook<W: std::io::Write>(
                 serde_json::Value::String(fallback),
             );
         }
-        if let Some(nonce) = own_executor_launch() {
+        if let Some(nonce) = executor_launch {
             payload.insert(
                 "xmsg_executor_launch".to_owned(),
                 serde_json::Value::String(nonce),
@@ -6237,5 +6258,48 @@ mod tests {
         srv.abort();
         other.abort();
         crate::activity::unregister_runtime(&state.db);
+    }
+
+    #[test]
+    fn codex_hook_suppresses_unavailable_note_for_executor_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_sock = dir.path().join("missing-agent.sock");
+        let input = serde_json::json!({
+            "session_id": "01a28202-10ff-7c50-80a1-77e59bc88bb8",
+            "cwd": dir.path(),
+        })
+        .to_string();
+
+        let mut standalone_out = Vec::new();
+        run_codex_hook_with_launch(
+            "UserPromptSubmit",
+            None,
+            &input,
+            Some(&missing_sock),
+            None,
+            &mut standalone_out,
+        )
+        .unwrap();
+        let standalone_str = String::from_utf8(standalone_out).unwrap();
+        assert!(
+            standalone_str.contains(CODEX_HOOK_UNAVAILABLE_NOTE),
+            "standalone codex hook must emit unavailable note, got: {standalone_str}"
+        );
+
+        let mut executor_out = Vec::new();
+        run_codex_hook_with_launch(
+            "UserPromptSubmit",
+            None,
+            &input,
+            Some(&missing_sock),
+            Some("0123456789abcdef0123456789abcdef".to_string()),
+            &mut executor_out,
+        )
+        .unwrap();
+        assert!(
+            executor_out.is_empty(),
+            "executor-attached codex hook must not emit unavailable note, got: {:?}",
+            String::from_utf8_lossy(&executor_out)
+        );
     }
 }

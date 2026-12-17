@@ -387,6 +387,79 @@ pub fn create_launch(
     )
 }
 
+pub(crate) fn execution_observation(
+    db: &Arc<Mutex<Connection>>,
+    session_id: &str,
+) -> Result<Option<(u64, crate::session_reads::wire::ExecutionState)>, rusqlite::Error> {
+    use crate::session_reads::wire::ExecutionState;
+
+    let stored_gen: Option<i64> = {
+        let Ok(conn) = db.lock() else {
+            return Ok(None);
+        };
+        conn.query_row(
+            "SELECT generation
+             FROM session_launches
+             WHERE session_id = ?1 AND state = ?2 AND generation IS NOT NULL
+             ORDER BY rowid DESC
+             LIMIT 1",
+            params![session_id, i32::from(LaunchState::Admitted)],
+            |row| row.get(0),
+        )
+        .optional()?
+    };
+    let Some(gen_i64) = stored_gen else {
+        return Ok(None);
+    };
+    let Some(generation) = u64::try_from(gen_i64).ok().filter(|g| *g > 0) else {
+        return Ok(None);
+    };
+
+    let mut observed_gen = generation;
+    let mut state = ExecutionState::Unknown;
+    if let Some(cfg) = for_db(db) {
+        static STATUS_REQUEST_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = STATUS_REQUEST_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let command = json!({
+            "request": {
+                "version": 1,
+                "request_id": format!("status:{session_id}:{generation}:{seq}"),
+                "verb": "status",
+                "target": {
+                    "kind": "execution",
+                    "session_id": session_id,
+                    "generation": generation,
+                },
+                "args": {"max_events": 64, "max_text_bytes": 65536}
+            }
+        });
+        if let Ok(reply) = executor_exchange(&cfg.lifecycle_socket, command) {
+            if reply["status"] == "ok" {
+                if let Some(g) = reply["result"]["receipt"]["admission"]["generation"]
+                    .as_u64()
+                    .filter(|g| *g > 0)
+                {
+                    observed_gen = g;
+                }
+                state = match reply["result"]["status"]["state"].as_str() {
+                    Some(
+                        "running" | "starting" | "working" | "background" | "awaiting_approval"
+                        | "reserved" | "admitted",
+                    ) => ExecutionState::Running,
+                    Some(
+                        "exited" | "ended" | "closed" | "completed" | "stopped" | "failed"
+                        | "cancelled" | "replaced",
+                    ) => ExecutionState::Exited,
+                    _ => ExecutionState::Unknown,
+                };
+            }
+        }
+    }
+
+    Ok(Some((observed_gen, state)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
