@@ -5621,6 +5621,8 @@ def cell_node_view(run):
     try:
         page.goto(url)
         view = page.locator("[data-node-view]")
+        if run.viewport["width"] <= 1120:
+            view.get_by_role("button", name="Details", exact=True).click()
         expect(view).to_contain_text("Via relay.fixture")
         expect(view).to_contain_text("Delayed")
         expect(view).to_contain_text("Coverage incomplete.")
@@ -5780,6 +5782,8 @@ def cell_traffic_graph(run):
         expect(traffic.locator(".mc-map-selected")).to_have_count(1)
         channel_href = edge.get_attribute("href")
         assert "minutes=5" in channel_href and "end=" in channel_href and "edge=" in channel_href
+        if run.viewport["width"] <= 1120 and inspect.is_visible():
+            inspect.get_by_role("button", name="Close exchange details").click()
         edge.click()
         channel = page.locator("[data-traffic='channel']")
         expect(channel.locator("[data-traffic-row]")).to_have_count(3)
@@ -5792,6 +5796,8 @@ def cell_traffic_graph(run):
         channel.get_by_role("link", name="Back to graph").click()
         expect(traffic.get_by_label("Window")).to_have_value("5")
         expect(traffic.get_by_label("Direction")).to_have_value("in")
+        if run.viewport["width"] <= 1120 and inspect.is_visible():
+            inspect.get_by_role("button", name="Close exchange details").click()
         traffic.get_by_role("link", name="3 observed rows").click()
         channel.locator(".mc-canvas").get_by_role("link", name=BOX, exact=True).click()
         expect(page.locator("[data-node-view]")).to_contain_text(BOX)
