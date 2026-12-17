@@ -236,6 +236,7 @@ class Fixture:
         self.deny = False           # every node now denies body and reply reads
         self.body_attempts = {}
         self.rate_limit_once = set()  # message_ids whose first body read is refused rate_limited
+        self.rate_limit_sent_at = {}  # message_id -> monotonic timestamp of rate_limited error
         self.revoke_at_read = 0     # answer the Nth body read with a correlated fatal `revoked`
         self.body_reads = 0
         self.legacy = False         # add a session that reports no activity, so no generation
@@ -640,6 +641,9 @@ class Fixture:
                     out = {"v": 1, "type": "message_body", "re": msg["id"], "node": msg["node"], "message_id": mid, "body": None}
                 elif mid in self.rate_limit_once:
                     self.rate_limit_once.discard(mid)
+                    with self.cond:
+                        self.rate_limit_sent_at[mid] = time.monotonic()
+                        self.cond.notify_all()
                     out = {"v": 1, "type": "error", "re": msg["id"], "code": "rate_limited", "fatal": False}
                 elif "audit" in mid or self.deny:
                     out = {"v": 1, "type": "error", "re": msg["id"], "code": "not_found_or_denied", "fatal": False}
@@ -1350,15 +1354,27 @@ def cell_text_mixed_sequences(run):
 
 def cell_rate_limited(run):
     """A rate-limited read waits and retries; it never reads as "text unavailable"."""
-    run.fx.rate_limit_once = {f"m-{PAIRS - 1}"}
+    mid = f"m-{PAIRS - 1}"
+    run.fx.rate_limit_once = {mid}
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
         expect(page.locator(".mc-text").filter(has_text=reply_text(PAIRS - 1))).to_be_visible(timeout=8000)
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: mid in run.fx.rate_limit_sent_at, timeout=8), \
+                f"{mid} was never rate-limited"
+        # Force an IntersectionObserver re-entry while rate-limited: a mutant that skips
+        # TextReadRetry.retry leaves no backoffUntil and immediately re-queues via want().
+        stream = page.locator("[data-stream]")
+        stream.evaluate("el => { el.scrollTop = 0; }")
+        wait_quiet(page, 200)
+        stream.evaluate("el => { el.scrollTop = el.scrollHeight; }")
         wait_quiet(page, 1000)
         expect(page.locator("[data-fold]")).to_have_count(0)
         expect(page.locator(".mc-text").filter(has_text=send_text(PAIRS - 1))).to_be_visible(timeout=25000)
         attempts = run.fx.body_attempts[f"m-{PAIRS - 1}"]
         assert len(attempts) == 2 and attempts[1] - attempts[0] >= 14.9, attempts
+        elapsed = time.monotonic() - run.fx.rate_limit_sent_at[mid]
+        assert elapsed >= 10.0, f"rate-limited retry bypassed 15s backoff ({elapsed:.2f}s)"
     finally:
         context.close()
 
