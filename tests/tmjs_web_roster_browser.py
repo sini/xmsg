@@ -2259,7 +2259,6 @@ def main():
                     assert stop_frames[0]["params"] == {}
                     stop_review.get_by_role("button", name="Dismiss command").click()
 
-                    unknown_warning = "Stop may have run. The executor did not confirm the outcome."
                     for seq, outcome in enumerate(("refused", "effect_unknown"), start=2):
                         state.next_stop_connecting = True
                         remote_stop_start = len(state.client_frames)
@@ -2277,6 +2276,7 @@ def main():
                             "outcome": "effect_unknown",
                         }
                         ws_send_text(conn, json.dumps({**receipt, "transport_phase": "sent"}))
+                        unknown_warning = f"Stop outcome is unknown (executor didn't confirm); request {request_id}."
                         expect(stop_review.get_by_role("alert")).to_have_text(unknown_warning)
                         page.evaluate("""() => {
                             window.revertedToConnecting = false;
@@ -2307,6 +2307,7 @@ def main():
                             expect(stop_review).to_contain_text("executor_refused")
                             expect(stop_review.get_by_role("alert")).to_have_count(0)
                         else:
+                            unknown_warning = f"Stop outcome is unknown (executor didn't confirm); request {request_id}."
                             expect(stop_review.get_by_role("alert")).to_have_text(unknown_warning)
                         assert not page.evaluate("() => window.revertedToConnecting"), "stale receipt reverted to connecting"
                         remote_stop_frames = [f for f in state.client_frames[remote_stop_start:]
