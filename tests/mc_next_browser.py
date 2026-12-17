@@ -216,6 +216,9 @@ class Fixture:
         self.closed_conns = []
         self.frames = []
         self.executor_errors = {}
+        self.drop_sub_acks = {}
+        self.drop_sub_snapshots = {}
+        self.held_sub_acks = []
         self.seq = 100
         self.rev = 1
         self.bodies = True          # the grant includes message_body and transcript
@@ -923,14 +926,26 @@ class Fixture:
                                                "outcome": self.lookup_outcome, "lookup": True}))
         elif t == "subscribe" and msg["scope"]["kind"] == "executor":
             node = msg["scope"]["node"]
+            drop_key = f"executor:{node}"
+            if self.drop_sub_acks.get(drop_key, 0) > 0:
+                self.drop_sub_acks[drop_key] -= 1
+                self.held_sub_acks.append((conn, msg))
+                return
             self.exec_subs[node] = msg["sub"]
             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"],
                                            "mode": "snapshot", "stream_epoch": "e1"}))
+            if self.drop_sub_snapshots.get(drop_key, 0) > 0:
+                self.drop_sub_snapshots[drop_key] -= 1
+                return
             ws_send_text(conn, json.dumps({"v": 1, "type": "snapshot", "sub": msg["sub"], "part": 0, "final": True,
                                            "stream_epoch": "e1", "cursor": f"x_{node}_c1", "server_at": NOW_MS + 100,
                                            "truncated": False, "nodes": [], "executor": self.exec[node]}))
         elif t == "subscribe":
             kind = msg["scope"]["kind"]
+            if kind == "attention" and self.drop_sub_acks.get("attention", 0) > 0:
+                self.drop_sub_acks["attention"] -= 1
+                self.held_sub_acks.append((conn, msg))
+                return
             resume = kind == "fleet" and self.resume_fleet and "cursor" in msg
             ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"], "sub": msg["sub"],
                                            "mode": "resume" if resume else "snapshot", "stream_epoch": "e1"}))
@@ -6632,6 +6647,81 @@ def cell_claude_session_titles(run):
         classic.close()
 
 
+def cell_sub_ack_dropped_recovers(run: Run):
+    offer_interrupt(run.fx, "turn-1")
+    run.fx.drop_sub_acks[f"executor:{WS1}"] = 1
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: len([f for f in run.fx.frames if f["type"] == "subscribe"
+                             and f["scope"]["kind"] == "executor" and f["scope"]["node"] == WS1]) >= 2,
+                timeout=8,
+            )
+        open_session_menu(page, "actions")
+        expect(page.get_by_role("button", name="Review interrupt")).to_be_enabled(timeout=5000)
+    finally:
+        context.close()
+
+
+def cell_sub_late_ack_ignored(run: Run):
+    offer_interrupt(run.fx, "turn-1")
+    run.fx.drop_sub_acks[f"executor:{WS1}"] = 1
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: len([f for f in run.fx.frames if f["type"] == "subscribe"
+                             and f["scope"]["kind"] == "executor" and f["scope"]["node"] == WS1]) >= 2
+                and len(run.fx.held_sub_acks) >= 1,
+                timeout=8,
+            )
+        open_session_menu(page, "actions")
+        expect(page.get_by_role("button", name="Review interrupt")).to_be_enabled(timeout=5000)
+        conn, retired = run.fx.held_sub_acks.pop(0)
+        ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": retired["id"], "sub": retired["sub"],
+                                       "mode": "snapshot", "stream_epoch": "e1"}))
+        ws_send_text(conn, json.dumps({"v": 1, "type": "snapshot", "sub": retired["sub"], "part": 0, "final": True,
+                                       "stream_epoch": "e1", "cursor": f"x_{WS1}_stale", "server_at": NOW_MS + 50,
+                                       "truncated": False, "nodes": [], "executor": run.fx.exec[WS1]}))
+        page.wait_for_timeout(300)
+        expect(page.get_by_role("button", name="Review interrupt")).to_have_count(1)
+    finally:
+        context.close()
+
+
+def cell_sub_terminal_refusal_no_retry(run: Run):
+    run.fx.executor_errors[WS1] = ["not_found_or_denied"]
+    context, page = open_lead(run)
+    try:
+        page.wait_for_timeout(3500)
+        subs = [f for f in run.fx.frames if f["type"] == "subscribe"
+                and f["scope"]["kind"] == "executor" and f["scope"]["node"] == WS1]
+        assert len(subs) == 1, f"terminal refusal must not retry, got {len(subs)} subscribes"
+    finally:
+        context.close()
+
+
+def cell_sub_attention_dropped_recovers(run: Run):
+    run.fx.attest = True
+    run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), push=False)
+    run.fx.drop_sub_acks["attention"] = 1
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    try:
+        page.goto(f"{run.origin}/next/#/requests")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(
+                lambda: len([f for f in run.fx.frames if f["type"] == "subscribe"
+                             and f["scope"]["kind"] == "attention"]) >= 2,
+                timeout=8,
+            )
+        expect(page.locator("[data-next-requests]").get_by_role(
+            "link", name=re.compile(r"design-lead.*approval for the Bash"))).to_be_visible(timeout=5000)
+    finally:
+        context.close()
+
+
 CELLS = {
     "claude-session-titles": cell_claude_session_titles,
     **{f"legacy-{view}": (lambda run, view=view: cell_legacy_forms(run, view)) for view in LEGACY_VIEWS},
@@ -6643,6 +6733,10 @@ CELLS = {
     "next-workspace": cell_next_workspace,
     "next-restart": cell_next_restart,
     "next-launch": cell_next_launch,
+    "sub-ack-dropped-recovers": cell_sub_ack_dropped_recovers,
+    "sub-late-ack-ignored": cell_sub_late_ack_ignored,
+    "sub-terminal-refusal-no-retry": cell_sub_terminal_refusal_no_retry,
+    "sub-attention-dropped-recovers": cell_sub_attention_dropped_recovers,
     "traffic-graph": cell_traffic_graph,
     "exact-exchange": cell_exact_exchange,
     "node-view": cell_node_view,
@@ -6801,7 +6895,8 @@ CELLS = {
 }
 WEBKIT_CELLS = ("claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
-                "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
+                "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape",
+                "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
     ("account-hides-reviewer-entry", "next-account", "app.tsx",
@@ -6819,8 +6914,10 @@ MUTANTS = [
     ("launch-filters-before-server", "next-launch", "lifecycle-review.tsx",
      'if (op || !actor || !online || !form.reportValidity()) return;',
      'if (!view?.commands?.includes("dispatch") || op || !actor || !online || !form.reportValidity()) return;'),
+    ("sub-deadline-removed", "sub-ack-dropped-recovers", "client.ts",
+     "this.executorRetry.track(node, id, () => {", "if (false) this.executorRetry.track(node, id, () => {"),
     ("graph-infers-hidden-endpoints", "traffic-graph", "traffic.tsx",
-     "endpoints.has(r.from) && endpoints.has(r.to)", "true"),
+ "endpoints.has(r.from) && endpoints.has(r.to)", "true"),
     ("graph-channel-ignores-edge", "traffic-graph", "traffic.tsx",
      'channel\n      ? { kind: addressNode(from) && addressNode(to) ? "endpoint" : "node", from, to } : undefined', "undefined"),
     ("graph-exchange-follows-new-source-epoch", "traffic-graph", "traffic.tsx",

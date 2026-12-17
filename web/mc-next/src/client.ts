@@ -230,6 +230,7 @@ export class Client {
   arrival = 0;
   /** Executor subscriptions on this connection, by node; and subscribe ids awaiting an answer. */
   private readonly executorRetry = new ExecutorRetry();
+  private readonly attRejections = new Map<string, string>();
   private executorSubs = new Map<string, string>();
   private pendingSubs = new Map<number, string>();
   private subscriptionLimit = 16;
@@ -739,6 +740,7 @@ export class Client {
   private forgetExecutors(): void {
     for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
     this.executorRetry.clear();
+    this.attRejections.clear();
     this.executorSubs.clear();
     this.pendingSubs.clear();
     this.decideById.clear();
@@ -758,6 +760,7 @@ export class Client {
     this.sessionHistory = null;
     this.pendingHistoryRecovery = null;
     this.executorRetry.clear();
+    this.attRejections.clear();
     this.choices.clear();
     this.choiceLookupOnReconnect.clear();
     this.epoch++;
@@ -916,9 +919,7 @@ export class Client {
           const fleet = this.store.allocSub("fleet");
           this.send({ v: 1, type: "subscribe", id: this.nextId++, sub: fleet.sub, scope: { kind: "fleet" },
             ...(fleet.cursor ? { cursor: fleet.cursor } : {}) });
-          const att = this.store.allocSub("attention");
-          this.send({ v: 1, type: "subscribe", id: this.nextId++, sub: att.sub, scope: { kind: "attention" },
-            ...(att.cursor ? { cursor: att.cursor } : {}) });
+          this.subscribeAttention();
         }
         if (msg.type === "gap" && msg.sub === "fleet" && msg.reset) {
           this.sessionHistory = null;
@@ -1040,6 +1041,7 @@ export class Client {
       else if (ui.stage !== "receipt") this.choices.delete(key);
     }
     this.executorRetry.clear();
+    this.attRejections.clear();
     this.executorSubs.clear();
     this.pendingSubs.clear();
     this.store.executors.clear();
@@ -1067,23 +1069,46 @@ export class Client {
     return view.available.state === "ok" ? "ok" : view.available.state;
   }
 
+  private subscribeAttention(): void {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    const att = this.store.allocSub("attention");
+    const id = this.nextId++;
+    this.pendingSubs.set(id, att.sub);
+    this.executorRetry.track("att", id, () => {
+      this.pendingSubs.delete(id);
+      this.subscribeAttention();
+      this.emit("data");
+    });
+    this.send({ v: 1, type: "subscribe", id, sub: att.sub, scope: { kind: "attention" },
+      ...(att.cursor ? { cursor: att.cursor } : {}) });
+  }
+
   /** One executor subscription per node the grant shows, up to the connection's limit (as Requests does). */
   private syncExecutors(): void {
     if (this.viewer || !this.admitted || !this.store.wsOpen || !this.has("executor")) return;
     const targets = new Set(executorTargets(this.store, new Set(), new Set(), true, this.subscriptionLimit));
     for (const [node, sub] of this.executorSubs) {
       if (targets.has(node)) continue;
+      this.executorRetry.reset(node);
       this.executorSubs.delete(node);
       this.store.executors.delete(node);
       this.store.subs.delete(sub);
       this.send({ v: 1, type: "unsubscribe", id: this.nextId++, sub });
     }
     for (const node of targets) {
-      if (this.executorSubs.has(node)) continue;
+      if (this.executorSubs.has(node) || this.store.executorRejections.has(node)) continue;
       const rec = this.store.allocSub("executor", node);
       this.executorSubs.set(node, rec.sub);
       const id = this.nextId++;
       this.pendingSubs.set(id, rec.sub);
+      this.executorRetry.track(node, id, () => {
+        this.pendingSubs.delete(id);
+        if (this.executorSubs.get(node) === rec.sub) this.executorSubs.delete(node);
+        this.store.retireSub(rec.sub);
+        this.store.subs.delete(rec.sub);
+        this.syncExecutors();
+        this.emit("data");
+      });
       this.send({ v: 1, type: "subscribe", id, sub: rec.sub, scope: { kind: "executor", node } });
     }
   }
@@ -1366,27 +1391,43 @@ export class Client {
     }
   }
 
-  /** Executor subscription answers and decide replies. True when the message was one of them. */
+  /** Executor and attention subscription answers, snapshots, and decide replies. True when consumed/ignored. */
   private receiveExecutor(msg: ServerMessage): boolean {
-    if ((msg.type === "subscribed" || msg.type === "error") && msg.re !== undefined && this.pendingSubs.has(msg.re)) {
-      const sub = this.pendingSubs.get(msg.re)!;
-      this.pendingSubs.delete(msg.re);
-      const rec = this.store.subs.get(sub);
-      if (!rec?.node) return msg.type !== "subscribed";
-      if (this.executorSubs.get(rec.node) !== sub) return true;
-      if (msg.type === "subscribed") {
-        this.executorRetry.reset(rec.node);
-        return false;
+    if ((msg.type === "subscribed" || msg.type === "error") && msg.re !== undefined) {
+      if (this.pendingSubs.has(msg.re)) {
+        const sub = this.pendingSubs.get(msg.re)!;
+        this.pendingSubs.delete(msg.re);
+        const rec = this.store.subs.get(sub);
+        const key = rec?.kind === "attention" ? "att" : rec?.node;
+        if (!rec || !key) return msg.type !== "subscribed";
+        if (rec.kind === "executor" && this.executorSubs.get(key) !== sub) return true;
+        if (msg.type === "subscribed") {
+          if (!this.executorRetry.ack(key, msg.re)) return true;
+          if (msg.mode === "resume") this.executorRetry.useful(key);
+          return false;
+        }
+        const att = rec.kind === "attention";
+        if (!att) {
+          this.store.subs.delete(sub);
+          if (this.executorSubs.get(key) === sub) this.executorSubs.delete(key);
+          this.store.executors.delete(key);
+        }
+        this.executorRetry.refuse(att ? this.attRejections : this.store.executorRejections, key, msg.code, () => {
+          att ? this.subscribeAttention() : this.syncExecutors();
+          this.emit("data");
+        });
+        if (!att) this.emit("data");
+        return true;
       }
-      this.store.subs.delete(sub);
-      if (this.executorSubs.get(rec.node) === sub) this.executorSubs.delete(rec.node);
-      this.store.executors.delete(rec.node);
-      this.executorRetry.refuse(this.store.executorRejections, rec.node, msg.code, () => {
-        this.syncExecutors();
-        this.emit("data");
-      });
-      this.emit("data");
-      return true;
+      if (msg.type === "subscribed" && msg.sub !== "fleet") return true;
+    }
+    if ((msg.type === "snapshot" || msg.type === "event") && msg.sub !== "fleet") {
+      const rec = this.store.subs.get(msg.sub);
+      const key = msg.sub === "att" ? "att" : rec?.kind === "executor" && rec.node && this.executorSubs.get(rec.node) === msg.sub ? rec.node : undefined;
+      if (key) {
+        if (this.executorRetry.awaitingAck(key)) return true;
+        if (msg.type === "event" || msg.final) this.executorRetry.useful(key);
+      }
     }
     if (msg.type === "prepared" && msg.re !== undefined && this.decideById.has(msg.re)) {
       const d = this.decideById.get(msg.re)!;
