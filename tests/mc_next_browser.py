@@ -6480,12 +6480,18 @@ def cell_lazy_workspace_cold_link(run):
     context = run.browser.new_context(viewport=run.viewport)
     page = context.new_page()
     held = []
-    page.route("**/mc-next-graph.*.js", lambda request_route: held.append(request_route))
+
+    def hold_workspace_module(request_route):
+        held.append(request_route)
+        page.locator("html").evaluate("(root) => { root.dataset.fixtureWorkspaceHeld = ''; }")
+
+    page.route("**/mc-next-graph.*.js", hold_workspace_module)
     try:
         page.goto(f"{run.origin}/next/#live/{BOX}/build-session/7", wait_until="domcontentloaded")
         expect(page.get_by_text("Loading workspace…", exact=True)).to_be_visible()
+        page.locator("html[data-fixture-workspace-held]").wait_for(state="attached")
         assert frames_of(run.fx, "hello"), "cold link delayed connection until after the lazy chunk"
-        assert len(held) == 1
+        assert len(held) == 1, len(held)
         held.pop().continue_()
         expect(page.locator("[data-next-workspace]")).to_contain_text("Generation 7")
         expect(page.get_by_role("link", name="Open conversation and transcript")).to_be_visible()
