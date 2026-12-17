@@ -305,6 +305,8 @@ class Fixture:
         # How a decide is answered: admit, hold (the settled receipt waits for release()),
         # refuse:<code>, unknown, prepare-error:<code>.
         self.decide_mode = "admit"
+        self.review_details = False
+        self.furnish_review = False
         self.held = []
         self.held_prepared = []
         self.lookup_outcome = "effect_unknown"  # how a `lookup` of a decide's receipt is answered, or "error"
@@ -336,6 +338,7 @@ class Fixture:
         if self.bodies and self.read_scope is not None and not self.read_scope["reply"]:
             text_caps.remove("transcript")
         return (base + text_caps + ["executor", "commands"]
+                + (["approval_review_detail_v1"] if self.review_details else [])
                 + (["harness_live_lane"] if self.harness_live else [])
                 + (["harness_live_history"] if self.harness_live_history else [])
                 + (["harness_live_timestamps"] if self.harness_live_timestamps else [])
@@ -892,6 +895,11 @@ class Fixture:
                     other_action={"subject": "rm -rf /tmp/synthetic", "more": 0} if mode == "tamper-action" else None,
                     binding=None if mode == "omit-binding" else
                     bound(LEAD, 2) if mode == "tamper-binding" else self.live_binding(msg))}
+            if self.furnish_review and msg["params"].get("review_detail"):
+                prepared["review_detail"] = {
+                    "action": "read", "items": [{"kind": "location", "withholding": "redacted"}],
+                    "counts": {"total_items": 2, "omitted_items": 1},
+                }
             if mode in ("omit-action", "empty-action"):
                 params = prepared["presentation"]["params"]
                 if mode == "omit-action":
@@ -3283,6 +3291,40 @@ def cell_flag_decide(run):
         run.fx.release()
         expect(status_of(page)).to_have_attribute("data-decide-status", "admitted", timeout=5000)
         expect(status_of(page)).to_contain_text("Receipt: the executor admitted your approve")
+    finally:
+        context.close()
+
+
+
+def cell_flag_review_details(run, furnish):
+    run.fx.review_details = True
+    run.fx.furnish_review = furnish
+    context, page = open_live_approval(run, approval(tool="Read", action={"subject": "README.md", "more": 1}))
+    try:
+        c = card(page, "decide")
+        open_review(page)
+        c.locator("[data-decide='approve']").click()
+        expect(c.get_by_role("heading", name="Review details")).to_be_visible()
+        if furnish:
+            expect(c).to_contain_text("The executor supplied a partial summary")
+            expect(c).to_contain_text("location · redacted")
+            expect(c).to_contain_text("2 items · 1 omitted")
+        else:
+            expect(c).to_contain_text("The executor furnished no detail")
+        assert not frames_of(run.fx, "commit"), "permission committed before confirmation"
+
+        if not furnish:
+            run.fx.set_approval(WS1, "lead-session", 1, LEAD,
+                                {**approval(), "approval_ref": "replacement-approval"})
+            expect(page.get_by_role("button", name="Allow once", exact=True)).to_have_count(0)
+            assert not frames_of(run.fx, "commit")
+            return
+        c.get_by_role("button", name="Allow once", exact=True).click()
+        expect(status_of(page)).to_have_attribute("data-decide-status", "admitted")
+        assert len(frames_of(run.fx, "prepare")) == 1
+        commit = frames_of(run.fx, "commit")
+        assert len(commit) == 1 and set(commit[0]) == {"v", "type", "id", "request_id", "intent", "digest"}
+        expect(c.get_by_role("heading", name="Review details")).to_have_count(0)
     finally:
         context.close()
 
@@ -7304,6 +7346,8 @@ CELLS = {
     "presentation-golden": cell_presentation_golden,
     "flag-omit-ref": cell_flag_omit_ref,
     "flag-decide": cell_flag_decide,
+    "flag-review-details": lambda run: cell_flag_review_details(run, True),
+    "flag-review-withdrawn": lambda run: cell_flag_review_details(run, False),
     "flag-changed-before-commit": cell_flag_changed_before_commit,
     "flag-mismatched-receipt": cell_flag_mismatched_receipt,
     "flag-next-approval": cell_flag_next_approval,
@@ -7347,7 +7391,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",
@@ -7669,9 +7713,11 @@ MUTANTS = [
      '      const unverifiable = param("approval_ref") === undefined;',
      '      const unverifiable = false;'),
     ("prepared-as-settled", "flag-decide", "client.ts",
-     '        this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });\n'
-     '        this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
-     '        this.store.executorDecisions.set(d.key, { state: "admitted", choice: d.choice, requestId: d.requestId });\n'),
+     '    this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });\n'
+     '    this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
+     '    this.store.executorDecisions.set(d.key, { state: "admitted", choice: d.choice, requestId: d.requestId });\n'),
+    ("approval-review-auto-commit", "flag-review-details", "client.ts",
+     '} else if (this.has("approval_review_detail_v1")) {', '} else if (false) {'),
     ("commit-without-revalidate", "flag-changed-before-commit", "client.ts",
      "      const changed = !mismatch && !this.stillCurrent(d.target);", "      const changed = false;"),
     ("presentation-tool-unchecked", "flag-changed-before-commit", "client.ts",

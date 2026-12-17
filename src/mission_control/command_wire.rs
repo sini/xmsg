@@ -501,6 +501,8 @@ pub(super) struct SendPreparedRequest {
 #[serde(deny_unknown_fields)]
 pub(super) struct DecideParams {
     pub approval_ref: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review_detail: bool,
     pub decision: DecideChoice,
     pub expires_at: i64,
     pub tool_label: String,
