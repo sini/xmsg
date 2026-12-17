@@ -781,11 +781,10 @@ fn exact_pending(
     config: &ApprovalConfig,
     session_id: &str,
     generation: u64,
-    approval_id: &str,
+    args: &ReviewArgs,
     carrier: &ApprovalChannelDecisionCarrier,
     deadline: Instant,
     recheck: impl Fn() -> bool,
-    review_detail: bool,
 ) -> Result<Option<NativePendingView>, (&'static str, Outcome)> {
     use crate::mission_control::executor_wire::{ExchangeError, WireReply};
 
@@ -793,7 +792,7 @@ fn exact_pending(
         "operation": "approval_review",
         "session_id": session_id,
         "generation": generation,
-        "approval_id": approval_id,
+        "approval_id": args.approval_id,
         "carrier": carrier,
     });
     let unavailable = || ("approval_pending_unavailable", Outcome::Unreachable);
@@ -808,7 +807,7 @@ fn exact_pending(
         serde_json::from_slice::<WireReply<Option<NativePendingView>>>(&line)
             .map_err(|_| unavailable())
     };
-    let reply = if review_detail {
+    let reply = if args.review_detail {
         let mut offered = query.clone();
         offered["review_detail"] = serde_json::Value::Bool(true);
         match read(&offered)? {
@@ -823,7 +822,7 @@ fn exact_pending(
         WireReply::Error { .. } => return Err(("approval_pending_refused", Outcome::Refused)),
     };
     if result.as_ref().is_some_and(|pending| {
-        pending.approval_id != approval_id
+        pending.approval_id != args.approval_id
             || pending.binding.identity.session_id != session_id
             || pending.binding.identity.generation != generation
             || pending.expires_at <= chrono::Utc::now().timestamp()
@@ -881,11 +880,10 @@ fn forward_approval_review(
         config,
         &session_id,
         generation,
-        &args.approval_id,
+        &args,
         &carrier,
         deadline,
         recheck,
-        args.review_detail,
     )?;
     let result = pending.as_ref().map(|pending| {
         let allow_once = pending
@@ -988,11 +986,13 @@ fn forward_approval(
         config,
         &session_id,
         generation,
-        &args.approval_id,
+        &ReviewArgs {
+            approval_id: args.approval_id.clone(),
+            review_detail: false,
+        },
         &carrier,
         deadline,
         || true,
-        false,
     )?
     .ok_or(("approval_stale", Outcome::Refused))?;
     let decision = match args.decision {
