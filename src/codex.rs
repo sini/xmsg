@@ -4433,7 +4433,7 @@ mod readonly_attribution_tests {
                 serde_json::json!({"type":"event_msg","timestamp":"2026-12-05T00:00:00Z","payload":{"type":"task_started","cwd":"DROP_TURN_CANARY"}}),
                 serde_json::json!({"type":"response_item","payload":{"type":"message","role":"system","content":[{"type":"input_text","text":"DROP_SYSTEM_CANARY"}]}}),
                 serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user", "env":"DROP_ENV_CANARY","content":[{"type":"input_text","text":"visible user: clientUserMessageId=synthetic-lookalike","file_path":"DROP_PATH_CANARY"}]}}),
-                serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"DROP_NATIVE_ID","client_id":"DROP_SIBLING_CLIENT_ID","content":[{"type":"text","text":"DROP_SIBLING_TEXT"}]}}}),
+                serde_json::json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"DROP_NATIVE_ID","client_id":"visible-client-id","extra":"DROP_ITEM_CANARY","content":[{"type":"text","text":"visible completed user"}]}}}),
                 serde_json::json!({"type":"response_item","payload":{"type":"function_call","name":"test_tool","arguments":"visible arguments","account":"DROP_ACCOUNT_CANARY"}}),
                 serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"visible result","tokens":"DROP_TOKEN_CANARY"}}),
                 serde_json::json!({"type":"event_msg", "timestamp":"DROP_TIMESTAMP_CANARY", "payload":{"type":"task_complete"}}),
@@ -4443,11 +4443,13 @@ mod readonly_attribution_tests {
         let page = reader
             .read(&f.store, &f.config, "owner-a", A, None)
             .unwrap();
-        assert_eq!(page.events.len(), 5);
-        assert_eq!(page.ignored_records, 4);
+        assert_eq!(page.events.len(), 6);
+        assert_eq!(page.ignored_records, 3);
         let encoded = serde_json::to_string(&page).unwrap();
         for allowed in [
             "visible user: clientUserMessageId=synthetic-lookalike",
+            "visible-client-id",
+            "visible completed user",
             "test_tool",
             "visible arguments",
             "visible result",
