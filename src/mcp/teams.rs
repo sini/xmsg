@@ -25,6 +25,10 @@ pub(super) fn definitions() -> impl Iterator<Item = Value> {
                 "description":"Bind the verified calling session as the lead and brief reply recipient. Defaults to self."
             });
             vec!["request_id", "team_id", "brief"]
+        } else if name == "status" {
+            properties["session_id"] = json!({"type":"string"});
+            properties["generation"] = json!({"type":"integer","minimum":1});
+            vec!["request_id"]
         } else {
             properties["session_id"] = json!({"type":"string"});
             properties["generation"] = json!({"type":"integer","minimum":1});
@@ -69,24 +73,57 @@ fn token(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
 }
 
-fn exchange(socket: &Path, value: Value, max_reply: usize) -> Result<Vec<u8>, ExchangeError> {
+#[derive(Clone, Copy)]
+struct ExchangePolicy {
+    attempt_timeout: Duration,
+    max_attempts: usize,
+    backoff_base: Duration,
+    backoff_cap: Duration,
+}
+
+impl Default for ExchangePolicy {
+    fn default() -> Self {
+        Self {
+            attempt_timeout: Duration::from_secs(5),
+            max_attempts: 4,
+            backoff_base: Duration::from_millis(100),
+            backoff_cap: Duration::from_millis(800),
+        }
+    }
+}
+
+fn jittered_backoff(policy: ExchangePolicy, attempt: usize) -> Duration {
+    let shift = attempt.saturating_sub(1).min(10) as u32;
+    let max_ms = (policy.backoff_base.as_millis() as u64)
+        .saturating_mul(1u64 << shift)
+        .min(policy.backoff_cap.as_millis() as u64);
+    if max_ms == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
+    let half = max_ms / 2;
+    let span = (max_ms - half).max(1);
+    Duration::from_millis(half + (nanos % span))
+}
+
+fn exchange_with_timeout(
+    socket: &Path,
+    value: Value,
+    max_reply: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, ExchangeError> {
     let mut bytes = serde_json::to_vec(&value).map_err(|_| ExchangeError::MalformedRequest)?;
     bytes.push(b'\n');
     if bytes.len() > MAX_FRAME {
         return Err(ExchangeError::MalformedRequest);
     }
-    exchange_line(
-        socket,
-        &bytes,
-        max_reply,
-        Duration::from_secs(5),
-        || true,
-        || {},
-    )
+    exchange_line(socket, &bytes, max_reply, timeout, || true, || {})
 }
 
-fn executor_projects_briefs(socket: &Path) -> bool {
-    exchange(socket, json!({"teams_capabilities":true}), 4096)
+fn executor_projects_briefs(socket: &Path, timeout: Duration) -> bool {
+    exchange_with_timeout(socket, json!({"teams_capabilities":true}), 4096, timeout)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .is_some_and(|reply| {
@@ -95,6 +132,16 @@ fn executor_projects_briefs(socket: &Path) -> bool {
 }
 
 pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcpMeta) -> Value {
+    call_with_policy(config, name, args, meta, ExchangePolicy::default())
+}
+
+fn call_with_policy(
+    config: &McpConfig,
+    name: &str,
+    args: &Value,
+    meta: &CodexMcpMeta,
+    policy: ExchangePolicy,
+) -> Value {
     let Some(socket) = &config.executor_lifecycle_socket else {
         return response("unavailable", "executor_not_configured");
     };
@@ -111,6 +158,8 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     {
         return response("refused", "invalid_lead");
     }
+    let status_by_request_id =
+        name == "status" && args.get("session_id").is_none() && args.get("generation").is_none();
     let (verb, target, parameters) = if name == "spawn" {
         let Some(team) = string("team_id") else {
             return response("refused", "invalid_team");
@@ -126,6 +175,8 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
             json!({"kind":"team","team_id":team}),
             json!({"brief":brief}),
         )
+    } else if status_by_request_id {
+        ("lookup", Value::Null, json!({}))
     } else {
         let Some((session, generation)) = string("session_id").zip(
             args["generation"]
@@ -150,10 +201,15 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
         json!({"action":"executor_mcp_caller","schema_version":crate::surface::MCP_SCHEMA_VERSION});
     attach_codex_meta(&mut identity, meta);
     let resolve = || {
-        exchange(&config.agent_sock, identity.clone(), 4096)
-            .ok()
-            .and_then(|line| serde_json::from_slice::<Caller>(&line).ok())
-            .filter(|caller| caller.status == "ok")
+        exchange_with_timeout(
+            &config.agent_sock,
+            identity.clone(),
+            4096,
+            policy.attempt_timeout,
+        )
+        .ok()
+        .and_then(|line| serde_json::from_slice::<Caller>(&line).ok())
+        .filter(|caller| caller.status == "ok")
     };
     let caller = resolve();
     let Some(caller) = caller else {
@@ -172,18 +228,47 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     let effect = matches!(name, "spawn" | "stop");
     let uncertain = || {
         if effect {
-            response("effect_unknown", "executor_reply_unconfirmed")
+            json!({
+                "status": "effect_unknown",
+                "code": "executor_reply_unconfirmed",
+                "request_id": request_id,
+            })
         } else {
             response("unavailable", "executor_reply_unconfirmed")
         }
     };
-    let executor_call = |command| match exchange(socket, command, MAX_FRAME) {
-        Ok(line) => serde_json::from_slice::<Value>(&line).map_err(|_| uncertain()),
-        Err(ExchangeError::Unreachable | ExchangeError::Unattested | ExchangeError::Withdrawn) => {
-            Err(response("unavailable", "executor_unreachable"))
+    let send_once = |command: Value| -> Result<Value, (ExchangeError, Value)> {
+        match exchange_with_timeout(socket, command, MAX_FRAME, policy.attempt_timeout) {
+            Ok(line) => serde_json::from_slice::<Value>(&line)
+                .map_err(|_| (ExchangeError::Ambiguous, uncertain())),
+            Err(
+                err @ (ExchangeError::Unreachable
+                | ExchangeError::Unattested
+                | ExchangeError::Withdrawn),
+            ) => Err((err, response("unavailable", "executor_unreachable"))),
+            Err(err @ ExchangeError::MalformedRequest) => {
+                Err((err, response("refused", "request_too_large")))
+            }
+            Err(err @ (ExchangeError::Ambiguous | ExchangeError::NodeRefused(_))) => {
+                Err((err, uncertain()))
+            }
         }
-        Err(ExchangeError::MalformedRequest) => Err(response("refused", "request_too_large")),
-        Err(ExchangeError::Ambiguous | ExchangeError::NodeRefused(_)) => Err(uncertain()),
+    };
+    let send_idempotent = |command: Value| -> Result<Value, Value> {
+        let attempts = policy.max_attempts.max(1);
+        for attempt in 1..=attempts {
+            match send_once(command.clone()) {
+                Ok(reply) => return Ok(reply),
+                Err((ExchangeError::Ambiguous, err_resp)) => {
+                    if attempt == attempts {
+                        return Err(err_resp);
+                    }
+                    std::thread::sleep(jittered_backoff(policy, attempt));
+                }
+                Err((_, err_resp)) => return Err(err_resp),
+            }
+        }
+        Err(uncertain())
     };
     let initial_message = (name == "spawn").then(|| crate::team_brief::message_id(&request_id));
     let previous = if let Some(id) = &initial_message {
@@ -193,7 +278,7 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
                 "team_id":args["team_id"],"brief":args["brief"],"initial_message_id":id,
             }}
         }});
-        let reply = match executor_call(lookup) {
+        let reply = match send_idempotent(lookup) {
             Ok(reply) => reply,
             Err(error) => return error,
         };
@@ -206,9 +291,10 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
                 "key":key,"team":args["team_id"],"brief":args["brief"],
             });
             attach_codex_meta(&mut prepare, meta);
-            let prepared = exchange(&config.agent_sock, prepare, 4096)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+            let prepared =
+                exchange_with_timeout(&config.agent_sock, prepare, 4096, policy.attempt_timeout)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
             if prepared
                 .as_ref()
                 .is_some_and(|reply| reply["error"] == "conflict")
@@ -228,10 +314,21 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     } else {
         None
     };
-    let recovered = previous.is_some();
-    let project_status_brief = name == "status" && executor_projects_briefs(socket);
+    let mut recovered = previous.is_some();
+    let project_status_brief = name == "status"
+        && !status_by_request_id
+        && executor_projects_briefs(socket, policy.attempt_timeout);
     let reply = if let Some(reply) = previous {
         reply
+    } else if status_by_request_id {
+        let lookup = json!({"request":{
+            "version":1,"request_id":request_id,"verb":"lookup",
+            "args":{"request_id":request_id}
+        }});
+        match send_idempotent(lookup) {
+            Ok(reply) => reply,
+            Err(error) => return error,
+        }
     } else {
         let mut command = json!({"request":{
             "version":1,"request_id":request_id,"verb":verb,"target":target,"args":parameters
@@ -243,9 +340,61 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
         } else if project_status_brief {
             command["lead_address"] = json!(caller.address);
         }
-        match executor_call(command) {
-            Ok(reply) => reply,
-            Err(error) => return error,
+        if name == "spawn" {
+            match send_once(command) {
+                Ok(reply) => reply,
+                Err((ExchangeError::Ambiguous, _)) => {
+                    // Resolve an ambiguous spawn by polling lookup with the same request_id;
+                    // never replay dispatch.
+                    let lookup = json!({"request":{
+                        "version":1,"request_id":request_id,"verb":"lookup",
+                        "args":{"request_id":request_id,"spawn":{
+                            "team_id":args["team_id"],"brief":args["brief"],
+                            "initial_message_id":initial_message.as_deref().unwrap_or_default(),
+                        }}
+                    }});
+                    let attempts = policy.max_attempts.max(1);
+                    let mut resolved = None;
+                    for attempt in 1..=attempts {
+                        std::thread::sleep(jittered_backoff(policy, attempt));
+                        match send_once(lookup.clone()) {
+                            Ok(reply)
+                                if reply["status"] == "error" && reply["code"] == "not_found" =>
+                            {
+                                if attempt == attempts {
+                                    return uncertain();
+                                }
+                            }
+                            Ok(reply) => {
+                                recovered = true;
+                                resolved = Some(reply);
+                                break;
+                            }
+                            Err((ExchangeError::Ambiguous, _)) => {
+                                if attempt == attempts {
+                                    return uncertain();
+                                }
+                            }
+                            Err((_, err_resp)) => return err_resp,
+                        }
+                    }
+                    let Some(reply) = resolved else {
+                        return uncertain();
+                    };
+                    reply
+                }
+                Err((_, error)) => return error,
+            }
+        } else if name == "status" {
+            match send_idempotent(command) {
+                Ok(reply) => reply,
+                Err(error) => return error,
+            }
+        } else {
+            match send_once(command) {
+                Ok(reply) => reply,
+                Err((_, error)) => return error,
+            }
         }
     };
     if reply["status"] == "error" {
@@ -266,7 +415,8 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
     if reply["status"] != "ok"
         || result["request_id"] != request_id
         || receipt["request_id"] != request_id
-        || receipt["target"] != target
+        || (!status_by_request_id && receipt["target"] != target)
+        || (status_by_request_id && !receipt["target"].is_object())
     {
         return uncertain();
     }
@@ -341,4 +491,243 @@ pub(super) fn call(config: &McpConfig, name: &str, args: &Value, meta: &CodexMcp
         output["result"] = Value::Object(result);
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    };
+
+    fn test_policy() -> ExchangePolicy {
+        ExchangePolicy {
+            attempt_timeout: Duration::from_millis(80),
+            max_attempts: 4,
+            backoff_base: Duration::from_millis(15),
+            backoff_cap: Duration::from_millis(40),
+        }
+    }
+
+    fn bind_private_socket(path: &Path) -> UnixListener {
+        let listener = UnixListener::bind(path).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        listener
+    }
+
+    fn spawn_fake_agent(sock: &Path) -> std::thread::JoinHandle<()> {
+        let listener = bind_private_socket(sock);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let resp = match req["action"].as_str() {
+                    Some("executor_mcp_caller") => json!({
+                        "status": "ok",
+                        "address": "lead@sini.local",
+                        "node": "sini.local",
+                        "executor_launched": false,
+                        "team_brief": true,
+                    }),
+                    Some("executor_brief_prepare") => {
+                        let key = req["key"].as_str().unwrap();
+                        let scoped = crate::team_brief::scoped_request("lead@sini.local", key);
+                        json!({
+                            "status": "ok",
+                            "message_id": crate::team_brief::message_id(&scoped),
+                        })
+                    }
+                    _ => json!({"status": "error", "code": "shutdown"}),
+                };
+                if req["action"] == "shutdown" {
+                    let _ = writeln!(stream, "{resp}");
+                    break;
+                }
+                let _ = writeln!(stream, "{resp}");
+            }
+        })
+    }
+
+    fn committed_receipt(request_id: &str, initial_msg: &str) -> Value {
+        json!({
+            "status": "ok",
+            "result": {
+                "request_id": request_id,
+                "replayed": true,
+                "historical": true,
+                "initial_message_id": initial_msg,
+                "dispatch": {"session_id": "s-1"},
+                "receipt": {
+                    "request_id": request_id,
+                    "target": {"kind": "team", "team_id": "worker"},
+                    "authorization": {"state": "allowed"},
+                    "admission": {"generation": 1},
+                },
+            }
+        })
+    }
+
+    fn spawn_fake_executor(
+        sock: &Path,
+        dispatch_delay: Duration,
+        commit_immediately: bool,
+    ) -> (
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = bind_private_socket(sock);
+        let dispatch_count = Arc::new(AtomicUsize::new(0));
+        let committed = Arc::new(AtomicBool::new(false));
+        let dc = Arc::clone(&dispatch_count);
+        let cm = Arc::clone(&committed);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let dc = Arc::clone(&dc);
+                let cm = Arc::clone(&cm);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    if req["action"] == "shutdown" {
+                        return;
+                    }
+                    let verb = req["request"]["verb"].as_str().unwrap_or_default();
+                    let request_id = req["request"]["request_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    let initial_msg = crate::team_brief::message_id(&request_id);
+                    match verb {
+                        "lookup" => {
+                            let resp = if cm.load(Ordering::SeqCst) {
+                                committed_receipt(&request_id, &initial_msg)
+                            } else {
+                                json!({"status": "error", "code": "not_found"})
+                            };
+                            let _ = writeln!(stream, "{resp}");
+                        }
+                        "dispatch" => {
+                            dc.fetch_add(1, Ordering::SeqCst);
+                            if commit_immediately {
+                                cm.store(true, Ordering::SeqCst);
+                            }
+                            std::thread::sleep(dispatch_delay);
+                            let _ = writeln!(
+                                stream,
+                                "{}",
+                                committed_receipt(&request_id, &initial_msg)
+                            );
+                        }
+                        _ => {
+                            let _ = writeln!(
+                                stream,
+                                "{}",
+                                json!({"status": "error", "code": "unsupported"})
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        (dispatch_count, committed, handle)
+    }
+
+    fn test_config(dir: &Path) -> McpConfig {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = McpConfig::new(Vec::new(), String::new());
+        config.agent_sock = dir.join("agent.sock");
+        config.executor_lifecycle_socket = Some(dir.join("executor.sock"));
+        config
+    }
+
+    #[test]
+    fn forced_contention_resolves_ambiguous_spawn_by_lookup_with_one_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let _agent = spawn_fake_agent(&config.agent_sock);
+        let exec_sock = config.executor_lifecycle_socket.as_ref().unwrap();
+        let (dispatch_count, _committed, _exec) =
+            spawn_fake_executor(exec_sock, Duration::from_millis(200), true);
+
+        let out = call_with_policy(
+            &config,
+            "spawn",
+            &json!({"request_id": "req-1", "team_id": "worker", "brief": "do work"}),
+            &CodexMcpMeta::default(),
+            test_policy(),
+        );
+        assert_eq!(out["status"], "ok", "{out}");
+        assert_eq!(out["execution"]["session_id"], "s-1", "{out}");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn never_arriving_reply_returns_effect_unknown_with_request_id_and_one_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let _agent = spawn_fake_agent(&config.agent_sock);
+        let exec_sock = config.executor_lifecycle_socket.as_ref().unwrap();
+        let (dispatch_count, _committed, _exec) =
+            spawn_fake_executor(exec_sock, Duration::from_millis(200), false);
+
+        let out = call_with_policy(
+            &config,
+            "spawn",
+            &json!({"request_id": "req-2", "team_id": "worker", "brief": "do work"}),
+            &CodexMcpMeta::default(),
+            test_policy(),
+        );
+        assert_eq!(out["status"], "effect_unknown", "{out}");
+        assert_eq!(out["code"], "executor_reply_unconfirmed", "{out}");
+        assert!(out["request_id"].as_str().is_some(), "{out}");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn effect_unknown_then_late_commit_recovers_via_status_by_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let _agent = spawn_fake_agent(&config.agent_sock);
+        let exec_sock = config.executor_lifecycle_socket.as_ref().unwrap();
+        let (dispatch_count, committed, _exec) =
+            spawn_fake_executor(exec_sock, Duration::from_millis(200), false);
+
+        let first = call_with_policy(
+            &config,
+            "spawn",
+            &json!({"request_id": "req-3", "team_id": "worker", "brief": "do work"}),
+            &CodexMcpMeta::default(),
+            test_policy(),
+        );
+        assert_eq!(first["status"], "effect_unknown", "{first}");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+
+        // Executor commits late, after the initial bounded recovery window ended.
+        committed.store(true, Ordering::SeqCst);
+
+        let recovered = call_with_policy(
+            &config,
+            "status",
+            &json!({"request_id": "req-3"}),
+            &CodexMcpMeta::default(),
+            test_policy(),
+        );
+        assert_eq!(recovered["status"], "ok", "{recovered}");
+        assert_eq!(recovered["execution"]["session_id"], "s-1", "{recovered}");
+        assert_eq!(dispatch_count.load(Ordering::SeqCst), 1);
+    }
 }

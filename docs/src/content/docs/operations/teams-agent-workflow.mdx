@@ -32,9 +32,12 @@ Call `spawn` with a new request ID and the task brief:
 
 Save the returned `execution` reference. It contains `executor`, `session_id`,
 and `generation`. A receipt can arrive before the teammate starts or
-registers on xmsg. If the tool reports `effect_unknown`, retry with the same
-arguments and request ID from the same xmsg address to recover the original
-receipt.
+registers on xmsg. If `spawn` times out waiting for the executor reply, it polls
+`lookup` with the same `request_id` without re-sending the dispatch; if still
+unresolved, it returns `effect_unknown` with `request_id`. Recover later from
+the same xmsg address by calling `status` with that `request_id` (omitting
+`session_id` and `generation`) or retrying `spawn` with the same arguments and
+`request_id`.
 
 ## Watch status and stalls
 
