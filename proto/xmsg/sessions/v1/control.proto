@@ -11,7 +11,7 @@ service Controls {
   rpc Lookup(OperationKey) returns (CommandResult);
 }
 
-// Scoped by the authenticated actor at the owning session manager.
+// Scoped by the authenticated actor at the operation authority.
 message OperationKey {
   string operation_id = 1;
 }
@@ -22,6 +22,7 @@ message Command {
     ExecutionRef stop = 2;
     ExecutionRef interrupt = 3;
     DecidePermission decide_permission = 4;
+    DeclineHeldIntent decline_held_intent = 5;
   }
 }
 
@@ -119,4 +120,12 @@ message CommandResult {
   // Furnished only by Prepare with a prepared result and current review authority.
   // Lookup responses omit it.
   ReviewDetail review_detail = 4;
+}
+
+// The original Send authority resolves the exact held target and checks current
+// ownership or decline_held scope on Prepare, Commit and Lookup. No runtime call.
+message DeclineHeldIntent {
+  string authority_id = 1; // Configured canonical authority, never a route.
+  bytes hold_id = 2; // Authority-issued receipt identity, 1..64 bytes.
+  bytes hold_revision = 3; // Opaque 32-byte revision issued with the hold.
 }

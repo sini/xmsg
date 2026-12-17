@@ -105,8 +105,9 @@ impl<'a> Sessions<'a> {
     }
 
     pub fn prepare(&self, command: &Command) -> Result<CommandResult, Unavailable> {
-        let Some(target) = command_execution(command) else {
-            return Ok(control_failure(CommandFailure::Invalid));
+        let target = match command_execution(command) {
+            Ok(target) => target,
+            Err(reason) => return Ok(control_failure(reason)),
         };
         let Some(session) = target.session.as_ref() else {
             return Ok(control_failure(CommandFailure::Denied));
@@ -129,8 +130,9 @@ impl<'a> Sessions<'a> {
         let Some(command) = approval.command.as_ref() else {
             return Ok(control_failure(CommandFailure::Invalid));
         };
-        let Some(target) = command_execution(command) else {
-            return Ok(control_failure(CommandFailure::Invalid));
+        let target = match command_execution(command) {
+            Ok(target) => target,
+            Err(reason) => return Ok(control_failure(reason)),
         };
         let Some(session) = target.session.as_ref() else {
             return Ok(control_failure(CommandFailure::Denied));
@@ -236,9 +238,10 @@ fn control_failure(reason: CommandFailure) -> CommandResult {
     }
 }
 
-fn command_execution(command: &Command) -> Option<&ExecutionRef> {
-    match command.action.as_ref()? {
-        wire::command::Action::Stop(exec) | wire::command::Action::Interrupt(exec) => Some(exec),
+fn command_execution(command: &Command) -> Result<&ExecutionRef, CommandFailure> {
+    match command.action.as_ref().ok_or(CommandFailure::Unsupported)? {
+        wire::command::Action::DeclineHeldIntent(_) => Err(CommandFailure::Unsupported),
+        wire::command::Action::Stop(exec) | wire::command::Action::Interrupt(exec) => Ok(exec),
         wire::command::Action::DecidePermission(decide) => {
             if !matches!(
                 wire::PermissionDecision::try_from(decide.decision),
@@ -247,12 +250,13 @@ fn command_execution(command: &Command) -> Option<&ExecutionRef> {
                 || decide.approval_ref.len() > 512
                 || decide.approval_ref.chars().any(char::is_control)
             {
-                return None;
+                return Err(CommandFailure::Invalid);
             }
             decide
                 .execution
                 .as_ref()
                 .filter(|exec| exec.turn_id.as_ref().is_some_and(|turn| !turn.is_empty()))
+                .ok_or(CommandFailure::Invalid)
         }
     }
 }
@@ -606,6 +610,11 @@ mod tests {
         for action in [
             wire::command::Action::Stop(exact.clone()),
             wire::command::Action::Interrupt(exact.clone()),
+            wire::command::Action::DeclineHeldIntent(wire::DeclineHeldIntent {
+                authority_id: "sender".into(),
+                hold_id: b"r_0123456789abcdef0123456789abcdef".to_vec(),
+                hold_revision: vec![7; 32],
+            }),
         ] {
             let cmd = Command {
                 key: Some(OperationKey {
