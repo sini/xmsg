@@ -243,6 +243,40 @@ pub(super) fn reservation(
     .optional()
 }
 
+pub(super) fn admitted_reservations(conn: &Connection) -> Result<Vec<Reservation>> {
+    let mut stmt = conn.prepare(
+        "SELECT principal, record_id, request_id, request_json, digest, receipt_id, requested_at,
+                state, code, at, held_at, pending_hold,
+                (SELECT body FROM command_executor_receipts e WHERE e.receipt_id = command_reservations.receipt_id)
+         FROM command_reservations
+         WHERE state = 'admitted'
+         ORDER BY requested_at ASC
+         LIMIT 256",
+    )?;
+    let rows = stmt.query_map([], reservation_row)?;
+    rows.collect()
+}
+
+pub(super) fn update_executor_receipt(
+    conn: &Connection,
+    receipt_id: &str,
+    body: &str,
+    now: i64,
+) -> Result<bool> {
+    let updated_row = conn.execute(
+        "UPDATE command_reservations SET at = ?2 WHERE receipt_id = ?1 AND state = 'admitted'",
+        params![receipt_id, now],
+    )? == 1;
+    if !updated_row {
+        return Ok(false);
+    }
+    conn.execute(
+        "UPDATE command_executor_receipts SET body = ?2 WHERE receipt_id = ?1",
+        params![receipt_id, body],
+    )?;
+    Ok(true)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Transition<'a> {
     pub from: State,

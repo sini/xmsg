@@ -231,6 +231,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
         "interrupt",
         "resume",
         "replace",
+        "lookup",
     ]
     .into_iter()
     .find(|verb| *verb == inner.verb)
@@ -289,7 +290,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Decoded, &'static str> {
 fn right(verb: &str) -> Option<&'static str> {
     match verb {
         "list" | "status" | "result" => Some("executor_observe"),
-        "dispatch" | "stop" | "interrupt" | "replace" => Some("execute"),
+        "dispatch" | "stop" | "interrupt" | "replace" | "lookup" => Some("execute"),
         "approve" | "approval_review" => Some("approve"),
         "events" => Some("live_view"),
         "pane" => Some("pane"),
@@ -300,7 +301,7 @@ fn right(verb: &str) -> Option<&'static str> {
 fn class(verb: &str) -> &'static str {
     if !matches!(
         verb,
-        "list" | "status" | "result" | "events" | "approval_review" | "pane"
+        "list" | "status" | "result" | "events" | "approval_review" | "pane" | "lookup"
     ) {
         "effect"
     } else {

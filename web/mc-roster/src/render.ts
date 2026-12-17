@@ -2531,7 +2531,7 @@ export class RosterRenderer {
       if (command.receipt.transport_phase === "connecting") {
         box.appendChild(el("p", undefined, "Waiting for the executor"));
       } else if (command.receipt.outcome === "effect_unknown" || nativeSubmission(command.receipt) === "unknown") {
-        const warning = el("p", "mc-warn", `${verb} may have run. The executor did not confirm the outcome.`);
+        const warning = el("p", "mc-warn", `${verb} outcome is unknown (executor didn't confirm); request ${command.requestId}.`);
         warning.setAttribute("role", "alert");
         box.appendChild(warning);
       } else if (nativeSubmission(command.receipt) === "not_written") {
