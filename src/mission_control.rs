@@ -42,6 +42,10 @@ mod invites;
 pub(crate) mod limits;
 mod live_view;
 #[cfg(test)]
+pub(crate) use live_view::READ_BOUND as LIVE_VIEW_READ_BOUND;
+#[cfg(test)]
+pub(crate) use websocket::REMOTE_LIVE_POLL_INTERVAL;
+#[cfg(test)]
 mod live_view_tests;
 mod next_assets;
 mod pane_view;

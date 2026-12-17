@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+pub(crate) const REMOTE_LIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use hyper::{header, Method, Request, StatusCode};
@@ -1257,7 +1259,7 @@ async fn session(
                     continue;
                 }
                 *pending = None;
-                *next = Instant::now() + Duration::from_secs(2);
+                *next = Instant::now() + REMOTE_LIVE_POLL_INTERVAL;
                 match send_live_page(&mut socket, &writer, &sub, state, page, actor.as_ref().map(|actor| (&record, actor))).await {
                     Ok(LivePage::Ended) => { live.remove(&sub); }
                     Ok(_) => {}
