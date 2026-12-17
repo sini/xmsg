@@ -2,7 +2,7 @@
 
 mod agy;
 mod claude;
-mod codex;
+pub(crate) mod codex;
 pub mod form;
 #[cfg(test)]
 mod tests;
@@ -201,6 +201,11 @@ pub enum Command {
     SetModel {
         native_session_id: String,
         model_id: String,
+    },
+    SetConfigOption {
+        native_session_id: String,
+        config_id: String,
+        value: String,
     },
     Prompt {
         native_session_id: String,

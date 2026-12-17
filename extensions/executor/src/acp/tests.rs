@@ -2280,3 +2280,214 @@ fn claude_auto_without_bypass_conforms_to_the_measured_adapter_frames() {
     ));
     refused_before_prompt(&mut driver);
 }
+
+#[test]
+fn codex_acp_2_7_plain_model_conforms() {
+    let mut driver = initialized(Harness::Codex);
+    let new = begin_new_session(&mut driver);
+    driver
+        .observe(reply(
+            new.id,
+            json!({
+                "sessionId": "native",
+                "models": {
+                    "availableModels": [
+                        {"modelId": "gpt-6.2-sol", "name": "gpt-6.2-sol"}
+                    ],
+                    "currentModelId": "gpt-6.2-sol"
+                },
+                "modes": {
+                    "availableModes": [
+                        {"id": "read-only", "name": "Read Only"}
+                    ],
+                    "currentModeId": "read-only"
+                },
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "type": "select",
+                        "currentValue": "gpt-6.2-sol",
+                        "options": [{"value": "gpt-6.2-sol", "name": "gpt-6.2-sol"}]
+                    },
+                    {
+                        "id": "mode",
+                        "type": "select",
+                        "currentValue": "read-only",
+                        "options": [{"value": "read-only", "name": "Read Only"}]
+                    }
+                ]
+            }),
+        ))
+        .unwrap();
+
+    let mode = request(
+        driver
+            .begin(Command::SetMode {
+                native_session_id: "native".into(),
+                mode_id: "read-only".into(),
+            })
+            .unwrap(),
+    );
+    driver
+        .observe(reply(
+            mode.id,
+            json!({
+                "configOptions": [
+                    {"id": "model", "type": "select", "currentValue": "gpt-6.2-sol"},
+                    {"id": "mode", "type": "select", "currentValue": "read-only"}
+                ]
+            }),
+        ))
+        .unwrap();
+
+    let model = request(
+        driver
+            .begin(Command::SetModel {
+                native_session_id: "native".into(),
+                model_id: "gpt-6.2-sol".into(),
+            })
+            .unwrap(),
+    );
+    assert_eq!(model.params.as_ref().unwrap()["configId"], "model");
+    assert_eq!(model.params.as_ref().unwrap()["value"], "gpt-6.2-sol");
+    driver
+        .observe(reply(
+            model.id,
+            json!({
+                "configOptions": [
+                    {"id": "model", "type": "select", "currentValue": "gpt-6.2-sol"},
+                    {"id": "mode", "type": "select", "currentValue": "read-only"}
+                ]
+            }),
+        ))
+        .unwrap();
+    assert_eq!(driver.observed_model_id(), Some("gpt-6.2-sol"));
+    assert_eq!(driver.observed_reasoning_effort(), None);
+    prompt(&mut driver, "t");
+}
+
+#[test]
+fn codex_acp_2_15_model_effort_format_negotiates_and_reconstructs() {
+    let mut driver = initialized(Harness::Codex);
+    let new = begin_new_session(&mut driver);
+    driver
+        .observe(reply(
+            new.id,
+            json!({
+                "sessionId": "native",
+                "models": {
+                    "availableModels": [
+                        {"modelId": "gpt-6.3-astra[low]", "name": "gpt-6.3-astra (low)"},
+                        {"modelId": "gpt-6.3-astra[medium]", "name": "gpt-6.3-astra (medium)"}
+                    ],
+                    "currentModelId": "gpt-6.3-astra[medium]"
+                },
+                "modes": {
+                    "availableModes": [
+                        {"id": "read-only", "name": "Read Only"}
+                    ],
+                    "currentModeId": "read-only"
+                },
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "type": "select",
+                        "currentValue": "gpt-6.3-astra",
+                        "options": [{"value": "gpt-6.3-astra", "name": "gpt-6.3-astra"}]
+                    },
+                    {
+                        "id": "reasoning_effort",
+                        "type": "select",
+                        "currentValue": "medium",
+                        "options": [
+                            {"value": "low", "name": "low"},
+                            {"value": "medium", "name": "medium"}
+                        ]
+                    },
+                    {
+                        "id": "mode",
+                        "type": "select",
+                        "currentValue": "read-only",
+                        "options": [{"value": "read-only", "name": "Read Only"}]
+                    }
+                ]
+            }),
+        ))
+        .unwrap();
+
+    let mode = request(
+        driver
+            .begin(Command::SetMode {
+                native_session_id: "native".into(),
+                mode_id: "read-only".into(),
+            })
+            .unwrap(),
+    );
+    driver
+        .observe(reply(
+            mode.id,
+            json!({
+                "configOptions": [
+                    {"id": "model", "type": "select", "currentValue": "gpt-6.3-astra"},
+                    {"id": "reasoning_effort", "type": "select", "currentValue": "medium"},
+                    {"id": "mode", "type": "select", "currentValue": "read-only"}
+                ]
+            }),
+        ))
+        .unwrap();
+
+    let model = request(
+        driver
+            .begin(Command::SetModel {
+                native_session_id: "native".into(),
+                model_id: "gpt-6.3-astra[low]".into(),
+            })
+            .unwrap(),
+    );
+    assert_eq!(model.params.as_ref().unwrap()["configId"], "model");
+    assert_eq!(model.params.as_ref().unwrap()["value"], "gpt-6.3-astra");
+    driver
+        .observe(reply(
+            model.id,
+            json!({
+                "configOptions": [
+                    {"id": "model", "type": "select", "currentValue": "gpt-6.3-astra"},
+                    {"id": "reasoning_effort", "type": "select", "currentValue": "medium"},
+                    {"id": "mode", "type": "select", "currentValue": "read-only"}
+                ]
+            }),
+        ))
+        .unwrap();
+    assert_eq!(driver.observed_reasoning_effort(), Some("medium"));
+    assert_eq!(driver.observed_model_id(), Some("gpt-6.3-astra[medium]"));
+
+    let effort = request(
+        driver
+            .begin(Command::SetConfigOption {
+                native_session_id: "native".into(),
+                config_id: "reasoning_effort".into(),
+                value: "low".into(),
+            })
+            .unwrap(),
+    );
+    assert_eq!(
+        effort.params.as_ref().unwrap()["configId"],
+        "reasoning_effort"
+    );
+    assert_eq!(effort.params.as_ref().unwrap()["value"], "low");
+    driver
+        .observe(reply(
+            effort.id,
+            json!({
+                "configOptions": [
+                    {"id": "model", "type": "select", "currentValue": "gpt-6.3-astra"},
+                    {"id": "reasoning_effort", "type": "select", "currentValue": "low"},
+                    {"id": "mode", "type": "select", "currentValue": "read-only"}
+                ]
+            }),
+        ))
+        .unwrap();
+    assert_eq!(driver.observed_reasoning_effort(), Some("low"));
+    assert_eq!(driver.observed_model_id(), Some("gpt-6.3-astra[low]"));
+    prompt(&mut driver, "t");
+}

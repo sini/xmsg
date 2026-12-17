@@ -40,6 +40,8 @@ pub(crate) enum SupervisorError {
     Busy,
     #[error("supervisor protocol or identity mismatch")]
     Protocol,
+    #[error("configure failed at {phase}: {detail}")]
+    Configure { phase: &'static str, detail: String },
     #[error("unsafe owner runtime directory")]
     Directory,
     #[error("runtime socket path would be {bytes} bytes, over the {capacity}-byte {platform} Unix socket path limit (sun_path, including its terminating NUL); use a shorter runtime_root")]
