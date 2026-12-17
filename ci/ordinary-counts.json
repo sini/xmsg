@@ -234,6 +234,7 @@
       {"tests": 1, "desc": "shared Sessions contract conformance for Codex and declared poll"},
       {"tests": 1, "desc": "direct mail intent digest binds origin and deadline"},
       {"tests": 1, "desc": "unified Sessions and Controls provider conformance across Codex, DeclaredPoll, Agy, and Claude"},
+      {"tests": 1, "desc": "mail_acceptance retention past message TTL and post-deadline Gap boundary test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

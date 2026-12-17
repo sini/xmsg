@@ -60,6 +60,7 @@ pub(super) struct Intent<'a> {
     digest: [u8; 32],
     holder: [u8; 32],
     requires_verified: bool,
+    expires_at: Option<i64>,
 }
 
 impl<'a> Intent<'a> {
@@ -89,6 +90,7 @@ impl<'a> Intent<'a> {
             digest: Sha256::digest(fields).into(),
             holder: holder(origin, None)?,
             requires_verified: false,
+            expires_at: envelope.to.expires_at,
         })
     }
 
@@ -169,8 +171,8 @@ impl<'a> Intent<'a> {
         let commit = ulid::Ulid::new().to_string();
         tx.execute(
             "INSERT INTO mail_acceptance
-             (intent_id, origin, digest, commit_id, target_key, session_id, from_name, bytes)
-             VALUES(?,?,?,?,?,?,?,?)",
+             (intent_id, origin, digest, commit_id, target_key, session_id, from_name, bytes, expires_at)
+             VALUES(?,?,?,?,?,?,?,?,?)",
             params![
                 self.id,
                 self.origin,
@@ -179,7 +181,8 @@ impl<'a> Intent<'a> {
                 target,
                 record.session_id,
                 record.from_name,
-                record.bytes as i64
+                record.bytes as i64,
+                self.expires_at
             ],
         )
         .map_err(internal)?;
