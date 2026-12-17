@@ -17,7 +17,7 @@ use super::authority::{Class, Grants, Record};
 const MAX_REPLY_BYTES: u64 = 512 * 1024;
 use super::executor_wire::{LIVE_PAGE_ROWS as PAGE_ROWS, LIVE_PAGE_TEXT_BYTES as PAGE_TEXT_BYTES};
 
-const READ_BOUND: Duration = Duration::from_secs(2);
+pub(crate) const READ_BOUND: Duration = Duration::from_secs(2);
 const ROW_TEXT_BYTES: usize = 1024;
 
 fn default_poll_ms() -> u64 {
