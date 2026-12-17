@@ -504,6 +504,11 @@ def agent_button(page, name):
     return page.locator(".mc-convo-rail [data-agent]").filter(has_text=name)
 
 
+def endpoint_button(page, node, endpoint):
+    key = json.dumps([node, endpoint], separators=(",", ":"))
+    return page.locator(f".mc-convo-rail [data-agent='{key}']")
+
+
 def cell_names(browser, origin, fx):
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
@@ -1325,7 +1330,7 @@ def cell_send_not_offered(browser, origin, fx):
     fx.send_mode = "admit"
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
-        page.locator(".mc-convo-rail [data-agent]").filter(has_text="agy session").click()
+        endpoint_button(page, LAP, NOLABEL).click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         agent_button(page, "docs-review-c1").click()
         expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
@@ -2205,8 +2210,8 @@ def cell_unavailable_hidden(browser, origin, fx):
         expect(toggle).to_have_text("2 unavailable (show)")
         expect(toggle).to_have_attribute("aria-expanded", "false")
         expect(rail.locator("[data-agent]")).to_have_count(5)
-        names = " ".join(rail.locator("[data-agent]").all_inner_texts())
-        assert "travel-notes-f9" not in names and "agy session" not in names, names
+        expect(endpoint_button(page, LAP, TRAVEL)).to_have_count(0)
+        expect(endpoint_button(page, LAP, NOLABEL)).to_have_count(0)
         page.locator("[data-mc-view='workspace']").click()
         expect(page.locator(".mc-ws-rail [data-unavailable-toggle]")).to_have_text("2 unavailable (show)")
         expect(page.locator("[data-fleet-freshness]")).to_contain_text("Showing 5 of 7 sessions")
