@@ -1,0 +1,77 @@
+import { h, Fragment } from "preact";
+import { useEffect } from "preact/hooks";
+import type { ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
+import { formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
+import { type Conversation, attestedGeneration, choiceRequestKey, decisionKey, exactConversationHash, requestsHref } from "./model.ts";
+import type { Client } from "./client.ts";
+
+export function nodeRequestKey(client: Client, c: Conversation, row: ExecutorSessionRow, now: number): string | undefined {
+  if (c.entry.activity_stale || attestedGeneration(row, c.entry) !== c.generation) return;
+  const choice = row.pending_choice;
+  if (choice && row.turn_id && choice.expires_at * 1000 > now && client.canChoose(c.node)) {
+    return choiceRequestKey(c.node, row.session_id, row.generation, row.turn_id, choice.choice_id);
+  }
+  const approval = row.attention.pending_approval;
+  if (approval?.approval_ref && approval.expires_at * 1000 > now && client.canDecide(c.node)) {
+    return decisionKey(c.node, row.session_id, row.generation, approval.approval_ref);
+  }
+}
+
+export function NodeView({ client, node, conversations, now }: {
+  client: Client; node: string; conversations: Conversation[]; now: number;
+}) {
+  const store = client.store;
+  const source = store.nodes.get(node);
+  const available = !!source && !source.history_hidden && source.status !== "denied" && source.status !== "removed_retained";
+  const history = client.sessionHistory?.key === node ? client.sessionHistory : null;
+  useEffect(() => {
+    if (available && (!history || history.refreshNeeded && !history.error)) client.requestNodeHistory(node);
+  }, [node, available, history, history?.refreshNeeded, history?.pending, store.wsOpen]);
+  if (!available) return <p role="status" data-node-view>{source?.status === "removed_retained" ? "Node removed."
+    : source?.history_hidden ? "Node history is masked."
+    : source?.status === "denied" ? "Node access denied." : "Node unavailable to this sign-in."}</p>;
+  const endpointRows = conversations.filter((c) => c.node === node);
+  const execution = client.executorRead(node) === "ok" ? store.executors.get(node)?.sessions : undefined;
+  const delayed = nodeIsStale(store, source) || source.delivery === "delayed" || store.reconnecting;
+  const cursor = history?.store.historyCursor;
+  return <section class="mc-requests-inbox" data-node-view aria-label="Node">
+    <h2>{node}</h2>
+    <p data-node-route>{source.via_hub ? `Via ${source.via_hub}` : "Direct"} · {source.status.replaceAll("_", " ")}
+      {delayed ? " · Delayed" : ""} · {source.last_source_at === undefined ? "Source time unknown" : `Source reported ${formatWhen(source.last_source_at, now)}`}</p>
+    {source.endpoints_truncated || source.activity_authority === "incomplete" || source.source_gaps.length
+      ? <p role="status">Coverage incomplete.</p> : null}
+    <h3>Bus recipients</h3>
+    <ul>{endpointRows.map((c) => {
+      const href = exactConversationHash(c);
+      return <li key={c.key}>{href ? <a href={href}>{c.name}</a> : c.name}</li>;
+    })}
+    {source.endpoints.filter(({ descriptor }) => descriptor.kind === "service").map(({ descriptor }) =>
+      <li key={descriptor.id}>{descriptor.label ?? descriptor.id} · Service</li>)}</ul>
+    <h3>Managed executions</h3>
+    {execution ? <ul>{execution.map((r) => {
+      const c = endpointRows.find((item) => item.id === r.binding?.endpoint && !item.entry.activity_stale &&
+        attestedGeneration(r, item.entry) === item.generation);
+      const key = c && nodeRequestKey(client, c, r, now);
+      const exact = c && exactConversationHash(c);
+      const controls = c && (!client.sessionActionUnavailable(c, "stop") ||
+        !client.sessionActionUnavailable(c, "interrupt"));
+      return <li key={r.session_id}>{c?.name ?? r.session_id} · {r.state}
+        {key && exact ? <a href={`${requestsHref(key)}?${exact}`}>Review request</a> : null}
+        {exact && controls ? <a href={exact}>Open session controls</a> : null}</li>;
+    })}</ul> : <p>Executor view unavailable.</p>}
+    <h3>Retained history</h3>
+    {history?.store.historyTruncated || history?.store.channelNewerGap ? <p role="status">History incomplete.</p> : null}
+    {client.viewer ? <p>History unavailable to this sign-in.</p> : <>
+      {history?.error ? <p role="status">History unavailable.</p> : null}
+      <ul>{history?.store.channelRows.map((row) => <li key={row.key}>
+        {row.rowKind === "gap" ? "History gap" : `${row.from ?? "Hidden sender"} → ${row.to ?? "Hidden recipient"} · ${formatWhen(row.latest_at, now)}`}
+      </li>)}</ul>
+      {history?.store.historyLoaded && !history.store.channelRows.length && !cursor ? <p>No retained exchanges.</p> : null}
+      {history?.pending !== undefined ? <p role="status">Loading history…</p> : null}
+      {history?.store.channelNewerGap ? <button type="button" disabled={!store.wsOpen || history.pending !== undefined}
+        onClick={() => client.requestNodeHistory(node, undefined, true)}>Jump to latest</button> : null}
+      {history?.error || cursor ? <button type="button" disabled={!store.wsOpen || history?.pending !== undefined}
+        onClick={() => client.requestNodeHistory(node, history?.refreshNeeded ? undefined : cursor)}>{history?.error ? "Retry history" : "Load earlier"}</button> : null}
+    </>}
+  </section>;
+}
