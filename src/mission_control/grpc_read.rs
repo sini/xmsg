@@ -646,6 +646,82 @@ impl Directory for Reads {
     }
 }
 
+#[cfg(feature = "mc-contracts")]
+#[tonic::async_trait]
+impl crate::session_reads::rpc::decision_history_server::DecisionHistory for Reads {
+    async fn page(
+        &self,
+        req: Request<crate::session_reads::wire::DecisionPageRequest>,
+    ) -> Result<Response<crate::session_reads::wire::DecisionPage>, Status> {
+        use crate::session_reads::wire::{DecisionPage, DecisionPageStatus};
+        let unavailable_page = |status: DecisionPageStatus| DecisionPage {
+            status: status.into(),
+            ..Default::default()
+        };
+        let record = if let Some((record, _)) = &self.session {
+            record.clone()
+        } else {
+            let headers = req.metadata().clone().into_headers();
+            if !headers.contains_key(hyper::header::AUTHORIZATION) {
+                return Ok(Response::new(unavailable_page(DecisionPageStatus::Denied)));
+            }
+            match admission::authenticate(&self.issuer, Route::Upgrade, &headers).await {
+                Ok(record) => record,
+                Err(error)
+                    if error == admission::Refusal::UNAVAILABLE
+                        || error == admission::Refusal::RATE_LIMIT =>
+                {
+                    return Ok(Response::new(unavailable_page(
+                        DecisionPageStatus::Unavailable,
+                    )));
+                }
+                Err(_) => return Ok(Response::new(unavailable_page(DecisionPageStatus::Denied))),
+            }
+        };
+        let io = self
+            .issuer
+            .authority_io()
+            .map_err(|cause| refusal(cause.into()))?;
+        let issuer = self.issuer.clone();
+        let request = req.into_inner();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            io.run(move |authority| {
+                let masks = authority.masked_nodes()?;
+                let result = issuer.held_decision_history(&record.record_id, request);
+                let state = authority.locked()?;
+                let current = state.command_record(&record.record_id)?;
+                if current.grants != record.grants
+                    || current.policy_generation != record.policy_generation
+                    || !state.same_read_masks(&masks)
+                {
+                    return Ok(unavailable_page(DecisionPageStatus::Denied));
+                }
+                Ok(result.unwrap_or_else(|cause| {
+                    unavailable_page(
+                        if cause == admission::Refusal::UNAVAILABLE
+                            || cause == admission::Refusal::RATE_LIMIT
+                        {
+                            DecisionPageStatus::Unavailable
+                        } else {
+                            DecisionPageStatus::Denied
+                        },
+                    )
+                }))
+            }),
+        )
+        .await;
+        Ok(Response::new(match result {
+            Ok(Ok(page)) => page,
+            Ok(Err(
+                super::authority::AuthorityError::Denied
+                | super::authority::AuthorityError::Forbidden,
+            )) => unavailable_page(DecisionPageStatus::Denied),
+            _ => unavailable_page(DecisionPageStatus::Unavailable),
+        }))
+    }
+}
+
 pub(crate) async fn serve(
     listener: tokio::net::TcpListener,
     issuer: Arc<Issuer>,
@@ -659,9 +735,16 @@ pub(crate) async fn serve(
         store,
         session: None,
     };
-    Server::builder()
+    let router = Server::builder()
         .add_service(history::history_server::HistoryServer::new(service.clone()))
-        .add_service(directory::directory_server::DirectoryServer::new(service))
-        .serve_with_incoming(incoming)
-        .await
+        .add_service(directory::directory_server::DirectoryServer::new(
+            service.clone(),
+        ));
+    #[cfg(feature = "mc-contracts")]
+    let router = router.add_service(
+        crate::session_reads::rpc::decision_history_server::DecisionHistoryServer::new(service)
+            .max_decoding_message_size(65_536)
+            .max_encoding_message_size(65_536),
+    );
+    router.serve_with_incoming(incoming).await
 }

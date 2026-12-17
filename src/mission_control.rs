@@ -30,6 +30,8 @@ mod community_tests;
     reason = "Mission Control read-only hub staged before transport integration"
 )]
 mod cursor;
+#[cfg(feature = "mc-contracts")]
+mod decision_history;
 mod device;
 pub(crate) mod executor_wire;
 #[cfg(feature = "read-grpc")]
@@ -624,6 +626,8 @@ pub(crate) struct Issuer {
     authority: Arc<Authority>,
     key: Option<LessSafeKey>,
     commands: command::Commands,
+    #[cfg(feature = "mc-contracts")]
+    decision_history_cursors: decision_history::Cursors,
     pane_budget: pane_view::Budget,
     flows: Mutex<HashMap<[u8; 32], Flow>>,
     devices: device::Devices,
@@ -979,6 +983,8 @@ impl Issuer {
             authority,
             key: prepared.key,
             commands,
+            #[cfg(feature = "mc-contracts")]
+            decision_history_cursors: decision_history::Cursors::default(),
             pane_budget: pane_view::Budget::default(),
             flows: Mutex::new(HashMap::new()),
             refreshing: Mutex::new(HashMap::new()),

@@ -32,6 +32,7 @@ pub(crate) enum Permission {
     #[serde(rename = "decide")]
     RetiredDecide,
     Approve,
+    DeclineHeld,
     Device,
     Admin,
 }
@@ -74,6 +75,7 @@ impl Permission {
                 | Self::Resume
                 | Self::Stop
                 | Self::Approve
+                | Self::DeclineHeld
         )
     }
 }

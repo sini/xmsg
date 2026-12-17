@@ -43,6 +43,9 @@
     ]
   },
   "mc-contracts": {
+    "src/lib.rs": [
+      "mission_control::command::tests::typed_held_decline_is_exact_carrier_independent_and_history_is_scoped"
+    ],
     "tests/gate_dtxj_command_production.rs": [
       "collector_read::peer_client::independent_peer_history"
     ]
