@@ -214,3 +214,7 @@ async fn collector_grpc_reads() {
     revoked.finish(0).await;
     println!("PASS session-only filtering, live grant withdrawal, revoked bearer refused after reconnect");
 }
+
+#[cfg(all(feature = "mc-contracts", target_os = "linux"))]
+#[path = "peer_client.rs"]
+mod peer_client;
