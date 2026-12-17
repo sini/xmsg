@@ -3697,6 +3697,7 @@ async fn deliver_send(
             );
             let ttl = state.reply_ttl.as_secs();
             let _ = storage::purge_messages(&db, ttl);
+            let _ = storage::purge_mail_acceptance(&db, ttl);
             let _ = storage::purge_replies(&db, ttl);
             let _ = storage::purge_pi_messages(&db, ttl);
             let _ = storage::purge_agy_messages(&db, ttl);
@@ -4300,6 +4301,7 @@ pub(crate) async fn stage_codex_reply(
             let db = local.db.lock().map_err(db_err)?;
             let _ = storage::purge_replies(&db, local.reply_ttl.as_secs());
             let _ = storage::purge_messages(&db, local.reply_ttl.as_secs());
+            let _ = storage::purge_mail_acceptance(&db, local.reply_ttl.as_secs());
         }
         let _ = local.notify_tx.send(message_id.to_string());
         let record = reply_attachments(&*local.db.lock().map_err(db_err)?, record)?;
@@ -4729,6 +4731,7 @@ async fn deliver_reply(
         tx.commit().map_err(db_err)?;
         let _ = storage::purge_replies(&db, state.reply_ttl.as_secs());
         let _ = storage::purge_messages(&db, state.reply_ttl.as_secs());
+        let _ = storage::purge_mail_acceptance(&db, state.reply_ttl.as_secs());
         let mut record = reply_attachments(&db, record)?;
         record.push_error = push_error;
         record

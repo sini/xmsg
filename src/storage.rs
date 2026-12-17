@@ -199,7 +199,8 @@ pub(crate) const SCHEMA_N: &str = r#"
             target_key TEXT NOT NULL,
             session_id TEXT NOT NULL,
             from_name TEXT NOT NULL,
-            bytes INTEGER NOT NULL
+            bytes INTEGER NOT NULL,
+            expires_at INTEGER
         );
 
         CREATE TABLE IF NOT EXISTS awaited_replies (
@@ -538,6 +539,14 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         )?;
         if !svc_has_expiry {
             conn.execute_batch("ALTER TABLE svc_pending_messages ADD COLUMN expires_at INTEGER")?;
+        }
+        let mail_has_expiry: bool = conn.query_row(
+            "SELECT COUNT(*)>0 FROM pragma_table_info('mail_acceptance') WHERE name='expires_at'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !mail_has_expiry {
+            conn.execute_batch("ALTER TABLE mail_acceptance ADD COLUMN expires_at INTEGER")?;
         }
         let has_admitted: bool = conn.query_row(
             "SELECT COUNT(*)>0 FROM pragma_table_info('peer_mailbox') WHERE name='admitted'",
@@ -1148,6 +1157,30 @@ pub fn purge_messages(conn: &Connection, ttl_secs: u64) -> Result<usize> {
     let cutoff = now_epoch_secs() - (ttl_secs as i64);
     conn.execute(
         "DELETE FROM messages WHERE created_at < ?1 AND NOT EXISTS (SELECT 1 FROM mail_pending WHERE intent_id=messages.id)",
+        params![cutoff],
+    )
+}
+
+/// Prunes `mail_acceptance` rows (and their `mail_receipt_holders`) only after their bound
+/// `expires_at + grace_secs` has elapsed and no `mail_pending` custody job remains. Intents
+/// without a deadline (`expires_at IS NULL`) are not prunable and are retained.
+pub fn purge_mail_acceptance(conn: &Connection, grace_secs: u64) -> Result<usize> {
+    let cutoff = now_epoch_secs().saturating_sub(grace_secs as i64);
+    conn.execute(
+        "DELETE FROM mail_receipt_holders
+         WHERE intent_id IN (
+             SELECT intent_id FROM mail_acceptance
+             WHERE expires_at IS NOT NULL
+               AND expires_at <= ?1
+               AND NOT EXISTS (SELECT 1 FROM mail_pending WHERE intent_id = mail_acceptance.intent_id)
+         )",
+        params![cutoff],
+    )?;
+    conn.execute(
+        "DELETE FROM mail_acceptance
+         WHERE expires_at IS NOT NULL
+           AND expires_at <= ?1
+           AND NOT EXISTS (SELECT 1 FROM mail_pending WHERE intent_id = mail_acceptance.intent_id)",
         params![cutoff],
     )
 }
