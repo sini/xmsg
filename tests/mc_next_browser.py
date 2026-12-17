@@ -6294,7 +6294,8 @@ def cell_next_account(run):
         run.fx.account_role = "reviewer"
         run.fx.viewer = True
         run.fx.principal = "p_reviewer"
-        page.goto(destination)
+        page.reload()
+        expect(page.locator("#mc-next")).to_have_attribute("data-viewer", "true")
         account = page.get_by_text("Account", exact=True)
         expect(account).to_be_visible()
         account.click()
