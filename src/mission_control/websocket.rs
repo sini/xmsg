@@ -1049,6 +1049,8 @@ async fn session(
                                         } else {
                                             0
                                         };
+                                        #[cfg(test)]
+                                        writer.queued_projection_gate(!body_fetch, true).await;
                                         if audit(wire_bytes, "ok").await.is_err() {
                                             if send_error(&mut socket, Some(id), Code::Internal, false)
                                                 .await
@@ -1071,8 +1073,45 @@ async fn session(
                                                     }
                                                 }
                                             }
-                                        } else if send_value(&mut socket, &writer, payload).await.is_err() {
-                                            break;
+                                        } else {
+                                            let poll = if community {
+                                                Some(Arc::clone(&*hub.public_poll.borrow()))
+                                            } else {
+                                                None
+                                            };
+                                            match send_audited_frame(
+                                                &mut socket,
+                                                &writer,
+                                                &[&node],
+                                                payload.to_string(),
+                                                poll.as_ref().map(|p| (hub.as_ref(), p)),
+                                                false,
+                                                |state, _| {
+                                                    state.transcript_release_allowed(
+                                                        &record,
+                                                        &node,
+                                                        community,
+                                                    )
+                                                },
+                                            )
+                                            .await
+                                            {
+                                                Ok(()) => {}
+                                                Err(WriteFailure::Ended) => break,
+                                                Err(WriteFailure::ScopeBeforeHandoff) => {
+                                                    if send_error(
+                                                        &mut socket,
+                                                        Some(id),
+                                                        Code::NotFoundOrDenied,
+                                                        false,
+                                                    )
+                                                    .await
+                                                    .is_err()
+                                                    {
+                                                        break;
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     Err(code) => {
