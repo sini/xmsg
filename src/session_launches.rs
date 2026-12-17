@@ -479,7 +479,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let sock = tmp.path().join("exec.sock");
+        let sock = tmp.path().canonicalize().unwrap().join("exec.sock");
         let listener = UnixListener::bind(&sock).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;

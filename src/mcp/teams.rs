@@ -782,7 +782,8 @@ mod tests {
     }
 
     fn test_config(dir: &Path) -> McpConfig {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut config = McpConfig::new(Vec::new(), String::new());
         config.agent_sock = dir.join("agent.sock");
         config.executor_lifecycle_socket = Some(dir.join("executor.sock"));
