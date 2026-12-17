@@ -242,6 +242,13 @@ class Fixture:
         self.launch_drop = False
         self.launch_effects = {}
         self.launch_prepares = set()
+        self.restart_allowed = {"p_1"}
+        self.restart_prepares = {}
+        self.restart_receipts = {}
+        self.restart_replies = []
+        self.restart_effects = 0
+        self.restart_bad_echo = False
+        self.restart_drop = False
         self.extra_history = []
         self.viewer = False
         self.activity = {}          # endpoint id -> activity override
@@ -659,7 +666,7 @@ class Fixture:
                         "text": REPLIES[mid], "truncated": False}] if mid in REPLIES else []
             ws_send_text(conn, json.dumps({"v": 1, "type": "transcript", "re": msg["id"], "node": msg["node"],
                                            "message_id": mid, "replies": replies, "has_more": False}))
-        elif (t == "prepare" and msg.get("verb") == "send") or (t == "commit" and msg["request_id"] in self.send_requests):
+        elif (t == "prepare" and msg.get("verb") == "send") or (t == "commit" and msg.get("request_id") in self.send_requests):
             self.reply_send(conn, msg)
         elif t == "harness_live":
             if self.harness_live_unsupported:
@@ -708,6 +715,49 @@ class Fixture:
                     "message": "Select a rollout option.", "selects": [{"name": "option", "title": "Option",
                         "multi": False, "required": True, "options": [{"value": "continue", "title": "Continue"},
                             {"value": "cancel", "title": "Decline rollout"}]}]}}))
+        elif t == "prepare" and msg.get("verb") == "replace":
+            rid = msg["request_id"]
+            target = msg["target"]
+            selector = dict(target["selector"])
+            if self.principal not in self.restart_allowed:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                    "code": "not_found_or_denied", "fatal": False}))
+                return
+            self.restart_prepares[rid] = target
+            if self.restart_bad_echo:
+                selector["generation"] += 1
+            ws_send_text(conn, json.dumps({"v": 1, "type": "prepared", "re": msg["id"], "request_id": rid,
+                "intent": "restart_" + rid, "digest": "sha256:" + "b" * 64, "expires_at": NOW_MS + 60000,
+                "presentation": {"verb": "replace", "node": target["node"], "selector": selector,
+                    "params": [{"name": "reason", "value": "interrupted"}]}}))
+        elif t == "commit" and msg.get("intent", "").startswith("restart_"):
+            rid = msg.get("request_id")
+            target = self.restart_prepares.get(rid)
+            if not target or msg["intent"] != "restart_" + rid:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                    "code": "not_found_or_denied", "fatal": False}))
+                return
+            if rid not in self.restart_receipts:
+                row = self.exec[target["node"]]["sessions"][0]
+                receipt = {"v": 1, "type": "receipt", "request_id": rid,
+                    "receipt_id": "restart-receipt-" + rid, "outcome": "admitted", "at": NOW_MS}
+                if row["generation"] != target["selector"]["generation"]:
+                    receipt.update(outcome="refused", code="target_changed")
+                else:
+                    self.restart_effects += 1
+                    row["generation"] += 1
+                    row.pop("interrupt", None)
+                self.restart_receipts[rid] = receipt
+            receipt = self.restart_receipts[rid]
+            self.restart_replies.append(receipt["receipt_id"])
+            if self.restart_drop:
+                self.restart_drop = False
+                ws_send_close(conn, 1001, "restart")
+            else:
+                ws_send_text(conn, json.dumps({**receipt, "re": msg["id"]}))
+        elif t == "lookup" and msg.get("request_id") in self.restart_receipts:
+            receipt = self.restart_receipts[msg["request_id"]]
+            ws_send_text(conn, json.dumps({**receipt, "lookup": True, "re": msg["id"]}))
         elif t == "prepare" and msg.get("verb") == "dispatch":
             rid = msg["request_id"]
             if self.principal not in self.launch_allowed or not self.launch_declared:
@@ -802,10 +852,10 @@ class Fixture:
             else:
                 ws_send_text(conn, json.dumps({**receipt, "outcome": "admitted"}))
         elif t == "lookup":
-            if self.send_lookup_denied and msg["request_id"] in self.send_requests:
+            if self.send_lookup_denied and msg.get("request_id") in self.send_requests:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
                                                "code": "not_found_or_denied", "fatal": False}))
-            elif self.send_lookup_admitted and msg["request_id"] in self.send_requests:
+            elif self.send_lookup_admitted and msg.get("request_id") in self.send_requests:
                 rid = msg["request_id"]
                 ws_send_text(conn, json.dumps({"v": 1, "type": "receipt", "re": msg["id"], "request_id": rid,
                     "receipt_id": "receipt_" + rid, "at": NOW_MS + 500, "lookup": True,
@@ -5971,7 +6021,102 @@ def cell_next_launch(run):
         denied_context.close()
 
 
+def cell_next_restart(run):
+    row = exec_row("build-session", 7, BUILD)
+    row["backend"] = "headless"
+    row["interrupt"] = {"turn_id": "turn-7", "state": "protocol_cancelled"}
+    run.fx.exec[BOX]["sessions"] = [row]
+    run.fx.exec[BOX]["commands"] = ["replace", "stop"]
+    run.fx.actor_display = "Verified operator"
+    context = run.browser.new_context(viewport=run.viewport)
+    context.add_init_script("""(() => {
+        window.WebSocket = class extends WebSocket {
+            constructor(...args) { super(...args); window.restartSocket = this; }
+        };
+    })()""")
+    page = context.new_page()
+    url = f"{run.origin}/next/#/node/{BOX}"
+
+    def open_restart(target):
+        target.goto(url)
+        target.locator("[data-node-view]").get_by_role("button", name="Restart", exact=True).click()
+        panel = target.locator("[data-next-restart]")
+        panel.get_by_role("button", name="Review restart").click()
+        return panel
+
+    try:
+        panel = open_restart(page)
+        expect(panel).to_contain_text("Verified operator")
+        review = panel.get_by_role("region", name="Review restart")
+        expect(review).to_contain_text("build-session · Generation 7")
+        run.fx.restart_drop = True
+        run.fx.hold_continuity_ready = True
+        review.get_by_role("button", name="Confirm restart").click()
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(frames_of(run.fx, "commit")), timeout=5)
+        prepared_key = next(iter(run.fx.restart_prepares))
+        assert frames_of(run.fx, "commit")[0].get("request_id") == prepared_key, "Restart lost the prepared request ID"
+        expect(panel.get_by_text("Restart outcome unknown.")).to_be_visible(timeout=8000)
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(run.fx.held_continuity), timeout=8)
+        conn, ready = run.fx.held_continuity.pop()
+        run.fx.hold_continuity_ready = False
+        ws_send_text(conn, json.dumps(ready))
+        expect(panel.get_by_text("Restart admitted.")).to_be_visible(timeout=8000)
+        assert row["generation"] == 8 and run.fx.restart_effects == 1
+        commits = [m for m in frames_of(run.fx, "commit") if m.get("intent", "").startswith("restart_")]
+        assert len(commits) == 1
+        key = commits[0]["request_id"]
+        assert [m["request_id"] for m in frames_of(run.fx, "lookup")] == [key]
+        receipt = run.fx.restart_receipts[key]["receipt_id"]
+        expect(panel).to_contain_text(receipt)
+
+        page.evaluate("frame => window.restartSocket.send(JSON.stringify(frame))", {**commits[0], "id": 90001})
+        deadline = time.monotonic() + 5
+        while len(run.fx.restart_replies) < 2 and time.monotonic() < deadline:
+            page.wait_for_timeout(20)
+        assert run.fx.restart_replies == [receipt, receipt]
+        assert run.fx.restart_effects == 1 and row["generation"] == 8
+
+        panel.get_by_role("button", name="Close receipt").click()
+        panel.get_by_role("button", name="Back to node").click()
+        row["interrupt"] = {"turn_id": "turn-8", "state": "protocol_cancelled"}
+        run.fx.push_exec(BOX)
+        panel = open_restart(page)
+        review = panel.get_by_role("region", name="Review restart")
+        expect(review).to_contain_text("Generation 8")
+        row["generation"] = 9
+        run.fx.push_exec(BOX)
+        review.get_by_role("button", name="Confirm restart").click()
+        expect(panel).to_contain_text("Restart refused · The execution generation changed.")
+        assert run.fx.restart_effects == 1 and row["generation"] == 9
+
+        panel.get_by_role("button", name="Close receipt").click()
+        panel.get_by_role("button", name="Back to node").click()
+        run.fx.restart_bad_echo = True
+        panel = open_restart(page)
+        expect(panel).to_contain_text("The prepared restart did not match the selected generation.")
+        expect(panel.get_by_role("button", name="Confirm restart")).to_have_count(0)
+    finally:
+        context.close()
+
+    run.fx.restart_bad_echo = False
+    run.fx.principal = "p_limited"
+    run.fx.actor_display = "Scoped reviewer"
+    run.fx.exec[BOX]["commands"] = ["stop"]
+    denied_context = run.browser.new_context(viewport=run.viewport)
+    try:
+        denied_page = denied_context.new_page()
+        panel = open_restart(denied_page)
+        expect(panel).to_contain_text("Scoped reviewer")
+        expect(panel).to_contain_text("Restart refused · Execution unavailable or not permitted for this sign-in.")
+        assert run.fx.restart_effects == 1 and row["generation"] == 9
+    finally:
+        denied_context.close()
+
+
 CELLS = {
+    "next-restart": cell_next_restart,
     "next-launch": cell_next_launch,
     "traffic-graph": cell_traffic_graph,
     "exact-exchange": cell_exact_exchange,
@@ -6128,16 +6273,21 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("next-restart", "next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
-    ("launch-drops-receipt-key", "next-launch", "launch.tsx",
+    ("restart-drops-receipt-key", "next-restart", "lifecycle-review.tsx",
      'type: "commit", request_id: op.key,', 'type: "commit",'),
-    ("launch-filters-before-server", "next-launch", "launch.tsx",
-     'if (op || !template || !actor || !online || !form.reportValidity() || !brief.trim()) return;',
-     'if (!view?.commands?.includes("dispatch") || op || !template || !actor || !online || !form.reportValidity() || !brief.trim()) return;'),
+    ("restart-accepts-a-different-generation", "next-restart", "lifecycle-review.tsx",
+     'msg.request_id === op.key && reviewMatches(op.request, msg)',
+     'msg.request_id === op.key && (op.request.verb === "replace" || reviewMatches(op.request, msg))'),
+    ("launch-drops-receipt-key", "next-launch", "lifecycle-review.tsx",
+     'type: "commit", request_id: op.key,', 'type: "commit",'),
+    ("launch-filters-before-server", "next-launch", "lifecycle-review.tsx",
+     'if (op || !actor || !online || !form.reportValidity()) return;',
+     'if (!view?.commands?.includes("dispatch") || op || !actor || !online || !form.reportValidity()) return;'),
     ("graph-infers-hidden-endpoints", "traffic-graph", "traffic.tsx",
      "endpoints.has(r.from) && endpoints.has(r.to)", "true"),
     ("graph-channel-ignores-edge", "traffic-graph", "traffic.tsx",

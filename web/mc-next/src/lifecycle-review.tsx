@@ -1,14 +1,14 @@
 import type { h as createElement } from "preact";
 import type { useEffect as effectHook, useState as stateHook } from "preact/hooks";
 import { reviewMatches, type ExecutorCommand } from "../../mc-roster/src/commands.ts";
-import type { CommandReceipt, PreparedCommand, ServerMessage } from "../../mc-roster/src/protocol.ts";
+import type { CommandReceipt, ExecutorSessionRow, PreparedCommand, ServerMessage } from "../../mc-roster/src/protocol.ts";
 import type { Client } from "./client.ts";
 
-type Dispatch = Extract<ExecutorCommand, { verb: "dispatch" }>;
+type ReviewedCommand = Extract<ExecutorCommand, { verb: "dispatch" | "replace" }>;
 type Operation = {
   actor: NonNullable<Client["launchActor"]>;
   epoch: number;
-  request: Dispatch;
+  request: ReviewedCommand;
   key: string;
   correlation: number;
   stage: "prepare" | "review" | "commit" | "pending" | "unknown" | "lookup" | "done" | "refused";
@@ -39,7 +39,8 @@ function receive(client: Client, op: Operation, msg: ServerMessage): boolean {
       op.prepared = msg;
     } else {
       op.stage = "refused";
-      op.code = "The prepared launch did not match the selected template.";
+      op.code = op.request.verb === "replace" ? "The prepared restart did not match the selected generation."
+        : "The prepared launch did not match the selected template.";
     }
     return true;
   }
@@ -64,8 +65,10 @@ function receive(client: Client, op: Operation, msg: ServerMessage): boolean {
   return true;
 }
 
-export function createLaunch(h: typeof createElement, useState: typeof stateHook, useEffect: typeof effectHook) {
-  return function Launch({ client, node, back }: { client: Client; node: string; back: () => void }) {
+export function createLifecycleReview(h: typeof createElement, useState: typeof stateHook, useEffect: typeof effectHook) {
+  return function LifecycleReview({ client, node, execution, back }: {
+    client: Client; node: string; execution?: ExecutorSessionRow; back: () => void;
+  }) {
     const [team, setTeam] = useState("");
     const [brief, setBrief] = useState("");
     const [base, setBase] = useState("");
@@ -77,6 +80,9 @@ export function createLaunch(h: typeof createElement, useState: typeof stateHook
     const actor = client.launchActor;
     const saved = operations.get(client);
     const op = saved && isCurrent(client, saved) ? saved : undefined;
+    const verb = op?.request.target.node === node ? op.request.verb : execution ? "replace" : "dispatch";
+    const action = verb === "replace" ? "Restart" : "Launch";
+    const name = action.toLowerCase();
     const online = client.store.wsOpen && client.has("commands");
     const stage = op?.stage;
     const lookup = () => {
@@ -117,11 +123,16 @@ export function createLaunch(h: typeof createElement, useState: typeof stateHook
     const prepare = (event: Event) => {
       event.preventDefault();
       const form = event.currentTarget as HTMLFormElement;
-      if (op || !template || !actor || !online || !form.reportValidity() || !brief.trim()) return;
-      const request: Dispatch = {
+      if (op || !actor || !online || !form.reportValidity()) return;
+      const request: ReviewedCommand | undefined = execution ? {
+        verb: "replace", target: { node, selector: { kind: "execution",
+          session_id: execution.session_id, generation: execution.generation } },
+        params: { reason: "interrupted" },
+      } : template && brief.trim() ? {
         verb: "dispatch", target: { node, selector: { kind: "team", team_id: template.team_id } },
         params: { harness: template.harness, brief, ...(base ? { base_revision: base } : {}) },
-      };
+      } : undefined;
+      if (!request) return;
       const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
       const correlation = client.launchFrame({ type: "prepare", request_id: key,
         requested_at: Math.floor(client.store.nowServerMs(Date.now())), ...request });
@@ -151,13 +162,24 @@ export function createLaunch(h: typeof createElement, useState: typeof stateHook
     const review = prepared?.presentation.template;
     const code = op?.code ?? receipt?.code ?? "denied";
     const expired = prepared && prepared.expires_at <= client.store.nowServerMs(Date.now());
-    return <section class="mc-requests-inbox" data-next-launch aria-label="Launch">
-      <div class="mc-heading"><h2>Launch on {node}</h2><button class="mc-btn" type="button" onClick={back}>Back to node</button></div>
-      {!online ? <p role="status">Launch commands are unavailable on this connection.</p> : null}
+    const restart = op?.request.verb === "replace" ? op.request.target.selector : undefined;
+    const refused = verb === "replace" && ["not_found_or_denied", "forbidden", "target_changed"].includes(code)
+      ? code === "target_changed" ? "The execution generation changed."
+        : "Execution unavailable or not permitted for this sign-in."
+      : refusal[code] ?? code;
+    return <section class="mc-requests-inbox" data-next-launch={verb === "dispatch" ? "" : undefined}
+      data-next-restart={verb === "replace" ? "" : undefined} aria-label={action}>
+      <div class="mc-heading"><h2>{action} on {node}</h2><button class="mc-btn" type="button" onClick={back}>Back to node</button></div>
+      {!online ? <p role="status">{action} commands are unavailable on this connection.</p> : null}
       {actor ? <p>Signed in as <strong>{op?.actor.display ?? actor.display}</strong><br />
         <small>Principal {(op?.actor.principal ?? actor.principal)}</small></p> : null}
-      {op && op.request.target.node !== node ? <p role="status">A launch is open on {op.request.target.node}.</p>
+      {op && op.request.target.node !== node
+        ? <p role="status">A command is open on {op.request.target.node}.</p>
       : !op ? <form onSubmit={prepare}>
+        {execution ? <div>
+          <p>{execution.session_id} · Generation {execution.generation}</p>
+          <p>Restart creates a new generation for this interrupted execution.</p>
+        </div> : <div>
         <p><label>Template <select value={team} required onChange={e => setTeam(e.currentTarget.value)}>
           <option value="">Choose a declared template</option>
           {templates.map(t => <option key={t.team_id} value={t.team_id}>{t.team_id} · {t.harness} · {t.repo_identity}</option>)}
@@ -167,23 +189,29 @@ export function createLaunch(h: typeof createElement, useState: typeof stateHook
           maxLength={64} onInput={e => setBase(e.currentTarget.value)} /></label></p>
         <p><label>Brief <textarea required maxLength={4096} rows={4} value={brief}
           onInput={e => setBrief(e.currentTarget.value)} /></label></p>
-        <button class="mc-btn" type="submit" disabled={!online || !template}>Review launch</button>
-      </form> : stage === "review" && review ? <section aria-label="Review launch">
-        <h3>Review launch</h3>
-        <p>{review.team_id} · {review.harness} · {review.model.provider}/{review.model.name} · {review.repo_identity}</p>
-        <p>{review.profile_mode === "safe" ? "Prompting" : "May run without approval prompts"}</p>
-        <p>Base revision {prepared?.presentation.params.find(entry => entry.name === "base")?.value as string}</p>
-        <p>{op.request.params.brief}</p>
-        <button class="mc-btn" type="button" onClick={confirm} disabled={!online || expired}>Confirm launch</button>{" "}
+        </div>}
+        <button class="mc-btn" type="submit" disabled={!online || (!execution && !template)}>Review {name}</button>
+      </form> : stage === "review" ? <section aria-label={`Review ${name}`}>
+        <h3>Review {name}</h3>
+        {restart ? <div>
+          <p>{restart.session_id} · Generation {restart.generation}</p>
+          <p>Replace the interrupted execution with a new generation.</p>
+        </div> : review && op.request.verb === "dispatch" ? <div>
+          <p>{review.team_id} · {review.harness} · {review.model.provider}/{review.model.name} · {review.repo_identity}</p>
+          <p>{review.profile_mode === "safe" ? "Prompting" : "May run without approval prompts"}</p>
+          <p>Base revision {prepared?.presentation.params.find(entry => entry.name === "base")?.value as string}</p>
+          <p>{op.request.params.brief}</p>
+        </div> : null}
+        <button class="mc-btn" type="button" onClick={confirm} disabled={!online || expired}>Confirm {name}</button>{" "}
         <button class="mc-btn" type="button" onClick={clear}>Cancel review</button>
         {expired ? <p role="status">Review expired. Start a new review.</p> : null}
       </section> : <section aria-live="polite">
-        <p role="status">{stage === "prepare" ? "Preparing launch…"
-          : stage === "commit" || stage === "pending" ? "Launch pending."
+        <p role="status">{stage === "prepare" ? `Preparing ${name}…`
+          : stage === "commit" || stage === "pending" ? `${action} pending.`
           : stage === "lookup" ? "Checking the original receipt…"
-          : stage === "unknown" ? "Launch outcome unknown."
-          : stage === "done" && receipt?.outcome === "admitted" ? "Launch admitted."
-          : `Launch refused · ${refusal[code] ?? code}`}</p>
+          : stage === "unknown" ? `${action} outcome unknown.`
+          : stage === "done" && receipt?.outcome === "admitted" ? `${action} admitted.`
+          : `${action} refused · ${refused}`}</p>
         {receipt ? <p>Receipt <code>{receipt.receipt_id}</code></p> : null}
         {stage === "pending" || stage === "unknown" ? <button class="mc-btn" type="button"
           disabled={!online} onClick={lookup}>Check status</button> : null}

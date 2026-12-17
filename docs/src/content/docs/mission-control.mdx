@@ -545,6 +545,18 @@ accepted. Readiness is reported separately by the executor. If the connection
 drops while a launch is settling, Next checks the original receipt without
 starting another launch. **Check status** uses that same receipt lookup.
 
+### Restart an interrupted execution in Next
+
+Planned. Open the node and choose **Restart** on an eligible managed execution.
+The review shows the signed-in actor, session ID, and exact generation. Restart
+asks the executor to replace that generation with a new one. It starts a new
+execution. The executor refuses a stale generation or an actor without the
+required permission.
+
+If the connection drops after confirmation, Next checks the original request.
+**Check status** looks up the same receipt. An admitted receipt records the
+replacement decision. Watch the managed execution list for readiness.
+
 ### Requests in the preview
 
 Planned. Open **Requests** from Next for pending executor approvals and typed
