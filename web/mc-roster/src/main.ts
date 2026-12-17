@@ -1,3 +1,4 @@
+import { accountLifecycle, nextReturn } from "./account.ts";
 import { ExecutorRetry } from "./executor-retry.ts";
 import { reconnectDelay, watchControlSocket } from "./socket-retry.ts";
 import { harnessRowTop, prependHarnessPage, retryableHarnessPageError, transcriptPageTarget } from "./harness-pages.ts";
@@ -156,9 +157,11 @@ class MissionControlClient {
       this.followHash();
     });
     document.addEventListener("visibilitychange", () => this.renderNow());
-    // A page restored from the back-forward cache holds a stale synchronizer token and socket.
-    window.addEventListener("pageshow", (ev) => {
-      if (ev.persisted) window.location.reload();
+    accountLifecycle(this.liveRoot, () => {
+      const socket = this.ws;
+      this.ws = null;
+      socket?.close();
+      this.stopForReauth();
     });
     window.addEventListener("pagehide", () => {
       this.pane = null;
@@ -2052,6 +2055,12 @@ class MissionControlClient {
 window.addEventListener("DOMContentLoaded", () => {
   const liveRoot = document.getElementById("mc-live");
   if (!liveRoot) return;
+  if (nextReturn()) {
+    liveRoot.hidden = true;
+    document.getElementById("mc-ssr")?.setAttribute("hidden", "");
+    location.replace("/next/");
+    return;
+  }
   const ssrRoot = document.getElementById("mc-ssr");
   const client = new MissionControlClient(liveRoot, ssrRoot);
   client.start();

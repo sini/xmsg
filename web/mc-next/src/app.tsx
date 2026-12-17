@@ -1945,6 +1945,11 @@ function WorkspaceView(props: import("./workspace.tsx").WorkspaceProps) {
   return view ? h(view, props) : <p role="status">{view === false ? "Workspace unavailable." : "Loading workspace…"}</p>;
 }
 
+function mountAccount(target: HTMLDivElement | null): void {
+  const menu = document.getElementById("mc-account") as HTMLTemplateElement | null;
+  if (menu && target) target.replaceChildren(menu.content.cloneNode(true));
+}
+
 export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
@@ -2105,6 +2110,7 @@ export function App({ client }: { client: Client }) {
         <a class="mc-tabs" aria-current={requestsRoute !== null ? "page" : undefined} href={requestsHref()}><Icon d="M3 12l3-8h12l3 8v8H3zM3 12h5l2 3h4l2-3h5"/>Requests {waiting.size ? <b aria-hidden="true">{waiting.size}</b> : null}</a>
         <ConnectionStatus client={client} />
         <a class="mc-btn" href="/">Current view</a>
+        {!client.stopped ? <div ref={mountAccount} /> : null}
         {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
       </header>
       <div class="mc-body">
