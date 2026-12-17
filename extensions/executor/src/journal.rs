@@ -1100,9 +1100,17 @@ impl Journal {
             return Err(ErrorCode::StaleTurn);
         }
         profile(&configuration, &current.2)?;
-        if let Some(actor) = asserted_actor.filter(|actor| actor.starts_with("remote:")) {
-            let target = request.target.as_ref().ok_or(ErrorCode::PendingMismatch)?;
-            crate::approval::require_remote_approve(&tx, actor, target)?;
+        if let Some(actor) = asserted_actor {
+            match crate::control::forwarded_namespace(actor) {
+                Some(crate::control::ForwardedNamespace::Human) => {
+                    let target = request.target.as_ref().ok_or(ErrorCode::PendingMismatch)?;
+                    crate::approval::require_remote_approve(&tx, actor, target)?;
+                }
+                Some(crate::control::ForwardedNamespace::Agent) => {
+                    return Err(ErrorCode::GrantDenied);
+                }
+                None => {}
+            }
         }
         let (decision, native, at) = record_approval_decision(
             &tx,
@@ -1685,15 +1693,22 @@ pub(crate) fn has_current_grant(
     verb: crate::protocol::Verb,
     target: &Target,
 ) -> Result<bool, ErrorCode> {
-    if verb == crate::protocol::Verb::Approve && !principal.starts_with("remote:") {
-        return Ok(configuration.approval.as_ref().is_some_and(|p| {
-            p.approvers.iter().any(|s| {
-                matches!(
-                    s,
-                    crate::approval::ApproverSelector::Agent { principal: ap } if ap == principal
-                )
-            })
-        }));
+    if verb == crate::protocol::Verb::Approve {
+        match crate::control::forwarded_namespace(principal) {
+            Some(crate::control::ForwardedNamespace::Agent) => return Ok(false),
+            Some(crate::control::ForwardedNamespace::Human) => {}
+            None => {
+                return Ok(configuration.approval.as_ref().is_some_and(|p| {
+                    p.approvers.iter().any(|s| {
+                        matches!(
+                            s,
+                            crate::approval::ApproverSelector::Agent { principal: ap }
+                                if ap == principal
+                        )
+                    })
+                }));
+            }
+        }
     }
     if configuration
         .grants

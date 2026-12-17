@@ -225,6 +225,60 @@ fn teams_agent_dispatch_requires_its_own_grant_and_exact_brief_lead() {
         unqualified_template["result"]["receipt"]["authorization"]["code"],
         "replyable_brief_unsupported"
     );
+
+    let admitted = call(
+        &exact,
+        json!({
+            "request":dispatch_request("teams-rederive"),
+            "remote":{"principal":principal,"peer":PEER,"requested_at":NOW*1000},
+        }),
+    );
+    assert_eq!(state(&admitted), "allowed", "{admitted}");
+    let journal = exact.journal.lock().unwrap();
+    let admission = journal
+        .db
+        .query_row(
+            "SELECT id FROM admissions WHERE request_id='teams-rederive'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let child = RuntimePolicy::reviewed(config).unwrap();
+    assert_eq!(
+        child.callers.require(&journal.db, admission, 1, NOW),
+        Ok(())
+    );
+}
+
+#[test]
+fn forwarded_namespace_checks_use_the_shared_classifier() {
+    fn scan(directory: &std::path::Path) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let file = entry.unwrap().path();
+            if file.is_dir() {
+                scan(&file);
+            } else if file.extension().is_some_and(|extension| extension == "rs") {
+                let text: String = std::fs::read_to_string(&file)
+                    .unwrap()
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .collect();
+                for literal in [
+                    concat!("starts_with(", "\"remote:\")"),
+                    concat!("starts_with(", "\"agent:\")"),
+                    concat!("starts_with(", "crate::control::REMOTE_PRINCIPAL_PREFIX)"),
+                    concat!("starts_with(", "crate::control::AGENT_PRINCIPAL_PREFIX)"),
+                ] {
+                    assert!(
+                        !text.contains(literal),
+                        "use forwarded_namespace in {}",
+                        file.display()
+                    );
+                }
+            }
+        }
+    }
+    scan(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
 }
 
 #[test]
@@ -650,7 +704,10 @@ fn the_shared_remote_envelope_runs_as_its_remote_principal() {
     ))
     .unwrap();
     let principal = envelope["remote"]["principal"].as_str().unwrap().to_owned();
-    assert!(principal.starts_with("remote:"));
+    assert_eq!(
+        crate::control::forwarded_namespace(&principal),
+        Some(crate::control::ForwardedNamespace::Human)
+    );
     let f = base();
     let without = service(&configuration(&f, true, vec![]));
     assert_eq!(

@@ -543,6 +543,7 @@
   "remote_pane_requires_owner_trust_and_source_opt_in",
   "remote_principal_tests::executor_remote_gate_admits_interrupt_and_interrupted_replace_only",
   "remote_principal_tests::executor_remote_gate_refuses_every_unstaged_verb_before_admission",
+  "remote_principal_tests::forwarded_namespace_checks_use_the_shared_classifier",
   "remote_principal_tests::node_sessions_accepts_stop_but_refuses_dispatch_and_later_verbs",
   "remote_principal_tests::node_sessions_matches_executions_and_turns_never_a_team",
   "remote_principal_tests::node_sessions_status_grant_shows_owner_sessions_to_the_remote_principal",

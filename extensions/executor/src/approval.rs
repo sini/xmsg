@@ -293,7 +293,9 @@ impl StoredDecisionCall {
         let Some(ApprovalChannelCarrier::MissionControl { actor, .. }) = &call.carrier else {
             return None;
         };
-        actor.starts_with("remote:").then_some(actor.as_str())
+        (crate::control::forwarded_namespace(actor)
+            == Some(crate::control::ForwardedNamespace::Human))
+        .then_some(actor.as_str())
     }
 
     fn response_authority(
@@ -302,6 +304,15 @@ impl StoredDecisionCall {
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         policy: Option<&crate::runtime_policy::RuntimePolicy>,
     ) -> Result<bool, ErrorCode> {
+        if let Self::ApprovalChannel(call) = self {
+            if let Some(ApprovalChannelCarrier::MissionControl { actor, .. }) = &call.carrier {
+                if crate::control::forwarded_namespace(actor)
+                    == Some(crate::control::ForwardedNamespace::Agent)
+                {
+                    return Err(ErrorCode::GrantDenied);
+                }
+            }
+        }
         let (request, authority) = match self {
             Self::ApprovalChannel(call) => (
                 &call.request,

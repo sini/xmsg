@@ -1720,7 +1720,7 @@ impl Journal {
         if !journal::has_current_grant(tx, &cfg, &principal, verb, &target)? {
             return Err(ErrorCode::GrantDenied);
         }
-        if principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX) {
+        if crate::control::forwarded_namespace(&principal).is_some() {
             let policy = runtime_policy.ok_or(ErrorCode::GrantDenied)?;
             policy
                 .callers
