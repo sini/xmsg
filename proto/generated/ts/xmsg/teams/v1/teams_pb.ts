@@ -36,6 +36,8 @@ export const DescribeRequestSchema: GenMessage<DescribeRequest> = /*@__PURE__*/
  */
 export type Capabilities = Message<"xmsg.teams.v1.Capabilities"> & {
   /**
+   * All three capabilities are required before launch. There is no downgrade.
+   *
    * @generated from field: bool replyable_launch = 1;
    */
   replyableLaunch: boolean;
@@ -73,7 +75,7 @@ export type BriefRef = Message<"xmsg.teams.v1.BriefRef"> & {
   messageId: string;
 
   /**
-   * SHA-256 of the original UTF-8 brief.
+   * Exactly 32 bytes, SHA-256 of the original UTF-8 brief.
    *
    * @generated from field: bytes body_digest = 3;
    */
@@ -97,7 +99,7 @@ export type LeadRef = Message<"xmsg.teams.v1.LeadRef"> & {
   session?: SessionRef | undefined;
 
   /**
-   * Opaque identifier of the admitted lead registration, issued by its authority.
+   * Opaque 1–128 byte identifier of the admitted lead registration, issued by its authority.
    *
    * @generated from field: bytes registration_binding = 2;
    */
@@ -141,6 +143,9 @@ export type LaunchRequest = Message<"xmsg.teams.v1.LaunchRequest"> & {
   lead?: LeadRef | undefined;
 
   /**
+   * Text must be 1–262144 UTF-8 bytes and match brief.body_digest or Launch returns INVALID.
+   * Reusing the launch key with a different valid digest returns CONFLICT.
+   *
    * @generated from field: string text = 6;
    */
   text: string;
@@ -241,6 +246,8 @@ export type Handback = Message<"xmsg.teams.v1.Handback"> & {
   launchKey?: OperationKey | undefined;
 
   /**
+   * A non-current generation returns STALE.
+   *
    * @generated from field: xmsg.sessions.v1.ExecutionRef execution = 2;
    */
   execution?: ExecutionRef | undefined;
@@ -251,11 +258,16 @@ export type Handback = Message<"xmsg.teams.v1.Handback"> & {
   brief?: BriefRef | undefined;
 
   /**
+   * Replay of (launch_key, execution, reply_id) returns the stored completion.
+   * Changed text on replay, or another reply ID for the same assignment, conflicts.
+   *
    * @generated from field: string reply_id = 4;
    */
   replyId: string;
 
   /**
+   * At most 262144 UTF-8 bytes. A larger result returns INVALID.
+   *
    * @generated from field: string text = 5;
    */
   text: string;
@@ -273,6 +285,8 @@ export const HandbackSchema: GenMessage<Handback> = /*@__PURE__*/
  */
 export type HandbackLookup = Message<"xmsg.teams.v1.HandbackLookup"> & {
   /**
+   * Returns the canonical stored reply ID for this tuple under current authority.
+   *
    * @generated from field: xmsg.sessions.v1.OperationKey launch_key = 1;
    */
   launchKey?: OperationKey | undefined;
@@ -366,12 +380,16 @@ export const HandbackFailureSchema: GenEnum<HandbackFailure> = /*@__PURE__*/
   enumDesc(file_xmsg_teams_v1_teams, 0);
 
 /**
- * Direct federation between the lead and destination authorities.
+ * Direct federation between the lead and destination authorities. Node names
+ * and IDs must be nonempty and at most 256 UTF-8 bytes. Every execution must
+ * have a positive exact generation and omit turn_id.
  *
  * @generated from service xmsg.teams.v1.Teams
  */
 export const Teams: GenService<{
   /**
+   * Both authorities serve Describe. All other RPCs deny calls to the wrong side.
+   *
    * @generated from rpc xmsg.teams.v1.Teams.Describe
    */
   describe: {
@@ -380,6 +398,8 @@ export const Teams: GenService<{
     output: typeof CapabilitiesSchema;
   },
   /**
+   * The destination serves Launch and LookupLaunch.
+   *
    * @generated from rpc xmsg.teams.v1.Teams.Launch
    */
   launch: {
@@ -396,6 +416,8 @@ export const Teams: GenService<{
     output: typeof LaunchResultSchema;
   },
   /**
+   * The lead serves PublishHandback. The destination serves LookupHandback.
+   *
    * @generated from rpc xmsg.teams.v1.Teams.PublishHandback
    */
   publishHandback: {

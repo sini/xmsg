@@ -6,11 +6,16 @@ import "xmsg/sessions/v1/control.proto";
 import "xmsg/sessions/v1/launch.proto";
 import "xmsg/sessions/v1/session.proto";
 
-// Direct federation between the lead and destination authorities.
+// Direct federation between the lead and destination authorities. Node names
+// and IDs must be nonempty and at most 256 UTF-8 bytes. Every execution must
+// have a positive exact generation and omit turn_id.
 service Teams {
+  // Both authorities serve Describe. All other RPCs deny calls to the wrong side.
   rpc Describe(DescribeRequest) returns (Capabilities);
+  // The destination serves Launch and LookupLaunch.
   rpc Launch(LaunchRequest) returns (LaunchResult);
   rpc LookupLaunch(LaunchLookup) returns (LaunchResult);
+  // The lead serves PublishHandback. The destination serves LookupHandback.
   rpc PublishHandback(Handback) returns (HandbackResult);
   rpc LookupHandback(HandbackLookup) returns (HandbackResult);
 }
@@ -18,6 +23,7 @@ service Teams {
 message DescribeRequest {}
 
 message Capabilities {
+  // All three capabilities are required before launch. There is no downgrade.
   bool replyable_launch = 1;
   bool durable_handback = 2;
   bool exact_stop = 3;
@@ -26,13 +32,13 @@ message Capabilities {
 message BriefRef {
   string authority_node = 1;
   string message_id = 2;
-  // SHA-256 of the original UTF-8 brief.
+  // Exactly 32 bytes, SHA-256 of the original UTF-8 brief.
   bytes body_digest = 3;
 }
 
 message LeadRef {
   xmsg.sessions.v1.SessionRef session = 1;
-  // Opaque identifier of the admitted lead registration, issued by its authority.
+  // Opaque 1–128 byte identifier of the admitted lead registration, issued by its authority.
   bytes registration_binding = 2;
 }
 
@@ -42,6 +48,8 @@ message LaunchRequest {
   string template_id = 3;
   BriefRef brief = 4;
   LeadRef lead = 5;
+  // Text must be 1–262144 UTF-8 bytes and match brief.body_digest or Launch returns INVALID.
+  // Reusing the launch key with a different valid digest returns CONFLICT.
   string text = 6;
 }
 
@@ -65,13 +73,18 @@ message LaunchReceipt {
 
 message Handback {
   xmsg.sessions.v1.OperationKey launch_key = 1;
+  // A non-current generation returns STALE.
   xmsg.sessions.v1.ExecutionRef execution = 2;
   BriefRef brief = 3;
+  // Replay of (launch_key, execution, reply_id) returns the stored completion.
+  // Changed text on replay, or another reply ID for the same assignment, conflicts.
   string reply_id = 4;
+  // At most 262144 UTF-8 bytes. A larger result returns INVALID.
   string text = 5;
 }
 
 message HandbackLookup {
+  // Returns the canonical stored reply ID for this tuple under current authority.
   xmsg.sessions.v1.OperationKey launch_key = 1;
   xmsg.sessions.v1.ExecutionRef execution = 2;
   BriefRef brief = 3;

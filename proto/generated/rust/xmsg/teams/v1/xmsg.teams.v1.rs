@@ -4,6 +4,7 @@
 pub struct DescribeRequest {}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Capabilities {
+    /// All three capabilities are required before launch. There is no downgrade.
     #[prost(bool, tag = "1")]
     pub replyable_launch: bool,
     #[prost(bool, tag = "2")]
@@ -17,7 +18,7 @@ pub struct BriefRef {
     pub authority_node: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub message_id: ::prost::alloc::string::String,
-    /// SHA-256 of the original UTF-8 brief.
+    /// Exactly 32 bytes, SHA-256 of the original UTF-8 brief.
     #[prost(bytes = "vec", tag = "3")]
     pub body_digest: ::prost::alloc::vec::Vec<u8>,
 }
@@ -25,7 +26,7 @@ pub struct BriefRef {
 pub struct LeadRef {
     #[prost(message, optional, tag = "1")]
     pub session: ::core::option::Option<super::super::sessions::v1::SessionRef>,
-    /// Opaque identifier of the admitted lead registration, issued by its authority.
+    /// Opaque 1–128 byte identifier of the admitted lead registration, issued by its authority.
     #[prost(bytes = "vec", tag = "2")]
     pub registration_binding: ::prost::alloc::vec::Vec<u8>,
 }
@@ -41,6 +42,8 @@ pub struct LaunchRequest {
     pub brief: ::core::option::Option<BriefRef>,
     #[prost(message, optional, tag = "5")]
     pub lead: ::core::option::Option<LeadRef>,
+    /// Text must be 1–262144 UTF-8 bytes and match brief.body_digest or Launch returns INVALID.
+    /// Reusing the launch key with a different valid digest returns CONFLICT.
     #[prost(string, tag = "6")]
     pub text: ::prost::alloc::string::String,
 }
@@ -82,17 +85,22 @@ pub struct LaunchReceipt {
 pub struct Handback {
     #[prost(message, optional, tag = "1")]
     pub launch_key: ::core::option::Option<super::super::sessions::v1::OperationKey>,
+    /// A non-current generation returns STALE.
     #[prost(message, optional, tag = "2")]
     pub execution: ::core::option::Option<super::super::sessions::v1::ExecutionRef>,
     #[prost(message, optional, tag = "3")]
     pub brief: ::core::option::Option<BriefRef>,
+    /// Replay of (launch_key, execution, reply_id) returns the stored completion.
+    /// Changed text on replay, or another reply ID for the same assignment, conflicts.
     #[prost(string, tag = "4")]
     pub reply_id: ::prost::alloc::string::String,
+    /// At most 262144 UTF-8 bytes. A larger result returns INVALID.
     #[prost(string, tag = "5")]
     pub text: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HandbackLookup {
+    /// Returns the canonical stored reply ID for this tuple under current authority.
     #[prost(message, optional, tag = "1")]
     pub launch_key: ::core::option::Option<super::super::sessions::v1::OperationKey>,
     #[prost(message, optional, tag = "2")]

@@ -419,8 +419,11 @@ original brief ID and digest, destination, and operation key. The destination
 uses the declared template and returns the admitted execution without a turn ID.
 
 The destination publishes its durable marked completion to the lead.
-LookupHandback is a read-only recovery path. The same join checks the originating
-authority, destination, exact execution, brief, and reply ID in either case.
+LookupHandback is a read-only recovery path that returns the canonical stored
+reply ID for the launch key, original brief, and exact execution. The same join
+checks the originating authority, destination, exact execution, and brief for
+push and recovery, then records the canonical reply ID. If push precedes the
+admitted launch receipt, the lead reconciles the launch binding before joining.
 There is at most one completion for the original assignment. Replays of that
 completion return the stored receipt, and changed content or a different reply
 ID conflicts. Ordinary message replies do not complete a Teams assignment.
