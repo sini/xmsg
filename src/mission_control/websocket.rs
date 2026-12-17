@@ -951,6 +951,8 @@ async fn session(
                                     }
                                     continue;
                                 }
+                                let mut expected_poll: Option<Arc<super::public_projection::Poll>> =
+                                    None;
                                 let fetched = if body_fetch {
                                     hub.fetch_message_body(grants(&record), &node, &message_id, &masked)
                                         .await
@@ -964,6 +966,7 @@ async fn session(
                                         }))
                                 } else if community {
                                     let fetched_mode = issuer.config.community.private_counterparty;
+                                    let poll = Arc::clone(&*hub.public_poll.borrow());
                                     let resp = hub
                                         .fetch_public_transcript(
                                             &node,
@@ -974,10 +977,11 @@ async fn session(
                                         )
                                         .await;
                                     // Recheck entitlement, capability, source consent (public_poll), and mask at writer handoff.
-                                    let has_public_source = hub.public_poll.borrow().nodes.iter().any(|s| {
+                                    let has_public_source = poll.nodes.iter().any(|s| {
                                         s.node == node
                                             && s.endpoints.iter().any(|e| e.verdict.is_public())
                                     });
+                                    expected_poll = Some(poll);
                                     let check_record = record.clone();
                                     let still_entitled = issuer
                                         .run_authority(move |authority| {
@@ -1074,17 +1078,12 @@ async fn session(
                                                 }
                                             }
                                         } else {
-                                            let poll = if community {
-                                                Some(Arc::clone(&*hub.public_poll.borrow()))
-                                            } else {
-                                                None
-                                            };
                                             match send_audited_frame(
                                                 &mut socket,
                                                 &writer,
                                                 &[&node],
                                                 payload.to_string(),
-                                                poll.as_ref().map(|p| (hub.as_ref(), p)),
+                                                expected_poll.as_ref().map(|p| (hub.as_ref(), p)),
                                                 false,
                                                 |state, _| {
                                                     state.transcript_release_allowed(
