@@ -4988,7 +4988,7 @@ mod readonly_attribution_tests {
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) }, 0);
 
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("codex-home");
+        let home = dir.path().canonicalize().unwrap().join("codex-home");
         std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
         let mut watches = Vec::with_capacity(200);
         let mut files = Vec::with_capacity(200);
@@ -5023,7 +5023,7 @@ mod readonly_attribution_tests {
     #[test]
     fn macos_shared_kqueue_reused_fd_does_not_inherit_stale_events() {
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().join("codex-home");
+        let home = dir.path().canonicalize().unwrap().join("codex-home");
         std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
 
         let id_a = "00000000-0000-4000-8000-00000000000a";
