@@ -109,7 +109,7 @@ def check_executor_limit(root):
     print(f"executor-text-limit: GREEN {wire_limit} bytes", flush=True)
 
 
-def run(tree, artifacts, label, selected, reason=None):
+def run(tree, artifacts, label, selected, reason=None, *, timeout=900):
     command = ["cargo", "test", "--locked", "--color", "never", "--lib", selected]
     if selected != TESTS:
         command += ["--", "--exact"]
@@ -119,7 +119,7 @@ def run(tree, artifacts, label, selected, reason=None):
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
-        timeout=900,
+        timeout=timeout,
         check=False,
     )
     output = result.stdout

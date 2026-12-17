@@ -2,11 +2,14 @@
 """Run exact Mission Control state and carrier oracles against isolated source edits."""
 
 import argparse
+import json
 import os
 import runpy
 import shutil
 import subprocess
 import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -14,6 +17,10 @@ from mutant_anchors import check_anchors, rewritten_sources
 
 ROOT = Path(__file__).resolve().parents[1]
 MATCH = runpy.run_path(str(ROOT / "scripts/mission-control-wire-mutants.py"))["run"]
+
+SHARD_COUNT = 5
+CASE_TIMEOUT = 600
+COSTS = ROOT / "ci/mission-control-state-mutant-costs.json"
 
 COMMAND = "src/mission_control/command.rs"
 STORE = "src/mission_control/command_store.rs"
@@ -835,12 +842,12 @@ def apply(tree, edits):
 
 def run_case(tree, artifacts, label, selected, reason=None):
     if selected != SHIPPED_TEST:
-        MATCH(tree, artifacts, label, selected, reason)
+        MATCH(tree, artifacts, label, selected, reason, timeout=CASE_TIMEOUT)
         return
     result = subprocess.run(
         ["cargo", "test", "--locked", "--color", "never", "--test",
          "gate_dtxj_command_production", selected, "--", "--exact"],
-        cwd=tree, capture_output=True, text=True, timeout=900, check=False,
+        cwd=tree, capture_output=True, text=True, timeout=CASE_TIMEOUT, check=False,
     )
     output = result.stdout + result.stderr
     (artifacts / f"{label}.log").write_text(output)
@@ -858,13 +865,111 @@ def run_case(tree, artifacts, label, selected, reason=None):
         raise RuntimeError(f"{label}: intended shipped oracle did not kill source change\n{output}")
     print(f"{label}: RED {reason}", flush=True)
 
+def run_timed_case(tree, artifacts, label, selected, reason=None):
+    start = time.monotonic()
+    print(f"case start {datetime.now(timezone.utc).isoformat()} {label}", flush=True)
+    finished = False
+    try:
+        run_case(tree, artifacts, label, selected, reason)
+        finished = True
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{label}: exceeded {CASE_TIMEOUT}s case deadline") from error
+    finally:
+        elapsed = time.monotonic() - start
+        result = "ok" if finished else "failed"
+        print(
+            f"case finish {datetime.now(timezone.utc).isoformat()} {label} "
+            f"{result} elapsed={elapsed:.3f}s",
+            flush=True,
+        )
+
+
+def assign_shards(total):
+    weights = json.loads(COSTS.read_text())["case_seconds"]
+    default = max(weights.values())
+    ranked = sorted(CASES, key=lambda name: (-weights.get(name, default), name))
+    loads = [0] * total
+    shards = [[] for _ in loads]
+    for name in ranked:
+        shard = min(range(total), key=loads.__getitem__)
+        shards[shard].append(name)
+        loads[shard] += weights.get(name, default)
+    return shards
+
+
+def verify_shards(manifests):
+    expected = assign_shards(SHARD_COUNT)
+    if len(manifests) != SHARD_COUNT:
+        raise ValueError(f"expected {SHARD_COUNT} manifests, got {len(manifests)}")
+    seen = set()
+    completed = []
+    for manifest in manifests:
+        index = manifest.get("shard")
+        if (
+            type(index) is not int
+            or not 0 <= index < SHARD_COUNT
+            or manifest.get("shards") != SHARD_COUNT
+        ):
+            raise ValueError(f"invalid state-mutant shard metadata: {index!r}")
+        if index in seen:
+            raise ValueError(f"duplicate state-mutant shard {index}")
+        seen.add(index)
+        names = [case["name"] for case in manifest["cases"]]
+        if names != expected[index]:
+            missing = sorted(set(expected[index]) - set(names))
+            raise ValueError(f"shard {index} inventory mismatch; missing: {missing}")
+        if not all(case.get("red") is True and case.get("green") is True for case in manifest["cases"]):
+            raise ValueError(f"shard {index} has incomplete RED/GREEN evidence")
+        completed.extend(names)
+    if len(completed) != len(CASES) or set(completed) != set(CASES):
+        raise ValueError("state-mutant completion is not exactly once")
+    print(f"mission-control-state-mutants-verified: {len(completed)}/{len(CASES)}", flush=True)
+
+
+def shard_manifest(index, total, names):
+    return {
+        "shard": index,
+        "shards": total,
+        "cases": [{"name": name, "red": True, "green": True} for name in names],
+    }
+
+
+def self_test_completion():
+    assigned = assign_shards(SHARD_COUNT)
+    manifests = [shard_manifest(i, SHARD_COUNT, names) for i, names in enumerate(assigned)]
+    verify_shards(manifests)
+    removed = manifests[-1]["cases"].pop()["name"]
+    try:
+        verify_shards(manifests)
+    except ValueError as error:
+        if removed not in str(error):
+            raise AssertionError("completion must name the omitted case") from error
+        print(f"dropped case RED: {error}", flush=True)
+    else:
+        raise AssertionError("a dropped case must fail completion")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--case", choices=tuple(CASES), action="append")
     selection.add_argument("--shard", metavar="INDEX/TOTAL", help="zero-based shard")
-    parser.add_argument("--check-anchors", action="store_true")
+    selection.add_argument("--check-anchors", action="store_true")
+    selection.add_argument("--verify-shards", type=Path, nargs="+", metavar="MANIFEST")
+    selection.add_argument("--self-test-completion", action="store_true")
+    parser.add_argument("--manifest-out", type=Path, help="Write a successful shard's RED/GREEN manifest")
     args = parser.parse_args()
+    if args.verify_shards:
+        try:
+            verify_shards([json.loads(file.read_text()) for file in args.verify_shards])
+        except ValueError as error:
+            parser.exit(1, f"{error}\n")
+        return
+    if args.self_test_completion:
+        self_test_completion()
+        return
+    if args.manifest_out and not args.shard:
+        parser.error("--manifest-out requires --shard")
     if args.check_anchors:
         check_anchors(ROOT, {name: case[2] for name, case in CASES.items()})
         return
@@ -876,7 +981,7 @@ def main():
             parser.error("--shard must be INDEX/TOTAL")
         if not 0 <= index < total <= len(CASES):
             parser.error("--shard requires 0 <= INDEX < TOTAL <= number of cases")
-        selected = tuple(CASES)[index::total]
+        selected = assign_shards(total)[index]
     artifacts = ROOT / ".artifacts" / "mission-control-state-mutants"
     artifacts.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("CARGO_BUILD_JOBS", "8")
@@ -890,18 +995,23 @@ def main():
         shutil.copytree(ROOT / "web/mc-roster/src", tree / "web/mc-roster/src")
         for name in selected:
             test, _, _ = CASES[name]
-            run_case(tree, artifacts, f"{name}-control", test)
+            run_timed_case(tree, artifacts, f"{name}-control", test)
         for name in selected:
             test, reason, edits = CASES[name]
             originals = apply(tree, edits)
             try:
-                run_case(tree, artifacts, name, test, reason)
+                run_timed_case(tree, artifacts, name, test, reason)
             finally:
                 for source, contents in originals.items():
                     source.write_text(contents)
         for name in selected:
             test, _, _ = CASES[name]
-            run_case(tree, artifacts, f"{name}-restored", test)
+            run_timed_case(tree, artifacts, f"{name}-restored", test)
+        if args.manifest_out:
+            args.manifest_out.parent.mkdir(parents=True, exist_ok=True)
+            args.manifest_out.write_text(
+                json.dumps(shard_manifest(index, total, selected), indent=2) + "\n"
+            )
         print(f"mission-control-state-mutants-complete: {len(selected)}/{len(CASES)}", flush=True)
 
 
