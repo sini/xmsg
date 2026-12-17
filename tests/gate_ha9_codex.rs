@@ -2842,10 +2842,14 @@ async fn c13_c14_restricted_relay_and_impostor_listener() {
     let turn_params = recorded[3]["params"].as_object().unwrap();
     assert_eq!(
         turn_params.len(),
-        2,
-        "turn/start params must have only threadId and input"
+        3,
+        "turn/start params must have only threadId, clientUserMessageId and input"
     );
     assert_eq!(turn_params["threadId"], json!(root_p));
+    assert_eq!(
+        turn_params["clientUserMessageId"],
+        json!(real_job.message_id)
+    );
     let input_arr = turn_params["input"].as_array().unwrap();
     assert_eq!(input_arr.len(), 1);
     assert_eq!(input_arr[0]["type"], json!("text"));

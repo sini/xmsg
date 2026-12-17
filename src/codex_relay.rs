@@ -107,6 +107,8 @@ struct TurnStartRequest<'a> {
 struct TurnStartParams<'a> {
     #[serde(rename = "threadId")]
     thread_id: &'a str,
+    #[serde(rename = "clientUserMessageId")]
+    client_user_message_id: &'a str,
     input: [TurnStartTextInput<'a>; 1],
 }
 
@@ -712,6 +714,7 @@ where
         method: "turn/start",
         params: TurnStartParams {
             thread_id: &job.root_id,
+            client_user_message_id: &job.message_id,
             input: [TurnStartTextInput {
                 kind: "text",
                 text: &job.rendered_envelope,
