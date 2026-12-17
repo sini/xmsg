@@ -258,6 +258,7 @@ class Fixture:
         self.history_before = None
         self.history_pages = None
         self.session_history_pages = None
+        self.recipient_body_cap = False
         self.reply_id_cap = False
         self.reply_id_connections = set()
         self.exact_reply_texts = {}
@@ -491,6 +492,8 @@ class Fixture:
                 caps = [cap for cap in caps if cap != "harness_live_timestamps"]
             if not self.viewer and self.session_history_pages is not None and "session_history_v1" in offered:
                 caps.append("session_history_v1")
+            if self.recipient_body_cap and "recipient_body" in offered:
+                caps.append("recipient_body")
             if self.reply_id_cap and "transcript" in caps and "reply_transport_ids" in offered:
                 caps.append("reply_transport_ids")
                 self.reply_id_connections.add(conn)
@@ -5599,6 +5602,8 @@ def cell_node_view(run):
     def node_fixture():
         rows = nodes()
         node = rows[0]
+        node["endpoints"][0]["descriptor"]["context"] = {
+            "task": "Validating a release", "generation": 1, "updated_at": NOW, "stale": False}
         node.update(via_hub="relay.fixture", delivery="delayed", endpoints_truncated=True)
         node["endpoints"].append({"descriptor": {"id": f"service@{WS1}", "node": WS1,
             "kind": "service", "harness": "service", "state": "registered", "label": "Build service"}})
@@ -5619,6 +5624,10 @@ def cell_node_view(run):
         expect(view).to_contain_text("Delayed")
         expect(view).to_contain_text("Coverage incomplete.")
         expect(view).to_contain_text("Build service · Service")
+        expect(view).not_to_contain_text("Validating a release")
+        run.fx.push({"kind": "node_status", "node": WS1, "status": "healthy", "delivery": "live",
+                     "history_hidden": False, "last_source_at": NOW_MS})
+        expect(view).to_contain_text("Validating a release")
         expect(view).to_contain_text("unattested · awaiting_approval")
         session = view.get_by_role("link", name="design-lead", exact=True)
         expect(session).to_have_attribute("href", re.compile(r"/1/e1$"))
@@ -5644,7 +5653,7 @@ def cell_node_view(run):
                 for f in run.fx.frames), timeout=5)
         run.fx.hold_older_history = False
         ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
-        expect(view.get_by_text(re.compile(f"older@{WS1} →"))).to_have_count(1, timeout=12000)
+        expect(view.get_by_text(re.compile(r"older →"))).to_have_count(1, timeout=12000)
         assert len([f for f in frames_of(run.fx, "history") if f["scope"] == scope and f.get("before") == "node-older"]) == 2
 
         page.goto(f"{run.origin}{action}")
@@ -5669,7 +5678,7 @@ def cell_node_view(run):
         expect(page.get_by_text("This exact request is no longer pending or available.")).to_be_visible()
 
         page.goto(url)
-        expect(view.get_by_text("Bus recipients")).to_be_visible()
+        expect(view.get_by_text("Sessions and services")).to_be_visible()
         run.fx.push({"kind": "node_status", "node": WS1, "status": "healthy", "delivery": "live",
                      "history_hidden": True})
         expect(view).to_have_text("Node history is masked.")
@@ -5688,12 +5697,13 @@ def cell_node_view(run):
 
 def cell_traffic_graph(run):
     run.fx.reply_id_cap = True
+    run.fx.recipient_body_cap = True
     secret = "hidden@not-in-projection"
     items = [
-        {"kind": "exchange", "node": WS1, "event": event(
+        {"kind": "exchange", "node": BOX if mid == "graph-first" else WS1, "event": event(
             100 + seq, NOW - ago, kind, sender, recipient, mid, "not_recorded", **extra)}
         for seq, (ago, kind, sender, recipient, mid, extra) in enumerate([
-            (30, "message_recorded", LEAD, BUILD, "graph-first", {}),
+            (30, "message_recorded", LEAD, BUILD, "graph-first", {"recipient_receipt": {"sender": LEAD, "recipient": BUILD, "state_epoch": "e1", "incarnation": 1}}),
             (30, "message_recorded", LEAD, BUILD, "graph-second", {}),
             (30, "reply_recorded", LEAD, BUILD, "graph-parent", {"reply_id": 1, "pushed_id": "graph-first"}),
             (25, "message_recorded", BUILD, LEAD, "graph-reverse", {}),
@@ -5714,6 +5724,22 @@ def cell_traffic_graph(run):
         expect(traffic.get_by_role("link", name="4 observed rows")).to_be_visible()
         assert len(loaded) == 1, loaded
         expect(traffic).to_contain_text("Logical total unknown")
+        route_table = traffic.get_by_role("table", name="Observed routes")
+        expect(route_table).to_be_visible()
+        traffic.get_by_role("button", name="Configured nodes").click()
+        expect(traffic.locator("[data-map-edge]")).to_have_count(0)
+        expect(route_table).to_have_count(0)
+        traffic.get_by_role("button", name="Observed traffic").click()
+        expect(traffic.locator("[data-map-edge]")).to_have_count(2)
+        route_table.get_by_role("button", name="nix-builder → design-lead").click()
+        inspect = traffic.get_by_role("complementary", name="Exchange details")
+        expect(inspect).to_contain_text("nix-builder → design-lead")
+        expect(traffic.locator(".mc-map-selected")).to_have_count(1)
+        traffic.get_by_role("button", name="Isolate route").click()
+        expect(traffic.locator("[data-map-edge]")).to_have_count(1)
+        traffic.get_by_role("button", name="Isolate route").click()
+        expect(traffic.locator("[data-map-edge]")).to_have_count(2)
+        route_table.get_by_role("button", name="design-lead → nix-builder").click()
         expect(traffic).to_contain_text("Some reports are delayed.")
         run.fx.push({"kind": "node_status", "node": LAP, "status": "unsupported_transport", "delivery": "delayed",
                      "history_hidden": False})
@@ -5730,18 +5756,29 @@ def cell_traffic_graph(run):
         edge = traffic.get_by_role("link", name="3 observed rows")
         expect(edge).to_be_visible()
         channel_href = edge.get_attribute("href")
-        assert "minutes=5" in channel_href and "end=" in channel_href
+        assert "minutes=5" in channel_href and "end=" in channel_href and "edge=" in channel_href
         edge.click()
         channel = page.locator("[data-traffic='channel']")
         expect(channel.locator("[data-traffic-row]")).to_have_count(3)
         assert set(channel.locator("[data-traffic-row]").evaluate_all(
             "rows => rows.map(row => row.dataset.trafficRow)"
         )) == {"msg:graph-first:", "msg:graph-second:", "msg:graph-parent:1"}
-        channel.get_by_role("link", name=BOX, exact=True).click()
+        exchange = channel.locator("[data-traffic-row]").get_by_role("link", name="Open exchange")
+        expect(exchange).to_have_count(1)
+        expect(exchange).to_have_attribute("href", re.compile(r"/1/e1\?exchange=msg%3Agraph-first%3A$"))
+        channel.get_by_role("link", name="Back to graph").click()
+        expect(traffic.get_by_label("Window")).to_have_value("5")
+        expect(traffic.get_by_label("Direction")).to_have_value("in")
+        traffic.get_by_role("link", name="3 observed rows").click()
+        channel.locator(".mc-canvas").get_by_role("link", name=BOX, exact=True).click()
         expect(page.locator("[data-node-view]")).to_contain_text(BOX)
         page.goto(f"{run.origin}/next/{channel_href}")
         expect(channel.locator("[data-traffic-row]")).to_have_count(3)
 
+        run.fx.activity[BUILD] = {**act("working", NOW, rev=9), "state_epoch": "e2"}
+        run.fx.push({"kind": "endpoint_upserted", "node": BOX,
+                     **endpoint(BUILD, BOX, "codex", "nix-builder", run.fx.activity[BUILD])})
+        expect(channel.locator("[data-traffic-row]").get_by_role("link", name="Open exchange")).to_have_count(0)
         run.fx.visible_nodes = {WS1, LAP}
         run.fx.hold_continuity_ready = True
         ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
@@ -5928,7 +5965,11 @@ MUTANTS = [
     ("graph-infers-hidden-endpoints", "traffic-graph", "traffic.tsx",
      "endpoints.has(r.from) && endpoints.has(r.to)", "true"),
     ("graph-channel-ignores-edge", "traffic-graph", "traffic.tsx",
-     'channel ? { kind: "node", from, to } : undefined', "undefined"),
+     'channel\n      ? { kind: addressNode(from) && addressNode(to) ? "endpoint" : "node", from, to } : undefined', "undefined"),
+    ("graph-exchange-follows-new-source-epoch", "traffic-graph", "traffic.tsx",
+     "activity.state_epoch !== receipt.state_epoch ||", ""),
+    ("graph-configured-shows-observed-edges", "traffic-graph", "traffic.tsx",
+     "const drawn = configured ? [] : routes.filter", "const drawn = routes.filter"),
     ("node-link-follows-replacement", "node-view", "app.tsx",
      " && (!exactRoute || exactConversationHash(c) === sectionHash)", ""),
     ("node-review-ignores-grant", "node-view", "node.tsx",
