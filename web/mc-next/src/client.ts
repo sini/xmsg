@@ -1421,7 +1421,10 @@ export class Client {
         if (!att) this.emit("data");
         return true;
       }
-      if (msg.type === "subscribed" && msg.sub !== "fleet") return true;
+      if (msg.type === "subscribed") {
+        const kind = this.store.subs.get(msg.sub)?.kind;
+        if (!kind || kind === "executor" || kind === "attention") return true;
+      }
     }
     if ((msg.type === "snapshot" || msg.type === "event") && msg.sub !== "fleet") {
       const rec = this.store.subs.get(msg.sub);

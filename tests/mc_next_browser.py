@@ -6684,7 +6684,15 @@ def cell_live_stalled_watchdog_and_session_switch(run: Run):
         # Put BOX/BUILD mid-backoff, then switch to WS1/LEAD in-app: new lane starts fresh & old lane's frames are ignored.
         run.fx.send({"v": 1, "type": "error", "re": second["id"], "code": "unavailable", "fatal": False})
         expect(pane.locator("[data-live-transcript-state='reconnecting']")).to_be_visible(timeout=5000)
-        page.locator("nav").get_by_role("link", name=re.compile(r"design-lead")).click()
+        drawer = page.locator("[data-drawer-toggle]")
+        if drawer.is_visible() and drawer.get_attribute("aria-expanded") == "false":
+            drawer.click()
+        picker = page.get_by_role("navigation", name="Sessions")
+        lead = picker.get_by_role("link", name=re.compile(r"design-lead"))
+        inactive = picker.locator("[data-inactive-toggle][aria-expanded='false']")
+        if not lead.is_visible() and inactive.is_visible():
+            inactive.click()
+        lead.click()
         third = wait_live_open(run.fx, 3)
         assert third["query"]["session"] == LEAD.split("@")[0], third
         live_frame(run.fx, second, epoch, [(6, "Stale old lane text")], 6, node=BOX)
@@ -7046,7 +7054,8 @@ MUTANTS = [
     ("mobile-retain-invalid-credentials", "mobile-nonlease-expiry", "client.ts",
      'if (hadAdmission && reason === "lease_expired")', 'if (hadAdmission)'),
     ("mobile-treat-partial-inventory-as-terminal", "mobile-live-lane-continuity", "client.ts",
-     'const canRetryBinding = msg.code === "not_found_or_denied" && view.checkpoint !== undefined;', "const canRetryBinding = false;"),
+     'TRANSIENT_LIVE.has(msg.code) || (msg.code === "not_found_or_denied" && stillAuthorized)',
+     "TRANSIENT_LIVE.has(msg.code)"),
     ("mobile-ignore-admission-denial", "mobile-admission-refusal", "client.ts",
      "if (!this.ws && (res.status === 401 || res.status === 403))", "if (false)"),
     ("long-text-as-identifier", "batch-text-limits", "../../mc-roster/src/protocol.ts",
