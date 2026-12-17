@@ -469,8 +469,8 @@ export function hasUsableAction(action: unknown): action is ExecutorPendingActio
 export function actionText(action: ExecutorPendingAction | undefined): string | null {
   if (!action) return null;
   if (action.withheld) return "details withheld by the executor";
-  if (!action.subject) return action.more ? `${action.more} action${action.more === 1 ? "" : "s"}` : null;
-  return `${sanitize(action.subject, 160)}${action.more ? ` and ${action.more} more` : ""}`;
+  if (!action.subject) return action.more ? "additional details unavailable" : null;
+  return `${sanitize(action.subject, 160)}${action.more ? " · additional details omitted" : ""}`;
 }
 
 /** True when a request in the list is live and waiting on a person (an expired one is not). */
