@@ -68,9 +68,9 @@ export function NodeView({ client, node, conversations, now }: {
       const exact = c && exactConversationHash(c);
       const controls = c && (!client.sessionActionUnavailable(c, "stop") ||
         !client.sessionActionUnavailable(c, "interrupt"));
-      return <li key={r.session_id}>{c?.name ?? r.session_id} · {r.state}
-        {key && exact ? <a href={`${requestsHref(key)}?${exact}`}>Review request</a> : null}
-        {exact && controls ? <a href={exact}>Open session controls</a> : null}</li>;
+      return <li key={r.session_id}>{c?.name ?? r.session_id} · {r.state.replaceAll("_", " ")}{" "}
+        {key && exact ? <a class="mc-btn" href={`${requestsHref(key)}?${exact}`}>Review request</a> : null}{" "}
+        {exact && controls ? <a class="mc-btn" href={exact}>Open session controls</a> : null}</li>;
     })}</ul> : <p>Executor view unavailable.</p>}
     <h3>Retained history</h3>
     {history?.store.historyTruncated || history?.store.channelNewerGap ? <p role="status">History incomplete.</p> : null}
