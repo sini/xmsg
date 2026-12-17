@@ -3,7 +3,7 @@ import { h, render } from "preact";
 import { App } from "./app.tsx";
 import { Client } from "./client.ts";
 
-declare const GRAPH_MODULE: string;
+import { loadRoutes } from "./load-routes.ts";
 
 const root = document.getElementById("mc-next");
 if (root) {
@@ -11,8 +11,7 @@ if (root) {
   render(<App client={client} />, root);
   accountLifecycle(root, () => client.signOut(), () => keepNextReturn(client.launchActor?.principal));
   if (hasNextReturn()) {
-    const module = GRAPH_MODULE;
-    import(module).then(({ restoreNextLocation }) => restoreNextLocation(client), () => {});
+    loadRoutes().then(({ restoreNextLocation }) => restoreNextLocation(client), () => {});
   }
   client.start();
 }

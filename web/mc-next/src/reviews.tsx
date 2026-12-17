@@ -1,0 +1,198 @@
+import type { Client } from "./client.ts";
+import { actionText, decisionKey, requestsHref, type Conversation, type PendingRequest } from "./model.ts";
+import { formatWhen } from "../../mc-roster/src/status.ts";
+
+export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: typeof import("./app.tsx").reviewDeps) {
+  const REFUSALS: Record<string, string> = {
+    target_changed: "the session changed since this request was shown; reopen the current session or answer in the session",
+    expired: "the approval expired before it could run; if the session still waits, answer in the session",
+    already_decided: "it was already decided; wait for the card to clear or check the session",
+    stale_approval: "the approval was replaced by a newer one; wait for the updated card or open Requests",
+    not_pending: "it is no longer pending; refresh or check the session",
+    executor_unreachable: "the executor could not be reached; wait for the host to reconnect or answer in the session",
+    forbidden: "this sign-in may not decide it; sign in with an approver grant or answer in the session",
+  };
+
+  /** Checks made here before commit; nothing was committed when one fails. */
+  const NOT_SENT: Record<string, string> = {
+    local_unverifiable: "the server's prepared decision does not name the approval, so Mission Control cannot tie it to this one; open Requests or answer in the session",
+    local_mismatch: "the server prepared something other than what you chose (session, approval, tool or expiry); wait for the card to refresh or open Requests",
+    local_changed: "the request changed before your decision was committed (replaced, answered, changed or expired); check the updated card or the session",
+  };
+
+  /** Exactly where a decision stands: prepared is not settled, and only a receipt settles it. */
+  function decisionText(state: string, choice: string, code: string | undefined, reconciled: boolean): string {
+    switch (state) {
+      case "preparing": return `Preparing your ${choice}; not sent to the executor yet.`;
+      case "committing": return `Sent your ${choice}; waiting for the executor's receipt. Not settled.`;
+      case "admitted": return `Receipt: the executor admitted your ${choice}. The card clears when the executor reports the request answered.`;
+      case "refused": return code && NOT_SENT[code]
+        ? `Not sent: ${NOT_SENT[code]}.`
+        : `Not applied: ${REFUSALS[code ?? ""] ?? "the executor refused this request; open Requests or answer in the session"}.`;
+      default:
+        if (code === "held") return `Held: the server holds your ${choice}; its outcome is not settled. Do not decide again here.`;
+        return reconciled
+          ? `Outcome unknown: its receipt did not settle your ${choice}. Answer in the session; do not decide again here.`
+          : `Outcome unknown: no receipt settled your ${choice} yet; checking its original receipt. Do not decide again here.`;
+    }
+  }
+
+  /** The approval window, ticking on its own so the card around it never re-renders for the clock. */
+  function Expiry({ client, at }: { client: Client; at: number }) {
+    const now = client.store.nowServerMs(useNow(client));
+    return <span class="mc-muted" data-expiry>{at > now ? `expires ${formatWhen(at, now)}` : "expired"}</span>;
+  }
+
+  const CURRENT_REQUESTS = "/#/requests";
+  const UNATTESTED = "Matched to this conversation by its address only: the executor does not attest which generation of the session it belongs to.";
+
+  interface CardsProps {
+    client: Client;
+    requests: PendingRequest[];
+    sig: string;
+  }
+
+  /**
+   * The conversation's open requests. Kept apart from heartbeats: it re-renders only when a request
+   * or its decision changes, keys each card on the request, and never moves focus.
+   */
+  class RequestCards extends Component<CardsProps> {
+    shouldComponentUpdate(next: CardsProps): boolean {
+      return next.sig !== this.props.sig;
+    }
+
+    render({ client, requests }: CardsProps) {
+      if (requests.length === 0) return null;
+      return (
+        <section class="mc-requests" aria-label="Requests in this conversation" data-requests-pane>
+          {requests.map((r) => h(RequestCard, { key: r.key, client, req: r }))}
+        </section>
+      );
+    }
+  }
+
+  function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
+    const head = req.unattested && req.kind !== "expired" ? "Request at this address"
+      : { decide: "Needs your decision", handoff: "Needs your decision", answer: "Still open", expired: "Expired",
+        waiting: "Waiting on a person" }[req.kind];
+    const d = req.decide;
+    const state = d ? client.store.executorDecisions.get(decisionKey(d.node, d.session, d.generation, d.approvalRef)) : undefined;
+    const busy = decisionBusy(state?.state);
+    return (
+      <article class={`mc-req mc-req-${req.kind}`} data-request={req.key} data-request-kind={req.kind}>
+        <p class="mc-req-head">
+          <strong>{head}:</strong> {req.what}
+          {req.expiresAt !== undefined && req.kind !== "expired" ? <> · <Expiry client={client} at={req.expiresAt} /></> : null}
+        </p>
+        {req.what.startsWith("approval") ? (
+          <p class="mc-req-action" data-action>
+            {actionText(req.action) ? <>Action: {actionText(req.action)}</> : "No action summary reported."}
+          </p>
+        ) : null}
+        {d ? (
+          <details class="mc-req-review" open={state ? true : undefined}
+            onToggle={(event) => {
+              const review = event.currentTarget;
+              if (review.open && !state) {
+                review.scrollIntoView({ block: "end" });
+              }
+            }}>
+            <summary class="mc-btn">Review</summary>
+            <p data-review-target>{d.node} · {d.session} · generation {d.generation}</p>
+            <p>Only a summary is available. Approval covers the full tool request.</p>
+            <div class="mc-req-actions">
+            <button type="button" class="mc-btn mc-btn-go" data-decide="approve" disabled={busy}
+              onClick={() => client.decide(d, "approve")}>Approve request</button>
+            <button type="button" class="mc-btn" data-decide="deny" disabled={busy}
+              onClick={() => client.decide(d, "deny")}>Deny</button>
+            </div>
+          </details>
+        ) : null}
+        {state ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status" aria-live="polite" aria-atomic="true">
+          {decisionText(state.state, state.choice, state.code, client.wasReconciled(state.requestId))}</p> : null}
+        {state?.code === "local_unverifiable" && d ? (
+          <p class="mc-req-note" data-handoff>
+            <a href={requestsHref(req.key)} target="_blank" rel="noopener" data-open-in-requests>Open in Requests</a>
+            {" "}or answer in the session.
+          </p>
+        ) : null}
+        {req.kind === "handoff" ? (
+          <p class="mc-req-note" data-handoff>
+            <a href={req.href} target="_blank" rel="noopener" data-open-in-requests>Open in Requests</a>
+            {" "}or answer in the session.
+          </p>
+        ) : null}
+        {req.unattested ? <p class="mc-req-note mc-muted" data-unattested>{UNATTESTED}</p> : null}
+        {req.kind === "answer" ? (
+          <p class="mc-req-note" data-answer-in-session>
+            Answer in the session (still open). <a href={CURRENT_REQUESTS} target="_blank" rel="noopener">Open the current Requests view</a>
+          </p>
+        ) : null}
+        {req.kind === "expired" ? (
+          <p class="mc-req-note" data-expired>
+            Expired at {formatWhen(req.expiresAt!, client.store.nowServerMs(Date.now()))}; not decidable here. If the session
+            still waits, answer it in the session. <a href={CURRENT_REQUESTS} target="_blank" rel="noopener">Current Requests view</a>
+          </p>
+        ) : null}
+        {req.kind === "waiting" ? <p class="mc-req-note mc-muted" data-no-action>Observers see who is waiting; they cannot act on requests.</p> : null}
+      </article>
+    );
+  }
+
+  function SessionActions({ client, conv }: { client: Client; conv: Conversation }) {
+    if (client.viewer) return null;
+    const state = client.sessionActions.get(conv.key);
+    const pendingVerb = state?.target.command.verb;
+    const reasons = { stop: client.sessionActionUnavailable(conv, "stop"), interrupt: client.sessionActionUnavailable(conv, "interrupt") };
+    const sharedReason = reasons.stop && reasons.stop === reasons.interrupt ? reasons.stop : null;
+    return (
+      <div>
+        {(["stop", "interrupt"] as const).map((verb) => {
+          const action = pendingVerb === verb ? state : undefined;
+          const reason = reasons[verb];
+          const label = verb === "stop" ? "Stop" : "Interrupt";
+          const selector = action?.target.command.target.selector;
+          return (
+            <div key={verb} data-stop-session={verb === "stop" ? "" : undefined}
+              data-interrupt-turn={verb === "interrupt" ? "" : undefined}>
+              {action?.stage === "review" && selector ? (
+                <div role="group" aria-label={`Confirm ${verb}`} aria-describedby={`mc-${verb}-review`}>
+                  <p id={`mc-${verb}-review`}>
+                    {label} {conv.name} on {conv.host} (execution generation {selector.generation}
+                    {selector.kind === "turn" ? `, turn ${selector.turn_id}` : ""})?
+                    {verb === "stop" ? " This ends the executor session." : " This requests cancellation of the active turn."}
+                  </p>
+                  <button type="button" class="mc-btn" onClick={() => client.confirmSessionAction(conv)}>Confirm {verb}</button>
+                  <button type="button" class="mc-btn" onClick={() => client.cancelSessionAction(conv.key)}>Cancel</button>
+                </div>
+              ) : (
+                <button type="button" class="mc-btn" disabled={reason !== null || client.sessionActionBusy(conv, verb)}
+                  onClick={() => client.reviewSessionAction(conv, verb)}>Review {verb}</button>
+              )}
+              {reason && !sharedReason ? <p class="mc-muted">{reason}</p> : null}
+            </div>
+          );
+        })}
+        {sharedReason ? <p class="mc-muted">{sharedReason}</p> : null}
+      </div>
+    );
+  }
+
+  function SessionActionStatus({ client, conv }: { client: Client; conv: Conversation }) {
+    const action = client.sessionActions.get(conv.key);
+    if (!action || action.stage === "review") return null;
+    const verb = action.target.command.verb;
+    const label = verb === "stop" ? "Stop" : "Interrupt";
+    return <div class="mc-session-action-status" role="status" aria-live="polite" aria-atomic="true"
+                data-stop-state={verb === "stop" ? action?.stage : undefined}
+                data-interrupt-state={verb === "interrupt" ? action?.stage : undefined}>
+                {action?.stage === "preparing" ? `Preparing ${verb} for review.`
+                  : action?.stage === "committing" ? `Waiting for the ${verb} receipt.`
+                  : action?.stage === "admitted" ? (verb === "interrupt" ? "Cancel requested." : "The executor admitted the stop.")
+                  : action?.stage === "unknown" ? `The ${verb} may have run. Check executor status.`
+                  : action?.stage === "refused" ? `${label} refused (${action.code}).` : null}
+    </div>;
+  }
+
+  return { RequestCards, SessionActions, SessionActionStatus, decisionText, Expiry };
+}

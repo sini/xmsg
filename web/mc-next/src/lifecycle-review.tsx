@@ -1,6 +1,6 @@
 import type { h as createElement } from "preact";
 import type { useEffect as effectHook, useState as stateHook } from "preact/hooks";
-import { reviewMatches, type ExecutorCommand } from "../../mc-roster/src/commands.ts";
+import { newCommandRequestId, reviewMatches, type ExecutorCommand } from "../../mc-roster/src/commands.ts";
 import type { CommandReceipt, ExecutorSessionRow, PreparedCommand, ServerMessage } from "../../mc-roster/src/protocol.ts";
 import type { Client } from "./client.ts";
 
@@ -133,7 +133,7 @@ export function createLifecycleReview(h: typeof createElement, useState: typeof 
         params: { harness: template.harness, brief, ...(base ? { base_revision: base } : {}) },
       } : undefined;
       if (!request) return;
-      const key = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+      const key = newCommandRequestId();
       const correlation = client.launchFrame({ type: "prepare", request_id: key,
         requested_at: Math.floor(client.store.nowServerMs(Date.now())), ...request });
       if (correlation === undefined) return;

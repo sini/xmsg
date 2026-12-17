@@ -5,21 +5,20 @@
  * draft are kept by that design, and the tests assert it.
  */
 import { Component, Fragment, h } from "preact";
-import { nodeRequestKey } from "./node.tsx";
-import type { ComponentChildren } from "preact";
+import { loadRoutes } from "./load-routes.ts";
+import type { ComponentChildren, ComponentType } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/chat-text.ts";
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
 import { type ChannelMessageRow, type ResolvedAddressName, selectReceiptBody, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
-import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady } from "../../mc-roster/src/commands.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
-import { type Client, type ChoiceTarget, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
+import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
   type Access, type Conversation, DEFAULT_FILTERS, type PendingRequest, type Place, type RowText, type StreamFilters,
-  choiceRequestKey, decisionKey, exactConversationHash, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
+  decisionKey, exactConversationHash, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
   loadFilters, loadPlace, nodeHash, pickerGroups, requestAtAddress, parseHash, parseRequestsHash, partition, purgeObsolete, recallLast, rememberLast,
-  requestCoverage, actionText, requestsFor, requestsHref, rowText, rowsFor, sanitize, saveFilters, savePlace,
+  requestCoverage, requestsFor, requestsHref, rowText, rowsFor, sanitize, saveFilters, savePlace,
   transcriptFilterKey, waitsOnPerson,
 } from "./model.ts";
 
@@ -1009,74 +1008,6 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
   );
 }
 
-const REFUSALS: Record<string, string> = {
-  target_changed: "the session changed since this request was shown; reopen the current session or answer in the session",
-  expired: "the approval expired before it could run; if the session still waits, answer in the session",
-  already_decided: "it was already decided; wait for the card to clear or check the session",
-  stale_approval: "the approval was replaced by a newer one; wait for the updated card or open Requests",
-  not_pending: "it is no longer pending; refresh or check the session",
-  executor_unreachable: "the executor could not be reached; wait for the host to reconnect or answer in the session",
-  forbidden: "this sign-in may not decide it; sign in with an approver grant or answer in the session",
-};
-
-/** Checks made here before commit; nothing was committed when one fails. */
-const NOT_SENT: Record<string, string> = {
-  local_unverifiable: "the server's prepared decision does not name the approval, so Mission Control cannot tie it to this one; open Requests or answer in the session",
-  local_mismatch: "the server prepared something other than what you chose (session, approval, tool or expiry); wait for the card to refresh or open Requests",
-  local_changed: "the request changed before your decision was committed (replaced, answered, changed or expired); check the updated card or the session",
-};
-
-/** Exactly where a decision stands: prepared is not settled, and only a receipt settles it. */
-function decisionText(state: string, choice: string, code: string | undefined, reconciled: boolean): string {
-  switch (state) {
-    case "preparing": return `Preparing your ${choice}; not sent to the executor yet.`;
-    case "committing": return `Sent your ${choice}; waiting for the executor's receipt. Not settled.`;
-    case "admitted": return `Receipt: the executor admitted your ${choice}. The card clears when the executor reports the request answered.`;
-    case "refused": return code && NOT_SENT[code]
-      ? `Not sent: ${NOT_SENT[code]}.`
-      : `Not applied: ${REFUSALS[code ?? ""] ?? "the executor refused this request; open Requests or answer in the session"}.`;
-    default:
-      if (code === "held") return `Held: the server holds your ${choice}; its outcome is not settled. Do not decide again here.`;
-      return reconciled
-        ? `Outcome unknown: its receipt did not settle your ${choice}. Answer in the session; do not decide again here.`
-        : `Outcome unknown: no receipt settled your ${choice} yet; checking its original receipt. Do not decide again here.`;
-  }
-}
-
-/** The approval window, ticking on its own so the card around it never re-renders for the clock. */
-function Expiry({ client, at }: { client: Client; at: number }) {
-  const now = client.store.nowServerMs(useNow(client));
-  return <span class="mc-muted" data-expiry>{at > now ? `expires ${formatWhen(at, now)}` : "expired"}</span>;
-}
-
-const CURRENT_REQUESTS = "/#/requests";
-const UNATTESTED = "Matched to this conversation by its address only: the executor does not attest which generation of the session it belongs to.";
-
-interface CardsProps {
-  client: Client;
-  requests: PendingRequest[];
-  sig: string;
-}
-
-/**
- * The conversation's open requests. Kept apart from heartbeats: it re-renders only when a request
- * or its decision changes, keys each card on the request, and never moves focus.
- */
-class RequestCards extends Component<CardsProps> {
-  shouldComponentUpdate(next: CardsProps): boolean {
-    return next.sig !== this.props.sig;
-  }
-
-  render({ client, requests }: CardsProps) {
-    if (requests.length === 0) return null;
-    return (
-      <section class="mc-requests" aria-label="Requests in this conversation" data-requests-pane>
-        {requests.map((r) => <RequestCard key={r.key} client={client} req={r} />)}
-      </section>
-    );
-  }
-}
-
 /** Surface only a current inline decision whose card is outside the reading viewport. */
 function RequestShortcut({ client, requests }: { client: Client; requests: PendingRequest[] }) {
   const ref = useRef<HTMLSpanElement>(null);
@@ -1121,74 +1052,6 @@ function RequestShortcut({ client, requests }: { client: Client; requests: Pendi
       review.querySelector("summary")?.focus({ preventScroll: true });
     }}>Review request</button>
   ) : null}</span>;
-}
-
-function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
-  const head = req.unattested && req.kind !== "expired" ? "Request at this address"
-    : { decide: "Needs your decision", handoff: "Needs your decision", answer: "Still open", expired: "Expired",
-      waiting: "Waiting on a person" }[req.kind];
-  const d = req.decide;
-  const state = d ? client.store.executorDecisions.get(decisionKey(d.node, d.session, d.generation, d.approvalRef)) : undefined;
-  const busy = decisionBusy(state?.state);
-  return (
-    <article class={`mc-req mc-req-${req.kind}`} data-request={req.key} data-request-kind={req.kind}>
-      <p class="mc-req-head">
-        <strong>{head}:</strong> {req.what}
-        {req.expiresAt !== undefined && req.kind !== "expired" ? <> · <Expiry client={client} at={req.expiresAt} /></> : null}
-      </p>
-      {req.what.startsWith("approval") ? (
-        <p class="mc-req-action" data-action>
-          {actionText(req.action) ? <>Action: {actionText(req.action)}</> : "No action summary reported."}
-        </p>
-      ) : null}
-      {d ? (
-        <details class="mc-req-review" open={state ? true : undefined}
-          onToggle={(event) => {
-            const review = event.currentTarget;
-            if (review.open && !state) {
-              review.scrollIntoView({ block: "end" });
-            }
-          }}>
-          <summary class="mc-btn">Review</summary>
-          <p data-review-target>{d.node} · {d.session} · generation {d.generation}</p>
-          <p>Only a summary is available. Approval covers the full tool request.</p>
-          <div class="mc-req-actions">
-          <button type="button" class="mc-btn mc-btn-go" data-decide="approve" disabled={busy}
-            onClick={() => client.decide(d, "approve")}>Approve request</button>
-          <button type="button" class="mc-btn" data-decide="deny" disabled={busy}
-            onClick={() => client.decide(d, "deny")}>Deny</button>
-          </div>
-        </details>
-      ) : null}
-      {state ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status" aria-live="polite" aria-atomic="true">
-        {decisionText(state.state, state.choice, state.code, client.wasReconciled(state.requestId))}</p> : null}
-      {state?.code === "local_unverifiable" && d ? (
-        <p class="mc-req-note" data-handoff>
-          <a href={requestsHref(req.key)} target="_blank" rel="noopener" data-open-in-requests>Open in Requests</a>
-          {" "}or answer in the session.
-        </p>
-      ) : null}
-      {req.kind === "handoff" ? (
-        <p class="mc-req-note" data-handoff>
-          <a href={req.href} target="_blank" rel="noopener" data-open-in-requests>Open in Requests</a>
-          {" "}or answer in the session.
-        </p>
-      ) : null}
-      {req.unattested ? <p class="mc-req-note mc-muted" data-unattested>{UNATTESTED}</p> : null}
-      {req.kind === "answer" ? (
-        <p class="mc-req-note" data-answer-in-session>
-          Answer in the session (still open). <a href={CURRENT_REQUESTS} target="_blank" rel="noopener">Open the current Requests view</a>
-        </p>
-      ) : null}
-      {req.kind === "expired" ? (
-        <p class="mc-req-note" data-expired>
-          Expired at {formatWhen(req.expiresAt!, client.store.nowServerMs(Date.now()))}; not decidable here. If the session
-          still waits, answer it in the session. <a href={CURRENT_REQUESTS} target="_blank" rel="noopener">Current Requests view</a>
-        </p>
-      ) : null}
-      {req.kind === "waiting" ? <p class="mc-req-note mc-muted" data-no-action>Observers see who is waiting; they cannot act on requests.</p> : null}
-    </article>
-  );
 }
 
 function requestSig(client: Client, requests: PendingRequest[]): string {
@@ -1280,8 +1143,8 @@ const FOLDS = new Map<string, Map<string, boolean>>();
 
 type SourceFilter = "both" | "xmsg" | "transcript";
 
-function SessionDisclosure({ label, kind, children }: {
-  label: string; kind: string; children: ComponentChildren;
+function SessionDisclosure({ label, kind, children, onOpen }: {
+  label: string; kind: string; children: ComponentChildren; onOpen?: () => void;
 }) {
   const ref = useRef<HTMLDetailsElement>(null);
   useEffect(() => {
@@ -1293,6 +1156,7 @@ function SessionDisclosure({ label, kind, children }: {
     return () => document.removeEventListener("pointerdown", dismiss);
   }, []);
   return <details ref={ref} class="mc-session-disclosure" data-session-disclosure={kind} name="mc-session-controls"
+    onToggle={event => { if (event.currentTarget.open) onOpen?.(); }}
     onKeyDown={(event) => {
       const disclosure = event.currentTarget;
       if (event.key !== "Escape" || !disclosure.open) return;
@@ -1306,61 +1170,6 @@ function SessionDisclosure({ label, kind, children }: {
       {children}
     </div>
   </details>;
-}
-
-function SessionActions({ client, conv }: { client: Client; conv: Conversation }) {
-  if (client.viewer) return null;
-  const state = client.sessionActions.get(conv.key);
-  const pendingVerb = state?.target.command.verb;
-  const reasons = { stop: client.sessionActionUnavailable(conv, "stop"), interrupt: client.sessionActionUnavailable(conv, "interrupt") };
-  const sharedReason = reasons.stop && reasons.stop === reasons.interrupt ? reasons.stop : null;
-  return (
-    <div>
-      {(["stop", "interrupt"] as const).map((verb) => {
-        const action = pendingVerb === verb ? state : undefined;
-        const reason = reasons[verb];
-        const label = verb === "stop" ? "Stop" : "Interrupt";
-        const selector = action?.target.command.target.selector;
-        return (
-          <div key={verb} data-stop-session={verb === "stop" ? "" : undefined}
-            data-interrupt-turn={verb === "interrupt" ? "" : undefined}>
-            {action?.stage === "review" && selector ? (
-              <div role="group" aria-label={`Confirm ${verb}`} aria-describedby={`mc-${verb}-review`}>
-                <p id={`mc-${verb}-review`}>
-                  {label} {conv.name} on {conv.host} (execution generation {selector.generation}
-                  {selector.kind === "turn" ? `, turn ${selector.turn_id}` : ""})?
-                  {verb === "stop" ? " This ends the executor session." : " This requests cancellation of the active turn."}
-                </p>
-                <button type="button" class="mc-btn" onClick={() => client.confirmSessionAction(conv)}>Confirm {verb}</button>
-                <button type="button" class="mc-btn" onClick={() => client.cancelSessionAction(conv.key)}>Cancel</button>
-              </div>
-            ) : (
-              <button type="button" class="mc-btn" disabled={reason !== null || client.sessionActionBusy(conv, verb)}
-                onClick={() => client.reviewSessionAction(conv, verb)}>Review {verb}</button>
-            )}
-            {reason && !sharedReason ? <p class="mc-muted">{reason}</p> : null}
-          </div>
-        );
-      })}
-      {sharedReason ? <p class="mc-muted">{sharedReason}</p> : null}
-    </div>
-  );
-}
-
-function SessionActionStatus({ client, conv }: { client: Client; conv: Conversation }) {
-  const action = client.sessionActions.get(conv.key);
-  if (!action || action.stage === "review") return null;
-  const verb = action.target.command.verb;
-  const label = verb === "stop" ? "Stop" : "Interrupt";
-  return <div class="mc-session-action-status" role="status" aria-live="polite" aria-atomic="true"
-              data-stop-state={verb === "stop" ? action?.stage : undefined}
-              data-interrupt-state={verb === "interrupt" ? action?.stage : undefined}>
-              {action?.stage === "preparing" ? `Preparing ${verb} for review.`
-                : action?.stage === "committing" ? `Waiting for the ${verb} receipt.`
-                : action?.stage === "admitted" ? (verb === "interrupt" ? "Cancel requested." : "The executor admitted the stop.")
-                : action?.stage === "unknown" ? `The ${verb} may have run. Check executor status.`
-                : action?.stage === "refused" ? `${label} refused (${action.code}).` : null}
-  </div>;
 }
 
 function ConversationView({ client, conv, all, chosen, onChoose, filters, onToggleFilter, exchange }: {
@@ -1611,6 +1420,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const pending = texts.length - withText - without;
   const serverNow = store.nowServerMs(Date.now());
   const requests = requestsFor(client, conv, serverNow);
+  const [actionsOpened, openActions] = useState(false);
+  const reviews = useRouteModule(createReviews, actionsOpened || requests.length > 0 || client.sessionActions.has(conv.key));
 
   let state: ComponentChildren = null;
   if (client.viewer) state = <p class="mc-state" data-state="hidden">Observers do not receive message traffic.</p>;
@@ -1814,8 +1625,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           onClick={() => { setDetailsOpen(!detailsOpen || !summary); setSummary(true); }}>Activity</button>
         <button type="button" ref={detailsButton} class="mc-btn" data-session-details-toggle
           aria-expanded={detailsOpen} aria-controls="mc-session-details" onClick={() => { setDetailsOpen(!detailsOpen || summary); setSummary(false); }}>Details</button>
-        {!client.viewer ? <SessionDisclosure label="Actions" kind="actions">
-          <SessionActions client={client} conv={conv} />
+        {!client.viewer ? <SessionDisclosure label="Actions" kind="actions" onOpen={() => openActions(true)}>
+          {reviews ? <reviews.SessionActions client={client} conv={conv} /> : <p role="status">{reviews === false ? "Actions unavailable." : "Loading actions…"}</p>}
         </SessionDisclosure> : null}
         </div>
         <div class="mc-session-row mc-session-controls" data-filters-open={filtersOpen ? "" : undefined}
@@ -1846,7 +1657,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       <div class="mc-canvas">
       {isolated ? <button type="button" class="mc-btn" onClick={() => setPeer("")}>
         With {names(isolated).text} · Show all participants</button> : null}
-      <SessionActionStatus client={client} conv={conv} />
+      {reviews ? <reviews.SessionActionStatus client={client} conv={conv} /> : null}
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
         {showXmsg && messageHistory && (messageHistory.channelNewerGap || trimNewest) ? <p class="mc-muted" role="status">Newer xmsg messages are outside this window.{" "}
@@ -1861,11 +1672,11 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           Transcript: {transcriptSource.label}.
         </div> : null}
         <MessageList key={historyView.current} items={items} exchange={exchange} canBatch={client.has("text_batch")} watermark={client.arrival} liveOffset={live?.checkpoint?.offset}
-          arrival={key => client.arrivals.get(client.bindings.get(key)!) ?? 0} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${messageHistory?.historyCursor}`}
+          arrival={key => client.arrivals.get(client.bindings.get(key)!) ?? 0} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${Boolean(reviews)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${messageHistory?.historyCursor}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus}
-          after={<RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />}
-          requestShortcut={requests.length ? <RequestShortcut client={client} requests={requests} /> : null}
+          after={reviews ? <reviews.RequestCards client={client} requests={requests} sig={requestSig(client, requests)} /> : null}
+          requestShortcut={reviews && requests.length ? <RequestShortcut client={client} requests={requests} /> : null}
           onEarlier={wsOpen && !paging && !mine?.error && !historyError && (canPageXmsg || reverseHarness)
             ? () => loadEarlier(true) : undefined}
           onUnderfill={wsOpen && !paging && !mine?.error && reverseHarness ? loadEarlierHarness : undefined}
@@ -1881,67 +1692,44 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   );
 }
 
-export const inboxDeps = { h, Fragment, useEffect, requestsFor, decisionText, choiceRequestKey, decisionKey, sanitize, choiceDelivery, requestCoverage, requestsHref, RequestCards, requestSig, choiceSubmitReady, choiceReceiptLabel, choiceClosedLabel, Expiry };
-type NodePanel = ReturnType<typeof import("./node.tsx").createNode>;
-function NodeView(props: Parameters<NodePanel>[0]) {
-  const [view, setView] = useState<NodePanel | false>();
+export const reviewDeps = { h, Fragment, Component, useNow, decisionBusy };
+const createReviews = (routes: Awaited<ReturnType<typeof loadRoutes>>) => routes.createReviews(reviewDeps);
+export const inboxDeps = { ...reviewDeps, useEffect, requestsFor, requestSig };
+
+function useRouteModule<T>(create: (routes: Awaited<ReturnType<typeof loadRoutes>>) => T, enabled = true) {
+  const [view, setView] = useState<T | false>();
   useEffect(() => {
+    if (!enabled) return;
     let mounted = true;
-    import(GRAPH_MODULE).then(({ createNode }) => {
-      if (mounted) setView(() => createNode(h, Fragment, useEffect, useState));
+    loadRoutes().then(routes => {
+      if (mounted) setView(() => create(routes));
     }, () => { if (mounted) setView(false); });
     return () => { mounted = false; };
-  }, []);
-  return view ? h(view, props) : <p role="status">{view === false ? "Node unavailable." : "Loading node…"}</p>;
+  }, [enabled]);
+  return view;
 }
 
-type Inbox = ReturnType<typeof import("./routes.tsx").createInbox>;
-
-function RequestsView(props: Parameters<Inbox>[0]) {
-  const [view, setView] = useState<Inbox | false>();
-  useEffect(() => {
-    let mounted = true;
-    import(GRAPH_MODULE).then(({ createInbox }) => {
-      if (mounted) setView(() => createInbox(inboxDeps));
-    }, () => { if (mounted) setView(false); });
-    return () => { mounted = false; };
-  }, []);
-  return view ? h(view, props) : <p role="status">{view === false ? "Inbox unavailable." : "Loading requests…"}</p>;
+function lazyView<P extends object>(create: (routes: Awaited<ReturnType<typeof loadRoutes>>) => ComponentType<P>, name: string) {
+  return function LazyView(props: P) {
+    const view = useRouteModule(create);
+    return view ? h(view, props) : <p role="status">{view === false ? `${name} unavailable.` : `Loading ${name.toLowerCase()}…`}</p>;
+  };
 }
 
-declare const GRAPH_MODULE: string;
-type TrafficComponent = ReturnType<typeof import("./traffic.tsx").createTraffic>;
-
-function TrafficView(props: Parameters<TrafficComponent>[0]) {
-  const [view, setView] = useState<TrafficComponent | false>();
-  useEffect(() => {
-    let mounted = true;
-    import(GRAPH_MODULE).then(({ createTraffic }) => {
-      if (mounted) setView(() => createTraffic(h, useState));
-    }, () => {
-      if (mounted) setView(false);
-    });
-    return () => { mounted = false; };
-  }, []);
-  return view ? h(view, props) : <p role="status">{view === false ? "Traffic view unavailable." : "Loading traffic view…"}</p>;
-}
-
-function WorkspaceView(props: import("./workspace.tsx").WorkspaceProps) {
-  const [view, setView] = useState<ReturnType<typeof import("./workspace.tsx").createWorkspace> | false>();
-  useEffect(() => {
-    let mounted = true;
-    const module = GRAPH_MODULE;
-    import(module).then(({ createWorkspace }) => {
-      if (mounted) setView(() => createWorkspace(h, Fragment, useState, useEffect));
-    }, () => { if (mounted) setView(false); });
-    return () => { mounted = false; };
-  }, []);
-  return view ? h(view, props) : <p role="status">{view === false ? "Workspace unavailable." : "Loading workspace…"}</p>;
-}
+const NodeView = lazyView(routes => routes.createNode(h, Fragment, useEffect, useState), "Node");
+const RequestsView = lazyView(routes => routes.createInbox(inboxDeps), "Inbox");
+const TrafficView = lazyView(routes => routes.createTraffic(h, useState), "Traffic view");
+const WorkspaceView = lazyView(routes => routes.createWorkspace(h, Fragment, useState, useEffect), "Workspace");
 
 function mountAccount(target: HTMLDivElement | null): void {
   const menu = document.getElementById("mc-account") as HTMLTemplateElement | null;
   if (menu && target) target.replaceChildren(menu.content.cloneNode(true));
+  const disclosure = target?.querySelector("details");
+  disclosure?.addEventListener("toggle", () => {
+    loadRoutes().then(routes => routes.openAccount(disclosure), () => {
+      disclosure.append("Account unavailable.");
+    });
+  }, { once: true });
 }
 
 export function App({ client }: { client: Client }) {
@@ -2067,12 +1855,8 @@ export function App({ client }: { client: Client }) {
     main = node ? <NodeView key={node} client={client} node={node} conversations={all} now={serverNow} />
       : <p data-node-view role="status">Node unavailable to this sign-in.</p>;
   } else if (requestsRoute !== null) {
-    const witnessed = requestWitness && all.find((c) => exactConversationHash(c) === requestWitness);
-    const current = witnessed && store.executors.get(witnessed.node)?.sessions.some((r) =>
-      nodeRequestKey(client, witnessed, r, serverNow) === requestsRoute);
-    main = requestWitness && !current
-      ? <p role="status">This exact request is no longer pending or available.</p>
-      : <RequestsView client={client} conversations={all} selectedKey={requestsRoute} now={serverNow} />;
+    main = <RequestsView client={client} conversations={all} selectedKey={requestsRoute}
+      witness={requestWitness} now={serverNow} />;
   } else if (linked && !available) {
     main = <p role="status" data-exchange-unavailable>This exact exchange is unavailable for this session.</p>;
   } else if (selected) {
