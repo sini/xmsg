@@ -532,6 +532,19 @@ replaced session shows that it is unavailable.
 page back. Next checks the current read grant before resuming a pending
 page after reconnect.
 
+### Launch an approved template in Next
+
+Planned. Open a node in Next and select **Launch** to see the templates
+declared by its executor. Choose a template, enter a brief, and optionally
+pin a base revision. The review names the signed-in actor and the exact
+template, runtime, and base. Confirm only after checking those details.
+
+The destination decides whether the actor can launch the reviewed template.
+A refusal stays visible. An admitted receipt records that the launch was
+accepted. Readiness is reported separately by the executor. If the connection
+drops while a launch is settling, Next checks the original receipt without
+starting another launch. **Check status** uses that same receipt lookup.
+
 ### Requests in the preview
 
 Planned. Open **Requests** from Next for pending executor approvals and typed
