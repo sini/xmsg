@@ -13,6 +13,22 @@ fn main() {
             .compile_protos(&schemas, &["proto"])
             .expect("generate staged collector services");
     }
+    #[cfg(feature = "mc-contracts")]
+    {
+        let schemas = [
+            "proto/xmsg/sessions/v1/control.proto",
+            "proto/xmsg/sessions/v1/decision_history.proto",
+        ];
+        for schema in schemas {
+            println!("cargo:rerun-if-changed={schema}");
+        }
+        println!("cargo:rerun-if-changed=proto/xmsg/sessions/v1/session.proto");
+        tonic_prost_build::configure()
+            .build_client(false)
+            .extern_path(".xmsg.sessions.v1", "crate::session_reads::wire")
+            .compile_protos(&schemas, &["proto"])
+            .expect("generate staged Controls and DecisionHistory server traits");
+    }
     #[cfg(feature = "mail-grpc")]
     {
         let schema = "proto/xmsg/messaging/v1/messaging.proto";
