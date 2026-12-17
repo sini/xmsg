@@ -139,12 +139,37 @@ class SourceNodeState:
         self.scope = "a" * 64
         self.snapshot_hits = 0
         self.events_hits = 0
+        self.multi = False
+        self.total = 28
 
 
 def start_source_node(pki: dict, state: SourceNodeState) -> tuple[socketserver.ThreadingTCPServer, int]:
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
+
+        def do_POST(self):
+            if not state.multi or self.path != "/fed/v2/observe/texts":
+                self.send_error(501)
+                return
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            items = []
+            for query in request["items"]:
+                mid = query["message_id"]
+                item = dict(message_id=mid, status="ok")
+                text = dict(created_at=int(time.time()), text=f"Build report {mid}", truncated=False)
+                if "seq" in query:
+                    item.update(seq=query["seq"], reply=dict(**text, seq=query["seq"],
+                                message_id=mid, replier_session_id="builder"))
+                else:
+                    item.update(body=text)
+                items.append(item)
+            body = json.dumps(dict(v=2, node="live-j5", items=items)).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
         def do_GET(self):
             now = int(time.time())
@@ -201,6 +226,29 @@ def start_source_node(pki: dict, state: SourceNodeState) -> tuple[socketserver.T
                 self.send_response(404)
                 self.end_headers()
                 return
+            if state.multi:
+                data = json.loads(body)
+                lead = "lead@live-j5"
+                if "endpoints" in data:
+                    original = data["endpoints"][0]
+                    data["endpoints"] = [dict(original, id=f"{name}@live-j5", label=name)
+                                         for name in ("lead", "builder", "audit")]
+                else:
+                    start = int(urllib.parse.parse_qs(parsed.query).get("after", ["0"])[0])
+                    end = state.total
+                    for seq in range(start + 1, end + 1):
+                        peer = "builder@live-j5" if seq % 3 else "audit@live-j5"
+                        event = dict(sequence=seq, source_at=now-100+seq, observed_at=now-100+seq,
+                                     persisted_at=now-100+seq, message_id=f"check-{seq}",
+                                     kind="message_recorded", available="not_recorded", outcome="delivered")
+                        event.update({"from": lead, "to": peer})
+                        if seq == 28:
+                            event.update({"from": "builder@live-j5", "to": lead}, kind="reply_recorded",
+                                         reply_id=1, message_id="check-1", thread_id="check-1",
+                                         available="retained_at_capture", outcome="pushed")
+                        data["events"].append(event)
+                    data["next"] = end
+                body = json.dumps(data).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -566,8 +614,47 @@ def reviewer_handoff(browser, proxy_origin: str) -> None:
     print("RV-5 reviewer redeem handoff and Strict session PASS")
 
 
+def signed_next(browser, origin, source):
+    context = browser.new_context(ignore_https_errors=True, viewport={"width": 1180, "height": 820})
+    try:
+        page = context.new_page()
+        page.set_default_timeout(12000)
+        page.goto(origin + "/")
+        page.locator("a[href='/login']").click()
+        page.wait_for_selector("[data-connection-badge='Live']")
+        page.goto(origin + "/next/#/c/live-j5/lead%40live-j5/1")
+        stream = page.locator("[data-stream]")
+        stream.locator(".mc-jump").wait_for()
+        assert page.locator("[data-session-details-toggle]").get_attribute("aria-expanded") == "false"
+        stream.locator(".mc-jump").click()
+        original = stream.locator('[data-item="msg:check-1:"]')
+        original.locator("[data-text]").wait_for()
+        assert original.evaluate("el => el === document.activeElement")
+        page.locator("[data-session-details-toggle]").click()
+        peers = page.locator("[data-exchange]")
+        assert set(peers.locator("option").all_text_contents()) == {"All participants", "builder", "audit"}
+        peers.select_option("audit@live-j5")
+        assert stream.locator('[data-item="msg:check-1:"]').count() == 0
+        assert stream.locator('[data-item="msg:check-3:"]').count() == 1
+        peers.select_option("")
+        stream.locator(".mc-jump").click()
+        page.wait_for_timeout(300)
+        anchor = original.bounding_box()["y"]
+        source.total += 1
+        jump = page.get_by_role("button", name="Jump to live · 1 new")
+        jump.wait_for(timeout=20000)
+        assert abs(original.bounding_box()["y"] - anchor) <= 2
+        jump.click()
+        stream.locator('[data-item="msg:check-29:"] [data-text]').wait_for()
+        assert stream.evaluate("el => el.scrollHeight-el.clientHeight-el.scrollTop < 5")
+        print("PASS signed-in Next: three participants, reply to original, isolate and restore, anchored arrival, live jump")
+    finally:
+        context.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--next-multi", action="store_true")
     ap.add_argument("--xmsg-bin", required=True)
     ap.add_argument("--assets-dir", required=True)
     ap.add_argument("--chromium", default="")
@@ -589,6 +676,7 @@ def main() -> int:
         work = Path(tmp)
         pki = openssl_gen_pki(work)
         src_state = SourceNodeState()
+        src_state.multi = args.next_multi
         src_srv, src_port = start_source_node(pki, src_state)
 
         idp_port = free_port()
@@ -626,6 +714,7 @@ def main() -> int:
                 "labels": True,
             }],
             "mission_control": {
+                "preview_next": args.next_multi,
                 "public_origin": proxy_origin,
                 "issuer": idp_origin,
                 "accepted_iss": [idp_origin],
@@ -704,6 +793,9 @@ def main() -> int:
                     return 0
                 browser = p.chromium.launch(**launch_kw)
                 try:
+                    if args.next_multi:
+                        signed_next(browser, proxy_origin, src_state)
+                        return 0
                     session_handoff(browser, proxy_origin, collector_log)
                     reviewer_handoff(browser, proxy_origin)
                     # 1. WR-1 + identical CSS hash on unauthenticated GET /
