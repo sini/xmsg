@@ -695,6 +695,18 @@ cancel or decline option appears when the agent offers one.
 receipts report. If an answer's outcome is unknown, **Check status** looks up the
 original command receipt.
 
+**Planned held Send declines.** The staged Controls command lets the original
+Send authority decline an exact, still-held receipt. A verified current owner
+can decline within their resource scope. Everyone else needs an explicit
+`decline_held` grant covering that scope. An allowed decline marks the original
+Send receipt as declined without submitting it. Lookup the same operation key
+after a lost response. These checks apply equally to each authenticated client.
+
+**Staged decision history.** The read-only DecisionHistory service pages
+authorized terminal facts from their owning source. Pages cover a bounded
+window of up to 30 days. Source gaps and cursor resets are explicit. Exhausting
+one source's page does not establish a complete fleet history. Review details
+and message bodies do not appear in this read.
 
 <Status id="mission-control.next-requests" />
 

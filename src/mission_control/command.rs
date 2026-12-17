@@ -21,6 +21,8 @@ use super::executor_wire::{
 use super::send::{self as plane_a, SendOutcome};
 #[cfg(feature = "mc-contracts")]
 mod destination;
+#[cfg(feature = "mc-contracts")]
+pub(super) mod held_decline;
 use super::Issuer;
 
 pub(super) struct UnattestedSubmitter;
@@ -6948,6 +6950,252 @@ pub(super) mod tests {
             }
         }
         assert_eq!(fixture.permits.load(Ordering::SeqCst), 3);
+    }
+
+    #[cfg(feature = "mc-contracts")]
+    #[tokio::test]
+    async fn typed_held_decline_is_exact_carrier_independent_and_history_is_scoped() {
+        use crate::session_reads::wire::{
+            command::Action, command_result::Result as Output, DecisionPageRequest,
+            DecisionPageStatus, DeclineHeldIntent, Effect, OperationKey,
+        };
+        use prost::Message;
+
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, fixture, double) =
+            super::super::tests::command_double_transport_fixture(&oidc, &dir).await;
+        let (owner, native, delegated) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        issuer.authority.allow_synthetic_for_test(&delegated.handle);
+        issuer
+            .authority
+            .edit_fixture_record(&delegated.record.record_id, |record| {
+                if let Grants::Delegated { grant } = &mut record.grants {
+                    grant.rate = 5;
+                    grant.confirm_verbs = vec!["send".into()];
+                    grant.targets = vec![super::super::authority::Target {
+                        node: "fixture.node".into(),
+                        endpoint: "claude-1@fixture.node".into(),
+                    }];
+                }
+            });
+        fixture.bind(target());
+        let at = now_ms();
+        fixture.freeze_clock(at);
+        let send = request(51, at, "never submit this held fixture");
+        let id = send.request_id().to_owned();
+        let prepared = prepare(&issuer, &delegated.record, "http", send).unwrap();
+        assert_eq!(
+            commit(&issuer, &delegated.record, "http", &prepared)
+                .unwrap()
+                .body["outcome"],
+            "held"
+        );
+        let held = {
+            let state = issuer.authority.locked().unwrap();
+            store::reservation(&state.conn, &delegated.record.principal, &id)
+                .unwrap()
+                .unwrap()
+        };
+        let key = OperationKey {
+            operation_id: "decline-1".into(),
+        };
+        let command = crate::session_reads::wire::Command {
+            key: Some(key.clone()),
+            action: Some(Action::DeclineHeldIntent(DeclineHeldIntent {
+                authority_id: issuer.config.public_origin.clone(),
+                hold_id: held.receipt_id.as_bytes().to_vec(),
+                hold_revision: held_decline::revision(&held).unwrap().to_vec(),
+            })),
+        };
+        assert!(issuer
+            .prepare_held_decline(&delegated.record.record_id, command.clone())
+            .is_err());
+        let mut stale = command.clone();
+        let Some(Action::DeclineHeldIntent(ref mut hold)) = stale.action else {
+            unreachable!()
+        };
+        hold.hold_revision[0] ^= 1;
+        assert!(matches!(
+            issuer.prepare_held_decline(&owner.record.record_id, stale).unwrap().result,
+            Some(Output::Failure(code)) if code == i32::from(crate::session_reads::wire::CommandFailure::Stale)
+        ));
+        let prepared = issuer
+            .prepare_held_decline(&owner.record.record_id, command.clone())
+            .unwrap();
+        assert!(prepared.review_detail.is_none());
+        let Some(Output::Prepared(approval)) = prepared.result else {
+            panic!("{prepared:?}")
+        };
+        assert_eq!(approval.command.as_ref(), Some(&command));
+
+        // The verified Native record has the same effective owner and scope as the preparer.
+        let collector =
+            crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+        let read_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let read_address = read_listener.local_addr().unwrap();
+        let read_store = Arc::new(
+            crate::observe_collector_store::Store::open(
+                dir.path(),
+                vec![crate::observe_collector_store::NodePolicy {
+                    node: "fixture.node".into(),
+                    labels: true,
+                    supported: true,
+                    relay: None,
+                }],
+                Arc::new(crate::storage::now_epoch_secs),
+            )
+            .unwrap(),
+        );
+        let reading = tokio::spawn(super::super::grpc_read::serve(
+            read_listener,
+            issuer.clone(),
+            collector.command_read_hub().clone(),
+            read_store,
+        ));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pythonpath: Vec<_> = std::env::var_os("PYTHONPATH")
+            .map(|value| std::env::split_paths(&value).collect())
+            .unwrap_or_default();
+        pythonpath.push(root.join("proto/client"));
+        let mut generated = tokio::process::Command::new(
+            std::env::var_os("XMSG_READ_PYTHON").expect("run with the pinned Python bindings"),
+        );
+        generated
+            .arg(root.join("tests/support/held_decisions_client.py"))
+            .arg(&collector.url)
+            .env("PYTHONPATH", std::env::join_paths(pythonpath).unwrap())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = generated.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        tokio::io::AsyncWriteExt::write_all(
+            &mut stdin,
+            json!({
+                "command": hex::encode(command.encode_to_vec()),
+                "handle": native.handle,
+                "read_address": read_address.to_string(),
+                "source": issuer.config.public_origin,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        drop(stdin);
+        let python =
+            tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+        reading.abort();
+        let _ = reading.await;
+        assert!(
+            python.status.success(),
+            "{}",
+            String::from_utf8_lossy(&python.stderr)
+        );
+        let bytes = hex::decode(String::from_utf8_lossy(&python.stdout).trim()).unwrap();
+        let committed =
+            crate::session_reads::wire::CommandResult::decode(bytes.as_slice()).unwrap();
+        assert!(matches!(&committed.result, Some(Output::Receipt(receipt))
+            if receipt.effect == i32::from(Effect::Confirmed) && receipt.command.as_ref() == Some(&command)));
+        assert!(committed.review_detail.is_none());
+        assert_eq!(
+            issuer
+                .lookup_held_decline(&owner.record.record_id, key.clone())
+                .unwrap(),
+            committed
+        );
+        assert_eq!(
+            issuer
+                .commit_held_decline(&owner.record.record_id, approval)
+                .unwrap(),
+            committed
+        );
+        assert_eq!(
+            lookup(&issuer, &delegated.record, "http", &id)
+                .unwrap()
+                .body["code"],
+            "declined"
+        );
+        assert_eq!(double.submitted.available_permits(), 0);
+
+        let page_request = DecisionPageRequest {
+            source_id: issuer.config.public_origin.clone(),
+            filter: None,
+            page_size: 8,
+            cursor: Vec::new(),
+            from_unix_ms: Some(at - 1_000),
+            until_unix_ms: Some(at + 1_000),
+        };
+        let page = issuer
+            .held_decision_history(&native.record.record_id, page_request.clone())
+            .unwrap();
+        assert_eq!(page.status, i32::from(DecisionPageStatus::Complete));
+        assert_eq!(page.facts.len(), 1);
+        assert_eq!(page.facts[0].settled_unix_ms, at);
+        assert!(page.facts[0].display_actor.is_none());
+        let denied = issuer
+            .held_decision_history(&delegated.record.record_id, page_request)
+            .unwrap();
+        assert_eq!(denied.status, i32::from(DecisionPageStatus::Denied));
+        assert!(denied.source_id.is_empty() && denied.facts.is_empty());
+        let before_revoke = request(52, at, "ownership change fixture");
+        let second_id = before_revoke.request_id().to_owned();
+        let pending = prepare(&issuer, &delegated.record, "http", before_revoke).unwrap();
+        assert_eq!(
+            commit(&issuer, &delegated.record, "http", &pending)
+                .unwrap()
+                .body["outcome"],
+            "held"
+        );
+        let second = {
+            let state = issuer.authority.locked().unwrap();
+            store::reservation(&state.conn, &delegated.record.principal, &second_id)
+                .unwrap()
+                .unwrap()
+        };
+        let before_revoke = crate::session_reads::wire::Command {
+            key: Some(OperationKey {
+                operation_id: "decline-2".into(),
+            }),
+            action: Some(Action::DeclineHeldIntent(DeclineHeldIntent {
+                authority_id: issuer.config.public_origin.clone(),
+                hold_id: second.receipt_id.as_bytes().to_vec(),
+                hold_revision: held_decline::revision(&second).unwrap().to_vec(),
+            })),
+        };
+        let prepared = issuer
+            .prepare_held_decline(&native.record.record_id, before_revoke)
+            .unwrap();
+        let Some(Output::Prepared(pending_decline)) = prepared.result else {
+            panic!("{prepared:?}")
+        };
+        issuer.authority.revoke(&owner.record.record_id).unwrap();
+        assert!(issuer
+            .commit_held_decline(&native.record.record_id, pending_decline)
+            .is_err());
+        assert!(issuer
+            .lookup_held_decline(&native.record.record_id, key)
+            .is_err());
+        let state = issuer.authority.locked().unwrap();
+        let unchanged = store::reservation(&state.conn, &delegated.record.principal, &second_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.state, Phase::Held);
+        let facts: i64 = state
+            .conn
+            .query_row(
+                "SELECT count(*) FROM audit WHERE action = 'held_intent_declined'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(facts, 1);
     }
 
     #[tokio::test]

@@ -926,6 +926,13 @@ impl State {
         self.masked_nodes == *masks
     }
 
+    #[cfg(feature = "mc-contracts")]
+    pub(super) fn decision_history_masks(&self) -> Vec<&str> {
+        let mut masks: Vec<_> = self.masked_nodes.iter().map(String::as_str).collect();
+        masks.sort_unstable();
+        masks
+    }
+
     pub(super) fn node_masked(&self, node: &str) -> bool {
         self.masked_nodes.contains(node)
     }
@@ -975,6 +982,60 @@ impl State {
             return Err(AuthorityError::Denied);
         }
         Ok((record.clone(), at))
+    }
+
+    #[cfg(any(test, feature = "mc-contracts"))]
+    pub(super) fn command_decline_record(
+        &self,
+        record_id: &str,
+        target: &Target,
+    ) -> Result<Record> {
+        let (record, at) = self.command_record_with_time(record_id)?;
+        if self.node_masked(&target.node) {
+            return Err(AuthorityError::Denied);
+        }
+        let scope = Scope::Session {
+            node: target.node.clone(),
+            endpoint: target.endpoint.clone(),
+        };
+        let explicit = |permissions: &[Permission], allowed: &[Scope]| {
+            permissions.contains(&Permission::DeclineHeld)
+                && allowed.iter().any(|entry| {
+                    !matches!(entry, Scope::Fleet)
+                        && scope_contained(&scope, std::slice::from_ref(entry))
+                })
+        };
+        let owner_class =
+            matches!(record.class, Class::Browser | Class::Native) && record.on_behalf_of.is_none();
+        let permitted = match &record.grants {
+            Grants::Owner => owner_class,
+            Grants::Granted {
+                preset,
+                permissions,
+                scope: allowed,
+                ..
+            } => {
+                (owner_class
+                    && *preset == Some(GrantPreset::Owner)
+                    && scope_contained(&scope, allowed))
+                    || explicit(permissions, allowed)
+            }
+            Grants::Machine {
+                permissions,
+                scope: allowed,
+                ..
+            } => explicit(permissions, allowed),
+            Grants::Delegated { grant } => {
+                grant.expires_at > at
+                    && grant.verbs.iter().any(|verb| verb == "decline_held")
+                    && grant.targets.contains(target)
+            }
+            Grants::Community => false,
+        };
+        if !permitted {
+            return Err(AuthorityError::Denied);
+        }
+        Ok(record)
     }
 
     pub(super) fn audit_community_read(
@@ -1203,6 +1264,7 @@ impl Authority {
                 "after_cursor",
                 "message_id",
                 "send_display",
+                "decision_fact",
             ] {
                 let present: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit') WHERE name = ?)",
@@ -1213,6 +1275,11 @@ impl Authority {
                     tx.execute(&format!("ALTER TABLE audit ADD COLUMN {field} TEXT"), [])?;
                 }
             }
+            tx.execute(
+                "CREATE INDEX IF NOT EXISTS audit_held_decisions_at
+                 ON audit(at, sequence) WHERE action = 'held_intent_declined'",
+                [],
+            )?;
             tx.execute(
                 "CREATE INDEX IF NOT EXISTS audit_events_at ON audit(at) WHERE verb = 'events'",
                 [],
