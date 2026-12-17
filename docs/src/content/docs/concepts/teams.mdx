@@ -29,6 +29,19 @@ A parent's [local teams tools](/reference/executor-contracts/#planned-local-team
 automatically. `spawn` and `stop` still need approval unless the operator
 pre-approves the xmsg MCP server.
 
+## Planned cross-host handback
+
+The lead will reserve a durable brief before dispatching across hosts. The
+destination will bind the brief to the admitted execution and its exact
+generation. A marked completion will push back to the lead, and receipt
+lookup will recover that same completion after a lost delivery. An ordinary
+reply will remain a message.
+
+The destination needs an explicit [peer gRPC endpoint](/concepts/federation/#entry-fields)
+and must advertise replyable launch, durable handback, and exact Stop. Without
+all three the lead will refuse cross-host Teams before launching. Stop will
+require its own current permission and the original execution generation.
+
 ## Launch and stop from Mission Control
 
 <Status id="mission-control.executor-commands" />

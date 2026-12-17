@@ -445,11 +445,7 @@ async fn test_oracle_1_attested_cross_host_send() {
     assert!(inboxes[0].contains("Hello federated world from A"));
 }
 
-// =============================================================================
-// Oracle 2: Reply pushed back to sender stand-in and visible in GET /v1/messages/{id}
-// =============================================================================
-#[tokio::test]
-async fn test_oracle_2_reply_pushed_back_and_recorded() {
+async fn create_direct_test_pair(a_allows: &[&str], b_allows: &[&str]) -> (TestNode, TestNode) {
     let (cert_b, key_b, pin_b) = generate_self_signed_ed25519("host-b").unwrap();
     let (cert_a, key_a, pin_a) = generate_self_signed_ed25519("host-a").unwrap();
 
@@ -472,7 +468,7 @@ async fn test_oracle_2_reply_pushed_back_and_recorded() {
             pin: Some(pin_b.clone()),
             ca: None,
             identities: None,
-            allow: vec!["send".to_string(), "reply".to_string()],
+            allow: a_allows.iter().map(|verb| (*verb).to_owned()).collect(),
             from: None,
             leaf: false,
             principals: Vec::new(),
@@ -497,7 +493,7 @@ async fn test_oracle_2_reply_pushed_back_and_recorded() {
             pin: Some(pin_a),
             ca: None,
             identities: None,
-            allow: vec!["send".to_string(), "reply".to_string()],
+            allow: b_allows.iter().map(|verb| (*verb).to_owned()).collect(),
             from: None,
             leaf: false,
             principals: Vec::new(),
@@ -508,6 +504,15 @@ async fn test_oracle_2_reply_pushed_back_and_recorded() {
         Some((cert_b, key_b, pin_b)),
     )
     .await;
+    (node_a, node_b)
+}
+
+// =============================================================================
+// Oracle 2: Reply pushed back to sender stand-in and visible in GET /v1/messages/{id}
+// =============================================================================
+#[tokio::test]
+async fn test_oracle_2_reply_pushed_back_and_recorded() {
+    let (node_a, node_b) = create_direct_test_pair(&["send", "reply"], &["send", "reply"]).await;
 
     // Send from A to B
     let stream_a = UnixStream::connect(&node_a.agent_sock_path).await.unwrap();

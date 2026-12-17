@@ -581,6 +581,7 @@ pub struct PeersMap {
     pub deny: DenyPolicy,
     pub peers_by_name: HashMap<String, PeerConfig>,
     name_by_pin: HashMap<String, String>,
+    grpc_addresses: HashMap<String, String>,
     ca_bundles_by_name: HashMap<String, Vec<rustls::pki_types::TrustAnchor<'static>>>,
     discovery_roots: HashMap<String, Vec<[u8; 32]>>,
     /// Entry key -> canonical node name, and back (B5's nickname translation).
@@ -753,6 +754,14 @@ impl PeersMap {
 
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    pub fn grpc_address(&self, name: &str) -> Option<&str> {
+        let key = self
+            .name_by_canonical
+            .get(name)
+            .map_or(name, String::as_str);
+        self.grpc_addresses.get(key).map(String::as_str)
     }
 
     pub fn insert(&mut self, mut peer: PeerConfig) -> Result<(), String> {
@@ -1679,6 +1688,7 @@ impl PeersMap {
             String,
         )> = Vec::new();
         let mut default_routes: Vec<String> = Vec::new();
+        let mut grpc_addresses = HashMap::new();
         let mut route: Option<Route> = None;
         let mut routed = std::collections::HashSet::new();
         let has_default_route = owned_entries.iter().any(|(_, obj)| {
@@ -1715,6 +1725,7 @@ impl PeersMap {
                 match k.as_str() {
                     "name"
                     | "address"
+                    | "grpc_address"
                     | "pin"
                     | "ca"
                     | "identities"
@@ -1746,6 +1757,22 @@ impl PeersMap {
                 None => "",
             }
             .to_string();
+
+            if let Some(value) = obj.get("grpc_address") {
+                let endpoint = value
+                    .as_str()
+                    .filter(|address| !address.contains('@'))
+                    .filter(|address| {
+                        address
+                            .parse::<axum::http::uri::Authority>()
+                            .is_ok_and(|authority| {
+                                !authority.host().is_empty()
+                                    && authority.port_u16().is_some_and(|port| port != 0)
+                            })
+                    })
+                    .ok_or_else(|| format!("peer '{name}': 'grpc_address' must be HOST:PORT"))?;
+                grpc_addresses.insert(name.clone(), endpoint.to_owned());
+            }
 
             let has_pin = obj.contains_key("pin");
             let has_ca = obj.contains_key("ca");
@@ -2104,6 +2131,7 @@ impl PeersMap {
             }
         }
         map.default_route_peer = default_routes.into_iter().next();
+        map.grpc_addresses = grpc_addresses;
         map.route = route;
         map.routed = routed;
         map.reverse_observe = reverse_observe;

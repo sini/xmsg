@@ -22,5 +22,12 @@ fn main() {
         tonic_prost_build::configure()
             .compile_protos(&[schema, link], &["proto"])
             .expect("generate the staged messaging service with protoc");
+        let teams = "proto/xmsg/teams/v1/teams.proto";
+        println!("cargo:rerun-if-changed={teams}");
+        tonic_prost_build::configure()
+            .extern_path(".xmsg.sessions.v1", "crate::session_reads::wire")
+            .extern_path(".xmsg.teams.v1", "crate::teams::v1")
+            .compile_protos(&[teams], &["proto"])
+            .expect("generate the staged Teams service");
     }
 }
