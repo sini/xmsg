@@ -60,6 +60,7 @@ async fn direct_teams_handback_keeps_the_original_brief_and_generation() {
     let commits = stop_commits.clone();
     let actor = format!("agent:{LEAD}@{lead_node}");
     let lifecycle_task = tokio::spawn(async move {
+        let mut admitted_dispatch = None;
         while let Ok((mut connection, _)) = lifecycle.accept().await {
             let mut line = String::new();
             BufReader::new(&mut connection)
@@ -72,11 +73,18 @@ async fn direct_teams_handback_keeps_the_original_brief_and_generation() {
             } else if request["request"]["verb"] == "dispatch" {
                 assert_eq!(request["remote"]["principal"], actor);
                 dispatches.fetch_add(1, Ordering::SeqCst);
-                json!({
+                let receipt = json!({
                     "dispatch":{"session_id":"worker-execution"},
                     "initial_message_id":request["request"]["args"]["requested"]["initial_message"],
                     "receipt":{"authorization":{"state":"allowed"},"admission":{"generation":4}},
-                })
+                });
+                admitted_dispatch = Some((request["request"]["request_id"].clone(), receipt));
+                continue;
+            } else if request["request"]["verb"] == "lookup" {
+                assert_eq!(request["remote"]["principal"], actor);
+                let (original, receipt) = admitted_dispatch.as_ref().unwrap();
+                assert_eq!(request["request"]["args"]["request_id"], *original);
+                receipt.clone()
             } else if let Some(command) = request["session_control"].get("prepare") {
                 assert_eq!(request["remote"]["principal"], actor);
                 json!({"prepared":{"command":command,"intent":[1,2,3],"expires_unix_ms":u64::MAX}})
@@ -119,8 +127,12 @@ async fn direct_teams_handback_keeps_the_original_brief_and_generation() {
             effect_retention_secs: 60,
         },
     );
+    let first = agent(&a, spawn.clone()).await;
+    assert_eq!(first["status"], "effect_unknown", "{first}");
+    assert_eq!(launches.load(Ordering::SeqCst), 1);
     let admitted = agent(&a, spawn.clone()).await;
     assert_eq!(admitted["status"], "ok", "{admitted}");
+    assert_eq!(admitted["initial_message_id"], first["initial_message_id"]);
     assert_eq!(admitted["execution"]["generation"], 4);
     let brief = admitted["initial_message_id"].as_str().unwrap();
     let duplicate = agent(&a, spawn).await;

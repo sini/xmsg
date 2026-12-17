@@ -843,8 +843,8 @@ impl Teams for DirectTeams {
         &self,
         request: Request<v1::LaunchLookup>,
     ) -> Result<Response<v1::LaunchResult>, Status> {
-        let (origin, peer, _) = self.peer(&request)?;
-        let req = request.into_inner();
+        let (origin, peer, attested) = self.peer(&request)?;
+        let req = request.get_ref();
         if let Err(failure) = req.validate() {
             return Ok(Response::new(launch_failure(failure)));
         }
@@ -866,15 +866,41 @@ impl Teams for DirectTeams {
                 .db
                 .lock()
                 .map_err(|_| Status::unavailable("brief store unavailable"))?;
-            team_brief::remote_launch_team(&db, &req, &origin, &self.0.node_name, now_epoch_secs())
+            team_brief::remote_launch_team(&db, req, &origin, &self.0.node_name, now_epoch_secs())
                 .map_err(|_| Status::unavailable("brief store unavailable"))?
         };
-        if !permits_lead(&peer, lead) || !team.is_some_and(|team| permits_launch(&peer, &team)) {
+        let Some(team) =
+            team.filter(|team| permits_launch(&peer, team) && permits_lead(&peer, lead))
+        else {
             return Ok(Response::new(launch_failure(LaunchFailure::NotFound)));
-        }
-        let result = session_launches::lookup_launch(&self.0.db, &format!("agent:{address}"), key);
+        };
+        let state = self.0.clone();
+        let saved = (brief.clone(), lead.clone(), key.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            let (brief, lead, key) = saved;
+            session_launches::recover_teams_launch(
+                &state.db,
+                &format!("agent:{address}"),
+                &key,
+                TeamsBinding {
+                    peer: &origin,
+                    brief: &brief.message_id,
+                    recheck: &|| {
+                        state
+                            .current_peers()
+                            .get_authenticated_peer_config(&attested)
+                            .is_ok_and(|peer| {
+                                permits_launch(&peer, &team) && permits_lead(&peer, &lead)
+                            })
+                    },
+                },
+            )
+        })
+        .await
+        .map_err(|_| Status::unavailable("executor receipt unavailable"))?;
+        let (_, peer, _) = self.peer(&request)?;
         if let Some(wire::launch_result::Result::Receipt(receipt)) = &result.result {
-            if !permits_launch(&peer, &receipt.template_id) {
+            if !permits_launch(&peer, &receipt.template_id) || !permits_lead(&peer, lead) {
                 return Ok(Response::new(launch_failure(LaunchFailure::NotFound)));
             }
         }

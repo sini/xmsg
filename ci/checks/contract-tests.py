@@ -10,6 +10,7 @@ from pathlib import Path
 TARGETS = [
     "src/lib.rs",
     "tests/enroll_hub.rs",
+    "tests/fed_p1.rs",
     "tests/gate_dtxj_command_production.rs",
     "tests/gate_xf5_fed_send_retry_trace.rs",
 ]

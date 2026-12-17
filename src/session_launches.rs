@@ -259,6 +259,105 @@ pub(super) struct TeamsBinding<'a> {
     pub recheck: &'a dyn Fn() -> bool,
 }
 
+fn launch_reply(reply: &Value, brief: Option<&str>) -> (LaunchState, Option<String>, Option<u64>) {
+    let result = &reply["result"];
+    let receipt = &result["receipt"];
+    if receipt["authorization"]["state"] == "denied" {
+        return (LaunchState::Refused, None, None);
+    }
+    if brief.is_some_and(|brief| result["initial_message_id"].as_str() != Some(brief)) {
+        return (LaunchState::Unknown, None, None);
+    }
+    match (
+        result["dispatch"]["session_id"]
+            .as_str()
+            .filter(|sid| !sid.is_empty()),
+        receipt["admission"]["generation"]
+            .as_u64()
+            .filter(|generation| *generation > 0 && i64::try_from(*generation).is_ok()),
+    ) {
+        (Some(session), Some(generation)) => (
+            LaunchState::Admitted,
+            Some(session.to_owned()),
+            Some(generation),
+        ),
+        _ => (LaunchState::Unknown, None, None),
+    }
+}
+
+#[cfg(feature = "mail-grpc")]
+pub(super) fn recover_teams_launch(
+    db: &Arc<Mutex<Connection>>,
+    actor: &str,
+    key: &OperationKey,
+    binding: TeamsBinding<'_>,
+) -> LaunchResult {
+    let known = lookup_launch(db, actor, key);
+    let Some(LaunchOutput::Receipt(previous)) = &known.result else {
+        return known;
+    };
+    if !matches!(
+        previous.state(),
+        LaunchState::Pending | LaunchState::Unknown
+    ) {
+        return known;
+    }
+    let Some(socket) = crate::executor_forward::session_control_socket(db) else {
+        return known;
+    };
+    let dispatch = crate::team_brief::remote_request(binding.peer, &key.operation_id);
+    let request = json!({
+        "request":{
+            "version":1,
+            "request_id":format!("lookup:{dispatch}"),
+            "verb":"lookup",
+            "target":null,
+            "args":{"request_id":dispatch},
+        },
+        "remote":{
+            "principal":actor,
+            "peer":binding.peer,
+            "requested_at":chrono::Utc::now().timestamp_millis(),
+        },
+    });
+    let Ok(reply) =
+        executor_exchange_checked(&socket, request, TEAMS_EXECUTOR_TIMEOUT, binding.recheck)
+    else {
+        return known;
+    };
+    if reply["status"] != "ok" || !(binding.recheck)() {
+        return known;
+    }
+    let (state, session, generation) = launch_reply(&reply, Some(binding.brief));
+    if !matches!(state, LaunchState::Admitted | LaunchState::Refused) {
+        return known;
+    }
+    {
+        let Ok(db) = db.lock() else {
+            return known;
+        };
+        if db
+            .execute(
+                "UPDATE session_launches SET state=?1, session_id=?2, generation=?3
+             WHERE actor=?4 AND operation_id=?5 AND state IN (?6,?7)",
+                params![
+                    i32::from(state),
+                    session,
+                    generation.map(|value| value as i64),
+                    actor,
+                    key.operation_id,
+                    i32::from(LaunchState::Pending),
+                    i32::from(LaunchState::Unknown)
+                ],
+            )
+            .is_err()
+        {
+            return known;
+        }
+    }
+    lookup_launch(db, actor, key)
+}
+
 pub(super) fn create_with_binding(
     db: &Arc<Mutex<Connection>>,
     local_node: &str,
@@ -388,27 +487,7 @@ pub(super) fn create_with_binding(
             teams.as_ref().is_none_or(|teams| (teams.recheck)())
         }) {
             Ok(reply) if reply["status"] == "ok" => {
-                let result = &reply["result"];
-                let receipt = &result["receipt"];
-                if receipt["authorization"]["state"] == "denied" {
-                    (LaunchState::Refused, None, None)
-                } else if teams
-                    .as_ref()
-                    .is_some_and(|teams| result["initial_message_id"].as_str() != Some(teams.brief))
-                {
-                    (LaunchState::Unknown, None, None)
-                } else if let (Some(sid), Some(gen)) = (
-                    result["dispatch"]["session_id"]
-                        .as_str()
-                        .filter(|s| !s.is_empty()),
-                    receipt["admission"]["generation"]
-                        .as_u64()
-                        .filter(|g| *g > 0 && i64::try_from(*g).is_ok()),
-                ) {
-                    (LaunchState::Admitted, Some(sid.to_string()), Some(gen))
-                } else {
-                    (LaunchState::Unknown, None, None)
-                }
+                launch_reply(&reply, teams.as_ref().map(|teams| teams.brief))
             }
             Ok(reply) if reply["status"] == "error" => (LaunchState::Refused, None, None),
             Err(ExchangeError::Withdrawn) => (LaunchState::Refused, None, None),
@@ -419,13 +498,15 @@ pub(super) fn create_with_binding(
         let _ = conn.execute(
             "UPDATE session_launches
              SET state = ?1, session_id = ?2, generation = ?3
-             WHERE actor = ?4 AND operation_id = ?5",
+             WHERE actor = ?4 AND operation_id = ?5 AND state IN (?6,?7)",
             params![
                 i32::from(next_state),
                 session_id.as_deref(),
                 generation.map(|g| g as i64),
                 actor,
                 key.operation_id,
+                i32::from(LaunchState::Pending),
+                i32::from(LaunchState::Unknown),
             ],
         );
     }
