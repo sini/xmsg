@@ -494,6 +494,21 @@ The current relayed path cannot carry this owner proof. Both peers must opt
 in to the direct path. See [direct owner-attested send](/reference/http-and-sockets/#planned-direct-owner-attested-send)
 for the receiving configuration.
 
+### Incoming messages and native transcripts
+
+When the session view includes both sources, an incoming message may appear
+once as an xmsg message and again as a user row in the harness transcript.
+Mission Control keeps the source labels. Equal text, adjacent timestamps,
+and ID-like text in a message do not establish a shared transport identity.
+
+The Codex app-server push path now supplies a client message ID for later
+correlation. Codex can retain it on a typed user-message completion event.
+The archived message row that Mission Control displays has its own ID, so
+those copies remain separate until the runtime can tie them to the same
+transport message. Codex hook context and Claude peer inbox delivery also
+lack that link in the displayed transcript. Some Claude versions mark peer
+input as internal context, which the archive view already omits.
+
 ### Traffic graph in the preview
 
 Planned. Open **Graph** in Next to see directed traffic between visible nodes.

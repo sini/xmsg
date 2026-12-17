@@ -4339,6 +4339,7 @@ def exercise_both_transport_identity(run, verified):
     sending = "Synthetic outbound projected once as a send and once as a reply."
     receiving = "Synthetic inbound projected as a send, a reply and a harness row."
     repeated = "Synthetic text deliberately sent twice."
+    lookalike = "User text only: clientUserMessageId=pushed-in"
     pairs = [
         ("pushed-out", "parent-out", LEAD, BUILD, sending),
         ("pushed-in", "parent-in", BUILD, LEAD, receiving),
@@ -4364,14 +4365,16 @@ def exercise_both_transport_identity(run, verified):
     plain = [entry for entry in entries if entry["event"]["kind"] == "message_recorded"]
     replies = [entry for entry in entries if entry["event"]["kind"] == "reply_recorded"]
     run.fx.history_pages = {None: (plain, "reply-projections"), "reply-projections": (replies, None)}
+    harness_text = (receiving, repeated, lookalike)
     run.fx.transcript_events = [
-        {"kind": "message", "role": "user", "content": {
-            "text": "[xmsg] Synthetic injection: " + receiving, "truncated": False}},
+        {"kind": "message", "role": "user", "content": {"text": text, "truncated": False}}
+        for text in harness_text
     ]
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
         stream = page.locator("[data-stream]")
         messages = stream.locator("[data-lane='xmsg']")
+        harness = stream.locator("[data-lane='harness']")
         expect(messages.get_by_text(sending, exact=True)).to_have_count(1)
         expect(messages.get_by_text(receiving, exact=True)).to_have_count(1)
         stream.get_by_role("button", name=re.compile(r"^Load (earlier|more)$")).click(timeout=5000)
@@ -4382,7 +4385,8 @@ def exercise_both_transport_identity(run, verified):
             expect(messages.get_by_text(receiving, exact=True)).to_have_count(history_count)
             expect(messages.get_by_text(repeated, exact=True)).to_have_count(2)
             expect(messages.get_by_text(distinct_reply, exact=True)).to_have_count(1)
-            expect(stream.locator("[data-lane='harness']").get_by_text("[xmsg] Synthetic injection: " + receiving)).to_have_count(1)
+            for text in harness_text:
+                expect(harness.get_by_text(text, exact=True)).to_have_count(1)
             if len(frames_of(run.fx,"hello")) == 1:
                 run.fx.conns[-1].shutdown(2)
                 with run.fx.cond:
@@ -4397,7 +4401,8 @@ def exercise_both_transport_identity(run, verified):
             expect(messages.get_by_text(receiving, exact=True)).to_have_count(2)
         click_session_option(page, page.get_by_role("button", name="Transcript", exact=True))
         expect(messages).to_have_count(0)
-        expect(stream.locator("[data-lane='harness']").get_by_text("[xmsg] Synthetic injection: " + receiving)).to_have_count(1)
+        for text in harness_text:
+            expect(harness.get_by_text(text, exact=True)).to_have_count(1)
     finally:
         context.close()
         for message in ("pushed-out", "pushed-in", "real-send-one", "real-send-two"):
