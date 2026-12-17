@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package xmsg.sessions.v1;
+
+import "xmsg/sessions/v1/control.proto";
+import "xmsg/sessions/v1/session.proto";
+
+// Idempotent declared-template session launch at an authenticated destination.
+service Launches {
+  rpc Create(LaunchRequest) returns (LaunchResult);
+  rpc Lookup(OperationKey) returns (LaunchResult);
+}
+
+message LaunchRequest {
+  OperationKey key = 1;
+  string node = 2;
+  string template_id = 3;
+  optional string brief = 4;
+  optional string lead_address = 5;
+}
+
+enum LaunchState {
+  LAUNCH_STATE_UNSPECIFIED = 0;
+  LAUNCH_STATE_PENDING = 1;
+  LAUNCH_STATE_ADMITTED = 2;
+  LAUNCH_STATE_UNKNOWN = 3;
+  LAUNCH_STATE_REFUSED = 4;
+}
+
+enum LaunchFailure {
+  LAUNCH_FAILURE_UNSPECIFIED = 0;
+  LAUNCH_FAILURE_NOT_FOUND = 1;
+  LAUNCH_FAILURE_CONFLICT = 2;
+  LAUNCH_FAILURE_DENIED = 3;
+  LAUNCH_FAILURE_UNSUPPORTED = 4;
+  LAUNCH_FAILURE_INVALID = 5;
+}
+
+message LaunchReceipt {
+  OperationKey key = 1;
+  string node = 2;
+  string template_id = 3;
+  LaunchState state = 4;
+  // Present without turn_id once an exact execution is known.
+  optional ExecutionRef execution = 5;
+}
+
+message LaunchResult {
+  oneof result {
+    LaunchReceipt receipt = 1;
+    LaunchFailure failure = 2;
+  }
+}

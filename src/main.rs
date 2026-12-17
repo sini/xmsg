@@ -3049,6 +3049,19 @@ async fn run_serve(
                 .map(|&idx| &endpoint_locks[idx])
         };
 
+    if let Some(lifecycle_socket) = args
+        .executor_lifecycle_socket
+        .as_ref()
+        .or(args.executor_forward_socket.as_ref())
+    {
+        xmsg::session_launches::init_for_db(
+            &state.db,
+            xmsg::session_launches::LaunchExecutorConfig {
+                lifecycle_socket: lifecycle_socket.clone(),
+            },
+        );
+    }
+
     let attribution = if let Some(lifecycle_socket) = args.executor_lifecycle_socket {
         let query_socket = args.executor_attribution_sock.unwrap_or_else(|| {
             agent_sock_path

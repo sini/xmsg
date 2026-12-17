@@ -34,22 +34,27 @@ struct Observation {
 
 type Observed = Result<Option<Result<Observation, ReadFailure>>, Unavailable>;
 
+#[derive(Clone, Copy)]
+struct LocalView<'a> {
+    node_name: &'a str,
+    db: &'a std::sync::Arc<std::sync::Mutex<Connection>>,
+    sessions_dirs: &'a [std::path::PathBuf],
+    agy_config: &'a crate::agy::AgyConfig,
+    agy_store: &'a crate::agy::AgyStore,
+}
+
 trait Provider: Sync {
-    fn read(&self, context: &crate::http::AppState, session_id: &str) -> Observed;
+    fn read(&self, context: LocalView<'_>, session_id: &str) -> Observed;
 
-    fn prepare(&self, _context: &crate::http::AppState, _command: &Command) -> CommandResult {
+    fn prepare(&self, _context: LocalView<'_>, _command: &Command) -> CommandResult {
         control_failure(CommandFailure::Unsupported)
     }
 
-    fn commit(&self, _context: &crate::http::AppState, _approval: &Approval) -> CommandResult {
+    fn commit(&self, _context: LocalView<'_>, _approval: &Approval) -> CommandResult {
         control_failure(CommandFailure::Unsupported)
     }
 
-    fn lookup_control(
-        &self,
-        _context: &crate::http::AppState,
-        _key: &OperationKey,
-    ) -> CommandResult {
+    fn lookup_control(&self, _context: LocalView<'_>, _key: &OperationKey) -> CommandResult {
         control_failure(CommandFailure::Unsupported)
     }
 }
@@ -57,12 +62,32 @@ trait Provider: Sync {
 const PROVIDERS: &[&dyn Provider] = &[&Codex, &DeclaredPoll, &Agy, &Claude];
 
 pub struct Sessions<'a> {
-    local: &'a crate::http::AppState,
+    local: LocalView<'a>,
 }
 
 impl<'a> Sessions<'a> {
     pub fn local(state: &'a crate::http::AppState) -> Self {
-        Self { local: state }
+        Self {
+            local: LocalView {
+                node_name: &state.node_name,
+                db: &state.db,
+                sessions_dirs: &state.sessions_dirs,
+                agy_config: &state.agy_config,
+                agy_store: &state.agy_store,
+            },
+        }
+    }
+
+    pub fn local_fed(fed: &'a crate::fed::FedState) -> Self {
+        Self {
+            local: LocalView {
+                node_name: &fed.node_name,
+                db: &fed.db,
+                sessions_dirs: &fed.sessions_dirs,
+                agy_config: &fed.agy_config,
+                agy_store: &fed.agy_store,
+            },
+        }
     }
 
     pub fn lookup(&self, session: &SessionRef) -> Result<ExecutionResult, Unavailable> {
@@ -240,7 +265,7 @@ fn incarnation_generation(pid: u32, start: &str, extra: &str) -> Option<u64> {
     Some(h | 1)
 }
 
-fn db(state: &crate::http::AppState) -> Result<MutexGuard<'_, Connection>, Unavailable> {
+fn db(state: LocalView<'_>) -> Result<MutexGuard<'_, Connection>, Unavailable> {
     state.db.try_lock().map_err(|_| Unavailable::Busy)
 }
 
@@ -254,10 +279,7 @@ struct CodexRecord {
     restart_pending: bool,
 }
 
-fn codex_record(
-    state: &crate::http::AppState,
-    id: &str,
-) -> Result<Option<CodexRecord>, Unavailable> {
+fn codex_record(state: LocalView<'_>, id: &str) -> Result<Option<CodexRecord>, Unavailable> {
     Ok(db(state)?
         .query_row(
             "SELECT generation, owner_pid, owner_starttime, active, revoked, restart_pending
@@ -280,7 +302,7 @@ fn codex_record(
 struct Codex;
 
 impl Provider for Codex {
-    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
         let Some(record) = codex_record(local, id)? else {
             return Ok(None);
         };
@@ -296,7 +318,7 @@ impl Provider for Codex {
 
         let state = if record.active
             && crate::codex::observe_admitted_root(
-                &local.db,
+                local.db,
                 id,
                 record.pid,
                 &record.start,
@@ -321,8 +343,8 @@ impl Provider for Codex {
 struct DeclaredPoll;
 
 impl Provider for DeclaredPoll {
-    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
-        let registry = crate::harnesses::for_state(local);
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
+        let registry = crate::harnesses::for_db(local.db);
         let (harness, registration, epoch) = {
             let db = db(local)?;
             let Some(harness): Option<String> = db
@@ -358,7 +380,7 @@ impl Provider for DeclaredPoll {
                     },
                 )
                 .optional()?;
-            let epoch = crate::activity::poll_snapshot_epoch(&local.db)
+            let epoch = crate::activity::poll_snapshot_epoch(local.db)
                 .ok()
                 .flatten();
             (harness, registration, epoch)
@@ -401,7 +423,7 @@ impl Provider for DeclaredPoll {
 struct Agy;
 
 impl Provider for Agy {
-    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
         let info = {
             let store = local.agy_store.read().unwrap();
             store
@@ -439,7 +461,7 @@ impl Provider for Agy {
 struct Claude;
 
 impl Provider for Claude {
-    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
         let entries: Vec<_> = crate::registry::read_session_entries(&local.sessions_dirs)
             .into_iter()
             .filter(|entry| entry.session_id == id)

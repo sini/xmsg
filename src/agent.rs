@@ -1924,6 +1924,198 @@ pub async fn handle_agent_frame(
         | AgentFrame::ExecutorLaunchLookup { .. } => Err(AppError::BadRequest(
             "registration and launch lookup are handled at stream level".to_string(),
         )),
+        AgentFrame::RemoteSessionLaunchCreate {
+            target_node,
+            operation_id,
+            template_id,
+            brief,
+            lead_address,
+            ..
+        } => {
+            use crate::session_reads::wire::{
+                launch_result::Result as LaunchOutput, LaunchFailure, LaunchRequest, LaunchResult,
+                LaunchState, OperationKey,
+            };
+            use prost::Message;
+            let fed = state
+                .fed_state
+                .as_ref()
+                .ok_or_else(|| AppError::Internal("federation not enabled".into()))?;
+            let req = LaunchRequest {
+                key: Some(OperationKey { operation_id }),
+                node: target_node.clone(),
+                template_id,
+                brief,
+                lead_address,
+            };
+            let raw = crate::fed::fed_sessions_call(
+                fed,
+                &target_node,
+                "/fed/v2/sessions/launches/create",
+                req.encode_to_vec(),
+            )
+            .await?;
+            let decoded = LaunchResult::decode(raw.as_slice())
+                .map_err(|e| AppError::Internal(format!("invalid LaunchResult: {e}")))?;
+            Ok(match decoded.result {
+                Some(LaunchOutput::Receipt(r)) => {
+                    let state_str = match LaunchState::try_from(r.state) {
+                        Ok(LaunchState::Admitted) => "admitted",
+                        Ok(LaunchState::Pending) => "pending",
+                        Ok(LaunchState::Refused) => "refused",
+                        _ => "unknown",
+                    };
+                    let mut out = serde_json::json!({
+                        "status": "ok",
+                        "receipt": {
+                            "operation_id": r.key.map(|k| k.operation_id).unwrap_or_default(),
+                            "node": r.node,
+                            "template_id": r.template_id,
+                            "state": state_str,
+                        }
+                    });
+                    if let Some(exec) = r.execution {
+                        if let Some(sess) = exec.session {
+                            out["execution"] = serde_json::json!({
+                                "executor": sess.node,
+                                "session_id": sess.session_id,
+                                "generation": exec.generation,
+                            });
+                        }
+                    }
+                    out
+                }
+                Some(LaunchOutput::Failure(code)) => {
+                    let code_str = match LaunchFailure::try_from(code) {
+                        Ok(LaunchFailure::NotFound) => "not_found",
+                        Ok(LaunchFailure::Conflict) => "conflict",
+                        Ok(LaunchFailure::Denied) => "denied",
+                        Ok(LaunchFailure::Unsupported) => "unsupported",
+                        _ => "invalid",
+                    };
+                    serde_json::json!({"status": "error", "code": code_str})
+                }
+                None => serde_json::json!({"status": "error", "code": "unknown"}),
+            })
+        }
+        AgentFrame::RemoteSessionLaunchLookup {
+            target_node,
+            operation_id,
+            ..
+        } => {
+            use crate::session_reads::wire::{
+                launch_result::Result as LaunchOutput, LaunchFailure, LaunchResult, LaunchState,
+                OperationKey,
+            };
+            use prost::Message;
+            let fed = state
+                .fed_state
+                .as_ref()
+                .ok_or_else(|| AppError::Internal("federation not enabled".into()))?;
+            let req = OperationKey { operation_id };
+            let raw = crate::fed::fed_sessions_call(
+                fed,
+                &target_node,
+                "/fed/v2/sessions/launches/lookup",
+                req.encode_to_vec(),
+            )
+            .await?;
+            let decoded = LaunchResult::decode(raw.as_slice())
+                .map_err(|e| AppError::Internal(format!("invalid LaunchResult: {e}")))?;
+            Ok(match decoded.result {
+                Some(LaunchOutput::Receipt(r)) => {
+                    let state_str = match LaunchState::try_from(r.state) {
+                        Ok(LaunchState::Admitted) => "admitted",
+                        Ok(LaunchState::Pending) => "pending",
+                        Ok(LaunchState::Refused) => "refused",
+                        _ => "unknown",
+                    };
+                    let mut out = serde_json::json!({
+                        "status": "ok",
+                        "receipt": {
+                            "operation_id": r.key.map(|k| k.operation_id).unwrap_or_default(),
+                            "node": r.node,
+                            "template_id": r.template_id,
+                            "state": state_str,
+                        }
+                    });
+                    if let Some(exec) = r.execution {
+                        if let Some(sess) = exec.session {
+                            out["execution"] = serde_json::json!({
+                                "executor": sess.node,
+                                "session_id": sess.session_id,
+                                "generation": exec.generation,
+                            });
+                        }
+                    }
+                    out
+                }
+                Some(LaunchOutput::Failure(code)) => {
+                    let code_str = match LaunchFailure::try_from(code) {
+                        Ok(LaunchFailure::NotFound) => "not_found",
+                        Ok(LaunchFailure::Conflict) => "conflict",
+                        Ok(LaunchFailure::Denied) => "denied",
+                        Ok(LaunchFailure::Unsupported) => "unsupported",
+                        _ => "invalid",
+                    };
+                    serde_json::json!({"status": "error", "code": code_str})
+                }
+                None => serde_json::json!({"status": "error", "code": "unknown"}),
+            })
+        }
+        AgentFrame::RemoteSessionGetExecution {
+            target_node,
+            session_id,
+            generation,
+            ..
+        } => {
+            use crate::session_reads::wire::{
+                execution_result::Result as ExecOutput, ExecutionRef, ExecutionResult,
+                ExecutionState, ReadFailure, SessionRef,
+            };
+            use prost::Message;
+            let fed = state
+                .fed_state
+                .as_ref()
+                .ok_or_else(|| AppError::Internal("federation not enabled".into()))?;
+            let req = ExecutionRef {
+                session: Some(SessionRef {
+                    node: target_node.clone(),
+                    session_id,
+                }),
+                generation,
+                turn_id: None,
+            };
+            let raw = crate::fed::fed_sessions_call(
+                fed,
+                &target_node,
+                "/fed/v2/sessions/get-execution",
+                req.encode_to_vec(),
+            )
+            .await?;
+            let decoded = ExecutionResult::decode(raw.as_slice())
+                .map_err(|e| AppError::Internal(format!("invalid ExecutionResult: {e}")))?;
+            Ok(match decoded.result {
+                Some(ExecOutput::Status(s)) => {
+                    let state_str = match ExecutionState::try_from(s.state) {
+                        Ok(ExecutionState::Running) => "running",
+                        Ok(ExecutionState::Exited) => "exited",
+                        _ => "unknown",
+                    };
+                    serde_json::json!({"status": "ok", "state": state_str, "execution": s.execution.and_then(|e| e.session.map(|sess| serde_json::json!({"executor": sess.node, "session_id": sess.session_id, "generation": e.generation})))})
+                }
+                Some(ExecOutput::Failure(code)) => {
+                    let code_str = match ReadFailure::try_from(code) {
+                        Ok(ReadFailure::NotFound) => "not_found",
+                        Ok(ReadFailure::Stale) => "stale",
+                        Ok(ReadFailure::Unsupported) => "unsupported",
+                        _ => "denied",
+                    };
+                    serde_json::json!({"status": "error", "code": code_str})
+                }
+                None => serde_json::json!({"status": "error", "code": "unknown"}),
+            })
+        }
         AgentFrame::List {
             name,
             node,

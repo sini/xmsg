@@ -4226,6 +4226,19 @@ pub fn build_fed_router(fed_state: Arc<FedState>) -> Router {
         .route("/fed/v2/inbox/{id}/ack", post(fed_ack_inbox_handler))
         .route("/fed/v2/handoff", post(crate::handoff::handoff_handler))
         .route("/fed/v2/handoff/ack", post(crate::handoff::ack_handler))
+        .route(
+            "/fed/v2/sessions/launches/create",
+            post(fed_session_launch_create_handler),
+        )
+        .route(
+            "/fed/v2/sessions/launches/lookup",
+            post(fed_session_launch_lookup_handler),
+        )
+        .route(
+            "/fed/v2/sessions/get-execution",
+            post(fed_session_get_execution_handler),
+        )
+        .route("/fed/v2/sessions/lookup", post(fed_session_lookup_handler))
         .layer(DefaultBodyLimit::max(max_body_limit))
         .with_state(fed_state)
         .merge(observe)
@@ -4241,6 +4254,196 @@ pub static MAIL_CUSTODY_CHECKPOINT: std::sync::OnceLock<fn(bool)> = std::sync::O
 pub mod link;
 #[cfg(feature = "mail-grpc")]
 pub mod messaging;
+
+async fn fed_session_launch_create_handler(
+    State(fed_state): State<Arc<FedState>>,
+    Extension(peer): Extension<Arc<AuthenticatedPeer>>,
+    body: axum::body::Bytes,
+) -> Result<Response, AppError> {
+    use prost::Message;
+    let req = crate::session_reads::wire::LaunchRequest::decode(body.as_ref())
+        .map_err(|e| AppError::BadRequest(format!("invalid LaunchRequest: {e}")))?;
+    let peers = fed_state.current_peers();
+    let peer_cfg = peers.get(&peer.name);
+    let has_execute = peer_cfg.is_some_and(|cfg| cfg.allow.iter().any(|r| r == "execute"));
+    let target_allowed = has_execute
+        && peer_cfg.is_some_and(|cfg| {
+            cfg.targets
+                .as_ref()
+                .is_none_or(|ts| ts.iter().any(|t| t == &req.template_id))
+        });
+    let executor_socket =
+        crate::session_launches::for_db(&fed_state.db).map(|cfg| cfg.lifecycle_socket);
+    let res = crate::session_launches::create_launch(
+        &fed_state.db,
+        &fed_state.node_name,
+        &peer.name,
+        executor_socket.as_deref(),
+        target_allowed,
+        &req,
+    );
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
+        res.encode_to_vec(),
+    )
+        .into_response())
+}
+
+async fn fed_session_launch_lookup_handler(
+    State(fed_state): State<Arc<FedState>>,
+    Extension(peer): Extension<Arc<AuthenticatedPeer>>,
+    body: axum::body::Bytes,
+) -> Result<Response, AppError> {
+    use crate::session_reads::wire::{
+        launch_result::Result as LaunchOutput, LaunchFailure, LaunchResult, OperationKey,
+    };
+    use prost::Message;
+    let key = OperationKey::decode(body.as_ref())
+        .map_err(|e| AppError::BadRequest(format!("invalid OperationKey: {e}")))?;
+    let peers = fed_state.current_peers();
+    let allowed = peers.get(&peer.name).is_some_and(|cfg| {
+        cfg.allow
+            .iter()
+            .any(|r| r == "execute" || r == "executor_observe")
+    });
+    let res = if !allowed {
+        LaunchResult {
+            result: Some(LaunchOutput::Failure(LaunchFailure::Denied.into())),
+        }
+    } else {
+        crate::session_launches::lookup_launch(&fed_state.db, &peer.name, &key)
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
+        res.encode_to_vec(),
+    )
+        .into_response())
+}
+
+async fn fed_session_get_execution_handler(
+    State(fed_state): State<Arc<FedState>>,
+    Extension(peer): Extension<Arc<AuthenticatedPeer>>,
+    body: axum::body::Bytes,
+) -> Result<Response, AppError> {
+    use crate::session_reads::wire::{
+        execution_result::Result as ExecOutput, ExecutionRef, ExecutionResult, ReadFailure,
+    };
+    use prost::Message;
+    let exact = ExecutionRef::decode(body.as_ref())
+        .map_err(|e| AppError::BadRequest(format!("invalid ExecutionRef: {e}")))?;
+    let peers = fed_state.current_peers();
+    let allowed = peers.get(&peer.name).is_some_and(|cfg| {
+        cfg.allow
+            .iter()
+            .any(|r| r == "observe" || r == "executor_observe" || r == "execute")
+    });
+    let res = if !allowed {
+        ExecutionResult {
+            result: Some(ExecOutput::Failure(ReadFailure::Denied.into())),
+        }
+    } else {
+        crate::session_reads::Sessions::local_fed(&fed_state)
+            .get_execution(&exact)
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
+        res.encode_to_vec(),
+    )
+        .into_response())
+}
+
+async fn fed_session_lookup_handler(
+    State(fed_state): State<Arc<FedState>>,
+    Extension(peer): Extension<Arc<AuthenticatedPeer>>,
+    body: axum::body::Bytes,
+) -> Result<Response, AppError> {
+    use crate::session_reads::wire::{
+        execution_result::Result as ExecOutput, ExecutionResult, ReadFailure, SessionRef,
+    };
+    use prost::Message;
+    let session = SessionRef::decode(body.as_ref())
+        .map_err(|e| AppError::BadRequest(format!("invalid SessionRef: {e}")))?;
+    let peers = fed_state.current_peers();
+    let allowed = peers.get(&peer.name).is_some_and(|cfg| {
+        cfg.allow
+            .iter()
+            .any(|r| r == "observe" || r == "executor_observe" || r == "execute")
+    });
+    let res = if !allowed {
+        ExecutionResult {
+            result: Some(ExecOutput::Failure(ReadFailure::Denied.into())),
+        }
+    } else {
+        crate::session_reads::Sessions::local_fed(&fed_state)
+            .lookup(&session)
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    };
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/x-protobuf")],
+        res.encode_to_vec(),
+    )
+        .into_response())
+}
+
+pub async fn fed_sessions_call(
+    fed_state: &FedState,
+    peer_name: &str,
+    uri: &str,
+    body_bytes: Vec<u8>,
+) -> Result<Vec<u8>, AppError> {
+    let current_peers = fed_state.current_peers();
+    let peer = current_peers
+        .get(peer_name)
+        .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;
+    let crate::discovery::dial::PreparedDirect {
+        stream: tls_stream,
+        authority,
+    } = crate::discovery::dial::resolve_dial(fed_state, peer)
+        .await?
+        .into_direct()?;
+    let io = hyper_util::rt::TokioIo::new(tls_stream);
+    let (sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|e| AppError::PeerUnreachable(format!("HTTP handshake failed: {e}")))?;
+    let mut sender = authority.sender(sender);
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            debug!("HTTP connection closed: {e}");
+        }
+    });
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/x-protobuf")
+        .header("host", peer.name.as_str())
+        .body(http_body_util::Full::new(bytes::Bytes::from(body_bytes)))
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let resp = sender
+        .send_request(req)
+        .await
+        .map_err(|e| AppError::PeerUnreachable(format!("Request failed: {e}")))?;
+    let status = resp.status();
+    let max_limit = fed_state.max_body + 4096;
+    let limited = http_body_util::Limited::new(resp.into_body(), max_limit);
+    use http_body_util::BodyExt;
+    let bytes = limited
+        .collect()
+        .await
+        .map_err(|_| AppError::PayloadTooLarge {
+            size: max_limit + 1,
+            limit: max_limit,
+        })?
+        .to_bytes();
+    if status.is_success() {
+        Ok(bytes.to_vec())
+    } else {
+        Err(AppError::Internal(format!(
+            "remote sessions call {uri} returned HTTP {}",
+            status.as_u16()
+        )))
+    }
+}
 
 async fn fed_send_message_handler(
     State(fed_state): State<Arc<FedState>>,
