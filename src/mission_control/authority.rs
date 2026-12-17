@@ -186,6 +186,25 @@ impl State {
                     && self.allows_message_body(&current, Some(node))
             })
     }
+
+    pub(super) fn transcript_release_allowed(
+        &self,
+        record: &Record,
+        node: &str,
+        community: bool,
+    ) -> bool {
+        !self.node_masked(node)
+            && self.command_record(&record.record_id).is_ok_and(|current| {
+                current.policy_generation == record.policy_generation
+                    && current.grants == record.grants
+                    && if community {
+                        self.community_entitled(&current).unwrap_or(false)
+                    } else {
+                        current.class != Class::Viewer
+                            && current.grants.allows_transcript_node(node)
+                    }
+            })
+    }
 }
 
 impl Authority {

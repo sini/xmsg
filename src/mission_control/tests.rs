@@ -5445,3 +5445,145 @@ async fn post_upgrade_ws_subscribe_audit_does_not_stall_unrelated_requests() {
         "unrelated request stalled behind locked WS subscribe audit SQLite write: {probe:?}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn post_upgrade_ws_transcript_fences_revocation_during_blocked_audit() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    struct StubTranscriptFetcher {
+        canary: String,
+    }
+    impl super::upstream::TranscriptFetcher for StubTranscriptFetcher {
+        fn fetch_message_body<'a>(
+            &'a self,
+            _node: &'a str,
+            _message_id: &'a str,
+        ) -> super::upstream::MessageBodyFuture<'a> {
+            Box::pin(async { Err(crate::observe_collector_net::Error::Unavailable) })
+        }
+
+        fn fetch_replies<'a>(
+            &'a self,
+            node: &'a str,
+            message_id: &'a str,
+            after: Option<i64>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            crate::observe_export::ExportRepliesResponse,
+                            crate::observe_collector_net::Error,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            let node = node.to_string();
+            let message_id = message_id.to_string();
+            let canary = self.canary.clone();
+            Box::pin(async move {
+                Ok(crate::observe_export::ExportRepliesResponse {
+                    v: 2,
+                    node,
+                    message_id: message_id.clone(),
+                    replies: vec![crate::observe_export::ExportReplyItem {
+                        seq: after.unwrap_or(0) + 1,
+                        message_id,
+                        created_at: 1000,
+                        replier_session_id: "a".into(),
+                        text: canary,
+                        truncated: false,
+                    }],
+                    has_more: false,
+                    endpoints: None,
+                })
+            })
+        }
+    }
+
+    let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+    let directory = TempDir::new().unwrap();
+    let (issuer, _owner) = transport_fixture(&oidc, &directory).await;
+    let collector = crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+    collector
+        .command_read_hub()
+        .set_transcript_fetcher(Arc::new(StubTranscriptFetcher {
+            canary: "CANARY_VULC_TRANSCRIPT_REVOKED_DURING_AUDIT".into(),
+        }));
+    let (_browser, native, _) = transport_owner_records(&issuer, &oidc.issuer());
+    let gate = arm_projection(&issuer, true);
+
+    let ws_url = format!(
+        "{}/v1/mission-control/session",
+        collector.url.replacen("http://", "ws://", 1)
+    );
+    let mut ws_req = ws_url.as_str().into_client_request().unwrap();
+    ws_req.headers_mut().insert(
+        header::SEC_WEBSOCKET_PROTOCOL,
+        "xmsg.mission-control.v1".parse().unwrap(),
+    );
+    ws_req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", native.handle).parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    ws.send(Message::Text(
+        serde_json::json!({
+            "v": 1,
+            "type": "hello",
+            "id": 1,
+            "protocol": 1,
+            "capabilities": ["observe", "transcript"],
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let hello: Value = loop {
+        if let Some(Ok(Message::Text(t))) = ws.next().await {
+            let v: Value = serde_json::from_str(t.as_str()).unwrap();
+            if v["type"] != "tick" {
+                break v;
+            }
+        }
+    };
+    assert_eq!(hello["type"], "hello", "{hello}");
+
+    ws.send(Message::Text(
+        serde_json::json!({
+            "v": 1,
+            "type": "transcript",
+            "id": 2,
+            "node": "fixture.node",
+            "message_id": "m-canary",
+            "after": 5,
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), gate.ready.notified())
+        .await
+        .unwrap();
+
+    // Mask the target node while the success audit is held at the yield boundary.
+    issuer
+        .authority
+        .set_node_masked("fixture.node", true)
+        .unwrap();
+    gate.release.notify_one();
+
+    let resp: Value = loop {
+        if let Some(Ok(Message::Text(t))) = ws.next().await {
+            let v: Value = serde_json::from_str(t.as_str()).unwrap();
+            if v["type"] != "tick" {
+                break v;
+            }
+        }
+    };
+    assert_eq!(resp["type"], "error", "{resp}");
+    assert_eq!(resp["code"], "not_found_or_denied", "{resp}");
+}
