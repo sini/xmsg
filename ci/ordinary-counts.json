@@ -243,6 +243,7 @@
       {"tests": 1, "desc": "Sessions GetExecution resolves the admitted launch receipt"},
       {"tests": 1, "desc": "Codex executor launch suppresses the unavailable hook note"},
       {"tests": 1, "desc": "MCP agent socket read survives peer close after write"},
+      {"tests": 1, "desc": "require user provenance for a Claude session title"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

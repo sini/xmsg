@@ -6582,7 +6582,53 @@ def cell_legacy_revoked(run):
 
 LEGACY_VIEWS = ("conversations", "fleet", "workspace", "graph", "channel", "requests")
 LEGACY_CELLS = tuple(f"legacy-{view}" for view in LEGACY_VIEWS)
+
+def cell_claude_session_titles(run):
+    marker = "[tool_call] Synthetic prompt that looks like a tool activity marker"
+    nodes = run.fx.nodes
+
+    def titled_nodes():
+        rows = nodes()
+        for node in rows:
+            for entry in node["endpoints"]:
+                if entry["descriptor"]["id"] == LEAD:
+                    entry["descriptor"].pop("label")
+                if entry["descriptor"]["id"] == QUIET:
+                    entry["descriptor"]["label"] = "  Maintainer review  "
+        return rows
+
+    run.fx.nodes = titled_nodes
+    run.fx.transcript_events = [
+        {"kind": "message", "role": "user", "content": {"text": marker, "truncated": False}},
+        {"kind": "tool_call", "name": "Bash", "arguments": {"text": "fixture", "truncated": False}},
+    ]
+    title = f"claude · {LEAD[:8]}"
+    page = run.browser.new_page(viewport=run.viewport)
+    try:
+        page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}")
+        expect(page.locator(f"[data-session='{conv_key(WS1, LEAD)}'] .mc-session-name")).to_have_text(title)
+        expect(page.locator(f"[data-session='{conv_key(WS1, QUIET)}'] .mc-session-name")).to_have_text("Maintainer review")
+        expect(page.locator(".mc-session-identity h2")).to_have_text(title)
+        expect(page.get_by_text(marker, exact=True)).to_be_visible()
+        summaries = page.locator("[data-tool-block] > details > summary")
+        expect(summaries).to_have_count(1)
+        expect(summaries).to_have_text("1 tool call · Bash")
+        assert all(marker not in text for text in page.locator(".mc-session-name").all_text_contents())
+    finally:
+        page.close()
+
+    classic = run.browser.new_page(viewport=run.viewport)
+    try:
+        classic.goto(f"{run.origin}/#/conversations/agent/{WS1}/{quote(LEAD, safe='')}")
+        expect(classic.get_by_role("heading", name=title, exact=True, level=2)).to_be_visible()
+        expect(classic.locator(f"[data-agent='{json.dumps([WS1, LEAD], separators=(',', ':'))}']")).to_contain_text(title)
+        expect(classic.locator(f"[data-agent='{json.dumps([WS1, QUIET], separators=(',', ':'))}']")).to_contain_text("Maintainer review")
+    finally:
+        classic.close()
+
+
 CELLS = {
+    "claude-session-titles": cell_claude_session_titles,
     **{f"legacy-{view}": (lambda run, view=view: cell_legacy_forms(run, view)) for view in LEGACY_VIEWS},
     "legacy-bookmark-login": cell_legacy_bookmark_login,
     "legacy-back-forward": cell_legacy_back_forward,
@@ -6748,7 +6794,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = (*LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)

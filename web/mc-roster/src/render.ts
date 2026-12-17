@@ -22,7 +22,7 @@ import type { TreeSelection } from "./session-panel.ts";
 import type { ChannelMessageRow, ChannelRow } from "./projection.ts";
 import type { EndpointEntry, ExecutorSessionRow, ExecutorView, HarnessPage, HarnessText, NodeView } from "./protocol.ts";
 import { STALL_LABELS } from "./protocol.ts";
-import { ConversationsView, statusDot, type Agent, type ConversationCallbacks, type SendView } from "./conversations.ts";
+import { ConversationsView, endpointTitle, statusDot, type Agent, type ConversationCallbacks, type SendView } from "./conversations.ts";
 import { attachmentList, WorkspaceView } from "./workspace.ts";
 import { patchChildren } from "./keyed.ts";
 import type { RouteSelection, View } from "./route.ts";
@@ -613,7 +613,7 @@ export class RosterRenderer {
           const ep = entry.descriptor;
           const selection = endpointSelection(nv.node, ep.id);
           const activity = this.displayActivity(entry);
-          add(leaves, 3, selection.key, ep.label ?? ep.id,
+          add(leaves, 3, selection.key, endpointTitle(ep),
             [ep.harness, ep.kind, `${activity.glyph} ${activity.label}`, ...badgesFor(attention)],
             () => cb.onSelectTree(nv.node, selection), key);
         }
@@ -1866,7 +1866,7 @@ export class RosterRenderer {
     const data = sessionPanel(store, node.node, selection, this.viewer);
     const descriptor = data?.endpoint?.descriptor;
     const executor = data?.executor;
-    const heading = descriptor?.label ?? descriptor?.id ?? executor?.session_id ?? "Session unavailable";
+    const heading = descriptor ? endpointTitle(descriptor) : executor?.session_id ?? "Session unavailable";
     const header = el("div", "mc-detail-head");
     header.dataset.keep = "head";
     header.appendChild(el("h2", undefined, heading));

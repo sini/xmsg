@@ -791,6 +791,15 @@ is a separate development fixture. Run `nix build -L --no-link -f proto/default.
 from a checkout to see an independent reader resume after a dropped connection.
 The running collector still uses the WebSocket history protocol described above.
 
+### Claude session titles
+
+Planned. Mission Control displays an explicit endpoint label when the source
+can verify it. Claude Code 2.1.347 records names set by `--name` or `/rename`
+as `nameSource: "user"` in the live session registry. Mission Control uses
+only that provenance for a native Claude title. Earlier registry entries
+without it, automatic names, and unnamed sessions display the harness and
+a short session ID. Prompt text stays in the transcript.
+
 ### Planned live Codex and Claude transcripts
 
 Open a session in the Mission Control preview to watch a
