@@ -618,7 +618,11 @@ fn remote_call(
         return response("unavailable", "daemon_reply_invalid");
     };
     if reply["status"] == "error" {
-        let code = reply["code"].as_str().unwrap_or("remote_failed");
+        let code = match reply["code"].as_str() {
+            Some(code) => code,
+            None if reply["error"] == "not_found" => "not_found",
+            None => "remote_failed",
+        };
         return response("refused", code);
     }
     reply

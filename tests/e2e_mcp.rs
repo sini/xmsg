@@ -944,6 +944,22 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
     identify(5000);
     let spawn =
         json!({"team_id":"team","brief":"fixture brief","request_id":"reuse","lead":"self"});
+    let foreign = call(
+        "spawn",
+        json!({"team_id":"team","brief":"ok","request_id":"one","executor":"foreign"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        foreign["result"]["structuredContent"],
+        json!({"status":"refused","code":"federation_not_configured"}),
+        "{foreign}"
+    );
+    assert!(
+        seen.try_recv().is_err(),
+        "peer spawn reached local executor"
+    );
+
     let mut asserted = spawn.clone();
     asserted["lead"] = json!("asserted@test-host");
     let rejected = call("spawn", asserted).await.unwrap();
@@ -1142,10 +1158,6 @@ async fn teams_tools_bind_targets_and_namespace_replay_by_resolved_caller() {
     assert_eq!(frames[13]["lead_address"], second["lead_address"]);
     assert!(frames[15].get("lead_address").is_none());
     for (args, code) in [
-        (
-            json!({"team_id":"team","brief":"ok","request_id":"one","executor":"foreign"}),
-            "non_local_executor",
-        ),
         (
             json!({"team_id":"team","brief":"x".repeat(262145),"request_id":"two"}),
             "invalid_brief",

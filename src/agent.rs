@@ -1937,10 +1937,11 @@ pub async fn handle_agent_frame(
                 LaunchState, OperationKey,
             };
             use prost::Message;
-            let fed = state
-                .fed_state
-                .as_ref()
-                .ok_or_else(|| AppError::Internal("federation not enabled".into()))?;
+            let Some(fed) = state.fed_state.as_ref() else {
+                return Ok(
+                    serde_json::json!({"status":"error","code":"federation_not_configured"}),
+                );
+            };
             let req = LaunchRequest {
                 key: Some(OperationKey { operation_id }),
                 node: target_node.clone(),
@@ -2008,10 +2009,11 @@ pub async fn handle_agent_frame(
                 OperationKey,
             };
             use prost::Message;
-            let fed = state
-                .fed_state
-                .as_ref()
-                .ok_or_else(|| AppError::Internal("federation not enabled".into()))?;
+            let Some(fed) = state.fed_state.as_ref() else {
+                return Ok(
+                    serde_json::json!({"status":"error","code":"federation_not_configured"}),
+                );
+            };
             let req = OperationKey { operation_id };
             let raw = crate::fed::fed_sessions_call(
                 fed,
@@ -2074,10 +2076,11 @@ pub async fn handle_agent_frame(
                 ExecutionState, ReadFailure, SessionRef,
             };
             use prost::Message;
-            let fed = state
-                .fed_state
-                .as_ref()
-                .ok_or_else(|| AppError::Internal("federation not enabled".into()))?;
+            let Some(fed) = state.fed_state.as_ref() else {
+                return Ok(
+                    serde_json::json!({"status":"error","code":"federation_not_configured"}),
+                );
+            };
             let req = ExecutionRef {
                 session: Some(SessionRef {
                     node: target_node.clone(),

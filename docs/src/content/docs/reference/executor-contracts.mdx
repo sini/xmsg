@@ -118,6 +118,15 @@ Remote `stop` is unsupported. The remote `result` helper reads the local
 inbox and filters by sender address. It cannot prove the generation or
 completion of a specific brief. Check the correlated reply at the original lead.
 
+A named peer never falls back to a local launch.
+
+| Peer launch code | Next step |
+| --- | --- |
+| `federation_not_configured` | The calling daemon has no federation configuration. Check the selected host and its configuration. |
+| `not_found` | Check the peer name and enrollment. For a lookup, also check the original operation or session ID. |
+| `denied` or `unsupported` | Check the destination’s execute permission, template scope and supported operations. |
+| `remote_failed` | The daemon supplied no more specific result. Check the original operation before attempting another launch. |
+
 ## Owner configuration and qualification
 
 `RuntimeConfig` version 1 separates these owner-selected settings from caller input:
