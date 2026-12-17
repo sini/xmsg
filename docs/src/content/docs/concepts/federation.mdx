@@ -232,6 +232,10 @@ HTTPS client are separate. See the [offboarding runbook](/operations/enrollment-
 | `route` | `object` (optional) | This peer is the node's designated hub for [transparent routing](#transparent-routing-through-a-hub): `members` (canonical node names reached through it), `allow` (`"send"`, `"reply"`, `"list"`; absent or `[]` denies every routed message and listing), and optional `principals` and `targets`, read as on an entry. At most one entry; not on a `leaf: true` entry. |
 | `routed` | `bool` (optional) | On a hub: relay this peer's sends to every other `routed` peer, and theirs to it. Needs no `forward`. |
 
+The Nix fleet node and manual peer options spell `grpc_address` as
+`grpcAddress`. The rendered peers file omits the field when it is unset.
+Set it only for a direct node that serves the staged gRPC listener.
+
 ### Mailbox retention
 
 <Status id="xmsg.peer-mailbox" />

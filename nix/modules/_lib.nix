@@ -3,12 +3,37 @@
 let
   inherit (lib) mkOption types;
 
+  validAddress =
+    addr:
+    if addr == null then
+      false
+    else
+      let
+        mV6Raw = builtins.match "^\\[([^/]+)]:([0-9]{1,5})$" addr;
+        mV6 = if mV6Raw != null && !(lib.hasInfix "]" (builtins.elemAt mV6Raw 0)) then mV6Raw else null;
+        mHost = builtins.match "^([^:@/]+):([0-9]{1,5})$" addr;
+        portStr =
+          if mV6 != null then
+            builtins.elemAt mV6 1
+          else if mHost != null then
+            builtins.elemAt mHost 1
+          else
+            null;
+        port = if portStr != null then lib.toIntBase10 portStr else 0;
+      in
+      portStr != null && !(lib.hasPrefix "0" portStr) && port >= 1 && port <= 65535;
+
   peerType = types.submodule {
     options = {
       address = mkOption {
         type = types.nullOr types.str;
         default = null;
         description = "The peer's federation endpoint, `host:port`. Omit it for a leaf, a peer reached through the default route, or an exact-identity peer (a pin, or a CA entry with one identity) that an enabled discovery source finds; the loader refuses any other omission.";
+      };
+      grpcAddress = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        description = "Direct Teams gRPC endpoint, host:port. Omit to keep Teams unavailable for this peer.";
       };
       pin = mkOption {
         type = types.nullOr types.str;
@@ -156,6 +181,7 @@ let
         dial
         ;
       ca = if p.ca == null then null else "${p.ca}";
+      grpc_address = p.grpcAddress or null;
     }
     // lib.optionalAttrs p.leaf { leaf = true; }
     // lib.optionalAttrs p.observeLabels { observe_labels = true; }
@@ -220,6 +246,10 @@ let
     let
       clauses = [
         {
+          ok = (p.grpcAddress or null) == null || (!p.leaf && validAddress p.grpcAddress);
+          msg = "grpcAddress must be a direct host:port and cannot be set for a leaf.";
+        }
+        {
           ok =
             lib.count (x: x != null) [
               p.pin
@@ -273,6 +303,7 @@ let
 in
 {
   inherit
+    validAddress
     peerType
     renderPeer
     mkPeersFile
