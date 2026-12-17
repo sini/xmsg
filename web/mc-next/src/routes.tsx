@@ -1,0 +1,127 @@
+import type { Client, ChoiceTarget } from "./client.ts";
+import type { Conversation, PendingRequest } from "./model.ts";
+export { createTraffic } from "./traffic.tsx";
+
+export function createInbox({ h, Fragment, useEffect, requestsFor, decisionText, choiceRequestKey, decisionKey, sanitize, choiceDelivery, requestCoverage, requestsHref, RequestCards, requestSig, choiceSubmitReady, choiceReceiptLabel, choiceClosedLabel, Expiry }: typeof import("./app.tsx").inboxDeps) {
+  return function RequestsView({ client, conversations, selectedKey, now }: {
+    client: Client; conversations: Conversation[]; selectedKey: string; now: number;
+  }) {
+    const pending = new Map<string, { label: string; request?: PendingRequest; choice?: ChoiceTarget }>();
+    const recent: Array<{ key: string; label: string }> = [];
+    if (!client.viewer) {
+      for (const conv of conversations) {
+        for (const request of requestsFor(client, conv, now)) {
+          if (request.kind !== "expired" && request.kind !== "waiting") {
+            pending.set(request.key, { label: `${conv.name} · ${request.what}`, request });
+          }
+        }
+      }
+      for (const [key, decision] of client.store.executorDecisions) {
+        const [node, session] = JSON.parse(key) as [string, string];
+        if (client.executorRead(node) === "ok" && decision.state !== "preparing" && decision.state !== "committing") {
+          recent.push({ key, label: `${session} · ${decisionText(decision.state, decision.choice, decision.code,
+            client.wasReconciled(decision.requestId))}` });
+        }
+      }
+      for (const [node, view] of client.store.executors) {
+        if (client.executorRead(node) !== "ok") continue;
+        for (const row of view.sessions) {
+          const name = conversations.find((c) => c.node === node && c.id === (row.binding?.endpoint ?? row.address))?.name ?? row.session_id;
+          const choice = row.pending_choice;
+          if (choice && row.turn_id && choice.expires_at * 1000 > now) {
+            const key = choiceRequestKey(node, row.session_id, row.generation, row.turn_id, choice.choice_id);
+            pending.set(key, { label: `${name} · Question with choices · ${node}`,
+              choice: { node, session_id: row.session_id, generation: row.generation, turn_id: row.turn_id,
+                choice_id: choice.choice_id, expires_at: choice.expires_at } });
+          }
+          const approval = row.attention.pending_approval;
+          if (row.attention.state === "awaiting_approval" && approval && approval.expires_at * 1000 > now) {
+            const key = decisionKey(node, row.session_id, row.generation, approval.approval_ref ?? "");
+            if (!pending.has(key)) pending.set(key, { label: `${name} · Approval · ${sanitize(approval.tool_label)} · ${node}` });
+          }
+          if (row.last_choice) {
+            recent.push({ key: `${node}:${row.session_id}:${row.generation}:${row.last_choice.choice_id}`,
+              label: `${name} · ${choiceDelivery(row.last_choice.choice_id, row.last_choice)}` });
+          }
+        }
+      }
+    }
+    const selected = pending.get(selectedKey);
+    const coverage = requestCoverage(client);
+    const decision = selected?.request?.decide;
+    const queue = (verified: boolean) => [...pending].filter(([,r]) =>
+      Boolean(r.request?.decide) === verified)
+      .map(([key, row]) => <li key={key}><a href={requestsHref(key)}
+        aria-current={selectedKey === key ? "page" : undefined}>{row.label}</a></li>);
+    const unverified = queue(false);
+    const verified = queue(true);
+    const saved = client.choices.get(selectedKey);
+    const ui = saved && client.executorRead(saved.node) === "ok" ? saved : undefined;
+    const choice = selected?.choice;
+    const canAnswer = choice && client.canChoose(choice.node);
+    useEffect(() => {
+      if (choice && canAnswer && !ui) client.openChoice(choice);
+    }, [selectedKey, ui, canAnswer]);
+    return (
+      <section class="mc-requests-inbox mc-split" aria-label="Requests" data-next-requests>
+        <nav aria-label="Pending requests">
+          <h2>Inbox</h2>
+          {verified.length ? <><h3>Needs you</h3><ul>{verified}</ul></> : null}
+          {unverified.length ? <><h3>Other requests</h3><p class="mc-muted">Personal attention unverified</p><ul>{unverified}</ul></> : null}
+          {!pending.size ? <p>No visible pending requests.</p> : null}
+          {!coverage.complete ? <p class="mc-muted">Partial coverage · {coverage.unread.join(", ")}</p> : null}
+        </nav>
+        <div class="mc-canvas" key={selectedKey}>
+        <h2>{selected?.label ?? "Requests"}</h2>
+        {!selectedKey ? <p>Select a request to review its details.</p> : null}
+        {selectedKey && !selected && (!ui || ui.stage === "form" || ui.stage === "review") ? <p role="status">This exact request is no longer pending or available.</p> : null}
+        {selected?.request && selected.request.kind !== "handoff"
+          ? <RequestCards client={client} requests={[selected.request]} sig={requestSig(client, [selected.request])} /> : null}
+        {selected && !selected.choice && (!selected.request || selected.request.kind === "handoff")
+          ? <p role="status">Approval cannot be verified here.</p> : null}
+        {choice && (!ui || ui.stage === "reading")
+          ? <p role="status">{canAnswer ? "Loading the question…" : "Choice unavailable."}</p> : null}
+        {choice && ui?.stage === "form" ? <section aria-label="Typed choice">
+          <p>{ui.form.message}</p>
+          {ui.form.selects.map((select) => <fieldset key={select.name}>
+            <legend>{select.title ?? select.name}{select.required ? " (required)" : ""}</legend>
+            {select.options.map((option) => <label key={option.value}>
+              <input type={select.multi ? "checkbox" : "radio"} name={select.name}
+                checked={ui.picks[select.name]?.includes(option.value) ?? false}
+                disabled={!canAnswer}
+                onChange={(event) => client.pickChoice(selectedKey, select.name, option.value, event.currentTarget.checked)} />
+              {option.title}
+            </label>)}
+          </fieldset>)}
+          <button type="button" class="mc-btn" disabled={!canAnswer || !choiceSubmitReady(ui.form, ui.picks)}
+            onClick={() => client.prepareChoice(selectedKey)}>Review answer</button>
+        </section> : null}
+        {choice && ui?.stage === "review" ? <section aria-label="Review answer">
+          <ul>{ui.form.selects.flatMap((select) => select.options.filter((option) => ui.picks[select.name]?.includes(option.value))
+            .map((option) => <li key={JSON.stringify([select.name, option.value])}>{select.title ?? select.name} · {option.title}</li>))}</ul>
+          <button type="button" class="mc-btn" data-confirm-choice disabled={!canAnswer} onClick={() => client.confirmChoice(selectedKey)}>Confirm answer</button>
+        </section> : null}
+        {ui?.stage === "preparing" || ui?.stage === "committing" || ui?.stage === "checking"
+          ? <p role="status">{ui.stage === "preparing" ? "Preparing answer…" : "Checking the original receipt…"}</p> : null}
+        {ui?.stage === "receipt" ? <p role="status">{choiceReceiptLabel(ui.receipt, ui.choice_id,
+          client.store.executors.get(ui.node)?.sessions.find((row) => row.session_id === ui.session_id &&
+            row.generation === ui.generation)?.last_choice)}</p> : null}
+        {ui?.stage === "unknown" ? <p role="status">Outcome unknown. Check status before acting again.{" "}
+          <button type="button" class="mc-btn" disabled={!client.canChoose(ui.node)} onClick={() => client.checkChoice(selectedKey)}>Check status</button></p> : null}
+        {ui?.stage === "closed" || ui?.stage === "error" ? <p role="status">{ui.stage === "closed" ? choiceClosedLabel(ui.code) : ui.message}</p> : null}
+        </div>
+        <aside class="mc-inspector">
+        {decision || choice ? <>
+          <h3>Request details</h3>
+          <p>{decision ? "Verified approval" : "Executor choice"}</p>
+          <p>{decision?.node ?? choice?.node} · Generation {decision?.generation ?? choice?.generation}</p>
+          <p>Session · {decision?.session ?? choice?.session_id}</p>
+          <p><Expiry client={client} at={(decision?.expiresAt ?? choice!.expires_at) * 1000} /></p>
+        </> : null}
+        <h3>Recent outcomes</h3>
+        {recent.length ? <ul>{recent.map((entry) => <li key={entry.key}>{entry.label}</li>)}</ul>
+          : <p>No recent outcomes.</p>}</aside>
+      </section>
+    );
+  };
+}

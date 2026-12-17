@@ -10,7 +10,7 @@ import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/chat-text.ts";
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
-import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
+import { type ChannelMessageRow, type ResolvedAddressName, selectReceiptBody, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady } from "../../mc-roster/src/commands.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
@@ -1334,7 +1334,8 @@ function SessionActionStatus({ client, conv }: { client: Client; conv: Conversat
   </div>;
 }
 
-function ConversationView({ client, conv, all, chosen, onChoose, filters, onToggleFilter }: {
+function ConversationView({ client, conv, all, chosen, onChoose, filters, onToggleFilter, exchange }: {
+  exchange: string | null;
   client: Client; conv: Conversation; all: Conversation[];
   chosen?: SourceFilter; onChoose: (tab: SourceFilter) => void;
   filters: StreamFilters; onToggleFilter: (key: keyof StreamFilters) => void;
@@ -1449,7 +1450,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const filter = chosen ?? "both";
   const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
   const { bound, history } = partition(rows, conv, client.bindings);
-  const mergeTransport = filter === "both" && !rawTrace && filters.xmsgReply && filters.xmsgSend &&
+  const mergeTransport = !exchange && filter === "both" && !rawTrace && filters.xmsgReply && filters.xmsgSend &&
     access.transcript && client.has("reply_transport_ids");
   const shownBound = mergeTransport ? coalesceTransportRows(bound, textOf) : bound;
   const shownHistory = mergeTransport ? coalesceTransportRows(history, textOf) : history;
@@ -1696,6 +1697,19 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
 
   const contextual: { key: keyof StreamFilters; label: string } | null = filter === "xmsg" ? { key: "xmsgReply", label: "Replies" }
     : filter === "transcript" ? { key: "txAssistant", label: "Assistant" } : null;
+  const landed = useRef(false);
+  const visibleExchange = exchange && items.some(item => item.kind === "msg" && item.row.key === exchange);
+  useLayoutEffect(() => {
+    if (!visibleExchange || landed.current) return;
+    const row = document.querySelector<HTMLElement>(`[data-stream] [data-item="${CSS.escape(exchange!)}"]`);
+    if (!row) return;
+    landed.current = true;
+    row.tabIndex = -1;
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "center" });
+  });
+  if (exchange && !landed.current && !visibleExchange)
+    return <p role="status" data-exchange-unavailable>This exact exchange is unavailable in the current window.</p>;
   const details = (
     <section id="mc-session-details" class="mc-session-details mc-inspector" aria-label="Session details" hidden={!detailsOpen}
       onKeyDown={(event) => {
@@ -1827,126 +1841,19 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   );
 }
 
-function RequestsView({ client, conversations, selectedKey, now }: {
-  client: Client; conversations: Conversation[]; selectedKey: string; now: number;
-}) {
-  const pending = new Map<string, { label: string; request?: PendingRequest; choice?: ChoiceTarget }>();
-  const recent: Array<{ key: string; label: string }> = [];
-  if (!client.viewer) {
-    for (const conv of conversations) {
-      for (const request of requestsFor(client, conv, now)) {
-        if (request.kind !== "expired" && request.kind !== "waiting") {
-          pending.set(request.key, { label: `${conv.name} · ${request.what}`, request });
-        }
-      }
-    }
-    for (const [key, decision] of client.store.executorDecisions) {
-      const [node, session] = JSON.parse(key) as [string, string];
-      if (client.executorRead(node) === "ok" && decision.state !== "preparing" && decision.state !== "committing") {
-        recent.push({ key, label: `${session} · ${decisionText(decision.state, decision.choice, decision.code,
-          client.wasReconciled(decision.requestId))}` });
-      }
-    }
-    for (const [node, view] of client.store.executors) {
-      if (client.executorRead(node) !== "ok") continue;
-      for (const row of view.sessions) {
-        const name = conversations.find((c) => c.node === node && c.id === (row.binding?.endpoint ?? row.address))?.name ?? row.session_id;
-        const choice = row.pending_choice;
-        if (choice && row.turn_id && choice.expires_at * 1000 > now) {
-          const key = choiceRequestKey(node, row.session_id, row.generation, row.turn_id, choice.choice_id);
-          pending.set(key, { label: `${name} · Question with choices · ${node}`,
-            choice: { node, session_id: row.session_id, generation: row.generation, turn_id: row.turn_id,
-              choice_id: choice.choice_id, expires_at: choice.expires_at } });
-        }
-        const approval = row.attention.pending_approval;
-        if (row.attention.state === "awaiting_approval" && approval && approval.expires_at * 1000 > now) {
-          const key = decisionKey(node, row.session_id, row.generation, approval.approval_ref ?? "");
-          if (!pending.has(key)) pending.set(key, { label: `${name} · Approval · ${sanitize(approval.tool_label)} · ${node}` });
-        }
-        if (row.last_choice) {
-          recent.push({ key: `${node}:${row.session_id}:${row.generation}:${row.last_choice.choice_id}`,
-            label: `${name} · ${choiceDelivery(row.last_choice.choice_id, row.last_choice)}` });
-        }
-      }
-    }
-  }
-  const selected = pending.get(selectedKey);
-  const coverage = requestCoverage(client);
-  const decision = selected?.request?.decide;
-  const queue = (verified: boolean) => [...pending].filter(([,r]) =>
-    Boolean(r.request?.decide) === verified)
-    .map(([key, row]) => <li key={key}><a href={requestsHref(key)}
-      aria-current={selectedKey === key ? "page" : undefined}>{row.label}</a></li>);
-  const unverified = queue(false);
-  const verified = queue(true);
-  const saved = client.choices.get(selectedKey);
-  const ui = saved && client.executorRead(saved.node) === "ok" ? saved : undefined;
-  const choice = selected?.choice;
-  const canAnswer = choice && client.canChoose(choice.node);
+export const inboxDeps = { h, Fragment, useEffect, requestsFor, decisionText, choiceRequestKey, decisionKey, sanitize, choiceDelivery, requestCoverage, requestsHref, RequestCards, requestSig, choiceSubmitReady, choiceReceiptLabel, choiceClosedLabel, Expiry };
+type Inbox = ReturnType<typeof import("./routes.tsx").createInbox>;
+
+function RequestsView(props: Parameters<Inbox>[0]) {
+  const [view, setView] = useState<Inbox | false>();
   useEffect(() => {
-    if (choice && canAnswer && !ui) client.openChoice(choice);
-  }, [selectedKey, ui, canAnswer]);
-  return (
-    <section class="mc-requests-inbox mc-split" aria-label="Requests" data-next-requests>
-      <nav aria-label="Pending requests">
-        <h2>Inbox</h2>
-        {verified.length ? <><h3>Needs you</h3><ul>{verified}</ul></> : null}
-        {unverified.length ? <><h3>Other requests</h3><p class="mc-muted">Personal attention unverified</p><ul>{unverified}</ul></> : null}
-        {!pending.size ? <p>No visible pending requests.</p> : null}
-        {!coverage.complete ? <p class="mc-muted">Partial coverage · {coverage.unread.join(", ")}</p> : null}
-      </nav>
-      <div class="mc-canvas" key={selectedKey}>
-      <h2>{selected?.label ?? "Requests"}</h2>
-      {!selectedKey ? <p>Select a request to review its details.</p> : null}
-      {selectedKey && !selected && (!ui || ui.stage === "form" || ui.stage === "review") ? <p role="status">This exact request is no longer pending or available.</p> : null}
-      {selected?.request && selected.request.kind !== "handoff"
-        ? <RequestCards client={client} requests={[selected.request]} sig={requestSig(client, [selected.request])} /> : null}
-      {selected && !selected.choice && (!selected.request || selected.request.kind === "handoff")
-        ? <p role="status">Approval cannot be verified here.</p> : null}
-      {choice && (!ui || ui.stage === "reading")
-        ? <p role="status">{canAnswer ? "Loading the question…" : "Choice unavailable."}</p> : null}
-      {choice && ui?.stage === "form" ? <section aria-label="Typed choice">
-        <p>{ui.form.message}</p>
-        {ui.form.selects.map((select) => <fieldset key={select.name}>
-          <legend>{select.title ?? select.name}{select.required ? " (required)" : ""}</legend>
-          {select.options.map((option) => <label key={option.value}>
-            <input type={select.multi ? "checkbox" : "radio"} name={select.name}
-              checked={ui.picks[select.name]?.includes(option.value) ?? false}
-              disabled={!canAnswer}
-              onChange={(event) => client.pickChoice(selectedKey, select.name, option.value, event.currentTarget.checked)} />
-            {option.title}
-          </label>)}
-        </fieldset>)}
-        <button type="button" class="mc-btn" disabled={!canAnswer || !choiceSubmitReady(ui.form, ui.picks)}
-          onClick={() => client.prepareChoice(selectedKey)}>Review answer</button>
-      </section> : null}
-      {choice && ui?.stage === "review" ? <section aria-label="Review answer">
-        <ul>{ui.form.selects.flatMap((select) => select.options.filter((option) => ui.picks[select.name]?.includes(option.value))
-          .map((option) => <li key={JSON.stringify([select.name, option.value])}>{select.title ?? select.name} · {option.title}</li>))}</ul>
-        <button type="button" class="mc-btn" data-confirm-choice disabled={!canAnswer} onClick={() => client.confirmChoice(selectedKey)}>Confirm answer</button>
-      </section> : null}
-      {ui?.stage === "preparing" || ui?.stage === "committing" || ui?.stage === "checking"
-        ? <p role="status">{ui.stage === "preparing" ? "Preparing answer…" : "Checking the original receipt…"}</p> : null}
-      {ui?.stage === "receipt" ? <p role="status">{choiceReceiptLabel(ui.receipt, ui.choice_id,
-        client.store.executors.get(ui.node)?.sessions.find((row) => row.session_id === ui.session_id &&
-          row.generation === ui.generation)?.last_choice)}</p> : null}
-      {ui?.stage === "unknown" ? <p role="status">Outcome unknown. Check status before acting again.{" "}
-        <button type="button" class="mc-btn" disabled={!client.canChoose(ui.node)} onClick={() => client.checkChoice(selectedKey)}>Check status</button></p> : null}
-      {ui?.stage === "closed" || ui?.stage === "error" ? <p role="status">{ui.stage === "closed" ? choiceClosedLabel(ui.code) : ui.message}</p> : null}
-      </div>
-      <aside class="mc-inspector">
-      {decision || choice ? <>
-        <h3>Request details</h3>
-        <p>{decision ? "Verified approval" : "Executor choice"}</p>
-        <p>{decision?.node ?? choice?.node} · Generation {decision?.generation ?? choice?.generation}</p>
-        <p>Session · {decision?.session ?? choice?.session_id}</p>
-        <p><Expiry client={client} at={(decision?.expiresAt ?? choice!.expires_at) * 1000} /></p>
-      </> : null}
-      <h3>Recent outcomes</h3>
-      {recent.length ? <ul>{recent.map((entry) => <li key={entry.key}>{entry.label}</li>)}</ul>
-        : <p>No recent outcomes.</p>}</aside>
-    </section>
-  );
+    let mounted = true;
+    import(GRAPH_MODULE).then(({ createInbox }) => {
+      if (mounted) setView(() => createInbox(inboxDeps));
+    }, () => { if (mounted) setView(false); });
+    return () => { mounted = false; };
+  }, []);
+  return view ? h(view, props) : <p role="status">{view === false ? "Inbox unavailable." : "Loading requests…"}</p>;
 }
 
 declare const GRAPH_MODULE: string;
@@ -1974,7 +1881,9 @@ export function App({ client }: { client: Client }) {
   const requestsRoute = parseRequestsHash(sectionHash);
   const traffic = sectionHash === "#/graph" || sectionHash === "#/channel";
   const nodeRoute = location.startsWith("#/node/") ? location : null;
-  const exactRoute = location.split("/").length === 6;
+  const exactRoute = sectionHash.split("/").length === 6;
+  const linked = sectionHash.startsWith("#/c/") && requestWitness !== undefined;
+  const exchange = linked ? new URLSearchParams(requestWitness).get("exchange") : null;
   const [sourceChoice, setSourceChoice] = useState<{ key: string; tab: SourceFilter } | null>(null);
   const [filters, setFilters] = useState<StreamFilters>(() => loadFilters());
   const [host, setHost] = useState("");
@@ -1990,7 +1899,7 @@ export function App({ client }: { client: Client }) {
   });
 };
   // Read only after the hello has checked whose places these are (adoptPrincipal).
-  const remembered = useRef<boolean>(!route && requestsRoute === null && !nodeRoute && !traffic);
+  const remembered = useRef<boolean>(!linked && !route && requestsRoute === null && !nodeRoute && !traffic);
   const seenEpoch = useRef(client.epoch);
   useState(() => purgeObsolete());
 
@@ -2036,7 +1945,7 @@ export function App({ client }: { client: Client }) {
     if (hit) window.history.replaceState(null, "", formatHash(hit));
     if (hit && route !== r) setRoute(r);
   }
-  const selected = route ? all.find((c) => c.key === route && (!exactRoute || exactConversationHash(c) === location)) ?? null : null;
+  const selected = route ? all.find((c) => c.key === route && (!exactRoute || exactConversationHash(c) === sectionHash)) ?? null : null;
   useEffect(() => {
     if (synced && client.harnessLive && client.harnessLive.key !== selected?.key) client.closeHarnessLive();
   });
@@ -2051,6 +1960,14 @@ export function App({ client }: { client: Client }) {
     lastSession.current = selected.key;
   }
   const last = all.find(c => c.key === lastSession.current);
+
+  const evidence = exchange && store.channelRows.find(row => row.key === exchange);
+  const available = selected && exactRoute && exchange && location === sectionHash + "?exchange=" + encodeURIComponent(exchange)
+    && evidence && evidence.rowKind === "message" && evidence.to === selected.id
+    && evidence.recipientReceipt?.sender === evidence.from && !selected.entry.activity_stale
+    && selectReceiptBody(store, evidence, selected.id)?.kind === "recipient"
+    && evidence.stages.every(s => !store.nodes.get(s.node)?.history_hidden && store.nodes.get(s.node)?.status === "healthy")
+    && store.wsOpen && !store.reconnecting;
 
   let main: ComponentChildren;
   if (client.stopped === "incompatible") {
@@ -2082,8 +1999,10 @@ export function App({ client }: { client: Client }) {
     main = requestWitness && !current
       ? <p role="status">This exact request is no longer pending or available.</p>
       : <RequestsView client={client} conversations={all} selectedKey={requestsRoute} now={serverNow} />;
+  } else if (linked && !available) {
+    main = <p role="status" data-exchange-unavailable>This exact exchange is unavailable for this session.</p>;
   } else if (selected) {
-    main = <ConversationView key={selected.key} client={client} conv={selected} all={all}
+    main = <ConversationView key={JSON.stringify([selected.key, exchange])} exchange={exchange} client={client} conv={selected} all={all}
       chosen={sourceChoice?.key === selected.key ? sourceChoice.tab : undefined}
       onChoose={(tab) => setSourceChoice({ key: selected.key, tab })}
       filters={filters} onToggleFilter={onToggleFilter} />;
