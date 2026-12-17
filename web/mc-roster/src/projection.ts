@@ -279,7 +279,7 @@ export function selectReceiptBody(store: RosterStore, row: ChannelMessageRow, se
 }
 
 export interface ExecutorDecisionState {
-  state: "preparing" | "committing" | "checking" | "admitted" | "refused" | "effect_unknown";
+  state: "preparing" | "review" | "committing" | "checking" | "admitted" | "refused" | "effect_unknown";
   choice: "approve" | "deny";
   code?: string;
   requestId: string;

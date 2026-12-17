@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/sessions/v1/control.proto.
  */
 export const file_xmsg_sessions_v1_control: GenFile = /*@__PURE__*/
-  fileDesc("Ch54bXNnL3Nlc3Npb25zL3YxL2NvbnRyb2wucHJvdG8SEHhtc2cuc2Vzc2lvbnMudjEiJAoMT3BlcmF0aW9uS2V5EhQKDG9wZXJhdGlvbl9pZBgBIAEoCSKlAQoHQ29tbWFuZBIrCgNrZXkYASABKAsyHi54bXNnLnNlc3Npb25zLnYxLk9wZXJhdGlvbktleRIuCgRzdG9wGAIgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5FeGVjdXRpb25SZWZIABIzCglpbnRlcnJ1cHQYAyABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZkgAQggKBmFjdGlvbiJfCghBcHByb3ZhbBIqCgdjb21tYW5kGAEgASgLMhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kEg4KBmludGVudBgCIAEoDBIXCg9leHBpcmVzX3VuaXhfbXMYAyABKAQiZgoOQ29tbWFuZFJlY2VpcHQSKgoHY29tbWFuZBgBIAEoCzIZLnhtc2cuc2Vzc2lvbnMudjEuQ29tbWFuZBIoCgZlZmZlY3QYAiABKA4yGC54bXNnLnNlc3Npb25zLnYxLkVmZmVjdCKzAQoNQ29tbWFuZFJlc3VsdBIuCghwcmVwYXJlZBgBIAEoCzIaLnhtc2cuc2Vzc2lvbnMudjEuQXBwcm92YWxIABIzCgdyZWNlaXB0GAIgASgLMiAueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kUmVjZWlwdEgAEjMKB2ZhaWx1cmUYAyABKA4yIC54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRGYWlsdXJlSABCCAoGcmVzdWx0KnMKBkVmZmVjdBIWChJFRkZFQ1RfVU5TUEVDSUZJRUQQABISCg5FRkZFQ1RfVU5LTk9XThABEhMKD0VGRkVDVF9BRE1JVFRFRBACEhQKEEVGRkVDVF9DT05GSVJNRUQQAxISCg5FRkZFQ1RfUkVGVVNFRBAEKoACCg5Db21tYW5kRmFpbHVyZRIfChtDT01NQU5EX0ZBSUxVUkVfVU5TUEVDSUZJRUQQABIdChlDT01NQU5EX0ZBSUxVUkVfTk9UX0ZPVU5EEAESHAoYQ09NTUFORF9GQUlMVVJFX0NPTkZMSUNUEAISGQoVQ09NTUFORF9GQUlMVVJFX1NUQUxFEAMSGwoXQ09NTUFORF9GQUlMVVJFX0VYUElSRUQQBBIaChZDT01NQU5EX0ZBSUxVUkVfREVOSUVEEAUSHwobQ09NTUFORF9GQUlMVVJFX1VOU1VQUE9SVEVEEAYSGwoXQ09NTUFORF9GQUlMVVJFX0lOVkFMSUQQBzLjAQoIQ29udHJvbHMSRQoHUHJlcGFyZRIZLnhtc2cuc2Vzc2lvbnMudjEuQ29tbWFuZBofLnhtc2cuc2Vzc2lvbnMudjEuQ29tbWFuZFJlc3VsdBJFCgZDb21taXQSGi54bXNnLnNlc3Npb25zLnYxLkFwcHJvdmFsGh8ueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kUmVzdWx0EkkKBkxvb2t1cBIeLnhtc2cuc2Vzc2lvbnMudjEuT3BlcmF0aW9uS2V5Gh8ueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kUmVzdWx0YgZwcm90bzM", [file_xmsg_sessions_v1_session]);
+  fileDesc("Ch54bXNnL3Nlc3Npb25zL3YxL2NvbnRyb2wucHJvdG8SEHhtc2cuc2Vzc2lvbnMudjEiJAoMT3BlcmF0aW9uS2V5EhQKDG9wZXJhdGlvbl9pZBgBIAEoCSLmAQoHQ29tbWFuZBIrCgNrZXkYASABKAsyHi54bXNnLnNlc3Npb25zLnYxLk9wZXJhdGlvbktleRIuCgRzdG9wGAIgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5FeGVjdXRpb25SZWZIABIzCglpbnRlcnJ1cHQYAyABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZkgAEj8KEWRlY2lkZV9wZXJtaXNzaW9uGAQgASgLMiIueG1zZy5zZXNzaW9ucy52MS5EZWNpZGVQZXJtaXNzaW9uSABCCAoGYWN0aW9uIpMBChBEZWNpZGVQZXJtaXNzaW9uEjEKCWV4ZWN1dGlvbhgBIAEoCzIeLnhtc2cuc2Vzc2lvbnMudjEuRXhlY3V0aW9uUmVmEhQKDGFwcHJvdmFsX3JlZhgCIAEoCRI2CghkZWNpc2lvbhgDIAEoDjIkLnhtc2cuc2Vzc2lvbnMudjEuUGVybWlzc2lvbkRlY2lzaW9uIl8KCEFwcHJvdmFsEioKB2NvbW1hbmQYASABKAsyGS54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmQSDgoGaW50ZW50GAIgASgMEhcKD2V4cGlyZXNfdW5peF9tcxgDIAEoBCJmCg5Db21tYW5kUmVjZWlwdBIqCgdjb21tYW5kGAEgASgLMhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kEigKBmVmZmVjdBgCIAEoDjIYLnhtc2cuc2Vzc2lvbnMudjEuRWZmZWN0InYKClJldmlld0l0ZW0SLgoEa2luZBgBIAEoDjIgLnhtc2cuc2Vzc2lvbnMudjEuUmV2aWV3SXRlbUtpbmQSOAoLd2l0aGhvbGRpbmcYAiABKA4yIy54bXNnLnNlc3Npb25zLnYxLlJldmlld1dpdGhob2xkaW5nIjoKDFJldmlld0NvdW50cxITCgt0b3RhbF9pdGVtcxgBIAEoDRIVCg1vbWl0dGVkX2l0ZW1zGAIgASgNIpsBCgxSZXZpZXdEZXRhaWwSLgoGYWN0aW9uGAEgASgOMh4ueG1zZy5zZXNzaW9ucy52MS5SZXZpZXdBY3Rpb24SKwoFaXRlbXMYAiADKAsyHC54bXNnLnNlc3Npb25zLnYxLlJldmlld0l0ZW0SLgoGY291bnRzGAMgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5SZXZpZXdDb3VudHMi6gEKDUNvbW1hbmRSZXN1bHQSLgoIcHJlcGFyZWQYASABKAsyGi54bXNnLnNlc3Npb25zLnYxLkFwcHJvdmFsSAASMwoHcmVjZWlwdBgCIAEoCzIgLnhtc2cuc2Vzc2lvbnMudjEuQ29tbWFuZFJlY2VpcHRIABIzCgdmYWlsdXJlGAMgASgOMiAueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kRmFpbHVyZUgAEjUKDXJldmlld19kZXRhaWwYBCABKAsyHi54bXNnLnNlc3Npb25zLnYxLlJldmlld0RldGFpbEIICgZyZXN1bHQqewoSUGVybWlzc2lvbkRlY2lzaW9uEiMKH1BFUk1JU1NJT05fREVDSVNJT05fVU5TUEVDSUZJRUQQABIiCh5QRVJNSVNTSU9OX0RFQ0lTSU9OX0FMTE9XX09OQ0UQARIcChhQRVJNSVNTSU9OX0RFQ0lTSU9OX0RFTlkQAipzCgZFZmZlY3QSFgoSRUZGRUNUX1VOU1BFQ0lGSUVEEAASEgoORUZGRUNUX1VOS05PV04QARITCg9FRkZFQ1RfQURNSVRURUQQAhIUChBFRkZFQ1RfQ09ORklSTUVEEAMSEgoORUZGRUNUX1JFRlVTRUQQBCqAAgoOQ29tbWFuZEZhaWx1cmUSHwobQ09NTUFORF9GQUlMVVJFX1VOU1BFQ0lGSUVEEAASHQoZQ09NTUFORF9GQUlMVVJFX05PVF9GT1VORBABEhwKGENPTU1BTkRfRkFJTFVSRV9DT05GTElDVBACEhkKFUNPTU1BTkRfRkFJTFVSRV9TVEFMRRADEhsKF0NPTU1BTkRfRkFJTFVSRV9FWFBJUkVEEAQSGgoWQ09NTUFORF9GQUlMVVJFX0RFTklFRBAFEh8KG0NPTU1BTkRfRkFJTFVSRV9VTlNVUFBPUlRFRBAGEhsKF0NPTU1BTkRfRkFJTFVSRV9JTlZBTElEEAcqwwEKDFJldmlld0FjdGlvbhIdChlSRVZJRVdfQUNUSU9OX1VOU1BFQ0lGSUVEEAASGQoVUkVWSUVXX0FDVElPTl9FWEVDVVRFEAESFgoSUkVWSUVXX0FDVElPTl9SRUFEEAISFgoSUkVWSUVXX0FDVElPTl9FRElUEAMSGAoUUkVWSUVXX0FDVElPTl9ERUxFVEUQBBIWChJSRVZJRVdfQUNUSU9OX01PVkUQBRIXChNSRVZJRVdfQUNUSU9OX0ZFVENIEAYqkQEKDlJldmlld0l0ZW1LaW5kEiAKHFJFVklFV19JVEVNX0tJTkRfVU5TUEVDSUZJRUQQABIcChhSRVZJRVdfSVRFTV9LSU5EX0NPTU1BTkQQARIdChlSRVZJRVdfSVRFTV9LSU5EX0xPQ0FUSU9OEAISIAocUkVWSUVXX0lURU1fS0lORF9ERVNUSU5BVElPThADKnwKEVJldmlld1dpdGhob2xkaW5nEiIKHlJFVklFV19XSVRISE9MRElOR19VTlNQRUNJRklFRBAAEh8KG1JFVklFV19XSVRISE9MRElOR19SRURBQ1RFRBABEiIKHlJFVklFV19XSVRISE9MRElOR19VTkFWQUlMQUJMRRACMuMBCghDb250cm9scxJFCgdQcmVwYXJlEhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kGh8ueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kUmVzdWx0EkUKBkNvbW1pdBIaLnhtc2cuc2Vzc2lvbnMudjEuQXBwcm92YWwaHy54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZXN1bHQSSQoGTG9va3VwEh4ueG1zZy5zZXNzaW9ucy52MS5PcGVyYXRpb25LZXkaHy54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZXN1bHRiBnByb3RvMw", [file_xmsg_sessions_v1_session]);
 
 /**
  * Scoped by the authenticated actor at the owning session manager.
@@ -57,6 +57,12 @@ export type Command = Message<"xmsg.sessions.v1.Command"> & {
      */
     value: ExecutionRef;
     case: "interrupt";
+  } | {
+    /**
+     * @generated from field: xmsg.sessions.v1.DecidePermission decide_permission = 4;
+     */
+    value: DecidePermission;
+    case: "decidePermission";
   } | { case: undefined; value?: undefined };
 };
 
@@ -66,6 +72,35 @@ export type Command = Message<"xmsg.sessions.v1.Command"> & {
  */
 export const CommandSchema: GenMessage<Command> = /*@__PURE__*/
   messageDesc(file_xmsg_sessions_v1_control, 1);
+
+/**
+ * @generated from message xmsg.sessions.v1.DecidePermission
+ */
+export type DecidePermission = Message<"xmsg.sessions.v1.DecidePermission"> & {
+  /**
+   * @generated from field: xmsg.sessions.v1.ExecutionRef execution = 1;
+   */
+  execution?: ExecutionRef | undefined;
+
+  /**
+   * Identifies a single pending request revision in the exact execution above.
+   *
+   * @generated from field: string approval_ref = 2;
+   */
+  approvalRef: string;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.PermissionDecision decision = 3;
+   */
+  decision: PermissionDecision;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.DecidePermission.
+ * Use `create(DecidePermissionSchema)` to create a new message.
+ */
+export const DecidePermissionSchema: GenMessage<DecidePermission> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 2);
 
 /**
  * Echo exactly the reviewed command and the authority-issued opaque intent.
@@ -94,7 +129,7 @@ export type Approval = Message<"xmsg.sessions.v1.Approval"> & {
  * Use `create(ApprovalSchema)` to create a new message.
  */
 export const ApprovalSchema: GenMessage<Approval> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_control, 2);
+  messageDesc(file_xmsg_sessions_v1_control, 3);
 
 /**
  * @generated from message xmsg.sessions.v1.CommandReceipt
@@ -116,7 +151,82 @@ export type CommandReceipt = Message<"xmsg.sessions.v1.CommandReceipt"> & {
  * Use `create(CommandReceiptSchema)` to create a new message.
  */
 export const CommandReceiptSchema: GenMessage<CommandReceipt> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_control, 3);
+  messageDesc(file_xmsg_sessions_v1_control, 4);
+
+/**
+ * @generated from message xmsg.sessions.v1.ReviewItem
+ */
+export type ReviewItem = Message<"xmsg.sessions.v1.ReviewItem"> & {
+  /**
+   * @generated from field: xmsg.sessions.v1.ReviewItemKind kind = 1;
+   */
+  kind: ReviewItemKind;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.ReviewWithholding withholding = 2;
+   */
+  withholding: ReviewWithholding;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.ReviewItem.
+ * Use `create(ReviewItemSchema)` to create a new message.
+ */
+export const ReviewItemSchema: GenMessage<ReviewItem> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 5);
+
+/**
+ * @generated from message xmsg.sessions.v1.ReviewCounts
+ */
+export type ReviewCounts = Message<"xmsg.sessions.v1.ReviewCounts"> & {
+  /**
+   * @generated from field: uint32 total_items = 1;
+   */
+  totalItems: number;
+
+  /**
+   * @generated from field: uint32 omitted_items = 2;
+   */
+  omittedItems: number;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.ReviewCounts.
+ * Use `create(ReviewCountsSchema)` to create a new message.
+ */
+export const ReviewCountsSchema: GenMessage<ReviewCounts> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 6);
+
+/**
+ * @generated from message xmsg.sessions.v1.ReviewDetail
+ */
+export type ReviewDetail = Message<"xmsg.sessions.v1.ReviewDetail"> & {
+  /**
+   * @generated from field: xmsg.sessions.v1.ReviewAction action = 1;
+   */
+  action: ReviewAction;
+
+  /**
+   * At most 16 items, with a 4 KiB bound on the encoded detail.
+   *
+   * @generated from field: repeated xmsg.sessions.v1.ReviewItem items = 2;
+   */
+  items: ReviewItem[];
+
+  /**
+   * Absent when the source cannot count items or policy withholds their shape.
+   *
+   * @generated from field: xmsg.sessions.v1.ReviewCounts counts = 3;
+   */
+  counts?: ReviewCounts | undefined;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.ReviewDetail.
+ * Use `create(ReviewDetailSchema)` to create a new message.
+ */
+export const ReviewDetailSchema: GenMessage<ReviewDetail> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_control, 7);
 
 /**
  * @generated from message xmsg.sessions.v1.CommandResult
@@ -144,6 +254,14 @@ export type CommandResult = Message<"xmsg.sessions.v1.CommandResult"> & {
     value: CommandFailure;
     case: "failure";
   } | { case: undefined; value?: undefined };
+
+  /**
+   * Furnished only by Prepare with a prepared result and current review authority.
+   * Lookup responses omit it.
+   *
+   * @generated from field: xmsg.sessions.v1.ReviewDetail review_detail = 4;
+   */
+  reviewDetail?: ReviewDetail | undefined;
 };
 
 /**
@@ -151,7 +269,33 @@ export type CommandResult = Message<"xmsg.sessions.v1.CommandResult"> & {
  * Use `create(CommandResultSchema)` to create a new message.
  */
 export const CommandResultSchema: GenMessage<CommandResult> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_control, 4);
+  messageDesc(file_xmsg_sessions_v1_control, 8);
+
+/**
+ * @generated from enum xmsg.sessions.v1.PermissionDecision
+ */
+export enum PermissionDecision {
+  /**
+   * @generated from enum value: PERMISSION_DECISION_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: PERMISSION_DECISION_ALLOW_ONCE = 1;
+   */
+  ALLOW_ONCE = 1,
+
+  /**
+   * @generated from enum value: PERMISSION_DECISION_DENY = 2;
+   */
+  DENY = 2,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.PermissionDecision.
+ */
+export const PermissionDecisionSchema: GenEnum<PermissionDecision> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_control, 0);
 
 /**
  * @generated from enum xmsg.sessions.v1.Effect
@@ -187,7 +331,7 @@ export enum Effect {
  * Describes the enum xmsg.sessions.v1.Effect.
  */
 export const EffectSchema: GenEnum<Effect> = /*@__PURE__*/
-  enumDesc(file_xmsg_sessions_v1_control, 0);
+  enumDesc(file_xmsg_sessions_v1_control, 1);
 
 /**
  * @generated from enum xmsg.sessions.v1.CommandFailure
@@ -238,7 +382,110 @@ export enum CommandFailure {
  * Describes the enum xmsg.sessions.v1.CommandFailure.
  */
 export const CommandFailureSchema: GenEnum<CommandFailure> = /*@__PURE__*/
-  enumDesc(file_xmsg_sessions_v1_control, 1);
+  enumDesc(file_xmsg_sessions_v1_control, 2);
+
+/**
+ * @generated from enum xmsg.sessions.v1.ReviewAction
+ */
+export enum ReviewAction {
+  /**
+   * @generated from enum value: REVIEW_ACTION_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: REVIEW_ACTION_EXECUTE = 1;
+   */
+  EXECUTE = 1,
+
+  /**
+   * @generated from enum value: REVIEW_ACTION_READ = 2;
+   */
+  READ = 2,
+
+  /**
+   * @generated from enum value: REVIEW_ACTION_EDIT = 3;
+   */
+  EDIT = 3,
+
+  /**
+   * @generated from enum value: REVIEW_ACTION_DELETE = 4;
+   */
+  DELETE = 4,
+
+  /**
+   * @generated from enum value: REVIEW_ACTION_MOVE = 5;
+   */
+  MOVE = 5,
+
+  /**
+   * @generated from enum value: REVIEW_ACTION_FETCH = 6;
+   */
+  FETCH = 6,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.ReviewAction.
+ */
+export const ReviewActionSchema: GenEnum<ReviewAction> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_control, 3);
+
+/**
+ * @generated from enum xmsg.sessions.v1.ReviewItemKind
+ */
+export enum ReviewItemKind {
+  /**
+   * @generated from enum value: REVIEW_ITEM_KIND_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: REVIEW_ITEM_KIND_COMMAND = 1;
+   */
+  COMMAND = 1,
+
+  /**
+   * @generated from enum value: REVIEW_ITEM_KIND_LOCATION = 2;
+   */
+  LOCATION = 2,
+
+  /**
+   * @generated from enum value: REVIEW_ITEM_KIND_DESTINATION = 3;
+   */
+  DESTINATION = 3,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.ReviewItemKind.
+ */
+export const ReviewItemKindSchema: GenEnum<ReviewItemKind> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_control, 4);
+
+/**
+ * @generated from enum xmsg.sessions.v1.ReviewWithholding
+ */
+export enum ReviewWithholding {
+  /**
+   * @generated from enum value: REVIEW_WITHHOLDING_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: REVIEW_WITHHOLDING_REDACTED = 1;
+   */
+  REDACTED = 1,
+
+  /**
+   * @generated from enum value: REVIEW_WITHHOLDING_UNAVAILABLE = 2;
+   */
+  UNAVAILABLE = 2,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.ReviewWithholding.
+ */
+export const ReviewWithholdingSchema: GenEnum<ReviewWithholding> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_control, 5);
 
 /**
  * A prepared command never follows a session to a replacement execution.

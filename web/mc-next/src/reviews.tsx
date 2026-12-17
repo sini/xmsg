@@ -78,7 +78,10 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
       : { decide: "Needs your decision", handoff: "Needs your decision", answer: "Still open", expired: "Expired",
         waiting: "Waiting on a person" }[req.kind];
     const d = req.decide;
-    const state = d ? client.store.executorDecisions.get(decisionKey(d.node, d.session, d.generation, d.approvalRef)) : undefined;
+    const key = d ? decisionKey(d.node, d.session, d.generation, d.approvalRef) : "";
+    const state = client.store.executorDecisions.get(key);
+    const detail = state?.state === "review" ? client.decisionReview(key) : undefined;
+    const reviews = client.has("approval_review_detail_v1");
     const busy = decisionBusy(state?.state);
     return (
       <article class={`mc-req mc-req-${req.kind}`} data-request={req.key} data-request-kind={req.kind}>
@@ -101,16 +104,29 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
             }}>
             <summary class="mc-btn">Review</summary>
             <p data-review-target>{d.node} · {d.session} · generation {d.generation}</p>
+            {state?.state === "review" ? <>
+              <h3>Review details</h3>
+              {detail ? <>
+                <p>The executor supplied a partial summary. Action category: {detail.action}.</p>
+                <ul>{detail.items.map((item) => <li>{item.kind} · {item.withholding}</li>)}</ul>
+                {detail.counts ? <p>{detail.counts.total_items} items · {detail.counts.omitted_items} omitted</p> : null}
+              </> : <p>The executor furnished no detail.</p>}
+              <button type="button" class="mc-btn" onClick={() => client.resolveDecisionReview(key, true)}>
+                {state.choice === "approve" ? "Allow once" : "Deny"}
+              </button>
+              <button type="button" class="mc-btn" onClick={() => client.resolveDecisionReview(key, false)}>Cancel</button>
+            </> : <>
             <p>Only a summary is available. Approval covers the full tool request.</p>
             <div class="mc-req-actions">
             <button type="button" class="mc-btn mc-btn-go" data-decide="approve" disabled={busy}
-              onClick={() => client.decide(d, "approve")}>Approve request</button>
+              onClick={() => client.decide(d, "approve")}>{reviews ? "Review allow once" : "Approve request"}</button>
             <button type="button" class="mc-btn" data-decide="deny" disabled={busy}
-              onClick={() => client.decide(d, "deny")}>Deny</button>
+              onClick={() => client.decide(d, "deny")}>{reviews ? "Review denial" : "Deny"}</button>
             </div>
+            </>}
           </details>
         ) : null}
-        {state ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status" aria-live="polite" aria-atomic="true">
+        {state && state.state !== "review" ? <p class="mc-req-state" data-decide-status={state.state} data-decide-code={state.code ?? ""} role="status" aria-live="polite" aria-atomic="true">
           {decisionText(state.state, state.choice, state.code, client.wasReconciled(state.requestId))}</p> : null}
         {state?.code === "local_unverifiable" && d ? (
           <p class="mc-req-note" data-handoff>
