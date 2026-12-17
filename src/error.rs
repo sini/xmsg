@@ -95,6 +95,9 @@ pub enum AppError {
     #[error("acceptance history gap")]
     AcceptanceGap,
 
+    #[error("{0}")]
+    AcceptanceExpired(String),
+
     #[error("conflict: {0}")]
     Conflict(String),
     #[error("unknown peer: {0}")]
@@ -128,7 +131,9 @@ impl AppError {
     /// peer's rights, a reply by a non-recipient and a forward the hub refuses are `denied`.
     pub fn code(&self) -> (StatusCode, &'static str) {
         match self {
-            AppError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
+            AppError::BadRequest(_) | AppError::AcceptanceExpired(_) => {
+                (StatusCode::BAD_REQUEST, "bad_request")
+            }
             AppError::BadSender(_) => (StatusCode::BAD_REQUEST, "bad_sender"),
             AppError::NotFound(_)
             | AppError::NotFoundDetail(_)
@@ -176,6 +181,7 @@ impl AppError {
     pub fn detail(&self) -> String {
         match self {
             AppError::MessageCaptureDisabled | AppError::AcceptanceGap => self.to_string(),
+            AppError::AcceptanceExpired(detail) => detail.clone(),
             AppError::NotFound(r) => format!("no live recipient matches '{r}'"),
             AppError::UnknownPeer(n) => {
                 format!("unknown node '{n}' (omit 'node' to list all nodes)")

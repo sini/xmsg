@@ -731,6 +731,9 @@ async fn healthz_handler(
                 if let Ok(pruned) = crate::public_selection::public_read_audit_pruned(&db) {
                     health["public_read_audit_pruned"] = json!(pruned);
                 }
+                if let Ok(unbounded) = crate::storage::count_unbounded_mail_acceptance(&db) {
+                    health["mail_acceptance_unbounded"] = json!(unbounded);
+                }
             }
         }
     }
