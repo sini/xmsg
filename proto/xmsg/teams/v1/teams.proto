@@ -1,0 +1,94 @@
+syntax = "proto3";
+
+package xmsg.teams.v1;
+
+import "xmsg/sessions/v1/control.proto";
+import "xmsg/sessions/v1/launch.proto";
+import "xmsg/sessions/v1/session.proto";
+
+// Direct federation between the lead and destination authorities.
+service Teams {
+  rpc Describe(DescribeRequest) returns (Capabilities);
+  rpc Launch(LaunchRequest) returns (LaunchResult);
+  rpc LookupLaunch(LaunchLookup) returns (LaunchResult);
+  rpc PublishHandback(Handback) returns (HandbackResult);
+  rpc LookupHandback(HandbackLookup) returns (HandbackResult);
+}
+
+message DescribeRequest {}
+
+message Capabilities {
+  bool replyable_launch = 1;
+  bool durable_handback = 2;
+  bool exact_stop = 3;
+}
+
+message BriefRef {
+  string authority_node = 1;
+  string message_id = 2;
+  // SHA-256 of the original UTF-8 brief.
+  bytes body_digest = 3;
+}
+
+message LeadRef {
+  xmsg.sessions.v1.SessionRef session = 1;
+  // Opaque identifier of the admitted lead registration, issued by its authority.
+  bytes registration_binding = 2;
+}
+
+message LaunchRequest {
+  xmsg.sessions.v1.OperationKey key = 1;
+  string node = 2;
+  string template_id = 3;
+  BriefRef brief = 4;
+  LeadRef lead = 5;
+  string text = 6;
+}
+
+message LaunchLookup {
+  xmsg.sessions.v1.OperationKey key = 1;
+  BriefRef brief = 2;
+  LeadRef lead = 3;
+}
+
+message LaunchResult {
+  oneof result {
+    LaunchReceipt receipt = 1;
+    xmsg.sessions.v1.LaunchFailure failure = 2;
+  }
+}
+
+message LaunchReceipt {
+  xmsg.sessions.v1.LaunchReceipt launch = 1;
+  BriefRef brief = 2;
+}
+
+message Handback {
+  xmsg.sessions.v1.OperationKey launch_key = 1;
+  xmsg.sessions.v1.ExecutionRef execution = 2;
+  BriefRef brief = 3;
+  string reply_id = 4;
+  string text = 5;
+}
+
+message HandbackLookup {
+  xmsg.sessions.v1.OperationKey launch_key = 1;
+  xmsg.sessions.v1.ExecutionRef execution = 2;
+  BriefRef brief = 3;
+}
+
+enum HandbackFailure {
+  HANDBACK_FAILURE_UNSPECIFIED = 0;
+  HANDBACK_FAILURE_NOT_FOUND = 1;
+  HANDBACK_FAILURE_CONFLICT = 2;
+  HANDBACK_FAILURE_DENIED = 3;
+  HANDBACK_FAILURE_STALE = 4;
+  HANDBACK_FAILURE_INVALID = 5;
+}
+
+message HandbackResult {
+  oneof result {
+    Handback completion = 1;
+    HandbackFailure failure = 2;
+  }
+}

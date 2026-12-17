@@ -408,3 +408,20 @@ Directory inventories also expose the projected roster's status, delivery,
 last source, success and activity times in milliseconds, activity authority,
 route via a hub, source gaps and endpoint activity staleness. Preserve missing
 values. In particular, a stale activity observation cannot imply current work.
+
+## Staged cross-host Teams handback
+
+The [Teams contract](xmsg/teams/v1/teams.proto) uses direct mTLS. Before launch,
+the lead checks that the destination advertises replyable launch, durable
+handback, and exact Stop. Missing support refuses the request before dispatch.
+Launch and lookup bind the verified lead authority, exact lead registration,
+original brief ID and digest, destination, and operation key. The destination
+uses the declared template and returns the admitted execution without a turn ID.
+
+The destination publishes its durable marked completion to the lead.
+LookupHandback is a read-only recovery path. The same join checks the originating
+authority, destination, exact execution, brief, and reply ID in either case.
+There is at most one completion for the original assignment. Replays of that
+completion return the stored receipt, and changed content or a different reply
+ID conflicts. Ordinary message replies do not complete a Teams assignment.
+Exact Stop uses Sessions Controls and its independent authorization check.
