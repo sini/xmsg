@@ -4831,6 +4831,14 @@ async fn routed_trio(grants: TrioGrants<'_>) -> RoutedTrio {
     } else {
         None
     };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !hub.fed_state.list_queries.connected("route-leaf") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "route-leaf outbound pull did not connect to route-hub within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     RoutedTrio {
         origin,
         hub,

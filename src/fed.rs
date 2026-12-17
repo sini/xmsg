@@ -3699,7 +3699,7 @@ impl ListQueries {
 
     /// Whether the dial-out client `peer` is polling, or polled within `LEAF_POLL_GRACE`: one
     /// that is not would only let a `list` query wait out its timeout.
-    fn connected(&self, peer: &str) -> bool {
+    pub fn connected(&self, peer: &str) -> bool {
         self.polling.lock().is_ok_and(|polling| {
             polling
                 .get(peer)
