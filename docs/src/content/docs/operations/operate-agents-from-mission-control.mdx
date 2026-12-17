@@ -177,7 +177,14 @@ Stop. When it is unavailable, it says why:
 - **Interrupt is not enabled for this node**
 
 An admitted interrupt reads **Cancel requested**. That means the executor recorded it, not that the
-turn has stopped. Watch the readiness line, which follows the executor's own report:
+turn has stopped. While an admitted executor action is still `not_attempted`, Mission Control
+refreshes it in the background by the same operation ID (`Lookup`, read-only, never replayed) with
+capped jittered backoff up to a bounded deadline (and re-arms pending refreshes after a Mission
+Control restart). If the executor settles to `not_written`, the receipt updates to **Nothing was
+sent to the session. You can try again with a new request.** If the executor is unreachable, the
+action stays pending until it reconnects or the deadline expires, at which point the receipt shows
+**unknown (executor didn't confirm)** with its `request_id` (a later reconnect or `lookup` can
+still settle it). Watch the readiness line, which follows the executor's own report:
 
 | Readiness line | What it means |
 | --- | --- |

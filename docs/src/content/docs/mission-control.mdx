@@ -1007,7 +1007,14 @@ executor's sessions get the same control once its node enables it (planned, see
 An admitted receipt says **Cancel requested**: the executor has recorded the
 interrupt, not stopped the turn. If the turn moved on or the generation
 changed before you confirmed, the receipt says `target_changed` and nothing
-was sent. The detail's readiness line then follows the executor's own
+was sent. While an admitted executor action has `submission: not_attempted`,
+Mission Control refreshes it server-side by the same operation ID via read-only
+`Lookup` (with capped jittered backoff, a bounded deadline, and restart
+re-arming; never replayed). If the executor reports `not_written`, the receipt
+updates in place; if the bounded deadline expires without confirmation, the
+receipt shows **unknown (executor didn't confirm)** with its `request_id` (and
+a later reconnect or `lookup` can still settle it). The detail's readiness line
+then follows the executor's own
 interrupt record and `ready_for_work`, never bus registration:
 
 | Executor report | Readiness line |
