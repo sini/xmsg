@@ -317,12 +317,34 @@ impl ControlService {
         if let Ok(query) =
             serde_json::from_slice::<crate::approval::ApprovalChannelPendingQuery>(&body)
         {
-            return reply(&mut stream, self.pending_approval(peer, &proof, query));
+            let review_ref = query.review_ref.clone();
+            return reply(
+                &mut stream,
+                self.pending_approval(peer, &proof, query)
+                    .and_then(|pending| {
+                        pending
+                            .map(|pending| {
+                                let furnish =
+                                    review_ref.as_deref() == Some(pending.approval_id.as_str());
+                                approval_response(pending, furnish)
+                            })
+                            .transpose()
+                    }),
+            );
         }
         if let Ok(query) =
             serde_json::from_slice::<crate::approval::ApprovalChannelReviewQuery>(&body)
         {
-            return reply(&mut stream, self.review_approval(peer, &proof, query));
+            let furnish = query.review_detail;
+            return reply(
+                &mut stream,
+                self.review_approval(peer, &proof, query)
+                    .and_then(|pending| {
+                        pending
+                            .map(|pending| approval_response(pending, furnish))
+                            .transpose()
+                    }),
+            );
         }
         let result = (|| {
             let call: crate::approval::ApprovalChannelDecisionCall =
@@ -331,4 +353,22 @@ impl ControlService {
         })();
         reply(&mut stream, result)
     }
+}
+
+fn approval_response(
+    pending: crate::approval::NativePending,
+    furnish: bool,
+) -> Result<serde_json::Value, ErrorCode> {
+    use xmsg::approval_action::review_detail::project;
+
+    let detail = if furnish {
+        project(&pending.raw, true)
+    } else {
+        None
+    };
+    let mut body = serde_json::to_value(pending).map_err(|_| ErrorCode::Storage)?;
+    if let Some(detail) = detail {
+        body["review_detail"] = serde_json::to_value(detail).map_err(|_| ErrorCode::Storage)?;
+    }
+    Ok(body)
 }
