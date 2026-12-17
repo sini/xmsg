@@ -7,8 +7,11 @@ use agy_env::ScrubAgyEnv;
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -90,8 +93,13 @@ impl NodeDir {
 struct Daemon {
     dir: NodeDir,
     child: Option<Child>,
-    port: Option<u16>,
     extra_args: Vec<String>,
+}
+
+enum FedBind {
+    None,
+    Prebound(TcpListener),
+    Reserved(TcpListener),
 }
 
 impl Drop for Daemon {
@@ -108,20 +116,68 @@ impl Daemon {
         port: Option<u16>,
         extra_args: Vec<String>,
     ) -> Self {
+        assert!(
+            port.is_none(),
+            "use start_bound or start_reserved for fed port"
+        );
         let mut d = Self {
             dir,
             child: None,
-            port,
             extra_args,
         };
-        d.spawn(bin);
+        d.spawn_with(bin, FedBind::None);
+        d
+    }
+
+    fn start_bound(
+        dir: NodeDir,
+        bin: &str,
+        _node_name: &str,
+        listener: TcpListener,
+        extra_args: Vec<String>,
+    ) -> Self {
+        let mut d = Self {
+            dir,
+            child: None,
+            extra_args,
+        };
+        d.spawn_with(bin, FedBind::Prebound(listener));
+        d
+    }
+
+    fn start_reserved(
+        dir: NodeDir,
+        bin: &str,
+        _node_name: &str,
+        listener: TcpListener,
+        extra_args: Vec<String>,
+    ) -> Self {
+        let mut d = Self {
+            dir,
+            child: None,
+            extra_args,
+        };
+        d.spawn_with(bin, FedBind::Reserved(listener));
         d
     }
 
     fn spawn(&mut self, bin: &str) {
+        self.spawn_with(bin, FedBind::None);
+    }
+
+    fn spawn_with(&mut self, bin: &str, fed: FedBind) {
         let presence_dir = self.dir.run.join("agy-presence");
         let _ = fs::create_dir_all(&presence_dir);
-        let mut cmd = self.dir.cmd(bin);
+        let mut cmd = match &fed {
+            FedBind::Prebound(_) => {
+                let mut c = self.dir.cmd("sh");
+                c.arg("-c")
+                    .arg("export LISTEN_PID=$$; exec \"$0\" \"$@\"")
+                    .arg(bin);
+                c
+            }
+            _ => self.dir.cmd(bin),
+        };
         cmd.env("XMSG_AGY_PRESENCE_DIR", &presence_dir);
         cmd.args([
             "serve",
@@ -136,15 +192,48 @@ impl Daemon {
             "--sessions-dir",
             &self.dir.sessions.display().to_string(),
         ]);
-        if let Some(p) = self.port {
-            cmd.args([
-                "--listen",
-                "127.0.0.1:0",
-                "--fed-listen",
-                &format!("127.0.0.1:{p}"),
-            ]);
-        } else {
-            cmd.args(["--listen", "127.0.0.1:0"]);
+        let mut held_prebound: Option<TcpListener> = None;
+        match fed {
+            FedBind::Prebound(listener) => {
+                let p = listener.local_addr().unwrap().port();
+                let raw_fd = listener.as_raw_fd();
+                cmd.env("LISTEN_FDS", "1")
+                    .env("LISTEN_FDNAMES", "fed")
+                    .args([
+                        "--listen",
+                        "127.0.0.1:0",
+                        "--fed-listen",
+                        &format!("127.0.0.1:{p}"),
+                    ]);
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if raw_fd != 3 {
+                            if libc::dup2(raw_fd, 3) < 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            libc::close(raw_fd);
+                        }
+                        if libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                held_prebound = Some(listener);
+            }
+            FedBind::Reserved(listener) => {
+                let p = listener.local_addr().unwrap().port();
+                cmd.args([
+                    "--listen",
+                    "127.0.0.1:0",
+                    "--fed-listen",
+                    &format!("127.0.0.1:{p}"),
+                ]);
+                drop(listener);
+            }
+            FedBind::None => {
+                cmd.args(["--listen", "127.0.0.1:0"]);
+            }
         }
         if self.dir.peers.exists() {
             cmd.args(["--peers-file", &self.dir.peers.display().to_string()]);
@@ -164,6 +253,7 @@ impl Daemon {
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_file));
         let child = cmd.spawn().expect("spawn xmsg serve");
+        drop(held_prebound);
         self.child = Some(child);
         let deadline = Instant::now() + Duration::from_secs(15);
         while !self.dir.agent_sock.exists()
@@ -194,12 +284,10 @@ impl Daemon {
     }
 }
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+fn bind_fed_listener() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
 }
 
 struct TestCa {
@@ -405,8 +493,8 @@ fn o1_o4_o8_mesh_federation_and_consumer_inputs() {
     let dir_h = NodeDir::new("p1h");
     let dir_l = NodeDir::new("p1l");
     let dir_a = NodeDir::new("p1a");
-    let port_h = free_port();
-    let port_a = free_port();
+    let (listener_h, port_h) = bind_fed_listener();
+    let (listener_a, port_a) = bind_fed_listener();
 
     let pem_h = ca.issue("H", "alice", &dir_h);
     let pem_l = ca.issue("L", "alice", &dir_l);
@@ -441,9 +529,9 @@ fn o1_o4_o8_mesh_federation_and_consumer_inputs() {
     )
     .unwrap();
 
-    let d_h = Daemon::start(dir_h, BIN, "H", Some(port_h), vec![]);
+    let d_h = Daemon::start_bound(dir_h, BIN, "H", listener_h, vec![]);
     let d_l = Daemon::start(dir_l, BIN, "L", None, vec![]);
-    let mut d_a = Daemon::start(dir_a, BIN, "A", Some(port_a), vec![]);
+    let mut d_a = Daemon::start_bound(dir_a, BIN, "A", listener_a, vec![]);
 
     let id_o = "11111111-1111-4111-8111-111111111111";
     let id_decoy = "22222222-2222-4222-8222-222222222222";
@@ -674,9 +762,9 @@ fn o1_o4_o8_mesh_federation_and_consumer_inputs() {
         let dir_h2 = NodeDir::new("p1o1gh2");
         let dir_b = NodeDir::new("p1o1gb");
         let dir_b2 = NodeDir::new("p1o1gb2");
-        let port_h2 = free_port();
-        let port_b = free_port();
-        let port_b2 = free_port();
+        let (listener_h2, port_h2) = bind_fed_listener();
+        let (listener_b, port_b) = bind_fed_listener();
+        let (listener_b2, port_b2) = bind_fed_listener();
         let pem_h2 = ca.issue("H2", "alice", &dir_h2);
         let pem_b = ca.issue("B", "carol", &dir_b);
         let pem_b2 = ca.issue("B2", "dave", &dir_b2);
@@ -704,9 +792,9 @@ fn o1_o4_o8_mesh_federation_and_consumer_inputs() {
             json!({ "H2": { "name": "H2", "pin": pin_h2, "address": format!("127.0.0.1:{port_h2}"), "allow": ["send"] } }).to_string(),
         )
         .unwrap();
-        let _d_h2 = Daemon::start(dir_h2, BIN, "H2", Some(port_h2), vec![]);
-        let _d_b = Daemon::start(dir_b, BIN, "B", Some(port_b), vec![]);
-        let _d_b2 = Daemon::start(dir_b2, BIN, "B2", Some(port_b2), vec![]);
+        let _d_h2 = Daemon::start_bound(dir_h2, BIN, "H2", listener_h2, vec![]);
+        let _d_b = Daemon::start_bound(dir_b, BIN, "B", listener_b, vec![]);
+        let _d_b2 = Daemon::start_bound(dir_b2, BIN, "B2", listener_b2, vec![]);
         let _guard_h2 = spawn_tagged_claude(
             &_d_h2.dir,
             "97777777-7777-4777-8777-777777777771",
@@ -1767,8 +1855,8 @@ fn compat_912ca97a_oracles() {
     let ca = TestCa::new();
     let dir_h = NodeDir::new("p1ch");
     let dir_p = NodeDir::new("p1cp");
-    let port_h = free_port();
-    let port_p = free_port();
+    let (listener_h, port_h) = bind_fed_listener();
+    let (listener_p, port_p) = bind_fed_listener();
     let pem_h = ca.issue("H", "alice", &dir_h);
     let pem_p = ca.issue("P", "alice", &dir_p);
     fs::write(
@@ -1779,8 +1867,8 @@ fn compat_912ca97a_oracles() {
         &dir_p.peers,
         json!({ "H": { "name": "H", "pin": spki_pin(&pem_h), "address": format!("127.0.0.1:{port_h}"), "allow": ["list", "send", "reply"] } }).to_string(),
     ).unwrap();
-    let _dh = Daemon::start(dir_h, BIN, "H", Some(port_h), vec![]);
-    let _dp = Daemon::start(dir_p, &prev, "P", Some(port_p), vec![]);
+    let _dh = Daemon::start_bound(dir_h, BIN, "H", listener_h, vec![]);
+    let _dp = Daemon::start_reserved(dir_p, &prev, "P", listener_p, vec![]);
 
     let (st, v) = http_get(&_dh.dir.http_sock, "/v1/recipients?tag=t");
     assert_eq!(st, 200, "O4b list(tag) on H: {v}");
@@ -1807,7 +1895,7 @@ fn compat_912ca97a_oracles() {
         let ca2 = TestCa::new();
         let dir_h2 = NodeDir::new("p1c4h");
         let dir_l2 = NodeDir::new("p1c4l");
-        let port_h2 = free_port();
+        let (listener_h2, port_h2) = bind_fed_listener();
         let pem_h2 = ca2.issue("H", "alice", &dir_h2);
         let pem_l2 = ca2.issue("L", "alice", &dir_l2);
         fs::write(
@@ -1818,7 +1906,7 @@ fn compat_912ca97a_oracles() {
             &dir_l2.peers,
             json!({ "H": { "name": "H", "pin": spki_pin(&pem_h2), "address": format!("127.0.0.1:{port_h2}"), "dial": "outbound", "allow": ["list", "send", "reply"] } }).to_string(),
         ).unwrap();
-        let _dh2 = Daemon::start(dir_h2, BIN, "H", Some(port_h2), vec![]);
+        let _dh2 = Daemon::start_bound(dir_h2, BIN, "H", listener_h2, vec![]);
         let _dl2 = Daemon::start(dir_l2, &prev, "L", None, vec![]);
         let (st_h, vh) = http_get(&_dh2.dir.http_sock, "/v1/recipients?tag=t");
         assert_eq!(st_h, 200, "O4c list(tag) on H: {vh}");
@@ -1842,7 +1930,7 @@ fn compat_912ca97a_oracles() {
         let ca3 = TestCa::new();
         let dir_h3 = NodeDir::new("p1c4fh");
         let dir_l3 = NodeDir::new("p1c4fl");
-        let port_h3 = free_port();
+        let (listener_h3, port_h3) = bind_fed_listener();
         let pem_h3 = ca3.issue("H", "alice", &dir_h3);
         let pem_l3 = ca3.issue("L", "alice", &dir_l3);
         fs::write(
@@ -1853,7 +1941,7 @@ fn compat_912ca97a_oracles() {
             &dir_l3.peers,
             json!({ "H": { "name": "H", "pin": spki_pin(&pem_h3), "address": format!("127.0.0.1:{port_h3}"), "dial": "outbound", "allow": ["list", "send", "reply"] } }).to_string(),
         ).unwrap();
-        let _dh3 = Daemon::start(dir_h3, &prev, "H", Some(port_h3), vec![]);
+        let _dh3 = Daemon::start_reserved(dir_h3, &prev, "H", listener_h3, vec![]);
         let _dl3 = Daemon::start(dir_l3, BIN, "L", None, vec![]);
         let (st_h, vh) = http_get(&_dh3.dir.http_sock, "/v1/recipients");
         assert_eq!(st_h, 200, "O4f old hub list: {vh}");
