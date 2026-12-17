@@ -107,17 +107,22 @@ function SessionStatus({ client, node, id, detailed = false }: { client: Client;
   );
 }
 
+function Avatar({ name }: { name: string }) {
+  const hue = [...name].reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) % 360, 0);
+  return <span class="mc-avatar" aria-hidden="true" style={{ "--hue": hue }}>
+    {name.split(/[-. @]+/).slice(0,2).map(s => s[0]).join("").toUpperCase()}
+  </span>;
+}
+
+function Icon({ d }: { d: string }) {
+  return <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d={d}/></svg>;
+}
+
 function RequestSummary({ client, waiting, atAddress }: { client: Client; waiting: number; atAddress: number }) {
   const { complete, unread } = requestCoverage(client);
-  const who = client.viewer ? "waiting on a person" : waiting === 1 ? "needs you" : "need you";
-  const at = atAddress ? `${atAddress} with a request at this address (not verified as needing you)` : "";
-  if (waiting > 0) {
-    return (
-      <p class="mc-req-summary" data-requests="waiting">
-        {waiting} session{waiting === 1 ? "" : "s"} {who}{at ? ` · ${at}` : ""}{complete ? "" : " · not every host was read"}
-      </p>
-    );
-  }
+  if (waiting > 0) return <span class="mc-req-summary" data-requests="waiting">
+    {waiting} {client.viewer ? "waiting" : "needs you"}{complete ? "" : " · Partial coverage"}
+  </span>;
   if (atAddress > 0) {
     return (
       <p class="mc-req-summary" data-requests="at-address">
@@ -153,11 +158,12 @@ function SessionRow({ client, c, waiting, atAddress, selected, inactive, serverN
       <a href={formatHash(c)} class="mc-session" data-session={c.key} data-inactive-session={inactive ? "" : undefined}
         aria-current={c.key === selected ? "true" : undefined}>
         <span class={`mc-dot mc-dot-${c.status.status}`} role="img" aria-label={tip} title={tip} />
+        <Avatar name={c.name} />
         <span class="mc-session-name">{c.name}</span>
         {waiting.has(c.key)
           ? <span class="mc-needs" data-needs-you>{client.viewer ? "waiting" : "needs you"}</span>
           : atAddress.has(c.key) ? <span class="mc-at-address" data-at-address>request at this address</span> : null}
-        <span class="mc-session-sub">{c.harness} · {c.host}{inactive ? ` · ${c.status.label}` : ""}</span>
+        <span class="mc-session-sub">{c.harness}{inactive ? " · " + c.host : ""}{inactive ? ` · ${c.status.label}` : ""}</span>
       </a>
     </li>
   );
@@ -210,7 +216,10 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
         </select>
       </label>
       <ul class="mc-sessions" data-active-sessions>
-        {active.map((c) => row(c, false))}
+        {[...new Set(active.map(c => c.node))].map(node => <li key={node}>
+          <a class="mc-host-title" href={nodeHash(node)}>{node}</a>
+          <ul class="mc-sessions">{active.filter(c => c.node === node).map(c => row(c, false))}</ul>
+        </li>)}
         {shown.length === 0 ? (
           <li class="mc-muted">
             {host
@@ -434,7 +443,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
   private underfillPages = 0;
   private onSelection = () => this.recordSelection();
   private onScroll = () => this.recordAnchor();
-  private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };
+  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };
 
   shouldComponentUpdate(next: ListProps, state: ReadingState): boolean {
     return next.sig !== this.props.sig || state.newEntry !== this.state.newEntry ||
@@ -543,6 +552,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
         this.props.items.some((item) => item.kind === "tx")) this.followKey = null;
       this.scrollToAnchor(null);
     }
+    if (anchor && !this.pinAnchor && !this.restoring) this.props.place.anchor = this.anchorNow();
     if (arrival && anchor && arrival !== this.state.newEntry) this.setState({ newEntry: arrival, count: this.state.count + count, away: true });
     this.previousTop = this.box?.scrollTop ?? 0;
     this.observePending();
@@ -691,6 +701,8 @@ export class MessageList extends Component<ListProps, ReadingState> {
   }
 
   render({ items, names, serverNow, folds, onWant, earlier, after, requestShortcut, live, rawTrace = false }: ListProps) {
+    const parents = new Map(items.flatMap(i => i.kind === "msg" && i.row.reply_id === undefined &&
+      i.row.message_id && i.text.kind === "text" ? [[i.row.message_id, i.text.text.slice(0, 100)] as const] : []));
     return (
       <div class={`mc-stream${live ? " mc-live-transcript" : ""}`} ref={(el) => { this.box = el as HTMLElement | null; }} tabIndex={0}
         aria-label="Session timeline" data-stream>
@@ -719,10 +731,10 @@ export class MessageList extends Component<ListProps, ReadingState> {
           }}>Jump to live{this.state.count ? ` · ${this.state.count} new` : ""}</button> : null}
         </div>
         <ol class="mc-items" aria-live="polite" aria-relevant="additions" data-transcript-events={items.some((item) => item.kind === "tx") ? "" : undefined}>
-          {(rawTrace ? items : groupToolRows(items)).map((it) => it.kind === "tools"
+          {(rawTrace ? items : groupToolRows(items)).map((it, index, turns) => it.kind === "tools"
             ? <ToolBlockRow key={it.key} block={it} />
             : it.kind === "msg"
-            ? <MessageRow key={it.row.key} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
+            ? <MessageRow key={it.row.key} parents={parents} previous={turns[index - 1]} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
             : it.kind === "section"
               ? <li key={it.key} class={`mc-section mc-section-${it.scope}`} data-item={it.key} data-section={it.scope}>{it.label}</li>
               : it.kind === "tx"
@@ -754,7 +766,8 @@ function MessageText({ text }: { text: string }) {
     : part.text)}</>;
 }
 
-function MessageRow({ scope, row, text, names, serverNow, onWant }: {
+function MessageRow({ scope, row, text, names, serverNow, onWant, previous, parents }: {
+  previous?: Item | ToolBlock; parents: Map<string, string>;
   scope: Scope; row: ReadingRow; text: RowText; names: (a: string | undefined) => ResolvedAddressName; serverNow: number;
   onWant: (job: FetchJob) => void;
 }) {
@@ -774,11 +787,14 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
       data-outgoing-actor={actor?.key} style={hue === undefined ? undefined : { "--mc-actor-hue": hue }}
       data-item={row.key} data-lane="xmsg" data-scope={scope} data-pending={text.kind === "pending" ? "" : undefined}
       aria-busy={text.kind === "pending" ? "true" : undefined}>
-      <div class="mc-msg-head">
-        <span class="mc-tag">{scope === "history" ? "xmsg · address history" : "xmsg"}</span>
-        <span class="mc-who" title={from.title}>{isOutgoing ? label : from.text}</span>
-        <span class="mc-arrow" aria-hidden="true">→</span>
-        <span class="mc-who" title={to.title}>{to.text}</span>
+      {previous?.kind === "msg" && previous.scope === scope && previous.row.from === row.from &&
+        previous.row.to === row.to && !isOutgoing && !previous.row.outgoing ? null :
+        <div class="mc-msg-head">
+          <Avatar name={isOutgoing ? label : from.text} />
+          <span class="mc-who" title={from.title}>{isOutgoing ? label : from.text}</span>
+          <span class="mc-sr"> to <span title={to.title}>{to.text}</span> · {scope === "history" ? "address history" : "live"}</span>
+          <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
+        </div>}
         {parent ? <button class="mc-jump" type="button" onClick={(e) => {
           const box = e.currentTarget.closest("[data-stream]")!;
           const target = box.querySelector<HTMLElement>(`[data-item="${CSS.escape("msg:" + parent + ":")}"]`);
@@ -789,9 +805,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
           target.tabIndex = -1;
           target.focus({ preventScroll: true });
           target.scrollIntoView({ block: "center" });
-        }}>↰ reply</button> : null}
-        <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
-      </div>
+        }}>↰ reply · {parents.get(parent) ?? "View original"}</button> : null}
       {text.kind === "text"
         ? <p class="mc-text" data-text={row.key}><MessageText text={text.text} />{text.recipientCopy ? <em class="mc-muted"> (recipient copy)</em> : null}{text.truncated ? <em class="mc-muted"> (truncated at the text limit)</em> : null}</p>
         : text.kind === "deferred" || text.kind === "unsupported" ? <>
@@ -1688,7 +1702,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   );
   const rawTraceControl = (
           <button type="button" class="mc-btn mc-tool-control" aria-label="Show individual tool calls" aria-pressed={rawTrace} onClick={() => setRawTrace((value) => !value)}>
-            <span class="mc-tool-wide">Show individual tool calls</span>
+            <span class="mc-tool-wide" title="Show individual tool calls">☷</span>
             <span class="mc-tool-compact" aria-hidden="true">Ungroup</span>
           </button>
   );
@@ -1710,6 +1724,11 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   });
   if (exchange && !landed.current && !visibleExchange)
     return <p role="status" data-exchange-unavailable>This exact exchange is unavailable in the current window.</p>;
+  const context = conv.entry.descriptor.context;
+  const origin = store.nodes.get(conv.node);
+  const task = context && !context.stale && context.generation === conv.generation &&
+    conv.entry.activity_stale === false && origin?.status === "healthy" && origin.delivery === "live" &&
+    !origin.history_hidden && !store.reconnecting && !nodeIsStale(store, origin) ? context.task : undefined;
   const details = (
     <section id="mc-session-details" class="mc-session-details mc-inspector" aria-label="Session details" hidden={!detailsOpen}
       onKeyDown={(event) => {
@@ -1727,16 +1746,26 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         }}>{pinned ? "Unpin" : "Pin"}</button>
         <button type="button" class="mc-btn" aria-label="Close details" onClick={() => { setDetailsOpen(false); detailsButton.current?.focus(); }}>×</button>
       </div>
-      {summary ? <p>{conv.harness} · {conv.node} · {rows.length} messages in view</p> : null}
+      <p class="mc-participant"><Avatar name={conv.name}/><strong>{conv.name}</strong></p>
+      <p>{conv.harness} · {conv.node}</p>
+      {task ? <><h3>Current work</h3><p>{task}</p></> : null}
+      {requests.filter(r => r.decide).map(r => <p key={r.key}><a href={requestsHref(r.key)}>{r.what}</a></p>)}
+      {summary ? <p>{rows.length} messages in view</p> : null}
       {peers.length > 1 ? <label class="mc-host">Exchange
         <select data-exchange value={isolated} onChange={e => setPeer(e.currentTarget.value)}>
           <option value="">All participants</option>
           {peers.map(id => <option key={id} value={id}>{names(id).text}</option>)}
         </select>
       </label> : null}
-      <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
+      <h3>Participants</h3>
+      {peers.map(id => <p key={id} class="mc-participant"><Avatar name={names(id).text}/>{names(id).text}</p>)}
+      <h3>Reading position</h3>
+      <p>{place.anchor ? "Reading earlier entries" : store.wsOpen ? "Following live" : "Disconnected"}</p>
+      <details class="mc-prefs"><summary>Stream filters</summary>
+        <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
+      </details>
           <p class="mc-conv-meta">
-            <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
+            <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>{" · "}
             <SessionStatus client={client} node={conv.node} id={conv.id} detailed />
           </p>
         <details class="mc-coverage" data-coverage>
@@ -2021,13 +2050,13 @@ export function App({ client }: { client: Client }) {
       <header class="mc-bar">
         <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null && !nodeRoute && !traffic) || drawerOpen)}
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
-        <h1>Mission Control <span class="mc-preview">preview</span></h1>
+        <h1><Icon d="M2 4l6 8-6 8M9 4l6 8-6 8M22 4l-6 8 6 8"/> Mission Control</h1>
         <a class="mc-tabs" aria-current={!traffic && !nodeRoute && requestsRoute === null ? "page" : undefined}
-          href={last ? formatHash(last) : "#/"}>Sessions</a>
-        {!client.viewer ? <a class="mc-tabs" aria-current={traffic ? "page" : undefined} href="#/graph">Graph</a> : null}
+          href={last ? formatHash(last) : "#/"}><Icon d="M3 3h18v14H9l-6 4zM7 8h10M7 12h7"/>Sessions</a>
+        {!client.viewer ? <a class="mc-tabs" aria-current={traffic ? "page" : undefined} href="#/graph"><Icon d="M7 5h10M5 7l7 12 7-12M3 3h4v4H3zM17 3h4v4h-4zM10 17h4v4h-4z"/>Graph</a> : null}
         {nodeRoute || all.length ? <a class="mc-tabs" aria-current={nodeRoute ? "page" : undefined}
-          href={nodeRoute || nodeHash(last?.node ?? all[0].node)}>Nodes</a> : null}
-        <a class="mc-tabs" aria-current={requestsRoute !== null ? "page" : undefined} href={requestsHref()}>Requests</a>
+          href={nodeRoute || nodeHash(last?.node ?? all[0].node)}><Icon d="M3 3h18v7H3zM3 14h18v7H3zM6 6h3M6 17h3"/>Nodes</a> : null}
+        <a class="mc-tabs" aria-current={requestsRoute !== null ? "page" : undefined} href={requestsHref()}><Icon d="M3 12l3-8h12l3 8v8H3zM3 12h5l2 3h4l2-3h5"/>Requests {waiting.size ? <b aria-hidden="true">{waiting.size}</b> : null}</a>
         <ConnectionStatus client={client} />
         <a class="mc-btn" href="/">Current view</a>
         {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
