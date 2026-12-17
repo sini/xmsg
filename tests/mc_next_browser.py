@@ -951,6 +951,8 @@ def click_session_option(page, target):
             return
         filters.click()
     details = open_session_details(page)
+    if not target.is_visible():
+        page.locator(".mc-prefs summary").click()
     target.click()
     details.click()
 
@@ -1749,11 +1751,12 @@ def sessions(page, group):
 
 
 def cell_picker_active_first(run):
-    """Active sessions first, by most recent activity; ended and lost ones behind one counted line, kept per tab."""
+    """Hosts and active sessions within each host follow recency. Inactive rows stay folded per tab."""
     run.fx.ended = True
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
-        want = [conv_key(BOX, BUILD), conv_key(WS1, LEAD), conv_key(BOX, AUDIT), conv_key(WS1, QUIET)]
+        assert page.locator(".mc-host-title").all_text_contents() == [BOX, WS1]
+        want = [conv_key(BOX, BUILD), conv_key(BOX, AUDIT), conv_key(WS1, LEAD), conv_key(WS1, QUIET)]
         assert sessions(page, "active") == want, sessions(page, "active")
         toggle = page.locator("[data-inactive-toggle]")
         expect(toggle).to_have_text("2 inactive (show)")
@@ -3844,6 +3847,8 @@ def cell_a11y_keyboard_and_roles(run):
         expect(page.get_by_role("button", name="Status dot key")).to_be_visible()
         expect(page.get_by_role("combobox", name="Host")).to_be_visible()
         open_session_details(page)
+        page.locator(".mc-prefs summary").focus()
+        page.keyboard.press("Enter")
         expect(page.get_by_role("toolbar", name="Stream filters")).to_be_visible()
         expect(page.get_by_role("button", name="User", exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="Sends", exact=True)).to_be_visible()
@@ -5263,6 +5268,7 @@ def cell_catch_up_header(run):
                 await new Promise(requestAnimationFrame);
                 return before.every((box, index) => box !== null && box === measure(selectors[index]));
             }""", timeout=5000)
+            page.locator(".mc-prefs summary").click()
             page.get_by_role("button", name="Tool calls", exact=True).focus()
             page.keyboard.press("Escape")
             expect(details).to_be_focused()
@@ -6172,8 +6178,8 @@ MUTANTS = [
     ("ignore-notice-resize", "return-exact-delayed", "app.tsx",
      "      if (notices) this.resizeObserver.observe(notices);", ""),
     ("snap-back-after-drag", "return-exact-delayed", "app.tsx",
-     "  private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };",
-     "  private onReaderInput = () => { this.restoring = false; this.pendingSendPin = null; };"),
+     "  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };",
+     "  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pendingSendPin = null; };"),
     ("lost-contact-hidden", "lost-contact", "app.tsx",
  "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),
     ("stale-running-stays-green", "stuck-running-decays", "../../mc-roster/src/status.ts",
