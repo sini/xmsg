@@ -1,6 +1,6 @@
 import { h, Fragment } from "preact";
 import { useEffect, useState } from "preact/hooks";
-import { resolveAddressName } from "../../mc-roster/src/projection.ts";
+import { resolveAddressName, type ChannelRow } from "../../mc-roster/src/projection.ts";
 import type { ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
 import { describeStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { type Conversation, attestedGeneration, choiceRequestKey, decisionKey, exactConversationHash, requestsHref } from "./model.ts";
@@ -38,6 +38,13 @@ export function NodeView({ client, node, conversations, now }: {
   const execution = client.executorRead(node) === "ok" ? store.executors.get(node)?.sessions : undefined;
   const delayed = nodeIsStale(store, source) || source.delivery === "delayed" || store.reconnecting;
   const cursor = history?.store.historyCursor;
+  const routes = new Map<string, { row: ChannelRow; count: number }>();
+  for (const row of history?.store.channelRows ?? []) {
+    const key = row.rowKind === "message" && row.from && row.to ? JSON.stringify([row.from, row.to]) : row.key;
+    const prior = routes.get(key);
+    routes.set(key, { row: prior && row.rowKind === "message" && prior.row.rowKind === "message" &&
+      prior.row.latest_at > row.latest_at ? prior.row : row, count: (prior?.count ?? 0) + 1 });
+  }
   const current = selected ? endpointRows.find((c) => exactConversationHash(c) === selected) : endpointRows[0];
   return <section class="mc-split" data-node-view aria-label="Node">
     <div class="mc-canvas mc-route-scroll">
@@ -76,8 +83,8 @@ export function NodeView({ client, node, conversations, now }: {
     {history?.store.historyTruncated || history?.store.channelNewerGap ? <p role="status">History incomplete.</p> : null}
     {client.viewer ? <p>History unavailable to this sign-in.</p> : <>
       {history?.error ? <p role="status">History unavailable.</p> : null}
-      <ul>{history?.store.channelRows.map((row) => <li key={row.key}>
-        {row.rowKind === "gap" ? "History gap" : `${row.from ? resolveAddressName(store, row.from, names).text : "Hidden sender"} → ${row.to ? resolveAddressName(store, row.to, names).text : "Hidden recipient"} · ${formatWhen(row.latest_at, now)}`}
+      <ul>{[...routes].reverse().map(([key, { row, count }]) => <li key={key}>
+        {row.rowKind === "gap" ? "History gap" : `${row.from ? resolveAddressName(store, row.from, names).text : "Hidden sender"} → ${row.to ? resolveAddressName(store, row.to, names).text : "Hidden recipient"} · ${formatWhen(row.latest_at * 1000, now)} · ${count} observed`}
       </li>)}</ul>
       {history?.store.historyLoaded && !history.store.channelRows.length && !cursor ? <p>No retained exchanges.</p> : null}
       {history?.pending !== undefined ? <p role="status">Loading history…</p> : null}
