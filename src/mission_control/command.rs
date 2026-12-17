@@ -6044,6 +6044,11 @@ pub(super) mod tests {
         assert_eq!(receipt.body["outcome"], "admitted");
         let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
         assert_eq!(receipt.body["executor"], replay.body["executor"]);
+        let request_id = format!("{:032x}", 5);
+        let recovered = lookup(&issuer, &native.record, "http", &request_id).unwrap();
+        assert_eq!(receipt.body["receipt_id"], replay.body["receipt_id"]);
+        assert_eq!(receipt.body["receipt_id"], recovered.body["receipt_id"]);
+        assert_eq!(receipt.body["executor"], recovered.body["executor"]);
         assert!(no_connection(&listener).await);
     }
 
