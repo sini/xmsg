@@ -264,6 +264,8 @@ class Fixture:
         self.reply_id_connections = set()
         self.exact_reply_texts = {}
         self.hold_latest_history = False
+        self.defer_session_pages = False
+        self.deferred_session_pages = {}
         self.hold_older_history = False
         self.read_continuity = True
         # Executor views by node; LAP's executor is unreachable, so the fleet is not fully read.
@@ -535,10 +537,16 @@ class Fixture:
             if conn not in self.reply_id_connections:
                 items = [{**item, "event": {key: value for key, value in item["event"].items() if key != "pushed_id"}}
                          for item in items]
-            ws_send_text(conn, json.dumps({
+            reply = {
                 "v": 1, "type": "history_page", "re": msg["id"], "retained_from": NOW_MS - 86_400_000,
                 "truncated": False, "items": items,
-                **({"before": next_before} if next_before else {})}))
+                **({"before": next_before} if next_before else {})}
+            if self.defer_session_pages and msg["scope"]["kind"] == "session":
+                with self.cond:
+                    self.deferred_session_pages[before] = (conn, reply)
+                    self.cond.notify_all()
+            else:
+                ws_send_text(conn, json.dumps(reply))
         elif t == "message_body":
             mid = msg["message_id"]
             self.body_attempts.setdefault(mid, []).append(time.monotonic())
@@ -4371,7 +4379,7 @@ def cell_selected_session_reconnect(run):
     context, page = run.page(conv_hash(WS1, LEAD))
     try:
         region = page.locator("[data-stream]")
-        anchor = region.locator("[data-item='msg:scoped-reconnect-20:']")
+        anchor = region.locator("[data-item='msg:scoped-reconnect-8:']")
         missed = region.locator("[data-item='msg:scoped-reconnect-42:']")
         click_session_option(page, page.get_by_role("button", name="Messages", exact=True))
         expect(anchor).to_be_attached()
@@ -4382,8 +4390,9 @@ def cell_selected_session_reconnect(run):
             stream.dispatchEvent(new Event('scroll'));
         }""")
         expect(anchor).to_be_in_viewport()
-        expect(anchor).to_contain_text(BODIES["scoped-reconnect-20"])
+        expect(anchor).to_contain_text(BODIES["scoped-reconnect-8"])
         measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
+        assert region.evaluate("s => s.scrollHeight - s.scrollTop - s.clientHeight > 4"), "reader still at live edge"
         before = anchor.evaluate(measure)
         initial = len(frames_of(run.fx, "history"))
         run.fx.session_history_pages[None] = (retained + [item(42)], "refresh-tail")
@@ -4393,7 +4402,7 @@ def cell_selected_session_reconnect(run):
         page.wait_for_function("() => !!document.querySelector('[data-send]')?.disabled")
         with run.fx.cond:
             assert run.fx.cond.wait_for(lambda: bool(run.fx.held_continuity), timeout=5)
-        expect(anchor).to_contain_text(BODIES["scoped-reconnect-20"])
+        expect(anchor).to_contain_text(BODIES["scoped-reconnect-8"])
         expect(missed).to_have_count(0)
         assert abs(anchor.evaluate(measure) - before) <= 2
         assert len(frames_of(run.fx, "history")) == initial
@@ -5563,23 +5572,48 @@ def cell_older_page_session_legacy_reconnect(run):
         ), f"session history cursor reissued before continuity_ready: {run.fx.frames[reconn_start:]}"
         conn, ready = run.fx.held_continuity.pop()
         run.fx.hold_continuity_ready = False
+        def release_page(cursor):
+            with run.fx.cond:
+                assert run.fx.cond.wait_for(lambda: cursor in run.fx.deferred_session_pages, timeout=5)
+                channel, reply = run.fx.deferred_session_pages.pop(cursor)
+            ws_send_text(channel, json.dumps(reply))
+
+        run.fx.defer_session_pages = True
         ws_send_text(conn, json.dumps(ready))
         with run.fx.cond:
-            assert run.fx.cond.wait_for(
-                lambda: any(f.get("type") == "history" and f.get("scope", {}).get("kind") == "session" and f.get("before") == "sess-older-1" for f in run.fx.frames[reconn_start:]),
-                timeout=5,
-            )
-        expect(region.locator("[data-item='msg:m-sess-older-1:']")).to_have_count(1)
-
-        # 2. Missing/removed session node across reconnect must not replay sess-older-2.
-        expect(load_earlier).to_be_enabled()
-        run.fx.hold_older_history = True
-        load_earlier.evaluate("button => button.click()")
+            assert run.fx.cond.wait_for(lambda: "sess-older-1" in run.fx.deferred_session_pages, timeout=5)
+        expect(load_earlier).to_be_disabled()
+        page.evaluate("""() => {
+            const observer = new MutationObserver(() => {
+                const stream = document.querySelector("[data-stream]");
+                if (!stream?.querySelector("[data-item='msg:m-sess-older-1:']")) return;
+                const button = [...stream.querySelectorAll("button")].find(b => b.textContent.trim() === "Load earlier");
+                if (!button || button.disabled) return;
+                observer.disconnect();
+                window.earlierClicked = true;
+                button.click();
+            });
+            observer.observe(document.body, { childList: true, attributes: true, subtree: true });
+        }""")
+        # Deliver page one after the subscriptions and their pending render effects.
+        wait_quiet(page, 500)
+        release_page("sess-older-1")
+        anchor = region.locator("[data-item='msg:m-sess-older-1:']")
+        expect(anchor).to_have_count(1)
+        expect(region.get_by_role("button", name="Loading history…")).to_be_disabled()
+        assert not page.evaluate("window.earlierClicked")
+        measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
+        before = anchor.evaluate(measure)
+        release_page(None)
+        page.wait_for_function("() => window.earlierClicked === true")
         with run.fx.cond:
-            assert run.fx.cond.wait_for(
-                lambda: any(f.get("type") == "history" and f.get("scope", {}).get("kind") == "session" and f.get("before") == "sess-older-2" for f in run.fx.frames),
-                timeout=5,
-            )
+            assert run.fx.cond.wait_for(lambda: "sess-older-2" in run.fx.deferred_session_pages, timeout=5)
+        cursors = [f.get("before") for f in run.fx.frames[reconn_start:]
+                   if f.get("type") == "history" and f.get("scope", {}).get("kind") == "session"]
+        assert cursors == ["sess-older-1", None, "sess-older-2"], cursors
+        assert abs(anchor.evaluate(measure) - before) <= 2
+        run.fx.defer_session_pages = False
+        # 2. Missing/removed session node across reconnect must not replay sess-older-2.
         removed_start = len(run.fx.frames)
         run.fx.visible_nodes = {BOX, LAP}
         run.fx.hold_continuity_ready = True

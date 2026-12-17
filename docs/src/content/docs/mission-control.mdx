@@ -362,7 +362,9 @@ In this first version you can:
   Planned: Next requests the selected session’s newest retained messages separately from fleet
   history. With an older collector, it searches up to two earlier fleet pages if the first page
   has no messages for the selection. After reconnect, Next refreshes the selected messages once
-  the read scope is confirmed. The transcript keeps its own paging position. When you are away
+  the read scope is confirmed. If an older page was interrupted, Next finishes it and shows
+  **Loading history…** while it refreshes. When **Load earlier** becomes available again,
+  it requests the next older page. The transcript keeps its own paging position. When you are away
   from the bottom, **Jump to live** takes you back to the tail. At the tab's 2,000-row xmsg
   limit, loading earlier entries keeps the reading window contiguous and drops rows from its
   newest end. **Jump to latest** keeps your place until the newest xmsg page arrives.

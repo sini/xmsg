@@ -1874,6 +1874,10 @@ export class Client {
       view.store.applyMessage(msg, 0, Date.now());
     } else return false;
     view.pending = undefined;
+    // Reserve the pending same-scope refresh before a click can consume it as an older read.
+    if (msg.type === "history_page" && view.endpoint && view.refreshNeeded && this.has("read_continuity")) {
+      this.requestScopedHistory(view.key, view.node, view.endpoint);
+    }
     this.emit("data");
     return true;
   }

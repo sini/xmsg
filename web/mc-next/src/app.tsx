@@ -1606,7 +1606,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const earlierControl = canPageXmsg || canPageHarness ? (
     <button type="button" class="mc-btn" disabled={!wsOpen || paging} onClick={() => loadEarlier()}
       data-harness-retry={mine?.error ? "" : undefined}>
-      {mine?.error || historyError ? "Try again" : mine?.page && !mine.page.newest_first ? "Load more" : "Load earlier"}
+      {scopedHistory?.store.historyRequest?.refresh ? "Loading history…" : mine?.error || historyError ? "Try again" : mine?.page && !mine.page.newest_first ? "Load more" : "Load earlier"}
     </button>
   ) : null;
   const byId = new Map(all.map((c) => [c.id, c.name]));
