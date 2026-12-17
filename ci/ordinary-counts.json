@@ -6,6 +6,7 @@
       "darwin": 1935
     },
     "additions": [
+      {"tests": 2, "desc": "relay text batch audit commit failure and stall tests"},
       {"tests": 1, "desc": "agy fdinfo_flock_holders overlay st_dev mismatch regression test"},
       {"tests": 1, "desc": "managed Codex relay selects its private backend with a shared home", "platforms": ["linux"]},
       {"tests": 2, "desc": "managed Codex backend and thread admission and relay UID tests"},

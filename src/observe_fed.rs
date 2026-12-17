@@ -1914,6 +1914,8 @@ pub(crate) fn read_texts(
     if bytes > budget {
         return Err(unavailable());
     }
+    let audit = db.unchecked_transaction().map_err(|_| unavailable())?;
+    let db = &*audit;
     for (item, row) in items.iter().zip(&mut out) {
         if std::time::Instant::now() >= deadline {
             break;
@@ -1969,6 +1971,7 @@ pub(crate) fn read_texts(
         bytes = new_bytes;
         *row = result;
     }
+    audit.commit().map_err(|_| unavailable())?;
     Ok(out)
 }
 
