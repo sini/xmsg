@@ -363,6 +363,8 @@ pub(crate) struct ApprovalChannelPendingQuery {
     pub(crate) operation: ApprovalChannelQueryKind,
     pub(crate) session_id: String,
     pub(crate) generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) review_ref: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -380,6 +382,8 @@ pub(crate) struct ApprovalChannelReviewQuery {
     generation: u64,
     approval_id: String,
     carrier: ApprovalChannelCarrier,
+    #[serde(default)]
+    pub(crate) review_detail: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
