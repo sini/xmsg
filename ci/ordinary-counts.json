@@ -242,6 +242,7 @@
       {"tests": 1, "desc": "Sessions Launches idempotency, intent conflict and destination authority"},
       {"tests": 1, "desc": "Sessions GetExecution resolves the admitted launch receipt"},
       {"tests": 1, "desc": "Codex executor launch suppresses the unavailable hook note"},
+      {"tests": 1, "desc": "MCP agent socket read survives peer close after write"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
