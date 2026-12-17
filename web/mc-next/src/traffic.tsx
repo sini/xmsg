@@ -140,7 +140,7 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
   }) {
     const store = client.store;
     const args = new URLSearchParams(query);
-    const [inspector, inspect] = useState(true);
+    const [inspector, inspect] = useState(() => window.matchMedia("(min-width:1121px)").matches);
     const minutes = Number(args.get("minutes") ?? 15);
     const node = args.get("node") ?? "";
     const direction = args.get("direction") ?? "";
@@ -254,7 +254,9 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
                 <td><button type="button" class="mc-btn" onClick={() => { apply("edge", edge.key); inspect(true); }}>
                   {label(edge.from)} → {label(edge.to)}</button></td>
                 <td>{formatWhen(Math.max(...edge.rows.map((row) => row.latest_at)) * 1000, now)}</td>
-                <td><a class="mc-btn" href={`#/channel?${next}`}>{edge.rows.length} observed rows</a></td>
+                <td><a class="mc-btn" href={`#/channel?${next}`} onClick={() => {
+                  if (window.matchMedia("(max-width:1120px)").matches) inspect(false);
+                }}>{edge.rows.length} observed rows</a></td>
               </tr>;
             })}</tbody>
           </table>}
