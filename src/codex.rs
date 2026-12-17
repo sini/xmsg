@@ -4121,13 +4121,20 @@ mod readonly_attribution_tests {
             );
             return;
         }
+        // This test fixture simulates 200 external Codex writer-lock flock fds alongside the
+        // daemon's 201 watcher fds in a single process (401 fds > macOS default soft 256).
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur < 1024 {
+            rl.rlim_cur = rl.rlim_max.min(1024);
+            unsafe {
+                libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+            }
+        }
         let mut f = fixture();
         for (index, id) in inventory_ids().enumerate() {
             let pid = 101 + index as u32;
             fixture_owner(&f.config.proc_root, pid);
             root_with_owner(&mut f, &id, 7, pid);
-            // Release the simulated Codex writer-lock fd immediately; the daemon only holds O_EVTONLY.
-            f.locks.clear();
         }
         assert_inventory_budget(&inventory_state(&mut f));
     }
