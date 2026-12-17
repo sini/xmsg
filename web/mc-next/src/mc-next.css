@@ -149,7 +149,7 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
   padding: .35rem .75rem;
 }
 .mc-session-identity { display: flex; align-items: baseline; gap: .55rem; flex: 1; min-width: 0; }
-.mc-session-identity h2, .mc-session-origin, .mc-session-identity .mc-status { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-session-identity h2, .mc-session-origin { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-session-origin, .mc-session-identity .mc-status { font-size: .85rem; }
 .mc-session-origin { color: var(--muted); }
 .mc-session-disclosure { flex: none; }
@@ -228,8 +228,8 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
 @container mc-pane (min-width:58rem){
   .mc-conv-head{display:flex;gap:.8rem;padding:.6rem 1rem}
   .mc-session-row:first-child{display:contents}
-  .mc-session-controls{order:-1;flex:1}
-  .mc-session-identity{order:-2;flex:0 1 18rem}
+  .mc-session-controls{order:-1;max-width:50%}
+  .mc-session-identity{order:-2;flex:1}
   .mc-session-identity h2{flex-shrink:0;max-width:70%}
 
 }
@@ -290,3 +290,7 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
 .mc-inspector h3{margin:1.3rem 0 .5rem}
 .mc-inspector p{margin:.6rem 0}
 @media(max-width:48rem){.mc-tabs svg,.mc-tabs b{display:none}}
+.mc-session-identity .mc-status{flex:none;white-space:nowrap}
+.mc-req-review p{font-size:.85rem;margin:.35rem 0}
+.mc-participant{overflow-wrap:anywhere}
+@container mc-pane (max-width:40rem){.mc-session-origin{display:none}}
