@@ -181,6 +181,8 @@ export function jobKey(job: FetchJob): string {
   return `${job.kind}\0${bodyTextKey(job.node, job.messageId, job.receipt)}\0${job.seq ?? ""}`;
 }
 
+const TRANSIENT_LIVE = new Set(["rate_limited", "unavailable", "busy", "timeout", "reconnecting"]);
+
 export class Client {
   readonly store = new RosterStore();
   /** Why protected content was last cleared (a revocation, a policy change, an expired lease). */
@@ -1812,7 +1814,10 @@ export class Client {
           }
           const id = this.nextId++;
           view.timing.requests++;
-        view.request = { id, sub: `harness-${id}` };
+          view.request = { id, sub: `harness-${id}` };
+          this.executorRetry.track(`hl:${view.key}`, id, () => {
+            if (this.harnessLiveSocket === ws && this.harnessLive === view) ws.close(4000, "harness live deadline");
+          }, 2_500);
           ws.send(JSON.stringify({ v: 1, type: "harness_live", id, sub: view.request.sub, node,
             query: { session, checkpoint: view.checkpoint ?? null, ...(this.has("harness_live_timestamps") ? { timestamps: true } : {}) } }));
         } else {
@@ -1833,7 +1838,7 @@ export class Client {
       if (event.code === 4409) view.state = "unsupported";
       if (view.state !== "gap" && view.state !== "unsupported" && view.state !== "error") {
         view.state = "reconnecting";
-        const delay = Math.min(RECONNECT_CAP_MS, RECONNECT_BASE_MS * 2 ** this.harnessLiveAttempt++);
+        const delay = reconnectDelay(this.harnessLiveAttempt++);
         this.harnessLiveTimer = window.setTimeout(() => {
           this.harnessLiveTimer = undefined;
           if (this.harnessLive === view) this.watchHarnessLive(view.key, view.binding, view.node, view.session);
@@ -1850,6 +1855,7 @@ export class Client {
     if (this.harnessLiveTimer !== undefined) window.clearTimeout(this.harnessLiveTimer);
     this.harnessLiveTimer = undefined;
     this.harnessLiveAttempt = 0;
+    this.executorRetry.reset(`hl:${view.key}`);
     const ws = this.harnessLiveSocket;
     this.harnessLiveSocket = null;
     this.harnessLive = null;
@@ -1866,14 +1872,20 @@ export class Client {
   }
 
   private settleHarnessLive(ws: WebSocket, view: HarnessLiveView, msg: ServerMessage): void {
+    if (this.harnessLive !== view || this.harnessLiveSocket !== ws) return;
+    const laneKey = `hl:${view.key}`;
     const request = view.request;
     if (msg.type === "harness_live_end") {
       if (request?.sub === msg.sub) ws.close(1000, "stream ended");
       return;
     }
     if (msg.type === "error" && request && msg.re === request.id) {
-      const canRetryBinding = msg.code === "not_found_or_denied" && view.checkpoint !== undefined;
-      if (msg.code !== "rate_limited" && !canRetryBinding) {
+      const nodeView = this.store.nodes.get(view.node);
+      const stillAuthorized = this.admitted && nodeView?.status === "healthy" && !nodeView.history_hidden
+        && nodeView.endpoints.some((ep) => ep.descriptor.id === view.session || ep.descriptor.id.startsWith(`${view.session}@`));
+      const retryable = TRANSIENT_LIVE.has(msg.code) || (msg.code === "not_found_or_denied" && stillAuthorized);
+      if (!retryable) {
+        this.executorRetry.reset(laneKey);
         view.rows = [];
         view.checkpoint = undefined;
         view.state = msg.code === "unsupported" ? "unsupported" : "error";
@@ -1894,6 +1906,7 @@ export class Client {
       ? f.snapshot || previous.incarnation !== p.incarnation
         || (fresh[0] && fresh[0].offset !== previous.offset + 1)
       : !f.snapshot)) {
+      this.executorRetry.reset(laneKey);
       view.state = "gap";
       view.rows = [];
       view.checkpoint = undefined;
@@ -1904,7 +1917,14 @@ export class Client {
       view.checkpoint = { incarnation: p.incarnation, offset: f.snapshot ? p.watermark
         : fresh[fresh.length - 1]?.offset ?? previous?.offset ?? 0 };
       view.state = "live";
-      this.harnessLiveAttempt = 0;
+      if (f.snapshot || fresh.length > 0) {
+        this.harnessLiveAttempt = 0;
+        this.executorRetry.ack(laneKey, request.id);
+        this.executorRetry.useful(laneKey);
+      }
+      this.executorRetry.track(laneKey, request.id, () => {
+        if (this.harnessLiveSocket === ws && this.harnessLive === view) ws.close(4000, "harness live stalled");
+      }, 4_000);
     }
     this.emit("data");
   }
