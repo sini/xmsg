@@ -456,7 +456,13 @@ fn recv_notify_datagram(
     timeout: Duration,
     guard: &mut ChildGuard,
 ) -> String {
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let sock_path = sock
+        .local_addr()
+        .ok()
+        .and_then(|addr| addr.as_pathname().map(|p| p.display().to_string()))
+        .unwrap_or_else(|| "<unnamed>".to_string());
     let mut buf = [0u8; 1024];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -469,11 +475,17 @@ fn recv_notify_datagram(
                     continue;
                 }
                 let diag = guard.format_timeout_diagnostics();
-                panic!("expected sd_notify datagram within {timeout:?}: {err}; {diag}");
+                let elapsed = start.elapsed();
+                panic!(
+                    "expected sd_notify datagram within {timeout:?} (elapsed={elapsed:?}, sock={sock_path}): {err}; {diag}"
+                );
             }
             Err(err) => {
                 let diag = guard.format_timeout_diagnostics();
-                panic!("expected sd_notify datagram within {timeout:?}: {err}; {diag}");
+                let elapsed = start.elapsed();
+                panic!(
+                    "expected sd_notify datagram within {timeout:?} (elapsed={elapsed:?}, sock={sock_path}): {err}; {diag}"
+                );
             }
         }
     }
@@ -1882,15 +1894,29 @@ async fn oracle_6_refuses_bad_fd_type_s1_bad_names_and_s2_addr_mismatch() {
         .stderr(std::process::Stdio::piped());
 
         configure_systemd_fds(&mut cmd, vec![raw_fd], true);
-        let out = tokio::time::timeout(Duration::from_secs(5), cmd.output())
+        let start = Instant::now();
+        let child = cmd.spawn().expect("spawn xmsg serve for refusal");
+        let mut guard = ChildGuard::new(child);
+        let status = match tokio::time::timeout(Duration::from_secs(5), guard.child_mut().wait())
             .await
-            .expect("process must exit quickly on refusal")
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        {
+            Ok(res) => res.expect("wait on refusal child"),
+            Err(_) => {
+                let diag = guard.format_timeout_diagnostics();
+                let elapsed = start.elapsed();
+                panic!(
+                    "case '{case_name}' process must exit quickly on refusal (elapsed={elapsed:?}, run_dir={}): {diag}",
+                    run_dir.display()
+                );
+            }
+        };
+        if let Some(handle) = guard.stderr_reader.take() {
+            let _ = handle.join();
+        }
+        let stderr = guard.stderr_buf.lock().unwrap().clone();
         assert!(
-            !out.status.success(),
-            "case '{case_name}' must exit non-zero, got {:?}, stderr: {stderr}",
-            out.status
+            !status.success(),
+            "case '{case_name}' must exit non-zero, got {status:?}, stderr: {stderr}",
         );
         assert!(
             stderr.contains(expected_substr),
