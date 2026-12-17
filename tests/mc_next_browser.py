@@ -5612,7 +5612,8 @@ def cell_node_view(run):
     run.fx.nodes = node_fixture
     receipt = {"kind": "exchange", "node": WS1, "event": event(
         900, NOW - 1200, "message_recorded", f"older@{WS1}", LEAD, "node-history-older", "not_recorded")}
-    run.fx.earlier_history = [receipt]
+    run.fx.earlier_history = [receipt, {"kind": "exchange", "node": WS1, "event": event(
+        901, NOW - 1260, "message_recorded", f"older@{WS1}", LEAD, "node-history-same-route", "not_recorded")}]
     run.fx.history_before = "node-older"
     context = run.browser.new_context(viewport=run.viewport)
     page = context.new_page()
@@ -5653,7 +5654,9 @@ def cell_node_view(run):
                 for f in run.fx.frames), timeout=5)
         run.fx.hold_older_history = False
         ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
-        expect(view.get_by_text(re.compile(r"older →"))).to_have_count(1, timeout=12000)
+        older = view.get_by_text(re.compile(r"older →"))
+        expect(older).to_have_count(1, timeout=12000)
+        expect(older).to_contain_text("10:46 UTC · 2 observed")
         assert len([f for f in frames_of(run.fx, "history") if f["scope"] == scope and f.get("before") == "node-older"]) == 2
 
         page.goto(f"{run.origin}{action}")
