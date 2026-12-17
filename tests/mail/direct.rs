@@ -866,4 +866,27 @@ async fn mail_acceptance_retains_past_message_ttl_and_returns_gap_after_deadline
     assert_eq!(counts(&node), (2, 2));
     assert_eq!(svc_queued(&node.db.lock().unwrap()), 2);
     assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
+    assert_eq!(
+        storage::count_unbounded_mail_acceptance(&node.db.lock().unwrap()).unwrap(),
+        1
+    );
+
+    // Negative cells: malformed or unauthorized admission with a past deadline stays refused, never Gap.
+    let mut malformed = bounded.clone();
+    malformed.intent_id = "picg-malformed-past".into();
+    malformed.service_only = false;
+    malformed.expires_at = Some(storage::now_epoch_secs() - 10);
+    assert_eq!(
+        client.submit(malformed).await.unwrap_err().code(),
+        tonic::Code::InvalidArgument
+    );
+
+    let mut unauthorized = bounded.clone();
+    unauthorized.intent_id = "picg-unauthorized-past".into();
+    unauthorized.asserted_origin = "unknown-origin".into();
+    unauthorized.expires_at = Some(storage::now_epoch_secs() - 10);
+    assert_eq!(
+        client.submit(unauthorized).await.unwrap_err().code(),
+        tonic::Code::PermissionDenied
+    );
 }
