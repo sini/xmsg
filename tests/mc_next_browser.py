@@ -5549,6 +5549,47 @@ def cell_older_page_session_legacy_reconnect(run):
         legacy_ctx.close()
 
 
+def cell_exact_exchange(run):
+    from urllib.parse import quote
+    old_nodes, old_caps = run.fx.nodes, run.fx.caps
+    def nodes():
+        values = old_nodes()
+        values[0]["endpoints"][0]["activity_stale"] = False
+        return values
+    run.fx.nodes = nodes
+    run.fx.caps = lambda: [*old_caps(), "recipient_body"]
+    receipt = dict(sender=BUILD, recipient=LEAD, state_epoch="e1", incarnation=1)
+    mid = "proof-exchange"
+    BODIES[mid] = "Exact exchange message"
+    run.fx.extra_history = [{"kind":"exchange","node":WS1,"event":event(
+        901, NOW - 700, "arrival", BUILD, LEAD, mid, "retained_at_capture", recipient_receipt=receipt)}]
+    target = conv_hash(WS1, LEAD) + "/e1?exchange=" + quote("msg:" + mid + ":", safe="")
+    context, page = run.page()
+    try:
+        page.goto(run.origin + "/next/" + target)
+        row = page.locator('[data-item="msg:proof-exchange:"]')
+        expect(row).to_be_in_viewport()
+        expect(row).to_be_focused()
+        expect(page.locator('[data-item="msg:m-0:"]')).to_be_attached()
+        page.go_back()
+        expect(page.locator("[data-conversation]")).to_have_count(0)
+        for wrong in (target.replace("proof-exchange", "absent"), target.replace("/e1?", "/e2?"),
+                      target.replace("/e1?", "?")):
+            page.goto(run.origin + "/next/" + wrong)
+            expect(page.locator("[data-exchange-unavailable]")).to_be_visible()
+            expect(page.locator("[data-composer]")).to_have_count(0)
+        page.goto(run.origin + "/next/" + target)
+        expect(row).to_be_focused()
+        run.fx.lead_incarnation = 2
+        run.fx.heartbeat()
+        expect(page.locator("[data-exchange-unavailable]")).to_be_visible()
+        expect(page.locator("[data-composer]")).to_have_count(0)
+    finally:
+        context.close()
+        run.fx.nodes, run.fx.caps = old_nodes, old_caps
+        BODIES.pop(mid, None)
+
+
 def cell_node_view(run):
     run.fx.attest = True
     run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(), push=False)
@@ -5725,6 +5766,7 @@ def cell_traffic_graph(run):
 
 CELLS = {
     "traffic-graph": cell_traffic_graph,
+    "exact-exchange": cell_exact_exchange,
     "node-view": cell_node_view,
     "older-page-reconnect-reissue": cell_older_page_reconnect_reissue,
     "older-page-session-legacy-reconnect": cell_older_page_session_legacy_reconnect,
@@ -5888,7 +5930,7 @@ MUTANTS = [
     ("graph-channel-ignores-edge", "traffic-graph", "traffic.tsx",
      'channel ? { kind: "node", from, to } : undefined', "undefined"),
     ("node-link-follows-replacement", "node-view", "app.tsx",
-     " && (!exactRoute || exactConversationHash(c) === location)", ""),
+     " && (!exactRoute || exactConversationHash(c) === sectionHash)", ""),
     ("node-review-ignores-grant", "node-view", "node.tsx",
      ' && client.canDecide(c.node)', ""),
     ("node-review-follows-rebound-execution", "node-view", "app.tsx",
