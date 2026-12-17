@@ -532,23 +532,35 @@ async fn unregistered_conversation_is_listed_queued_and_delivered_before_any_hoo
 }
 
 struct HoldEnvGuard {
-    _dir: TempDir,
+    _dir: Option<TempDir>,
     path: PathBuf,
-    prev: Option<std::ffi::OsString>,
 }
 
 impl HoldEnvGuard {
-    fn new() -> Self {
-        let dir = tempdir().unwrap();
-        let path = dir.path().to_path_buf();
-        let prev = std::env::var_os("XMSG_TEST_HOLD_DIR");
-        // SAFETY: tests in this file serialize via `SERIAL`.
-        unsafe { std::env::set_var("XMSG_TEST_HOLD_DIR", &path) };
-        HoldEnvGuard {
-            _dir: dir,
-            path,
-            prev,
+    fn run_in_child(test_name: &str) -> Option<Self> {
+        if std::env::var("XMSG_TEST_HOLD_CHILD").as_deref() == Ok(test_name) {
+            let path = PathBuf::from(
+                std::env::var_os("XMSG_TEST_HOLD_DIR")
+                    .expect("XMSG_TEST_HOLD_DIR must be set in child"),
+            );
+            return Some(HoldEnvGuard { _dir: None, path });
         }
+        let dir = tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", test_name, "--nocapture"])
+            .env("XMSG_TEST_HOLD_CHILD", test_name)
+            .env("XMSG_TEST_HOLD_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{test_name} child failed: status={:?}\nstdout={}\nstderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        None
     }
 
     fn arm(&self, point: &str) -> (PathBuf, PathBuf) {
@@ -556,18 +568,6 @@ impl HoldEnvGuard {
         let entered = self.path.join(format!("{point}.entered"));
         fs::write(&hold, b"").unwrap();
         (hold, entered)
-    }
-}
-
-impl Drop for HoldEnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: tests in this file serialize via `SERIAL`.
-        unsafe {
-            match &self.prev {
-                Some(v) => std::env::set_var("XMSG_TEST_HOLD_DIR", v),
-                None => std::env::remove_var("XMSG_TEST_HOLD_DIR"),
-            }
-        }
     }
 }
 
@@ -586,8 +586,12 @@ fn wait_for_file(path: &Path) {
 // ---------------------------------------------------------------------------
 #[test]
 fn settle_window_rejects_new_holder_not_in_first_scan() {
+    let Some(hold_env) =
+        HoldEnvGuard::run_in_child("settle_window_rejects_new_holder_not_in_first_scan")
+    else {
+        return;
+    };
     let _serial = serial();
-    let hold_env = HoldEnvGuard::new();
     let p = Presence::new();
     let conv = "0199cecf-da07-7000-8000-00000000da07";
     let path = p.lock(conv);
@@ -622,8 +626,12 @@ fn settle_window_rejects_new_holder_not_in_first_scan() {
 // ---------------------------------------------------------------------------
 #[test]
 fn concurrent_release_during_scan_is_not_resurrected_on_reacquire() {
+    let Some(hold_env) = HoldEnvGuard::run_in_child(
+        "concurrent_release_during_scan_is_not_resurrected_on_reacquire",
+    ) else {
+        return;
+    };
     let _serial = serial();
-    let hold_env = HoldEnvGuard::new();
     let p = Presence::new();
     let conv = "0199cecf-da08-7000-8000-00000000da08";
     let path = p.lock(conv);
@@ -682,8 +690,12 @@ fn concurrent_release_during_scan_is_not_resurrected_on_reacquire() {
 // ---------------------------------------------------------------------------
 #[test]
 fn settle_window_zero_nominees_after_release_returns_none() {
+    let Some(hold_env) =
+        HoldEnvGuard::run_in_child("settle_window_zero_nominees_after_release_returns_none")
+    else {
+        return;
+    };
     let _serial = serial();
-    let hold_env = HoldEnvGuard::new();
     let p = Presence::new();
     let conv = "0199cecf-da09-7000-8000-00000000da09";
     let path = p.lock(conv);

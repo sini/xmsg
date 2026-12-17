@@ -283,36 +283,48 @@ async fn test_oracle_1_multi_dir_listed_and_deliverable() {
 /// Oracle 2: No flag => default `~/.claude/sessions` when account home validates (or empty when omitted).
 #[test]
 fn test_oracle_2_default_dir_resolution() {
-    let lookup = xmsg::install_paths::SystemHomeLookup;
-    let env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
-    let default_expected: Vec<PathBuf> = xmsg::install_paths::resolve_optional_home(&env)
-        .into_iter()
-        .map(|h| h.join(".claude").join("sessions"))
-        .collect();
+    let exe = std::env::current_exe().unwrap();
 
-    // When no dirs are provided and no env vars set, resolve to ~/.claude/sessions (when account
-    // home validates; omitted rather than trusting a mismatched HOME such as Nix /homeless-shelter).
-    // Temporarily clear any XMSG_SESSIONS_DIR env var to simulate default run
-    let orig_env = std::env::var("XMSG_SESSIONS_DIR").ok();
-    let orig_env_dirs = std::env::var("XMSG_SESSIONS_DIRS").ok();
-    std::env::remove_var("XMSG_SESSIONS_DIR");
-    std::env::remove_var("XMSG_SESSIONS_DIRS");
-
-    let resolved_default = resolve_sessions_dirs(vec![]);
-    assert_eq!(
-        resolved_default, default_expected,
-        "Default without flag/env must match validated account ~/.claude/sessions (or empty when unavailable)"
+    // Default without flag/env must match validated account ~/.claude/sessions (or empty when unavailable).
+    let out_default = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "test_oracle_2_default_dir_resolution_default_child",
+            "--nocapture",
+        ])
+        .env("XMSG_TEST_RUN_ORACLE2_CHILD", "default")
+        .env_remove("XMSG_SESSIONS_DIR")
+        .env_remove("XMSG_SESSIONS_DIRS")
+        .output()
+        .unwrap();
+    assert!(
+        out_default.status.success(),
+        "default child failed: status={:?}\nstdout={}\nstderr={}",
+        out_default.status,
+        String::from_utf8_lossy(&out_default.stdout),
+        String::from_utf8_lossy(&out_default.stderr),
     );
 
     // Test with colon-separated paths in env var
     let dir1 = "/tmp/claude_sess_1";
     let dir2 = "/tmp/claude_sess_2";
-    std::env::set_var("XMSG_SESSIONS_DIR", format!("{dir1}:{dir2}"));
-    let resolved_env = resolve_sessions_dirs(vec![]);
-    assert_eq!(
-        resolved_env,
-        vec![PathBuf::from(dir1), PathBuf::from(dir2)],
-        "Colon-separated env var must resolve both directories"
+    let out_env = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "test_oracle_2_default_dir_resolution_env_child",
+            "--nocapture",
+        ])
+        .env("XMSG_TEST_RUN_ORACLE2_CHILD", "env")
+        .env("XMSG_SESSIONS_DIR", format!("{dir1}:{dir2}"))
+        .env_remove("XMSG_SESSIONS_DIRS")
+        .output()
+        .unwrap();
+    assert!(
+        out_env.status.success(),
+        "env child failed: status={:?}\nstdout={}\nstderr={}",
+        out_env.status,
+        String::from_utf8_lossy(&out_env.stdout),
+        String::from_utf8_lossy(&out_env.stderr),
     );
 
     // Test with explicit flag vector
@@ -328,18 +340,39 @@ fn test_oracle_2_default_dir_resolution() {
         ],
         "Explicit vector must resolve both directories"
     );
+}
 
-    // Restore env
-    if let Some(val) = orig_env {
-        std::env::set_var("XMSG_SESSIONS_DIR", val);
-    } else {
-        std::env::remove_var("XMSG_SESSIONS_DIR");
+#[test]
+fn test_oracle_2_default_dir_resolution_default_child() {
+    if std::env::var("XMSG_TEST_RUN_ORACLE2_CHILD").as_deref() != Ok("default") {
+        return;
     }
-    if let Some(val) = orig_env_dirs {
-        std::env::set_var("XMSG_SESSIONS_DIRS", val);
-    } else {
-        std::env::remove_var("XMSG_SESSIONS_DIRS");
+    let lookup = xmsg::install_paths::SystemHomeLookup;
+    let env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
+    let default_expected: Vec<PathBuf> = xmsg::install_paths::resolve_optional_home(&env)
+        .into_iter()
+        .map(|h| h.join(".claude").join("sessions"))
+        .collect();
+    let resolved_default = resolve_sessions_dirs(vec![]);
+    assert_eq!(
+        resolved_default, default_expected,
+        "Default without flag/env must match validated account ~/.claude/sessions (or empty when unavailable)"
+    );
+}
+
+#[test]
+fn test_oracle_2_default_dir_resolution_env_child() {
+    if std::env::var("XMSG_TEST_RUN_ORACLE2_CHILD").as_deref() != Ok("env") {
+        return;
     }
+    let dir1 = "/tmp/claude_sess_1";
+    let dir2 = "/tmp/claude_sess_2";
+    let resolved_env = resolve_sessions_dirs(vec![]);
+    assert_eq!(
+        resolved_env,
+        vec![PathBuf::from(dir1), PathBuf::from(dir2)],
+        "Colon-separated env var must resolve both directories"
+    );
 }
 
 /// Oracle 3: Duplicate sessionId across dirs => assigned suffixes X and X~2 and routed to correct sockets.
