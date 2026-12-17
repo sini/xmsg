@@ -4989,12 +4989,14 @@ mod readonly_attribution_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("codex-home");
-        std::fs::create_dir_all(home.join("locks")).unwrap();
+        std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
         let mut watches = Vec::with_capacity(200);
         let mut files = Vec::with_capacity(200);
         for i in 0..200 {
             let root_id = format!("00000000-0000-4000-8000-{i:012x}");
-            let lock_path = home.join("locks").join(format!("{root_id}.lock"));
+            let lock_path = home
+                .join("thread-writer-locks")
+                .join(format!("{root_id}.lock"));
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -5022,18 +5024,22 @@ mod readonly_attribution_tests {
     fn macos_shared_kqueue_reused_fd_does_not_inherit_stale_events() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("codex-home");
-        std::fs::create_dir_all(home.join("locks")).unwrap();
+        std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
 
         let id_a = "00000000-0000-4000-8000-00000000000a";
         let id_b = "00000000-0000-4000-8000-00000000000b";
-        let lock_a = home.join("locks").join(format!("{id_a}.lock"));
+        let lock_a = home
+            .join("thread-writer-locks")
+            .join(format!("{id_a}.lock"));
         let mut file_a = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&lock_a)
             .unwrap();
-        let lock_b = home.join("locks").join(format!("{id_b}.lock"));
+        let lock_b = home
+            .join("thread-writer-locks")
+            .join(format!("{id_b}.lock"));
         let _file_b = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
