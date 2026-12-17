@@ -88,7 +88,7 @@ impl Fixture {
         std::fs::write(
             sessions.join("4242.json"),
             json!({
-                "pid": 4242, "sessionId": CLAUDE_ID, "name": CLAUDE_LABEL_CANARY,
+                "pid": 4242, "sessionId": CLAUDE_ID, "name": CLAUDE_LABEL_CANARY, "nameSource": "user",
                 "cwd": PATH_CANARY, "status": "idle", "kind": "interactive",
                 "startedAt": 1_796_765_656_110_u64, "updatedAt": 1_796_765_656_110_u64,
                 "procStart": "777", "messagingSocketPath": "/synthetic/claude/4242.sock",
