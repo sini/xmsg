@@ -70,7 +70,9 @@ function buildArtifacts() {
   const graphName = `mc-next-graph.${sha256(graphOut).slice(0, 12)}.js`;
   const jsOut = esbuild([
     path.join(srcDir, "main.tsx"), "--bundle", "--format=esm", "--target=es2022", "--minify",
-    "--jsx-factory=h", "--jsx-fragment=Fragment",
+    "--jsx-factory=h", "--jsx-fragment=Fragment", "--charset=utf8",
+    // Only private client fields and methods, never wire or cross-module names.
+    "--mangle-props=^(pendingSendPin|previousTop|resizeObserver|restoringAnchor|underfillFrame|underfillPages|onReaderInput|scrollToAnchor|repinAnchor|fillViewport|recordAnchor|recordSelection|observePending|pendingHistoryRecovery|probingAdmission|readmitting|executorRetry|executorSubs|pendingSubs|subscriptionLimit|choiceLookupOnReconnect|decideByRequest|unsettledDrafts|confirmedReadScope|helloReadScope|maxClientMessageBytes|harnessLiveTimer|harnessLiveSocket|harnessLiveAttempt|harnessLivePrincipal|settleBatch|settleBatchJob|settleFetch|loseAuthority|suspendReads|hideUnprovenReads|pruneForReadmission|pauseHarnessLive|reconnectSoon|dropProtected|forgetExecutors|closeExecutors|syncExecutors|sessionTarget|receiveSessionAction|choiceCurrent|receiveChoice|stillCurrent|receiveExecutor|sendTargetCurrent|stopSendPolls|reconcileSends|receiveSend|settleHarness|settleHarnessLive|settleSessionHistory|reissueInterruptedOlderReads)$",
     `--define:GRAPH_MODULE=${JSON.stringify(`/assets/${graphName}`)}`,
     `--alias:preact=${path.join(vendorDir, "preact.module.js")}`,
     `--alias:preact/hooks=${path.join(vendorDir, "hooks.module.js")}`,
