@@ -353,19 +353,26 @@ async fn custody_child() {
     let db = rusqlite::Connection::open(root.join("custody.sqlite")).unwrap();
     storage::init_db(&db).unwrap();
     *node.db.lock().unwrap() = db;
-    xmsg::fed::MAIL_CUSTODY_CHECKPOINT
-        .set(|after_call| {
-            if after_call != std::env::var_os("XMSG_FIXTURE_AFTER_CALL").is_some() {
-                return;
-            }
-            println!("COMMITTED");
-            io::stdout().flush().unwrap();
-            loop {
-                std::thread::park();
-            }
-        })
-        .unwrap();
+    if std::env::var_os("XMSG_FIXTURE_RECOVER").is_none() {
+        xmsg::fed::MAIL_CUSTODY_CHECKPOINT
+            .set(|after_call| {
+                if after_call != std::env::var_os("XMSG_FIXTURE_AFTER_CALL").is_some() {
+                    return;
+                }
+                println!("COMMITTED");
+                io::stdout().flush().unwrap();
+                loop {
+                    std::thread::park();
+                }
+            })
+            .unwrap();
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    if std::env::var_os("XMSG_FIXTURE_RECOVER").is_some() {
+        xmsg::fed::recover_pending_mail(node.state.fed_state.clone().unwrap())
+            .await
+            .unwrap();
+    }
     println!("BOUND {} {}", listener.local_addr().unwrap(), node.pin);
     io::stdout().flush().unwrap();
     serve(listener, node.state.fed_state.clone().unwrap())
@@ -532,6 +539,9 @@ async fn crash_case(after_call: bool, change: Option<&str>) {
 
 #[path = "link.rs"]
 mod link_tests;
+
+#[path = "cutover_rollback.rs"]
+mod cutover_rollback;
 
 #[tokio::test]
 async fn typed_owner_reaches_exact_target_and_lookup_never_resubmits() {

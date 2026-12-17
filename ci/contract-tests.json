@@ -1,0 +1,49 @@
+{
+  "mail-grpc": {
+    "tests/enroll_hub.rs": [
+      "endpoint_publications_follow_enrolled_node_authority"
+    ],
+    "tests/gate_xf5_fed_send_retry_trace.rs": [
+      "direct::commit_is_atomic_and_survives_reopen",
+      "direct::concurrent_carriers_and_policy_change",
+      "direct::cross_carrier_one_commit",
+      "direct::custody_child",
+      "direct::cutover_rollback::cutover_rollback_after_interrupted_handoff_before_provider_call_delivers_once",
+      "direct::cutover_rollback::cutover_rollback_after_interrupted_handoff_preserves_commit_and_unknown_effect",
+      "direct::cutover_rollback::direct_grpc_to_http_rollback_preserves_commit_id_and_dedup",
+      "direct::cutover_rollback::link_overlap_rollback_succeeds_until_retired_key_rejects",
+      "direct::cutover_rollback::post_claim_unknown_lookup_reconciles_without_second_invocation_across_rollback",
+      "direct::killed_after_commit_recovers_only_original_job",
+      "direct::killed_after_provider_call_does_not_reinvoke",
+      "direct::link_tests::hub_membership_does_not_replace_endpoint_enrollment",
+      "direct::link_tests::interrupted_attach_reconciles_on_fresh_link",
+      "direct::link_tests::leaf_attach_and_direct_share_custody",
+      "direct::link_tests::overlap_then_revocation_survives_reopen",
+      "direct::link_tests::relay_cannot_substitute_origin_or_receipt",
+      "direct::link_tests::repeated_stream_loss_stops_and_only_looks_up",
+      "direct::link_tests::rotate_with_inflight_submit_uses_new_generation_for_lookup",
+      "direct::link_tests::stale_or_changed_publication_cannot_replace_an_installed_generation",
+      "direct::lost_receipt_recovers_on_fresh_connection",
+      "direct::missing_target_releases_pending_payload",
+      "direct::no_replay_when_legacy_acceptance_cannot_prove_intent",
+      "direct::peer_must_still_be_enrolled",
+      "direct::restart_cannot_deliver_to_replacement",
+      "direct::typed_owner_reaches_exact_target_and_lookup_never_resubmits"
+    ]
+  },
+  "read-grpc": {
+    "src/lib.rs": [
+      "observe_collector_store::tests::checkpoint_lifecycle_and_all_writer_wakeups",
+      "observe_collector_store::tests::indexed_seek_bounds_realistic_history",
+      "observe_collector_store::tests::latest_interleaves_appends_and_retention_without_moving_the_cut"
+    ],
+    "tests/gate_dtxj_command_production.rs": [
+      "collector_read::collector_grpc_reads"
+    ]
+  },
+  "mc-contracts": {
+    "tests/gate_dtxj_command_production.rs": [
+      "collector_read::peer_client::independent_peer_history"
+    ]
+  }
+}
