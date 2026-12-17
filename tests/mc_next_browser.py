@@ -5628,7 +5628,7 @@ def cell_node_view(run):
         run.fx.push({"kind": "node_status", "node": WS1, "status": "healthy", "delivery": "live",
                      "history_hidden": False, "last_source_at": NOW_MS})
         expect(view).to_contain_text("Validating a release")
-        expect(view).to_contain_text("unattested · awaiting_approval")
+        expect(view).to_contain_text("unattested · awaiting approval")
         session = view.get_by_role("link", name="design-lead", exact=True)
         expect(session).to_have_attribute("href", re.compile(r"/1/e1$"))
         transcript = session.get_attribute("href")
@@ -5692,18 +5692,28 @@ def cell_node_view(run):
         expect(view).to_have_text("Node unavailable to this sign-in.")
         assert not frames_of(run.fx, "prepare")
     finally:
+        run.fx.nodes = nodes
         context.close()
 
 
 def cell_traffic_graph(run):
     run.fx.reply_id_cap = True
     run.fx.recipient_body_cap = True
+    old_nodes = run.fx.nodes
+
+    def nodes():
+        values = old_nodes()
+        values[1]["endpoints"][0]["activity_stale"] = False
+        return values
+
+    run.fx.nodes = nodes
+    BODIES["graph-first"] = "Exact graph exchange"
     secret = "hidden@not-in-projection"
     items = [
         {"kind": "exchange", "node": BOX if mid == "graph-first" else WS1, "event": event(
-            100 + seq, NOW - ago, kind, sender, recipient, mid, "not_recorded", **extra)}
+            100 + seq, NOW - ago, kind, sender, recipient, mid, "retained_at_capture" if mid == "graph-first" else "not_recorded", **extra)}
         for seq, (ago, kind, sender, recipient, mid, extra) in enumerate([
-            (30, "message_recorded", LEAD, BUILD, "graph-first", {"recipient_receipt": {"sender": LEAD, "recipient": BUILD, "state_epoch": "e1", "incarnation": 1}}),
+            (30, "arrival", LEAD, BUILD, "graph-first", {"recipient_receipt": {"sender": LEAD, "recipient": BUILD, "state_epoch": "e1", "incarnation": 1}}),
             (30, "message_recorded", LEAD, BUILD, "graph-second", {}),
             (30, "reply_recorded", LEAD, BUILD, "graph-parent", {"reply_id": 1, "pushed_id": "graph-first"}),
             (25, "message_recorded", BUILD, LEAD, "graph-reverse", {}),
@@ -5755,6 +5765,15 @@ def cell_traffic_graph(run):
         traffic.get_by_label("Direction").select_option("in")
         edge = traffic.get_by_role("link", name="3 observed rows")
         expect(edge).to_be_visible()
+        route_table.get_by_role("button", name="design-lead → nix-builder").click()
+        inspect.get_by_role("link", name="Open exchange").click()
+        anchored = page.locator('[data-item="msg:graph-first:"]')
+        expect(anchored).to_be_focused()
+        expect(page.locator("[data-conversation]")).to_be_visible()
+        page.go_back()
+        expect(traffic.get_by_label("Window")).to_have_value("5")
+        expect(traffic.get_by_label("Direction")).to_have_value("in")
+        expect(traffic.locator(".mc-map-selected")).to_have_count(1)
         channel_href = edge.get_attribute("href")
         assert "minutes=5" in channel_href and "end=" in channel_href and "edge=" in channel_href
         edge.click()
@@ -5777,7 +5796,7 @@ def cell_traffic_graph(run):
 
         run.fx.activity[BUILD] = {**act("working", NOW, rev=9), "state_epoch": "e2"}
         run.fx.push({"kind": "endpoint_upserted", "node": BOX,
-                     **endpoint(BUILD, BOX, "codex", "nix-builder", run.fx.activity[BUILD])})
+                     **endpoint(BUILD, BOX, "codex", "nix-builder", run.fx.activity[BUILD]), "activity_stale": False})
         expect(channel.locator("[data-traffic-row]").get_by_role("link", name="Open exchange")).to_have_count(0)
         run.fx.visible_nodes = {WS1, LAP}
         run.fx.hold_continuity_ready = True
@@ -5798,6 +5817,8 @@ def cell_traffic_graph(run):
         expect(traffic).not_to_contain_text(BOX)
         expect(traffic).not_to_contain_text("not-in-projection")
     finally:
+        run.fx.nodes = old_nodes
+        BODIES.pop("graph-first", None)
         context.close()
 
 
