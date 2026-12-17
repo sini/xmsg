@@ -133,6 +133,7 @@ impl HostAttestor for ScopedDaemonAttestor {
             || principal.len() > 1024
             || principal.chars().any(char::is_control)
             || principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX)
+            || principal.starts_with(crate::control::AGENT_PRINCIPAL_PREFIX)
         {
             return Err(ErrorCode::AttestationBinding);
         }

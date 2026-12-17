@@ -451,10 +451,11 @@ pub struct LifecycleCall {
     #[serde(default)]
     pub caller_context: Option<xmsg::client::caller_attribution::CallerContext>,
 }
-/// The prefix of every principal a node daemon names for a forwarded call.
+/// Forwarded human and native agent principals occupy distinct namespaces.
 pub const REMOTE_PRINCIPAL_PREFIX: &str = "remote:";
+pub const AGENT_PRINCIPAL_PREFIX: &str = "agent:";
 /// The remote principal a node daemon presents for a call it forwards from an authenticated
-/// peer: `principal` is `remote:<peer>/<iss>#<sub>`.
+/// peer: `remote:<peer>/<iss>#<sub>` or `agent:<instance>@<peer>`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RemoteCaller {
@@ -464,27 +465,39 @@ pub struct RemoteCaller {
     pub requested_at: i64,
 }
 impl RemoteCaller {
-    pub(crate) fn valid(&self) -> bool {
-        let peer_ok = !self.peer.is_empty()
-            && self.peer.len() <= 253
-            && !self
-                .peer
+    pub(crate) fn principal_peer(principal: &str) -> Option<&str> {
+        if principal.len() > 1024 || principal.chars().any(char::is_control) {
+            return None;
+        }
+        let peer = if let Some(address) = principal.strip_prefix(AGENT_PRINCIPAL_PREFIX) {
+            let (instance, peer) = address.split_once('@')?;
+            if instance.is_empty()
+                || instance.len() > 256
+                || instance.chars().any(char::is_whitespace)
+            {
+                return None;
+            }
+            peer
+        } else {
+            let (peer, subject) = principal
+                .strip_prefix(REMOTE_PRINCIPAL_PREFIX)?
+                .split_once('/')?;
+            let (issuer, subject) = subject.split_once('#')?;
+            if issuer.is_empty() || subject.is_empty() {
+                return None;
+            }
+            peer
+        };
+        (!peer.is_empty()
+            && peer.len() <= 253
+            && !peer
                 .chars()
-                .any(|c| c == '/' || c == '#' || c.is_whitespace() || c.is_control());
-        let rest = self
-            .principal
-            .strip_prefix(REMOTE_PRINCIPAL_PREFIX)
-            .and_then(|rest| rest.split_once('/'));
-        peer_ok
-            && self.principal.len() <= 1024
-            && !self.principal.chars().any(char::is_control)
-            && self.requested_at > 0
-            && rest.is_some_and(|(peer, subject)| {
-                peer == self.peer
-                    && subject
-                        .split_once('#')
-                        .is_some_and(|(iss, sub)| !iss.is_empty() && !sub.is_empty())
-            })
+                .any(|c| matches!(c, '/' | '#' | '@') || c.is_whitespace()))
+        .then_some(peer)
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.requested_at > 0 && Self::principal_peer(&self.principal) == Some(self.peer.as_str())
     }
 }
 /// The lifecycle socket's frame: a call plus, from a node daemon only, the remote principal.
@@ -776,8 +789,17 @@ impl ControlService {
             .validate()
             .map_err(|_| ErrorCode::MalformedFrame)?;
         if let Some(address) = lead_address {
+            let scoped_remote = remote.as_ref().is_none_or(|remote| {
+                remote.principal.strip_prefix(AGENT_PRINCIPAL_PREFIX) == Some(address)
+                    && matches!(
+                        &call.request.action,
+                        crate::protocol::Action::Dispatch(dispatch)
+                            if dispatch.requested.replyable_brief_required
+                                && dispatch.requested.initial_message.is_some()
+                    )
+            });
             if !self.owner_trust
-                || remote.is_some()
+                || !scoped_remote
                 || call.caller_context.is_some()
                 || !(matches!(call.request.action, crate::protocol::Action::Dispatch(_))
                     || matches!(

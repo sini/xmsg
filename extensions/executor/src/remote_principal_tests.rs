@@ -177,6 +177,56 @@ fn remote_list_with_only_owner_grants_sees_no_session() {
     assert_eq!(state(&status), "denied", "{status}");
 }
 
+#[test]
+fn teams_agent_dispatch_requires_its_own_grant_and_exact_brief_lead() {
+    let lead = format!("lead-1@{PEER}");
+    let principal = format!("agent:{lead}");
+    let brief = "team-brief-0123456789abcdef0123456789abcdef";
+    let frame = |id: &str, address: &str| {
+        let mut request = dispatch_request(id);
+        request["args"]["requested"] = json!({
+            "initial_message": brief,
+            "replyable_brief_required": true,
+        });
+        json!({
+            "request": request,
+            "remote": {"principal":principal, "peer":PEER, "requested_at":NOW * 1000},
+            "lead_address": address,
+        })
+    };
+    let no_grant = base();
+    let denied = service(&configuration(&no_grant, true, vec![]));
+    let refused = call(&denied, frame("teams-denied", &lead));
+    assert_eq!(state(&refused), "denied", "{refused}");
+    assert_eq!(
+        refused["result"]["receipt"]["authorization"]["code"],
+        "grant_denied"
+    );
+
+    let has_grant = base();
+    let config = configuration(
+        &has_grant,
+        true,
+        vec![grant(&principal, Verb::Dispatch, team())],
+    );
+    let exact = service(&config);
+    let misbound = call(
+        &exact,
+        frame("teams-misbound", "different@collector.fixture"),
+    );
+    assert_eq!(misbound["code"], "malformed_frame", "{misbound}");
+    let unqualified_template = call(&exact, frame("teams-unsupported", &lead));
+    assert_eq!(
+        state(&unqualified_template),
+        "denied",
+        "{unqualified_template}"
+    );
+    assert_eq!(
+        unqualified_template["result"]["receipt"]["authorization"]["code"],
+        "replyable_brief_unsupported"
+    );
+}
+
 // FS-3 (dispatch): a remote dispatch grant admits and the launch recheck names `remote:`.
 #[test]
 fn remote_dispatch_runs_as_the_remote_principal_and_rechecks_its_receipt() {
