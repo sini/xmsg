@@ -17,6 +17,8 @@ pub(super) struct ReceiptFence {
     issuer: Arc<Issuer>,
     record_id: String,
     request: Option<StoredCommandRequest>,
+    #[cfg(feature = "mc-contracts")]
+    held_scope: Option<super::authority::Target>,
 }
 
 impl ReceiptFence {
@@ -26,6 +28,12 @@ impl ReceiptFence {
         }
 
         let state = self.issuer.authority.locked().map_err(|_| denied())?;
+        #[cfg(feature = "mc-contracts")]
+        if let Some(target) = &self.held_scope {
+            state
+                .command_decline_record(&self.record_id, target)
+                .map_err(|_| denied())?;
+        }
         if let Some(request) = &self.request {
             self.issuer
                 .command_entitled_stored(&state, &self.record_id, request)
@@ -59,6 +67,18 @@ async fn inner(
     fence: Arc<Fence>,
 ) -> Result<WebResponse, Refusal> {
     let record = admission::authenticate(issuer, Route::Command, request.headers()).await?;
+    #[cfg(feature = "mc-contracts")]
+    if [hyper::header::CONTENT_TYPE, hyper::header::ACCEPT]
+        .iter()
+        .any(|name| {
+            request
+                .headers()
+                .get(name)
+                .is_some_and(|value| value == "application/x-protobuf")
+        })
+    {
+        return held_decline(issuer, &record, request, fence).await;
+    }
     if matches!(record.class, Class::Viewer | Class::Community)
         || (record.class == Class::Machine
             && !record
@@ -126,6 +146,8 @@ async fn inner(
         issuer: issuer.clone(),
         record_id: record.record_id,
         request: reply.request,
+        #[cfg(feature = "mc-contracts")]
+        held_scope: None,
     })?;
     #[cfg(test)]
     let _ = issuer.commands.before_handoff().await;
@@ -133,5 +155,84 @@ async fn inner(
         StatusCode::OK,
         "application/json",
         reply.body.to_string(),
+    ))
+}
+
+#[cfg(feature = "mc-contracts")]
+async fn held_decline(
+    issuer: &Arc<Issuer>,
+    record: &super::authority::Record,
+    request: Request<Incoming>,
+    fence: Arc<Fence>,
+) -> Result<WebResponse, Refusal> {
+    use crate::session_reads::wire::{
+        command_result::Result as Output, Approval, Command, OperationKey,
+    };
+    use prost::Message;
+
+    if !issuer.commands.enabled() || request.uri().query().is_some() {
+        return Err(Refusal::INVALID);
+    }
+    enum RequestKind {
+        Prepare(Command),
+        Commit(Approval),
+        Lookup(OperationKey),
+    }
+    let path = request.uri().path().to_owned();
+    let kind = match (request.method(), path.as_str()) {
+        (&Method::POST, PREPARE | COMMIT) => {
+            let bytes = Limited::new(
+                request.into_body(),
+                issuer.config.session_limits.max_client_message_bytes,
+            )
+            .collect()
+            .await
+            .map_err(|_| Refusal::INVALID)?
+            .to_bytes();
+            if path == PREPARE {
+                RequestKind::Prepare(Command::decode(bytes).map_err(|_| Refusal::INVALID)?)
+            } else {
+                RequestKind::Commit(Approval::decode(bytes).map_err(|_| Refusal::INVALID)?)
+            }
+        }
+        (&Method::GET, path) => RequestKind::Lookup(OperationKey {
+            operation_id: path
+                .strip_prefix(RECEIPTS)
+                .ok_or(Refusal::INVALID)?
+                .to_owned(),
+        }),
+        _ => return Err(Refusal::INVALID),
+    };
+
+    let io = issuer.authority_io()?;
+    let owner = issuer.clone();
+    let record_id = record.record_id.clone();
+    let reply = io
+        .run(move |_| {
+            Ok(match kind {
+                RequestKind::Prepare(command) => owner.prepare_held_decline(&record_id, command),
+                RequestKind::Commit(approval) => owner.commit_held_decline(&record_id, approval),
+                RequestKind::Lookup(key) => owner.lookup_held_decline(&record_id, key),
+            })
+        })
+        .await??;
+    let command = match reply.result.as_ref() {
+        Some(Output::Prepared(value)) => value.command.as_ref(),
+        Some(Output::Receipt(value)) => value.command.as_ref(),
+        _ => None,
+    };
+    let held_scope = command
+        .map(|command| issuer.held_decline_receipt_scope(command))
+        .transpose()?;
+    fence.set_command(ReceiptFence {
+        issuer: issuer.clone(),
+        record_id: record.record_id.clone(),
+        request: None,
+        held_scope,
+    })?;
+    Ok(super::response(
+        StatusCode::OK,
+        "application/x-protobuf",
+        reply.encode_to_vec(),
     ))
 }
