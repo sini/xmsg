@@ -729,3 +729,141 @@ async fn owner_receipts(workload: &str) {
         .unwrap()
         .contains("authority=\"mc-attested-owner\""));
 }
+
+#[tokio::test]
+async fn mail_acceptance_retains_past_message_ttl_and_returns_gap_after_deadline_prune() {
+    use rusqlite::params;
+    use xmsg::fed::messaging::wire::{lookup_request, LookupRequest};
+    let (node, addr, creds) = setup().await;
+    {
+        let pid = std::process::id();
+        let starttime = xmsg::process::starttime(&node.state.agy_config.proc_root, pid).unwrap();
+        node.state.svc_store.write().unwrap().insert(
+            "guard".into(),
+            xmsg::svc::SvcSessionInfo {
+                session_id: "guard".into(),
+                name: "guard".into(),
+                pid,
+                starttime,
+                cwd: "/tmp".into(),
+                registered_at: 1000,
+                token: 1,
+                liveness: None,
+            },
+        );
+    }
+    let mut client = MessagingClient::new(channel(addr, &creds, &node.pin).await.unwrap());
+    let now = storage::now_epoch_secs();
+
+    let mut bounded = request(&creds, "picg-bounded-1");
+    bounded.target = "guard".into();
+    bounded.service_only = true;
+    bounded.expires_at = Some(now + 1);
+    let no_deadline = request(&creds, "picg-no-deadline-1");
+
+    let first = client.submit(bounded.clone()).await.unwrap().into_inner();
+    assert_eq!(first.acceptance(), Acceptance::Committed);
+    let first_nodl = client
+        .submit(no_deadline.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first_nodl.acceptance(), Acceptance::Committed);
+    assert_eq!(counts(&node), (2, 2));
+    assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
+    let svc_queued = |db: &rusqlite::Connection| -> i64 {
+        db.query_row("SELECT count(*) FROM svc_pending_messages", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(svc_queued(&node.db.lock().unwrap()), 1);
+
+    // Within receipt grace window, purging `messages` still lets Submit & Lookup reconcile.
+    {
+        let db = node.db.lock().unwrap();
+        db.execute(
+            "UPDATE messages SET created_at = ?1 WHERE id = ?2",
+            params![now - 120, &bounded.intent_id],
+        )
+        .unwrap();
+        assert_eq!(storage::purge_messages(&db, 60).unwrap(), 1);
+        assert_eq!(storage::purge_mail_acceptance(&db, 60).unwrap(), 0);
+    }
+
+    let mut retry_in_window = bounded.clone();
+    retry_in_window.created_at = storage::now_epoch_secs();
+    let reconciled = client.submit(retry_in_window).await.unwrap().into_inner();
+    assert_eq!(reconciled.acceptance(), Acceptance::Committed);
+    assert_eq!(reconciled.commit_id, first.commit_id);
+    let lookup_in_window = client
+        .lookup(LookupRequest {
+            asserted_origin: bounded.asserted_origin.clone(),
+            intent_id: bounded.intent_id.clone(),
+            actor: None,
+            exact_target: None,
+            principal: Some(lookup_request::Principal::InstanceId("sender".into())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(lookup_in_window.acceptance(), Acceptance::Committed);
+    assert_eq!(lookup_in_window.commit_id, first.commit_id);
+    assert_eq!(svc_queued(&node.db.lock().unwrap()), 1);
+    assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
+
+    // Wait past the bound deadline (1 s) and prune with grace=0.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    {
+        let db = node.db.lock().unwrap();
+        assert_eq!(storage::purge_mail_acceptance(&db, 0).unwrap(), 1);
+    }
+
+    // After deadline + grace + prune: retry (even with fresh created_at) -> Gap, Lookup -> Gap,
+    // no-deadline intent remains retained, and a fresh intent is accepted.
+    let mut retry_after_prune = bounded.clone();
+    retry_after_prune.created_at = storage::now_epoch_secs();
+    let expired_retry = client.submit(retry_after_prune).await.unwrap().into_inner();
+    assert_eq!(expired_retry.acceptance(), Acceptance::Gap);
+    assert!(expired_retry.commit_id.is_empty());
+
+    let lookup_after_prune = client
+        .lookup(LookupRequest {
+            asserted_origin: bounded.asserted_origin.clone(),
+            intent_id: bounded.intent_id.clone(),
+            actor: None,
+            exact_target: None,
+            principal: Some(lookup_request::Principal::InstanceId("sender".into())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(lookup_after_prune.acceptance(), Acceptance::Gap);
+    assert_eq!(counts(&node), (1, 1));
+    assert_eq!(svc_queued(&node.db.lock().unwrap()), 1);
+    assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
+
+    let nodl_lookup = client
+        .lookup(LookupRequest {
+            asserted_origin: no_deadline.asserted_origin.clone(),
+            intent_id: no_deadline.intent_id.clone(),
+            actor: None,
+            exact_target: None,
+            principal: Some(lookup_request::Principal::InstanceId("sender".into())),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(nodl_lookup.acceptance(), Acceptance::Committed);
+    assert_eq!(nodl_lookup.commit_id, first_nodl.commit_id);
+
+    let mut fresh = request(&creds, "picg-fresh-1");
+    fresh.target = "guard".into();
+    fresh.service_only = true;
+    fresh.expires_at = Some(storage::now_epoch_secs() + 60);
+    let fresh_res = client.submit(fresh).await.unwrap().into_inner();
+    assert_eq!(fresh_res.acceptance(), Acceptance::Committed);
+    assert_eq!(counts(&node), (2, 2));
+    assert_eq!(svc_queued(&node.db.lock().unwrap()), 2);
+    assert_eq!(node.inbox_rx.lock().unwrap().len(), 1);
+}
