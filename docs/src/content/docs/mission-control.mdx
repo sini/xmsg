@@ -370,7 +370,11 @@ In this first version you can:
   newest end. **Jump to latest** keeps your place until the newest xmsg page arrives.
   Planned: **All** shows an xmsg send and reply projection as one entry when a
   direct source reports the same verified delivery ID in the same timeline
-  section. Entries without that ID, including native transcript rows, remain separate.
+  section. For Codex sessions that record `item.client_id` on `item_completed`
+  `UserMessage` events, the transcript projection forwards that ID as
+  `transport_id` so **All** suppresses the duplicate native user row while
+  keeping native lookalikes, repeated sends, and older Codex sessions separate.
+  Entries without a matching ID remain separate.
   If that request fails, you can retry from the same window.
 - **Check coverage.** The sources keep their own cursors and permissions. A pending or unavailable
   source leaves the timeline provisional. Gaps and read refusals appear next to the affected

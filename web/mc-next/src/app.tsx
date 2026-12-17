@@ -10,6 +10,7 @@ import type { ComponentChildren, ComponentType } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/chat-text.ts";
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
+import { suppressInjectedHarnessDuplicates } from "../../mc-roster/src/harness-pages.ts";
 import { type ChannelMessageRow, type ResolvedAddressName, selectReceiptBody, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
@@ -1385,14 +1386,17 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       ev: row.display, timestamp: row.timestamp, offset: row.offset, incarnation: live.checkpoint?.incarnation ?? "live",
     });
   }
-  const hasThinking = txSource.some(({ ev }) => transcriptFilterKey(ev) === "txThinking");
+  const shownTx = showXmsg && showHarness
+    ? suppressInjectedHarnessDuplicates(txSource, [...shownHistory, ...shownBound])
+    : txSource;
+  const hasThinking = shownTx.some(({ ev }) => transcriptFilterKey(ev) === "txThinking");
   const items: Item[] = [
     ...(showXmsg && filters.xmsgSend ? outgoing.filter((send) => !observed.has(send)).map((send): Item => {
       const key = `send:${send.requestId}`;
       return { kind: "outgoing", scope: "bound", key, send, alias: send.alias, order: [send.at, conv.node, "xmsg", 0, key] };
     }) : []),    ...(showXmsg ? readingItems(shownHistory, shownHistory.map((r) => textOf.get(r.key)!), "history", filters) : []),
     ...(showXmsg ? readingItems(shownBound, shownBound.map((r) => textOf.get(r.key)!), "bound", filters) : []),
-    ...txSource.filter(({ ev }) => showHarness && filters[transcriptFilterKey(ev)]).map(({ ev, timestamp, offset, incarnation }): Item => {
+    ...shownTx.filter(({ ev }) => showHarness && filters[transcriptFilterKey(ev)]).map(({ ev, timestamp, offset, incarnation }): Item => {
       const ms = timestamp ? Date.parse(timestamp) : NaN;
       const key = `tx:${incarnation}:${offset}`;
       return { kind: "tx", scope: "bound", key, ev,

@@ -42,9 +42,16 @@ pub(crate) enum Harness {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum DisplayEvent {
-    Message { role: Role, content: TextField },
+    Message {
+        role: Role,
+        content: TextField,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport_id: Option<String>,
+    },
     TurnStarted,
-    TurnCompleted { error: bool },
+    TurnCompleted {
+        error: bool,
+    },
     TurnAborted,
 }
 
@@ -291,11 +298,20 @@ pub(crate) fn read_display_span(
         };
         display.extend(events.into_iter().filter_map(|event| {
             let display = match event.kind {
-                EventKind::Message { role, mut content } => {
+                EventKind::Message {
+                    role,
+                    mut content,
+                    transport_id,
+                } => {
                     content
                         .text
                         .retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
-                    Some(DisplayEvent::Message { role, content })
+                    Some(DisplayEvent::Message {
+                        role,
+                        content,
+                        transport_id: transport_id
+                            .filter(|id| crate::transcript::valid_transport_id(id)),
+                    })
                 }
                 EventKind::TurnStarted => Some(DisplayEvent::TurnStarted),
                 EventKind::TurnCompleted { error, .. } => {
@@ -774,6 +790,7 @@ mod tests {
                 DisplayEvent::Message {
                     role: crate::transcript::Role::Assistant,
                     content: crate::transcript::TextField::new(text),
+                    transport_id: None,
                 },
             )],
         }

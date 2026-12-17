@@ -20,7 +20,19 @@ export function transcriptPageTarget(d: EndpointDescriptor, node: string):
   return { session, pageUnknown: d.transcript_page === undefined };
 }
 
-import type { HarnessPage } from "./protocol.ts";
+import type { HarnessEvent, HarnessLiveDisplay, HarnessPage } from "./protocol.ts";
+
+export function suppressInjectedHarnessDuplicates<T extends { ev: HarnessEvent | HarnessLiveDisplay }>(
+  txRows: T[],
+  xmsgRows: readonly { message_id?: string }[],
+): T[] {
+  const ids = new Set<string>();
+  for (const row of xmsgRows) {
+    if (row.message_id) ids.add(row.message_id);
+  }
+  if (ids.size === 0) return txRows;
+  return txRows.filter(({ ev }) => !(ev.kind === "message" && ev.transport_id && ids.has(ev.transport_id)));
+}
 
 export function prependHarnessPage(previous: HarnessPage | undefined, page: HarnessPage): HarnessPage {
   if (!previous?.newest_first || !page.newest_first) return page;

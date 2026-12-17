@@ -4499,6 +4499,59 @@ def cell_both_legacy_transport_identity(run):
     exercise_both_transport_identity(run, False)
 
 
+def cell_both_codex_user_transport_identity(run):
+    """Exact transport_id join suppresses injected Codex user duplicates in Both while preserving lookalikes, repeats, and older Codex."""
+    mids = {
+        "codex-inj-1": "Injected message one.",
+        "codex-dup-1": "Repeated injected text.",
+        "codex-dup-2": "Repeated injected text.",
+        "codex-legacy-1": "Older Codex without client_id.",
+    }
+    BODIES.update(mids)
+    run.fx.history_pages = {
+        None: ([
+            {"kind": "exchange", "node": BOX, "event": event(
+                seq, NOW + seq, "message_recorded", BUILD, LEAD, mid, "retained_at_capture")}
+            for seq, mid in enumerate(mids, 1)
+        ], None)
+    }
+    run.fx.transcript_events = [
+        {"kind": "message", "role": "user", "transport_id": "codex-inj-1",
+         "content": {"text": "Injected message one.", "truncated": False}},
+        {"kind": "message", "role": "user", "transport_id": "codex-dup-1",
+         "content": {"text": "Repeated injected text.", "truncated": False}},
+        {"kind": "message", "role": "user", "transport_id": "codex-dup-2",
+         "content": {"text": "Repeated injected text.", "truncated": False}},
+        {"kind": "message", "role": "user",
+         "content": {"text": "Injected message one.", "truncated": False}},
+        {"kind": "message", "role": "user",
+         "content": {"text": "Older Codex without client_id.", "truncated": False}},
+    ]
+    context, page = run.page(conv_hash(WS1, LEAD))
+    try:
+        stream = page.locator("[data-stream]")
+        xmsg_lane = stream.locator("[data-lane='xmsg']")
+        tx_lane = stream.locator("[data-lane='harness']")
+        # Oracle 1 & 3: one xmsg row for injected + one harness row for native lookalike
+        expect(xmsg_lane.get_by_text("Injected message one.", exact=True)).to_have_count(1)
+        expect(tx_lane.get_by_text("Injected message one.", exact=True)).to_have_count(1)
+        # Oracle 2: same text sent twice -> two xmsg rows, zero duplicate harness rows
+        expect(xmsg_lane.get_by_text("Repeated injected text.", exact=True)).to_have_count(2)
+        expect(tx_lane.get_by_text("Repeated injected text.", exact=True)).to_have_count(0)
+        # Oracle 4: older Codex without client_id -> separate xmsg and harness rows
+        expect(xmsg_lane.get_by_text("Older Codex without client_id.", exact=True)).to_have_count(1)
+        expect(tx_lane.get_by_text("Older Codex without client_id.", exact=True)).to_have_count(1)
+        # Transcript-only view still shows all native harness rows including injected ones
+        click_session_option(page, page.get_by_role("button", name="Transcript", exact=True))
+        expect(xmsg_lane).to_have_count(0)
+        expect(tx_lane.get_by_text("Injected message one.", exact=True)).to_have_count(2)
+        expect(tx_lane.get_by_text("Repeated injected text.", exact=True)).to_have_count(2)
+    finally:
+        context.close()
+        for mid in mids:
+            BODIES.pop(mid, None)
+
+
 def cell_selected_session_history(run):
     selected = "quiet-retained-cross-origin"
     BODIES[selected] = "Synthetic old message from another recording node."
@@ -6841,6 +6894,7 @@ CELLS = {
     "empty-session-history": cell_empty_session_history,
     "selected-session-history": cell_selected_session_history,
     "both-verified-transport-identity": cell_both_verified_transport_identity,
+    "both-codex-user-transport-identity": cell_both_codex_user_transport_identity,
     "both-mixed-generation-transport-identity": cell_both_mixed_generation_transport_identity,
     "both-legacy-transport-identity": cell_both_legacy_transport_identity,
     "both-transport-identity-no-transcript": cell_both_transport_identity_requires_transcript_grant,

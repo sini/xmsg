@@ -84,6 +84,8 @@ pub enum EventKind {
     Message {
         role: Role,
         content: TextField,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transport_id: Option<String>,
     },
     ToolCall {
         name: String,
@@ -687,6 +689,10 @@ pub(crate) fn decode_wire_page(bytes: &[u8]) -> Result<Page, ReadError> {
     Ok(page)
 }
 
+pub(crate) fn valid_transport_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 fn valid_wire_event(event: &Event) -> bool {
     if event.timestamp.as_deref().is_some_and(|stamp| {
         stamp.len() > 40
@@ -697,7 +703,14 @@ fn valid_wire_event(event: &Event) -> bool {
     }
     match &event.kind {
         EventKind::TurnStarted | EventKind::TurnCompleted { .. } | EventKind::TurnAborted => true,
-        EventKind::Message { content, .. } => content.text.len() <= TEXT_BYTES,
+        EventKind::Message {
+            content,
+            transport_id,
+            ..
+        } => {
+            content.text.len() <= TEXT_BYTES
+                && transport_id.as_deref().is_none_or(valid_transport_id)
+        }
         EventKind::ToolCall { name, arguments } => {
             valid_tool_name(name) && arguments.text.len() <= TEXT_BYTES
         }
@@ -903,6 +916,7 @@ mod tail_tests {
                                 EventKind::Message {
                                     role: Role::Assistant,
                                     content: TextField::new(&row.to_string()),
+                                    transport_id: None,
                                 },
                             )]))
                         })

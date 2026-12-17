@@ -728,14 +728,14 @@ export type HarnessText = { text: string; truncated: boolean };
 export type HarnessEvent = (
   | { kind: "turn_started" | "turn_aborted" }
   | { kind: "turn_completed"; error?: boolean }
-  | { kind: "message"; role: "user" | "assistant"; content: HarnessText }
+  | { kind: "message"; role: "user" | "assistant"; content: HarnessText; transport_id?: string }
   | { kind: "tool_call"; name: string; arguments: HarnessText }
   | { kind: "tool_result"; output: HarnessText }
 ) & { timestamp?: string };
 export type HarnessLiveDisplay =
   | { kind: "turn_started" | "turn_aborted" }
   | { kind: "turn_completed"; error: boolean }
-  | { kind: "message"; role: "user" | "assistant"; content: HarnessText };
+  | { kind: "message"; role: "user" | "assistant"; content: HarnessText; transport_id?: string };
 
 export interface HarnessLiveRow {
   offset: number;
@@ -759,6 +759,15 @@ export interface HarnessPage {
   incomplete_tail: boolean;
   newest_first?: boolean;
   next_cursor?: string;
+}
+
+function decodeHarnessTransportId(raw: unknown, label: string): string | undefined {
+  if (raw === undefined) return undefined;
+  const id = asString(raw, label);
+  if (!id || id.length > 128 || !/^[\x21-\x7e]+$/.test(id)) {
+    throw new DecodeError(`${label}: invalid transport identity`);
+  }
+  return id;
 }
 
 function decodeHarnessText(raw: unknown): HarnessText {
@@ -792,9 +801,10 @@ function decodeHarnessLive(raw: unknown): HarnessLiveFrame {
     const item = row.display as Record<string, unknown> | null;
     const kind = asString(item?.kind, "live harness kind");
     if (kind === "message") {
-      const value = asObject(item, "live harness message", new Set(["kind", "role", "content"]));
+      const value = asObject(item, "live harness message", new Set(["kind", "role", "content", "transport_id"]));
       const role = asEnum<"user" | "assistant">(value.role, new Set(["user", "assistant"]), "live harness role");
-      return { offset, timestamp, display: { kind, role, content: decodeHarnessText(value.content) } };
+      const transport_id = decodeHarnessTransportId(value.transport_id, "live harness transport_id");
+      return { offset, timestamp, display: { kind, role, content: decodeHarnessText(value.content), ...(transport_id ? { transport_id } : {}) } };
     }
     if (kind === "turn_completed") {
       const value = asObject(item, "live harness completion", new Set(["kind", "error"]));
@@ -842,10 +852,11 @@ function decodeHarnessPage(raw: unknown): HarnessPage {
           return { kind, timestamp, error };
         }
         case "message": {
-          const item = asObject(o, "harness message", new Set([...fields, "role", "content"]));
+          const item = asObject(o, "harness message", new Set([...fields, "role", "content", "transport_id"]));
           const role = asString(item.role, "harness message.role");
           if (role !== "user" && role !== "assistant") throw new DecodeError("invalid harness message role");
-          return { kind, timestamp, role, content: decodeHarnessText(item.content) };
+          const transport_id = decodeHarnessTransportId(item.transport_id, "harness message.transport_id");
+          return { kind, timestamp, role, content: decodeHarnessText(item.content), ...(transport_id ? { transport_id } : {}) };
         }
         case "tool_call": {
           const item = asObject(o, "harness tool call", new Set([...fields, "name", "arguments"]));

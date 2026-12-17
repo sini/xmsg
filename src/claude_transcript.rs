@@ -215,6 +215,7 @@ fn project(row: &Value, session_id: &str) -> Result<Vec<Event>, ReadError> {
             EventKind::Message {
                 role,
                 content: TextField::new(text),
+                transport_id: None,
             },
         )]);
     }
@@ -228,6 +229,7 @@ fn project(row: &Value, session_id: &str) -> Result<Vec<Event>, ReadError> {
             (_, Some("text")) => part["text"].as_str().map(|text| EventKind::Message {
                 role,
                 content: TextField::new(text),
+                transport_id: None,
             }),
             (Role::Assistant, Some("tool_use")) => tool_call(part),
             (Role::User, Some("tool_result")) => {

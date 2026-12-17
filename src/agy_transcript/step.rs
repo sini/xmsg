@@ -127,6 +127,7 @@ fn events(kind: i64, bytes: &[u8]) -> Option<Vec<Event>> {
                 push(EventKind::Message {
                     role: Role::User,
                     content,
+                    transport_id: None,
                 });
             }
         }
@@ -141,6 +142,7 @@ fn events(kind: i64, bytes: &[u8]) -> Option<Vec<Event>> {
                 push(EventKind::Message {
                     role: Role::Assistant,
                     content: TextField::new(text),
+                    transport_id: None,
                 });
             }
             for call in response.repeated(7) {

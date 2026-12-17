@@ -1,5 +1,7 @@
 //! Node-local projection of a registered Codex root's rollout.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -50,9 +52,11 @@ impl Reader {
             cursor,
             min_byte,
             None,
-            |line| {
+            |line, paired| {
                 decode_record(line, |row| {
-                    Ok(Record::Events(project_event(row).into_iter().collect()))
+                    Ok(Record::Events(
+                        project_event(row, paired).into_iter().collect(),
+                    ))
                 })
             },
         )
@@ -73,7 +77,7 @@ impl Reader {
             cursor,
             0,
             None,
-            project_turn_record,
+            |line, _| project_turn_record(line),
         )
     }
 
@@ -86,11 +90,22 @@ impl Reader {
         cursor: Option<&str>,
         before: Option<u64>,
     ) -> Result<Page, ReadError> {
-        self.read_projected(store, config, scope, root_id, cursor, 0, before, |line| {
-            decode_record(line, |row| {
-                Ok(Record::Events(project_event(row).into_iter().collect()))
-            })
-        })
+        self.read_projected(
+            store,
+            config,
+            scope,
+            root_id,
+            cursor,
+            0,
+            before,
+            |line, paired| {
+                decode_record(line, |row| {
+                    Ok(Record::Events(
+                        project_event(row, paired).into_iter().collect(),
+                    ))
+                })
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -103,11 +118,12 @@ impl Reader {
         cursor: Option<&str>,
         min_byte: u64,
         max_byte: Option<u64>,
-        project: impl Fn(&[u8]) -> Result<Record, ReadError>,
+        project: impl Fn(&[u8], &HashSet<(String, u64)>) -> Result<Record, ReadError>,
     ) -> Result<Page, ReadError> {
         let deadline = Instant::now() + Duration::from_secs(2);
         let root = || verified_root(store, root_id);
         let verify = || verify_writer(root()?, config, deadline);
+        let paired = RefCell::new(HashSet::new());
         self.pager.read_records(
             scope,
             root_id.to_owned(),
@@ -126,10 +142,12 @@ impl Reader {
                         return Err(ReadError::Changed);
                     }
                 }
+                *paired.borrow_mut() =
+                    collect_paired_user_turns_range(&source, min_byte, max_byte)?;
                 Ok((source, root.generation))
             },
             |_| verify(),
-            project,
+            |line| project(line, &paired.borrow()),
         )
     }
 
@@ -151,6 +169,7 @@ impl Reader {
             return Err(ReadError::Unavailable);
         }
         let deadline = Instant::now() + Duration::from_secs(2);
+        let paired = RefCell::new(HashSet::new());
         self.pager.read_range(
             scope,
             root_id.to_owned(),
@@ -167,10 +186,17 @@ impl Reader {
                 if (meta.rollout_dev, meta.rollout_ino) != (rollout_dev, rollout_ino) {
                     return Err(ReadError::Changed);
                 }
-                Ok((Source::File(file), generation))
+                let source = Source::File(file);
+                *paired.borrow_mut() =
+                    collect_paired_user_turns_range(&source, min_byte, Some(max_byte))?;
+                Ok((source, generation))
             },
             |_| Ok(()),
-            |row| Ok(Record::Events(project_event(row).into_iter().collect())),
+            |row| {
+                Ok(Record::Events(
+                    project_event(row, &paired.borrow()).into_iter().collect(),
+                ))
+            },
         )
     }
 }
@@ -232,12 +258,16 @@ pub(crate) fn read_live_span(
             return Err(ReadError::Changed);
         }
     }
+    let (_, window_bytes) = source.append_window(after.map(|(position, _)| position))?;
+    let paired = collect_paired_user_turns(&window_bytes);
     let (position, rows) = crate::observe::harness_live::read_display_span(
         &source,
         after.map(|(position, _)| position),
         |line| {
             decode_record(line, |row| {
-                Ok(Record::Events(project_event(row).into_iter().collect()))
+                Ok(Record::Events(
+                    project_event(row, &paired).into_iter().collect(),
+                ))
             })
         },
     )?;
@@ -325,7 +355,104 @@ fn project_turn_event(row: &Value) -> Option<Event> {
     Some(event(row, kind))
 }
 
-fn project_event(row: &Value) -> Option<Event> {
+fn is_injected_context_user_message(text: &str) -> bool {
+    [
+        "<environment_context>",
+        "<user_instructions>",
+        "# AGENTS.md instructions",
+    ]
+    .iter()
+    .any(|marker| text.trim_start().starts_with(marker))
+}
+
+fn response_turn_key(row: &Value) -> Option<(String, u64)> {
+    let payload = &row["payload"];
+    let turn_id = payload["internal_chat_message_metadata_passthrough"]["turn_id"]
+        .as_str()
+        .or_else(|| row["metadata"]["retained_source"]["id"]["turn_id"].as_str())?;
+    let order = row["metadata"]["user_input_order"].as_u64()?;
+    Some((turn_id.to_owned(), order))
+}
+
+fn collect_paired_user_turns_range(
+    source: &Source,
+    min_byte: u64,
+    max_byte: Option<u64>,
+) -> Result<HashSet<(String, u64)>, ReadError> {
+    let end = max_byte.unwrap_or(source.end()?);
+    if end <= min_byte {
+        return Ok(HashSet::new());
+    }
+    let start = end
+        .saturating_sub(crate::transcript::WINDOW_BYTES)
+        .max(min_byte);
+    let bytes = source.read(start, end)?;
+    Ok(collect_paired_user_turns(&bytes))
+}
+
+fn collect_paired_user_turns(bytes: &[u8]) -> HashSet<(String, u64)> {
+    let mut response_orders: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut user_msg_counts: HashMap<String, u64> = HashMap::new();
+
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        if !line.ends_with(b"\n") || line.len() > RECORD_BYTES {
+            continue;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let payload = &row["payload"];
+        match (row["type"].as_str(), payload["type"].as_str()) {
+            (Some("response_item"), Some("message"))
+                if payload["role"].as_str() == Some("user") =>
+            {
+                let Some(content) = content_text(&payload["content"]) else {
+                    continue;
+                };
+                if is_injected_context_user_message(&content.text) {
+                    continue;
+                }
+                if let Some((turn_id, order)) = response_turn_key(&row) {
+                    response_orders.entry(turn_id).or_default().push(order);
+                }
+            }
+            (Some("event_msg"), Some("item_completed"))
+                if payload["item"]["type"].as_str() == Some("UserMessage") =>
+            {
+                if content_text(&payload["item"]["content"]).is_none() {
+                    continue;
+                }
+                if let Some(turn_id) = payload["turn_id"].as_str() {
+                    *user_msg_counts.entry(turn_id.to_owned()).or_insert(0) += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut paired = HashSet::new();
+    for (turn_id, count) in user_msg_counts {
+        let Some(mut orders) = response_orders.remove(&turn_id) else {
+            continue;
+        };
+        if orders.len() as u64 != count {
+            continue;
+        }
+        orders.sort_unstable();
+        if orders
+            .iter()
+            .enumerate()
+            .all(|(i, order)| *order == i as u64)
+        {
+            for ordinal in 0..count {
+                paired.insert((turn_id.clone(), ordinal));
+            }
+        }
+    }
+    paired
+}
+
+fn project_event(row: &Value, paired: &HashSet<(String, u64)>) -> Option<Event> {
     if let Some(turn) = project_turn_event(row) {
         return Some(turn);
     }
@@ -339,18 +466,33 @@ fn project_event(row: &Value) -> Option<Event> {
                 _ => return None,
             };
             let content = content_text(&payload["content"])?;
+            if matches!(role, Role::User) && is_injected_context_user_message(&content.text) {
+                return None;
+            }
             if matches!(role, Role::User)
-                && [
-                    "<environment_context>",
-                    "<user_instructions>",
-                    "# AGENTS.md instructions",
-                ]
-                .iter()
-                .any(|marker| content.text.trim_start().starts_with(marker))
+                && response_turn_key(row).is_some_and(|key| paired.contains(&key))
             {
                 return None;
             }
-            EventKind::Message { role, content }
+            EventKind::Message {
+                role,
+                content,
+                transport_id: None,
+            }
+        }
+        ("event_msg", "item_completed")
+            if payload["item"]["type"].as_str() == Some("UserMessage") =>
+        {
+            let content = content_text(&payload["item"]["content"])?;
+            let transport_id = payload["item"]["client_id"]
+                .as_str()
+                .filter(|id| crate::transcript::valid_transport_id(id))
+                .map(str::to_owned);
+            EventKind::Message {
+                role: Role::User,
+                content,
+                transport_id,
+            }
         }
         ("response_item", "function_call" | "custom_tool_call") => {
             let name = payload["name"].as_str()?;
@@ -396,4 +538,196 @@ fn content_text(value: &Value) -> Option<TextField> {
         }
     }
     found.then_some(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn project_lines(rows: &[Value]) -> Vec<Event> {
+        let mut bytes = Vec::new();
+        for row in rows {
+            serde_json::to_writer(&mut bytes, row).unwrap();
+            bytes.push(b'\n');
+        }
+        let paired = collect_paired_user_turns(&bytes);
+        bytes
+            .split_inclusive(|&b| b == b'\n')
+            .filter_map(|line| {
+                let row: Value = serde_json::from_slice(line).unwrap();
+                project_event(&row, &paired)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn codex_user_messages_pair_by_turn_and_ordinal_including_two_inputs_in_one_turn() {
+        let rows = vec![
+            json!({
+                "timestamp": "2026-12-17T09:51:57.662Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "native first"}],
+                    "internal_chat_message_metadata_passthrough": {"turn_id": "t1"}
+                },
+                "metadata": {"user_input_order": 0}
+            }),
+            json!({
+                "timestamp": "2026-12-17T09:51:57.663Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": "t1",
+                    "item": {
+                        "type": "UserMessage",
+                        "id": "u0",
+                        "content": [{"type": "text", "text": "native first"}]
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-17T09:51:58.099Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "same text"}],
+                    "internal_chat_message_metadata_passthrough": {"turn_id": "t1"}
+                },
+                "metadata": {"user_input_order": 1}
+            }),
+            json!({
+                "timestamp": "2026-12-17T09:51:58.599Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "same text"}],
+                    "internal_chat_message_metadata_passthrough": {"turn_id": "t1"}
+                },
+                "metadata": {"user_input_order": 2}
+            }),
+            json!({
+                "timestamp": "2026-12-17T09:51:58.100Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": "t1",
+                    "item": {
+                        "type": "UserMessage",
+                        "id": "u1",
+                        "client_id": "01XMSGID000000000000000001",
+                        "content": [{"type": "text", "text": "same text"}]
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-17T09:51:58.600Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": "t1",
+                    "item": {
+                        "type": "UserMessage",
+                        "id": "u2",
+                        "client_id": "01XMSGID000000000000000002",
+                        "content": [{"type": "text", "text": "same text"}]
+                    }
+                }
+            }),
+        ];
+        let events = project_lines(&rows);
+        assert_eq!(events.len(), 3, "response_item duplicates must be dropped");
+        let projected: Vec<_> = events
+            .into_iter()
+            .map(|e| match e.kind {
+                EventKind::Message {
+                    role,
+                    content,
+                    transport_id,
+                } => (matches!(role, Role::User), content.text, transport_id),
+                other => panic!("unexpected event {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            projected,
+            vec![
+                (true, "native first".into(), None),
+                (
+                    true,
+                    "same text".into(),
+                    Some("01XMSGID000000000000000001".into())
+                ),
+                (
+                    true,
+                    "same text".into(),
+                    Some("01XMSGID000000000000000002".into())
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn mismatched_turn_counts_and_older_codex_keep_response_items() {
+        let rows = vec![
+            // Older Codex without item_completed
+            json!({
+                "timestamp": "2026-12-17T09:50:00.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "older codex"}]
+                }
+            }),
+            // Turn with mismatched counts (1 response_item vs 2 item_completed)
+            json!({
+                "timestamp": "2026-12-17T09:51:00.000Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "mismatch"}],
+                    "internal_chat_message_metadata_passthrough": {"turn_id": "t_bad"}
+                },
+                "metadata": {"user_input_order": 0}
+            }),
+            json!({
+                "timestamp": "2026-12-17T09:51:00.001Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": "t_bad",
+                    "item": {
+                        "type": "UserMessage",
+                        "id": "b1",
+                        "client_id": "01XMSGBAD1",
+                        "content": [{"type": "text", "text": "mismatch"}]
+                    }
+                }
+            }),
+            json!({
+                "timestamp": "2026-12-17T09:51:00.002Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "turn_id": "t_bad",
+                    "item": {
+                        "type": "UserMessage",
+                        "id": "b2",
+                        "content": [{"type": "text", "text": "extra"}]
+                    }
+                }
+            }),
+        ];
+        let events = project_lines(&rows);
+        assert_eq!(
+            events.len(),
+            4,
+            "older codex and mismatched turn must keep all rows"
+        );
+    }
 }
