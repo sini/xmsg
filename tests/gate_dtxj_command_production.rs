@@ -217,9 +217,6 @@ async fn start_on(
     state: &Path,
     read_port: Option<u16>,
 ) -> (Collector, SocketAddr) {
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
     let stderr = directory.join("collector.stderr");
     // A private runtime directory, as the chart's `/run`: never the host's, where a daemon may run.
     let runtime = directory.join("xdg-runtime");
@@ -245,7 +242,7 @@ async fn start_on(
             .arg("--state-dir")
             .arg(state)
             .arg("--listen")
-            .arg(address.to_string())
+            .arg("127.0.0.1:0")
             .env("SSL_CERT_FILE", directory.join("fixture.pem"))
             .env("NO_PROXY", "*")
             .stdout(fs::File::create(directory.join("collector.stdout")).unwrap())
@@ -254,7 +251,7 @@ async fn start_on(
             .unwrap(),
     );
     let client = readiness_client();
-    timeout(DEADLINE, async {
+    let address = timeout(DEADLINE, async {
         loop {
             if let Some(status) = collector.0.try_wait().unwrap() {
                 panic!(
@@ -262,8 +259,11 @@ async fn start_on(
                     fs::read_to_string(&stderr).unwrap()
                 );
             }
-            if collector_ready(&client, address).await {
-                break;
+            let log = fs::read_to_string(&stderr).unwrap();
+            if let Some(address) = log.lines().find_map(|line| line.parse().ok()) {
+                if collector_ready(&client, address).await {
+                    break address;
+                }
             }
             sleep(Duration::from_millis(10)).await;
         }
@@ -451,6 +451,7 @@ struct Daemon {
     http_sock: PathBuf,
     db: PathBuf,
     child: Child,
+    fed_address: Option<SocketAddr>,
 }
 
 impl Drop for Daemon {
@@ -462,8 +463,8 @@ impl Drop for Daemon {
 
 impl Daemon {
     /// `xmsg serve` whose node name is the one its federation certificate derives; with `fed`, also
-    /// a federation hub on that 127.0.0.1 port admitting its peers file.
-    fn start_with(dir: &Path, cert: &Path, key: &Path, fed: Option<(u16, &Path)>) -> Self {
+    /// a federation hub on a kernel-assigned loopback port admitting its peers file.
+    fn start_with(dir: &Path, cert: &Path, key: &Path, fed: Option<&Path>) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let run = dir.join("run");
         let sessions = dir.join("sessions");
@@ -472,10 +473,12 @@ impl Daemon {
             fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
         }
         let http_sock = run.join("http.sock");
-        let fed: Vec<std::ffi::OsString> = fed.map_or_else(Vec::new, |(port, peers)| {
+        let stdout = dir.join("daemon.stdout");
+        let stderr = dir.join("daemon.stderr");
+        let fed_args: Vec<std::ffi::OsString> = fed.map_or_else(Vec::new, |peers| {
             vec![
                 "--fed-listen".into(),
-                format!("127.0.0.1:{port}").into(),
+                "127.0.0.1:0".into(),
                 "--peers-file".into(),
                 peers.into(),
             ]
@@ -499,9 +502,11 @@ impl Daemon {
             .arg(cert)
             .arg("--fed-key")
             .arg(key)
-            .args(fed)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .args(fed_args)
+            .env("RUST_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdout(fs::File::create(&stdout).unwrap())
+            .stderr(fs::File::create(&stderr).unwrap())
             .spawn()
             .unwrap();
         for _ in 0..1200 {
@@ -511,10 +516,25 @@ impl Daemon {
                     http_sock,
                     db: dir.join("xmsg.db"),
                     child,
+                    fed_address: fed.map(|_| {
+                        fs::read_to_string(&stdout)
+                            .unwrap()
+                            .lines()
+                            .find_map(|line| {
+                                line.split_once("bound federation mTLS listener")?
+                                    .1
+                                    .split_whitespace()
+                                    .find_map(|field| field.strip_prefix("listen=")?.parse().ok())
+                            })
+                            .expect("daemon must report the bound federation address")
+                    }),
                 };
             }
             if let Ok(Some(status)) = child.try_wait() {
-                panic!("xmsg serve exited early: {status}");
+                panic!(
+                    "xmsg serve exited early: {status}: {}",
+                    fs::read_to_string(&stderr).unwrap()
+                );
             }
             std::thread::sleep(Duration::from_millis(25));
         }
@@ -961,6 +981,8 @@ impl Running {
     }
 }
 
+// The gRPC read subprocess binds internally and does not report its bound port.
+#[cfg(feature = "read-grpc")]
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -1038,7 +1060,6 @@ impl Send {
         }
         let node = export.node.clone();
         let (leaf_cert, leaf_key, leaf_pin, leaf_node) = leaf_identity(directory.path());
-        let hub_port = free_port();
         let hub_peers = directory.path().join("hub-peers.json");
         // The hub's grant to the leaf, as the fleet renders it for a relaying hub.
         fs::write(
@@ -1052,12 +1073,14 @@ impl Send {
             &directory.path().join("daemon"),
             &directory.path().join("node.pem"),
             &directory.path().join("node.key"),
-            (!matches!(wire, Wire::Socket)).then_some((hub_port, hub_peers.as_path())),
+            (!matches!(wire, Wire::Socket)).then_some(hub_peers.as_path()),
         );
         let counted = counted(directory.path(), daemon.http_sock.clone());
         let hub_address = match &wire {
             Wire::LeafHub(address, _) => *address,
-            _ => SocketAddr::from(([127, 0, 0, 1], hub_port)),
+            _ => daemon
+                .fed_address
+                .unwrap_or_else(|| "127.0.0.1:9".parse().unwrap()),
         };
         let leaf_peers = directory.path().join("leaf-peers.json");
         fs::write(
@@ -1910,7 +1933,8 @@ async fn start_collector_in_process(
     provider: &Provider,
 ) -> (Running, SocketAddr) {
     std::env::set_var("SSL_CERT_FILE", directory.join("fixture.pem"));
-    let address = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
     let args = xmsg::observe_collector::Args {
         #[cfg(feature = "read-grpc")]
         read_grpc_listen: None,
@@ -1920,7 +1944,9 @@ async fn start_collector_in_process(
         listen: address,
     };
     let task = tokio::spawn(async move {
-        if let Err(error) = xmsg::observe_collector::run_with(args, Some(starter)).await {
+        if let Err(error) =
+            xmsg::observe_collector::run_with_listener(args, Some(starter), Some(listener)).await
+        {
             panic!("in-process collector stopped: {error}");
         }
     });
@@ -2763,7 +2789,7 @@ async fn l7_send_takes_exactly_one_transport() {
                     .arg("--state-dir")
                     .arg(&state)
                     .arg("--listen")
-                    .arg(format!("127.0.0.1:{}", free_port()))
+                    .arg("127.0.0.1:0")
                     .env("SSL_CERT_FILE", directory.path().join("fixture.pem"))
                     .stdout(Stdio::null())
                     .stderr(fs::File::create(&stderr).unwrap())
@@ -3140,7 +3166,7 @@ async fn l12_hub_list_does_not_wait_on_absent_leaves() {
         &directory.path().join("daemon"),
         &cert,
         &key,
-        Some((free_port(), peers.as_path())),
+        Some(peers.as_path()),
     );
     let started = std::time::Instant::now();
     let (status, body) = daemon.http("GET", "/v1/recipients", None).await;

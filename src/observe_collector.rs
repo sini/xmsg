@@ -1455,6 +1455,15 @@ pub async fn run(args: Args) -> Result<(), Error> {
 /// Without a starter, a configured leaf never comes up and every send settles
 /// `executor_unreachable`.
 pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error> {
+    run_with_listener(args, leaf, None).await
+}
+
+/// Run with a caller-owned listener when embedding the collector.
+pub async fn run_with_listener(
+    args: Args,
+    leaf: Option<LeafStarter>,
+    listener: Option<tokio::net::TcpListener>,
+) -> Result<(), Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     if let Some(Action::Admin(action)) = args.action {
         return crate::mission_control::admin::run(action, |file| {
@@ -1487,7 +1496,11 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
     let mut config = Config::load(&config_file).map_err(|error| {
         Error::Configuration(format!("config '{}': {error}", config_file.display()))
     })?;
-    let tls = tls_config(&config, args.listen)?;
+    let listen = match &listener {
+        Some(listener) => listener.local_addr().map_err(|_| Error::Listener)?,
+        None => args.listen,
+    };
+    let tls = tls_config(&config, listen)?;
     let clock: crate::observe_collector_store::EpochClock =
         Arc::new(crate::storage::now_epoch_secs);
     let verifier = if config.mission_control.is_none() {
@@ -1526,9 +1539,12 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         crate::install_paths::check_not_sealed_history_path(&directory, &env)
             .map_err(|e| Error::Configuration(e.to_string()))?;
     }
-    let listener = tokio::net::TcpListener::bind(args.listen)
-        .await
-        .map_err(|_| Error::Listener)?;
+    let listener = match listener {
+        Some(listener) => listener,
+        None => tokio::net::TcpListener::bind(args.listen)
+            .await
+            .map_err(|_| Error::Listener)?,
+    };
     if args.listen.port() == 0 && args.listen.ip().is_loopback() {
         eprintln!("{}", listener.local_addr().map_err(|_| Error::Listener)?);
     }
