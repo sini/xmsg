@@ -24,6 +24,7 @@
       "direct::link_tests::rotate_with_inflight_submit_uses_new_generation_for_lookup",
       "direct::link_tests::stale_or_changed_publication_cannot_replace_an_installed_generation",
       "direct::lost_receipt_recovers_on_fresh_connection",
+      "direct::mail_acceptance_retains_past_message_ttl_and_returns_gap_after_deadline_prune",
       "direct::missing_target_releases_pending_payload",
       "direct::no_replay_when_legacy_acceptance_cannot_prove_intent",
       "direct::peer_must_still_be_enrolled",

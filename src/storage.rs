@@ -1166,7 +1166,8 @@ pub fn purge_messages(conn: &Connection, ttl_secs: u64) -> Result<usize> {
 /// without a deadline (`expires_at IS NULL`) are not prunable and are retained.
 pub fn purge_mail_acceptance(conn: &Connection, grace_secs: u64) -> Result<usize> {
     let cutoff = now_epoch_secs().saturating_sub(grace_secs as i64);
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "DELETE FROM mail_receipt_holders
          WHERE intent_id IN (
              SELECT intent_id FROM mail_acceptance
@@ -1176,12 +1177,23 @@ pub fn purge_mail_acceptance(conn: &Connection, grace_secs: u64) -> Result<usize
          )",
         params![cutoff],
     )?;
-    conn.execute(
+    let removed = tx.execute(
         "DELETE FROM mail_acceptance
          WHERE expires_at IS NOT NULL
            AND expires_at <= ?1
            AND NOT EXISTS (SELECT 1 FROM mail_pending WHERE intent_id = mail_acceptance.intent_id)",
         params![cutoff],
+    )?;
+    tx.commit()?;
+    Ok(removed)
+}
+
+/// Counts retained `mail_acceptance` rows that have no bound deadline (`expires_at IS NULL`).
+pub fn count_unbounded_mail_acceptance(conn: &Connection) -> Result<i64> {
+    conn.query_row(
+        "SELECT count(*) FROM mail_acceptance WHERE expires_at IS NULL",
+        [],
+        |r| r.get(0),
     )
 }
 
