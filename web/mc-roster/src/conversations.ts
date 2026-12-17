@@ -6,7 +6,7 @@
 import { appendMessageText, submitComposerOnEnter } from "./chat-text.ts";
 import { bodyTextKey, exactReplyKey, formatAgeMs, resolveAddressName, selectReceiptBody, transcriptKey } from "./projection.ts";
 import type { ChannelMessageRow, RosterStore } from "./projection.ts";
-import type { EndpointEntry, RecipientReceipt } from "./protocol.ts";
+import type { EndpointDescriptor, EndpointEntry, RecipientReceipt } from "./protocol.ts";
 import type { RouteSelection } from "./route.ts";
 import { hostGroup } from "./tree.ts";
 import {
@@ -80,6 +80,11 @@ function shortId(id: string): string {
   return id.split("@")[0].slice(0, 8);
 }
 
+export function endpointTitle(descriptor: EndpointDescriptor): string {
+  return descriptor.label?.trim() || (descriptor.kind === "service"
+    ? descriptor.id : `${descriptor.harness} · ${shortId(descriptor.id)}`);
+}
+
 /** Agents the viewer's grant shows, needs-a-human first. Hidden and masked nodes contribute nothing. */
 export function listAgents(store: RosterStore): Agent[] {
   const agents: Agent[] = [];
@@ -92,7 +97,7 @@ export function listAgents(store: RosterStore): Agent[] {
       const label = d.label?.trim() ? d.label.trim() : null;
       agents.push({
         node: node.node, id: d.id, label, harness: d.harness, host: hostGroup(node.node).label, entry,
-        name: label ?? `${d.harness} session ${shortId(d.id)}`,
+        name: endpointTitle(d),
         live: endpointIsLive(entry, node, stale),
         status: endpointStatus(entry, node, stale, store.nowServerMs(Date.now()) / 1000),
       });
@@ -353,7 +358,9 @@ export class ConversationsView {
     };
     const head = el("header", "mc-convo-head");
     const titles = el("div");
-    titles.append(el("h2", undefined, heading), el("p", "mc-muted", sub));
+    const title = el("h2", undefined, heading);
+    if (agent) title.title = heading;
+    titles.append(title, el("p", "mc-muted", sub));
     head.appendChild(titles);
     if (hasDetail && !drawerOpen) {
       const open = el("button", "mc-btn mc-btn-small", "Details");
@@ -529,6 +536,7 @@ export class ConversationsView {
       const b = el("button", "mc-rail-item");
       b.type = "button";
       b.dataset.agent = JSON.stringify([a.node, a.id]);
+      b.title = a.name;
       b.dataset.railKey = JSON.stringify(["agent", a.node, a.id]);
       b.setAttribute("aria-current", String(sel?.kind === "agent" && sel.node === a.node && sel.id === a.id));
       b.setAttribute("aria-label", `${a.name}, ${a.status.label}, ${a.harness} on ${a.host}`);

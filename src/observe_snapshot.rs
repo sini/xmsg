@@ -69,8 +69,7 @@ fn label(value: &str) -> String {
     value.chars().take(256).collect()
 }
 
-/// Claude session names by claimed address, joined as `xmsg list` joins them: a session file's
-/// `name` counts only for the claim whose pid and process start it matches.
+/// Explicit Claude names tied to the live claim by pid and process start.
 fn claude_labels(
     connection: &rusqlite::Connection,
     sessions_dirs: &[std::path::PathBuf],
@@ -78,6 +77,9 @@ fn claude_labels(
     let mut labels = std::collections::HashMap::new();
     let (entries, partial) = crate::registry::read_session_entries_for_inventory(sessions_dirs);
     for entry in entries {
+        if entry.name_source.as_deref() != Some("user") {
+            continue;
+        }
         let Some(name) = entry.name.as_deref() else {
             continue;
         };

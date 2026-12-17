@@ -37,7 +37,7 @@ a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visi
 .mc-session { display: grid; grid-template-columns: auto 1fr auto; column-gap: 0.5rem; padding: 0.4rem 0.5rem; border-radius: 6px; color: var(--ink); text-decoration: none; }
 .mc-session:hover { background: var(--soft); }
 .mc-session[aria-current="true"] { background: var(--soft); box-shadow: inset 3px 0 0 var(--accent); }
-.mc-session-name { font-weight: 600; overflow-wrap: anywhere; }
+.mc-session-name { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-session-sub { grid-column: 2; font-size: 0.8rem; color: var(--muted); }
 .mc-dot { width: 0.6rem; height: 0.6rem; border-radius: 50%; margin-top: 0.45rem; background: var(--muted); }
 .mc-dot-running, .mc-dot-background { background: var(--ok); }

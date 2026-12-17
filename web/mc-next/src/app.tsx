@@ -158,7 +158,7 @@ function SessionRow({ client, c, waiting, atAddress, selected, inactive, serverN
         aria-current={c.key === selected ? "true" : undefined}>
         <span class={`mc-dot mc-dot-${c.status.status}`} role="img" aria-label={tip} title={tip} />
         <Avatar name={c.name} />
-        <span class="mc-session-name">{c.name}</span>
+        <span class="mc-session-name" title={c.name}>{c.name}</span>
         {waiting.has(c.key)
           ? <span class="mc-needs" data-needs-you>{client.viewer ? "waiting" : "needs you"}</span>
           : atAddress.has(c.key) ? <span class="mc-at-address" data-at-address>request at this address</span> : null}

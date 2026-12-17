@@ -511,7 +511,7 @@ main:has(.mc-convo) .mc-views { margin-bottom: 0.6rem; }
 }
 .mc-rail-item:focus-visible, .mc-who:focus-visible { outline: 2px solid var(--sl-color-accent); outline-offset: 1px; }
 .mc-rail-top { display: flex; align-items: center; gap: 0.45rem; min-width: 0; }
-.mc-rail-name { font-weight: 600; color: var(--sl-color-white); overflow-wrap: anywhere; }
+.mc-rail-name { min-width: 0; font-weight: 600; color: var(--sl-color-white); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-rail-sub { font-size: 0.8rem; color: var(--sl-color-gray-3); }
 .mc-rail-note { font-style: italic; }
 

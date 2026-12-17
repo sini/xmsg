@@ -137,6 +137,8 @@ pub struct SessionFileEntry {
     pub session_id: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_source: Option<String>,
     pub cwd: String,
     pub status: String,
     pub kind: String,

@@ -360,20 +360,24 @@ fn live_claude_fixture(
     temp: &tempfile::TempDir,
     released: bool,
     observe_labels: bool,
+    name_source: Option<&str>,
 ) -> PostAuthFixture {
     let sessions = temp.path().join("sessions");
     std::fs::create_dir(&sessions).unwrap();
-    std::fs::write(
-        sessions.join("4242.json"),
-        json!({
-            "pid": 4242, "sessionId": LIVE_CLAUDE, "name": "synthetic-live",
-            "cwd": "/synthetic", "status": "busy", "kind": "interactive",
-            "startedAt": 1, "updatedAt": 1, "procStart": "fixture-start",
-            "messagingSocketPath": temp.path().join("msg").join("4242.sock")
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let mut entry = json!({
+        "pid": 4242, "sessionId": LIVE_CLAUDE, "name": "synthetic-live",
+        "cwd": "/synthetic", "status": "busy", "kind": "interactive",
+        "startedAt": 1, "updatedAt": 1, "procStart": "fixture-start",
+        "messagingSocketPath": temp.path().join("msg").join("4242.sock")
+    });
+    if name_source != Some("user") {
+        entry["name"] =
+            json!("Synthetic first instruction: compare the long checklist with the draft.");
+    }
+    if let Some(name_source) = name_source {
+        entry["nameSource"] = json!(name_source);
+    }
+    std::fs::write(sessions.join("4242.json"), entry.to_string()).unwrap();
     let fixture = PostAuthFixture::with_options(
         rusqlite::Connection::open(temp.path().join("observe.sqlite")).unwrap(),
         vec![sessions],
@@ -406,7 +410,7 @@ fn endpoint(page: &Value, id: &str) -> Option<Value> {
 #[tokio::test]
 async fn live_claude_claim_exports_registered_and_labelled() {
     let temp = tempfile::tempdir().unwrap();
-    let fixture = live_claude_fixture(&temp, false, true);
+    let fixture = live_claude_fixture(&temp, false, true, Some("user"));
     let (status, page) = fixture.snapshot("?v=2&labels=true").await;
     assert_eq!(status, 200);
     let row = endpoint(&page, LIVE_CLAUDE).expect("live claim missing from snapshot");
@@ -416,9 +420,25 @@ async fn live_claude_claim_exports_registered_and_labelled() {
 }
 
 #[tokio::test]
+async fn live_claude_name_without_user_provenance_is_not_a_label() {
+    for source in [None, Some("generated"), Some("peer"), Some("")] {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = live_claude_fixture(&temp, false, true, source);
+        let (status, page) = fixture.snapshot("?v=2&labels=true").await;
+        assert_eq!(status, 200);
+        let row = endpoint(&page, LIVE_CLAUDE).expect("live claim missing from snapshot");
+        assert_eq!(row["state"], "registered");
+        assert!(
+            row.get("label").is_none(),
+            "registry name from {source:?} became a label"
+        );
+    }
+}
+
+#[tokio::test]
 async fn live_claude_label_needs_observe_labels() {
     let temp = tempfile::tempdir().unwrap();
-    let fixture = live_claude_fixture(&temp, false, false);
+    let fixture = live_claude_fixture(&temp, false, false, Some("user"));
     for query in ["?v=2&labels=true", "?v=2"] {
         let (status, page) = fixture.snapshot(query).await;
         assert_eq!(status, 200);
@@ -434,7 +454,7 @@ async fn live_claude_label_needs_observe_labels() {
 #[tokio::test]
 async fn released_claude_claim_exports_seen() {
     let temp = tempfile::tempdir().unwrap();
-    let fixture = live_claude_fixture(&temp, true, true);
+    let fixture = live_claude_fixture(&temp, true, true, Some("user"));
     let (status, page) = fixture.snapshot("?v=2&labels=true").await;
     assert_eq!(status, 200);
     let row = endpoint(&page, LIVE_CLAUDE).expect("released session missing from snapshot");

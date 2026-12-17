@@ -293,6 +293,7 @@ async fn f3_session_file_entry_requires_uuid_and_safe_socket_path() {
         pid: std::process::id(),
         session_id: VALID_UUID_1.to_string(),
         name: Some("valid".to_string()),
+        name_source: None,
         cwd: "/tmp".to_string(),
         status: "idle".to_string(),
         kind: "interactive".to_string(),
