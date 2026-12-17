@@ -3242,7 +3242,7 @@ impl Issuer {
         }
     }
 
-    pub(super) fn resume_admitted_refreshes(self: &Arc<Self>) {
+    pub(crate) fn resume_admitted_refreshes(self: &Arc<Self>) {
         if tokio::runtime::Handle::try_current().is_err() {
             return;
         }
@@ -4667,7 +4667,7 @@ pub(super) mod tests {
         let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
         let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
         let socket = dir.path().canonicalize().unwrap().join("executor.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let _listener = tokio::net::UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
         Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(Some(ExecutorConfig {
             lifecycle_socket: socket,
@@ -4775,6 +4775,7 @@ pub(super) mod tests {
             "b".repeat(64)
         );
         issuer.recover_commands().unwrap();
+        issuer.resume_admitted_refreshes();
         drop(stream);
         let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
         assert_eq!(replay.body["receipt_id"], submitted.body["receipt_id"]);
@@ -5102,6 +5103,7 @@ pub(super) mod tests {
             stream.shutdown().await.unwrap();
         });
         issuer.recover_commands().unwrap();
+        issuer.resume_admitted_refreshes();
         responder.await.unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
@@ -7128,7 +7130,9 @@ pub(super) mod tests {
             assert_eq!(answer.body["outcome"], "effect_unknown");
         }
         issuer.recover_commands().unwrap();
+        issuer.resume_admitted_refreshes();
         issuer.recover_commands().unwrap();
+        issuer.resume_admitted_refreshes();
         assert_eq!(double.submitted.available_permits(), 0);
         for (id, receipt) in earlier {
             let answer = lookup(&issuer, &native.record, "http", &id).unwrap();

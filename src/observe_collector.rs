@@ -1590,6 +1590,7 @@ pub async fn run_with_listener(
             .apply_community_providers()
             .map_err(|_| Error::Storage)?;
         issuer.recover_commands().map_err(|_| Error::Storage)?;
+        issuer.resume_admitted_refreshes();
         let command_maintenance = issuer.clone();
         issuer_tasks.spawn(async move {
             command_maintenance
