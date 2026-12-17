@@ -454,21 +454,7 @@ impl Fixture {
 
     /// Retry a loaded host's uncertain reply or explicit journal contention with the same ID.
     fn call(&self, id: &str, verb: &str, target: Value, args: Value) -> Value {
-        let request = json!({"request":{"version":1,"request_id":id,"verb":verb,"target":target,"args":args}});
-        for _ in 0..10 {
-            let output = self.call_once(&request);
-            if output.status.success() {
-                return serde_json::from_slice(&output.stdout).unwrap();
-            }
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                stderr.contains("outcome_unknown")
-                    || stderr.trim() == "journal_busy"
-                    || (verb == "status" && stderr.trim() == "deadline_expired"),
-                "{verb}: {output:?}"
-            );
-        }
-        panic!("{verb}: no reply after 10 attempts")
+        call_with_runner(id, verb, target, args, |req| self.call_once(req))
     }
 
     /// A fresh Status read. Each call gets its own request id: a repeated id is answered with
@@ -4341,4 +4327,104 @@ fn profile_revocation_leaves_another_template_launchable() {
     write_config(f.socket.parent().unwrap(), &f.configuration);
     f.restart_serve();
     assert_revoked(&f, "revoked-after-restart");
+}
+
+fn call_with_runner(
+    id: &str,
+    verb: &str,
+    target: Value,
+    args: Value,
+    mut run: impl FnMut(&Value) -> std::process::Output,
+) -> Value {
+    let mut current_verb = verb.to_owned();
+    let mut current_request =
+        json!({"request":{"version":1,"request_id":id,"verb":verb,"target":target,"args":args}});
+    for attempt in 1..=10u64 {
+        let output = run(&current_request);
+        if output.status.success() {
+            return serde_json::from_slice(&output.stdout).unwrap();
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let trimmed = stderr.trim();
+        if stderr.contains("outcome_unknown") {
+            if matches!(current_verb.as_str(), "dispatch" | "stop") {
+                current_verb = "lookup".to_owned();
+                current_request = json!({"request":{
+                    "version":1,"request_id":id,"verb":"lookup","args":{"request_id":id}
+                }});
+            }
+        } else if matches!(trimmed, "journal_busy" | "deadline_expired") {
+            // ControlService returns JournalBusy / DeadlineExpired strictly pre-commit
+            // (control.rs:878-881 before journal.admit_attested_bound); safe to retry.
+        } else {
+            panic!("{current_verb}: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis((20 * attempt).min(100)));
+    }
+    panic!("{verb}: no reply after 10 attempts")
+}
+
+#[test]
+fn fixture_call_retries_deadline_expired_on_stop_and_recovers_outcome_unknown_by_lookup() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Output;
+
+    let mut step = 0usize;
+    let mut verbs_seen = Vec::new();
+    let reply = call_with_runner(
+        "stop-1",
+        "stop",
+        json!({"kind":"execution","session_id":"session-1","generation":1}),
+        json!({}),
+        |req| {
+            let verb = req["request"]["verb"].as_str().unwrap().to_owned();
+            verbs_seen.push(verb.clone());
+            step += 1;
+            match step {
+                1 => Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"deadline_expired\n".to_vec(),
+                },
+                2 => Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"no reply in time: outcome_unknown\n".to_vec(),
+                },
+                _ => {
+                    assert_eq!(verb, "lookup", "must recover outcome_unknown via lookup");
+                    Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: serde_json::to_vec(&json!({
+                            "request_id": "stop-1",
+                            "replayed": true
+                        }))
+                        .unwrap(),
+                        stderr: Vec::new(),
+                    }
+                }
+            }
+        },
+    );
+    assert_eq!(reply["request_id"], "stop-1");
+    assert_eq!(verbs_seen, vec!["stop", "stop", "lookup"]);
+}
+
+#[test]
+#[should_panic(expected = "invalid_configuration")]
+fn fixture_call_refuses_non_retryable_error() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Output;
+
+    call_with_runner(
+        "bad-1",
+        "stop",
+        json!({"kind":"execution","session_id":"session-1","generation":1}),
+        json!({}),
+        |_| Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: b"invalid_configuration\n".to_vec(),
+        },
+    );
 }

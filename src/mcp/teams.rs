@@ -254,10 +254,32 @@ fn call_with_policy(
             }
         }
     };
+    let is_precommit_contention = |reply: &Value| {
+        reply["status"] == "error"
+            && matches!(
+                reply["code"].as_str(),
+                Some("deadline_expired" | "journal_busy")
+            )
+    };
+    let send_precommit = |command: Value| -> Result<Value, (ExchangeError, Value)> {
+        let attempts = policy.max_attempts.max(1);
+        for attempt in 1..=attempts {
+            match send_once(command.clone()) {
+                Ok(reply) if is_precommit_contention(&reply) && attempt < attempts => {
+                    std::thread::sleep(jittered_backoff(policy, attempt));
+                }
+                other => return other,
+            }
+        }
+        unreachable!("loop returns on final attempt")
+    };
     let send_idempotent = |command: Value| -> Result<Value, Value> {
         let attempts = policy.max_attempts.max(1);
         for attempt in 1..=attempts {
             match send_once(command.clone()) {
+                Ok(reply) if is_precommit_contention(&reply) && attempt < attempts => {
+                    std::thread::sleep(jittered_backoff(policy, attempt));
+                }
                 Ok(reply) => return Ok(reply),
                 Err((ExchangeError::Ambiguous, err_resp)) => {
                     if attempt == attempts {
@@ -341,7 +363,7 @@ fn call_with_policy(
             command["lead_address"] = json!(caller.address);
         }
         if name == "spawn" {
-            match send_once(command) {
+            match send_precommit(command) {
                 Ok(reply) => reply,
                 Err((ExchangeError::Ambiguous, _)) => {
                     // Resolve an ambiguous spawn by polling lookup with the same request_id;
@@ -391,7 +413,7 @@ fn call_with_policy(
                 Err(error) => return error,
             }
         } else {
-            match send_once(command) {
+            match send_precommit(command) {
                 Ok(reply) => reply,
                 Err((_, error)) => return error,
             }
