@@ -2,7 +2,7 @@ import type { h as createElement, JSX as PreactJSX } from "preact";
 import type { useState as stateHook } from "preact/hooks";
 import type { EndpointDescriptor } from "../../mc-roster/src/protocol.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
-import type { ChannelMessageRow } from "../../mc-roster/src/projection.ts";
+import { selectReceiptBody, type ChannelMessageRow } from "../../mc-roster/src/projection.ts";
 import { addressNode, trafficRows, TRAFFIC_WINDOW_MS } from "../../mc-roster/src/traffic-graph.ts";
 import { formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import type { Client } from "./client.ts";
@@ -42,12 +42,10 @@ interface Edge {
 function exchangeHref(client: Client, row: Evidence): string | undefined {
   const receipt = row.recipientReceipt;
   const node = addressNode(row.to);
-  if (!client.has("recipient_body") || !receipt || receipt.recipient !== row.to || !node) return;
-  const entry = client.store.nodes.get(node)?.endpoints.find(({ descriptor }) => descriptor.id === row.to);
-  const activity = entry?.activity;
-  if (!activity || entry.activity_stale || activity.state_epoch !== receipt.state_epoch ||
-      activity.incarnation !== receipt.incarnation) return;
-  return `${formatHash({ node, id: row.to, generation: activity.incarnation })}/${encodeURIComponent(activity.state_epoch)}?exchange=${encodeURIComponent(row.key)}`;
+  if (!receipt || receipt.sender !== row.from || receipt.recipient !== row.to || !node ||
+      selectReceiptBody(client.store, row, row.to)?.kind !== "recipient" ||
+      row.stages.some((stage) => client.store.nodes.get(stage.node)?.status !== "healthy")) return;
+  return `${formatHash({ node, id: row.to, generation: receipt.incarnation })}/${encodeURIComponent(receipt.state_epoch)}?exchange=${encodeURIComponent(row.key)}`;
 }
 
 export function createTraffic(h: typeof createElement, useState: typeof stateHook) {
@@ -71,7 +69,7 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
       const x = 12 + (i % 2) * 350;
       const y = 12 + Math.floor(i / 2) * 186;
       return <g key={host} data-map-host={host}>
-        <rect x={x} y={y} width="330" height="166" rx="10" />
+        <rect x={x} y={y} width="330" height="166" rx="10" fill="var(--panel)" stroke="var(--line)" />
         <text x={x + 16} y={y + 24}>□ {host}</text>
         {endpoints.slice(0, 4).map((endpoint, j) => {
           const cx = x + 23, cy = y + 49 + j * 32;
@@ -91,7 +89,7 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
       drawn.push(selected);
     }
     return <figure class="mc-map">
-      <svg aria-hidden="true" viewBox={`0 0 704 ${Math.max(100, Math.ceil(entries.length / 2) * 186)}`}>
+      <svg aria-hidden="true" font-size="13" fill="var(--ink)" viewBox={`0 0 704 ${Math.max(100, Math.ceil(entries.length / 2) * 186)}`}>
         <defs><marker id="mc-route-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
           <path d="M 0 0 L 10 5 L 0 10 Z" fill="context-stroke" />
         </marker></defs>
