@@ -21,7 +21,7 @@ export function nodeRequestKey(client: Client, c: Conversation, row: ExecutorSes
 export function NodeView({ client, node, conversations, now }: {
   client: Client; node: string; conversations: Conversation[]; now: number;
 }) {
-  const [inspector, inspect] = useState(true);
+  const [inspector, inspect] = useState(() => window.matchMedia("(min-width:1121px)").matches);
   const [selected, select] = useState<string>();
   const store = client.store;
   const source = store.nodes.get(node);
