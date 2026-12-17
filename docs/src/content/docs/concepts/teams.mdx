@@ -301,6 +301,12 @@ keeps its kernel peer for each call. The executor's content MCP handles
 messaging. See [planned local teams tools](/reference/executor-contracts/#planned-local-teams-tools)
 for setup and retry behavior.
 
+The planned direct peer path leaves template selection and launch authority
+at the destination. An admission receipt identifies the execution. The lead
+still needs a correlated worker reply to establish completion. For an
+executor-launched Codex worker, the registration hook suppresses the ordinary
+resumed-thread unavailable notice. This does not establish delivery.
+
 A real parity pilot needs a reviewed host/runtime envelope and per-capability
 outcomes, no production secrets/data or external task targets, no ambient
 control grants, explicit models/accounts and budgets, and observed stop/cleanup.

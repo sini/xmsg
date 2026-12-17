@@ -239,6 +239,9 @@
       {"tests": 1, "desc": "shared Sessions contract conformance for Codex and declared poll"},
       {"tests": 1, "desc": "direct mail intent digest binds origin and deadline"},
       {"tests": 1, "desc": "unified Sessions and Controls provider conformance across Codex, DeclaredPoll, Agy, and Claude"},
+      {"tests": 1, "desc": "Sessions Launches idempotency, intent conflict and destination authority"},
+      {"tests": 1, "desc": "Sessions GetExecution resolves the admitted launch receipt"},
+      {"tests": 1, "desc": "Codex executor launch suppresses the unavailable hook note"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

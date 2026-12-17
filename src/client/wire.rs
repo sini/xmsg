@@ -91,6 +91,25 @@ pub enum AgentFrame {
         nonce: String,
         pane_pid: u32,
     },
+    RemoteSessionLaunchCreate {
+        schema_version: u32,
+        target_node: String,
+        operation_id: String,
+        template_id: String,
+        brief: Option<String>,
+        lead_address: Option<String>,
+    },
+    RemoteSessionLaunchLookup {
+        schema_version: u32,
+        target_node: String,
+        operation_id: String,
+    },
+    RemoteSessionGetExecution {
+        schema_version: u32,
+        target_node: String,
+        session_id: String,
+        generation: u64,
+    },
     UpdateContext {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         schema_version: Option<u32>,

@@ -34,35 +34,60 @@ struct Observation {
 
 type Observed = Result<Option<Result<Observation, ReadFailure>>, Unavailable>;
 
+#[derive(Clone, Copy)]
+struct LocalView<'a> {
+    node_name: &'a str,
+    db: &'a std::sync::Arc<std::sync::Mutex<Connection>>,
+    sessions_dirs: &'a [std::path::PathBuf],
+    agy_config: &'a crate::agy::AgyConfig,
+    agy_store: &'a crate::agy::AgyStore,
+}
+
 trait Provider: Sync {
-    fn read(&self, context: &crate::http::AppState, session_id: &str) -> Observed;
+    fn read(&self, context: LocalView<'_>, session_id: &str) -> Observed;
 
-    fn prepare(&self, _context: &crate::http::AppState, _command: &Command) -> CommandResult {
+    fn prepare(&self, _context: LocalView<'_>, _command: &Command) -> CommandResult {
         control_failure(CommandFailure::Unsupported)
     }
 
-    fn commit(&self, _context: &crate::http::AppState, _approval: &Approval) -> CommandResult {
+    fn commit(&self, _context: LocalView<'_>, _approval: &Approval) -> CommandResult {
         control_failure(CommandFailure::Unsupported)
     }
 
-    fn lookup_control(
-        &self,
-        _context: &crate::http::AppState,
-        _key: &OperationKey,
-    ) -> CommandResult {
+    fn lookup_control(&self, _context: LocalView<'_>, _key: &OperationKey) -> CommandResult {
         control_failure(CommandFailure::Unsupported)
     }
 }
 
-const PROVIDERS: &[&dyn Provider] = &[&Codex, &DeclaredPoll, &Agy, &Claude];
+const PROVIDERS: &[&dyn Provider] = &[&Codex, &DeclaredPoll, &Agy, &Claude, &ExecutorLaunch];
 
 pub struct Sessions<'a> {
-    local: &'a crate::http::AppState,
+    local: LocalView<'a>,
 }
 
 impl<'a> Sessions<'a> {
     pub fn local(state: &'a crate::http::AppState) -> Self {
-        Self { local: state }
+        Self {
+            local: LocalView {
+                node_name: &state.node_name,
+                db: &state.db,
+                sessions_dirs: &state.sessions_dirs,
+                agy_config: &state.agy_config,
+                agy_store: &state.agy_store,
+            },
+        }
+    }
+
+    pub fn local_fed(fed: &'a crate::fed::FedState) -> Self {
+        Self {
+            local: LocalView {
+                node_name: &fed.node_name,
+                db: &fed.db,
+                sessions_dirs: &fed.sessions_dirs,
+                agy_config: &fed.agy_config,
+                agy_store: &fed.agy_store,
+            },
+        }
     }
 
     pub fn lookup(&self, session: &SessionRef) -> Result<ExecutionResult, Unavailable> {
@@ -240,7 +265,7 @@ fn incarnation_generation(pid: u32, start: &str, extra: &str) -> Option<u64> {
     Some(h | 1)
 }
 
-fn db(state: &crate::http::AppState) -> Result<MutexGuard<'_, Connection>, Unavailable> {
+fn db(state: LocalView<'_>) -> Result<MutexGuard<'_, Connection>, Unavailable> {
     state.db.try_lock().map_err(|_| Unavailable::Busy)
 }
 
@@ -254,10 +279,7 @@ struct CodexRecord {
     restart_pending: bool,
 }
 
-fn codex_record(
-    state: &crate::http::AppState,
-    id: &str,
-) -> Result<Option<CodexRecord>, Unavailable> {
+fn codex_record(state: LocalView<'_>, id: &str) -> Result<Option<CodexRecord>, Unavailable> {
     Ok(db(state)?
         .query_row(
             "SELECT generation, owner_pid, owner_starttime, active, revoked, restart_pending
@@ -280,7 +302,7 @@ fn codex_record(
 struct Codex;
 
 impl Provider for Codex {
-    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
         let Some(record) = codex_record(local, id)? else {
             return Ok(None);
         };
@@ -296,7 +318,7 @@ impl Provider for Codex {
 
         let state = if record.active
             && crate::codex::observe_admitted_root(
-                &local.db,
+                local.db,
                 id,
                 record.pid,
                 &record.start,
@@ -321,8 +343,8 @@ impl Provider for Codex {
 struct DeclaredPoll;
 
 impl Provider for DeclaredPoll {
-    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
-        let registry = crate::harnesses::for_state(local);
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
+        let registry = crate::harnesses::for_db(local.db);
         let (harness, registration, epoch) = {
             let db = db(local)?;
             let Some(harness): Option<String> = db
@@ -358,7 +380,7 @@ impl Provider for DeclaredPoll {
                     },
                 )
                 .optional()?;
-            let epoch = crate::activity::poll_snapshot_epoch(&local.db)
+            let epoch = crate::activity::poll_snapshot_epoch(local.db)
                 .ok()
                 .flatten();
             (harness, registration, epoch)
@@ -401,7 +423,7 @@ impl Provider for DeclaredPoll {
 struct Agy;
 
 impl Provider for Agy {
-    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
         let info = {
             let store = local.agy_store.read().unwrap();
             store
@@ -439,7 +461,7 @@ impl Provider for Agy {
 struct Claude;
 
 impl Provider for Claude {
-    fn read(&self, local: &crate::http::AppState, id: &str) -> Observed {
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
         let entries: Vec<_> = crate::registry::read_session_entries(&local.sessions_dirs)
             .into_iter()
             .filter(|entry| entry.session_id == id)
@@ -476,6 +498,19 @@ impl Provider for Claude {
             return Ok(Some(Err(ReadFailure::Unsupported)));
         }
         Ok(None)
+    }
+}
+
+struct ExecutorLaunch;
+
+impl Provider for ExecutorLaunch {
+    fn read(&self, local: LocalView<'_>, id: &str) -> Observed {
+        let Some((generation, state)) =
+            crate::session_launches::execution_observation(local.db, id)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Ok(Observation { generation, state })))
     }
 }
 
@@ -802,5 +837,123 @@ mod tests {
                 Some(Output::Failure(ReadFailure::Unsupported.into()))
             );
         }
+    }
+
+    #[test]
+    fn launch_then_get_execution_by_receipt_id_is_found() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sock = tmp.path().join("exec.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let status_state = Arc::new(Mutex::new("running".to_string()));
+        let status_state_srv = status_state.clone();
+        let srv = std::thread::spawn(move || {
+            for stream in listener.incoming().take(3) {
+                let mut stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let verb = req["request"]["verb"].as_str().unwrap_or("");
+                let resp = if verb == "dispatch" {
+                    serde_json::json!({
+                        "status": "ok",
+                        "result": {
+                            "receipt": {
+                                "authorization": {"state": "admitted"},
+                                "admission": {"generation": 1}
+                            },
+                            "dispatch": {"session_id": "session-1"}
+                        }
+                    })
+                } else {
+                    let st = status_state_srv.lock().unwrap().clone();
+                    serde_json::json!({
+                        "status": "ok",
+                        "result": {
+                            "receipt": {"admission": {"generation": 1}},
+                            "status": {"state": st}
+                        }
+                    })
+                };
+                writeln!(stream, "{resp}").unwrap();
+            }
+        });
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::storage::init_db(&conn).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        crate::session_launches::init_for_db(
+            &db,
+            crate::session_launches::LaunchExecutorConfig {
+                lifecycle_socket: sock.clone(),
+            },
+        );
+        let state = Arc::new(crate::http::AppState {
+            max_attachment_bytes: 8 * 1024 * 1024,
+            sessions_dirs: vec![],
+            agy_config: crate::agy::AgyConfig::default(),
+            agy_store: crate::agy::new_agy_store(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: broadcast::channel(16).0,
+            node_name: "test-node".into(),
+            max_body: 65536,
+            request_counter: std::sync::atomic::AtomicU64::new(1),
+            db: db.clone(),
+            notify_tx: broadcast::channel(16).0,
+            reply_ttl: Duration::from_secs(3600),
+            idempotency_ttl: Duration::from_secs(86400),
+            long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(128)),
+            fed_state: None,
+        });
+
+        let launch_res = crate::session_launches::create_launch(
+            &db,
+            "test-node",
+            "lead-node",
+            Some(&sock),
+            true,
+            &wire::LaunchRequest {
+                key: Some(wire::OperationKey {
+                    operation_id: "op-launch-status".into(),
+                }),
+                node: "test-node".into(),
+                template_id: "codex-worker".into(),
+                brief: Some("run".into()),
+                lead_address: None,
+            },
+        );
+        let Some(wire::launch_result::Result::Receipt(receipt)) = launch_res.result else {
+            panic!("expected launch receipt, got {:?}", launch_res.result);
+        };
+        let execution = receipt
+            .execution
+            .expect("admitted launch must carry execution");
+
+        let reader = Sessions::local(&state);
+        assert_eq!(
+            reader.get_execution(&execution).unwrap().result,
+            expected(&execution, ExecutionState::Running)
+        );
+        *status_state.lock().unwrap() = "exited".to_string();
+        assert_eq!(
+            reader.get_execution(&execution).unwrap().result,
+            expected(&execution, ExecutionState::Exited)
+        );
+
+        srv.join().unwrap();
     }
 }

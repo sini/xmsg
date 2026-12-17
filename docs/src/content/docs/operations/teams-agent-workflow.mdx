@@ -17,6 +17,14 @@ before starting. The tools apply the owner's configured grants and limits.
 Every same-UID agent that uses this route has the executor's `owner`
 authority. The executor's separate content MCP provides messaging tools.
 
+## Planned peer example
+
+For a permitted peer named `build`, add `"executor": "build"` and
+`"lead": "self"` to the spawn example below. Keep that executor on the
+status request and use the returned session and generation. If admission
+is uncertain, reconcile the original operation at the destination before
+taking further action. Never switch to a local launch as a fallback.
+
 ## Spawn a Codex teammate
 
 Call `spawn` with a new request ID and the task brief:

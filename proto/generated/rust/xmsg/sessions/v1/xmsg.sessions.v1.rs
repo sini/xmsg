@@ -243,4 +243,119 @@ impl CommandFailure {
         }
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LaunchRequest {
+    #[prost(message, optional, tag = "1")]
+    pub key: ::core::option::Option<OperationKey>,
+    #[prost(string, tag = "2")]
+    pub node: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub template_id: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "4")]
+    pub brief: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "5")]
+    pub lead_address: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LaunchReceipt {
+    #[prost(message, optional, tag = "1")]
+    pub key: ::core::option::Option<OperationKey>,
+    #[prost(string, tag = "2")]
+    pub node: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub template_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "LaunchState", tag = "4")]
+    pub state: i32,
+    /// Present without turn_id once an exact execution is known.
+    #[prost(message, optional, tag = "5")]
+    pub execution: ::core::option::Option<ExecutionRef>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LaunchResult {
+    #[prost(oneof = "launch_result::Result", tags = "1, 2")]
+    pub result: ::core::option::Option<launch_result::Result>,
+}
+/// Nested message and enum types in `LaunchResult`.
+pub mod launch_result {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Receipt(super::LaunchReceipt),
+        #[prost(enumeration = "super::LaunchFailure", tag = "2")]
+        Failure(i32),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum LaunchState {
+    Unspecified = 0,
+    Pending = 1,
+    Admitted = 2,
+    Unknown = 3,
+    Refused = 4,
+}
+impl LaunchState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "LAUNCH_STATE_UNSPECIFIED",
+            Self::Pending => "LAUNCH_STATE_PENDING",
+            Self::Admitted => "LAUNCH_STATE_ADMITTED",
+            Self::Unknown => "LAUNCH_STATE_UNKNOWN",
+            Self::Refused => "LAUNCH_STATE_REFUSED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "LAUNCH_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "LAUNCH_STATE_PENDING" => Some(Self::Pending),
+            "LAUNCH_STATE_ADMITTED" => Some(Self::Admitted),
+            "LAUNCH_STATE_UNKNOWN" => Some(Self::Unknown),
+            "LAUNCH_STATE_REFUSED" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum LaunchFailure {
+    Unspecified = 0,
+    NotFound = 1,
+    Conflict = 2,
+    Denied = 3,
+    Unsupported = 4,
+    Invalid = 5,
+}
+impl LaunchFailure {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "LAUNCH_FAILURE_UNSPECIFIED",
+            Self::NotFound => "LAUNCH_FAILURE_NOT_FOUND",
+            Self::Conflict => "LAUNCH_FAILURE_CONFLICT",
+            Self::Denied => "LAUNCH_FAILURE_DENIED",
+            Self::Unsupported => "LAUNCH_FAILURE_UNSUPPORTED",
+            Self::Invalid => "LAUNCH_FAILURE_INVALID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "LAUNCH_FAILURE_UNSPECIFIED" => Some(Self::Unspecified),
+            "LAUNCH_FAILURE_NOT_FOUND" => Some(Self::NotFound),
+            "LAUNCH_FAILURE_CONFLICT" => Some(Self::Conflict),
+            "LAUNCH_FAILURE_DENIED" => Some(Self::Denied),
+            "LAUNCH_FAILURE_UNSUPPORTED" => Some(Self::Unsupported),
+            "LAUNCH_FAILURE_INVALID" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
 // @@protoc_insertion_point(module)

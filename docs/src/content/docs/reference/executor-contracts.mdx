@@ -108,6 +108,16 @@ read-only, and `stop` is marked destructive, so they still ask for approval
 unless the operator pre-approves the xmsg MCP server or those tools in the
 harness configuration.
 
+#### Planned direct peer launch
+
+For a configured direct peer, `executor` names the destination node and
+`team_id` selects a declared template. The destination checks the authenticated
+peer’s execute grant and template scope. Use `lead: "self"` explicitly for a
+return address. Remote `status` needs the receipt’s session and generation.
+Remote `stop` is unsupported. The remote `result` helper reads the local
+inbox and filters by sender address. It cannot prove the generation or
+completion of a specific brief. Check the correlated reply at the original lead.
+
 ## Owner configuration and qualification
 
 `RuntimeConfig` version 1 separates these owner-selected settings from caller input:

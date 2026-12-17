@@ -337,6 +337,17 @@ X25519 and Ed25519 public keys, key IDs and generation are inside the signed
 record. No delegation entries are accepted. Endpoints reject a missing or stale
 record rather than deriving mail keys from a hop credential.
 
+## Declared session launch
+
+The staged [Launches contract](xmsg/sessions/v1/launch.proto) uses Protobuf
+over direct federation mTLS at `/fed/v2/sessions/launches/create` and
+`/fed/v2/sessions/launches/lookup`. The current actor key is the authenticated
+peer. Bind the operation ID to the destination, declared template, optional
+brief and return address. A changed intent conflicts. Recover uncertainty
+with Lookup on the original key. Use the admitted execution for GetExecution.
+Admission alone proves neither worker readiness nor a reply. This adapter
+does not provide relay carriage or native gRPC launch transport.
+
 ## Messaging actor and destination lookup
 
 The staged Messaging service authenticates a node through federation. A workload occupies the
