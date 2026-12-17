@@ -1106,6 +1106,84 @@ mod tests {
     }
 
     #[test]
+    fn held_decline_authority_uses_current_owner_scope_and_explicit_delegate_grant() {
+        let (dir, config) = fixture(policy(json!([{
+            "name": "local-owner",
+            "match": {"group": "local-owners"},
+            "preset": "owner",
+            "scope": [{"kind": "node", "node": "here"}],
+            "expires_at": "never"
+        }])));
+        let authority = Authority::open(dir.path(), config.clone()).unwrap();
+        let owner = login(&authority, None, "local-owner", &["local-owners"]).unwrap();
+        let native = authority.issue_native(&owner.record.record_id).unwrap();
+        let fleet_owner =
+            login(&authority, Some("owner@example.test"), "fleet-owner", &[]).unwrap();
+        let here = super::super::Target {
+            node: "here".into(),
+            endpoint: "worker@here".into(),
+        };
+        let there = super::super::Target {
+            node: "there".into(),
+            endpoint: "worker@there".into(),
+        };
+        let delegate = |verbs: &[&str]| {
+            authority
+                .mint_delegated(
+                    &fleet_owner.record.principal,
+                    super::super::DelegatedGrant {
+                        holder: "delegate".into(),
+                        verbs: verbs.iter().map(|v| (*v).into()).collect(),
+                        targets: vec![here.clone()],
+                        presenter: None,
+                        expires_at: now() + 60,
+                        rate: 1,
+                        read_scope: None,
+                        confirm_verbs: Vec::new(),
+                    },
+                )
+                .unwrap()
+        };
+        let sender = delegate(&["send"]);
+        let decider = delegate(&["decline_held"]);
+        let permitted = |record: &Record, target: &super::super::Target| {
+            authority
+                .locked()
+                .unwrap()
+                .command_decline_record(&record.record_id, target)
+                .is_ok()
+        };
+        assert!(permitted(&owner.record, &here));
+        assert!(permitted(&native.record, &here));
+        assert!(!permitted(&owner.record, &there));
+        assert!(!permitted(&native.record, &there));
+        assert!(!permitted(&sender.record, &here));
+        assert!(permitted(&decider.record, &here));
+        assert!(!permitted(&decider.record, &there));
+
+        authority.revoke(&decider.record.record_id).unwrap();
+        assert!(!permitted(&decider.record, &here));
+
+        // Reload removes the scoped owner policy before the same actor commits or looks up.
+        drop(authority);
+        let authority = Authority::open(
+            dir.path(),
+            AuthorityConfig {
+                grant_policy: GrantPolicy::default(),
+                ..config
+            },
+        )
+        .unwrap();
+        let state = authority.locked().unwrap();
+        assert!(state
+            .command_decline_record(&owner.record.record_id, &here)
+            .is_err());
+        assert!(state
+            .command_decline_record(&native.record.record_id, &here)
+            .is_err());
+    }
+
+    #[test]
     fn g3_finite_group_owner_survives_restart_without_legacy_binding() {
         let expires_at = now() + 120;
         let (dir, config) = fixture(policy(json!([{
