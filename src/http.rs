@@ -1541,12 +1541,6 @@ async fn get_message_handler(
         .into_response())
 }
 
-#[derive(Deserialize)]
-struct IdempotencyLookupQuery {
-    #[serde(default)]
-    from: Option<String>,
-}
-
 #[derive(Serialize)]
 struct IdempotencyLookupResponse {
     message_id: String,
@@ -1560,10 +1554,11 @@ async fn get_message_by_idempotency_handler(
     State(state): State<Arc<AppState>>,
     peer: PeerInfo,
     AxumPath(key): AxumPath<String>,
-    query: Result<Query<IdempotencyLookupQuery>, QueryRejection>,
 ) -> Result<Response, AppError> {
-    let query = parse_query(query)?;
-    let sender = http_sender(&state, &peer, query.from.as_deref()).await;
+    let sender = http_sender(&state, &peer, None).await;
+    if matches!(sender, crate::surface::Sender::Anonymous(_)) {
+        return Err(AppError::NotFound(format!("idempotency key '{key}'")));
+    }
     let res = surface::send_status_by_idempotency_key(&state, &sender, &key)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("idempotency key '{key}'")))?;

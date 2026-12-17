@@ -664,7 +664,7 @@ async fn idempotency_lookup_is_scoped_to_authenticated_sender() {
         .unwrap();
     assert_eq!(lookup_res.status(), reqwest::StatusCode::NOT_FOUND);
 
-    // 3. Same-UID distinct anonymous principals: alice's key is 404 to bob, 200 to alice.
+    // 3. Anonymous callers get no lookup (even with matching ?from=), returning 404.
     let alice_post = client
         .post(format!("{}/v1/messages", harness.base_url))
         .json(&serde_json::json!({
@@ -677,17 +677,16 @@ async fn idempotency_lookup_is_scoped_to_authenticated_sender() {
         .await
         .unwrap();
     assert_eq!(alice_post.status(), reqwest::StatusCode::ACCEPTED);
-    let alice_json: serde_json::Value = alice_post.json().await.unwrap();
 
-    let bob_lookup = client
+    let alice_lookup = client
         .get(format!(
-            "{}/v1/messages/idempotency/anon-alice-key?from=bob",
+            "{}/v1/messages/idempotency/anon-alice-key?from=alice",
             harness.base_url
         ))
         .send()
         .await
         .unwrap();
-    assert_eq!(bob_lookup.status(), reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(alice_lookup.status(), reqwest::StatusCode::NOT_FOUND);
 
     let bare_lookup = client
         .get(format!(
@@ -698,19 +697,6 @@ async fn idempotency_lookup_is_scoped_to_authenticated_sender() {
         .await
         .unwrap();
     assert_eq!(bare_lookup.status(), reqwest::StatusCode::NOT_FOUND);
-
-    let alice_lookup = client
-        .get(format!(
-            "{}/v1/messages/idempotency/anon-alice-key?from=alice",
-            harness.base_url
-        ))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(alice_lookup.status(), reqwest::StatusCode::OK);
-    let lookup_json: serde_json::Value = alice_lookup.json().await.unwrap();
-    assert_eq!(lookup_json["message_id"], alice_json["message_id"]);
-    assert_eq!(lookup_json["outcome"], alice_json["outcome"]);
 }
 
 #[tokio::test]
@@ -973,17 +959,17 @@ async fn cli_send_deadline_reports_unknown_with_key_then_late_settlement_is_foun
         "stderr must not advise a new key: {stderr}"
     );
 
-    // Release the delayed POST and confirm late settlement becomes visible via lookup.
+    // Release the delayed POST: it delivers once, and anonymous lookup remains 404.
     release_post.notify_one();
     tokio::time::timeout(Duration::from_secs(5), settled.notified())
         .await
         .unwrap();
 
-    let (status, body) = tokio::task::spawn_blocking(move || {
+    let (status, _body) = tokio::task::spawn_blocking(move || {
         xmsg::http::http_request_unix_within(
             &http_sock,
             "GET",
-            &format!("/v1/messages/idempotency/{key}?from=cli"),
+            &format!("/v1/messages/idempotency/{key}"),
             None,
             Duration::from_secs(5),
         )
@@ -997,8 +983,6 @@ async fn cli_send_deadline_reports_unknown_with_key_then_late_settlement_is_foun
     let _ = target_proc.kill();
     let _ = target_proc.wait();
 
-    assert_eq!(status, reqwest::StatusCode::OK, "body={body}");
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(json["outcome"], "delivered", "{json}");
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
     assert_eq!(received_lines.lock().await.len(), 1);
 }

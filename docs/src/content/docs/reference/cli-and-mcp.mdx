@@ -37,10 +37,11 @@ xmsg show MESSAGE_ID [--json]
   no text, it reads stdin until EOF and keeps the newlines. An idempotency key uses the same send
   again for the same sender, recipient and text; when `--idempotency-key` is omitted, `xmsg send`
   generates a fresh key for the invocation and, if the initial `POST /v1/messages` request times
-  out after 5 s, polls `GET /v1/messages/idempotency/{key}` for up to 30 s to report whether the
-  message settled (`delivered` or `queued`), is still `pending`, or has an unknown outcome (no
-  visible record yet; reuse the same `--idempotency-key` if retrying). The CLI never auto-resends
-  a timed-out `POST`. The outcomes are
+  out after 5 s, polls `GET /v1/messages/idempotency/{key}` for up to 30 s (for authenticated
+  traced-session and service callers) to report whether the message settled (`delivered` or
+  `queued`), is still `pending`, or has an unknown outcome (reuse the same `--idempotency-key` if
+  retrying; anonymous callers get no lookup and always receive the unknown outcome with the original
+  key). The CLI never auto-resends a timed-out `POST`. The outcomes are
   `delivered`, `queued` and `pending`. `pending` means that the daemon has not reported a final
   delivery outcome.
 - `replies` prints the stored reply records. It can wait `0..60` seconds for the first reply.

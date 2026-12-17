@@ -269,8 +269,6 @@ pub fn send(args: SendArgs) -> Result<()> {
         Err(err) if is_timeout(err.as_ref()) => resolve_timed_out_send(
             &args.options,
             &key,
-            &args.from,
-            err,
             Duration::from_secs(30),
             Duration::from_millis(200),
         )?,
@@ -297,8 +295,6 @@ fn is_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
 fn resolve_timed_out_send(
     options: &Options,
     key: &str,
-    from: &str,
-    original_err: Box<dyn std::error::Error>,
     window: Duration,
     poll_interval: Duration,
 ) -> Result<Value> {
@@ -306,15 +302,11 @@ fn resolve_timed_out_send(
         Some(socket) => socket.clone(),
         None => xmsg::http::default_http_sock_path()?,
     };
-    let mut url = endpoint(&["v1", "messages", "idempotency", key]);
-    url.query_pairs_mut().append_pair("from", from);
-    let path = match url.query() {
-        Some(q) => format!("{}?{q}", url.path()),
-        None => url.path().to_owned(),
-    };
+    let path = endpoint(&["v1", "messages", "idempotency", key])
+        .path()
+        .to_owned();
     let deadline = std::time::Instant::now() + window;
     let mut saw_pending = false;
-    let mut saw_not_found = false;
 
     loop {
         match xmsg::http::http_request_unix_within(
@@ -324,9 +316,7 @@ fn resolve_timed_out_send(
             None,
             Duration::from_secs(5),
         ) {
-            Ok((status, _body)) if status == reqwest::StatusCode::NOT_FOUND => {
-                saw_not_found = true;
-            }
+            Ok((status, _body)) if status == reqwest::StatusCode::NOT_FOUND => {}
             Ok((status, body)) if status.is_success() => {
                 let value: Value = serde_json::from_str(&body)?;
                 match value["outcome"].as_str() {
@@ -363,13 +353,10 @@ fn resolve_timed_out_send(
                 )
                 .into());
             }
-            if saw_not_found {
-                return Err(format!(
-                    "send timed out with unknown outcome (no visible record yet for idempotency_key={key}); check or retry with the same --idempotency-key {key}"
-                )
-                .into());
-            }
-            return Err(original_err);
+            return Err(format!(
+                "send timed out with unknown outcome (idempotency_key={key}); check or retry with the same --idempotency-key {key}"
+            )
+            .into());
         }
         std::thread::sleep(poll_interval.min(deadline - now));
     }
