@@ -32,7 +32,7 @@
                 pkgs.openssl
               ];
               src = package.src;
-              FONTCONFIG_FILE = import ./_browser-fonts.nix pkgs;
+              FONTCONFIG_FILE = import ./_mc-browser-fonts.nix pkgs;
             }
             ''
               set -euo pipefail
