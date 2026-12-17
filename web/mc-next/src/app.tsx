@@ -1901,12 +1901,30 @@ function NodeView({ client, node, conversations, now }: {
   </section>;
 }
 
+declare const GRAPH_MODULE: string;
+type TrafficComponent = ReturnType<typeof import("./traffic.tsx").createTraffic>;
+
+function TrafficView(props: Parameters<TrafficComponent>[0]) {
+  const [view, setView] = useState<TrafficComponent | false>();
+  useEffect(() => {
+    let mounted = true;
+    import(GRAPH_MODULE).then(({ createTraffic }) => {
+      if (mounted) setView(() => createTraffic(h, useState));
+    }, () => {
+      if (mounted) setView(false);
+    });
+    return () => { mounted = false; };
+  }, []);
+  return view ? h(view, props) : <p role="status">{view === false ? "Traffic view unavailable." : "Loading traffic view…"}</p>;
+}
+
 export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
   const [location, setLocation] = useState(window.location.hash);
   const [sectionHash, requestWitness] = location.split("?");
   const requestsRoute = parseRequestsHash(sectionHash);
+  const traffic = sectionHash === "#/graph" || sectionHash === "#/channel";
   const nodeRoute = location.startsWith("#/node/") ? location : null;
   const exactRoute = location.split("/").length === 6;
   const [sourceChoice, setSourceChoice] = useState<{ key: string; tab: SourceFilter } | null>(null);
@@ -1923,7 +1941,7 @@ export function App({ client }: { client: Client }) {
   });
 };
   // Read only after the hello has checked whose places these are (adoptPrincipal).
-  const remembered = useRef<boolean>(!route && requestsRoute === null && !nodeRoute);
+  const remembered = useRef<boolean>(!route && requestsRoute === null && !nodeRoute && !traffic);
   const seenEpoch = useRef(client.epoch);
   useState(() => purgeObsolete());
 
@@ -1952,7 +1970,7 @@ export function App({ client }: { client: Client }) {
       setSourceChoice((choice) => choice?.key === next ? choice : null);
       setDrawerOpen(false);
       setRoute(next);
-      if (next && !client.store.historyLoaded) client.requestHistory();
+      if ((next || /^#\/(graph|channel)\b/.test(window.location.hash)) && !client.store.historyLoaded) client.requestHistory();
     };
     window.addEventListener("hashchange", onHash);
     return () => { off(); window.removeEventListener("hashchange", onHash); };
@@ -1998,6 +2016,8 @@ export function App({ client }: { client: Client }) {
     );
   } else if (!synced) {
     main = <p class="mc-state" data-state="connecting">Connecting to Mission Control… Waiting for the first fleet snapshot; wait a moment or reload if it does not appear.</p>;
+  } else if (traffic) {
+    main = <TrafficView client={client} channel={sectionHash === "#/channel"} query={requestWitness} now={serverNow} />;
   } else if (nodeRoute) {
     const node = [...store.nodes.keys()].find((name) => nodeHash(name) === nodeRoute);
     main = node ? <NodeView key={node} client={client} node={node} conversations={all} now={serverNow} />
@@ -2025,19 +2045,20 @@ export function App({ client }: { client: Client }) {
   }
 
   return (
-    <div class="mc-app" data-mc-next data-session-selected={selected || requestsRoute !== null || nodeRoute ? "" : undefined} data-renders={renders.current}>
+    <div class="mc-app" data-mc-next data-session-selected={selected || requestsRoute !== null || nodeRoute || traffic ? "" : undefined} data-renders={renders.current}>
       <header class="mc-bar">
-        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null && !nodeRoute) || drawerOpen)}
+        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null && !nodeRoute && !traffic) || drawerOpen)}
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
         <h1>Mission Control <span class="mc-preview">preview</span></h1>
         <ConnectionStatus client={client} />
         <a class="mc-btn" href={requestsHref()}>Requests</a>
+        {!client.viewer ? <a class="mc-btn" href="#/graph">Graph</a> : null}
         <a class="mc-btn" href="/">Current view</a>
         {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
       </header>
       <div class="mc-body">
         <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} pinned={pinned}
-          selected={selected?.key ?? null} drawerOpen={(!selected && requestsRoute === null && !nodeRoute) || drawerOpen} host={host} onHost={setHost} />
+          selected={selected?.key ?? null} drawerOpen={(!selected && requestsRoute === null && !nodeRoute && !traffic) || drawerOpen} host={host} onHost={setHost} />
         <main class="mc-main">{main}</main>
       </div>
     </div>

@@ -29,7 +29,7 @@ interface Point { x: number; y: number }
 interface Tile extends Point { node: string; reported: boolean; hub?: string; endpoints: string[] }
 interface Host extends Point { label: string; height: number; tiles: Tile[] }
 
-function addressNode(address: string): string | undefined {
+export function addressNode(address: string): string | undefined {
   const split = address.lastIndexOf("@");
   return split > 0 && split < address.length - 1 ? address.slice(split + 1) : undefined;
 }

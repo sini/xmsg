@@ -4442,6 +4442,7 @@ async fn next_preview_is_served_only_when_switched_on() {
         "/next/",
         "/next",
         super::next_assets::JS_PATH,
+        super::next_assets::GRAPH_PATH,
         super::next_assets::CSS_PATH,
     ] {
         for hdrs in [
@@ -4507,6 +4508,11 @@ async fn next_preview_is_served_only_when_switched_on() {
             super::next_assets::JS_PATH,
             "application/javascript; charset=utf-8",
             super::next_assets::JS_BYTES,
+        ),
+        (
+            super::next_assets::GRAPH_PATH,
+            "application/javascript; charset=utf-8",
+            super::next_assets::GRAPH_BYTES,
         ),
         (
             super::next_assets::CSS_PATH,

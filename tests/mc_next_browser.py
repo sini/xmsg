@@ -200,7 +200,8 @@ def version_replies(mid):
 class Fixture:
     def __init__(self, assets: Path, roster: Path = REPO / "assets/mc-roster"):
         self.assets = assets
-        self.js = next(p.name for p in assets.iterdir() if p.name.endswith(".js"))
+        self.js = next(p.name for p in assets.glob("mc-next.*.js"))
+        self.graph = next(p.name for p in assets.glob("mc-next-graph.*.js"))
         self.css = next(p.name for p in assets.iterdir() if p.name.endswith(".css"))
         # The current client (web/mc-roster), served at "/" so "Open in Requests" can be followed.
         self.roster = roster
@@ -872,7 +873,7 @@ def make_handler(fx: Fixture):
                 self._send(200, "text/html; charset=utf-8", fx.shell())
             elif path == "/":
                 self._send(200, "text/html; charset=utf-8", fx.roster_shell())
-            elif path in (f"/assets/{fx.js}", f"/assets/{fx.css}", f"/assets/{fx.roster_js}", f"/assets/{fx.roster_css}"):
+            elif path in (f"/assets/{fx.js}", f"/assets/{fx.graph}", f"/assets/{fx.css}", f"/assets/{fx.roster_js}", f"/assets/{fx.roster_css}"):
                 ctype = "application/javascript" if path.endswith(".js") else "text/css"
                 name = path.rsplit("/", 1)[1]
                 base = fx.roster if name.startswith("mc-roster.") else fx.assets
@@ -5030,7 +5031,7 @@ def cell_perf_150_sessions(run):
         burst_renders = r1 - r0
         active_dom = page.locator("[data-active-sessions] .mc-session").count()
         host_options = page.locator("[data-host-select] option").count()
-        js_bytes = next(p.stat().st_size for p in (REPO / "assets/mc-next").iterdir() if p.name.endswith(".js"))
+        js_bytes = next(p.stat().st_size for p in (REPO / "assets/mc-next").glob("mc-next.*.js"))
         css_bytes = next(p.stat().st_size for p in (REPO / "assets/mc-next").iterdir() if p.name.endswith(".css"))
         print(
             f"PERF_150 js_bytes={js_bytes} css_bytes={css_bytes} roster_ms={t_roster_ms:.1f} "
@@ -5600,7 +5601,86 @@ def cell_node_view(run):
         context.close()
 
 
+def cell_traffic_graph(run):
+    run.fx.reply_id_cap = True
+    secret = "hidden@not-in-projection"
+    items = [
+        {"kind": "exchange", "node": WS1, "event": event(
+            100 + seq, NOW - ago, kind, sender, recipient, mid, "not_recorded", **extra)}
+        for seq, (ago, kind, sender, recipient, mid, extra) in enumerate([
+            (30, "message_recorded", LEAD, BUILD, "graph-first", {}),
+            (30, "message_recorded", LEAD, BUILD, "graph-second", {}),
+            (30, "reply_recorded", LEAD, BUILD, "graph-parent", {"reply_id": 1, "pushed_id": "graph-first"}),
+            (25, "message_recorded", BUILD, LEAD, "graph-reverse", {}),
+            (600, "message_recorded", LEAD, BUILD, "graph-older", {}),
+            (20, "message_recorded", LEAD, secret, "graph-withheld", {}),
+        ])
+    ]
+    run.fx.history_pages = {None: (items, None)}
+    context, page = run.page()
+    loaded = []
+    page.on("request", lambda request: loaded.append(request.url) if "mc-next-graph." in request.url else None)
+    try:
+        page.reload()
+        expect(page.locator(".mc-session").first).to_be_visible()
+        assert not loaded, loaded
+        page.get_by_role("link", name="Graph", exact=True).click()
+        traffic = page.locator("[data-traffic='graph']")
+        expect(traffic.get_by_role("link", name="4 observed rows")).to_be_visible()
+        assert len(loaded) == 1, loaded
+        expect(traffic).to_contain_text("Logical total unknown")
+        expect(traffic).to_contain_text("Some reports are delayed.")
+        run.fx.push({"kind": "node_status", "node": LAP, "status": "unsupported_transport", "delivery": "delayed",
+                     "history_hidden": False})
+        expect(traffic).to_contain_text("Some sources are unavailable.")
+        run.fx.push({"kind": "source_gap", "node": WS1, "gap": {"reason": "cursor_evicted", "unknown_loss": True}})
+        expect(traffic).to_contain_text("Traffic has reported gaps.")
+        expect(traffic).to_contain_text("Verified projection joins: 1")
+        expect(traffic).not_to_contain_text("not-in-projection")
+        traffic.get_by_label("Window").select_option("5")
+        traffic.get_by_label("Node", exact=True).select_option(BOX)
+        traffic.get_by_label("Direction").select_option("out")
+        expect(traffic.get_by_role("link", name="1 observed rows")).to_be_visible()
+        traffic.get_by_label("Direction").select_option("in")
+        edge = traffic.get_by_role("link", name="3 observed rows")
+        expect(edge).to_be_visible()
+        channel_href = edge.get_attribute("href")
+        assert "minutes=5" in channel_href and "end=" in channel_href
+        edge.click()
+        channel = page.locator("[data-traffic='channel']")
+        expect(channel.locator("[data-traffic-row]")).to_have_count(3)
+        assert set(channel.locator("[data-traffic-row]").evaluate_all(
+            "rows => rows.map(row => row.dataset.trafficRow)"
+        )) == {"msg:graph-first:", "msg:graph-second:", "msg:graph-parent:1"}
+        channel.get_by_role("link", name=BOX, exact=True).click()
+        expect(page.locator("[data-node-view]")).to_contain_text(BOX)
+        page.goto(f"{run.origin}/next/{channel_href}")
+        expect(channel.locator("[data-traffic-row]")).to_have_count(3)
+
+        run.fx.visible_nodes = {WS1, LAP}
+        run.fx.hold_continuity_ready = True
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        expect(page.get_by_text("Reconnecting to traffic.")).to_be_visible()
+        expect(channel.locator("[data-traffic-row]")).to_have_count(0)
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(run.fx.held_continuity), timeout=8)
+        conn, ready = run.fx.held_continuity.pop()
+        run.fx.hold_continuity_ready = False
+        ws_send_text(conn, json.dumps(ready))
+        expect(channel.get_by_text("No matching authorized observations.")).to_be_visible()
+        expect(channel).not_to_contain_text(BOX)
+        expect(channel.locator("[data-traffic-row]")).to_have_count(0)
+        channel.get_by_role("link", name="Back to graph").click()
+        expect(traffic.get_by_label("Node", exact=True)).to_be_visible()
+        expect(traffic.locator("option").filter(has_text=BOX)).to_have_count(0)
+        expect(traffic).not_to_contain_text(BOX)
+        expect(traffic).not_to_contain_text("not-in-projection")
+    finally:
+        context.close()
+
+
 CELLS = {
+    "traffic-graph": cell_traffic_graph,
     "node-view": cell_node_view,
     "older-page-reconnect-reissue": cell_older_page_reconnect_reissue,
     "older-page-session-legacy-reconnect": cell_older_page_session_legacy_reconnect,
@@ -5753,11 +5833,15 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("graph-infers-hidden-endpoints", "traffic-graph", "traffic.tsx",
+     "endpoints.has(r.from) && endpoints.has(r.to)", "true"),
+    ("graph-channel-ignores-edge", "traffic-graph", "traffic.tsx",
+     'channel ? { kind: "node", from, to } : undefined', "undefined"),
     ("node-link-follows-replacement", "node-view", "app.tsx",
      " && (!exactRoute || exactConversationHash(c) === location)", ""),
     ("node-review-ignores-grant", "node-view", "app.tsx",

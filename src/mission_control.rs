@@ -1374,7 +1374,8 @@ impl Issuer {
         if !self.config.preview_next
             && (route == "/next/"
                 || route == next_assets::JS_PATH
-                || route == next_assets::CSS_PATH)
+                || route == next_assets::CSS_PATH
+                || route == next_assets::GRAPH_PATH)
         {
             return response(StatusCode::NOT_FOUND, "text/plain", "not found\n");
         }
@@ -1386,6 +1387,13 @@ impl Issuer {
                 StatusCode::OK,
                 "application/javascript; charset=utf-8",
                 next_assets::JS_BYTES,
+            );
+        }
+        if route == next_assets::GRAPH_PATH && method == Method::GET {
+            return response(
+                StatusCode::OK,
+                "application/javascript; charset=utf-8",
+                next_assets::GRAPH_BYTES,
             );
         }
         if route == next_assets::CSS_PATH && method == Method::GET {
