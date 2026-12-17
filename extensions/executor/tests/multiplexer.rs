@@ -3082,7 +3082,7 @@ fn pane_view_refuses_replaced_generation_after_capture() {
 
 #[test]
 fn pane_view_refuses_a_pane_moved_to_another_window() {
-    let Some(f) = start_with(&[], |_, _, config| {
+    let Some(f) = start_with_budget(&[], Some(Duration::from_secs(3)), |_, _, config| {
         config.multiplexers[0].observe_pane = true
     }) else {
         return;
@@ -3121,7 +3121,7 @@ fn pane_view_refuses_a_pane_moved_to_another_window() {
 
 #[test]
 fn pane_view_excludes_scrollback() {
-    let Some(f) = start_with(&[], |_, _, config| {
+    let Some(f) = start_with_budget(&[], Some(Duration::from_secs(3)), |_, _, config| {
         config.multiplexers[0].observe_pane = true
     }) else {
         return;
