@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import time
 
 from mutant_anchors import check_cases, rewritten_sources
 
@@ -30,22 +31,89 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def build_lib_test_binary(tree, artifacts):
+    command = [
+        "cargo",
+        "test",
+        "--locked",
+        "--color",
+        "never",
+        "--lib",
+        "--no-run",
+        "--message-format=json",
+    ]
+    t0 = time.monotonic()
+    result = subprocess.run(
+        command,
+        cwd=tree,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=600,
+    )
+    (artifacts / "baseline-build.log").write_text(result.stdout)
+    require(result.returncode == 0, f"baseline build failed\n{result.stdout}")
+    executable = None
+    for line in result.stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        msg = json.loads(line)
+        if (
+            msg.get("reason") == "compiler-artifact"
+            and msg.get("profile", {}).get("test") is True
+            and "lib" in msg.get("target", {}).get("kind", [])
+            and msg.get("executable")
+        ):
+            executable = Path(msg["executable"])
+    require(executable is not None and executable.is_file(), "lib test binary not found in cargo output")
+    cached = artifacts / "xmsg-lib-baseline"
+    shutil.copy2(executable, cached)
+    print(f"baseline-build: {time.monotonic() - t0:.2f}s", flush=True)
+    return cached
+
+
+def run_binary(binary, selected, label, artifacts):
+    command = [str(binary), selected, "--exact", "--nocapture"]
+    t0 = time.monotonic()
+    result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    elapsed = time.monotonic() - t0
+    (artifacts / (label + ".log")).write_text(result.stdout)
+    return result, elapsed
+
+
 def run(tree, selected, label, artifacts):
     command = ["cargo", "test", "--locked", "--color", "never", "--lib", selected, "--", "--exact", "--nocapture"]
+    t0 = time.monotonic()
     result = subprocess.run(command, cwd=tree, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    elapsed = time.monotonic() - t0
     (artifacts / (label + ".log")).write_text(result.stdout)
-    return result
+    return result, elapsed
 
 
-def green(tree, selected, label, artifacts):
-    result = run(tree, selected, label, artifacts)
+def green_binary(binary, selected, label, artifacts):
+    result, elapsed = run_binary(binary, selected, label, artifacts)
     require(result.returncode == 0 and "1 passed; 0 failed; 0 ignored" in result.stdout, f"{label}: baseline/restore failed\n{result.stdout}")
-    print(f"{label}: GREEN 1 passed; 0 failed; 0 ignored", flush=True)
+    print(f"{label}: GREEN 1 passed; 0 failed; 0 ignored ({elapsed:.2f}s)", flush=True)
 
 
 def asset_hashes(root):
     return {str(f.relative_to(root)): hashlib.sha256(f.read_bytes()).hexdigest()
             for f in (root / "assets").rglob("*") if f.is_file()}
+
+
+def source_tree_hashes(root):
+    hashes = {}
+    for rel in ("Cargo.toml", "Cargo.lock"):
+        p = root / rel
+        if p.is_file():
+            hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
+    for top in ("src", "tests", "assets"):
+        base = root / top
+        if base.exists():
+            for f in sorted(base.rglob("*")):
+                if f.is_file():
+                    hashes[str(f.relative_to(root))] = hashlib.sha256(f.read_bytes()).hexdigest()
+    return hashes
 
 
 def case_edit(root, name, filename, old, new):
@@ -73,6 +141,8 @@ def main():
     artifacts.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
     os.environ.setdefault("CARGO_BUILD_JOBS", "4")
+    # Each fault mutates a single file; enable incremental compilation in this script only.
+    os.environ["CARGO_INCREMENTAL"] = "1"
     completed = []
     with tempfile.TemporaryDirectory(prefix="ca-health-mutants-") as temp:
         tree = Path(temp)
@@ -82,24 +152,28 @@ def main():
             if (ROOT / name).exists():
                 shutil.copytree(ROOT / name, tree / name)
         compile_assets = asset_hashes(ROOT)
+        baseline_tree = source_tree_hashes(tree)
         require(asset_hashes(tree) == compile_assets, "compile assets differ after source copy")
+        baseline_bin = build_lib_test_binary(tree, artifacts)
         for name, filename, old, new, selected, reason in CASES:
             source = tree / filename
             original = source.read_text()
             _, old, new = case_edit(tree, name, filename, old, new)
-            green(tree, selected, name + "-baseline", artifacts)
+            green_binary(baseline_bin, selected, name + "-baseline", artifacts)
             require(original.count(old) == 1, f"{name}: source anchor is not unique")
             source.write_text(original.replace(old, new, 1))
             try:
-                result = run(tree, selected, name + "-fault", artifacts)
+                result, elapsed = run(tree, selected, name + "-fault", artifacts)
                 require(result.returncode == 101 and f"test {selected} ... FAILED" in result.stdout and reason in result.stdout,
                         f"{name}: intended assertion did not kill source fault\n{result.stdout}")
-                print(f"{name}: RED {reason}", flush=True)
+                print(f"{name}: RED {reason} ({elapsed:.2f}s)", flush=True)
             finally:
                 source.write_text(original)
-            green(tree, selected, name + "-restored", artifacts)
+            require(source_tree_hashes(tree) == baseline_tree, f"{name}: restored source tree differs from baseline")
+            green_binary(baseline_bin, selected, name + "-restored", artifacts)
             require(asset_hashes(tree) == compile_assets, "compile assets changed during source gate")
             completed.append(name)
+    require(completed == [case[0] for case in CASES], "not all CA health fault cases completed")
     manifest = {"system": platform.system(), "machine": platform.machine(), "native": True, "completed": completed, "compile_assets_sha256": compile_assets}
     (artifacts / "completion.json").write_text(json.dumps(manifest, sort_keys=True) + "\n")
     print("ca-health-source-faults-complete " + json.dumps(manifest, sort_keys=True), flush=True)
