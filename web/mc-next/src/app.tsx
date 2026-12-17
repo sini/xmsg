@@ -1723,6 +1723,7 @@ function lazyView<P extends object>(create: (routes: Awaited<ReturnType<typeof l
 const NodeView = lazyView(routes => routes.createNode(h, Fragment, useEffect, useState), "Node");
 const RequestsView = lazyView(routes => routes.createInbox(inboxDeps), "Inbox");
 const TrafficView = lazyView(routes => routes.createTraffic(h, useState), "Traffic view");
+const LegacyView = lazyView(routes => routes.createLegacy(h, Fragment, useState, useEffect), "Saved view");
 const WorkspaceView = lazyView(routes => routes.createWorkspace(h, Fragment, useState, useEffect), "Workspace");
 
 function mountAccount(target: HTMLDivElement | null): void {
@@ -1740,11 +1741,13 @@ export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
   const [location, setLocation] = useState(window.location.hash);
-  const [sectionHash, requestWitness] = location.split("?");
+  const [rawSection, requestWitness] = location.split("?");
+  const sectionHash = /^#\/(?:graph|channel|requests)\/$/.test(rawSection) ? rawSection.slice(0, -1) : rawSection;
   const requestsRoute = parseRequestsHash(sectionHash);
   const traffic = sectionHash === "#/graph" || sectionHash === "#/channel";
   const nodeRoute = location.startsWith("#/node/") ? location : null;
-  const workspace = /^#(?:live\/|\/workspace(?:\/|$))/.test(sectionHash);
+  const workspace = sectionHash.startsWith("#live/");
+  const legacy = /^#\/(?:conversations|fleet|workspace)(?:\/|$)|^#\/(?:graph|channel|requests)\/(?:agent|session|thread)(?:\/|$)/.test(sectionHash);
   const exactRoute = sectionHash.split("/").length === 6;
   const linked = sectionHash.startsWith("#/c/") && requestWitness !== undefined;
   const exchange = linked ? new URLSearchParams(requestWitness).get("exchange") : null;
@@ -1763,7 +1766,7 @@ export function App({ client }: { client: Client }) {
   });
 };
   // Read only after the hello has checked whose places these are (adoptPrincipal).
-  const remembered = useRef<boolean>(!linked && !route && requestsRoute === null && !nodeRoute && !traffic && !workspace);
+  const remembered = useRef<boolean>(!linked && !route && requestsRoute === null && !nodeRoute && !traffic && !workspace && !legacy);
   const seenEpoch = useRef(client.epoch);
   useState(() => purgeObsolete());
 
@@ -1852,6 +1855,8 @@ export function App({ client }: { client: Client }) {
     main = <p class="mc-state" data-state="connecting">Connecting to Mission Control… Waiting for the first fleet snapshot; wait a moment or reload if it does not appear.</p>;
   } else if (workspace) {
     main = <WorkspaceView key={location} hash={sectionHash} client={client} conversations={all} />;
+  } else if (legacy) {
+    main = <LegacyView key={location} hash={sectionHash} client={client} conversations={all} />;
   } else if (traffic) {
     main = <TrafficView client={client} channel={sectionHash === "#/channel"} query={requestWitness} now={serverNow} />;
   } else if (nodeRoute) {
@@ -1879,9 +1884,9 @@ export function App({ client }: { client: Client }) {
   }
 
   return (
-    <div class="mc-app" data-mc-next data-session-selected={selected || requestsRoute !== null || nodeRoute || traffic || workspace ? "" : undefined} data-renders={renders.current}>
+    <div class="mc-app" data-mc-next data-session-selected={selected || requestsRoute !== null || nodeRoute || traffic || workspace || legacy ? "" : undefined} data-renders={renders.current}>
       <header class="mc-bar">
-        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null && !nodeRoute && !traffic && !workspace) || drawerOpen)}
+        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null && !nodeRoute && !traffic && !workspace && !legacy) || drawerOpen)}
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
         <h1><Icon d="M2 4l6 8-6 8M9 4l6 8-6 8M22 4l-6 8 6 8"/> Mission Control</h1>
         <a class="mc-tabs" aria-current={!traffic && !nodeRoute && requestsRoute === null ? "page" : undefined}
@@ -1897,7 +1902,7 @@ export function App({ client }: { client: Client }) {
       </header>
       <div class="mc-body">
         <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} pinned={pinned}
-          selected={selected?.key ?? null} drawerOpen={(!selected && requestsRoute === null && !nodeRoute && !traffic && !workspace) || drawerOpen} host={host} onHost={setHost} />
+          selected={selected?.key ?? null} drawerOpen={(!selected && requestsRoute === null && !nodeRoute && !traffic && !workspace && !legacy) || drawerOpen} host={host} onHost={setHost} />
         <main class="mc-main">{main}</main>
       </div>
     </div>

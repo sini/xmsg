@@ -1,4 +1,4 @@
-import { clearNextReturn, nextReturn } from "../../mc-roster/src/account.ts";
+import { clearNextReturn, isNextBookmark, keepNextBookmark, nextReturn } from "../../mc-roster/src/account.ts";
 import type { Client, ChoiceTarget } from "./client.ts";
 import { choiceRequestKey, decisionKey, exactConversationHash, requestCoverage, requestsHref, sanitize,
   type Conversation, type PendingRequest } from "./model.ts";
@@ -9,20 +9,28 @@ export { createReviews };
 export { createNode } from "./node.tsx";
 export { createTraffic } from "./traffic.tsx";
 export { createWorkspace } from "./workspace.tsx";
+export { createLegacy } from "./legacy.tsx";
 
 export function openAccount(disclosure: HTMLDetailsElement): void {
   const menu = disclosure.querySelector("template");
   if (menu) menu.replaceWith(menu.content.cloneNode(true));
 }
 
+document.querySelector("[data-next-signin]")?.addEventListener("click", keepNextBookmark);
+document.querySelector("[data-next-open]")?.addEventListener("click", (event) => {
+  event.preventDefault();
+  location.reload();
+});
+
 export function restoreNextLocation(client: Client): void {
   const saved = nextReturn();
+  const bookmark = isNextBookmark();
   const restore = () => {
     const actor = client.launchActor;
     if (!actor || !client.store.wsOpen) return;
     off();
     clearNextReturn();
-    if (!location.hash && saved && actor.principal === saved.principal && saved.hash) location.replace(saved.hash);
+    if (!location.hash && saved && (bookmark || actor.principal === saved.principal) && saved.hash) location.replace(saved.hash);
   };
   const off = client.on(restore);
   restore();

@@ -4488,6 +4488,10 @@ async fn next_preview_is_served_only_when_switched_on() {
         assert_eq!(next_body.contains(super::next_assets::JS_PATH), signed_in);
         assert!(!next_body.contains("mc-ssr"));
         assert!(!next_body.contains(assets::JS_PATH));
+        if !signed_in {
+            assert!(next_body.contains(super::next_assets::GRAPH_PATH));
+            assert!(!next_body.contains("name=\"csrf\""));
+        }
         assert_eq!(next_body.contains("href=\"/device\""), signed_in);
         assert_eq!(next_body.contains("href=\"/invites\""), signed_in);
         assert_eq!(next_body.contains("action=\"/logout\""), signed_in);
