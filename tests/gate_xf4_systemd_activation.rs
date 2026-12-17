@@ -1693,9 +1693,36 @@ async fn oracle_5_wrong_listen_pid_ignored_and_s5_no_env_vars_binds_fresh() {
 
     // P2 (Ma): take_activated_sockets unsets LISTEN_FDS, LISTEN_PID, and LISTEN_FDNAMES from the
     // process environment so a child process spawned afterwards sees none of them.
-    std::env::set_var("LISTEN_FDS", "1");
-    std::env::set_var("LISTEN_PID", "99999999");
-    std::env::set_var("LISTEN_FDNAMES", "listen");
+    // Run inside an isolated child test process via Command::env so the parallel test runner never
+    // mutates its own process-wide environment.
+    let exe = std::env::current_exe().expect("current_exe");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "oracle_5_take_activated_sockets_unset_child",
+            "--nocapture",
+        ])
+        .env("XMSG_TEST_RUN_ORACLE5_UNSET_CHILD", "1")
+        .env("LISTEN_FDS", "1")
+        .env("LISTEN_PID", "99999999")
+        .env("LISTEN_FDNAMES", "listen")
+        .output()
+        .expect("spawn child test for take_activated_sockets env unset");
+    assert!(
+        out.status.success(),
+        "oracle_5_take_activated_sockets_unset_child failed: status={:?}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn oracle_5_take_activated_sockets_unset_child() {
+    if std::env::var_os("XMSG_TEST_RUN_ORACLE5_UNSET_CHILD").is_none() {
+        return;
+    }
+    let tmp = tempdir().unwrap();
     let reg_dummy = tmp.path().join("dummy-reg.sock");
     xmsg::systemd::take_activated_sockets(&xmsg::systemd::ActivatedConfig {
         fed_listen: None,
