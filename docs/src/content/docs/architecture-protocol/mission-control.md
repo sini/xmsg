@@ -20,3 +20,16 @@ Generic executor same-ID refresh on reconnect in Mission Control Next is current
 ## Planned
 
 Moving production traffic between nodes onto the published contract and retiring the Classic Mission Control interface are planned.
+
+## Planned held sends and decision history
+
+A client can offer **Decline** when the original Send authority verifies
+that the current owner controls that resource or the caller holds an explicit
+scoped decline grant. The request carries the exact hold ID and revision.
+If a confirmation response is lost, look up that operation. Declining a
+hold never starts a session or sends the message.
+
+The [generated protocol contract](https://github.com/sini/xmsg/blob/main/proto/README.md#planned-per-source-decision-history)
+defines a decision page for each source. A client keeps the sources separate
+when one has a gap or is unavailable. History omits review detail, command
+arguments and message bodies. The schema is staged for independent clients.
