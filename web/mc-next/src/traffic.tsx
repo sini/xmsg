@@ -1,10 +1,12 @@
 import type { h as createElement, JSX as PreactJSX } from "preact";
 import type { useState as stateHook } from "preact/hooks";
+import type { EndpointDescriptor } from "../../mc-roster/src/protocol.ts";
+import { hostGroup } from "../../mc-roster/src/tree.ts";
 import type { ChannelMessageRow } from "../../mc-roster/src/projection.ts";
 import { addressNode, trafficRows, TRAFFIC_WINDOW_MS } from "../../mc-roster/src/traffic-graph.ts";
 import { formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import type { Client } from "./client.ts";
-import { nodeHash } from "./model.ts";
+import { formatHash, nodeHash } from "./model.ts";
 
 function joinedProjections(rows: ChannelMessageRow[]): number {
   const plain = new Map(rows.filter((row) => row.reply_id === undefined).map((row) => [row.message_id, row]));
@@ -25,75 +27,228 @@ declare global {
   }
 }
 
+interface Evidence extends ChannelMessageRow {
+  from: string;
+  to: string;
+}
+
+interface Edge {
+  key: string;
+  from: string;
+  to: string;
+  rows: Evidence[];
+}
+
+function exchangeHref(client: Client, row: Evidence): string | undefined {
+  const receipt = row.recipientReceipt;
+  const node = addressNode(row.to);
+  if (!client.has("recipient_body") || !receipt || receipt.recipient !== row.to || !node) return;
+  const entry = client.store.nodes.get(node)?.endpoints.find(({ descriptor }) => descriptor.id === row.to);
+  const activity = entry?.activity;
+  if (!activity || entry.activity_stale || activity.state_epoch !== receipt.state_epoch ||
+      activity.incarnation !== receipt.incarnation) return;
+  return `${formatHash({ node, id: row.to, generation: activity.incarnation })}/${encodeURIComponent(activity.state_epoch)}?exchange=${encodeURIComponent(row.key)}`;
+}
+
 export function createTraffic(h: typeof createElement, useState: typeof stateHook) {
+  function MapView({ endpoints, nodes, routes, selected, onSelect, configured }: {
+    endpoints: ReadonlyMap<string, EndpointDescriptor>; nodes: string[]; routes: Edge[]; selected?: Edge;
+    onSelect: (edge: Edge) => void; configured: boolean;
+  }) {
+    const active = new Set(routes.flatMap((edge) => [edge.from, edge.to]));
+    const hosts = new Map<string, EndpointDescriptor[]>();
+    if (configured) for (const node of nodes) hosts.set(hostGroup(node).key, []);
+    for (const endpoint of endpoints.values()) {
+      if (!configured && !active.has(endpoint.id)) continue;
+      const key = hostGroup(endpoint.node).key;
+      const group = hosts.get(key) ?? [];
+      group.push(endpoint);
+      hosts.set(key, group);
+    }
+    const positions = new Map<string, { x: number; y: number }>();
+    const entries = [...hosts].slice(0, 8);
+    const tiles = entries.map(([host, endpoints], i) => {
+      const x = 12 + (i % 2) * 350;
+      const y = 12 + Math.floor(i / 2) * 186;
+      return <g key={host} data-map-host={host}>
+        <rect x={x} y={y} width="330" height="166" rx="10" />
+        <text x={x + 16} y={y + 24}>□ {host}</text>
+        {endpoints.slice(0, 4).map((endpoint, j) => {
+          const cx = x + 23, cy = y + 49 + j * 32;
+          positions.set(endpoint.id, { x: cx, y: cy });
+          return <g key={endpoint.id} data-map-endpoint={endpoint.id}>
+            {endpoint.kind === "service"
+              ? <path d={`M${cx},${cy - 8}l8,8 -8,8 -8,-8Z`} fill="var(--accent)" />
+              : <circle cx={cx} cy={cy} r="7" stroke="var(--accent)" fill="var(--panel)" />}
+            <text x={cx + 15} y={cy + 5}>{endpointName(endpoint).slice(0, 24)}</text>
+          </g>;
+        })}
+      </g>;
+    });
+    const drawn = configured ? [] : routes.filter((edge) => positions.has(edge.from) && positions.has(edge.to)).slice(0, 48);
+    if (selected && drawn.includes(selected)) {
+      drawn.splice(drawn.indexOf(selected), 1);
+      drawn.push(selected);
+    }
+    return <figure class="mc-map">
+      <svg aria-hidden="true" viewBox={`0 0 704 ${Math.max(100, Math.ceil(entries.length / 2) * 186)}`}>
+        <defs><marker id="mc-route-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 0 L 10 5 L 0 10 Z" fill="context-stroke" />
+        </marker></defs>
+        {tiles}
+        {drawn.map((edge) => {
+          const a = positions.get(edge.from)!, b = positions.get(edge.to)!;
+          const s = a.x <= b.x ? a.x + 182 : a.x - 8;
+          const t = a.x < b.x ? b.x - 8 : b.x + 182;
+          const bend = a.x === b.x ? s + (a.y <= b.y ? 38 : 65) : (s + t) / 2;
+          const d = a === b ? `M${s},${a.y - 2} c38,-32 38,40 0,8`
+            : `M${s},${a.y} C${bend},${a.y - 18} ${bend},${b.y + 18} ${t},${b.y}`;
+          return <path key={edge.key} d={d} marker-end="url(#mc-route-arrow)" data-map-edge={edge.key}
+            class={edge === selected ? "mc-map-edge mc-map-selected" : "mc-map-edge"} onClick={() => onSelect(edge)} />;
+        })}
+      </svg>
+      <figcaption>○ Agent · ◇ Service · □ Host{configured ? "" : " · → Observed message"}
+        {entries.length < hosts.size || entries.some(([, entries]) => entries.length > 4) ||
+          !configured && drawn.length < routes.length ? " · Map limited. See the route table." : ""}</figcaption>
+    </figure>;
+  }
+
   return function Traffic({ client, channel, query, now }: {
     client: Client; channel: boolean; query: string; now: number;
   }) {
     const store = client.store;
     const args = new URLSearchParams(query);
-    const [minutes, setMinutes] = useState(15);
-    const [node, setNode] = useState("");
-    const [direction, setDirection] = useState("");
-    const windowMs = (channel ? Number(args.get("minutes")) : minutes) * 60_000;
-    const end = channel ? Number(args.get("end")) : now;
+    const [inspector, inspect] = useState(true);
+    const minutes = Number(args.get("minutes") ?? 15);
+    const node = args.get("node") ?? "";
+    const direction = args.get("direction") ?? "";
+    const windowMs = minutes * 60_000;
+    const savedEnd = args.get("end");
+    const end = savedEnd ? Number(savedEnd) : now;
+    const configured = !channel && args.get("mode") === "configured";
+    const isolated = args.get("isolate") === "1";
     if (client.viewer) return <p role="status">Traffic unavailable to this sign-in.</p>;
     if (!store.wsOpen) return <p role="status">Reconnecting to traffic.</p>;
 
     const nodes = [...store.nodes.values()].filter((n) =>
       !n.history_hidden && n.status !== "denied" && n.status !== "removed_retained");
     const visible = new Set(nodes.map((n) => n.node));
-    const endpoints = new Set(nodes.flatMap((n) => n.endpoints.map(({ descriptor }) => descriptor.id)
-      .filter((id) => addressNode(id) === n.node)));
+    const endpoints = new Map(nodes.flatMap((n) => n.endpoints.map(({ descriptor }) => descriptor)
+      .filter((d) => addressNode(d.id) === n.node).map((d) => [d.id, d] as const)));
     const from = args.get("from") ?? "", to = args.get("to") ?? "";
     const validInterval = [300_000, TRAFFIC_WINDOW_MS, 3_600_000].includes(windowMs) && end > 0 && end <= now;
-    const rows = validInterval ? trafficRows(store, end, windowMs, channel ? { kind: "node", from, to } : undefined)
-      .filter((r): r is ChannelMessageRow & { from: string; to: string } =>
-        r.rowKind === "message" && !!r.from && !!r.to && endpoints.has(r.from) && endpoints.has(r.to) &&
-        r.stages.every((stage) => visible.has(stage.node))) : [];
-    const edges = new Map<string, { a: string; b: string; rows: typeof rows }>();
-    for (const r of rows) {
-      const a = addressNode(r.from)!, b = addressNode(r.to)!;
+    const rows = validInterval ? trafficRows(store, end, windowMs, channel
+      ? { kind: addressNode(from) && addressNode(to) ? "endpoint" : "node", from, to } : undefined)
+      .filter((r): r is Evidence => r.rowKind === "message" && !!r.from && !!r.to &&
+        endpoints.has(r.from) && endpoints.has(r.to) && r.stages.every((stage) => visible.has(stage.node))) : [];
+    const edges = new Map<string, Edge>();
+    for (const row of rows) {
+      const a = addressNode(row.from), b = addressNode(row.to);
       if (!channel && node && (direction === "out" ? a !== node : direction === "in" ? b !== node : a !== node && b !== node)) continue;
-      const key = JSON.stringify([a, b]);
-      const edge = edges.get(key) ?? { a, b, rows: [] };
-      edge.rows.push(r);
+      const key = JSON.stringify([row.from, row.to]);
+      const edge = edges.get(key) ?? { key, from: row.from, to: row.to, rows: [] };
+      edge.rows.push(row);
       edges.set(key, edge);
     }
+    const routes = [...edges.values()];
+    const selected = args.has("edge") ? edges.get(args.get("edge")!) : routes[0];
+    const shown = isolated && selected ? [selected] : routes;
+    const apply = (key: string, value: string) => {
+      const next = new URLSearchParams(args);
+      next.set(key, value);
+      if (key !== "isolate" && key !== "edge" && key !== "mode") next.delete("edge");
+      window.location.hash = `#/graph?${next}`;
+    };
+    const back = new URLSearchParams(args);
+    for (const key of ["from", "to"]) back.delete(key);
+    const label = (address: string) => endpointName(endpoints.get(address)!);
+    const nodeLink = (address: string) => {
+      const name = addressNode(address)!;
+      return <a href={nodeHash(name)}>{name}</a>;
+    };
 
-    return <section class="mc-requests-inbox" data-traffic={channel ? "channel" : "graph"}>
-      <h2>{channel ? "Channel evidence" : "Traffic graph"}</h2>
-      <p>Retained observations only. Logical total unknown.</p>
-      {channel && validInterval ? <p>{formatWhen(end - windowMs, now)} – {formatWhen(end, now)}</p> : null}
-      {store.historyCursor || store.historyTruncated || store.channelTruncated || store.channelNewerGap || store.fleetTruncated
-        ? <p>Retained coverage incomplete.</p> : null}
-      {nodes.some((n) => store.isNodeUnreachable(n.node) || n.status.startsWith("unsupported_") || n.status === "storage_full") ? <p>Some sources are unavailable.</p> : null}
-      {nodes.some((n) => nodeIsStale(store, n)) ? <p>Some reports are delayed.</p> : null}
-      {store.channelRows.some((r) => r.rowKind === "gap" && r.at >= end - windowMs && r.at <= end &&
-        visible.has(r.node)) ? <p>Traffic has reported gaps.</p> : null}
-      {channel ? <a class="mc-btn" href="#/graph">Back to graph</a> : <div>
-        <label>Window <select aria-label="Window" value={minutes} onChange={(e) => setMinutes(Number(e.currentTarget.value))}>
-          <option value="5">5 minutes</option><option value="15">15 minutes</option><option value="60">60 minutes</option>
-        </select></label>
-        <label>Node <select aria-label="Node" value={node} onChange={(e) => setNode(e.currentTarget.value)}>
-          <option value="">All visible nodes</option>{nodes.map((n) => <option key={n.node}>{n.node}</option>)}
-        </select></label>
-        <label>Direction <select aria-label="Direction" value={direction} disabled={!node} onChange={(e) => setDirection(e.currentTarget.value)}>
-          <option value="">Both</option><option value="in">Incoming</option><option value="out">Outgoing</option>
-        </select></label>
-      </div>}
-      {!store.historyLoaded ? <p role="status">Retained history pending or unavailable.</p> : null}
-      {store.historyLoaded && !edges.size ? <p>No matching authorized observations.</p> : null}
-      <ul>{[...edges].map(([key, { a, b, rows: evidence }]) => {
-        const search = new URLSearchParams({ from: a, to: b, minutes: String(minutes), end: String(end) });
-        const joined = joinedProjections(evidence);
-        return <li key={key}>
-          <a href={nodeHash(a)}>{a}</a> → <a href={nodeHash(b)}>{b}</a>
-          {joined ? <span> · Verified projection joins: {joined}</span> : null}
-          {channel ? <ol>{evidence.map((r) => <li key={r.key} data-traffic-row={r.key}>
-            {r.from} → {r.to} · {formatWhen(r.first_at * 1000, now)}
-          </li>)}</ol> : <a href={`#/channel?${search}`}>{evidence.length} observed rows</a>}
-        </li>;
-      })}</ul>
+    return <section class="mc-split" data-traffic={channel ? "channel" : "graph"}>
+      <div class="mc-canvas mc-route-scroll">
+        <div class="mc-heading">
+          <h2>{channel ? "Channel evidence" : "Traffic graph"}</h2>
+          <button type="button" class="mc-btn" aria-expanded={inspector} onClick={() => inspect(!inspector)}>Details</button>
+        </div>
+        {channel ? <p><a class="mc-btn" href={`#/graph?${back}`}>Back to graph</a></p> : <div>
+          <button type="button" class="mc-btn" aria-pressed={!configured} onClick={() => apply("mode", "observed")}>Observed traffic</button>
+          <button type="button" class="mc-btn" aria-pressed={configured} onClick={() => apply("mode", "configured")}>Configured nodes</button>
+          {!configured ? <button type="button" class="mc-btn" disabled={!selected} aria-pressed={isolated}
+            onClick={() => apply("isolate", isolated ? "0" : "1")}>Isolate route</button> : null}
+        </div>}
+        <p>Retained observations only. Logical total unknown.</p>
+        {validInterval ? <p>{formatWhen(end - windowMs, now)} – {formatWhen(end, now)}</p> : null}
+        {store.historyCursor || store.historyTruncated || store.channelTruncated || store.channelNewerGap || store.fleetTruncated
+          ? <p>Retained coverage incomplete.</p> : null}
+        {nodes.some((n) => store.isNodeUnreachable(n.node) || n.status.startsWith("unsupported_") || n.status === "storage_full") ? <p>Some sources are unavailable.</p> : null}
+        {nodes.some((n) => nodeIsStale(store, n)) ? <p>Some reports are delayed.</p> : null}
+        {store.channelRows.some((r) => r.rowKind === "gap" && r.at >= end - windowMs && r.at <= end &&
+          visible.has(r.node)) ? <p>Traffic has reported gaps.</p> : null}
+        {!channel && !configured ? <div>
+          <label>Window <select aria-label="Window" value={minutes} onChange={(e) => apply("minutes", e.currentTarget.value)}>
+            <option value="5">5 minutes</option><option value="15">15 minutes</option><option value="60">60 minutes</option>
+          </select></label>{" "}
+          <label>Node <select aria-label="Node" value={visible.has(node) ? node : ""} onChange={(e) => apply("node", e.currentTarget.value)}>
+            <option value="">All visible nodes</option>{nodes.map((n) => <option key={n.node}>{n.node}</option>)}
+          </select></label>{" "}
+          <label>Direction <select aria-label="Direction" value={direction} disabled={!visible.has(node)} onChange={(e) => apply("direction", e.currentTarget.value)}>
+            <option value="">Both</option><option value="in">Incoming</option><option value="out">Outgoing</option>
+          </select></label>
+        </div> : null}
+        {!channel ? <MapView endpoints={endpoints} nodes={[...visible]} routes={shown} selected={selected} configured={configured}
+          onSelect={(edge) => { apply("edge", edge.key); inspect(true); }} /> : null}
+        {configured ? <ul>{nodes.map((n) => <li key={n.node}>
+          <a href={nodeHash(n.node)}>{n.node}</a> · {n.via_hub ? `Via ${n.via_hub}` : "Direct"}
+        </li>)}</ul> : <div>
+          {!store.historyLoaded ? <p role="status">Retained history pending or unavailable.</p> : null}
+          {store.historyLoaded && !routes.length ? <p>No matching authorized observations.</p> : null}
+          {channel ? <ul>{routes.map((edge) => <li key={edge.key}>
+            {nodeLink(edge.from)} → {nodeLink(edge.to)}
+            <ol>{edge.rows.map((row) => <li key={row.key} data-traffic-row={row.key}>
+              {label(row.from)} → {label(row.to)} · {formatWhen(row.first_at * 1000, now)}
+              {exchangeHref(client, row) ? <a class="mc-btn" href={exchangeHref(client, row)}>Open exchange</a> : null}
+            </li>)}</ol>
+          </li>)}</ul> : <table class="mc-route-table" aria-label="Observed routes">
+            <thead><tr><th scope="col">Route</th><th scope="col">Last seen</th><th scope="col">Observed</th></tr></thead>
+            <tbody>{shown.map((edge) => {
+              const next = new URLSearchParams(args);
+              next.set("edge", edge.key);
+              next.set("from", edge.from);
+              next.set("to", edge.to);
+              next.set("minutes", String(minutes));
+              next.set("end", String(end));
+              return <tr key={edge.key} aria-current={edge === selected ? "true" : undefined}>
+                <td><button type="button" class="mc-btn" onClick={() => { apply("edge", edge.key); inspect(true); }}>
+                  {label(edge.from)} → {label(edge.to)}</button></td>
+                <td>{formatWhen(Math.max(...edge.rows.map((row) => row.latest_at)) * 1000, now)}</td>
+                <td><a class="mc-btn" href={`#/channel?${next}`}>{edge.rows.length} observed rows</a></td>
+              </tr>;
+            })}</tbody>
+          </table>}
+        </div>}
+      </div>
+      {inspector ? <aside class="mc-inspector" aria-label="Exchange details">
+        <div class="mc-heading"><h3>Exchange details</h3><button type="button" class="mc-btn"
+          aria-label="Close exchange details" onClick={() => inspect(false)}>×</button></div>
+        {configured ? <p>Configured routes describe connection carriers. Open a node for current coverage.</p>
+          : selected ? <div>
+            <p>{label(selected.from)} → {label(selected.to)}</p>
+            <p>{nodeLink(selected.from)} → {nodeLink(selected.to)}</p>
+            <p>Verified projection joins: {joinedProjections(selected.rows)}</p>
+            <ol>{selected.rows.slice(-8).map((row) => {
+              const href = exchangeHref(client, row);
+              return <li key={row.key}>{formatWhen(row.first_at * 1000, now)}{" "}
+                {href ? <a class="mc-btn" href={href}>Open exchange</a> : "Exact exchange unavailable."}</li>;
+            })}</ol>
+          </div> : <p>Select an observed route.</p>}
+      </aside> : null}
     </section>;
   };
+}
+
+function endpointName(endpoint: EndpointDescriptor): string {
+  return endpoint.label ?? endpoint.id.split("@")[0].slice(0, 12);
 }

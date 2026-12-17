@@ -496,6 +496,14 @@ Choose a fixed window and optionally filter incoming or outgoing traffic for
 a node. An edge's observed-row link opens **Channel evidence** for that
 direction and interval. Select either node name to open its Node view.
 
+The map groups observed agents and services by host. The route table offers
+the same selection with keyboard controls. **Isolate route** limits the view
+to the selected route until toggled off. **Configured nodes** shows connection
+carriers separately from observed messages. The edge inspector offers
+**Open exchange** when a current recipient receipt identifies the exact
+conversation and row. The conversation keeps its full context and Back
+returns to the selected route and filters.
+
 Counts are observations from the retained projection. A verified transport
 ID can identify two projections of the same message, but the total number of
 logical exchanges remains unknown. Delayed reports, unavailable sources,
@@ -503,8 +511,8 @@ and reported gaps can leave the evidence incomplete.
 
 ### Node view in the preview
 
-Planned. Open **Nodes** in Next's session picker and choose a node. The view
-shows its reported health, direct or relayed connection, last source time,
+Planned. Open **Nodes** in Next's session picker and choose a node. The view starts with named sessions, short identifiers, and reported work where
+the source has current evidence. **Details** shows the node’s reported health, direct or relayed connection, last source time,
 and any known gaps. Delayed reports and incomplete coverage mean that
 a missing recipient may still exist. The source time applies to the node's
 projection as a whole.
