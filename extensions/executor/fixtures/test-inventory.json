@@ -782,5 +782,10 @@
   "workspace::tests::workspace_tracked_modification_refuses_with_its_change_count",
   "workspace::tests::workspace_untracked_source_entries_do_not_refuse_and_stay_out_of_the_worktree",
   "workspace::tests::workspace_wrong_requested_digest_has_no_creation_effect",
-  "workspace_and_budget_are_typed_without_preparing_or_resolving_them"
+  "workspace_and_budget_are_typed_without_preparing_or_resolving_them",
+  "acp::tests::codex_acp_2_15_model_effort_format_negotiates_and_reconstructs",
+  "acp::tests::codex_acp_2_7_plain_model_conforms",
+  "fixture_call_refuses_non_retryable_error",
+  "fixture_call_retries_deadline_expired_on_stop_and_recovers_outcome_unknown_by_lookup",
+  "runtime_process::tests::configure_rejection_surfaces_typed_error_with_operation_and_code"
 ]
