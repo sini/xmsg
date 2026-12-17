@@ -11,6 +11,10 @@ enum Operation {
     LoadSession(String),
     SetMode(String),
     SetModel(String),
+    SetConfigOption {
+        #[allow(dead_code)]
+        config_id: String,
+    },
     Prompt(String),
     Steer(String),
     Close,
@@ -23,6 +27,7 @@ impl Operation {
             Self::LoadSession(_) => "load_session",
             Self::SetMode(_) => "set_mode",
             Self::SetModel(_) => "set_model",
+            Self::SetConfigOption { .. } => "set_config_option",
             Self::Prompt(_) => "prompt",
             Self::Steer(_) => "steer",
             Self::Close => "close",
@@ -67,6 +72,9 @@ pub struct Driver {
     mode_observed: bool,
     requested_model: Option<String>,
     observed_model: Option<String>,
+    config_model_values: Option<Vec<String>>,
+    has_reasoning_effort: bool,
+    observed_reasoning_effort: Option<String>,
     steering_advertised: bool,
     load_advertised: bool,
     close_advertised: bool,
@@ -92,6 +100,9 @@ impl Driver {
             mode_observed: false,
             requested_model: None,
             observed_model: None,
+            config_model_values: None,
+            has_reasoning_effort: false,
+            observed_reasoning_effort: None,
             steering_advertised: false,
             load_advertised: false,
             close_advertised: false,
@@ -161,6 +172,12 @@ impl Driver {
     pub fn observed_model_id(&self) -> Option<&str> {
         self.requested_model.as_ref()?;
         self.observed_model.as_deref()
+    }
+    pub fn has_reasoning_effort_option(&self) -> bool {
+        self.has_reasoning_effort
+    }
+    pub fn observed_reasoning_effort(&self) -> Option<&str> {
+        self.observed_reasoning_effort.as_deref()
     }
     pub fn outstanding_permission(&self, id: &RequestId) -> Option<Event> {
         if self.unavailable || self.turn_unknown || self.cancelling || self.active_turn.is_none() {
@@ -329,10 +346,37 @@ impl Driver {
                 {
                     return Err(Error::Model);
                 }
+                let wire_value = self.negotiate_model_wire_value(&model_id);
                 (
                     "session/set_config_option",
-                    json!({"sessionId":native_session_id,"configId":"model","value":model_id}),
+                    json!({"sessionId":native_session_id,"configId":"model","value":wire_value}),
                     Operation::SetModel(model_id),
+                )
+            }
+            Command::SetConfigOption {
+                native_session_id,
+                config_id,
+                value,
+            } => {
+                self.session_matches(&native_session_id)?;
+                if self.active_turn.is_some()
+                    || !field(&config_id)
+                    || !field(&value)
+                    || self.pending.iter().any(|p| {
+                        matches!(
+                            p.operation,
+                            Operation::SetMode(_)
+                                | Operation::SetModel(_)
+                                | Operation::SetConfigOption { .. }
+                        )
+                    })
+                {
+                    return Err(Error::Model);
+                }
+                (
+                    "session/set_config_option",
+                    json!({"sessionId":native_session_id,"configId":config_id,"value":value}),
+                    Operation::SetConfigOption { config_id },
                 )
             }
             Command::Prompt {
@@ -600,6 +644,7 @@ impl Driver {
                 self.mode_observed = false;
                 self.requested_model = self.adapter.declared_model().map(str::to_owned);
                 self.observed_model = self.requested_model.clone();
+                self.record_config_catalog(&reply.result);
                 Event::SessionReady {
                     native_session_id: session,
                     current_mode,
@@ -610,7 +655,7 @@ impl Driver {
                 native_session_id: self.session.clone().ok_or(Error::Session)?,
                 mode_id,
             },
-            Operation::SetModel(_) => {
+            Operation::SetModel(_) | Operation::SetConfigOption { .. } => {
                 if let Some(options) = reply.result.get("configOptions") {
                     return self.observe_config_options(options);
                 }
@@ -961,6 +1006,54 @@ impl Driver {
         }
         Ok(())
     }
+    fn record_config_catalog(&mut self, result: &Value) {
+        self.config_model_values = None;
+        self.has_reasoning_effort = false;
+        self.observed_reasoning_effort = None;
+        let Some(options) = result.get("configOptions").and_then(Value::as_array) else {
+            return;
+        };
+        for option in options {
+            let Some(id) = option.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if id == "model" {
+                if let Some(choices) = option.get("options").and_then(Value::as_array) {
+                    let values: Vec<String> = choices
+                        .iter()
+                        .filter_map(|c| c.get("value").and_then(Value::as_str).map(str::to_owned))
+                        .collect();
+                    if !values.is_empty() {
+                        self.config_model_values = Some(values);
+                    }
+                }
+            } else if id == "reasoning_effort" {
+                self.has_reasoning_effort = true;
+                self.observed_reasoning_effort = option
+                    .get("currentValue")
+                    .and_then(Value::as_str)
+                    .filter(|s| field(s))
+                    .map(str::to_owned);
+            }
+        }
+    }
+
+    fn negotiate_model_wire_value(&self, model_id: &str) -> String {
+        if self.adapter.harness() == &Harness::Codex {
+            if let Some(values) = &self.config_model_values {
+                if values.iter().any(|v| v == model_id) {
+                    return model_id.to_owned();
+                }
+                if let Some((base, _effort)) = super::codex::split_model_effort(model_id) {
+                    if values.iter().any(|v| v == base) {
+                        return base.to_owned();
+                    }
+                }
+            }
+        }
+        model_id.to_owned()
+    }
+
     fn observe_config_options(&mut self, value: &Value) -> Result<Vec<Event>, Error> {
         self.refuse_bypass_offer(value)?;
         let options = value.as_array().ok_or(Error::Protocol)?;
@@ -969,7 +1062,7 @@ impl Driver {
         }
         let session = self.session.clone().ok_or(Error::Session)?;
         let mut events = Vec::new();
-        for key in ["mode", "model"] {
+        for key in ["mode", "reasoning_effort", "model"] {
             let matching: Vec<_> = options
                 .iter()
                 .filter(|option| option.get("id").and_then(Value::as_str) == Some(key))
@@ -991,11 +1084,47 @@ impl Driver {
                     native_session_id: session.clone(),
                     mode_id: selected,
                 });
+            } else if key == "reasoning_effort" {
+                self.has_reasoning_effort = true;
+                self.observed_reasoning_effort = Some(selected.clone());
+                if let Some(req) = self.requested_model.as_deref() {
+                    if let (Some((req_base, _)), Some(obs)) = (
+                        super::codex::split_model_effort(req),
+                        self.observed_model.as_deref(),
+                    ) {
+                        let obs_base = super::codex::split_model_effort(obs)
+                            .map(|(b, _)| b)
+                            .unwrap_or(obs);
+                        if obs_base == req_base {
+                            let combined = format!("{obs_base}[{selected}]");
+                            self.observed_model = Some(combined.clone());
+                            events.push(Event::ModelObserved {
+                                native_session_id: session.clone(),
+                                model_id: combined,
+                            });
+                        }
+                    }
+                }
             } else {
-                self.observed_model = Some(selected.clone());
+                let effective = if self.adapter.harness() == &Harness::Codex {
+                    match (
+                        self.requested_model
+                            .as_deref()
+                            .and_then(super::codex::split_model_effort),
+                        self.observed_reasoning_effort.as_deref(),
+                    ) {
+                        (Some((req_base, _)), Some(effort)) if selected == req_base => {
+                            format!("{selected}[{effort}]")
+                        }
+                        _ => selected.clone(),
+                    }
+                } else {
+                    selected.clone()
+                };
+                self.observed_model = Some(effective.clone());
                 events.push(Event::ModelObserved {
                     native_session_id: session.clone(),
-                    model_id: selected,
+                    model_id: effective,
                 });
             }
         }

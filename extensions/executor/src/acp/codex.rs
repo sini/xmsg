@@ -6,6 +6,16 @@ pub(super) fn approval_mode(mode: &str) -> bool {
     matches!(mode, "read-only" | "workspace-write")
 }
 
+/// Splits a Codex `modelId[effort]` string (e.g. `gpt-6.3-astra[low]`) into `(base, effort)`.
+pub(crate) fn split_model_effort(model_id: &str) -> Option<(&str, &str)> {
+    let rest = model_id.strip_suffix(']')?;
+    let (base, effort) = rest.split_once('[')?;
+    if base.is_empty() || effort.is_empty() || effort.contains('[') {
+        return None;
+    }
+    Some((base, effort))
+}
+
 /// The select option codex-acp appends to an `isOther` question (`USER_INPUT_OTHER_OPTION` in
 /// `CodexElicitationHandler.ts` at the pinned revision). Picking it means "see my note", and the
 /// executor never fills the note, so the option is never offered.

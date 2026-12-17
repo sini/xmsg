@@ -481,20 +481,60 @@ fn run_session(
                 operation,
                 ready_by,
             )?;
-            finish_initialization(
+            finish_initialization_in_phase(
                 &mut reader,
                 &mut driver,
                 &id,
                 &mut input,
                 ready_by,
+                Some("configure"),
                 #[cfg(test)]
                 &manifest,
             )?;
         }
+        if let Some((_base, effort)) =
+            crate::acp::codex::split_model_effort(&program.native_model_id)
+        {
+            if driver.has_reasoning_effort_option()
+                && driver.observed_reasoning_effort() != Some(effort)
+            {
+                let id = initialize_command(
+                    &mut journal,
+                    &manifest,
+                    &mut driver,
+                    &mut input,
+                    crate::acp::Command::SetConfigOption {
+                        native_session_id: native_session_id.clone(),
+                        config_id: "reasoning_effort".into(),
+                        value: effort.into(),
+                    },
+                    ready_by,
+                )?;
+                finish_initialization_in_phase(
+                    &mut reader,
+                    &mut driver,
+                    &id,
+                    &mut input,
+                    ready_by,
+                    Some("configure"),
+                    #[cfg(test)]
+                    &manifest,
+                )?;
+            }
+        }
         if !driver.approval_mode_observed()
             || driver.observed_model_id() != Some(program.native_model_id.as_str())
         {
-            return Err(ErrorCode::NotSupported.into());
+            return Err(SupervisorError::Configure {
+                phase: "configure",
+                detail: format!(
+                    "mode/model mismatch (requested mode='{}' observed={}, requested model='{}' observed={:?})",
+                    program.native_mode,
+                    driver.approval_mode_observed(),
+                    program.native_model_id,
+                    driver.observed_model_id(),
+                ),
+            });
         }
         Ok((driver, native_session_id, content))
     })();
@@ -997,24 +1037,74 @@ fn finish_initialization(
     expires: Instant,
     #[cfg(test)] manifest: &ChildManifest,
 ) -> Result<(), SupervisorError> {
+    finish_initialization_in_phase(
+        reader,
+        driver,
+        expected,
+        input,
+        expires,
+        None,
+        #[cfg(test)]
+        manifest,
+    )
+}
+
+fn finish_initialization_in_phase(
+    reader: &mut FrameReader<BufReader<DeadlineIo<'_, ChildStdout>>>,
+    driver: &mut Driver,
+    expected: &RequestId,
+    input: &mut ChildStdin,
+    expires: Instant,
+    phase: Option<&'static str>,
+    #[cfg(test)] manifest: &ChildManifest,
+) -> Result<(), SupervisorError> {
     loop {
         reader.inner_mut().get_mut().set_deadline(expires);
         let frame = reader
             .next_frame()
-            .map_err(|_| SupervisorError::Protocol)?
+            .map_err(|err| match phase {
+                Some(phase) => SupervisorError::Configure {
+                    phase,
+                    detail: format!("invalid adapter frame: {err:?}"),
+                },
+                None => SupervisorError::Protocol,
+            })?
             .ok_or(SupervisorError::Unknown)?;
         let done = matches!(&frame,Frame::Success(reply) if &reply.id==expected);
-        let events = driver
-            .observe(frame)
-            .map_err(|_| SupervisorError::Protocol)?;
+        let events = driver.observe(frame).map_err(|err| match phase {
+            Some(phase) => SupervisorError::Configure {
+                phase,
+                detail: format!("driver rejected adapter frame: {err:?}"),
+            },
+            None => SupervisorError::Protocol,
+        })?;
         for event in events {
             if let Some(response) = negative_native_reply(&event) {
                 write_native(input, &response, expires)?;
                 continue;
             }
             match event {
-                Event::RequestFailed { .. } | Event::PendingPermission { .. } => {
-                    return Err(SupervisorError::Protocol)
+                Event::RequestFailed {
+                    operation, code, ..
+                } => {
+                    return Err(match phase {
+                        Some(phase) => SupervisorError::Configure {
+                            phase,
+                            detail: format!(
+                                "adapter rejected {operation} with JSON-RPC error {code}"
+                            ),
+                        },
+                        None => SupervisorError::Protocol,
+                    });
+                }
+                Event::PendingPermission { .. } => {
+                    return Err(match phase {
+                        Some(phase) => SupervisorError::Configure {
+                            phase,
+                            detail: "adapter requested permission during configure".into(),
+                        },
+                        None => SupervisorError::Protocol,
+                    });
                 }
                 _ => {}
             }
@@ -2648,6 +2738,25 @@ mod tests {
         );
         writer.execute_batch("ROLLBACK").unwrap();
         opening.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn configure_rejection_surfaces_typed_error_with_operation_and_code() {
+        let err = SupervisorError::Configure {
+            phase: "configure",
+            detail: "adapter rejected set_model with JSON-RPC error -32602".into(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "configure failed at configure: adapter rejected set_model with JSON-RPC error -32602"
+        );
+        assert!(matches!(
+            err,
+            SupervisorError::Configure {
+                phase: "configure",
+                ..
+            }
+        ));
     }
 
     use super::*;
