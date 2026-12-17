@@ -1313,6 +1313,10 @@ def cell_return_exact(run):
 
         def check(p, when, in_tab):
             expect(p.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
+            jump = p.get_by_role("button", name="Jump to last read")
+            expect(jump).to_be_visible(timeout=8000)
+            assert p.locator("[data-stream]").evaluate("el => el.scrollHeight - el.clientHeight - el.scrollTop < 4")
+            jump.click()
             expect(p.locator(".mc-text").filter(has_text=send_text(6))).to_be_visible(timeout=8000)
             if in_tab:
                 p.wait_for_function("() => getSelection().toString().length > 0", timeout=8000)
@@ -1358,6 +1362,7 @@ def cell_return_exact_delayed(run):
         run.fx.delay = {"m-1": 1.5, "m-0": 3.0}
         _, again = run.page(context=context)
         expect(again.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
+        again.get_by_role("button", name="Jump to last read").click()
         expect(again.locator(".mc-text").filter(has_text=send_text(4))).to_be_visible(timeout=8000)
         expect(again.locator("[data-item='msg:m-2:'] [data-text]")).to_be_visible(timeout=8000)
         # Pre-arrival: m-1 is still pending and the restored anchor already matches `place`.
@@ -2012,8 +2017,10 @@ def cell_transcript_live_follow(run):
             return box.scrollTop > 0 && box.scrollHeight - box.clientHeight - box.scrollTop < 8;
         }""")
         region.evaluate("""el => { el.scrollTop = 0; el.dispatchEvent(new Event("scroll")); }""")
+        expect(page.get_by_role("button", name="Jump to live", exact=True)).to_be_visible()
         live_frame(run.fx, request, epoch, [(17, "New text while reading earlier entries")], 17)
-        jump = page.get_by_role("button", name="New messages")
+        expect(page.get_by_role("button", name="Jump to live · 1 new")).to_be_visible()
+        jump = page.get_by_role("button", name=re.compile("^Jump to live"))
         expect(jump).to_be_visible()
         assert region.evaluate("el => el.scrollTop") < 8
         jump.click()
@@ -4081,7 +4088,7 @@ def cell_merged_follow_untimed_tail(run):
         expect(reply).to_be_attached()
         expect(reply).not_to_be_in_viewport()
         assert region.evaluate("el => el.scrollTop") < 8
-        jump = page.get_by_role("button", name="New messages")
+        jump = page.get_by_role("button", name=re.compile("^Jump to live"))
         expect(jump).to_be_visible()
         jump.click()
         expect(reply).to_be_in_viewport()
@@ -5161,7 +5168,7 @@ def cell_catch_up_request_backscrolled(run):
                             approval(ref="short-request", expires=NOW + 10), binding=bound(LEAD))
         expect(shortcut).to_be_in_viewport()
         assert abs(anchor.evaluate(position) - top) <= 2
-        expect(page.get_by_role("button", name="New messages", exact=True)).to_have_count(0)
+        expect(page.get_by_role("button", name="Jump to live", exact=True)).to_be_visible()
         page.clock.fast_forward(12000)
         expect(shortcut).to_have_count(0)
         assert abs(anchor.evaluate(position) - top) <= 2
@@ -5282,7 +5289,7 @@ def cell_catch_up_anchor(run):
         top = anchor.evaluate(measure)
         run.fx.rev = 100
         run.fx.append_message("catch-up-late", "The new check is green.")
-        jump = page.get_by_role("button", name="New messages", exact=True)
+        jump = page.get_by_role("button", name=re.compile("^Jump to live"))
         expect(jump).to_be_visible()
         assert abs(anchor.evaluate(measure) - top) <= 2, (anchor_key, top, anchor.evaluate(measure))
         draft = page.locator("[data-draft]")

@@ -302,14 +302,20 @@ In this first version you can:
   shows each message's text and each reply's text. Text loads as messages scroll into view. Message
   text uses the owner's message text read, and reply text uses the reply text read
   ([on-demand message text](#on-demand-message-text), [on-demand reply text](#on-demand-reply-text)).
-- **Keep your place.** Within a browser tab, Mission Control keeps your scroll position, the text you
-  selected and your draft for each conversation. It keeps them when you switch session or host and
-  come back. Only the scroll position is kept after the tab closes, so a new tab or a reopened
-  browser returns to the same place in the conversation. Draft text is never written to browser storage.
-  Updates that arrive while you read never move the page, clear a selection or take focus from the
-  draft. A session that was replaced, or that your sign-in can no longer see, is not reopened. Kept
-  positions belong to one sign-in: when someone else signs in on the same browser, they are deleted
-  before anything opens.
+- **Follow live or read earlier messages.** A conversation opens at the latest entry.
+  Scroll up to hold your reading position while new messages arrive. **Jump to live**
+  shows the new count and resumes following. Use **Jump to last read** to return to
+  a saved row if it is still available. Only the position survives closing the tab.
+  Drafts and selections stay in memory for the current conversation generation.
+  Changing sign-in clears protected positions.
+- **Inspect an exchange.** In **Details**, select a participant to narrow the
+  message list. **Show all participants** restores the full conversation.
+  Use the reply link to jump to its original message when it is in the loaded view.
+  The session transcript keeps its own source and is not attributed to message recipients.
+- **Review requests.** The inbox separates actionable requests from unverified
+  or view-only reports. Selecting a request shows its details and recent outcomes.
+  A partial read cannot establish that the fleet has no requests. Approval and typed
+  choice controls retain the existing review, confirmation and receipt checks.
 - **Resolve participant names before masking.** Message rows and conversation lists resolve each
   participant address in order: live endpoint label, retained descriptor label (kept across endpoint
   removal while the node remains visible), service name for service addresses (such as
@@ -351,7 +357,7 @@ In this first version you can:
   history. With an older collector, it searches up to two earlier fleet pages if the first page
   has no messages for the selection. After reconnect, Next refreshes the selected messages once
   the read scope is confirmed. The transcript keeps its own paging position. When you are away
-  from the bottom, **New messages** takes you back to the tail. At the tab's 2,000-row xmsg
+  from the bottom, **Jump to live** takes you back to the tail. At the tab's 2,000-row xmsg
   limit, loading earlier entries keeps the reading window contiguous and drops rows from its
   newest end. **Jump to latest** keeps your place until the newest xmsg page arrives.
   Planned: **All** shows an xmsg send and reply projection as one entry when a
