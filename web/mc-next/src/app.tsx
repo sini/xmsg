@@ -994,6 +994,9 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
     if (place.draft.trim() === state.text) place.draft = "";
   });
   const blocked = client.sendBlocked(conv);
+  const origin = client.store.nodes.get(conv.node);
+  const unconfirmed = blocked === null && origin &&
+    (conv.entry.activity_stale || nodeIsStale(client.store, origin));
   const busy = sendBusy(state?.stage);
   const draft = box()?.value.trim();
   const sameUnknownDraft = (state?.stage === "unknown" && draft === state.text) || client.sendDraftUnsettled(conv, draft);
@@ -1008,6 +1011,7 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
       ) : null}
       {!state && sameUnknownDraft ? <p role="status">The outcome of the previous send for this draft is unknown.</p> : null}
       {blocked !== null && !busy ? <p class="mc-muted mc-note" data-send-blocked={blocked}>{CANNOT_SEND[blocked]}</p> : null}
+      {unconfirmed ? <p class="mc-muted mc-note" data-send-unconfirmed>Delivery unconfirmed. Contact with this session is stale.</p> : null}
       <p id="mc-draft-help" class="mc-sr">Enter sends · Shift+Enter adds a new line · Draft stays in this tab.</p>
     </div>
   );

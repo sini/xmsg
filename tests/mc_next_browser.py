@@ -330,7 +330,10 @@ class Fixture:
             return base
         if self.harness_tail:
             base.append("harness_transcript_tail")
-        return (base + (["transcript", "harness_transcript", "message_body"] if self.bodies else []) + ["executor", "commands"]
+        text_caps = ["transcript", "harness_transcript", "message_body"] if self.bodies else []
+        if self.bodies and self.read_scope is not None and not self.read_scope["reply"]:
+            text_caps.remove("transcript")
+        return (base + text_caps + ["executor", "commands"]
                 + (["harness_live_lane"] if self.harness_live else [])
                 + (["harness_live_history"] if self.harness_live_history else [])
                 + (["harness_live_timestamps"] if self.harness_live_timestamps else [])
@@ -3493,6 +3496,101 @@ def cell_send_receipt(run):
         assert not page.errors, page.errors
     finally:
         context.close()
+
+
+
+def cell_scoped_send_reply(run):
+    """An exact reply follows the receipted send, including on overlap and readmission."""
+    fx = run.fx
+    fx.principal = "scoped-owner"
+    fx.visible_nodes = {WS1}
+    scope = [{"kind": "node", "node": WS1}]
+    fx.read_scope = {kind: scope for kind in ("observe", "body", "reply")}
+    fx.send_mode = "admit"
+    fx.batch = True
+    fx.history_before = "send-reply-overlap"
+    context, page = run.page(conv_hash(WS1, LEAD))
+    mid = SENT_MID
+    text = "Status of the scoped task?"
+    answer = "The scoped task is complete."
+    resumed = "m-send-reply-resumed"
+    try:
+        send = page.locator("[data-send]")
+        expect(send).to_be_enabled()
+        expect(page.locator("[data-send-unconfirmed]")).to_have_count(0)
+        fx.push({"kind": "node_status", "node": WS1, "status": "stale", "delivery": "live",
+                 "history_hidden": False, "last_source_at": NOW_MS})
+        expect(page.locator("[data-send-unconfirmed]")).to_contain_text("Delivery unconfirmed")
+        expect(send).to_be_enabled()
+        type_draft(page, text)
+        send.click()
+        expect(send_state(page)).to_have_attribute("data-message-id", SENT_MID)
+        mid = send_state(page).get_attribute("data-message-id")
+        expect(send_state(page)).to_have_attribute("data-send-state", "sent")
+
+        sent = {"kind": "exchange", "node": WS1,
+                "event": event(960, NOW + 1, "message_recorded", SENDER, LEAD, mid, "retained_at_capture")}
+        reply = {"kind": "exchange", "node": WS1,
+                 "event": event(961, NOW + 2, "reply_recorded", LEAD, SENDER, mid,
+                                "retained_at_capture", reply_id=7, thread_id=mid)}
+        BODIES[mid] = text
+        fx.exact_reply_texts[mid, 7] = answer
+        fx.push(sent)
+        fx.push(reply)
+
+        stream = page.locator("[data-stream]")
+        outbound = stream.locator(f"[data-item='msg:{mid}:']")
+        inbound = stream.locator(f"[data-item='msg:{mid}:7']")
+        expect(outbound).to_contain_text(text)
+        expect(inbound).to_contain_text(answer)
+        expect(inbound).to_contain_text("design-lead")
+        inbound.get_by_role("button", name="Jump to original message").click()
+        expect(outbound).to_be_focused()
+
+        marker = {"kind": "exchange", "node": WS1,
+                  "event": event(962, NOW - 7200, "message_recorded", LEAD, SENDER, "m-overlap-marker", "not_recorded")}
+        fx.earlier_history = [sent, reply, marker]
+        open_session_details(page)
+        page.locator("[data-coverage] summary").click()
+        page.get_by_role("button", name="Load older history").click()
+        expect(stream.locator("[data-item='msg:m-overlap-marker:']")).to_be_attached()
+        expect(outbound).to_have_count(1)
+        expect(inbound).to_have_count(1)
+
+        fx.extra_history = [sent, reply]
+        with page.expect_event("websocket", timeout=8000):
+            ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        expect(send).to_be_enabled()
+        fx.push(sent, replayed=True)
+        fx.push(reply, replayed=True)
+        fx.append_message(resumed, "Synthetic reconnect marker")
+        expect(stream.locator(f"[data-item='msg:{resumed}:']")).to_be_attached()
+        expect(outbound).to_contain_text(text)
+        expect(inbound).to_contain_text(answer)
+        expect(outbound).to_have_count(1)
+        expect(inbound).to_have_count(1)
+
+        reply_read = {"node": WS1, "message_id": mid, "seq": 7}
+        assert any(reply_read in frame["items"] for frame in frames_of(fx, "text_batch"))
+        fx.read_scope = {**fx.read_scope, "reply": []}
+        withheld = len(fx.frames)
+        with page.expect_event("websocket", timeout=8000):
+            ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        expect(send).to_be_enabled()
+        expect(outbound).to_contain_text(text)
+        click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
+        expect(stream.locator("[data-fold-reason]").filter(has_text="no transcript grant for replies")).to_have_count(1)
+        expect(stream.get_by_text(answer, exact=True)).to_have_count(0)
+        expect(outbound).to_have_count(1)
+        assert not any(reply_read in frame["items"] for frame in fx.frames[withheld:] if frame["type"] == "text_batch")
+        prepares, commits = frames_of(fx, "prepare"), frames_of(fx, "commit")
+        assert len(prepares) == len(commits) == 1
+        assert prepares[0]["target"] == {"node": WS1, "endpoint": LEAD, "state_epoch": "e1", "incarnation": 1}
+        assert commits[0]["request_id"] == prepares[0]["request_id"]
+    finally:
+        context.close()
+        BODIES.pop(mid, None)
+        BODIES.pop(resumed, None)
 
 
 def cell_send_refused(run):
@@ -7011,6 +7109,7 @@ CELLS = {
     "flag-revoke": cell_flag_revoke,
     "send-golden": cell_send_golden,
     "send-receipt": cell_send_receipt,
+    "scoped-send-reply": cell_scoped_send_reply,
     "message-links": cell_message_links,
     "send-refused": cell_send_refused,
     "send-refused-keeps-draft": cell_send_refused_keeps_draft,
@@ -7047,7 +7146,7 @@ CELLS = {
 }
 WEBKIT_CELLS = ("claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
-                "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape",
+                "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",
                 "live-transient-refusal-recovers", "live-stalled-watchdog-and-session-switch", "live-forbidden-terminal-no-retry")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
@@ -7380,6 +7479,9 @@ MUTANTS = [
      '      } else if (msg.outcome === "refused") {\n        this.decideByRequest.delete(msg.request_id);',
      '      } else if (msg.outcome === "refused_never") {\n        this.decideByRequest.delete(msg.request_id);'),
     # slice 3: send from the conversation
+    ("reply-loses-receipted-parent", "scoped-send-reply", "app.tsx",
+     'const parent = row.parent ?? (row.reply_id !== undefined ? row.message_id : undefined);',
+     'const parent: string | undefined = undefined;'),
     ("send-prepared-as-sent", "send-receipt", "client.ts",
      '        this.setSend({ ...state, stage: "committing" });\n'
      '        this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
