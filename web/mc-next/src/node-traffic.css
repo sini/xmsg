@@ -1,0 +1,14 @@
+.mc-route-scroll{overflow:auto;padding:1rem}
+.mc-route-scroll h2,.mc-route-scroll h3{margin:0 0 .7rem}
+.mc-node-session{display:grid;grid-template-columns:1fr 1fr auto;align-items:center;gap:.7rem;padding:.55rem;border-bottom:1px solid var(--line)}
+.mc-node-session small{display:block;color:var(--muted)}
+.mc-map{margin:.75rem 0;color:var(--muted)}
+.mc-map svg{display:block;width:100%;background:var(--bg);border:1px solid var(--line);border-radius:.55rem}
+.mc-map text{fill:var(--ink);font-size:13px}
+.mc-map rect{fill:var(--panel);stroke:var(--line)}
+.mc-map .mc-map-edge{fill:none;stroke:var(--muted);stroke-width:2;cursor:pointer;pointer-events:stroke}
+.mc-map .mc-map-selected{stroke:var(--accent);stroke-width:4}
+.mc-route-table{width:100%;border-collapse:collapse;text-align:start}
+.mc-route-table td,.mc-route-table th{padding:.38rem;border-bottom:1px solid var(--line)}
+.mc-route-table [aria-current=true]{background:var(--soft)}
+.mc-route-scroll li>a,.mc-node-session a{display:inline-block;padding-block:.18rem}
