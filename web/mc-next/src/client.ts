@@ -18,7 +18,7 @@ import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roste
 import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt, ReadContinuity } from "../../mc-roster/src/protocol.ts";
 import { TextReadRetry } from "../../mc-roster/src/text-read.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey, readScopeAllows } from "../../mc-roster/src/projection.ts";
-import { choiceAnswers, choiceSubmitReady, executorAllowsCommand, interruptReason, reviewMatches, nativeSubmission } from "../../mc-roster/src/commands.ts";
+import { choiceAnswers, choiceSubmitReady, executorAllowsCommand, interruptReason, newCommandRequestId, reviewMatches, nativeSubmission } from "../../mc-roster/src/commands.ts";
 import type { ChoiceUi, ExecutorCommand } from "../../mc-roster/src/commands.ts";
 import type { PreparedCommand } from "../../mc-roster/src/protocol.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
@@ -1142,8 +1142,7 @@ export class Client {
     if (this.sessionActionBusy(conv, verb)) return;
     const target = this.sessionTarget(conv, verb);
     if (typeof target === "string") return;
-    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
-      byte.toString(16).padStart(2, "0")).join("");
+    const requestId = newCommandRequestId();
     const id = this.nextId++;
     this.sessionActions.set(conv.key, { stage: "preparing", correlation: id, target, requestId });
     this.send({ v: 1, type: "prepare", id, request_id: requestId,
@@ -1242,7 +1241,7 @@ export class Client {
   prepareChoice(key: string): void {
     const ui = this.choices.get(key);
     if (ui?.stage !== "form" || !this.choiceCurrent(ui) || !choiceSubmitReady(ui.form, ui.picks)) return;
-    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const requestId = newCommandRequestId();
     const id = this.nextId++;
     const frame = {
       v: 1, type: "prepare", id, request_id: requestId, verb: "choose",
@@ -1484,7 +1483,7 @@ export class Client {
     const key = decisionKey(target.node, target.session, target.generation, target.approvalRef);
     // Unsettled (unknown or held) is never retried as a new request: it is reconciled or answered in the session.
     if (decisionBusy(this.store.executorDecisions.get(key)?.state)) return;
-    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const requestId = newCommandRequestId();
     const id = this.nextId++;
     this.decideById.set(id, { key, requestId, choice, target });
     this.decideByRequest.set(requestId, { key, choice });
@@ -1529,7 +1528,7 @@ export class Client {
         (previous?.stage === "unknown" && previous.text === text) || this.sendDraftUnsettled(conv, text)) return;
     const activity = this.store.nodes.get(conv.node)?.endpoints.find((e) => e.descriptor.id === conv.id)?.activity;
     if (!activity) return;
-    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+    const requestId = newCommandRequestId();
     const id = this.nextId++;
     const frame = {
       v: 1, type: "prepare", id, request_id: requestId,

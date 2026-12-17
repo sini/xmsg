@@ -418,10 +418,10 @@ class Fixture:
         role = ' data-viewer="true"' if self.viewer else ""
         account = (
             '<template id="mc-account"><details class="mc-account"><summary class="mc-btn">Account</summary>'
-            '<nav aria-label="Account"><a href="/device">Connect a device</a><a href="/invites">Reviewer invites</a>'
+            '<template><nav aria-label="Account"><a href="/device">Connect a device</a><a href="/invites">Reviewer invites</a>'
             '<a class="mc-account-classic" href="/">Current view</a>'
             '<form method="post" action="/logout"><input type="hidden" name="csrf" value="fixture-csrf">'
-            '<button class="mc-btn" type="submit">Sign out</button></form></nav></details></template>'
+            '<button class="mc-btn" type="submit">Sign out</button></form></nav></template></details></template>'
         ) if self.account_fixture else ""
         return (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -6449,7 +6449,32 @@ def cell_next_account(run):
         context.close()
 
 
+
+def cell_lazy_workspace_cold_link(run):
+    run.fx.exec[BOX]["sessions"] = [
+        exec_row("build-session", 7, BUILD, binding=bound(BUILD)),
+    ]
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    held = []
+    page.route("**/mc-next-graph.*.js", lambda request_route: held.append(request_route))
+    try:
+        page.goto(f"{run.origin}/next/#live/{BOX}/build-session/7", wait_until="domcontentloaded")
+        expect(page.get_by_text("Loading workspace…", exact=True)).to_be_visible()
+        assert frames_of(run.fx, "hello"), "cold link delayed connection until after the lazy chunk"
+        assert len(held) == 1
+        held.pop().continue_()
+        expect(page.locator("[data-next-workspace]")).to_contain_text("Generation 7")
+        expect(page.get_by_role("link", name="Open conversation and transcript")).to_be_visible()
+        assert page.url.endswith(f"#live/{BOX}/build-session/7")
+    finally:
+        for request_route in held:
+            request_route.abort()
+        context.close()
+
+
 CELLS = {
+    "lazy-workspace-cold-link": cell_lazy_workspace_cold_link,
     "next-account": cell_next_account,
     "next-workspace": cell_next_workspace,
     "next-restart": cell_next_restart,
@@ -6610,7 +6635,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("next-account", "next-workspace", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)

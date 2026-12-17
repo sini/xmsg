@@ -3,6 +3,10 @@ import type {
   ChoiceForm, CommandReceipt, ExecutorSessionRow, ExecutorVerb, InterruptState, PreparedCommand,
 } from "./protocol.ts";
 
+export function newCommandRequestId(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export type ExecutorCommand =
   | {
       verb: "dispatch";

@@ -4,7 +4,7 @@ import { reconnectDelay, watchControlSocket } from "./socket-retry.ts";
 import { harnessRowTop, prependHarnessPage, retryableHarnessPageError, transcriptPageTarget } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
-import { approvalDecisionKey, choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
+import { newCommandRequestId, approvalDecisionKey, choiceAnswers, choiceKey, choiceSubmitReady, executorCommandEnabled, reviewMatches } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import type { LegacyTextTarget } from "./projection.ts";
 import { TextReadRetry } from "./text-read.ts";
@@ -914,12 +914,6 @@ class MissionControlClient {
     if (render) this.renderNow();
   }
 
-  private randomRequestId(): string {
-    const bytes = new Uint8Array(16);
-    crypto.getRandomValues(bytes);
-    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  }
-
   private decideExecutorApproval(
     nodeName: string,
     sessionId: string,
@@ -956,7 +950,7 @@ class MissionControlClient {
     ) {
       return;
     }
-    const requestId = this.randomRequestId();
+    const requestId = newCommandRequestId();
     const id = this.nextId++;
     const target = { node: nodeName, sessionId, generation, approvalRef, toolLabel, expiresAt,
       action: approval.action, binding: session.binding };
@@ -1167,7 +1161,7 @@ class MissionControlClient {
     const prior = this.sendTargetCurrent(key) ? this.sends.get(key) : undefined;
     if (!activity || prior?.stage === "sending" ||
         (prior?.stage === "unknown" && prior.text === text)) return;
-    const requestId = this.randomRequestId();
+    const requestId = newCommandRequestId();
     const id = this.nextId++;
     const frame = {
       v: 1, type: "prepare", id, request_id: requestId,
@@ -1315,7 +1309,7 @@ class MissionControlClient {
   private submitChoice(key: string): void {
     const ui = this.choices.get(key);
     if (ui?.stage !== "form" || !choiceSubmitReady(ui.form, ui.picks) || !this.store.wsOpen) return;
-    const requestId = this.randomRequestId();
+    const requestId = newCommandRequestId();
     const correlation = this.nextId++;
     const frame = {
       v: 1, type: "prepare", id: correlation, request_id: requestId,
@@ -1401,9 +1395,7 @@ class MissionControlClient {
 
   private prepareCommand(request: ExecutorCommand): void {
     if (this.viewer || this.command || !executorCommandEnabled(this.store, request.target.node, request.verb)) return;
-    const requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
-      n.toString(16).padStart(2, "0"),
-    ).join("");
+    const requestId = newCommandRequestId();
     const correlation = this.nextId++;
     const frame = {
       v: 1, type: "prepare", id: correlation, request_id: requestId,

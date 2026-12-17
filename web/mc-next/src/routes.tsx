@@ -1,9 +1,19 @@
 import { clearNextReturn, nextReturn } from "../../mc-roster/src/account.ts";
 import type { Client, ChoiceTarget } from "./client.ts";
-import type { Conversation, PendingRequest } from "./model.ts";
+import { choiceRequestKey, decisionKey, exactConversationHash, requestCoverage, requestsHref, sanitize,
+  type Conversation, type PendingRequest } from "./model.ts";
+import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady } from "../../mc-roster/src/commands.ts";
+import { nodeRequestKey } from "./node.tsx";
+import { createReviews } from "./reviews.tsx";
+export { createReviews };
 export { createNode } from "./node.tsx";
 export { createTraffic } from "./traffic.tsx";
 export { createWorkspace } from "./workspace.tsx";
+
+export function openAccount(disclosure: HTMLDetailsElement): void {
+  const menu = disclosure.querySelector("template");
+  if (menu) menu.replaceWith(menu.content.cloneNode(true));
+}
 
 export function restoreNextLocation(client: Client): void {
   const saved = nextReturn();
@@ -18,8 +28,10 @@ export function restoreNextLocation(client: Client): void {
   restore();
 }
 
-export function createInbox({ h, Fragment, useEffect, requestsFor, decisionText, choiceRequestKey, decisionKey, sanitize, choiceDelivery, requestCoverage, requestsHref, RequestCards, requestSig, choiceSubmitReady, choiceReceiptLabel, choiceClosedLabel, Expiry }: typeof import("./app.tsx").inboxDeps) {
-  return function RequestsView({ client, conversations, selectedKey, now }: {
+export function createInbox(deps: typeof import("./app.tsx").inboxDeps) {
+  const { h, Fragment, useEffect, requestsFor, requestSig } = deps;
+  const { decisionText, RequestCards, Expiry } = createReviews(deps);
+  function RequestsInbox({ client, conversations, selectedKey, now }: {
     client: Client; conversations: Conversation[]; selectedKey: string; now: number;
   }) {
     const pending = new Map<string, { label: string; request?: PendingRequest; choice?: ChoiceTarget }>();
@@ -139,5 +151,13 @@ export function createInbox({ h, Fragment, useEffect, requestsFor, decisionText,
           : <p>No recent outcomes.</p>}</aside>
       </section>
     );
+  }
+  return function RequestsView({ witness, ...props }: Parameters<typeof RequestsInbox>[0] & { witness?: string }) {
+    const witnessed = witness && props.conversations.find(c => exactConversationHash(c) === witness);
+    const current = witnessed && props.client.store.executors.get(witnessed.node)?.sessions.some(row =>
+      nodeRequestKey(props.client, witnessed, row, props.now) === props.selectedKey);
+    return witness && !current
+      ? <p role="status">This exact request is no longer pending or available.</p>
+      : <RequestsInbox {...props} />;
   };
 }
