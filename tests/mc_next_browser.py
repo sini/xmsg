@@ -2764,6 +2764,7 @@ def cell_request_choice(run):
         page.goto(f"{run.origin}{href}")
         inbox = page.locator("[data-next-requests]")
         expect(inbox.get_by_text("Select a rollout option.")).to_be_visible()
+        expect(inbox.get_by_role("heading", name="Needs you")).to_have_count(0)
         inbox.get_by_role("radio", name="Decline rollout").check()
         inbox.get_by_role("button", name="Review answer").click()
         expect(inbox.get_by_role("region", name="Review answer")).to_contain_text("Decline rollout")
@@ -3252,7 +3253,12 @@ def cell_send_refused(run):
                                   ("prepare-error:forbidden", "forbidden", "Not sent: this sign-in's grant may not send here"),
                                   ("prepare-refusal-receipt", "target_changed", "Not sent: the session changed since this conversation was shown")):
             run.fx.send_mode = mode
-            page.locator("[data-send]").click()
+            button = page.locator("[data-send]")
+            y = button.bounding_box()["y"]
+            button.focus()
+            assert abs(button.bounding_box()["y"] - y) <= 1, "focus moved the Send target"
+            button.evaluate("el => el.blur()")
+            button.click()
             expect(send_state(page)).to_have_attribute("data-send-code", code, timeout=5000)
             expect(send_state(page)).to_have_attribute("data-send-state", "refused")
             expect(send_state(page)).to_contain_text(words)
@@ -5263,6 +5269,37 @@ def cell_catch_up_header(run):
             run.fx.reset()
 
 
+def cell_backfill_not_live(run):
+    mid = "older-unseen"
+    run.fx.history_before = "before-same-generation"
+    run.fx.earlier_history = [{"kind": "exchange", "node": WS1, "event":
+        event(710, NOW - 7200, "message_recorded", LEAD, BUILD, mid, "not_recorded")}]
+    BODIES[mid] = "Earlier, previously unseen"
+    context, page = open_lead(run)
+    try:
+        open_session_details(page)
+        page.locator("[data-coverage] summary").click()
+        stream = page.locator("[data-stream]")
+        anchor = stream.locator('[data-item="msg:m-7:"]')
+        anchor.evaluate("el => el.scrollIntoView({block:'center'})")
+        jump = page.get_by_role("button", name=re.compile("^Jump to live"))
+        expect(jump).to_have_text("Jump to live")
+        wait_quiet(page)
+        y = anchor.bounding_box()["y"]
+        page.get_by_role("button", name="Load older history").click()
+        expect(stream.locator('[data-item="msg:older-unseen:"]')).to_be_attached()
+        wait_quiet(page)
+        assert abs(anchor.bounding_box()["y"] - y) <= 2
+        expect(jump).to_have_text("Jump to live")
+        run.fx.append_message("after-backfill", "One new live message")
+        expect(jump).to_have_text("Jump to live · 1 new")
+        assert abs(anchor.bounding_box()["y"] - y) <= 2
+    finally:
+        context.close()
+        BODIES.pop(mid, None)
+        BODIES.pop("after-backfill", None)
+
+
 def cell_catch_up_anchor(run):
     owner, reply = catch_up_fixture(run.fx, 30, history_rows=28)
     context = run.browser.new_context(viewport={"width":390,"height":844}, has_touch=True)
@@ -5696,6 +5733,7 @@ CELLS = {
     "catch-up-request-backscrolled": cell_catch_up_request_backscrolled,
     "catch-up-header": cell_catch_up_header,
     "catch-up-anchor": cell_catch_up_anchor,
+    "backfill-not-live": cell_backfill_not_live,
 
     "executor-subscription-retry": cell_executor_subscription_retry,
     "interrupt-confirm": cell_interrupt_confirm,
