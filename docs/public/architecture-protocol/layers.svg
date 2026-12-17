@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 325" role="img" aria-labelledby="title description">
+  <title id="title">Proposed xmsg architecture layers</title>
+  <desc id="description">Operator tools and optional Teams call public Sessions and Messaging interfaces. Providers are behind Sessions; nodes and peers are behind Messaging.</desc>
+  <rect width="720" height="325" rx="16" fill="#102238"/>
+  <g fill="#1c3652" stroke="#6b8ba7">
+    <rect x="30" y="38" width="315" height="48" rx="8"/><rect x="375" y="38" width="315" height="48" rx="8"/>
+    <rect x="30" y="129" width="315" height="48" rx="8"/><rect x="375" y="129" width="315" height="48" rx="8"/>
+    <rect x="30" y="236" width="315" height="48" rx="8"/><rect x="375" y="236" width="315" height="48" rx="8"/>
+  </g>
+  <path d="M265 38V20H455V34" fill="none" stroke="#83caff" stroke-width="2" stroke-dasharray="4 3"/>
+  <path d="m450 30 5 8 5-8z" fill="#83caff"/>
+  <text x="360" y="15" fill="#edf6ff" font-family="sans-serif" font-size="12" text-anchor="middle">Optional Teams API</text>
+  <g fill="#edf6ff" font-family="sans-serif" font-size="17" text-anchor="middle">
+    <text x="187" y="68">Operator tools and clients</text><text x="532" y="68">Optional Teams</text>
+    <text x="187" y="159">Sessions interface</text><text x="532" y="159">Messaging and History interfaces</text>
+    <text x="187" y="266">Runtime providers</text><text x="532" y="266">Nodes, mailboxes and peers</text>
+  </g>
+  <path d="M187 86V125m345-39v39M187 177v55m345-55v55M325 86l90 38M395 86l-90 38" fill="none" stroke="#83caff" stroke-width="2"/>
+  <g fill="#83caff">
+    <path d="m182 120 5 9 5-9zm345 0 5 9 5-9zm-345 107 5 9 5-9zm345 0 5 9 5-9z"/>
+    <path d="m406 124 12 5-4-11zm-100-6-4 11 12-5z"/>
+  </g>
+</svg>
