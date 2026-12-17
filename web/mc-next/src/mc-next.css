@@ -1,3 +1,4 @@
+@import "./node-traffic.css";
 :root {
   color-scheme: light dark;
   --bg: #f6f7f9; --panel: #ffffff; --ink: #1b1f24; --muted: #5d6673; --line: #dde1e6;
