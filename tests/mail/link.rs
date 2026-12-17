@@ -15,18 +15,18 @@ fn entry(name: &str, creds: &Credentials, addr: SocketAddr, allow: &[&str]) -> P
     }
 }
 
-struct Fleet {
-    source: TestNode,
-    dest: TestNode,
-    hub: TestNode,
-    leaf_id: Credentials,
-    hub_id: Credentials,
-    dest_addr: SocketAddr,
-    keys: Keys,
-    receiver: Keys,
+pub(super) struct Fleet {
+    pub(super) source: TestNode,
+    pub(super) dest: TestNode,
+    pub(super) hub: TestNode,
+    pub(super) leaf_id: Credentials,
+    pub(super) hub_id: Credentials,
+    pub(super) dest_addr: SocketAddr,
+    pub(super) keys: Keys,
+    pub(super) receiver: Keys,
 }
 
-async fn fleet() -> Fleet {
+pub(super) async fn fleet() -> Fleet {
     let leaf_id = generate_self_signed_ed25519("source").unwrap();
     let hub_id = generate_self_signed_ed25519("hub").unwrap();
     let dest_id = generate_self_signed_ed25519("dest").unwrap();

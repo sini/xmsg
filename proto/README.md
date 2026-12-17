@@ -181,6 +181,21 @@ uses controlled stdin commands. Its notifications run after each store update.
 History uses the collector's bounded retained view for catch-up. For the production collector path see the separate integration above.
 The Rust service is a test binary and adds no listener to the daemon.
 
+## Required Linux contract tests
+
+The existing Linux `checks.tests` also runs the [independent two-node proof](peer-test/README.md).
+Its separate `contract-tests.log` checks the exact additions to the default Cargo
+test inventory for the library, enrollment, direct mail and collector targets.
+The pin in `ci/contract-tests.json` lists each test once. The `mc-contracts`
+section contains only additions beyond the union of `read-grpc` and `mail-grpc`.
+Update the pin with any change to those tests. The combined run selects the exact
+names, including the two Python-backed tests normally marked ignored. The default
+ordinary census remains independent.
+
+The rollback tests use the candidate fixture's compatible HTTP v2 endpoint.
+They exercise process replacement and persistent custody. A real rollback
+still needs evidence from the intended old binary and fleet configuration.
+
 ## Direct Messaging.Submit
 
 [Messaging v1](xmsg/messaging/v1/messaging.proto) is a staged library adapter.
