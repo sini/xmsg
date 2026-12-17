@@ -1125,10 +1125,7 @@ fn executor_receipt_needs_refresh(executor_json: Option<&str>) -> bool {
 }
 
 fn executor_value_can_settle(value: &Value) -> bool {
-    matches!(
-        value["receipt"]["submission"].as_str(),
-        Some("not_attempted" | "unknown")
-    )
+    value["receipt"]["submission"].as_str() == Some("unknown")
 }
 
 fn executor_target_and_dispatch(
@@ -3349,16 +3346,18 @@ impl Issuer {
                 key,
             };
             let (base, cap, max_age) = issuer.executor_refresh_timing();
-            let elapsed_ms = issuer
-                .commands
-                .now()
-                .saturating_sub(row.requested_at)
-                .max(0) as u64;
+            let elapsed_ms = issuer.commands.now().saturating_sub(row.at).max(0) as u64;
             let remaining = max_age.saturating_sub(std::time::Duration::from_millis(elapsed_ms));
             let deadline = tokio::time::Instant::now() + remaining;
             let mut attempt: usize = 0;
             loop {
                 attempt = attempt.saturating_add(1);
+                let now = tokio::time::Instant::now();
+                if now < deadline {
+                    let delay = crate::backoff::jittered_backoff(base, cap, attempt)
+                        .min(deadline.saturating_duration_since(now));
+                    tokio::time::sleep(delay).await;
+                }
                 match issuer
                     .lookup_executor_once(&row, &request_id, &request)
                     .await
@@ -3382,8 +3381,7 @@ impl Issuer {
                     | ExecutorOutcome::EffectUnknown => {}
                     ExecutorOutcome::Refused { .. } => {}
                 }
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
+                if tokio::time::Instant::now() >= deadline {
                     if let Some(mut body) = row
                         .executor_json
                         .as_deref()
@@ -3396,9 +3394,6 @@ impl Issuer {
                     }
                     return;
                 }
-                let delay = crate::backoff::jittered_backoff(base, cap, attempt)
-                    .min(deadline.saturating_duration_since(now));
-                tokio::time::sleep(delay).await;
             }
         });
     }
@@ -3417,7 +3412,7 @@ impl Issuer {
             }
         }
         (
-            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(5),
             std::time::Duration::from_secs(10),
             std::time::Duration::from_secs(120),
         )
