@@ -107,7 +107,7 @@ impl ReadFailure {
         }
     }
 }
-/// Scoped by the authenticated actor at the owning session manager.
+/// Scoped by the authenticated actor at the operation authority.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OperationKey {
     #[prost(string, tag = "1")]
@@ -117,7 +117,7 @@ pub struct OperationKey {
 pub struct Command {
     #[prost(message, optional, tag = "1")]
     pub key: ::core::option::Option<OperationKey>,
-    #[prost(oneof = "command::Action", tags = "2, 3, 4")]
+    #[prost(oneof = "command::Action", tags = "2, 3, 4, 5")]
     pub action: ::core::option::Option<command::Action>,
 }
 /// Nested message and enum types in `Command`.
@@ -130,6 +130,8 @@ pub mod command {
         Interrupt(super::ExecutionRef),
         #[prost(message, tag = "4")]
         DecidePermission(super::DecidePermission),
+        #[prost(message, tag = "5")]
+        DeclineHeldIntent(super::DeclineHeldIntent),
     }
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -204,6 +206,20 @@ pub mod command_result {
         #[prost(enumeration = "super::CommandFailure", tag = "3")]
         Failure(i32),
     }
+}
+/// The original Send authority resolves the exact held target and checks current
+/// ownership or decline_held scope on Prepare, Commit and Lookup. No runtime call.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeclineHeldIntent {
+    /// Configured canonical authority, never a route.
+    #[prost(string, tag = "1")]
+    pub authority_id: ::prost::alloc::string::String,
+    /// Authority-issued receipt identity, 1..64 bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub hold_id: ::prost::alloc::vec::Vec<u8>,
+    /// Opaque 32-byte revision issued with the hold.
+    #[prost(bytes = "vec", tag = "3")]
+    pub hold_revision: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -411,6 +427,205 @@ impl ReviewWithholding {
             "REVIEW_WITHHOLDING_UNSPECIFIED" => Some(Self::Unspecified),
             "REVIEW_WITHHOLDING_REDACTED" => Some(Self::Redacted),
             "REVIEW_WITHHOLDING_UNAVAILABLE" => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DecisionEndpoint {
+    #[prost(string, tag = "1")]
+    pub node: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub endpoint: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub state_epoch: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "4")]
+    pub incarnation: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DecisionTarget {
+    #[prost(oneof = "decision_target::Selector", tags = "1, 2")]
+    pub selector: ::core::option::Option<decision_target::Selector>,
+}
+/// Nested message and enum types in `DecisionTarget`.
+pub mod decision_target {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Selector {
+        #[prost(message, tag = "1")]
+        Execution(super::ExecutionRef),
+        #[prost(message, tag = "2")]
+        Endpoint(super::DecisionEndpoint),
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DecisionPageRequest {
+    #[prost(string, tag = "1")]
+    pub source_id: ::prost::alloc::string::String,
+    /// Omit for all currently visible targets.
+    #[prost(message, optional, tag = "2")]
+    pub filter: ::core::option::Option<DecisionTarget>,
+    /// 1..50. The encoded reply must also fit in 64 KiB.
+    #[prost(uint32, tag = "3")]
+    pub page_size: u32,
+    /// Empty for the first page, otherwise opaque and at most 4 KiB.
+    #[prost(bytes = "vec", tag = "4")]
+    pub cursor: ::prost::alloc::vec::Vec<u8>,
+    /// Inclusive.
+    #[prost(int64, optional, tag = "5")]
+    pub from_unix_ms: ::core::option::Option<i64>,
+    /// Exclusive. The frozen window spans at most 30 days.
+    #[prost(int64, optional, tag = "6")]
+    pub until_unix_ms: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DecisionFact {
+    /// Stable within the source.
+    #[prost(bytes = "vec", tag = "1")]
+    pub event_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "2")]
+    pub target: ::core::option::Option<DecisionTarget>,
+    #[prost(enumeration = "DecisionKind", tag = "3")]
+    pub kind: i32,
+    #[prost(enumeration = "DecisionOutcome", tag = "4")]
+    pub outcome: i32,
+    #[prost(int64, tag = "5")]
+    pub settled_unix_ms: i64,
+    /// Only when authorized. Never an identity proof.
+    #[prost(string, optional, tag = "6")]
+    pub display_actor: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DecisionPage {
+    /// Match the requested source. Denial discloses no metadata.
+    #[prost(string, tag = "1")]
+    pub source_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "DecisionPageStatus", tag = "2")]
+    pub status: i32,
+    #[prost(message, repeated, tag = "3")]
+    pub facts: ::prost::alloc::vec::Vec<DecisionFact>,
+    /// Required for MORE, optional for an acknowledged GAP only.
+    #[prost(bytes = "vec", tag = "4")]
+    pub next_cursor: ::prost::alloc::vec::Vec<u8>,
+    #[prost(int64, optional, tag = "5")]
+    pub retained_from_unix_ms: ::core::option::Option<i64>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DecisionKind {
+    Unspecified = 0,
+    Permission = 1,
+    Choice = 2,
+    HeldSend = 3,
+}
+impl DecisionKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "DECISION_KIND_UNSPECIFIED",
+            Self::Permission => "DECISION_KIND_PERMISSION",
+            Self::Choice => "DECISION_KIND_CHOICE",
+            Self::HeldSend => "DECISION_KIND_HELD_SEND",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DECISION_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "DECISION_KIND_PERMISSION" => Some(Self::Permission),
+            "DECISION_KIND_CHOICE" => Some(Self::Choice),
+            "DECISION_KIND_HELD_SEND" => Some(Self::HeldSend),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DecisionOutcome {
+    Unspecified = 0,
+    AllowedOnce = 1,
+    Denied = 2,
+    Selected = 3,
+    Declined = 4,
+    Expired = 5,
+    Released = 6,
+}
+impl DecisionOutcome {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "DECISION_OUTCOME_UNSPECIFIED",
+            Self::AllowedOnce => "DECISION_OUTCOME_ALLOWED_ONCE",
+            Self::Denied => "DECISION_OUTCOME_DENIED",
+            Self::Selected => "DECISION_OUTCOME_SELECTED",
+            Self::Declined => "DECISION_OUTCOME_DECLINED",
+            Self::Expired => "DECISION_OUTCOME_EXPIRED",
+            Self::Released => "DECISION_OUTCOME_RELEASED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DECISION_OUTCOME_UNSPECIFIED" => Some(Self::Unspecified),
+            "DECISION_OUTCOME_ALLOWED_ONCE" => Some(Self::AllowedOnce),
+            "DECISION_OUTCOME_DENIED" => Some(Self::Denied),
+            "DECISION_OUTCOME_SELECTED" => Some(Self::Selected),
+            "DECISION_OUTCOME_DECLINED" => Some(Self::Declined),
+            "DECISION_OUTCOME_EXPIRED" => Some(Self::Expired),
+            "DECISION_OUTCOME_RELEASED" => Some(Self::Released),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DecisionPageStatus {
+    Unspecified = 0,
+    /// Exhausted this source's bounded window only.
+    Complete = 1,
+    More = 2,
+    Gap = 3,
+    ResetRequired = 4,
+    Unavailable = 5,
+    Denied = 6,
+    Unsupported = 7,
+    Invalid = 8,
+}
+impl DecisionPageStatus {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "DECISION_PAGE_STATUS_UNSPECIFIED",
+            Self::Complete => "DECISION_PAGE_STATUS_COMPLETE",
+            Self::More => "DECISION_PAGE_STATUS_MORE",
+            Self::Gap => "DECISION_PAGE_STATUS_GAP",
+            Self::ResetRequired => "DECISION_PAGE_STATUS_RESET_REQUIRED",
+            Self::Unavailable => "DECISION_PAGE_STATUS_UNAVAILABLE",
+            Self::Denied => "DECISION_PAGE_STATUS_DENIED",
+            Self::Unsupported => "DECISION_PAGE_STATUS_UNSUPPORTED",
+            Self::Invalid => "DECISION_PAGE_STATUS_INVALID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DECISION_PAGE_STATUS_UNSPECIFIED" => Some(Self::Unspecified),
+            "DECISION_PAGE_STATUS_COMPLETE" => Some(Self::Complete),
+            "DECISION_PAGE_STATUS_MORE" => Some(Self::More),
+            "DECISION_PAGE_STATUS_GAP" => Some(Self::Gap),
+            "DECISION_PAGE_STATUS_RESET_REQUIRED" => Some(Self::ResetRequired),
+            "DECISION_PAGE_STATUS_UNAVAILABLE" => Some(Self::Unavailable),
+            "DECISION_PAGE_STATUS_DENIED" => Some(Self::Denied),
+            "DECISION_PAGE_STATUS_UNSUPPORTED" => Some(Self::Unsupported),
+            "DECISION_PAGE_STATUS_INVALID" => Some(Self::Invalid),
             _ => None,
         }
     }

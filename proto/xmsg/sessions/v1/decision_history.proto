@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package xmsg.sessions.v1;
+
+import "xmsg/sessions/v1/session.proto";
+
+// Each authority pages its own authorized terminal facts in stable source order.
+service DecisionHistory {
+  rpc Page(DecisionPageRequest) returns (DecisionPage);
+}
+
+message DecisionEndpoint {
+  string node = 1;
+  string endpoint = 2;
+  string state_epoch = 3;
+  uint64 incarnation = 4;
+}
+
+message DecisionTarget {
+  oneof selector {
+    ExecutionRef execution = 1;
+    DecisionEndpoint endpoint = 2;
+  }
+}
+
+message DecisionPageRequest {
+  string source_id = 1;
+  DecisionTarget filter = 2; // Omit for all currently visible targets.
+  uint32 page_size = 3; // 1..50. The encoded reply must also fit in 64 KiB.
+  bytes cursor = 4; // Empty for the first page, otherwise opaque and at most 4 KiB.
+  optional int64 from_unix_ms = 5; // Inclusive.
+  optional int64 until_unix_ms = 6; // Exclusive. The frozen window spans at most 30 days.
+}
+
+enum DecisionKind {
+  DECISION_KIND_UNSPECIFIED = 0;
+  DECISION_KIND_PERMISSION = 1;
+  DECISION_KIND_CHOICE = 2;
+  DECISION_KIND_HELD_SEND = 3;
+}
+
+enum DecisionOutcome {
+  DECISION_OUTCOME_UNSPECIFIED = 0;
+  DECISION_OUTCOME_ALLOWED_ONCE = 1;
+  DECISION_OUTCOME_DENIED = 2;
+  DECISION_OUTCOME_SELECTED = 3;
+  DECISION_OUTCOME_DECLINED = 4;
+  DECISION_OUTCOME_EXPIRED = 5;
+  DECISION_OUTCOME_RELEASED = 6;
+}
+
+message DecisionFact {
+  bytes event_id = 1; // Stable within the source.
+  DecisionTarget target = 2;
+  DecisionKind kind = 3;
+  DecisionOutcome outcome = 4;
+  int64 settled_unix_ms = 5;
+  optional string display_actor = 6; // Only when authorized. Never an identity proof.
+}
+
+enum DecisionPageStatus {
+  DECISION_PAGE_STATUS_UNSPECIFIED = 0;
+  DECISION_PAGE_STATUS_COMPLETE = 1; // Exhausted this source's bounded window only.
+  DECISION_PAGE_STATUS_MORE = 2;
+  DECISION_PAGE_STATUS_GAP = 3;
+  DECISION_PAGE_STATUS_RESET_REQUIRED = 4;
+  DECISION_PAGE_STATUS_UNAVAILABLE = 5;
+  DECISION_PAGE_STATUS_DENIED = 6;
+  DECISION_PAGE_STATUS_UNSUPPORTED = 7;
+  DECISION_PAGE_STATUS_INVALID = 8;
+}
+
+message DecisionPage {
+  string source_id = 1; // Match the requested source. Denial discloses no metadata.
+  DecisionPageStatus status = 2;
+  repeated DecisionFact facts = 3;
+  bytes next_cursor = 4; // Required for MORE, optional for an acknowledged GAP only.
+  optional int64 retained_from_unix_ms = 5;
+}
