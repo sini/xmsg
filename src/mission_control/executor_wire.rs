@@ -1761,23 +1761,29 @@ impl LocalExecutorSubmitter {
         request_id: &str,
         action: ExecutorAction<'_>,
     ) -> ExecutorOutcome {
-        let socket = self.socket.clone();
-        submit_executor_action(request_id, action, |call| async move {
-            let payload = encode(&call);
-            tokio::task::spawn_blocking(move || {
-                payload.and_then(|payload| exchange(&socket, &payload))
-            })
-            .await
-            .unwrap_or(Err(ExchangeError::Ambiguous))
+        submit_executor_action(request_id, action, |call| {
+            let socket = self.socket.clone();
+            async move {
+                let payload = encode(&call);
+                tokio::task::spawn_blocking(move || {
+                    payload.and_then(|payload| exchange(&socket, &payload))
+                })
+                .await
+                .unwrap_or(Err(ExchangeError::Ambiguous))
+            }
         })
         .await
     }
 }
 
+const PRECOMMIT_RETRY_ATTEMPTS: usize = 4;
+const PRECOMMIT_BACKOFF_BASE: Duration = Duration::from_millis(50);
+const PRECOMMIT_BACKOFF_CAP: Duration = Duration::from_millis(400);
+
 pub(super) async fn submit_executor_action<F>(
     request_id: &str,
     action: ExecutorAction<'_>,
-    exchange: impl FnOnce(serde_json::Value) -> F,
+    mut exchange: impl FnMut(serde_json::Value) -> F,
 ) -> ExecutorOutcome
 where
     F: std::future::Future<Output = Result<WireReply<ControlReply>, ExchangeError>>,
@@ -1881,7 +1887,23 @@ where
     let Ok(value) = serde_json::to_value(&call) else {
         return refused("executor_refused", Some("malformed_frame".into()));
     };
-    classify(exchange(value).await, request_id, &target, dispatch)
+    let mut reply = exchange(value.clone()).await;
+    for attempt in 1..PRECOMMIT_RETRY_ATTEMPTS {
+        let Ok(WireReply::Error { code }) = &reply else {
+            break;
+        };
+        if !crate::backoff::is_precommit_contention_code(code) {
+            break;
+        }
+        tokio::time::sleep(crate::backoff::jittered_backoff(
+            PRECOMMIT_BACKOFF_BASE,
+            PRECOMMIT_BACKOFF_CAP,
+            attempt,
+        ))
+        .await;
+        reply = exchange(value.clone()).await;
+    }
+    classify(reply, request_id, &target, dispatch)
 }
 
 #[derive(Deserialize)]
@@ -2025,12 +2047,11 @@ fn executor_refusal(code: String, durable_denial: bool) -> ExecutorOutcome {
         | "unknown_target"
         | "not_supported"
         | "resource_limit"
-        | "deadline_expired"
         | "malformed_frame"
         | "approval_channel_required"
-        | "credential_denied"
-        // Returned before the admission transaction: nothing was written, so it can be retried.
-        | "journal_busy" => refused("executor_refused", Some(code)),
+        | "credential_denied" => refused("executor_refused", Some(code)),
+        // Returned before the admission transaction: nothing was written; typed busy after retries.
+        "deadline_expired" | "journal_busy" => refused("executor_busy", Some(code)),
         _ if durable_denial => refused("executor_refused", Some(bound_str(&code))),
         _ => ExecutorOutcome::EffectUnknown,
     }
@@ -2892,6 +2913,59 @@ mod tests {
         (outcome, observed)
     }
 
+    async fn command_roundtrip_many(
+        request_id: &str,
+        action: ExecutorAction<'_>,
+        replies: &[&str],
+    ) -> (ExecutorOutcome, Vec<serde_json::Value>) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let directory_path = directory.path().canonicalize().unwrap();
+        let socket = directory_path.join("lifecycle.sock");
+        std::fs::set_permissions(&directory_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let replies: Vec<String> = replies.iter().map(|s| (*s).to_owned()).collect();
+        let server_listener = listener.try_clone().unwrap();
+        let server = std::thread::spawn(move || {
+            server_listener.set_nonblocking(true).unwrap();
+            let mut observed = Vec::new();
+            for reply in replies {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut stream = loop {
+                    match server_listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("expected executor connection: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(EXCHANGE_TIMEOUT)).unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+                observed.push(serde_json::from_str(&line).unwrap());
+            }
+            observed
+        });
+        let outcome = LocalExecutorSubmitter::new(socket)
+            .submit(request_id, action)
+            .await;
+        let observed = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        (outcome, observed)
+    }
+
     #[tokio::test]
     async fn lc5_dispatch_preserves_the_executor_admission_layers() {
         let reply =
@@ -3026,28 +3100,46 @@ mod tests {
     }
 
     /// The executor answers `journal_busy` only when it could not take its journal before the
-    /// admission transaction, so nothing was written: a definite refusal, never `effect_unknown`.
+    /// admission transaction, so nothing was written: both carriers retry with bounded backoff,
+    /// then surface `executor_busy` (distinct from a policy refusal).
     #[tokio::test]
-    async fn journal_busy_is_a_definite_refusal_on_both_carriers() {
-        let busy = || refused("executor_refused", Some("journal_busy".into()));
+    async fn journal_busy_retries_then_returns_executor_busy_on_both_carriers() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let busy = || refused("executor_busy", Some("journal_busy".into()));
         let stop = || ExecutorAction::Stop {
             session_id: "session-1",
             generation: 2,
             graceful: false,
         };
-        let local = command_roundtrip(
+        let (local, local_reqs) = command_roundtrip_many(
             "mc-1",
             stop(),
-            "{\"status\":\"error\",\"code\":\"journal_busy\"}\n",
+            &[
+                "{\"status\":\"error\",\"code\":\"journal_busy\"}\n",
+                "{\"status\":\"error\",\"code\":\"journal_busy\"}\n",
+                "{\"status\":\"error\",\"code\":\"journal_busy\"}\n",
+                "{\"status\":\"error\",\"code\":\"journal_busy\"}\n",
+            ],
         )
-        .await
-        .0;
-        let remote = submit_executor_action("mc-1", stop(), |_| async {
-            remote_effect_reply(Ok(
-                br#"{"forwarded":true,"reply":{"status":"error","code":"journal_busy"}}"#.to_vec(),
-            ))
+        .await;
+        assert_eq!(local_reqs.len(), PRECOMMIT_RETRY_ATTEMPTS);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let remote = submit_executor_action("mc-1", stop(), |_| {
+            let attempts = Arc::clone(&attempts);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                remote_effect_reply(Ok(
+                    br#"{"forwarded":true,"reply":{"status":"error","code":"journal_busy"}}"#
+                        .to_vec(),
+                ))
+            }
         })
         .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), PRECOMMIT_RETRY_ATTEMPTS);
         let mut denial: serde_json::Value = serde_json::from_str(include_str!(
             "../../tests/vectors/executor-lifecycle/v1/stop_stale_generation_reply.json"
         ))
@@ -3058,8 +3150,99 @@ mod tests {
         let durable = command_roundtrip("mc-1", stop(), &format!("{denial}\n"))
             .await
             .0;
-        // local bare error, remote bare error, durable denial receipt
         assert_eq!((local, remote, durable), (busy(), busy(), busy()));
+    }
+
+    #[tokio::test]
+    async fn journal_busy_once_then_success_is_admitted_on_both_carriers() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let stop = || ExecutorAction::Stop {
+            session_id: "session-1",
+            generation: 1,
+            graceful: false,
+        };
+        let ok_reply =
+            include_str!("../../tests/vectors/executor-lifecycle/v1/stop_admitted_reply.json");
+        let mut ok_json: serde_json::Value = serde_json::from_str(ok_reply).unwrap();
+        ok_json["result"]["request_id"] = "mc-retry-1".into();
+        ok_json["result"]["receipt"]["request_id"] = "mc-retry-1".into();
+        let ok_line = format!("{ok_json}\n");
+        let (local_outcome, local_reqs) = command_roundtrip_many(
+            "mc-retry-1",
+            stop(),
+            &[
+                "{\"status\":\"error\",\"code\":\"journal_busy\"}\n",
+                &ok_line,
+            ],
+        )
+        .await;
+        assert_eq!(local_reqs.len(), 2);
+        assert!(
+            matches!(local_outcome, ExecutorOutcome::Admitted { .. }),
+            "{local_outcome:?}"
+        );
+        let ok_wire = serde_json::to_vec(&serde_json::json!({
+            "forwarded": true,
+            "reply": ok_json
+        }))
+        .unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let outcome = submit_executor_action("mc-retry-1", stop(), |_| {
+            let attempts = Arc::clone(&attempts);
+            let ok_wire = ok_wire.clone();
+            async move {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    remote_effect_reply(Ok(
+                        br#"{"forwarded":true,"reply":{"status":"error","code":"journal_busy"}}"#
+                            .to_vec(),
+                    ))
+                } else {
+                    remote_effect_reply(Ok(ok_wire))
+                }
+            }
+        })
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(
+            matches!(outcome, ExecutorOutcome::Admitted { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_refusal_is_never_retried_on_both_carriers() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let stop = || ExecutorAction::Stop {
+            session_id: "session-1",
+            generation: 2,
+            graceful: false,
+        };
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let outcome = submit_executor_action("mc-denied-1", stop(), |_| {
+            let attempts = Arc::clone(&attempts);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                remote_effect_reply(Ok(
+                    br#"{"forwarded":true,"reply":{"status":"error","code":"grant_denied"}}"#
+                        .to_vec(),
+                ))
+            }
+        })
+        .await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            outcome,
+            refused("executor_refused", Some("grant_denied".into()))
+        );
     }
 
     #[test]

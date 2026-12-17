@@ -34,6 +34,16 @@ impl Backoff {
     }
 }
 
+pub fn is_precommit_contention_code(code: &str) -> bool {
+    matches!(code, "deadline_expired" | "journal_busy")
+}
+
+pub fn jittered_backoff(base: Duration, cap: Duration, attempt: usize) -> Duration {
+    let shift = attempt.saturating_sub(1).min(10) as u32;
+    let scaled = base.saturating_mul(1u32 << shift).min(cap);
+    Backoff::new(scaled, cap).delay()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

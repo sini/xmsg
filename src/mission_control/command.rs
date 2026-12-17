@@ -3023,20 +3023,26 @@ impl Issuer {
                 issuer.remote_actor(&state, &record_id, &frozen).as_ref() == Some(&guard_actor)
             })
         };
-        super::executor_wire::submit_executor_action(request_id, action, |call| async move {
-            let body = json!({
-                "actor":{"iss":actor.iss,"sub":actor.sub,"class":"owner","grant":"execute"},
-                "requested_at":row.requested_at,
-                "call":call,
-            });
-            let reply = if let Some(phase) = progress {
-                client
-                    .executor_effect_tracked(node, &body, phase, recheck)
-                    .await
-            } else {
-                client.executor_effect(node, &body, recheck).await
-            };
-            super::executor_wire::remote_effect_reply(reply)
+        super::executor_wire::submit_executor_action(request_id, action, |call| {
+            let actor = actor.clone();
+            let client = client.clone();
+            let recheck = recheck.clone();
+            let progress = progress.clone();
+            async move {
+                let body = json!({
+                    "actor":{"iss":actor.iss,"sub":actor.sub,"class":"owner","grant":"execute"},
+                    "requested_at":row.requested_at,
+                    "call":call,
+                });
+                let reply = if let Some(phase) = progress {
+                    client
+                        .executor_effect_tracked(node, &body, phase, recheck)
+                        .await
+                } else {
+                    client.executor_effect(node, &body, recheck).await
+                };
+                super::executor_wire::remote_effect_reply(reply)
+            }
         })
         .await
     }

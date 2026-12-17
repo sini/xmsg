@@ -1325,7 +1325,7 @@ option digests stay in the collector.
 | `stale_generation`, `stale_turn` | `refused`, `target_changed` |
 | `choice_withdrawn` | `refused`, `target_changed`, executor code `choice_withdrawn` |
 | `already_consumed` | `refused`, `target_changed`, executor code `already_consumed` |
-| `deadline_expired` | `refused`, `executor_refused`, executor code `deadline_expired` |
+| `deadline_expired` | `refused`, `executor_busy`, executor code `deadline_expired` (after bounded retries) |
 | `not_supported`, `grant_denied`, `pending_mismatch` | `refused`, `executor_refused`, the code |
 | reply lost after the write | `effect_unknown` |
 
@@ -1378,9 +1378,10 @@ A correlated executor `ok` reply with `allowed` and `durable` means
 `admitted`, with the executor receipt and any dispatch session ID. A durable
 denial with `not_admitted` becomes `refused`, including `target_changed`
 for a stale generation or changed template. A refused connection before
-writing becomes `executor_unreachable`. An executor `journal_busy` error,
-local or forwarded by a remote node, becomes `refused` with
-`executor_refused` and executor code `journal_busy`: the executor returns it
+writing becomes `executor_unreachable`. An executor `journal_busy` or
+`deadline_expired` error, local or forwarded by a remote node, gets bounded
+jittered retries under the same `request_id`; if still busy, it becomes
+`refused` with `executor_busy` and that executor code: the executor returns it
 before it records anything, so sending the command again is safe. A broken
 reply after a possible write or an unclassified server error stays
 `effect_unknown`.

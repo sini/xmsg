@@ -852,6 +852,7 @@ const CANNOT_SEND: Record<string, string> = {
 /** Server refusal codes in plain words (what happened, why, and what the owner can do). */
 const SEND_REFUSALS: Record<string, string> = {
   unavailable: `${UNAVAILABLE} right now; try again shortly`,
+  executor_busy: "executor busy, try again",
   executor_unreachable: `${UNAVAILABLE} right now because its sender could not be reached; wait for the host to reconnect or send from a terminal`,
   unattested: `${UNAVAILABLE} because it has no sender to attest the message; send from a terminal instead`,
   target_changed: "the session changed since this conversation was shown; open the current conversation and send again",
@@ -929,6 +930,7 @@ const REFUSALS: Record<string, string> = {
   already_decided: "it was already decided; wait for the card to clear or check the session",
   stale_approval: "the approval was replaced by a newer one; wait for the updated card or open Requests",
   not_pending: "it is no longer pending; refresh or check the session",
+  executor_busy: "executor busy, try again",
   executor_unreachable: "the executor could not be reached; wait for the host to reconnect or answer in the session",
   forbidden: "this sign-in may not decide it; sign in with an approver grant or answer in the session",
 };
