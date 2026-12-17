@@ -70,7 +70,7 @@ export function createTraffic(h: typeof createElement, useState: typeof stateHoo
       {nodes.some((n) => nodeIsStale(store, n)) ? <p>Some reports are delayed.</p> : null}
       {store.channelRows.some((r) => r.rowKind === "gap" && r.at >= end - windowMs && r.at <= end &&
         visible.has(r.node)) ? <p>Traffic has reported gaps.</p> : null}
-      {channel ? <a href="#/graph">Back to graph</a> : <div>
+      {channel ? <a class="mc-btn" href="#/graph">Back to graph</a> : <div>
         <label>Window <select aria-label="Window" value={minutes} onChange={(e) => setMinutes(Number(e.currentTarget.value))}>
           <option value="5">5 minutes</option><option value="15">15 minutes</option><option value="60">60 minutes</option>
         </select></label>
