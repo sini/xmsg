@@ -373,6 +373,8 @@ function signature(items: Item[], names: string): string {
 }
 
 interface ListProps {
+  exchange: string | null;
+  canBatch: boolean;
   watermark: number;
   arrival: (key: string) => number;
   liveOffset?: number;
@@ -486,6 +488,14 @@ export class MessageList extends Component<ListProps, ReadingState> {
       this.saved = { ...place, draft: "" };
       place.anchor = place.selection = null;
       this.setState({ last: true });
+    }
+    if (this.props.exchange) {
+      const target = this.rowForKey(this.props.exchange);
+      if (target) {
+        target.tabIndex = -1;
+        target.focus({ preventScroll: true });
+        this.restoringAnchor = place.anchor = { row: this.props.exchange, offset: 20 };
+      }
     }
     this.restore();
     this.observePending();
@@ -734,7 +744,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
           {(rawTrace ? items : groupToolRows(items)).map((it, index, turns) => it.kind === "tools"
             ? <ToolBlockRow key={it.key} block={it} />
             : it.kind === "msg"
-            ? <MessageRow key={it.row.key} parents={parents} previous={turns[index - 1]} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
+            ? <MessageRow key={it.row.key} parents={parents} previous={turns[index - 1]} canBatch={this.props.canBatch} scope={it.scope} row={it.row} text={it.text} names={names} serverNow={serverNow} onWant={onWant} />
             : it.kind === "section"
               ? <li key={it.key} class={`mc-section mc-section-${it.scope}`} data-item={it.key} data-section={it.scope}>{it.label}</li>
               : it.kind === "tx"
@@ -766,11 +776,13 @@ function MessageText({ text }: { text: string }) {
     : part.text)}</>;
 }
 
-function MessageRow({ scope, row, text, names, serverNow, onWant, previous, parents }: {
+function MessageRow({ scope, row, text, names, serverNow, onWant, previous, parents, canBatch }: {
+  canBatch: boolean;
   previous?: Item | ToolBlock; parents: Map<string, string>;
   scope: Scope; row: ReadingRow; text: RowText; names: (a: string | undefined) => ResolvedAddressName; serverNow: number;
   onWant: (job: FetchJob) => void;
 }) {
+  const loading = text.kind === "pending" && (!text.job.receipt || canBatch);
   const parent = row.parent ?? (row.reply_id !== undefined ? row.message_id : undefined);
   const at = row.first_at * 1000;
   const from = names(row.from);
@@ -783,10 +795,10 @@ function MessageRow({ scope, row, text, names, serverNow, onWant, previous, pare
     : actor?.name ?? "via Mission Control";
   const hue = actor ? Number.parseInt(actor.key.slice(0, 8), 16) % 360 : undefined;
   return (
-    <li class={`mc-msg${isOutgoing ? " mc-outgoing" : ""}${(row.reply_id !== undefined || row.projectedReply) ? " mc-reply" : ""}${text.kind === "pending" ? " mc-pending" : ""}`}
+    <li class={`mc-msg${isOutgoing ? " mc-outgoing" : ""}${(row.reply_id !== undefined || row.projectedReply) ? " mc-reply" : ""}${loading ? " mc-pending" : ""}`}
       data-outgoing-actor={actor?.key} style={hue === undefined ? undefined : { "--mc-actor-hue": hue }}
-      data-item={row.key} data-lane="xmsg" data-scope={scope} data-pending={text.kind === "pending" ? "" : undefined}
-      aria-busy={text.kind === "pending" ? "true" : undefined}>
+      data-item={row.key} data-lane="xmsg" data-scope={scope} data-pending={loading ? "" : undefined}
+      aria-busy={loading ? "true" : undefined}>
       {previous?.kind === "msg" && previous.scope === scope && previous.row.from === row.from &&
         previous.row.to === row.to && !isOutgoing && !previous.row.outgoing ? null :
         <div class="mc-msg-head">
@@ -795,7 +807,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant, previous, pare
           <span class="mc-sr"> to <span title={to.title}>{to.text}</span> · {scope === "history" ? "address history" : "live"}</span>
           <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
         </div>}
-        {parent ? <button class="mc-jump" type="button" onClick={(e) => {
+        {parent ? <button class="mc-jump" type="button" aria-label="Jump to original message" onClick={(e) => {
           const box = e.currentTarget.closest("[data-stream]")!;
           const target = box.querySelector<HTMLElement>(`[data-item="${CSS.escape("msg:" + parent + ":")}"]`);
           if (!target) {
@@ -805,7 +817,10 @@ function MessageRow({ scope, row, text, names, serverNow, onWant, previous, pare
           target.tabIndex = -1;
           target.focus({ preventScroll: true });
           target.scrollIntoView({ block: "center" });
-        }}>↰ reply · {parents.get(parent) ?? "View original"}</button> : null}
+        }}>{parents.get(parent) ?? "View original"}</button> : null}
+      {text.kind === "pending" ? <small class="mc-muted" data-event-kind={row.stages[0]?.kind}>
+        {row.stages[0]?.kind.replaceAll("_", " ")} · {loading ? "Loading text…" : "Recipient text unavailable"}
+      </small> : null}
       {text.kind === "text"
         ? <p class="mc-text" data-text={row.key}><MessageText text={text.text} />{text.recipientCopy ? <em class="mc-muted"> (recipient copy)</em> : null}{text.truncated ? <em class="mc-muted"> (truncated at the text limit)</em> : null}</p>
         : text.kind === "deferred" || text.kind === "unsupported" ? <>
@@ -1130,14 +1145,16 @@ function RequestCard({ client, req }: { client: Client; req: PendingRequest }) {
         <details class="mc-req-review" open={state ? true : undefined}
           onToggle={(event) => {
             const review = event.currentTarget;
-            if (review.open && review.querySelector("summary") === document.activeElement) {
-              review.scrollIntoView({ block: "nearest" });
+            if (review.open && !state) {
+              review.scrollIntoView({ block: "end" });
             }
           }}>
           <summary class="mc-btn">Review</summary>
+          <p data-review-target>{d.node} · {d.session} · generation {d.generation}</p>
+          <p>Only a summary is available. Approval covers the full tool request.</p>
           <div class="mc-req-actions">
           <button type="button" class="mc-btn mc-btn-go" data-decide="approve" disabled={busy}
-            onClick={() => client.decide(d, "approve")}>Approve</button>
+            onClick={() => client.decide(d, "approve")}>Approve request</button>
           <button type="button" class="mc-btn" data-decide="deny" disabled={busy}
             onClick={() => client.decide(d, "deny")}>Deny</button>
           </div>
@@ -1699,7 +1716,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         </div>
   );
   const rawTraceControl = (
-          <button type="button" class="mc-btn mc-tool-control" aria-label="Show individual tool calls" aria-pressed={rawTrace} onClick={() => setRawTrace((value) => !value)}>
+          <button type="button" class="mc-btn mc-tool-control" title="Show individual tool calls" aria-label="Show individual tool calls" aria-pressed={rawTrace} onClick={() => setRawTrace((value) => !value)}>
             <span class="mc-tool-wide" title="Show individual tool calls">☷</span>
             <span class="mc-tool-compact" aria-hidden="true">Ungroup</span>
           </button>
@@ -1712,14 +1729,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const landed = useRef(false);
   const visibleExchange = exchange && items.some(item => item.kind === "msg" && item.row.key === exchange);
   useLayoutEffect(() => {
-    if (!visibleExchange || landed.current) return;
-    const row = document.querySelector<HTMLElement>(`[data-stream] [data-item="${CSS.escape(exchange!)}"]`);
-    if (!row) return;
-    landed.current = true;
-    row.tabIndex = -1;
-    row.focus({ preventScroll: true });
-    row.scrollIntoView({ block: "center" });
-  });
+    if (visibleExchange) landed.current = true;
+  }, [visibleExchange]);
   if (exchange && !landed.current && !visibleExchange)
     return <p role="status" data-exchange-unavailable>This exact exchange is unavailable in the current window.</p>;
   const context = conv.entry.descriptor.context;
@@ -1727,6 +1738,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const task = context && !context.stale && context.generation === conv.generation &&
     conv.entry.activity_stale === false && origin?.status === "healthy" && origin.delivery === "live" &&
     !origin.history_hidden && !store.reconnecting && !nodeIsStale(store, origin) ? context.task : undefined;
+  const activeIds = new Set(all.filter(c => c.live).map(c => c.id));
   const details = (
     <section id="mc-session-details" class="mc-session-details mc-inspector" aria-label="Session details" hidden={!detailsOpen}
       onKeyDown={(event) => {
@@ -1756,7 +1768,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         </select>
       </label> : null}
       <h3>Participants</h3>
-      {peers.map(id => <p key={id} class="mc-participant"><Avatar name={names(id).text}/>{names(id).text}</p>)}
+      {peers.map(id => <p key={id} class={`mc-participant${activeIds.has(id) ? "" : " mc-muted"}`}><Avatar name={names(id).text}/>{names(id).text}
+        {!activeIds.has(id) ? <small>{byId.has(id) ? "inactive" : "not in roster"}</small> : null}</p>)}
       <h3>Reading position</h3>
       <p>{place.anchor ? "Reading earlier entries" : store.wsOpen ? "Following live" : "Disconnected"}</p>
       <details class="mc-prefs"><summary>Stream filters</summary>
@@ -1847,7 +1860,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           data-pinned-transcript-notice data-source-transcript-status={transcriptSource.code}>
           Transcript: {transcriptSource.label}.
         </div> : null}
-        <MessageList key={historyView.current} items={items} watermark={client.arrival} liveOffset={live?.checkpoint?.offset}
+        <MessageList key={historyView.current} items={items} exchange={exchange} canBatch={client.has("text_batch")} watermark={client.arrival} liveOffset={live?.checkpoint?.offset}
           arrival={key => client.arrivals.get(client.bindings.get(key)!) ?? 0} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${messageHistory?.historyCursor}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus}
