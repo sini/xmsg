@@ -354,7 +354,7 @@ fn exchange(
     wire::private_socket(socket, crate::client::current_uid()).map_err(|_| "unreachable")?;
     let mut stream = wire::connect(socket, deadline).map_err(|_| "unreachable")?;
     let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
+    if remaining < Duration::from_micros(1) {
         return Err("unreachable");
     }
     stream

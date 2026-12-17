@@ -59,6 +59,8 @@ pub mod install;
 #[cfg(feature = "daemon")]
 pub mod install_paths;
 #[cfg(feature = "daemon")]
+pub mod io_poll;
+#[cfg(feature = "daemon")]
 pub mod locator;
 #[cfg(feature = "daemon")]
 pub mod mcp;

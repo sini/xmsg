@@ -561,7 +561,9 @@ impl AgentSockConn {
             let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
             let address = socket2::SockAddr::unix(sock_path)?;
             socket.connect_timeout(&address, remaining(deadline)?.min(Duration::from_secs(5)))?;
-            Ok::<UnixStream, io::Error>(socket.into())
+            let stream: UnixStream = socket.into();
+            stream.set_nonblocking(true)?;
+            Ok::<UnixStream, io::Error>(stream)
         })()
         .map_err(|error| {
             let detail = format!(
@@ -590,8 +592,10 @@ impl AgentSockConn {
         let mut written = 0;
         while written < line.len() {
             let result = (|| {
+                let _ = remaining(deadline)?;
+                use std::os::fd::AsFd;
+                crate::io_poll::poll_ready(self.reader.get_ref().as_fd(), libc::POLLOUT, deadline)?;
                 let stream = self.reader.get_mut();
-                stream.set_write_timeout(Some(remaining(deadline)?.min(Duration::from_secs(5))))?;
                 let count = stream.write(&line.as_bytes()[written..])?;
                 if count == 0 {
                     return Err(io::Error::from(io::ErrorKind::WriteZero));
@@ -600,7 +604,14 @@ impl AgentSockConn {
             })();
             match result {
                 Ok(count) => written += count,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => {
                     let detail = format!("failed to write to agent socket: {error}");
                     return Err(AgentFailure::io(error, detail, written > 0));
@@ -619,25 +630,35 @@ impl AgentSockConn {
                     unconfirmed: true,
                 }
             };
-            let time = remaining(deadline).map_err(read_failure)?;
-            self.reader
-                .get_ref()
-                .set_read_timeout(Some(time))
-                .map_err(read_failure)?;
-            let bytes = self.reader.fill_buf().map_err(read_failure)?;
-            if bytes.is_empty() {
-                return Err(AgentFailure::io(
-                    io::Error::from(io::ErrorKind::UnexpectedEof),
-                    "agent socket closed before confirming the reply".into(),
-                    true,
-                ));
-            }
-            let end = bytes.iter().position(|byte| *byte == b'\n');
-            let count = end.map_or(bytes.len(), |index| index + 1);
-            response.extend_from_slice(&bytes[..count]);
-            self.reader.consume(count);
-            if end.is_some() {
-                break;
+            let _ = remaining(deadline).map_err(read_failure)?;
+            match self.reader.fill_buf() {
+                Ok([]) => {
+                    return Err(AgentFailure::io(
+                        io::Error::from(io::ErrorKind::UnexpectedEof),
+                        "agent socket closed before confirming the reply".into(),
+                        true,
+                    ));
+                }
+                Ok(bytes) => {
+                    let end = bytes.iter().position(|byte| *byte == b'\n');
+                    let count = end.map_or(bytes.len(), |index| index + 1);
+                    response.extend_from_slice(&bytes[..count]);
+                    self.reader.consume(count);
+                    if end.is_some() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    use std::os::fd::AsFd;
+                    crate::io_poll::poll_ready(
+                        self.reader.get_ref().as_fd(),
+                        libc::POLLIN,
+                        deadline,
+                    )
+                    .map_err(read_failure)?;
+                }
+                Err(error) => return Err(read_failure(error)),
             }
         }
         let response: Value = serde_json::from_slice(&response).map_err(|e| AgentFailure {
@@ -1882,6 +1903,30 @@ mod attachment_tests {
                 err.detail
             );
         }
+    }
+
+    #[test]
+    fn peer_write_and_close_before_read_succeeds_without_einval() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = home.path().join("agent.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            writeln!(stream, "{}", json!({"status":"ok","echo":true})).unwrap();
+            drop(stream);
+            let _ = done_tx.send(());
+        });
+        let mut conn = AgentSockConn::connect(&sock, Duration::from_secs(2)).unwrap();
+        let reply = conn.call(&json!({"action": "ping"})).unwrap();
+        done_rx.recv().unwrap();
+        assert_eq!(reply["echo"], true);
+        worker.join().unwrap();
     }
 
     #[test]
