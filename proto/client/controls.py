@@ -27,8 +27,10 @@ class Owner(rpc.ControlsServicer):
 
     def validate(self, command):
         verb = command.WhichOneof("action")
-        if not command.key.operation_id or not verb:
+        if not command.key.operation_id:
             return c.COMMAND_FAILURE_INVALID
+        if verb not in ("stop", "interrupt", "decide_permission"):
+            return c.COMMAND_FAILURE_UNSUPPORTED
         ref = getattr(command, verb)
         if verb == "decide_permission":
             if ref.decision not in (c.PERMISSION_DECISION_ALLOW_ONCE, c.PERMISSION_DECISION_DENY):

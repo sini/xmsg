@@ -96,12 +96,12 @@ provider contract. This repository's history fixture does not serve session read
 
 ## Session controls
 
-[Controls](xmsg/sessions/v1/control.proto) uses the same ExecutionRef as Sessions.
+Execution actions in [Controls](xmsg/sessions/v1/control.proto) use the same ExecutionRef as Sessions.
 The session manager owns targeting, permission, expiry, effect and reconciliation.
 Mission Control displays the owner's prepared command and sends the reviewed
 approval unchanged. No browser connection ID, role or provider name is an actor.
 
-1. Prepare has no runtime effect. Require a nonempty operation ID and an exact
+1. Prepare has no runtime effect. Execution actions require a nonempty operation ID and an exact
    execution. Stop omits the turn. Interrupt requires the current nonempty turn.
    Key the record by authenticated actor and operation ID across reconnects.
    Compare the action, node, session, generation and turn presence/value as domain
@@ -131,6 +131,74 @@ approval unchanged. No browser connection ID, role or provider name is an actor.
 The loopback control fixture uses synthetic time, identity and provider evidence.
 It tests the wire boundary and state transitions only. No production command,
 admission, storage or WebSocket behavior changes.
+
+## Planned held Send decline
+
+`Command.decline_held_intent` (action 5) goes to the original Send authority.
+No execution or turn is selected. The authenticated caller supplies a fresh
+operation ID and echoes the authority’s exact, nonempty values.
+
+| Field           | Contract                                                                                                                              |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `authority_id`  | Configured canonical identity, at most 128 UTF-8 bytes, no control characters. Never interpret it as a caller-selected network route. |
+| `hold_id`       | Opaque bytes, at most 64. Current receipt IDs use `r_` followed by 32 lowercase hexadecimal digits.                                   |
+| `hold_revision` | Opaque 32-byte source revision. Never expose the request or body digest.                                                              |
+
+Resolve the original resource, endpoint and generation from the held row.
+At Prepare, Commit and Lookup verify the current actor, device, masking
+fence and effective resource scope. A current owner may decline a delegate’s
+hold within that owner’s scope. Everyone else requires explicit scoped
+`decline_held`. Creation, Send access, visibility and a reviewer label do
+not confer this permission. Browser, native and independent clients receive
+the same decision. No grant is provisioned by this schema.
+
+Bind the operation key to the actor, authority, original resource, command,
+hold and revision. Reject changed input under the same key. Commit echoes
+the exact Approval and checks expiry. A single conditional transaction wins
+against release or expiry, marks the original Send refused with reason
+`declined`, confirms this operation and records one terminal fact. No Send
+or executor call occurs. After a lost reply, look up the original key.
+Commit, Lookup and history never contain review detail. Unrecognized oneof
+arms decode as unset on older bindings. Consumers must explicitly return
+`COMMAND_FAILURE_UNSUPPORTED` before dispatch, never assume success.
+Existing binaries need that consumer check. Protobuf cannot supply it.
+
+## Planned per-source decision history
+
+[DecisionHistory.Page](xmsg/sessions/v1/decision_history.proto) reads immutable
+terminal decisions from one configured source. It does not expose raw audit
+records. A fact carries only a stable opaque event ID, exact authorized
+target, typed kind and outcome, settled time and permitted display attribution.
+Use a positive, witnessed execution generation or endpoint incarnation and
+state epoch. Omit the filter for all authorized targets. Never infer missing
+targets, order or completeness across sources.
+
+Use a nonempty canonical source ID with the authority ID bounds above.
+Times are nonnegative signed 64-bit Unix milliseconds. Supply both endpoints
+of a half-open window of at most 30 days, or neither for the last 30 days.
+Request 1–50 facts. Cap the encoded response at 64 KiB and opaque tokens
+at 4 KiB. The first page freezes the window and high watermark. Page newest
+first by stable source sequence. Bind continuation to source, epoch, actor,
+effective visibility, filter and frozen window. Keep that selection on every
+page. Apply facts and the cursor together, deduplicating by source and event
+ID. Recheck authorization before releasing data or the retention floor.
+
+| Status                           | Client action                                                                                         |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `MORE`                           | Verify source identity and apply the page with its required advancing cursor.                         |
+| `COMPLETE`                       | End this source window only. No next cursor.                                                          |
+| `GAP`                            | Show incomplete coverage. An optional next cursor resumes only after the client acknowledges the gap. |
+| `RESET_REQUIRED`                 | Discard the incompatible continuation and start a new selection explicitly.                           |
+| `UNAVAILABLE` or transport error | Keep the last applied cursor. No advance or inferred empty result.                                    |
+| `DENIED`                         | Clear protected data. Return no source metadata, floor, facts or cursor.                              |
+| `UNSUPPORTED` or `INVALID`       | Report the limitation without advancing. Unknown status is never success.                             |
+
+A client combining sources keeps separate coverage and cursors and bounds
+parallelism and elapsed time. For example, a complete local page and an
+offline peer still give partial fleet coverage. The generated-client
+[contract probes](client/decisions.py) include a callable decline exercise
+for an implementing authority. The offline check exercises decoding and
+negative vectors, without claiming a deployed service.
 
 ## Collector process integration
 
