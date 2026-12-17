@@ -5017,6 +5017,24 @@ mod readonly_attribution_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_shared_kqueue_reused_fd_does_not_inherit_stale_events() {
+        if std::env::var_os("XMSG_TEST_REUSED_FD_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .env("XMSG_TEST_REUSED_FD_CHILD", "1")
+                .arg("--exact")
+                .arg("codex::readonly_attribution_tests::macos_shared_kqueue_reused_fd_does_not_inherit_stale_events")
+                .arg("--nocapture")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap().join("codex-home");
         std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
