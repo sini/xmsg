@@ -15,6 +15,9 @@ mod content_delivery;
 #[allow(dead_code)]
 mod eligibility;
 pub mod framing;
+#[cfg(test)]
+#[path = "../tests/support/half_close.rs"]
+mod half_close;
 mod handoff;
 pub mod launch_environment;
 #[allow(dead_code)]

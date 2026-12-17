@@ -289,7 +289,6 @@ fn run_scripted_bridge_frame(
         let handler = scope.spawn(|| f.service.handle_lifecycle_connection(server).unwrap());
         client.write_all(&body).unwrap();
         client.write_all(b"\n").unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
         let reached_barrier = !post_query_wait
             || at_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
@@ -337,6 +336,7 @@ fn run_scripted_bridge_frame(
         }
         let result = String::from_utf8(result).unwrap();
         handler.join().unwrap();
+        crate::half_close::after_peer_close(&client);
         let script = script.join().unwrap();
         assert!(
             reached_barrier,
@@ -973,15 +973,7 @@ fn production_unix_handler_denies_without_host_attestation() {
         wire.push(b'\n');
         client.write_all(&wire).unwrap();
         worker.join().unwrap();
-        // Darwin may report ENOTCONN after the peer closes. Exercise that outcome on Linux too.
-        for shutdown in [
-            client.shutdown(std::net::Shutdown::Write),
-            Err(std::io::ErrorKind::NotConnected.into()),
-        ] {
-            if let Err(error) = shutdown {
-                assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
-            }
-        }
+        crate::half_close::after_peer_close(&client);
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         assert!(reply.contains("attestation_unavailable"));
@@ -2457,10 +2449,10 @@ fn f6_journal_lock_waits_with_bounded_backoff_and_succeeds_on_release() {
             let mut wire = serde_json::to_vec(&req).unwrap();
             wire.push(b'\n');
             client.write_all(&wire).unwrap();
-            client.shutdown(std::net::Shutdown::Write).unwrap();
             let mut reply = String::new();
             client.read_to_string(&mut reply).unwrap();
             worker.join().unwrap();
+            crate::half_close::after_peer_close(&client);
             reply
         })
     };

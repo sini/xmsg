@@ -1,3 +1,5 @@
+#[path = "support/half_close.rs"]
+mod half_close;
 use std::{
     io::{Read, Write},
     os::unix::{fs::PermissionsExt, net::UnixStream},
@@ -37,7 +39,6 @@ fn external_caller_has_no_fake_attestation_constructor() {
         .unwrap();
         request.push(b'\n');
         client.write_all(&request).unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         assert_eq!(
@@ -45,5 +46,6 @@ fn external_caller_has_no_fake_attestation_constructor() {
             serde_json::json!({"status":"error","code":"attestation_unavailable"})
         );
         handle.join().unwrap();
+        half_close::after_peer_close(&client);
     });
 }

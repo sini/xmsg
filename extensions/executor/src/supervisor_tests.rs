@@ -4344,7 +4344,6 @@ fn production_handler_normalizes_nonblocking_before_fragmented_request() {
         );
         drop(observer);
         client.write_all(&request[split..]).unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         assert_eq!(
@@ -4353,6 +4352,7 @@ fn production_handler_normalizes_nonblocking_before_fragmented_request() {
         );
         assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
         worker.join().unwrap();
+        crate::half_close::after_peer_close(&client);
     });
     let count: i64 = service
         .journal
@@ -11246,8 +11246,8 @@ fn claude_session_mcp_second_hop_dispatch_admitted() {
     let mut wire = req_bytes;
     wire.push(b'\n');
     client.write_all(&wire).unwrap();
-    client.shutdown(std::net::Shutdown::Write).unwrap();
     service.handle_lifecycle_connection(server).unwrap();
+    crate::half_close::after_peer_close(&client);
     let mut resp_raw = String::new();
     std::io::Read::read_to_string(&mut client, &mut resp_raw).unwrap();
     let resp: serde_json::Value = serde_json::from_str(resp_raw.trim()).unwrap();
