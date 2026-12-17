@@ -995,13 +995,39 @@ async fn failed_snapshot_case(refuse_ingest: bool) {
         exporter.set_response("200 OK", "", &snapshot);
         Some(state.store_slots.clone().try_acquire_owned().unwrap())
     } else {
-        exporter.set_response("503 Service Unavailable", "", b"");
+        exporter.set_responses(&[
+            ("503 Service Unavailable", "", b""),
+            ("200 OK", "", &snapshot),
+        ]);
         None
     };
-    let task = tokio::spawn(poll_source(
-        Arc::new(Client::new(&config).unwrap()),
+    let mut client = Client::new(&config).unwrap();
+    let poll_interval = client.observe_poll_interval;
+    let start = tokio::time::Instant::now();
+    let clock = Arc::new(Mutex::new(start.into_std()));
+    client.projection_clock = Some(clock.clone());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let (scheduled, mut next_poll) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(poll_source_with_clock(
+        Arc::new(client),
         state.clone(),
         0,
+        {
+            let clock = clock.clone();
+            move || tokio::time::Instant::from_std(*clock.lock().unwrap())
+        },
+        {
+            let resume = resume.clone();
+            move |deadline| {
+                let scheduled = scheduled.clone();
+                let resume = resume.clone();
+                async move {
+                    if scheduled.send(deadline).await.is_ok() {
+                        resume.notified().await;
+                    }
+                }
+            }
+        },
     ));
     if refuse_ingest {
         // A poller waits for the slot rather than losing the poll (a fleet's pollers wake
@@ -1010,18 +1036,27 @@ async fn failed_snapshot_case(refuse_ingest: bool) {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(state.store_slot_refusals.load(Ordering::SeqCst), 0);
         drop(held);
-    } else {
-        eventually(|| exporter.requests.load(Ordering::SeqCst) == 1).await;
-        exporter.set_response("200 OK", "", &snapshot);
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(4);
-    while exporter.requests.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
-        tokio::task::yield_now().await;
-    }
+    let requested = tokio::time::timeout(Duration::from_secs(4), async {
+        let deadline = next_poll
+            .recv()
+            .await
+            .expect("poller did not schedule a retry");
+        assert_eq!(
+            deadline,
+            start + poll_interval,
+            "snapshot retry moved off the next poll"
+        );
+        // Advance the scheduler clock after witnessing the sleep registration.
+        *clock.lock().unwrap() = deadline.into_std();
+        resume.notify_one();
+        exporter.wait_for_requests(2).await;
+    })
+    .await;
     task.abort();
     let _ = task.await;
+    requested.expect("poller stopped after a failed snapshot");
     let ledger = exporter.ledger.lock().unwrap();
-    assert!(ledger.len() >= 2, "poller stopped after a failed snapshot");
     if refuse_ingest {
         assert!(
             ledger[1].starts_with("GET /fed/v2/observe/events?"),
