@@ -171,7 +171,10 @@ For [Antigravity](/harnesses/antigravity/), macOS cannot expose `flock(2)` owner
 unprivileged process. xmsg checks the open file's vnode (and the optional `--agy-exe` pin) and
 the presence lock's holder through the open file's lock flag and a `kqueue` release
 watch, which also runs the command watcher on macOS. For [Codex](/harnesses/codex/), writer-lock
-watching uses `kqueue` and descriptor paths from `fcntl(F_GETPATH)`.
+watching uses one shared `kqueue` and one `O_EVTONLY` descriptor per watched root (`N + 1` file
+descriptors for `N` roots) plus descriptor paths from `fcntl(F_GETPATH)`. Under macOS's default
+soft `RLIMIT_NOFILE` of `256`, this fits up to ~200 active Codex roots; raise `NumberOfFiles` in
+the `launchd` service configuration (`SoftResourceLimits.NumberOfFiles`) if a host runs more.
 
 Executor caller attribution on macOS requires native qualification of the
 specific OS, kernel and runtime. It remains unavailable for production on

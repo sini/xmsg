@@ -174,12 +174,19 @@ pub struct LockLeaseWatch {
     #[cfg(target_os = "linux")]
     pub lock_opath_fd: OwnedFd,
     #[cfg(target_os = "macos")]
-    pub kq_fd: OwnedFd,
-    #[cfg(target_os = "macos")]
     pub lock_evtonly_fd: OwnedFd,
     pub lock_path: PathBuf,
     pub lock_dev: u64,
     pub lock_ino: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for LockLeaseWatch {
+    fn drop(&mut self) {
+        if let Ok(kq) = SharedKqueue::global() {
+            kq.unregister(self.lock_evtonly_fd.as_raw_fd());
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -340,8 +347,7 @@ impl LockLeaseWatch {
             if !omit_funlock {
                 fflags |= libc::NOTE_FUNLOCK;
             }
-            let kq_fd =
-                kqueue_vnode(lock_evtonly_fd.as_raw_fd(), fflags).map_err(|e| e.to_string())?;
+            SharedKqueue::global()?.register(lock_evtonly_fd.as_raw_fd(), fflags)?;
 
             let mut fst: libc::stat = unsafe { std::mem::zeroed() };
             if unsafe { libc::fstat(lock_evtonly_fd.as_raw_fd(), &mut fst) } != 0 {
@@ -365,7 +371,6 @@ impl LockLeaseWatch {
             }
 
             Self {
-                kq_fd,
                 lock_evtonly_fd,
                 lock_path,
                 lock_dev: fst.st_dev as u64,
@@ -454,7 +459,7 @@ impl LockLeaseWatch {
                 | libc::NOTE_EXTEND
                 | libc::NOTE_ATTRIB
                 | libc::NOTE_FUNLOCK;
-            let fflags = kqueue_drain(&self.kq_fd).map_err(|e| e.to_string())?;
+            let fflags = SharedKqueue::global()?.drain_for(self.lock_evtonly_fd.as_raw_fd())?;
             if !ignore_fflags && (fflags & fatal_fflags) != 0 {
                 return Err(format!(
                     "writer-lock lease discontinuity kevent fflags=0x{fflags:x}"
@@ -590,6 +595,159 @@ pub(crate) fn kqueue_drain(kq: &OwnedFd) -> std::io::Result<u32> {
             }
             fired |= ev.fflags;
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct SharedKqueueState {
+    pending: std::collections::HashMap<libc::uintptr_t, u32>,
+    errors: std::collections::HashMap<libc::uintptr_t, i64>,
+}
+
+#[cfg(target_os = "macos")]
+struct SharedKqueue {
+    kq_fd: OwnedFd,
+    state: std::sync::Mutex<SharedKqueueState>,
+}
+
+#[cfg(target_os = "macos")]
+impl SharedKqueue {
+    fn global() -> std::result::Result<&'static Self, String> {
+        static SHARED: std::sync::OnceLock<std::result::Result<SharedKqueue, String>> =
+            std::sync::OnceLock::new();
+        SHARED
+            .get_or_init(|| {
+                let raw_kq = unsafe { libc::kqueue() };
+                if raw_kq < 0 {
+                    return Err(format!(
+                        "kqueue() failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let kq_fd = unsafe { OwnedFd::from_raw_fd(raw_kq) };
+                let _ = unsafe { libc::fcntl(kq_fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+                Ok(SharedKqueue {
+                    kq_fd,
+                    state: std::sync::Mutex::new(SharedKqueueState {
+                        pending: std::collections::HashMap::new(),
+                        errors: std::collections::HashMap::new(),
+                    }),
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn register(&self, fd: std::os::fd::RawFd, fflags: u32) -> std::result::Result<(), String> {
+        let ident = fd as libc::uintptr_t;
+        let mut guard = self.state.lock().unwrap();
+        guard.pending.remove(&ident);
+        guard.errors.remove(&ident);
+        let kev = libc::kevent {
+            ident,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let rc_k = unsafe {
+            libc::kevent(
+                self.kq_fd.as_raw_fd(),
+                &kev as *const libc::kevent,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc_k < 0 {
+            return Err(format!(
+                "kevent EVFILT_VNODE registration failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn pump_locked(&self, guard: &mut SharedKqueueState) -> std::result::Result<(), String> {
+        let zero_ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut events: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
+        loop {
+            let n = unsafe {
+                libc::kevent(
+                    self.kq_fd.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    &zero_ts as *const libc::timespec,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(format!("kevent poll error: {err}"));
+            }
+            if n == 0 {
+                return Ok(());
+            }
+            for ev in &events[..(n as usize)] {
+                if (ev.flags & libc::EV_ERROR) != 0 {
+                    guard.errors.insert(ev.ident, ev.data as i64);
+                } else {
+                    *guard.pending.entry(ev.ident).or_insert(0) |= ev.fflags;
+                }
+            }
+        }
+    }
+
+    fn drain_for(&self, fd: std::os::fd::RawFd) -> std::result::Result<u32, String> {
+        let ident = fd as libc::uintptr_t;
+        let mut guard = self.state.lock().unwrap();
+        self.pump_locked(&mut guard)?;
+        if let Some(data) = guard.errors.remove(&ident) {
+            return Err(format!("kevent returned EV_ERROR data={data}"));
+        }
+        Ok(guard.pending.remove(&ident).unwrap_or(0))
+    }
+
+    fn has_pending_for(&self, fd: std::os::fd::RawFd) -> std::result::Result<bool, String> {
+        let ident = fd as libc::uintptr_t;
+        let mut guard = self.state.lock().unwrap();
+        self.pump_locked(&mut guard)?;
+        Ok(guard.errors.contains_key(&ident)
+            || guard.pending.get(&ident).copied().unwrap_or(0) != 0)
+    }
+
+    fn unregister(&self, fd: std::os::fd::RawFd) {
+        let ident = fd as libc::uintptr_t;
+        let mut guard = self.state.lock().unwrap();
+        let kev = libc::kevent {
+            ident,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_DELETE,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = libc::kevent(
+                self.kq_fd.as_raw_fd(),
+                &kev as *const libc::kevent,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            );
+        }
+        guard.pending.remove(&ident);
+        guard.errors.remove(&ident);
     }
 }
 
@@ -3533,23 +3691,39 @@ impl LockLeaseWatch {
     fn readonly_watch_clear(&self) -> Result<(), crate::client::caller_attribution::FailureReason> {
         use crate::client::caller_attribution::FailureReason;
         #[cfg(target_os = "linux")]
-        let (watch, held) = (self.inotify_fd.as_raw_fd(), self.lock_opath_fd.as_raw_fd());
-        #[cfg(target_os = "macos")]
-        let (watch, held) = (self.kq_fd.as_raw_fd(), self.lock_evtonly_fd.as_raw_fd());
-        let mut poll = libc::pollfd {
-            fd: watch,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut poll, 1, 0) } < 0 || poll.revents != 0 {
-            return Err(FailureReason::AuthorityUnavailable);
-        }
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(held, &mut stat) } != 0
-            || stat.st_nlink == 0
-            || (stat.st_dev as u64, stat.st_ino as u64) != (self.lock_dev, self.lock_ino)
         {
-            return Err(FailureReason::Context);
+            let (watch, held) = (self.inotify_fd.as_raw_fd(), self.lock_opath_fd.as_raw_fd());
+            let mut poll = libc::pollfd {
+                fd: watch,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut poll, 1, 0) } < 0 || poll.revents != 0 {
+                return Err(FailureReason::AuthorityUnavailable);
+            }
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(held, &mut stat) } != 0
+                || stat.st_nlink == 0
+                || (stat.st_dev as u64, stat.st_ino as u64) != (self.lock_dev, self.lock_ino)
+            {
+                return Err(FailureReason::Context);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let pending = SharedKqueue::global()
+                .and_then(|kq| kq.has_pending_for(self.lock_evtonly_fd.as_raw_fd()))
+                .map_err(|_| FailureReason::AuthorityUnavailable)?;
+            if pending {
+                return Err(FailureReason::AuthorityUnavailable);
+            }
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(self.lock_evtonly_fd.as_raw_fd(), &mut stat) } != 0
+                || stat.st_nlink == 0
+                || (stat.st_dev as u64, stat.st_ino as u64) != (self.lock_dev, self.lock_ino)
+            {
+                return Err(FailureReason::Context);
+            }
         }
         Ok(())
     }
@@ -4785,5 +4959,84 @@ mod readonly_attribution_tests {
                 .err(),
             Some(crate::client::caller_attribution::FailureReason::Context)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    rusty_fork::rusty_fork_test! {
+        #[test]
+        fn macos_shared_kqueue_watches_two_hundred_roots_under_rlimit_256() {
+            let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) }, 0);
+            rl.rlim_cur = 256;
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) }, 0);
+
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("codex-home");
+            std::fs::create_dir_all(home.join("locks")).unwrap();
+            let mut watches = Vec::with_capacity(200);
+            let mut files = Vec::with_capacity(200);
+            for i in 0..200 {
+                let root_id = format!("root-{i:03}");
+                let lock_path = home.join("locks").join(format!("{root_id}.lock"));
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&lock_path)
+                    .unwrap();
+                files.push((root_id.clone(), lock_path, file));
+                let watch = LockLeaseWatch::install(&home, &root_id)
+                    .unwrap_or_else(|e| panic!("install failed at root {i}: {e}"));
+                watches.push(watch);
+            }
+            for watch in &watches {
+                watch.drain_events().unwrap();
+            }
+            std::io::Write::write_all(&mut files[0].2, b"x").unwrap();
+            assert!(
+                watches[0].drain_events().is_err(),
+                "shared kqueue must still report lock discontinuity"
+            );
+            watches[1].drain_events().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_shared_kqueue_reused_fd_does_not_inherit_stale_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex-home");
+        std::fs::create_dir_all(home.join("locks")).unwrap();
+
+        let lock_a = home.join("locks").join("root-a.lock");
+        let mut file_a = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&lock_a)
+            .unwrap();
+        let lock_b = home.join("locks").join("root-b.lock");
+        let _file_b = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&lock_b)
+            .unwrap();
+
+        let watch_a = LockLeaseWatch::install(&home, "root-a").unwrap();
+        let fd_a = watch_a.lock_evtonly_fd.as_raw_fd();
+        // Trigger a kernel vnode event on A without draining watch_a before drop.
+        std::io::Write::write_all(&mut file_a, b"dirty").unwrap();
+        drop(watch_a);
+
+        let watch_b = LockLeaseWatch::install(&home, "root-b").unwrap();
+        assert_eq!(
+            watch_b.lock_evtonly_fd.as_raw_fd(),
+            fd_a,
+            "expected OS to reuse the just-closed O_EVTONLY fd number"
+        );
+        watch_b
+            .drain_events()
+            .expect("root B reusing A's fd number must never inherit A's pending flags");
     }
 }
