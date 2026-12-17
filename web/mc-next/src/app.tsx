@@ -241,7 +241,7 @@ function Picker({ client, conversations, waiting, atAddress, pinned, selected, h
 /** "history": read-only rows at the address that no generation binding ties to this conversation. */
 type Scope = "history" | "bound";
 
-type ReadingRow = ChannelMessageRow & { localSendAlias?: string; projectedReply?: boolean };
+type ReadingRow = ChannelMessageRow & { parent?: string; localSendAlias?: string; projectedReply?: boolean };
 
 type FoldRowEntry = { row: ReadingRow; text: Extract<RowText, { kind: "none" | "pending" }> };
 
@@ -313,7 +313,7 @@ function coalesceTransportRows(rows: ReadingRow[], text: Map<string, RowText>): 
     const replyText = text.get(reply.key);
     if (replyText && (plainText?.kind === "none" ||
         (replyText.kind === "text" && plainText?.kind !== "text"))) text.set(row.key, replyText);
-    return { ...row, stages: mergeChannelMessageRows(row, reply).stages, projectedReply: true };
+    return { ...row, stages: mergeChannelMessageRows(row, reply).stages, parent: reply.message_id, projectedReply: true };
   });
   return merged.filter((row) => !consumed.has(row.key));
 }
@@ -364,6 +364,7 @@ function signature(items: Item[], names: string): string {
 }
 
 interface ListProps {
+  windowRows: ChannelMessageRow[];
   items: Item[];
   sig: string;
   place: Place;
@@ -405,8 +406,16 @@ function pointAt(container: Element, offset: number): [Node, number] {
  * The reading stream. A class component for getSnapshotBeforeUpdate: before any update it notes
  * the first row in view, and after it puts that row back where it was (or keeps the bottom pinned).
  */
-export class MessageList extends Component<ListProps, { newEntry: string | null }> {
-  state: { newEntry: string | null } = { newEntry: null };
+interface ReadingState {
+  newEntry: string | null;
+  count: number;
+  away: boolean;
+  last: boolean;
+}
+
+export class MessageList extends Component<ListProps, ReadingState> {
+  state: ReadingState = { newEntry: null, count: 0, away: false, last: false };
+  private saved?: Place;
   private followKey: string | null = null;
   private pendingSendPin: string | null = null;
   private previousTop = 0;
@@ -425,8 +434,9 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
   private onScroll = () => this.recordAnchor();
   private onReaderInput = () => { this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };
 
-  shouldComponentUpdate(next: ListProps, state: { newEntry: string | null }): boolean {
-    return next.sig !== this.props.sig || state.newEntry !== this.state.newEntry;
+  shouldComponentUpdate(next: ListProps, state: ReadingState): boolean {
+    return next.sig !== this.props.sig || state.newEntry !== this.state.newEntry ||
+      state.count !== this.state.count || state.away !== this.state.away || state.last !== this.state.last;
   }
 
   componentDidMount(): void {
@@ -445,7 +455,8 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
           this.scrollToAnchor(null);
         } else {
           this.pendingSendPin = null;
-          this.repinAnchor(entries.some((entry) => entry.target === notices));
+          if (!this.props.place.anchor && !this.state.away && !this.restoring) this.scrollToAnchor(null);
+          else this.repinAnchor(entries.some((entry) => entry.target === notices || entry.target === this.box));
         }
       });
       this.resizeObserver.observe(items);
@@ -459,7 +470,12 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     for (const ev of ["wheel", "touchstart", "keydown", "mousedown"]) {
       this.box?.addEventListener(ev, this.onReaderInput, { passive: true });
     }
-    this.restoringAnchor = this.props.place.anchor ? { ...this.props.place.anchor } : null;
+    const place = this.props.place;
+    if (place.anchor || place.selection) {
+      this.saved = { ...place, draft: "" };
+      place.anchor = place.selection = null;
+      this.setState({ last: true });
+    }
     this.restore();
     this.observePending();
     this.fillViewport();
@@ -490,9 +506,11 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
   componentDidUpdate(previous: ListProps, _s: unknown, anchor: { row: string; offset: number; fallbacks: string[] } | null): void {
     const key = (item: Item) => item.kind === "msg" ? item.row.key : item.key;
     let arrival: string | null = null;
+    let count = 0;
     let submitted: string | null = null;
     if (previous.sig !== this.props.sig) {
       const oldKeys = new Set(previous.items.map(key));
+      for (const row of previous.windowRows) oldKeys.add(row.key);
       for (const item of this.props.items) {
         if (oldKeys.has(key(item))) continue;
         if (item.kind === "outgoing") submitted = item.key;
@@ -500,10 +518,10 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
           item.kind === "outgoing" ||
           item.kind === "tx" && item.order[3] > 0 && this.props.live ||
           item.kind === "msg" && item.scope === "bound"
-        ) arrival = key(item);
+        ) { arrival = key(item); count++; }
       }
     }
-    if (submitted) {
+    if (submitted && !anchor) {
       this.restoring = false;
       this.pinAnchor = false;
       this.followKey = submitted;
@@ -523,7 +541,7 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
         this.props.items.some((item) => item.kind === "tx")) this.followKey = null;
       this.scrollToAnchor(null);
     }
-    if (!submitted && arrival && anchor && arrival !== this.state.newEntry) this.setState({ newEntry: arrival });
+    if (arrival && anchor && arrival !== this.state.newEntry) this.setState({ newEntry: arrival, count: this.state.count + count, away: true });
     this.previousTop = this.box?.scrollTop ?? 0;
     this.observePending();
     this.fillViewport();
@@ -624,8 +642,10 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
     const up = top < this.previousTop;
     this.previousTop = top;
     this.props.place.anchor = this.anchorNow();
-    if (this.props.place.anchor) this.followKey = null;
-    else if (this.state.newEntry) this.setState({ newEntry: null });
+    if (this.props.place.anchor) {
+      this.followKey = null;
+      if (!this.state.away) this.setState({ away: true });
+    } else if (this.state.away) this.setState({ newEntry: null, count: 0, away: false });
     if (up && !this.pinAnchor && top <= Math.max(32, this.box?.clientHeight ?? 0)) this.props.onEarlier?.();
     this.props.onPlace();
   }
@@ -675,11 +695,26 @@ export class MessageList extends Component<ListProps, { newEntry: string | null 
         <div data-stream-notices>{earlier}</div>
         <div class="mc-new-entries">
           {requestShortcut}
-          {this.state.newEntry ? <button type="button" class="mc-btn" onClick={() => {
+          {this.state.last && this.saved && (!this.saved.anchor || items.some(i =>
+            (i.kind === "msg" ? i.row.key : i.key) === this.saved?.anchor?.row)) ?
+            <button type="button" class="mc-btn" onClick={() => {
+              const place = this.props.place;
+              place.anchor = this.saved!.anchor;
+              place.selection = this.saved!.selection;
+              this.restoringAnchor = place.anchor;
+              this.pinAnchor = this.restoring = true;
+              this.setState({ last: false, away: !!place.anchor });
+              this.restore();
+              this.props.onPlace();
+            }}>Jump to last read</button> : null}
+          {this.state.away ? <button type="button" class="mc-btn mc-btn-go" onClick={() => {
             this.followKey = this.state.newEntry;
             this.scrollToAnchor(null);
-            this.setState({ newEntry: null });
-          }}>New messages</button> : null}
+            this.props.place.anchor = null;
+            this.pinAnchor = this.restoring = false;
+            this.setState({ newEntry: null, count: 0, away: false });
+            this.props.onPlace();
+          }}>Jump to live{this.state.count ? ` · ${this.state.count} new` : ""}</button> : null}
         </div>
         <ol class="mc-items" aria-live="polite" aria-relevant="additions" data-transcript-events={items.some((item) => item.kind === "tx") ? "" : undefined}>
           {(rawTrace ? items : groupToolRows(items)).map((it) => it.kind === "tools"
@@ -721,6 +756,7 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
   scope: Scope; row: ReadingRow; text: RowText; names: (a: string | undefined) => ResolvedAddressName; serverNow: number;
   onWant: (job: FetchJob) => void;
 }) {
+  const parent = row.parent ?? (row.reply_id !== undefined ? row.message_id : undefined);
   const at = row.first_at * 1000;
   const from = names(row.from);
   const to = names(row.to);
@@ -741,7 +777,17 @@ function MessageRow({ scope, row, text, names, serverNow, onWant }: {
         <span class="mc-who" title={from.title}>{isOutgoing ? label : from.text}</span>
         <span class="mc-arrow" aria-hidden="true">→</span>
         <span class="mc-who" title={to.title}>{to.text}</span>
-        {row.reply_id !== undefined || row.projectedReply ? <span class="mc-tag">reply</span> : null}
+        {parent ? <button class="mc-jump" type="button" onClick={(e) => {
+          const box = e.currentTarget.closest("[data-stream]")!;
+          const target = box.querySelector<HTMLElement>(`[data-item="${CSS.escape("msg:" + parent + ":")}"]`);
+          if (!target) {
+            e.currentTarget.textContent = "Original outside this view";
+            return;
+          }
+          target.tabIndex = -1;
+          target.focus({ preventScroll: true });
+          target.scrollIntoView({ block: "center" });
+        }}>↰ reply</button> : null}
         <time class="mc-time" dateTime={new Date(at).toISOString()}>{formatWhen(at, serverNow)}</time>
       </div>
       {text.kind === "text"
@@ -1297,6 +1343,12 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   });
   const [detailsOpen, setDetailsOpen] = useState(() => pinned && innerWidth >= 1340);
   const [summary, setSummary] = useState(false);
+  useEffect(() => {
+    const wide = matchMedia("(min-width: 1340px)");
+    const resize = () => setDetailsOpen(wide.matches && pinned);
+    wide.addEventListener("change", resize);
+    return () => wide.removeEventListener("change", resize);
+  }, [pinned]);
   const filtersButton = useRef<HTMLButtonElement>(null);
   const detailsButton = useRef<HTMLButtonElement>(null);
   const closeFilters = () => {
@@ -1366,7 +1418,12 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   if (exceedsWindow) merged.sort((a, b) => compareDisplay(channelDisplayKey(a), channelDisplayKey(b)));
   const windowRows = !exceedsWindow ? merged : trimNewest
     ? merged.slice(0, MAX_CHANNEL_ROWS) : merged.slice(-MAX_CHANNEL_ROWS);
+  const [peer, setPeer] = useState("");
+  const peers = [...new Set(windowRows.map(row => row.to === conv.id ? row.from : row.to)
+    .filter((id): id is string => !!id && id !== "other node"))];
+  const isolated = peers.includes(peer) ? peer : "";
   const rows = windowRows.flatMap((row) => {
+    if (isolated && row.from !== isolated && row.to !== isolated) return [];
     if (row.reply_id !== undefined || row.to !== conv.id || !missionControlSender(row)) return [row];
     const attribution = row.outgoing;
     const pending = attribution?.mine && attribution.state_epoch === activity?.state_epoch &&
@@ -1652,7 +1709,13 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         }}>{pinned ? "Unpin" : "Pin"}</button>
         <button type="button" class="mc-btn" aria-label="Close details" onClick={() => { setDetailsOpen(false); detailsButton.current?.focus(); }}>×</button>
       </div>
-      {summary ? <p>{conv.harness} · {conv.node}</p> : null}
+      {summary ? <p>{conv.harness} · {conv.node} · {rows.length} messages in view</p> : null}
+      {peers.length > 1 ? <label class="mc-host">Exchange
+        <select data-exchange value={isolated} onChange={e => setPeer(e.currentTarget.value)}>
+          <option value="">All participants</option>
+          {peers.map(id => <option key={id} value={id}>{names(id).text}</option>)}
+        </select>
+      </label> : null}
       <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
           <p class="mc-conv-meta">
             <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
@@ -1723,6 +1786,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       </header>
       <div class="mc-split">
       <div class="mc-canvas">
+      {isolated ? <button type="button" class="mc-btn" onClick={() => setPeer("")}>
+        With {names(isolated).text} · Show all participants</button> : null}
       <SessionActionStatus client={client} conv={conv} />
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
@@ -1737,7 +1802,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           data-pinned-transcript-notice data-source-transcript-status={transcriptSource.code}>
           Transcript: {transcriptSource.label}.
         </div> : null}
-        <MessageList key={historyView.current} items={items} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${messageHistory?.historyCursor}`}
+        <MessageList key={historyView.current} items={items} windowRows={windowRows} sig={signature(items, nameSig) + `/${detailsOpen}/${requestSig(client, requests)}/${rawTrace}/${filter}/${paging}/${canPageHarness}/${canPageXmsg}/${mine?.error}/${historyError}/${store.reconnecting}/${wsOpen}/${provisional}/${live?.state}/${typeof target === "string" ? target : "ok"}/${Boolean(mine?.page)}/${mine?.page?.next_cursor}/${messageHistory?.historyCursor}`}
           place={place} names={names} serverNow={serverNow} folds={folds} onWant={(job) => client.want(job)}
           onPlace={save} earlier={laneStatus}
           after={<RequestCards client={client} requests={requests} sig={requestSig(client, requests)} />}
@@ -1801,6 +1866,13 @@ function RequestsView({ client, conversations, selectedKey, now }: {
     }
   }
   const selected = pending.get(selectedKey);
+  const coverage = requestCoverage(client);
+  const decision = selected?.request?.decide;
+  const queue = (verified: boolean) => [...pending].filter(([,r]) =>
+    Boolean(r.request?.decide || r.choice && client.canChoose(r.choice.node)) === verified)
+    .map(([key, row]) => <li key={key}><a href={requestsHref(key)}
+      aria-current={selectedKey === key ? "page" : undefined}>{row.label}</a></li>);
+  const unverified = queue(false);
   const saved = client.choices.get(selectedKey);
   const ui = saved && client.executorRead(saved.node) === "ok" ? saved : undefined;
   const choice = selected?.choice;
@@ -1809,13 +1881,18 @@ function RequestsView({ client, conversations, selectedKey, now }: {
     if (choice && canAnswer && !ui) client.openChoice(choice);
   }, [selectedKey, ui, canAnswer]);
   return (
-    <section class="mc-requests-inbox" aria-label="Requests" data-next-requests>
-      <h2>Requests</h2>
-      <ul aria-label="Pending requests">
-        {[...pending].map(([key, row]) =>
-          <li key={key}><a href={requestsHref(key)} aria-current={selectedKey === key ? "page" : undefined}>{row.label}</a></li>)}
-      </ul>
-      {!pending.size ? <p>No visible pending requests.</p> : null}
+    <section class="mc-requests-inbox mc-split" aria-label="Requests" data-next-requests>
+      <nav aria-label="Pending requests">
+        <h2>Inbox</h2>
+        <h3>Needs you</h3>
+        <ul>{queue(true)}</ul>
+        {unverified.length ? <><h3>Unverified or view only</h3><ul>{unverified}</ul></> : null}
+        {!pending.size ? <p>No visible pending requests.</p> : null}
+        {!coverage.complete ? <p class="mc-muted">Partial coverage · {coverage.unread.join(", ")}</p> : null}
+      </nav>
+      <div class="mc-canvas" key={selectedKey}>
+      <h2>{selected?.label ?? "Requests"}</h2>
+      {!selectedKey ? <p>Select a request to review its details.</p> : null}
       {selectedKey && !selected && (!ui || ui.stage === "form" || ui.stage === "review") ? <p role="status">This exact request is no longer pending or available.</p> : null}
       {selected?.request && selected.request.kind !== "handoff"
         ? <RequestCards client={client} requests={[selected.request]} sig={requestSig(client, [selected.request])} /> : null}
@@ -1851,9 +1928,18 @@ function RequestsView({ client, conversations, selectedKey, now }: {
       {ui?.stage === "unknown" ? <p role="status">Outcome unknown. Check status before acting again.{" "}
         <button type="button" class="mc-btn" disabled={!client.canChoose(ui.node)} onClick={() => client.checkChoice(selectedKey)}>Check status</button></p> : null}
       {ui?.stage === "closed" || ui?.stage === "error" ? <p role="status">{ui.stage === "closed" ? choiceClosedLabel(ui.code) : ui.message}</p> : null}
+      </div>
+      <aside class="mc-inspector">
+      {decision || choice ? <>
+        <h3>Request details</h3>
+        <p>{decision ? "Verified approval" : "Executor choice"}</p>
+        <p>{decision?.node ?? choice?.node} · Generation {decision?.generation ?? choice?.generation}</p>
+        <p>Session · {decision?.session ?? choice?.session_id}</p>
+        <p><Expiry client={client} at={(decision?.expiresAt ?? choice!.expires_at) * 1000} /></p>
+      </> : null}
       <h3>Recent outcomes</h3>
       {recent.length ? <ul>{recent.map((entry) => <li key={entry.key}>{entry.label}</li>)}</ul>
-        : <p>No recent outcomes.</p>}
+        : <p>No recent outcomes.</p>}</aside>
     </section>
   );
 }
@@ -1888,6 +1974,7 @@ export function App({ client }: { client: Client }) {
   const [filters, setFilters] = useState<StreamFilters>(() => loadFilters());
   const [host, setHost] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const lastSession = useRef("");
   const renders = useRef(0);
   renders.current++;
   const onToggleFilter = (key: keyof StreamFilters) => {
@@ -1954,7 +2041,11 @@ export function App({ client }: { client: Client }) {
   const atAddress = new Set(all.filter((c) => !waiting.has(c.key) && requestAtAddress(requests.get(c.key)!)).map((c) => c.key));
   // Always in the picker's top group: anything waiting, or named by an attention item.
   const pinned = new Set([...waiting, ...atAddress, ...all.filter((c) => hasAttention(store, c)).map((c) => c.key)]);
-  if (selected && selected.generation !== 0) rememberLast(selected.key);
+  if (selected && selected.generation !== 0) {
+    rememberLast(selected.key);
+    lastSession.current = selected.key;
+  }
+  const last = all.find(c => c.key === lastSession.current);
 
   let main: ComponentChildren;
   if (client.stopped === "incompatible") {
@@ -2008,10 +2099,10 @@ export function App({ client }: { client: Client }) {
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
         <h1>Mission Control <span class="mc-preview">preview</span></h1>
         <a class="mc-tabs" aria-current={!traffic && !nodeRoute && requestsRoute === null ? "page" : undefined}
-          href={selected ? formatHash(selected) : "#/"}>Sessions</a>
+          href={last ? formatHash(last) : "#/"}>Sessions</a>
         {!client.viewer ? <a class="mc-tabs" aria-current={traffic ? "page" : undefined} href="#/graph">Graph</a> : null}
-        <a class="mc-tabs" aria-current={nodeRoute ? "page" : undefined} href={nodeRoute || nodeHash(selected?.node ?? all[0]?.node ?? "")}
-          hidden={!nodeRoute && !all.length}>Nodes</a>
+        {nodeRoute || all.length ? <a class="mc-tabs" aria-current={nodeRoute ? "page" : undefined}
+          href={nodeRoute || nodeHash(last?.node ?? all[0].node)}>Nodes</a> : null}
         <a class="mc-tabs" aria-current={requestsRoute !== null ? "page" : undefined} href={requestsHref()}>Requests</a>
         <ConnectionStatus client={client} />
         <a class="mc-btn" href="/">Current view</a>
