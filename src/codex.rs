@@ -4991,19 +4991,14 @@ mod readonly_attribution_tests {
         let home = dir.path().canonicalize().unwrap().join("codex-home");
         std::fs::create_dir_all(home.join("thread-writer-locks")).unwrap();
         let mut watches = Vec::with_capacity(200);
-        let mut files = Vec::with_capacity(200);
+        let mut lock_paths = Vec::with_capacity(200);
         for i in 0..200 {
             let root_id = format!("00000000-0000-4000-8000-{i:012x}");
             let lock_path = home
                 .join("thread-writer-locks")
                 .join(format!("{root_id}.lock"));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&lock_path)
-                .unwrap();
-            files.push((root_id.clone(), lock_path, file));
+            std::fs::write(&lock_path, b"").unwrap();
+            lock_paths.push(lock_path);
             let watch = LockLeaseWatch::install(&home, &root_id)
                 .unwrap_or_else(|e| panic!("install failed at root {i}: {e}"));
             watches.push(watch);
@@ -5011,7 +5006,7 @@ mod readonly_attribution_tests {
         for watch in &watches {
             watch.drain_events().unwrap();
         }
-        std::io::Write::write_all(&mut files[0].2, b"x").unwrap();
+        std::fs::write(&lock_paths[0], b"x").unwrap();
         assert!(
             watches[0].drain_events().is_err(),
             "shared kqueue must still report lock discontinuity"
