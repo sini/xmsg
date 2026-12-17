@@ -192,7 +192,7 @@ export function createReviews({ h, Fragment, Component, useNow, decisionBusy }: 
                   : action?.stage === "committing" ? `Waiting for the ${verb} receipt.`
                   : action?.stage === "not_written" ? NOT_WRITTEN
                   : action?.stage === "admitted" ? (verb === "interrupt" ? "Cancel requested." : "The executor admitted the stop.")
-                  : action?.stage === "unknown" ? `The ${verb} may have run. Check executor status.`
+                  : action?.stage === "unknown" ? `The ${verb} outcome is unknown (executor didn't confirm); request ${action.requestId}.`
                   : action?.stage === "refused" ? `${label} refused (${action.code}).` : null}
     </div>;
   }

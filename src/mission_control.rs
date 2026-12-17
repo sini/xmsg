@@ -1034,10 +1034,13 @@ impl Issuer {
         self.commands.observe_executor(view);
     }
 
-    pub(crate) fn recover_commands(&self) -> Result<(), Error> {
-        let mut state = self.authority.locked().map_err(|_| Error::Unavailable)?;
-        command_store::recover(&mut state.conn, command::now_ms())
-            .map_err(|_| Error::Unavailable)?;
+    pub(crate) fn recover_commands(self: &Arc<Self>) -> Result<(), Error> {
+        {
+            let mut state = self.authority.locked().map_err(|_| Error::Unavailable)?;
+            command_store::recover(&mut state.conn, command::now_ms())
+                .map_err(|_| Error::Unavailable)?;
+        }
+        self.resume_admitted_refreshes();
         Ok(())
     }
 

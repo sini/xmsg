@@ -246,6 +246,7 @@
       {"tests": 1, "desc": "MCP agent socket read survives peer close after write"},
       {"tests": 1, "desc": "require user provenance for a Claude session title"},
       {"tests": 2, "desc": "Codex item_completed UserMessage turn_id/ordinal pairing and legacy fallback tests"},
+      {"tests": 3, "desc": "Mission Control admitted executor action refresh, reconnect, and deadline unknown tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

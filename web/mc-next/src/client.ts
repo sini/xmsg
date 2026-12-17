@@ -1203,8 +1203,9 @@ export class Client {
   private receiveSessionAction(msg: ServerMessage): boolean {
     if (msg.type !== "prepared" && msg.type !== "receipt" && msg.type !== "error") return false;
     for (const [key, state] of this.sessionActions) {
-      if (state.stage !== "preparing" && state.stage !== "committing") continue;
-      const correlated = msg.re === state.correlation;
+      if (state.stage !== "preparing" && state.stage !== "committing" &&
+          state.stage !== "admitted" && state.stage !== "unknown") continue;
+      const correlated = (state.stage === "preparing" || state.stage === "committing") && msg.re === state.correlation;
       if (msg.type === "prepared" && state.stage === "preparing" && correlated) {
         if (msg.request_id !== state.requestId) return true;
         this.sessionActions.set(key, reviewMatches(state.target.command, msg)
@@ -1213,12 +1214,13 @@ export class Client {
       } else if (msg.type === "error" && correlated) {
         this.sessionActions.set(key, { ...state, stage: "refused", code: msg.code });
       } else if (msg.type === "receipt" && msg.request_id === state.requestId &&
-          (correlated || (msg.re === undefined && state.stage === "committing"))) {
+          (correlated || (msg.re === undefined &&
+            (state.stage === "committing" || state.stage === "admitted" || state.stage === "unknown")))) {
         if (msg.outcome === "refused") {
           this.sessionActions.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
-        } else if (state.stage === "committing" && msg.outcome === "admitted") {
+        } else if ((state.stage === "committing" || state.stage === "admitted" || state.stage === "unknown") && msg.outcome === "admitted") {
           this.sessionActions.set(key, { ...state, stage: nativeSubmission(msg) });
-        } else if (state.stage === "committing" && msg.re === undefined && msg.outcome === "effect_unknown") {
+        } else if ((state.stage === "committing" || state.stage === "admitted") && msg.re === undefined && msg.outcome === "effect_unknown") {
           this.sessionActions.set(key, { ...state, stage: "unknown" });
         }
       } else {
