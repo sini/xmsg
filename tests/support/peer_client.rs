@@ -126,8 +126,7 @@ async fn independent_peer_history() {
     fs::create_dir(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     seed_native_session(&config, &state, &provider.issuer);
-    let read_port = free_port();
-    let (_collector, _) = start_on(root, &config, &state, Some(read_port)).await;
+    let (_collector, _, read_port) = start_reads(root, &config, &state).await;
     let handle = machine(&config, &state, "peer-reader", &b.node);
     let client = root.join("independent");
     fs::create_dir(&client).unwrap();

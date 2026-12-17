@@ -981,8 +981,8 @@ impl Running {
     }
 }
 
-// The gRPC read subprocess binds internally and does not report its bound port.
-#[cfg(feature = "read-grpc")]
+// Only the independent peer fixture's federation and MAIL listeners still need a port hint.
+#[cfg(all(feature = "mc-contracts", target_os = "linux"))]
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
