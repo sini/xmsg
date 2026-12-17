@@ -187,6 +187,7 @@ pub(super) async fn submit(
             ))
         }
     };
+    let expires_at = message.to.expires_at;
     match fed_send_message(
         state.clone(),
         source.clone(),
@@ -209,6 +210,11 @@ pub(super) async fn submit(
             receipt.exact_target = target;
         }
         Err(AppError::AcceptanceGap) => receipt.acceptance = Acceptance::Gap.into(),
+        Err(AppError::BadRequest(_))
+            if expires_at.is_some_and(|exp| exp <= storage::now_epoch_secs()) =>
+        {
+            receipt.acceptance = Acceptance::Gap.into();
+        }
         Err(AppError::Conflict(_)) => return Err(Status::already_exists("intent conflict")),
         Err(
             AppError::OpDenied(_)
