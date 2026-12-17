@@ -223,7 +223,7 @@ Every action ends in a receipt. Read it before you try again.
 | --- | --- | --- |
 | `admitted` | The executor or daemon durably took it. | Watch the session for the effect. |
 | `refused`, `target_changed` | The session moved on (a new turn or generation, or a changed activity reading) before you confirmed. Nothing was sent. | Re-read the session and decide again. |
-| `refused`, `executor_refused` with `journal_busy` | The executor was busy and recorded nothing. | Send it again. It is safe. |
+| `refused`, `executor_busy` with `journal_busy` or `deadline_expired` | The executor stayed busy after bounded retries and recorded nothing. | Send it again. It is safe. |
 | `refused`, other codes | The executor or node refused it, for example for a missing grant. | Fix the cause; resending won't help. |
 | `executor_unreachable` | Nothing reached the executor or daemon. | Check the node, then send again. |
 | `effect_unknown`, "may have run" | The connection broke after the request was written. | Check the session before acting. Mission Control never resends on its own. |

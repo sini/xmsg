@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{attach_codex_meta, CodexMcpMeta, McpConfig};
+use crate::backoff::{is_precommit_contention_code, jittered_backoff as backoff_delay};
 use crate::mission_control::executor_wire::{exchange_line, ExchangeError};
 
 pub(super) const NAMES: [&str; 4] = ["spawn", "status", "stop", "result"];
@@ -93,19 +94,7 @@ impl Default for ExchangePolicy {
 }
 
 fn jittered_backoff(policy: ExchangePolicy, attempt: usize) -> Duration {
-    let shift = attempt.saturating_sub(1).min(10) as u32;
-    let max_ms = (policy.backoff_base.as_millis() as u64)
-        .saturating_mul(1u64 << shift)
-        .min(policy.backoff_cap.as_millis() as u64);
-    if max_ms == 0 {
-        return Duration::ZERO;
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::from(d.subsec_nanos()));
-    let half = max_ms / 2;
-    let span = (max_ms - half).max(1);
-    Duration::from_millis(half + (nanos % span))
+    backoff_delay(policy.backoff_base, policy.backoff_cap, attempt)
 }
 
 fn exchange_with_timeout(
@@ -256,10 +245,9 @@ fn call_with_policy(
     };
     let is_precommit_contention = |reply: &Value| {
         reply["status"] == "error"
-            && matches!(
-                reply["code"].as_str(),
-                Some("deadline_expired" | "journal_busy")
-            )
+            && reply["code"]
+                .as_str()
+                .is_some_and(is_precommit_contention_code)
     };
     let send_precommit = |command: Value| -> Result<Value, (ExchangeError, Value)> {
         let attempts = policy.max_attempts.max(1);

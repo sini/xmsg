@@ -1508,6 +1508,9 @@ export class RosterRenderer {
                   case "not_pending":
                     label = "Refused: no longer pending";
                     break;
+                  case "executor_busy":
+                    label = "Refused: executor busy, try again";
+                    break;
                   case "executor_unreachable":
                     label = "Refused: executor unreachable";
                     break;
