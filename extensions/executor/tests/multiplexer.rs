@@ -4410,21 +4410,33 @@ fn fixture_call_retries_deadline_expired_on_stop_and_recovers_outcome_unknown_by
     assert_eq!(verbs_seen, vec!["stop", "stop", "lookup"]);
 }
 
+// Asserted via catch_unwind rather than #[should_panic]: the executor census counts only plain "... ok" results.
 #[test]
-#[should_panic(expected = "invalid_configuration")]
 fn fixture_call_refuses_non_retryable_error() {
     use std::os::unix::process::ExitStatusExt;
     use std::process::Output;
 
-    call_with_runner(
-        "bad-1",
-        "stop",
-        json!({"kind":"execution","session_id":"session-1","generation":1}),
-        json!({}),
-        |_| Output {
-            status: std::process::ExitStatus::from_raw(1 << 8),
-            stdout: Vec::new(),
-            stderr: b"invalid_configuration\n".to_vec(),
-        },
+    let panic = std::panic::catch_unwind(|| {
+        call_with_runner(
+            "bad-1",
+            "stop",
+            json!({"kind":"execution","session_id":"session-1","generation":1}),
+            json!({}),
+            |_| Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"invalid_configuration\n".to_vec(),
+            },
+        );
+    })
+    .expect_err("a non-retryable error must not be retried or succeed");
+    let message = panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default();
+    assert!(
+        message.contains("invalid_configuration"),
+        "unexpected panic: {message}"
     );
 }
