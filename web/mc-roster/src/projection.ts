@@ -35,6 +35,11 @@ export type ScopeKind = "fleet" | "attention" | "node" | "executor";
 /** Rows kept per live view; older rows fall off the top. */
 export const LIVE_ROWS_MAX = 500;
 
+export function appendLiveRows(current: LiveRow[], incoming: LiveRow[]): LiveRow[] {
+  const cursor = current.at(-1)?.cursor ?? 0;
+  return [...current, ...incoming.filter(row => row.cursor > cursor)].slice(-LIVE_ROWS_MAX);
+}
+
 /** One owner live view of an executor session generation. Never persisted. */
 export interface LiveState {
   sub: string;
@@ -757,11 +762,7 @@ export class RosterStore {
       case "live_rows": {
         const live = this.live;
         if (!live || live.sub !== msg.sub || live.generation !== msg.generation || live.ended) return false;
-        const last = live.rows.length ? live.rows[live.rows.length - 1].cursor : 0;
-        for (const row of msg.rows) {
-          if (row.cursor > last) live.rows.push(row);
-        }
-        if (live.rows.length > LIVE_ROWS_MAX) live.rows.splice(0, live.rows.length - LIVE_ROWS_MAX);
+        live.rows = appendLiveRows(live.rows, msg.rows);
         live.available = msg.available;
         return true;
       }

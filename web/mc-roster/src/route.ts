@@ -64,3 +64,9 @@ export function formatRoute(route: Route): string {
   if (s.kind === "thread") return `${base}/thread/${enc(s.thread)}`;
   return `${base}/session/${enc(s.node)}/${enc(s.session)}/${s.generation}`;
 }
+
+export function parseLiveHash(hash: string): Extract<RouteSelection, { kind: "session" }> | null {
+  const match = /^#live\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9._-]{1,128})\/([1-9][0-9]{0,15})$/.exec(hash);
+  if (!match) return null;
+  return { kind: "session", node: match[1], session: match[2], generation: Number(match[3]) };
+}

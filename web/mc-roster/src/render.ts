@@ -1,3 +1,4 @@
+import { renderPaneSnapshot } from "./pane-snapshot.ts";
 import { legacyTranscriptNotice } from "./harness-pages.ts";
 import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
 import {
@@ -2128,14 +2129,7 @@ export class RosterRenderer {
         pane.appendChild(note);
       }
       if (cb.pane?.snapshot) {
-        if (cb.pane.snapshot.truncated) {
-          const warn = el("p", "mc-warn", "Pane snapshot truncated.");
-          warn.dataset.keep = "pane-trunc";
-          pane.appendChild(warn);
-        }
-        const pre = el("pre", "mc-pane", cb.pane.snapshot.text);
-        pre.dataset.keep = "pane-pre";
-        pane.appendChild(pre);
+        pane.appendChild(renderPaneSnapshot(cb.pane.snapshot));
       } else if (cb.pane) {
         const status = el("p", "mc-muted", cb.pane.unavailable ? "Pane unavailable." : "Loading pane…");
         status.dataset.keep = "pane-status";
