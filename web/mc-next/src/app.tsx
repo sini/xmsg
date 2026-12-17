@@ -609,7 +609,10 @@ export class MessageList extends Component<ListProps, ReadingState> {
     }
     const el = this.rowForKey(anchor.row);
     if (!el) return false;
-    box.scrollTop += el.getBoundingClientRect().top - box.getBoundingClientRect().top - anchor.offset;
+    const delta = el.getBoundingClientRect().top - box.getBoundingClientRect().top - anchor.offset;
+    // Round the correction symmetrically so WebKit cannot lose a pixel to truncation on every reconnect.
+    const pixels = Math.sign(delta) * Math.round(Math.abs(delta));
+    if (pixels) box.scrollTop += pixels;
     if (el.hasAttribute("data-pending")) return false;
     const view = box.getBoundingClientRect();
     return ![...box.querySelectorAll("[data-pending]")].some((p) => {

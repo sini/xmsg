@@ -4635,12 +4635,12 @@ def cell_control_recovery(run, mode):
         context.close()
 
 
-def cell_mobile_continuity(run):
+def cell_mobile_continuity(run, width=390, height=844):
     """An archive plus conversation stays anchored across network loss and lease rotation."""
     run.fx.harness_tail = True
     run.fx.send_attribution = True
     run.fx.history_before = "older"
-    context = run.browser.new_context(viewport={"width": 390, "height": 844})
+    context = run.browser.new_context(viewport={"width": width, "height": height})
     page = context.new_page()
     page.goto(f"{run.origin}/next/{conv_hash(WS1, LEAD)}", wait_until="domcontentloaded")
     try:
@@ -4650,9 +4650,13 @@ def cell_mobile_continuity(run):
         expect(tx).to_have_count(42)
         expect(xmsg.nth(12)).to_be_attached()
         anchor = region.locator('[data-harness-row="-20"]')
-        anchor.evaluate("el => el.scrollIntoView({block:'start'})")
+        region.dispatch_event("mousedown")
+        anchor.evaluate("el => el.scrollIntoView({block:'start', behavior:'instant'})")
+        expect(anchor).to_be_in_viewport()
         measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
         before = anchor.evaluate(measure)
+        assert abs(before) <= 2, f"fixture did not put the reading row at the top: {before}"
+        positions = []
         page.evaluate("""() => {
             window.continuityLostRows = false;
             const check = () => {
@@ -4671,6 +4675,7 @@ def cell_mobile_continuity(run):
                 assert run.fx.cond.wait_for(lambda: len(frames_of(run.fx, "hello")) >= attempt, timeout=8)
             expect(region.get_by_text("Reconnecting. Showing retained entries.")).to_be_attached()
             expect(page.locator("[data-send]")).to_be_disabled()
+            positions.append((f"{code} #{attempt - 1} offline", anchor.evaluate(measure)))
             pending = [f for f in run.fx.frames[start:] if f["type"] == "hello"]
             assert len(pending) == 1
             assert run.fx.frames[start:] == pending
@@ -4680,14 +4685,43 @@ def cell_mobile_continuity(run):
             expect(anchor).to_be_attached()
             expect(tx).to_have_count(42)
             assert not page.evaluate("window.continuityLostRows")
-            assert abs(anchor.evaluate(measure) - before) <= 2
+            positions.append((f"{code} #{attempt - 1} ready", anchor.evaluate(measure)))
         assert len(frames_of(run.fx, "harness_transcript")) == 1
         assert len(frames_of(run.fx, "history")) == 1
         region.get_by_role("button", name="Load earlier").evaluate("button => button.click()")
         expect(tx).to_have_count(43)
         keys = region.locator("[data-item]").evaluate_all("rows => rows.map(row => row.dataset.item)")
         assert len(keys) == len(set(keys))
-        assert abs(anchor.evaluate(measure) - before) <= 2
+        positions.append(("older page", anchor.evaluate(measure)))
+        print(f"CONTINUITY_ANCHOR {width}x{height} initial={before:.3f} " +
+              " ".join(f"{step}={value:.3f} (delta {value - before:+.3f})" for step, value in positions))
+        cycle = anchor.evaluate("""async row => {
+            const stream = row.closest("[data-stream]");
+            const notices = stream.querySelector("[data-stream-notices]");
+            const spacer = document.createElement("div");
+            const measure = () => row.getBoundingClientRect().top - stream.getBoundingClientRect().top;
+            const settle = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+            const start = measure();
+            const offsets = [];
+            let largestSpacer = 0;
+            notices.append(spacer);
+            for (let i = 0; i < 10; i++) {
+                spacer.style.height = `${19 + i + (i % 4 + 1) / 8}px`;
+                largestSpacer = Math.max(largestSpacer, spacer.getBoundingClientRect().height);
+                await settle();
+                offsets.push(measure());
+                spacer.style.height = "0";
+                await settle();
+                offsets.push(measure());
+            }
+            spacer.remove();
+            return {start, largestSpacer, offsets};
+        }""")
+        drift = max(abs(value - cycle["start"]) for value in cycle["offsets"])
+        print(f"CONTINUITY_NOTICE_CYCLES {width}x{height} cycles=10 max_drift={drift:.3f}")
+        assert cycle["largestSpacer"] > 20, cycle
+        assert all(abs(value - before) <= 2 for _, value in positions), (before, positions)
+        assert drift <= 1, cycle
     finally:
         context.close()
 
@@ -5910,6 +5944,7 @@ CELLS = {
     "control-recovery-silent": lambda run: cell_control_recovery(run, "silent"),
     "control-recovery-quiet": lambda run: cell_control_recovery(run, "quiet"),
     "mobile-continuity": cell_mobile_continuity,
+    "mobile-continuity-ipad": lambda run: cell_mobile_continuity(run, 1536, 1152),
     "mobile-scope-narrows": cell_mobile_scope_narrows,
     "mobile-mask-snapshot": cell_mobile_mask_snapshot,
     "mobile-mask-resume": cell_mobile_mask_resume,
@@ -6034,7 +6069,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
