@@ -59,7 +59,7 @@ impl Issuer {
         let scopes = match &record.grants {
             Grants::Owner => vec![Scope::Fleet],
             Grants::Granted { scope, .. } | Grants::Machine { scope, .. } => scope.clone(),
-            _ => return Ok(status(Status::Denied)),
+            Grants::Delegated { .. } | Grants::Community => return Ok(status(Status::Denied)),
         };
         if !(1..=50).contains(&request.page_size) || request.cursor.len() > 4096 {
             return Ok(status(Status::Invalid));
