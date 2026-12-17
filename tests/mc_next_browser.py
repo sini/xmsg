@@ -236,6 +236,12 @@ class Fixture:
         self.body_reads = 0
         self.legacy = False         # add a session that reports no activity, so no generation
         self.principal = "p_1"
+        self.actor_display = "owner"
+        self.launch_allowed = {"p_1"}
+        self.launch_declared = True
+        self.launch_drop = False
+        self.launch_effects = {}
+        self.launch_prepares = set()
         self.extra_history = []
         self.viewer = False
         self.activity = {}          # endpoint id -> activity override
@@ -508,7 +514,7 @@ class Fixture:
                 self.continuity_sockets.add(conn)
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": caps,
-                "connection": "c_1", "actor": {"principal": self.principal, "display": "owner", "class": "browser",
+                "connection": "c_1", "actor": {"principal": self.principal, "display": self.actor_display, "class": "browser",
                     **({"send_scope": self.send_scope} if "send_attribution" in caps else {}),
                     **({"send_alias": "Ada"} if self.send_attribution else {}),
                     **({"read_scope": self.read_proof()} if "read_continuity" in caps else {})},
@@ -702,6 +708,39 @@ class Fixture:
                     "message": "Select a rollout option.", "selects": [{"name": "option", "title": "Option",
                         "multi": False, "required": True, "options": [{"value": "continue", "title": "Continue"},
                             {"value": "cancel", "title": "Decline rollout"}]}]}}))
+        elif t == "prepare" and msg.get("verb") == "dispatch":
+            rid = msg["request_id"]
+            if self.principal not in self.launch_allowed or not self.launch_declared:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                    "code": "not_found_or_denied", "fatal": False}))
+                return
+            template = self.exec[msg["target"]["node"]]["templates"][0]
+            self.launch_prepares.add(rid)
+            ws_send_text(conn, json.dumps({"v": 1, "type": "prepared", "re": msg["id"], "request_id": rid,
+                "intent": "launch_" + rid, "digest": "sha256:" + "b" * 64, "expires_at": NOW_MS + 60000,
+                "presentation": {"verb": "dispatch", "node": msg["target"]["node"], "selector": msg["target"]["selector"],
+                    "template": template, "params": [{"name": "brief", "value": msg["params"]["brief"]},
+                        {"name": "base", "value": msg["params"].get("base_revision", template["base_revision"])}]}}))
+        elif t == "commit" and msg.get("intent", "").startswith("launch_"):
+            rid = msg.get("request_id")
+            if rid not in self.launch_prepares or msg["intent"] != "launch_" + rid:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                    "code": "not_found_or_denied", "fatal": False}))
+                return
+            receipt = self.launch_effects.setdefault(rid, {"v": 1, "type": "receipt", "request_id": rid,
+                "receipt_id": "launch-receipt-" + rid, "outcome": "admitted", "at": NOW_MS})
+            if self.launch_drop:
+                self.launch_drop = False
+                ws_send_close(conn, 1001, "restart")
+            else:
+                ws_send_text(conn, json.dumps({**receipt, "re": msg["id"]}))
+        elif t == "lookup" and self.launch_effects:
+            receipt = self.launch_effects.get(msg.get("request_id"))
+            if receipt:
+                ws_send_text(conn, json.dumps({**receipt, "lookup": True, "re": msg["id"]}))
+            else:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                    "code": "not_found_or_denied", "fatal": False}))
         elif t == "prepare" and msg.get("verb") == "choose":
             ws_send_text(conn, json.dumps({"v": 1, "type": "prepared", "re": msg["id"], "request_id": msg["request_id"],
                 "intent": "intent_" + msg["request_id"], "digest": "sha256:" + "b" * 64,
@@ -5850,7 +5889,90 @@ def cell_traffic_graph(run):
         context.close()
 
 
+def cell_next_launch(run):
+    launch_template = {"team_id": "approved", "harness": "claude",
+                       "model": {"provider": "fixture", "name": "model"}, "repo_identity": "fixture/repo",
+                       "base_revision": "a" * 40, "profile_mode": "safe", "profile_id": "safe",
+                       "policy_revision": "1", "template_identity": "b" * 64}
+    run.fx.exec[BOX]["templates"] = [launch_template]
+    run.fx.exec[BOX]["commands"] = ["dispatch", "stop"]
+    run.fx.actor_display = "Verified operator"
+    context = run.browser.new_context(viewport=run.viewport)
+    context.add_init_script("""(() => {
+        window.WebSocket = class extends WebSocket {
+            constructor(...args) { super(...args); window.launchSocket = this; }
+        };
+    })()""")
+    page = context.new_page()
+    url = f"{run.origin}/next/#/node/{BOX}"
+
+    def open_launch(target):
+        target.goto(url)
+        target.locator("[data-node-view]").get_by_role("button", name="Launch", exact=True).click()
+        panel = target.locator("[data-next-launch]")
+        panel.get_by_label("Template").select_option("approved")
+        panel.get_by_label("Brief").fill("Check the release notes.")
+        return panel
+
+    try:
+        panel = open_launch(page)
+        expect(panel).to_contain_text("Verified operator")
+        expect(panel).to_contain_text("Principal p_1")
+        panel.get_by_role("button", name="Review launch").click()
+        review = panel.get_by_role("region", name="Review launch")
+        expect(review).to_contain_text("approved · claude")
+        run.fx.launch_drop = True
+        run.fx.hold_continuity_ready = True
+        review.get_by_role("button", name="Confirm launch").click()
+        expect(panel.get_by_text("Launch outcome unknown.")).to_be_visible(timeout=8000)
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(run.fx.held_continuity), timeout=8)
+        conn, ready = run.fx.held_continuity.pop()
+        run.fx.hold_continuity_ready = False
+        ws_send_text(conn, json.dumps(ready))
+        expect(panel.get_by_text("Launch admitted.")).to_be_visible(timeout=8000)
+        prepares = [m for m in frames_of(run.fx, "prepare") if m.get("verb") == "dispatch"]
+        commits = [m for m in frames_of(run.fx, "commit") if m.get("intent", "").startswith("launch_")]
+        assert len(prepares) == len(commits) == 1
+        key = prepares[0]["request_id"]
+        assert commits[0]["request_id"] == key
+        assert [m["request_id"] for m in frames_of(run.fx, "lookup")] == [key]
+        receipt_id = run.fx.launch_effects[key]["receipt_id"]
+        expect(panel).to_contain_text(receipt_id)
+
+        # A deliberate retransmit by the fixture uses the wire key, not a new UI launch.
+        page.evaluate("frame => window.launchSocket.send(JSON.stringify(frame))", {**commits[0], "id": 90000})
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: any(f.get("id") == 90000 for f in run.fx.frames), timeout=5)
+        assert list(run.fx.launch_effects) == [key]
+        assert run.fx.launch_effects[key]["receipt_id"] == receipt_id
+    finally:
+        context.close()
+
+    run.fx.principal = "p_limited"
+    run.fx.actor_display = "Scoped reviewer"
+    run.fx.exec[BOX]["commands"] = ["stop"]
+    denied_context = run.browser.new_context(viewport=run.viewport)
+    try:
+        denied = open_launch(denied_context.new_page())
+        expect(denied).to_contain_text("Scoped reviewer")
+        expect(denied).not_to_contain_text("Verified operator")
+        denied.get_by_role("button", name="Review launch").click()
+        expect(denied).to_contain_text("Launch refused · Template unavailable or not permitted for this sign-in.")
+        assert len(frames_of(run.fx, "prepare")) == 2
+        denied.get_by_role("button", name="Close receipt").click()
+        run.fx.launch_allowed.add("p_limited")
+        run.fx.launch_declared = False
+        denied.get_by_role("button", name="Review launch").click()
+        expect(denied).to_contain_text("Launch refused · Template unavailable or not permitted for this sign-in.")
+        assert len(frames_of(run.fx, "prepare")) == 3
+        assert len(run.fx.launch_effects) == 1
+    finally:
+        denied_context.close()
+
+
 CELLS = {
+    "next-launch": cell_next_launch,
     "traffic-graph": cell_traffic_graph,
     "exact-exchange": cell_exact_exchange,
     "node-view": cell_node_view,
@@ -6006,11 +6128,16 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("launch-drops-receipt-key", "next-launch", "launch.tsx",
+     'type: "commit", request_id: op.key,', 'type: "commit",'),
+    ("launch-filters-before-server", "next-launch", "launch.tsx",
+     'if (op || !template || !actor || !online || !form.reportValidity() || !brief.trim()) return;',
+     'if (!view?.commands?.includes("dispatch") || op || !template || !actor || !online || !form.reportValidity() || !brief.trim()) return;'),
     ("graph-infers-hidden-endpoints", "traffic-graph", "traffic.tsx",
      "endpoints.has(r.from) && endpoints.has(r.to)", "true"),
     ("graph-channel-ignores-edge", "traffic-graph", "traffic.tsx",

@@ -18,9 +18,13 @@ export function nodeRequestKey(client: Client, c: Conversation, row: ExecutorSes
   }
 }
 
+declare const GRAPH_MODULE: string;
+type Launch = ReturnType<typeof import("./launch.tsx").createLaunch>;
+
 export function NodeView({ client, node, conversations, now }: {
   client: Client; node: string; conversations: Conversation[]; now: number;
 }) {
+  const [launch, setLaunch] = useState<Launch>();
   const [inspector, inspect] = useState(() => window.matchMedia("(min-width:1121px)").matches);
   const [selected, select] = useState<string>();
   const store = client.store;
@@ -33,6 +37,7 @@ export function NodeView({ client, node, conversations, now }: {
   if (!available) return <p role="status" data-node-view>{source?.status === "removed_retained" ? "Node removed."
     : source?.history_hidden ? "Node history is masked."
     : source?.status === "denied" ? "Node access denied." : "Node unavailable to this sign-in."}</p>;
+  if (launch) return h(launch, { client, node, back: () => setLaunch(undefined) });
   const endpointRows = conversations.filter((c) => c.node === node);
   const names = new Map(endpointRows.map((c) => [c.id, c.name]));
   const execution = client.executorRead(node) === "ok" ? store.executors.get(node)?.sessions : undefined;
@@ -49,7 +54,12 @@ export function NodeView({ client, node, conversations, now }: {
   return <section class="mc-split" data-node-view aria-label="Node">
     <div class="mc-canvas mc-route-scroll">
       <div class="mc-heading"><h2>{node}</h2>
-        <span>{source.status.replaceAll("_", " ")}</span><a class="mc-btn" href={`#/graph?node=${encodeURIComponent(node)}`}>Graph</a><button class="mc-btn" type="button" aria-expanded={inspector}
+        <span>{source.status.replaceAll("_", " ")}</span><a class="mc-btn" href={`#/graph?node=${encodeURIComponent(node)}`}>Graph</a>
+        {!client.viewer ? <button class="mc-btn" type="button" onClick={() => {
+          const module = GRAPH_MODULE;
+          void import(module).then(m => setLaunch(() => m.createLaunch(h, useState, useEffect)));
+        }}>
+          Launch</button> : null}<button class="mc-btn" type="button" aria-expanded={inspector}
         onClick={() => inspect(!inspector)}>Details</button></div>
       <h3>Sessions and services</h3>
       <ul>{endpointRows.map((c) => {
