@@ -5967,7 +5967,7 @@ MUTANTS = [
     ("graph-channel-ignores-edge", "traffic-graph", "traffic.tsx",
      'channel\n      ? { kind: addressNode(from) && addressNode(to) ? "endpoint" : "node", from, to } : undefined', "undefined"),
     ("graph-exchange-follows-new-source-epoch", "traffic-graph", "traffic.tsx",
-     "activity.state_epoch !== receipt.state_epoch ||", ""),
+     'selectReceiptBody(client.store, row, row.to)?.kind !== "recipient" ||', ""),
     ("graph-configured-shows-observed-edges", "traffic-graph", "traffic.tsx",
      "const drawn = configured ? [] : routes.filter", "const drawn = routes.filter"),
     ("node-link-follows-replacement", "node-view", "app.tsx",
