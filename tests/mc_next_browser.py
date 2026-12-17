@@ -5844,7 +5844,7 @@ MUTANTS = [
      'channel ? { kind: "node", from, to } : undefined', "undefined"),
     ("node-link-follows-replacement", "node-view", "app.tsx",
      " && (!exactRoute || exactConversationHash(c) === location)", ""),
-    ("node-review-ignores-grant", "node-view", "app.tsx",
+    ("node-review-ignores-grant", "node-view", "node.tsx",
      ' && client.canDecide(c.node)', ""),
     ("node-review-follows-rebound-execution", "node-view", "app.tsx",
      "nodeRequestKey(client, witnessed, r, serverNow) === requestsRoute", "true"),
