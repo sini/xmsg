@@ -21,13 +21,21 @@ for target in TARGETS[1:]:
 def run(feature, options):
     flags = ["--features", feature] if feature else []
     command = [*COMMAND, *flags, "--", *options]
-    result = subprocess.run(
-        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-    )
+    # Child diagnostics can split a libtest line when stderr shares stdout.
+    result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode or "--list" not in options:
-        print(result.stdout, flush=True)
+        print(result.stderr, result.stdout, sep="\n", flush=True)
     result.check_returncode()
-    return result.stdout
+    headers = re.findall(
+        r"^\s*Running (?:unittests )?\S+\.rs \(.+$", result.stderr, re.M
+    )
+    if "--list" in options:
+        groups = re.split(r"^\d+ tests?, \d+ benchmarks?$", result.stdout, flags=re.M)
+    else:
+        groups = re.split(r"^test result: ok\..*$", result.stdout, flags=re.M)
+    if len(groups) != len(headers) + 1 or groups[-1].strip():
+        raise SystemExit("incomplete contract test output")
+    return "\n".join(header + "\n" + group for header, group in zip(headers, groups))
 
 
 def cases(log, pattern):
