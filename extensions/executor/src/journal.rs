@@ -1779,6 +1779,16 @@ fn replay_stored(
         None => Ok(None),
         Some((prior, body)) => {
             let mut reply: ControlReply = serde_json::from_str(&body).map_err(storage)?;
+            let native: Option<String> = tx.query_row(
+                "SELECT n.state FROM admissions a JOIN native_operations n ON n.admission_id=a.id
+                 WHERE a.principal=?1 AND a.request_id=?2",
+                params![principal, id], |row| row.get(0),
+            ).optional().map_err(metadata_error)?;
+            match native.as_deref() {
+                Some("not_written") => reply.receipt.submission = Submission::NotWritten,
+                Some("unknown") => reply.receipt.submission = Submission::Unknown,
+                _ => {}
+            }
             let reconnect:Option<String>=tx.query_row("SELECT n.command FROM admissions a JOIN native_operations n ON n.admission_id=a.id WHERE a.principal=?1 AND a.request_id=?2 AND a.verb='\"resume\"' AND n.state IN('reconnected','reconnect_unknown')",params![principal,id],|r|r.get(0)).optional().map_err(metadata_error)?;
             if let Some(raw) = reconnect {
                 reply.reconnect = Some(serde_json::from_str(&raw).map_err(storage)?);

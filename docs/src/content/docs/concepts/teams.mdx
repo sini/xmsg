@@ -307,6 +307,12 @@ still needs a correlated worker reply to establish completion. For an
 executor-launched Codex worker, the registration hook suppresses the ordinary
 resumed-thread unavailable notice. This does not establish delivery.
 
+For a native session operation, only an explicit
+[`not_written` receipt](/reference/executor-contracts/#planned-native-submission-receipts)
+proves the executor abandoned that submission before writing. If the
+result is unknown, reconcile the original request. The lead must never
+create a replacement task merely because a receipt was lost.
+
 A real parity pilot needs a reviewed host/runtime envelope and per-capability
 outcomes, no production secrets/data or external task targets, no ambient
 control grants, explicit models/accounts and budgets, and observed stop/cleanup.

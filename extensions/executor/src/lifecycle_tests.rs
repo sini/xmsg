@@ -7786,70 +7786,34 @@ fn f1_f2_pre_write_busy_recovers_and_settled_op_is_never_clobbered() {
         .unwrap();
     let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
 
-    let journal_path = {
-        let j = f.service.journal.lock().unwrap();
-        j.db.busy_timeout(std::time::Duration::from_millis(500))
-            .unwrap();
-        j.db.path().unwrap().to_owned()
-    };
-    let blocker = rusqlite::Connection::open(&journal_path).unwrap();
-    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
-
-    let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
-    let busy_res = {
+    thread_local! {
+        static BLOCKER: std::cell::RefCell<Option<rusqlite::Connection>> = const { std::cell::RefCell::new(None) };
+    }
+    fn release_writer(_: i32) -> bool {
+        BLOCKER.with(|slot| slot.take().unwrap().execute_batch("ROLLBACK").unwrap());
+        false
+    }
+    let (mut end, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    {
+        let mut j = f.service.journal.lock().unwrap();
+        let blocker = rusqlite::Connection::open(j.db.path().unwrap()).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        BLOCKER.with(|slot| slot.replace(Some(blocker)));
+        j.db.busy_handler(Some(release_writer)).unwrap();
         let mut writer = crate::supervisor::DeadlineIo::new(
-            &mut w_end,
+            &mut end,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
         )
         .unwrap();
-        f.service.journal.lock().unwrap().write_reserved_native(
-            &sub_n,
-            frame_n.clone(),
-            &|| Ok(102),
-            &mut writer,
-        )
-    };
-    assert_eq!(busy_res.unwrap_err(), ErrorCode::JournalBusy);
-    assert!(read_wire(w_end, r_end).is_empty());
-
-    let (op_state, sess_state): (String, String) = {
-        let j = f.service.journal.lock().unwrap();
-        (
-            j.db.query_row(
-                "SELECT state FROM native_operations WHERE admission_id=?1",
-                [n_id],
-                |r| r.get(0),
-            )
-            .unwrap(),
-            j.db.query_row("SELECT state FROM sessions WHERE id='session-1'", [], |r| {
-                r.get(0)
-            })
-            .unwrap(),
-        )
-    };
-    assert_eq!(op_state, "submitting");
-    assert_ne!(sess_state, "unknown");
-
-    blocker.execute_batch("ROLLBACK").unwrap();
-    drop(blocker);
-
-    // Retry after lock release succeeds.
-    let (mut w_end2, r_end2) = std::os::unix::net::UnixStream::pair().unwrap();
-    let ok_res = {
-        let mut writer = crate::supervisor::DeadlineIo::new(
-            &mut w_end2,
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        )
-        .unwrap();
-        f.service.journal.lock().unwrap().write_reserved_native(
-            &sub_n,
-            frame_n.clone(),
-            &|| Ok(103),
-            &mut writer,
-        )
-    };
-    assert!(ok_res.unwrap());
-    assert!(!read_wire(w_end2, r_end2).is_empty());
+        assert!(j
+            .write_reserved_native(&sub_n, frame_n.clone(), &|| Ok(102), &mut writer)
+            .unwrap());
+        BLOCKER.with(|slot| assert!(slot.borrow().is_none()));
+        j.db.busy_handler(None).unwrap();
+    }
+    let wire = read_wire(end, reader);
+    assert_eq!(String::from_utf8_lossy(&wire).lines().count(), 1);
+    assert_eq!(serde_json::from_slice::<Frame>(&wire).unwrap(), frame_n);
 
     // Re-running on the already-submitted op returns RequestConflict and preserves 'submitted'
     // without poisoning sessions.
@@ -7941,7 +7905,7 @@ fn f2_post_write_failure_marks_submitting_op_unknown_and_preserves_error() {
 }
 
 #[test]
-fn f1_f2_commit_contention_marks_unknown_without_resending() {
+fn f1_f2_pre_write_commit_contention_rechecks_before_one_write() {
     let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
     let n_id = queue(&f);
     let sub_n = f
@@ -7955,9 +7919,6 @@ fn f1_f2_commit_contention_marks_unknown_without_resending() {
     let frame_n = f.driver.begin(sub_n.command.clone()).unwrap();
 
     // A rollback-journal reader blocks COMMIT (EXCLUSIVE lock) without blocking BEGIN IMMEDIATE.
-    // Use SQLite's busy_handler so the test deterministically observes SQLITE_BUSY on tx.commit(),
-    // fails the commit with JournalBusy, and only then releases the reader so native_write_unknown
-    // can commit 'unknown'.
     type BusyHook = Box<dyn FnMut(i32) -> bool>;
     thread_local! {
         static BUSY_HOOK: std::cell::RefCell<Option<BusyHook>> =
@@ -8012,7 +7973,7 @@ fn f1_f2_commit_contention_marks_unknown_without_resending() {
     });
 
     let (mut w_end, r_end) = std::os::unix::net::UnixStream::pair().unwrap();
-    let err = {
+    let written = {
         let mut writer = crate::supervisor::DeadlineIo::new(
             &mut w_end,
             std::time::Instant::now() + std::time::Duration::from_secs(2),
@@ -8023,15 +7984,15 @@ fn f1_f2_commit_contention_marks_unknown_without_resending() {
             .lock()
             .unwrap()
             .write_reserved_native(&sub_n, frame_n, &|| Ok(102), &mut writer)
-            .unwrap_err()
+            .unwrap()
     };
     releaser.join().unwrap();
-    assert_eq!(err, ErrorCode::JournalBusy);
+    assert!(written);
     let wire = read_wire(w_end, r_end);
     assert_eq!(
         String::from_utf8_lossy(&wire).lines().count(),
-        0,
-        "pre-write commit contention must not write a frame: {wire:?}"
+        1,
+        "pre-write commit retry must write once: {wire:?}"
     );
 
     let op_state: String = {
@@ -8043,7 +8004,76 @@ fn f1_f2_commit_contention_marks_unknown_without_resending() {
         )
         .unwrap()
     };
-    assert_eq!(op_state, "submitting");
+    assert_eq!(op_state, "submitted");
+}
+
+#[test]
+fn reserved_prompt_restart_or_expiry_reports_not_written() {
+    for restart in [false, true] {
+        let mut f = fixture_with_turn_budget_in(false, i64::MAX, Some(4), None);
+        let id = queue(&f);
+        let sub = f
+            .service
+            .journal
+            .lock()
+            .unwrap()
+            .reserve_native(id, &f.driver, EPOCH, &|| Ok(101))
+            .unwrap()
+            .unwrap();
+        let frame = f.driver.begin(sub.command.clone()).unwrap();
+        let (mut end, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        if restart {
+            drop(f.service);
+            f.service = ControlService::open(
+                &f.configuration.paths.journal,
+                xmsg::client::current_uid(),
+                f.configuration.control.clone(),
+                ProvisionedCredentials::from_bytes(OWNER, APPROVAL_PROOF).unwrap(),
+            )
+            .unwrap();
+            crate::supervisor::reconcile_on_start(
+                &f.configuration.paths.runtime_root,
+                &f.service,
+                102,
+            )
+            .unwrap();
+        } else {
+            let mut writer =
+                crate::supervisor::DeadlineIo::new(&mut end, std::time::Instant::now()).unwrap();
+            let err = f
+                .service
+                .journal
+                .lock()
+                .unwrap()
+                .write_reserved_native(&sub, frame, &|| Ok(102), &mut writer)
+                .unwrap_err();
+            assert_eq!(err, ErrorCode::DeadlineExpired);
+        }
+        assert!(read_wire(end, reader).is_empty());
+        assert_eq!(state(&f, id), "not_written");
+        let mut j = f.service.journal.lock().unwrap();
+        let reply = j
+            .lookup_attested(
+                "worker",
+                &crate::protocol::LookupArgs {
+                    request_id: "send".into(),
+                    spawn: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            reply.receipt.submission,
+            crate::protocol::Submission::NotWritten
+        );
+        let active: Option<String> =
+            j.db.query_row(
+                "SELECT active_turn FROM sessions WHERE id='session-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active, None);
+    }
 }
 
 #[test]
@@ -8110,6 +8140,21 @@ fn f7_crash_between_pre_write_commit_and_write_frame_stays_unknown_and_never_res
     assert_eq!(retry_err, ErrorCode::RequestConflict);
     let wire = read_wire(w2, r2);
     assert!(wire.is_empty(), "unknown op must never resend: {wire:?}");
+    let mut journal = f.service.journal.lock().unwrap();
+    journal.settle_unwritten(None).unwrap();
+    let reply = journal
+        .lookup_attested(
+            "worker",
+            &crate::protocol::LookupArgs {
+                request_id: "send".into(),
+                spawn: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        reply.receipt.submission,
+        crate::protocol::Submission::Unknown
+    );
 }
 
 #[test]
@@ -9219,7 +9264,7 @@ fn f1_commit_contention_arms_keep_outcome_known_and_never_mark_committed() {
     let mut j = f.service.journal.lock().unwrap();
     j.db.busy_timeout(std::time::Duration::ZERO).unwrap();
     let err = j
-        .write_reserved_frames(&sub, frames, &|| Ok(102), &mut writer)
+        .write_reserved_frames(&sub, frames, &|| Ok(102), &mut writer, || {})
         .unwrap_err();
     assert_eq!(err, ErrorCode::JournalBusy);
     drop(writer);

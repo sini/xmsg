@@ -305,6 +305,12 @@ class Fixture:
                 "presentation": {"verb": "send", "node": target["node"], "endpoint": target["endpoint"],
                                  "incarnation": target["incarnation"], "state_epoch": target["state_epoch"],
                                  "params": [{"name": "text", "value": msg["params"]["text"]}]}}))
+        elif t == "commit" and msg["request_id"] == getattr(self, "unwritten_request", None):
+            ws_send_text(conn, json.dumps({
+                "v": 1, "type": "receipt", "re": msg["id"], "request_id": msg["request_id"],
+                "receipt_id": "r_unwritten", "at": NOW_MS, "outcome": "admitted",
+                "executor": {"receipt": {"submission": "not_written"}},
+            }))
         elif t == "commit" and msg["request_id"] in self.held_requests:
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "receipt", "re": msg["id"], "request_id": msg["request_id"],
@@ -664,6 +670,10 @@ def cell_interrupt(browser, origin, fx):
         assert prepared[0]["target"]["selector"] == {
             "kind": "turn", "session_id": "ops-session", "generation": 2, "turn_id": "turn-7"}, prepared[0]
         assert not [f for f in sent if f.get("type") == "commit"], "an interrupt committed before its confirmation"
+        fx.unwritten_request = prepared[0]["request_id"]
+        page.get_by_role("button", name="Confirm interrupt").click()
+        expect(page.get_by_text("Nothing was sent", exact=False)).to_be_visible()
+        expect(page.get_by_text("Cancel requested", exact=True)).to_have_count(0)
         assert not page.errors, page.errors
     finally:
         context.close()
@@ -2302,7 +2312,7 @@ CELLS = [
     ("three status signals are distinct and consistent", cell_signals),
     ("each empty state has its explanation", cell_empty_states),
     ("disabled actions show a reason", cell_actions),
-    ("interrupt: offered only on a headless turn, prepared without a commit, resume unsupported", cell_interrupt),
+    ("interrupt: headless turn, explicit confirmation, unwritten receipt, resume unsupported", cell_interrupt),
     ("restart: offered only after an interrupt, labelled a restart, prepared without a commit", cell_restart),
     ("reconnect: a submitted decision looks up its original request", cell_decision_reconnect),
     ("reconnect: pending answers and decisions stop auto-checking at the original deadline", cell_request_lookup_budget),

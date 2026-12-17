@@ -692,6 +692,7 @@ enum Admission {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Submission {
+    NotWritten,
     NotAttempted,
     Submitted,
     Unknown,
@@ -2098,6 +2099,11 @@ fn classify(
                     && !matches!(target, LifecycleTarget::Execution { generation: expected, .. }
                         | LifecycleTarget::Turn { generation: expected, .. } if expected != generation) =>
                 {
+                    if matches!(receipt.submission, Submission::NotWritten)
+                        && !matches!(receipt.observed_effect, ObservedEffect::NotObserved)
+                    {
+                        return ExecutorOutcome::EffectUnknown;
+                    }
                     let session_id = result.dispatch.map(|dispatch| dispatch.session_id);
                     if dispatch != session_id.is_some()
                         || session_id
@@ -3549,6 +3555,20 @@ mod tests {
             panic!("expected an admitted interrupt, got {outcome:?}");
         };
         assert_eq!(receipt["admission"]["state"], "durable");
+        let unwritten = admitted.replace("not_attempted", "not_written");
+        let (outcome, _) = command_roundtrip(
+            "vec-interrupt-ok",
+            ExecutorAction::Interrupt {
+                session_id: "session-1",
+                generation: 1,
+                turn_id: "turn-2",
+            },
+            &unwritten,
+        )
+        .await;
+        assert!(
+            matches!(outcome, ExecutorOutcome::Admitted { receipt, .. } if receipt["submission"] == "not_written")
+        );
         // An admission for another generation is not this interrupt's.
         let (outcome, _) = command_roundtrip(
             "vec-interrupt-ok",

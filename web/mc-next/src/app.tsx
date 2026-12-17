@@ -12,7 +12,7 @@ import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/cha
 import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
 import { type ChannelMessageRow, type ResolvedAddressName, selectReceiptBody, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
-import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady } from "../../mc-roster/src/commands.ts";
+import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady, NOT_WRITTEN } from "../../mc-roster/src/commands.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type ChoiceTarget, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
@@ -1362,6 +1362,7 @@ function SessionActionStatus({ client, conv }: { client: Client; conv: Conversat
               data-interrupt-state={verb === "interrupt" ? action?.stage : undefined}>
               {action?.stage === "preparing" ? `Preparing ${verb} for review.`
                 : action?.stage === "committing" ? `Waiting for the ${verb} receipt.`
+                : action?.stage === "not_written" ? NOT_WRITTEN
                 : action?.stage === "admitted" ? (verb === "interrupt" ? "Cancel requested." : "The executor admitted the stop.")
                 : action?.stage === "unknown" ? `The ${verb} may have run. Check executor status.`
                 : action?.stage === "refused" ? `${label} refused (${action.code}).` : null}

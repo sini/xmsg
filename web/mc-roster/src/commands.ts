@@ -224,3 +224,11 @@ export function approvalDecisionKey(node: string, sessionId: string, generation:
 export function choiceKey(node: string, sessionId: string, generation: number, choiceId: string): string {
   return `${node}:${sessionId}:${generation}:${choiceId}`;
 }
+
+export const NOT_WRITTEN = "Nothing was sent to the session. You can try again with a new request.";
+
+export function nativeSubmission(receipt: CommandReceipt): "not_written" | "unknown" | "admitted" {
+  const result = receipt.executor as { receipt?: { submission?: unknown } } | undefined;
+  const state = receipt.outcome === "admitted" && result?.receipt?.submission;
+  return state === "not_written" || state === "unknown" ? state : "admitted";
+}

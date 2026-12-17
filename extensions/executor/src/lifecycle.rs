@@ -469,6 +469,29 @@ impl Journal {
         tx.commit().map_err(crate::journal::metadata_error)
     }
 
+    // Only the runtime holding the frames may cross the submitting -> unknown fence.
+    pub(crate) fn settle_unwritten(&mut self, id: Option<i64>) -> Result<(), ErrorCode> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(journal::metadata_error)?;
+        tx.execute(
+            "UPDATE sessions SET active_turn=NULL, state=CASE WHEN state='working' THEN 'background' ELSE state END
+             WHERE EXISTS (SELECT 1 FROM native_operations n WHERE n.session_id=sessions.id
+               AND n.generation=sessions.generation AND n.state='submitting' AND n.rpc_id IS NULL
+               AND (?1 IS NULL OR n.admission_id=?1) AND json_extract(n.command,'$.command')='prompt'
+               AND json_extract(n.command,'$.turn_id')=sessions.active_turn)",
+            [id],
+        ).map_err(journal::metadata_error)?;
+        tx.execute(
+            "UPDATE native_operations SET state='not_written' WHERE state='submitting'
+             AND rpc_id IS NULL AND (?1 IS NULL OR admission_id=?1)",
+            [id],
+        )
+        .map_err(journal::metadata_error)?;
+        tx.commit().map_err(journal::metadata_error)
+    }
+
     pub(crate) fn submit_native(
         &mut self,
         id: i64,
@@ -481,7 +504,9 @@ impl Journal {
         let Some(submission) = self.reserve_native(id, driver, epoch, clock)? else {
             return Ok(false);
         };
-        let frames = match driver.begin_frames(submission.command.clone()) {
+        // Cancellation preparation also consumes parked choices. Publish it only after commit.
+        let mut staged = driver.clone();
+        let frames = match staged.begin_frames(submission.command.clone()) {
             Ok(frames) => frames,
             Err(_) => {
                 self.db.execute("UPDATE native_operations SET state='not_supported' WHERE admission_id=?1 AND state='submitting'",[id]).map_err(crate::journal::metadata_error)?;
@@ -493,7 +518,8 @@ impl Journal {
                 return Err(ErrorCode::NotSupported);
             }
         };
-        let res = self.write_reserved_frames(&submission, frames, clock, writer);
+        let res =
+            self.write_reserved_frames(&submission, frames, clock, writer, || *driver = staged);
         if let Err(err) = res {
             if !matches!(
                 err,
@@ -515,7 +541,7 @@ impl Journal {
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
     ) -> Result<bool, ErrorCode> {
-        self.write_reserved_frames(submission, vec![frame], clock, writer)
+        self.write_reserved_frames(submission, vec![frame], clock, writer, || {})
     }
 
     /// Writes a reserved operation's frames in order; the last one is the operation itself.
@@ -525,14 +551,15 @@ impl Journal {
         frames: Vec<crate::framing::Frame>,
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
+        fenced: impl FnOnce(),
     ) -> Result<bool, ErrorCode> {
         let frame = frames.last().ok_or(ErrorCode::Storage)?.clone();
         let id = submission.admission_id;
         let epoch = &submission.binding.transport_epoch;
         let policy = self.runtime_policy.clone();
-        let mut write_attempted = false;
-        let result = (|| {
-            let tx = self
+        let deadline = writer.deadline();
+        let reserved = crate::runtime_process::retry_metadata(self, deadline, |journal| {
+            let tx = journal
                 .db
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(journal::metadata_error)?;
@@ -570,8 +597,25 @@ impl Journal {
                 params![id, epoch],
             )
             .map_err(journal::metadata_error)?;
-            tx.commit().map_err(journal::metadata_error)?;
-            write_attempted = true;
+            if std::time::Instant::now() >= deadline {
+                return Err(ErrorCode::DeadlineExpired);
+            }
+            tx.commit().map_err(journal::metadata_error)
+        });
+        if let Err(error) = reserved {
+            let code = match error {
+                crate::supervisor::SupervisorError::Journal(code) => code,
+                _ => ErrorCode::Storage,
+            };
+            if matches!(code, ErrorCode::JournalBusy | ErrorCode::DeadlineExpired) {
+                self.settle_unwritten(Some(id))?;
+            } else {
+                let _ = self.native_write_unknown(submission);
+            }
+            return Err(code);
+        }
+        fenced();
+        let result = (|| {
             for frame in &frames {
                 crate::framing::write_frame(writer, frame).map_err(|_| ErrorCode::Storage)?;
             }
@@ -589,9 +633,7 @@ impl Journal {
             tx2.commit().map_err(journal::metadata_error)
         })();
         if let Err(error) = result {
-            if write_attempted || error != ErrorCode::JournalBusy {
-                let _ = self.native_write_unknown(submission);
-            }
+            let _ = self.native_write_unknown(submission);
             return Err(error);
         }
         Ok(true)

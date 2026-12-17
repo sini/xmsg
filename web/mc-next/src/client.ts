@@ -18,7 +18,7 @@ import { DecodeError, decodeServerMessage, utf8ByteLength } from "../../mc-roste
 import type { HarnessLiveRow, HarnessPage, ServerMessage, TextItem, RecipientReceipt, ReadContinuity } from "../../mc-roster/src/protocol.ts";
 import { TextReadRetry } from "../../mc-roster/src/text-read.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, RosterStore, transcriptKey, readScopeAllows } from "../../mc-roster/src/projection.ts";
-import { choiceAnswers, choiceSubmitReady, executorAllowsCommand, interruptReason, reviewMatches } from "../../mc-roster/src/commands.ts";
+import { choiceAnswers, choiceSubmitReady, executorAllowsCommand, interruptReason, reviewMatches, nativeSubmission } from "../../mc-roster/src/commands.ts";
 import type { ChoiceUi, ExecutorCommand } from "../../mc-roster/src/commands.ts";
 import type { PreparedCommand } from "../../mc-roster/src/protocol.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
@@ -49,7 +49,7 @@ type SessionActionState = {
 } & (
   | { stage: "preparing" | "committing"; correlation: number }
   | { stage: "review"; prepared: PreparedCommand }
-  | { stage: "admitted" | "unknown" }
+  | { stage: "admitted" | "unknown" | "not_written" }
   | { stage: "refused"; code: string }
 );
 
@@ -1087,7 +1087,7 @@ export class Client {
 
   sessionActionBusy(conv: Conversation, verb: SessionAction): boolean {
     const prior = this.sessionActions.get(conv.key);
-    if (!prior || prior.stage === "refused") return false;
+    if (!prior || prior.stage === "refused" || prior.stage === "not_written") return false;
     if (prior.stage !== "admitted" || prior.target.command.verb === "stop") return true;
     if (verb === "stop") return false;
     const target = this.sessionTarget(conv, verb);
@@ -1149,7 +1149,7 @@ export class Client {
         if (msg.outcome === "refused") {
           this.sessionActions.set(key, { ...state, stage: "refused", code: msg.code ?? "denied" });
         } else if (state.stage === "committing" && msg.outcome === "admitted") {
-          this.sessionActions.set(key, { ...state, stage: "admitted" });
+          this.sessionActions.set(key, { ...state, stage: nativeSubmission(msg) });
         } else if (state.stage === "committing" && msg.re === undefined && msg.outcome === "effect_unknown") {
           this.sessionActions.set(key, { ...state, stage: "unknown" });
         }

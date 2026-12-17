@@ -758,6 +758,9 @@ class Fixture:
                 self.held.append({**receipt, "outcome": "admitted"})
             elif mode == "unknown":
                 ws_send_text(conn, json.dumps({**receipt, "outcome": "effect_unknown"}))
+            elif mode == "not_written":
+                ws_send_text(conn, json.dumps({**receipt, "outcome": "admitted",
+                    "executor": {"receipt": {"submission": "not_written"}}}))
             elif mode.startswith("refuse:"):
                 ws_send_text(conn, json.dumps({**receipt, "outcome": "refused", "code": mode.split(":", 1)[1]}))
             else:
@@ -4036,6 +4039,12 @@ def cell_interrupt_confirm(run):
         expect(page.get_by_role("button", name="Review stop")).to_be_enabled()
         offer_interrupt(run.fx, "turn-2", push=True)
         expect(interrupt).to_be_enabled()
+        run.fx.decide_mode = "not_written"
+        interrupt.click()
+        review.get_by_role("button", name="Confirm interrupt").click()
+        expect(page.locator("[data-interrupt-state='not_written']")).to_contain_text("Nothing was sent")
+        expect(interrupt).to_be_enabled()
+        assert len(frames_of(run.fx, "commit")) == 2
     finally:
         context.close()
 

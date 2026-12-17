@@ -2,7 +2,7 @@ import { legacyTranscriptNotice } from "./harness-pages.ts";
 import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
 import {
   approvalDecisionKey, choiceClosedLabel, choiceKey, choiceReceiptLabel, choiceSubmitReady, executorCommandEnabled, interruptReason,
-  restartReason, reviewText, workReadiness,
+  restartReason, reviewText, workReadiness, nativeSubmission, NOT_WRITTEN,
 } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
 import {
@@ -2536,10 +2536,12 @@ export class RosterRenderer {
       box.appendChild(el("h5", undefined, "Command receipt"));
       if (command.receipt.transport_phase === "connecting") {
         box.appendChild(el("p", undefined, "Waiting for the executor"));
-      } else if (command.receipt.outcome === "effect_unknown") {
+      } else if (command.receipt.outcome === "effect_unknown" || nativeSubmission(command.receipt) === "unknown") {
         const warning = el("p", "mc-warn", `${verb} may have run. The executor did not confirm the outcome.`);
         warning.setAttribute("role", "alert");
         box.appendChild(warning);
+      } else if (nativeSubmission(command.receipt) === "not_written") {
+        box.appendChild(el("p", "mc-warn", NOT_WRITTEN));
       } else if (command.request.verb === "interrupt" && command.receipt.outcome === "admitted") {
         // Admission is not the cancellation; the executor scope reports what became of it.
         box.appendChild(el("p", undefined, "Cancel requested"));

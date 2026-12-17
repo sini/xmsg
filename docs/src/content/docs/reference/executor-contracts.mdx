@@ -340,6 +340,25 @@ returns historical information, not fresh authority or another execution.
 Different input under the same ID conflicts. Status/result identify provenance;
 a finished ACP turn or a model saying “done” is not a verified completed task.
 
+#### Planned native submission receipts
+
+| Submission | What to do |
+| --- | --- |
+| `not_attempted` | Admission alone does not prove a write. Look up the original request before acting. |
+| `not_written` | The executor closed this operation before any frame could be written. If the action is still wanted, make a new request against the current target. |
+| `unknown` | A write may have happened. Check the original operation and session. Never resend automatically. |
+| `submitted` | The adapter received a submission attempt. Check the observed effect separately. |
+| `not_supported` | The adapter does not implement this operation. |
+
+For example, if the journal is busy before the first write, the executor
+keeps the same frames and checks the grant, execution, turn and deadline
+again within the original time limit. Exhaustion or restart before the
+write barrier gives `not_written`. A crash after that barrier can leave
+`unknown` even if no response arrived. Next and Classic display the
+submission state when included in a command receipt. A cached admission
+can predate the terminal outcome. Use executor Lookup for the latest
+evidence until Mission Control supports refresh.
+
 Strict steer addresses an active generation/turn. It neither starts a new turn
 nor silently queues a prompt. Interrupt concerns the turn and never falls back
 to session stop/kill. A failed or synthetic cancelled response leaves the turn
