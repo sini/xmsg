@@ -4510,8 +4510,37 @@ pub(super) mod tests {
 
         let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
         let dir = tempfile::tempdir().unwrap();
-        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
-        let (_, native, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let mut config = super::super::tests::config(&oidc.issuer());
+        config.grants = serde_json::from_value(json!([{
+            "name":"launch-test-approver", "match":{"subject":{"iss":oidc.issuer(),"sub":"launch-test-limited"}},
+            "preset":"approver", "scope":[{"kind":"node","node":"fixture.node"}], "expires_at":"never"
+        }]))
+        .unwrap();
+        let mut issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, config).await;
+        let (browser, native, _) =
+            super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let limited = issuer
+            .authority
+            .login_with_grants(
+                &crate::enroll_ca::VerifiedClaims {
+                    provider: oidc.issuer(),
+                    iss: oidc.issuer(),
+                    sub: "launch-test-limited".into(),
+                    email: None,
+                    email_verified: false,
+                    hd: None,
+                    groups: vec![],
+                    display_name: None,
+                    preferred_username: None,
+                },
+                &oidc.issuer(),
+                None,
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_ne!(browser.record.principal, limited.record.principal);
         let socket = dir.path().canonicalize().unwrap().join("executor.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -4528,8 +4557,18 @@ pub(super) mod tests {
         view.templates[0].backend = Some(super::super::executor_wire::ExecutorBackend::Tmux);
         view.sessions.push(attested_executor_session());
         issuer.observe_executor(&mut view);
+        let declared = executor_dispatch(3, now_ms());
+        assert!(matches!(
+            prepare(
+                &issuer,
+                &limited.record,
+                "ws",
+                executor_dispatch(3, now_ms())
+            ),
+            Err(Refusal::NOT_FOUND | Refusal::FORBIDDEN)
+        ));
         let stop = executor_stop(2, now_ms());
-        for (request, vector, outcome) in [
+        for (request, vector, outcome, record, carrier) in [
             (
                 executor_dispatch(1, now_ms()),
                 include_bytes!(
@@ -4537,6 +4576,18 @@ pub(super) mod tests {
                 )
                 .as_slice(),
                 "admitted",
+                &native.record,
+                "http",
+            ),
+            (
+                declared,
+                include_bytes!(
+                    "../../tests/vectors/executor-lifecycle/v1/dispatch_admitted_reply.json"
+                )
+                .as_slice(),
+                "admitted",
+                &browser.record,
+                "ws",
             ),
             (
                 stop,
@@ -4545,10 +4596,12 @@ pub(super) mod tests {
                 )
                 .as_slice(),
                 "refused",
+                &native.record,
+                "http",
             ),
         ] {
             let expected_verb = request.verb_str();
-            let approved = prepare(&issuer, &native.record, "http", request).unwrap();
+            let approved = prepare(&issuer, record, carrier, request).unwrap();
             if expected_verb == "stop" {
                 assert_eq!(
                     approved.body["presentation"]["params"][0]["value"],
@@ -4561,11 +4614,11 @@ pub(super) mod tests {
                 fail_commit_audit(&issuer);
                 let id = approved.body["request_id"].as_str().unwrap();
                 assert_eq!(
-                    commit(&issuer, &native.record, "http", &approved).err(),
+                    commit(&issuer, record, carrier, &approved).err(),
                     Some(Refusal::UNAVAILABLE)
                 );
                 assert_eq!(
-                    lookup(&issuer, &native.record, "http", id).err(),
+                    lookup(&issuer, record, carrier, id).err(),
                     Some(Refusal::NOT_FOUND)
                 );
                 assert!(tokio::time::timeout(
@@ -4576,7 +4629,7 @@ pub(super) mod tests {
                 .is_err());
                 restore_commit_audit(&issuer);
             }
-            let pending = commit(&issuer, &native.record, "http", &approved).unwrap();
+            let pending = commit(&issuer, record, carrier, &approved).unwrap();
             let (stream, _) =
                 tokio::time::timeout(std::time::Duration::from_secs(3), listener.accept())
                     .await
@@ -4604,7 +4657,7 @@ pub(super) mod tests {
             bytes.push(b'\n');
             stream.get_mut().write_all(&bytes).await.unwrap();
             let receipt = issuer
-                .await_executor_receipt(&native.record, pending)
+                .await_executor_receipt(record, pending)
                 .await
                 .unwrap();
             assert_eq!(receipt.body["outcome"], outcome);
@@ -4627,8 +4680,21 @@ pub(super) mod tests {
                     "durable"
                 );
             }
-            let replay = commit(&issuer, &native.record, "http", &approved).unwrap();
+            let replay = commit(&issuer, record, carrier, &approved).unwrap();
             assert_eq!(receipt.body["executor"], replay.body["executor"]);
+            assert_eq!(receipt.body["receipt_id"], replay.body["receipt_id"]);
+            let recovered = lookup(
+                &issuer,
+                record,
+                carrier,
+                approved.body["request_id"].as_str().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(receipt.body["receipt_id"], recovered.body["receipt_id"]);
+            assert!(
+                no_connection(&listener).await,
+                "same request submitted a second command"
+            );
         }
     }
 

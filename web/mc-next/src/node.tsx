@@ -4,6 +4,7 @@ import { resolveAddressName, type ChannelRow } from "../../mc-roster/src/project
 import type { ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
 import { describeStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { type Conversation, attestedGeneration, choiceRequestKey, decisionKey, exactConversationHash, requestsHref } from "./model.ts";
+import { createLaunch } from "./launch.tsx";
 import type { Client } from "./client.ts";
 
 export function nodeRequestKey(client: Client, c: Conversation, row: ExecutorSessionRow, now: number): string | undefined {
@@ -19,9 +20,11 @@ export function nodeRequestKey(client: Client, c: Conversation, row: ExecutorSes
 }
 
 export function createNode(h: typeof makeElement, Fragment: typeof fragment, useEffect: typeof effect, useState: typeof state) {
+  const Launch = createLaunch(h, useState, useEffect);
   return function NodeView({ client, node, conversations, now }: {
     client: Client; node: string; conversations: Conversation[]; now: number;
   }) {
+    const [launch, setLaunch] = useState(false);
     const [inspector, inspect] = useState(() => window.matchMedia("(min-width:1121px)").matches);
     const [selected, select] = useState<string>();
     const store = client.store;
@@ -34,6 +37,7 @@ export function createNode(h: typeof makeElement, Fragment: typeof fragment, use
     if (!available) return <p role="status" data-node-view>{source?.status === "removed_retained" ? "Node removed."
       : source?.history_hidden ? "Node history is masked."
       : source?.status === "denied" ? "Node access denied." : "Node unavailable to this sign-in."}</p>;
+    if (launch) return h(Launch, { client, node, back: () => setLaunch(false) });
     const endpointRows = conversations.filter((c) => c.node === node);
     const names = new Map(endpointRows.map((c) => [c.id, c.name]));
     const execution = client.executorRead(node) === "ok" ? store.executors.get(node)?.sessions : undefined;
@@ -50,7 +54,9 @@ export function createNode(h: typeof makeElement, Fragment: typeof fragment, use
     return <section class="mc-split" data-node-view aria-label="Node">
       <div class="mc-canvas mc-route-scroll">
         <div class="mc-heading"><h2>{node}</h2>
-          <span>{source.status.replaceAll("_", " ")}</span><a class="mc-btn" href={`#/graph?node=${encodeURIComponent(node)}`}>Graph</a><button class="mc-btn" type="button" aria-expanded={inspector}
+          <span>{source.status.replaceAll("_", " ")}</span><a class="mc-btn" href={`#/graph?node=${encodeURIComponent(node)}`}>Graph</a>
+          {!client.viewer ? <button class="mc-btn" type="button" onClick={() => setLaunch(true)}>
+            Launch</button> : null}<button class="mc-btn" type="button" aria-expanded={inspector}
           onClick={() => inspect(!inspector)}>Details</button></div>
         <h3>Sessions and services</h3>
         <ul>{endpointRows.map((c) => {
