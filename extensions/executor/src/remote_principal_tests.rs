@@ -227,6 +227,76 @@ fn teams_agent_dispatch_requires_its_own_grant_and_exact_brief_lead() {
     );
 }
 
+#[test]
+fn teams_stop_forwarding_rechecks_generation_and_scopes_lookup() {
+    let f = base();
+    let principal = format!("agent:lead@{PEER}");
+    let c = configuration(
+        &f,
+        true,
+        [Verb::Status, Verb::Stop]
+            .into_iter()
+            .map(|verb| grant(&principal, verb, GrantTarget::NodeSessions {}))
+            .collect(),
+    );
+    let service = service(&c);
+    assert_eq!(
+        state(&as_owner(&service, dispatch_request("launch"))),
+        "allowed"
+    );
+    let remote = json!({"principal":principal,"peer":PEER,"requested_at":NOW*1000});
+    let run = |command: Value, actor: &Value| {
+        call(&service, json!({"session_control":command,"remote":actor}))
+    };
+    let stop = |operation, generation| {
+        json!({
+            "operation_id":operation,
+            "action":{"stop":{
+                "node":c.control.local_host,
+                "session_id":"session-1",
+                "generation":generation,
+                "turn_id":null,
+            }},
+        })
+    };
+    let stale = run(json!({"prepare":stop("stale",2)}), &remote);
+    assert_eq!(stale["result"]["failure"], "stale", "{stale}");
+    let prepare = run(json!({"prepare":stop("stop-original",1)}), &remote);
+    let token = prepare["result"]
+        .get("prepared")
+        .unwrap_or_else(|| panic!("{prepare}"));
+    let foreign = run(
+        json!({"lookup":{"operation_id":"stop-original"}}),
+        &json!({"principal":"remote:collector.fixture/https://other.issuer#lead","peer":PEER,"requested_at":NOW*1000}),
+    );
+    assert_eq!(foreign["result"]["failure"], "not_found", "{foreign}");
+    {
+        let journal = service.journal.lock().unwrap();
+        assert_eq!(
+            journal
+                .db
+                .execute(
+                    "UPDATE sessions SET generation=2 WHERE id='session-1' AND generation=1",
+                    [],
+                )
+                .unwrap(),
+            1
+        );
+    }
+    let commit = run(json!({"commit":token}), &remote);
+    assert_eq!(commit["result"]["failure"], "stale", "{commit}");
+    let journal = service.journal.lock().unwrap();
+    let stopped: i64 = journal
+        .db
+        .query_row(
+            "SELECT COUNT(*) FROM admissions WHERE request_id='stop-original'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stopped, 0);
+}
+
 // FS-3 (dispatch): a remote dispatch grant admits and the launch recheck names `remote:`.
 #[test]
 fn remote_dispatch_runs_as_the_remote_principal_and_rechecks_its_receipt() {

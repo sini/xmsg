@@ -27,6 +27,7 @@ const MAX_TOKEN_LEN: usize = 128;
 const MAX_BRIEF_LEN: usize = 256 * 1024;
 const MAX_LEAD_ADDR_LEN: usize = 512;
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
+pub(crate) const TEAMS_EXECUTOR_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS session_launches (
@@ -194,15 +195,24 @@ fn stored_to_result(operation_id: &str, stored: StoredLaunch) -> LaunchResult {
     )
 }
 
-fn executor_exchange(socket: &Path, command: Value) -> Result<Value, ExchangeError> {
+pub(crate) fn executor_exchange(socket: &Path, command: Value) -> Result<Value, ExchangeError> {
+    executor_exchange_checked(socket, command, Duration::from_secs(30), || true)
+}
+
+pub(crate) fn executor_exchange_checked(
+    socket: &Path,
+    command: Value,
+    timeout: Duration,
+    before_write: impl FnOnce() -> bool,
+) -> Result<Value, ExchangeError> {
     let mut bytes = serde_json::to_vec(&command).map_err(|_| ExchangeError::MalformedRequest)?;
     bytes.push(b'\n');
     let raw = exchange_line(
         socket,
         &bytes,
         MAX_REPLY_BYTES,
-        Duration::from_secs(30),
-        || true,
+        timeout,
+        before_write,
         || {},
     )?;
     serde_json::from_slice::<Value>(&raw).map_err(|_| ExchangeError::Ambiguous)
@@ -231,6 +241,32 @@ pub fn create_launch(
     executor_socket: Option<&Path>,
     target_allowed: bool,
     req: &LaunchRequest,
+) -> LaunchResult {
+    create_with_binding(
+        db,
+        local_node,
+        actor,
+        executor_socket,
+        target_allowed,
+        req,
+        None,
+    )
+}
+
+pub(super) struct TeamsBinding<'a> {
+    pub peer: &'a str,
+    pub brief: &'a str,
+    pub recheck: &'a dyn Fn() -> bool,
+}
+
+pub(super) fn create_with_binding(
+    db: &Arc<Mutex<Connection>>,
+    local_node: &str,
+    actor: &str,
+    executor_socket: Option<&Path>,
+    target_allowed: bool,
+    req: &LaunchRequest,
+    teams: Option<TeamsBinding<'_>>,
 ) -> LaunchResult {
     let Some(key) = req.key.as_ref() else {
         return failure_result(LaunchFailure::Invalid);
@@ -309,11 +345,16 @@ pub fn create_launch(
         }
     }
 
-    let executor_req_id = format!(
-        "launch:{}",
-        hex::encode(Sha256::digest(
-            format!("{actor}:{}", key.operation_id).as_bytes()
-        ))
+    let executor_req_id = teams.as_ref().map_or_else(
+        || {
+            format!(
+                "launch:{}",
+                hex::encode(Sha256::digest(
+                    format!("{actor}:{}", key.operation_id).as_bytes()
+                ))
+            )
+        },
+        |teams| crate::team_brief::remote_request(teams.peer, &key.operation_id),
     );
     let mut command = json!({
         "request": {
@@ -327,29 +368,52 @@ pub fn create_launch(
     if let Some(lead_address) = req.lead_address.as_deref() {
         command["lead_address"] = json!(lead_address);
     }
+    if let Some(teams) = &teams {
+        command["remote"] = json!({
+            "peer": teams.peer,
+            "principal": actor,
+            "requested_at": chrono::Utc::now().timestamp_millis(),
+        });
+        command["request"]["args"]["requested"] = json!({
+            "initial_message": teams.brief,
+            "replyable_brief_required": true,
+        });
+    }
 
-    let (next_state, session_id, generation) = match executor_exchange(socket, command) {
-        Ok(reply) if reply["status"] == "ok" => {
-            let result = &reply["result"];
-            let receipt = &result["receipt"];
-            if receipt["authorization"]["state"] == "denied" {
-                (LaunchState::Refused, None, None)
-            } else if let (Some(sid), Some(gen)) = (
-                result["dispatch"]["session_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty()),
-                receipt["admission"]["generation"]
-                    .as_u64()
-                    .filter(|g| *g > 0 && i64::try_from(*g).is_ok()),
-            ) {
-                (LaunchState::Admitted, Some(sid.to_string()), Some(gen))
-            } else {
-                (LaunchState::Unknown, None, None)
+    let timeout = teams
+        .as_ref()
+        .map_or(Duration::from_secs(30), |_| TEAMS_EXECUTOR_TIMEOUT);
+    let (next_state, session_id, generation) =
+        match executor_exchange_checked(socket, command, timeout, || {
+            teams.as_ref().is_none_or(|teams| (teams.recheck)())
+        }) {
+            Ok(reply) if reply["status"] == "ok" => {
+                let result = &reply["result"];
+                let receipt = &result["receipt"];
+                if receipt["authorization"]["state"] == "denied" {
+                    (LaunchState::Refused, None, None)
+                } else if teams
+                    .as_ref()
+                    .is_some_and(|teams| result["initial_message_id"].as_str() != Some(teams.brief))
+                {
+                    (LaunchState::Unknown, None, None)
+                } else if let (Some(sid), Some(gen)) = (
+                    result["dispatch"]["session_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty()),
+                    receipt["admission"]["generation"]
+                        .as_u64()
+                        .filter(|g| *g > 0 && i64::try_from(*g).is_ok()),
+                ) {
+                    (LaunchState::Admitted, Some(sid.to_string()), Some(gen))
+                } else {
+                    (LaunchState::Unknown, None, None)
+                }
             }
-        }
-        Ok(reply) if reply["status"] == "error" => (LaunchState::Refused, None, None),
-        Ok(_) | Err(_) => (LaunchState::Unknown, None, None),
-    };
+            Ok(reply) if reply["status"] == "error" => (LaunchState::Refused, None, None),
+            Err(ExchangeError::Withdrawn) => (LaunchState::Refused, None, None),
+            Ok(_) | Err(_) => (LaunchState::Unknown, None, None),
+        };
 
     if let Ok(conn) = db.lock() {
         let _ = conn.execute(

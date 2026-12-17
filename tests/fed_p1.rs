@@ -2,6 +2,9 @@ mod agy_env;
 mod short_sock;
 #[path = "support/spawn.rs"]
 mod spawn;
+#[cfg(feature = "mail-grpc")]
+#[path = "support/teams_handback.rs"]
+mod teams_handback;
 mod write_exe;
 use agy_env::ScrubAgyEnv;
 use std::collections::HashMap;

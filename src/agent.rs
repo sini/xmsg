@@ -1924,6 +1924,143 @@ pub async fn handle_agent_frame(
         | AgentFrame::ExecutorLaunchLookup { .. } => Err(AppError::BadRequest(
             "registration and launch lookup are handled at stream level".to_string(),
         )),
+        AgentFrame::RemoteTeamsSpawn {
+            target_node,
+            operation,
+            template,
+            brief,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            ..
+        } => {
+            #[cfg(feature = "mail-grpc")]
+            {
+                let Some(fed) = state.fed_state.as_ref() else {
+                    return Ok(serde_json::json!({
+                        "status":"unavailable", "code":"federation_not_configured",
+                    }));
+                };
+                let (caller, owner) = team_brief_caller(
+                    state,
+                    caller_trace,
+                    codex_session.as_deref(),
+                    codex_thread.as_deref(),
+                    codex_turn.as_deref(),
+                )?;
+                let endpoint = {
+                    let db = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+                    let endpoint = team_brief_endpoint(state, &db, &caller, &owner)?;
+                    let managed: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM executor_launch_tags
+                         WHERE address=?1 AND harness=?2 AND registration=?3)",
+                            rusqlite::params![
+                                endpoint.session,
+                                endpoint.harness,
+                                endpoint.registration
+                            ],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+                    if managed {
+                        return Ok(serde_json::json!({"status":"refused","code":"managed_spawn"}));
+                    }
+                    endpoint
+                };
+                crate::fed::teams::spawn(fed, &target_node, endpoint, &operation, template, brief)
+                    .await
+            }
+            #[cfg(not(feature = "mail-grpc"))]
+            {
+                let _ = (
+                    target_node,
+                    operation,
+                    template,
+                    brief,
+                    codex_session,
+                    codex_thread,
+                    codex_turn,
+                );
+                let code = if state.fed_state.is_some() {
+                    "cross_host_teams_unsupported"
+                } else {
+                    "federation_not_configured"
+                };
+                Ok(serde_json::json!({"status":"refused","code":code}))
+            }
+        }
+        AgentFrame::RemoteTeamsExecution {
+            target_node,
+            session_id,
+            generation,
+            result,
+            stop_operation,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            ..
+        } => {
+            #[cfg(feature = "mail-grpc")]
+            {
+                let Some(fed) = state.fed_state.as_ref() else {
+                    return Ok(
+                        serde_json::json!({"status":"unavailable","code":"federation_not_configured"}),
+                    );
+                };
+                let (caller, owner) = team_brief_caller(
+                    state,
+                    caller_trace,
+                    codex_session.as_deref(),
+                    codex_thread.as_deref(),
+                    codex_turn.as_deref(),
+                )?;
+                let endpoint = {
+                    let db = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+                    team_brief_endpoint(state, &db, &caller, &owner)?
+                };
+                if let Some(key) = stop_operation {
+                    return crate::fed::teams::stop(
+                        fed,
+                        &target_node,
+                        &endpoint,
+                        session_id,
+                        generation,
+                        &key,
+                    )
+                    .await;
+                }
+                crate::fed::teams::read(
+                    fed,
+                    &target_node,
+                    &endpoint,
+                    session_id,
+                    generation,
+                    result,
+                )
+                .await
+            }
+            #[cfg(not(feature = "mail-grpc"))]
+            {
+                let _ = (
+                    target_node,
+                    session_id,
+                    generation,
+                    result,
+                    stop_operation,
+                    codex_session,
+                    codex_thread,
+                    codex_turn,
+                );
+                Ok(serde_json::json!({"status":"refused","code":"cross_host_teams_unsupported"}))
+            }
+        }
         AgentFrame::RemoteSessionLaunchCreate {
             target_node,
             operation_id,
@@ -2419,6 +2556,24 @@ pub async fn handle_agent_frame(
                         crate::storage::now_epoch_secs(),
                     )?
                 };
+                #[cfg(feature = "mail-grpc")]
+                if let Some(federation) = state.fed_state.clone() {
+                    let publication = state.db.lock().ok().and_then(|db| {
+                        crate::team_brief::remote_publication(
+                            &db,
+                            &message_id,
+                            &state.node_name,
+                            crate::storage::now_epoch_secs(),
+                        )
+                        .ok()
+                        .flatten()
+                    });
+                    if let Some((node, completion)) = publication {
+                        tokio::spawn(async move {
+                            crate::fed::teams::publish(&federation, &node, completion).await;
+                        });
+                    }
+                }
                 let _ = state.notify_tx.send(message_id);
                 return Ok(serde_json::json!({
                     "status":"ok", "reply":{"pushOutcome":"stored","reply_id":reply.reply_id},

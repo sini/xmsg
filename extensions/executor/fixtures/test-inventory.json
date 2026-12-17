@@ -558,6 +558,7 @@
   "remote_principal_tests::revoking_the_remote_record_refuses_remote_admission_and_recheck_only",
   "remote_principal_tests::the_shared_remote_envelope_runs_as_its_remote_principal",
   "remote_principal_tests::teams_agent_dispatch_requires_its_own_grant_and_exact_brief_lead",
+  "remote_principal_tests::teams_stop_forwarding_rechecks_generation_and_scopes_lookup",
   "resume_reconnect_and_new_generation_load_are_explicitly_different",
   "runtime_config::tests::a_runtime_root_too_long_for_its_sockets_is_refused_at_read",
   "runtime_config::tests::check_admits_only_the_approval_approver_and_names_each_refusal",

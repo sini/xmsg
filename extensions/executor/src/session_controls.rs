@@ -75,6 +75,35 @@ pub(crate) enum CommandResult {
     Failure(Failure),
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForwardedFrame {
+    pub session_control: ForwardedCall,
+    pub remote: crate::control::RemoteCaller,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ForwardedCall {
+    Prepare(Command),
+    Commit(Approval),
+    Lookup { operation_id: String },
+}
+
+impl ForwardedCall {
+    pub(crate) fn stop_node(&self) -> Result<Option<&str>, ErrorCode> {
+        let command = match self {
+            Self::Prepare(command) => command,
+            Self::Commit(approval) => &approval.command,
+            Self::Lookup { .. } => return Ok(None),
+        };
+        match &command.action {
+            CommandAction::Stop(execution) => Ok(Some(&execution.node)),
+            CommandAction::Interrupt(_) => Err(ErrorCode::NotSupported),
+        }
+    }
+}
+
 impl Command {
     fn request(&self, node: &str, deadline: Option<i64>) -> Result<ControlRequest, ErrorCode> {
         let (reference, action, target) = match &self.action {

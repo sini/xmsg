@@ -239,7 +239,10 @@ impl ControlService {
             } else if !frame.teams_capabilities {
                 Err(ErrorCode::MalformedFrame)
             } else {
-                Ok(serde_json::json!({"brief_status_projection":true}))
+                Ok(serde_json::json!({
+                    "brief_status_projection":true,
+                    "remote_session_controls": true,
+                }))
             };
             return reply(&mut stream, result);
         }
@@ -262,6 +265,12 @@ impl ControlService {
                 Ok(bytes) => write_frame(&mut stream, &bytes),
                 Err(code) => reply::<ControlReply>(&mut stream, Err(code)),
             };
+        }
+        if let Ok(frame) =
+            serde_json::from_slice::<crate::journal::session_controls::ForwardedFrame>(&body)
+        {
+            let result = self.forwarded_session_control(peer, frame, &body);
+            return reply(&mut stream, result);
         }
         let result = (|| {
             if self.bridge_configured() || self.owner_trust_enabled() {

@@ -64,6 +64,34 @@ async fn connect(
     policy: Arc<PeersMap>,
     address: &str,
 ) -> Result<PreparedDirect, AppError> {
+    connect_selected(fs, peer, policy, address, None).await
+}
+
+#[cfg(feature = "mail-grpc")]
+pub(crate) async fn connect_grpc(fs: &FedState, name: &str) -> Result<PreparedDirect, AppError> {
+    let policy = fs.current_peers();
+    let peer = policy
+        .get(name)
+        .filter(|peer| !peer.leaf)
+        .ok_or_else(|| AppError::UnknownPeer(name.into()))?;
+    let address = policy
+        .grpc_address(name)
+        .ok_or_else(|| AppError::PeerUnreachable("direct gRPC endpoint not configured".into()))?;
+    tokio::time::timeout(
+        crate::fed::FED_SEND_CONNECT_TIMEOUT,
+        connect_selected(fs, peer, policy.clone(), address, Some(b"h2")),
+    )
+    .await
+    .map_err(|_| AppError::PeerUnreachable("direct gRPC connect deadline".into()))?
+}
+
+async fn connect_selected(
+    fs: &FedState,
+    peer: &PeerConfig,
+    policy: Arc<PeersMap>,
+    address: &str,
+    alpn: Option<&[u8]>,
+) -> Result<PreparedDirect, AppError> {
     let (chain, key, current) = fs.dial_credentials();
     if !Arc::ptr_eq(&current, &policy) {
         return Err(AppError::PeerRejected("discovery policy changed".into()));
@@ -78,10 +106,23 @@ async fn connect(
     let tcp = TcpStream::connect(address)
         .await
         .map_err(|e| AppError::PeerUnreachable(format!("connecting to {}: {e}", peer.name)))?;
-    let tls = connector
+    let tls_connector = match alpn {
+        Some(protocol) => {
+            let mut config = (**connector.config()).clone();
+            config.alpn_protocols = vec![protocol.to_vec()];
+            tokio_rustls::TlsConnector::from(Arc::new(config))
+        }
+        None => (*connector).clone(),
+    };
+    let tls = tls_connector
         .connect(name, tcp)
         .await
         .map_err(|e| crate::fed::map_tls_connect_error(&peer.name, e))?;
+    if alpn.is_some_and(|protocol| tls.get_ref().1.alpn_protocol() != Some(protocol)) {
+        return Err(AppError::PeerRejected(
+            "direct gRPC peer did not negotiate HTTP/2".into(),
+        ));
+    }
     let authority = crate::fed::CurrentLeaf::outbound(fs, connector.admission_mode(), &tls)?;
     if !Arc::ptr_eq(&fs.current_peers(), &policy) {
         return Err(AppError::PeerRejected("discovery policy changed".into()));

@@ -776,6 +776,49 @@ impl ControlService {
     ) -> Result<ControlReply, ErrorCode> {
         self.lifecycle_from_frame(stream, call, None, None)
     }
+    pub(crate) fn forwarded_session_control(
+        &self,
+        peer: auth::PeerWitness,
+        frame: crate::journal::session_controls::ForwardedFrame,
+        bytes: &[u8],
+    ) -> Result<crate::journal::session_controls::CommandResult, ErrorCode> {
+        use crate::journal::session_controls::ForwardedCall;
+        use sha2::{Digest, Sha256};
+        if !self.owner_trust || !frame.remote.valid() {
+            return Err(ErrorCode::CallerScopeUnproven);
+        }
+        let node = frame.session_control.stop_node()?;
+        let input_digest = match (&frame.session_control, node) {
+            (ForwardedCall::Commit(approval), Some(node)) => {
+                approval.admission_digest(node, Some(&frame.remote))?
+            }
+            _ => hex::encode(Sha256::digest(bytes)),
+        };
+        let binding = auth::CallBinding {
+            peer,
+            call_nonce: self.call_nonce()?,
+            input_digest,
+        };
+        let owner = auth::principal(self.attestor.as_ref(), &binding, self.uid)?;
+        let principal = auth::TrustedPrincipal::remote(owner, frame.remote)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut journal = self.lock_journal_with_backoff(deadline)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(ErrorCode::DeadlineExpired);
+        }
+        match frame.session_control {
+            ForwardedCall::Prepare(command) => {
+                journal.prepare_session_control(&principal, command, self.clock.as_ref())
+            }
+            ForwardedCall::Commit(approval) => {
+                journal.commit_session_control(&principal, approval, self.clock.as_ref())
+            }
+            ForwardedCall::Lookup { operation_id } => {
+                journal.lookup_session_control(&principal, &operation_id)
+            }
+        }
+    }
+
     /// A call with `remote` is accepted only on a connection that qualifies as `owner` under
     /// owner trust, and then runs as the remote principal, never as `owner`.
     pub(crate) fn lifecycle_from_frame(

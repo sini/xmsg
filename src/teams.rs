@@ -5,6 +5,7 @@ mod contract {
         }
     }
     pub mod teams {
+        #[allow(clippy::large_enum_variant)]
         pub mod v1 {
             include!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -19,6 +20,11 @@ pub use contract::teams::v1;
 #[cfg(feature = "mail-grpc")]
 pub(crate) mod rpc {
     tonic::include_proto!("xmsg.teams.v1");
+}
+
+#[cfg(feature = "mail-grpc")]
+pub(crate) mod control_rpc {
+    tonic::include_proto!("xmsg.sessions.v1");
 }
 
 use crate::session_reads::wire::{ExecutionRef, LaunchFailure, OperationKey};

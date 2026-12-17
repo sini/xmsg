@@ -92,6 +92,11 @@ fn configured(db: &Arc<Db>) -> Option<Arc<Target>> {
     Weak::ptr_eq(installed, &Arc::downgrade(db)).then(|| config.clone())
 }
 
+#[cfg(feature = "mail-grpc")]
+pub(crate) fn session_control_socket(db: &Arc<Db>) -> Option<PathBuf> {
+    configured(db).map(|target| target.config.socket.clone())
+}
+
 /// The Mission Control identity a collector asks for.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

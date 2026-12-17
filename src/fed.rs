@@ -4282,6 +4282,10 @@ pub static MAIL_CUSTODY_CHECKPOINT: std::sync::OnceLock<fn(bool)> = std::sync::O
 pub mod link;
 #[cfg(feature = "mail-grpc")]
 pub mod messaging;
+#[cfg(feature = "mail-grpc")]
+pub(crate) mod teams;
+#[cfg(feature = "mail-grpc")]
+mod teams_control;
 
 async fn fed_session_launch_create_handler(
     State(fed_state): State<Arc<FedState>>,

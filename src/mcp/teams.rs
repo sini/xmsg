@@ -210,11 +210,11 @@ fn call_with_policy(
         return remote_call(
             config,
             name,
-            &caller,
             target_node,
             key,
             args,
             policy.attempt_timeout,
+            meta,
         );
     }
     let Some(socket) = &config.executor_lifecycle_socket else {
@@ -514,15 +514,14 @@ fn call_with_policy(
 fn remote_call(
     config: &McpConfig,
     name: &str,
-    caller: &Caller,
     target_node: &str,
     key: &str,
     args: &Value,
     timeout: Duration,
+    meta: &CodexMcpMeta,
 ) -> Value {
     let string = |k| args.get(k).and_then(Value::as_str).filter(|s| token(s));
-    let request_id = crate::team_brief::scoped_request(&caller.address, key);
-    let payload = match name {
+    let mut payload = match name {
         "spawn" => {
             let Some(team) = string("team_id") else {
                 return response("refused", "invalid_team");
@@ -533,19 +532,16 @@ fn remote_call(
             else {
                 return response("refused", "invalid_brief");
             };
-            let lead_address = (args.get("lead").and_then(Value::as_str) == Some("self"))
-                .then(|| caller.address.clone());
             json!({
-                "action": "remote_session_launch_create",
+                "action": "remote_teams_spawn",
                 "schema_version": crate::surface::MCP_SCHEMA_VERSION,
                 "target_node": target_node,
-                "operation_id": request_id,
-                "template_id": team,
+                "operation": key,
+                "template": team,
                 "brief": brief,
-                "lead_address": lead_address,
             })
         }
-        "status" => {
+        "status" | "result" | "stop" => {
             let Some((session, generation)) = string("session_id").zip(
                 args["generation"]
                     .as_u64()
@@ -554,53 +550,20 @@ fn remote_call(
                 return response("refused", "invalid_execution");
             };
             json!({
-                "action": "remote_session_get_execution",
+                "action": "remote_teams_execution",
                 "schema_version": crate::surface::MCP_SCHEMA_VERSION,
                 "target_node": target_node,
                 "session_id": session,
                 "generation": generation,
+                "result": name == "result",
+                "stop_operation": (name == "stop").then_some(key),
             })
-        }
-        "result" => {
-            let Some((session, _generation)) = string("session_id").zip(
-                args["generation"]
-                    .as_u64()
-                    .filter(|g| *g > 0 && i64::try_from(*g).is_ok()),
-            ) else {
-                return response("refused", "invalid_execution");
-            };
-            let from_addr = format!("{session}@{target_node}");
-            let inbox = json!({
-                "action": "inbox",
-                "schema_version": crate::surface::MCP_SCHEMA_VERSION,
-                "limit": 50,
-            });
-            let Ok(line) = exchange_with_timeout(&config.agent_sock, inbox, MAX_FRAME, timeout)
-            else {
-                return response("unavailable", "daemon_unreachable");
-            };
-            let Ok(reply) = serde_json::from_slice::<Value>(&line) else {
-                return response("unavailable", "daemon_reply_invalid");
-            };
-            let items: Vec<Value> = reply["messages"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter(|m| m["from"].as_str() == Some(from_addr.as_str()))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            return json!({
-                "status": "ok",
-                "execution": {"executor": target_node, "session_id": session},
-                "messages": items,
-            });
         }
         _ => return response("refused", "unsupported"),
     };
+    attach_codex_meta(&mut payload, meta);
 
-    let effect = name == "spawn";
+    let effect = matches!(name, "spawn" | "stop");
     let line = match exchange_with_timeout(&config.agent_sock, payload, MAX_FRAME, timeout) {
         Ok(line) => line,
         Err(ExchangeError::Unreachable | ExchangeError::Unattested | ExchangeError::Withdrawn) => {
@@ -608,7 +571,11 @@ fn remote_call(
         }
         Err(_) => {
             return if effect {
-                response("effect_unknown", "executor_reply_unconfirmed")
+                json!({
+                    "status": "effect_unknown",
+                    "code": "executor_reply_unconfirmed",
+                    "request_id": key,
+                })
             } else {
                 response("unavailable", "executor_reply_unconfirmed")
             };
