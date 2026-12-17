@@ -22,7 +22,6 @@ fn unix_request_timeout_is_timed_out_with_path_and_bound() {
         .prefix("ht")
         .tempdir_in("/tmp")
         .unwrap();
-    std::env::set_var("HOME", dir.path());
     let bound = Duration::from_millis(200);
 
     // Answers long after the bound => TimedOut naming the socket and the bound.

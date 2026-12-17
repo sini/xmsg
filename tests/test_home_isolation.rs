@@ -85,25 +85,46 @@ fn scanner_flags_planted_violations() {
 
 #[test]
 fn planted_xmsg_env_is_scrubbed_from_spawned_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    let decoy_sock = tmp.path().join("decoy-agent.sock");
+    let decoy_http = tmp.path().join("decoy-http.sock");
+    let decoy_db = tmp.path().join("decoy.db");
+
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "planted_xmsg_env_is_scrubbed_child",
+            "--nocapture",
+        ])
+        .env("XMSG_TEST_RUN_SCRUB_CHILD", "1")
+        .env("XMSG_TEST_TMP_DIR", tmp.path())
+        .env("XMSG_AGENT_SOCK", &decoy_sock)
+        .env("XMSG_HTTP_SOCK", &decoy_http)
+        .env("XMSG_DB_PATH", &decoy_db)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "planted_xmsg_env_is_scrubbed_child failed: status={:?}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn planted_xmsg_env_is_scrubbed_child() {
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
-    struct EnvGuard(&'static str, Option<std::ffi::OsString>);
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.1 {
-                Some(v) => std::env::set_var(self.0, v),
-                None => std::env::remove_var(self.0),
-            }
-        }
+    if std::env::var_os("XMSG_TEST_RUN_SCRUB_CHILD").is_none() {
+        return;
     }
-
-    let tmp = tempfile::tempdir().unwrap();
-    let decoy_sock = tmp.path().join("decoy-agent.sock");
-    let decoy_http = tmp.path().join("decoy-http.sock");
-    let decoy_db = tmp.path().join("decoy.db");
+    let tmp_dir = std::path::PathBuf::from(std::env::var_os("XMSG_TEST_TMP_DIR").unwrap());
+    let decoy_sock = tmp_dir.join("decoy-agent.sock");
     let listener = UnixListener::bind(&decoy_sock).unwrap();
     listener.set_nonblocking(true).unwrap();
 
@@ -125,18 +146,11 @@ fn planted_xmsg_env_is_scrubbed_from_spawned_children() {
         }
     });
 
-    let _g1 = EnvGuard("XMSG_AGENT_SOCK", std::env::var_os("XMSG_AGENT_SOCK"));
-    let _g2 = EnvGuard("XMSG_HTTP_SOCK", std::env::var_os("XMSG_HTTP_SOCK"));
-    let _g3 = EnvGuard("XMSG_DB_PATH", std::env::var_os("XMSG_DB_PATH"));
-    std::env::set_var("XMSG_AGENT_SOCK", &decoy_sock);
-    std::env::set_var("XMSG_HTTP_SOCK", &decoy_http);
-    std::env::set_var("XMSG_DB_PATH", &decoy_db);
-
     // 1. A spawned `xmsg list` child must not inherit XMSG_AGENT_SOCK or connect to the decoy.
     let list_out = spawn::command(env!("CARGO_BIN_EXE_xmsg"))
         .args(["list"])
-        .env("HOME", tmp.path())
-        .env("XDG_RUNTIME_DIR", tmp.path())
+        .env("HOME", &tmp_dir)
+        .env("XDG_RUNTIME_DIR", &tmp_dir)
         .output()
         .unwrap();
     assert!(
