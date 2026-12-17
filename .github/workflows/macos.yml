@@ -8,6 +8,10 @@ on:
     paths-ignore: ['docs/**']
   workflow_dispatch:
     inputs:
+      test_planes_only:
+        description: Run only the ordinary test census and CA-health source faults, without publishing
+        type: boolean
+        default: false
       lock_probe:
         description: Run twenty writer-lock fixture iterations
         type: boolean
@@ -52,7 +56,7 @@ concurrency:
 
 jobs:
   package:
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) && (!inputs.test_planes_only) }}
     outputs:
       verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
     # Apple Silicon. `-latest` tracks the macOS users run and follows the
@@ -238,9 +242,13 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   tests:
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe || inputs.test_planes_only) }}
     runs-on: macos-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        plane: [ordinary, ca-health]
     defaults:
       run:
         shell: bash
@@ -303,14 +311,17 @@ jobs:
       - *daemon_readiness
 
       - name: Warm dev-profile test artifacts
+        if: matrix.plane == 'ordinary'
         run: |
           sys=$(nix eval --impure --raw --expr builtins.currentSystem)
           nix build "./ci#checks.$sys.tests.cargoArtifacts" -L --no-link --print-out-paths | tee -a /tmp/attic-paths
       - name: Native CA health source faults
+        if: matrix.plane == 'ca-health'
         run: |
           sys=$(nix eval --impure --raw --expr builtins.currentSystem)
           nix build "./ci#checks.$sys.ca-health" -L --no-link --print-out-paths | tee -a /tmp/attic-paths
       - name: Ordinary tests and exact completion counts
+        if: matrix.plane == 'ordinary'
         run: |
           sys=$(nix eval --impure --raw --expr builtins.currentSystem)
           nix build "./ci#checks.$sys.tests" -L --no-link --print-out-paths | tee -a /tmp/attic-paths
@@ -318,7 +329,7 @@ jobs:
         id: attic_publish
         timeout-minutes: 10
         continue-on-error: true
-        if: (inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train')
+        if: (!inputs.test_planes_only) && ((inputs.train_sha == '' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch')) || (inputs.train_sha != '' && inputs.publish_artifacts == true && inputs.lane == 'promote-train'))
         env:
           ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
         run: |
@@ -341,7 +352,7 @@ jobs:
   # Native cargo test, outside any nix build: the runner's default TMPDIR (under the
   # /var -> private/var symlink) exposes path bugs the nix build directory hides.
   native-tests:
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) && (!inputs.test_planes_only) }}
     runs-on: macos-latest
     timeout-minutes: 90
     env:
@@ -541,7 +552,7 @@ jobs:
         run: cargo test --locked --no-fail-fast
 
   lock-probe:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name == 'workflow_dispatch' && inputs.lock_probe) }}
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name == 'workflow_dispatch' && inputs.lock_probe) && (!inputs.test_planes_only) }}
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
