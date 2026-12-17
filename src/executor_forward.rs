@@ -755,6 +755,8 @@ fn forward_lifecycle(
 #[serde(deny_unknown_fields)]
 struct ReviewArgs {
     approval_id: String,
+    #[serde(default)]
+    review_detail: bool,
 }
 
 #[derive(Deserialize)]
@@ -782,7 +784,8 @@ fn exact_pending(
     approval_id: &str,
     carrier: &ApprovalChannelDecisionCarrier,
     deadline: Instant,
-    recheck: impl FnOnce() -> bool,
+    recheck: impl Fn() -> bool,
+    review_detail: bool,
 ) -> Result<Option<NativePendingView>, (&'static str, Outcome)> {
     use crate::mission_control::executor_wire::{ExchangeError, WireReply};
 
@@ -794,17 +797,30 @@ fn exact_pending(
         "carrier": carrier,
     });
     let unavailable = || ("approval_pending_unavailable", Outcome::Unreachable);
-    let line = exchange_node_approval(config, &query, deadline, recheck).map_err(|err| {
-        if matches!(err, ExchangeError::Withdrawn) {
-            ("peers_changed", Outcome::Refused)
-        } else {
-            unavailable()
+    let read = |query: &serde_json::Value| {
+        let line = exchange_node_approval(config, query, deadline, &recheck).map_err(|err| {
+            if matches!(err, ExchangeError::Withdrawn) {
+                ("peers_changed", Outcome::Refused)
+            } else {
+                unavailable()
+            }
+        })?;
+        serde_json::from_slice::<WireReply<Option<NativePendingView>>>(&line)
+            .map_err(|_| unavailable())
+    };
+    let reply = if review_detail {
+        let mut offered = query.clone();
+        offered["review_detail"] = serde_json::Value::Bool(true);
+        match read(&offered)? {
+            WireReply::Error { code } if code == "malformed_frame" => read(&query)?,
+            reply => reply,
         }
-    })?;
-    let result = match serde_json::from_slice::<WireReply<Option<NativePendingView>>>(&line) {
-        Ok(WireReply::Ok { result }) => result,
-        Ok(WireReply::Error { .. }) => return Err(("approval_pending_refused", Outcome::Refused)),
-        Err(_) => return Err(unavailable()),
+    } else {
+        read(&query)?
+    };
+    let result = match reply {
+        WireReply::Ok { result } => result,
+        WireReply::Error { .. } => return Err(("approval_pending_refused", Outcome::Refused)),
     };
     if result.as_ref().is_some_and(|pending| {
         pending.approval_id != approval_id
@@ -831,7 +847,7 @@ fn forward_approval_review(
     peer: &str,
     principal: &str,
     deadline: Instant,
-    recheck: impl FnOnce() -> bool,
+    recheck: impl Fn() -> bool,
 ) -> ForwardResult {
     let config = target
         .approval
@@ -869,6 +885,7 @@ fn forward_approval_review(
         &carrier,
         deadline,
         recheck,
+        args.review_detail,
     )?;
     let result = pending.as_ref().map(|pending| {
         let allow_once = pending
@@ -890,6 +907,15 @@ fn forward_approval_review(
         });
         if let Some(action) = pending.action() {
             review["action"] = serde_json::json!(action);
+        }
+        if args.review_detail {
+            if let Some(detail) = pending
+                .review_detail
+                .clone()
+                .and_then(|detail| detail.revalidated())
+            {
+                review["review_detail"] = serde_json::json!(detail);
+            }
         }
         review
     });
@@ -966,6 +992,7 @@ fn forward_approval(
         &carrier,
         deadline,
         || true,
+        false,
     )?
     .ok_or(("approval_stale", Outcome::Refused))?;
     let decision = match args.decision {

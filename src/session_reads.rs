@@ -232,12 +232,28 @@ fn failure(reason: ReadFailure) -> ExecutionResult {
 fn control_failure(reason: CommandFailure) -> CommandResult {
     CommandResult {
         result: Some(ControlOutput::Failure(reason.into())),
+        review_detail: None,
     }
 }
 
 fn command_execution(command: &Command) -> Option<&ExecutionRef> {
     match command.action.as_ref()? {
         wire::command::Action::Stop(exec) | wire::command::Action::Interrupt(exec) => Some(exec),
+        wire::command::Action::DecidePermission(decide) => {
+            if !matches!(
+                wire::PermissionDecision::try_from(decide.decision),
+                Ok(wire::PermissionDecision::AllowOnce | wire::PermissionDecision::Deny)
+            ) || decide.approval_ref.is_empty()
+                || decide.approval_ref.len() > 512
+                || decide.approval_ref.chars().any(char::is_control)
+            {
+                return None;
+            }
+            decide
+                .execution
+                .as_ref()
+                .filter(|exec| exec.turn_id.as_ref().is_some_and(|turn| !turn.is_empty()))
+        }
     }
 }
 

@@ -83,7 +83,7 @@ function sameActionFields(current: ExecutorPendingAction, shown: ExecutorPending
 
 /** A decision in these states blocks another for the same approval: in flight, admitted, or not settled. */
 export function decisionBusy(state: string | undefined): boolean {
-  return state === "preparing" || state === "committing" || state === "admitted" || state === "effect_unknown";
+  return state === "review" || state === "preparing" || state === "committing" || state === "admitted" || state === "effect_unknown";
 }
 
 /** What this connection knows about one node's executor: only "ok" is a complete read. */
@@ -183,6 +183,9 @@ export function jobKey(job: FetchJob): string {
 
 const TRANSIENT_LIVE = new Set(["rate_limited", "unavailable", "busy", "timeout", "reconnecting"]);
 
+type Decision = { key: string; requestId: string; choice: "approve" | "deny"; target: DecideTarget };
+type DecisionReview = { decision: Decision; prepared: PreparedCommand; timer: number };
+
 export class Client {
   readonly store = new RosterStore();
   /** Why protected content was last cleared (a revocation, a policy change, an expired lease). */
@@ -240,7 +243,8 @@ export class Client {
   readonly choices = new Map<string, NextChoiceUi>();
   private readonly choiceLookupOnReconnect = new Set<string>();
 
-  private decideById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny"; target: DecideTarget }>();
+  private decideById = new Map<number, Decision>();
+  private decisionReviews = new Map<string, DecisionReview>();
   private decideByRequest = new Map<string, { key: string; choice: "approve" | "deny" }>();
   /** Lookups of an unsettled decision's original receipt, by correlation id; and requests already looked up. */
   private lookupById = new Map<number, { key: string; requestId: string; choice: "approve" | "deny" }>();
@@ -314,6 +318,9 @@ export class Client {
     if (change !== "data") {
       for (const l of this.listeners) l(change);
       return;
+    }
+    for (const [key, review] of this.decisionReviews) {
+      if (!this.stillCurrent(review.decision.target)) this.removeDecisionReview(key);
     }
     if (immediate || this.halted) {
       if (this.dataTimer !== null) {
@@ -754,6 +761,7 @@ export class Client {
     this.attRejections.clear();
     this.executorSubs.clear();
     this.pendingSubs.clear();
+    for (const key of this.decisionReviews.keys()) this.removeDecisionReview(key);
     this.decideById.clear();
     this.decideByRequest.clear();
     this.lookupById.clear();
@@ -785,6 +793,7 @@ export class Client {
     this.sessionActions.clear();
     this.harness = null;
     this.closeHarnessLive();
+    for (const key of this.decisionReviews.keys()) this.removeDecisionReview(key);
     this.decideById.clear();
     this.decideByRequest.clear();
   }
@@ -830,7 +839,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -1066,6 +1075,7 @@ export class Client {
       if (d.state === "committing") this.store.executorDecisions.set(key, { ...d, state: "effect_unknown" });
       else if (d.state === "preparing") this.store.executorDecisions.delete(key);
     }
+    for (const key of this.decisionReviews.keys()) this.removeDecisionReview(key);
     this.decideById.clear();
     this.decideByRequest.clear();
     this.lookupById.clear();
@@ -1471,12 +1481,17 @@ export class Client {
         this.decideByRequest.delete(d.requestId);
         this.store.executorDecisions.set(d.key, { state: "refused", choice: d.choice,
           code: unverifiable ? "local_unverifiable" : mismatch ? "local_mismatch" : "local_changed", requestId: d.requestId });
+      } else if (this.has("approval_review_detail_v1")) {
+        this.decideByRequest.delete(d.requestId);
+        const expires = Math.min(msg.expires_at, d.target.expiresAt * 1000);
+        const timer = window.setTimeout(() => {
+          this.removeDecisionReview(d.key);
+          this.emit("data");
+        }, expires - this.store.nowServerMs(Date.now()));
+        this.decisionReviews.set(d.key, { decision: d, prepared: msg, timer });
+        this.store.executorDecisions.set(d.key, { state: "review", choice: d.choice, requestId: d.requestId });
       } else {
-        // Prepared is not settlement: the decision is only sent; the receipt says what happened.
-        const id = this.nextId++;
-        this.decideById.set(id, d);
-        this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });
-        this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
+        this.commitDecision(d, msg);
       }
       this.emit("data");
       return true;
@@ -1535,6 +1550,38 @@ export class Client {
     return false;
   }
 
+  decisionReview(key: string) {
+    return this.decisionReviews.get(key)?.prepared.review_detail;
+  }
+
+  private removeDecisionReview(key: string): DecisionReview | undefined {
+    const review = this.decisionReviews.get(key);
+    if (!review) return;
+    window.clearTimeout(review.timer);
+    this.decisionReviews.delete(key);
+    this.decideByRequest.delete(review.decision.requestId);
+    this.store.executorDecisions.delete(key);
+    return review;
+  }
+
+  resolveDecisionReview(key: string, confirm: boolean): void {
+    const review = this.removeDecisionReview(key);
+    if (!review) return;
+    if (confirm && this.stillCurrent(review.decision.target) &&
+        review.prepared.expires_at > this.store.nowServerMs(Date.now())) {
+      this.commitDecision(review.decision, review.prepared);
+    }
+    this.emit("data");
+  }
+
+  private commitDecision(d: Decision, msg: PreparedCommand): void {
+    const id = this.nextId++;
+    this.decideById.set(id, d);
+    this.decideByRequest.set(d.requestId, d);
+    this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });
+    this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
+  }
+
   /**
    * Approve or deny an executor-held approval through the existing `decide` command (prepare, then
    * commit). It re-checks the request against the executor's current report first: a changed,
@@ -1554,7 +1601,8 @@ export class Client {
       v: 1, type: "prepare", id, request_id: requestId,
       requested_at: Math.floor(this.store.nowServerMs(Date.now())), verb: "decide",
       target: { node: target.node, selector: { kind: "execution", session_id: target.session, generation: target.generation } },
-      params: { decision: choice, tool_label: target.toolLabel, expires_at: target.expiresAt, approval_ref: target.approvalRef },
+      params: { decision: choice, tool_label: target.toolLabel, expires_at: target.expiresAt, approval_ref: target.approvalRef,
+        ...(this.has("approval_review_detail_v1") ? { review_detail: true } : {}) },
     });
     this.emit("data");
   }
