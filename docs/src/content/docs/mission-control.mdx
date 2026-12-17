@@ -905,9 +905,10 @@ keeps a successful read in memory for 30 seconds, for the same credential and
 grant only, and drops it when that session is revoked or its grant changes.
 
 **Each request** is authorized and audited on both ends before any text is
-released. The node writes a row to its own `message_body_audit` table and
-Mission Control writes a `message_body_fetch` row to its authority audit. If
-either audit cannot be written, no text is sent. Requests share the per-session
+released. The node records each audited item in its own `message_body_audit`
+table and commits those rows together for a batch. Mission Control writes a
+`message_body_fetch` row to its authority audit. If the node cannot commit the
+batch audit or Mission Control cannot write its audit, no text is sent. Requests share the per-session
 reply-text rate limit. A node's `targets` narrowing hides the text unless both
 the sender and the recipient are in scope. Neither end logs the text.
 
