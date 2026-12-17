@@ -200,6 +200,16 @@ offline peer still give partial fleet coverage. The generated-client
 for an implementing authority. The offline check exercises decoding and
 negative vectors, without claiming a deployed service.
 
+### Staged Rust server bindings
+
+With `mc-contracts`, the generated server traits are
+`session_reads::rpc::controls_server::Controls` and
+`session_reads::rpc::decision_history_server::DecisionHistory`.
+Both use the checked-in `session_reads::wire` messages. Check them with
+`cargo check --locked --features mc-contracts --lib` and the pinned
+`PROTOC`. This generates no listener or route. The collector read listener
+remains read-only. A Mission Control decline must use command admission.
+
 ## Collector process integration
 
 Build with `read-grpc` and opt in with `observe-collector --read-grpc-listen`

@@ -13,6 +13,12 @@ pub mod wire {
     ));
 }
 
+/// Server traits only. The collector read listener never mounts Controls.
+#[cfg(feature = "mc-contracts")]
+pub mod rpc {
+    tonic::include_proto!("xmsg.sessions.v1");
+}
+
 use wire::{
     command_result::Result as ControlOutput, execution_result::Result as Output, Approval, Command,
     CommandFailure, CommandResult, ExecutionRef, ExecutionResult, ExecutionState, ExecutionStatus,
