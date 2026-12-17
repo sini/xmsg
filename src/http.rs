@@ -119,6 +119,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/sessions", get(retired_sessions_handler))
         .route("/v1/messages", post(send_handler))
         .route(
+            "/v1/messages/idempotency/{key}",
+            get(get_message_by_idempotency_handler),
+        )
+        .route(
             "/v1/attachments",
             post(attach_handler).layer(DefaultBodyLimit::max(state.max_attachment_bytes)),
         )
@@ -1536,6 +1540,37 @@ async fn get_message_handler(
     )
         .into_response())
 }
+
+#[derive(Serialize)]
+struct IdempotencyLookupResponse {
+    message_id: String,
+    address: String,
+    outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit_id: Option<String>,
+}
+
+async fn get_message_by_idempotency_handler(
+    State(state): State<Arc<AppState>>,
+    peer: PeerInfo,
+    AxumPath(key): AxumPath<String>,
+) -> Result<Response, AppError> {
+    let sender = http_sender(&state, &peer, None).await;
+    let res = surface::send_status_by_idempotency_key(&state, &sender, &key)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("idempotency key '{key}'")))?;
+    Ok((
+        StatusCode::OK,
+        Json(IdempotencyLookupResponse {
+            message_id: res.message_id,
+            address: res.address,
+            outcome: res.outcome,
+            commit_id: None,
+        }),
+    )
+        .into_response())
+}
+
 pub fn default_http_sock_path() -> Result<PathBuf, AppError> {
     crate::install_paths::resolve_client_endpoint("http", None, None, false)
         .map_err(|e| AppError::InsecureSocketDir(e.to_string()))

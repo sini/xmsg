@@ -3227,6 +3227,40 @@ async fn send_impl(
     task.await.map_err(|e| AppError::Internal(e.to_string()))?
 }
 
+/// Read-only status lookup for an in-flight or settled `send` by `idempotency_key`, scoped to
+/// `sender.idempotency_principal()`.
+pub async fn send_status_by_idempotency_key(
+    state: &Arc<AppState>,
+    sender: &Sender,
+    key: &str,
+) -> Result<Option<SendResult>, AppError> {
+    check_idempotency_key(key)?;
+    let principal = sender.idempotency_principal();
+    let ttl = state.idempotency_ttl.as_secs();
+    let db = state.db.lock().map_err(db_err)?;
+    let record = match storage::get_idempotency_record(&db, &principal, key, ttl).map_err(db_err)? {
+        Some(record) => record,
+        None if matches!(sender, Sender::Anonymous(s) if s.is_empty()) => {
+            match storage::get_unique_anon_idempotency_record(&db, key, ttl).map_err(db_err)? {
+                Some(record) => record,
+                None => return Ok(None),
+            }
+        }
+        None => return Ok(None),
+    };
+    let outcome = match record.outcome.as_str() {
+        "queued" => storage::get_message(&db, &record.message_id)
+            .map_err(db_err)?
+            .map_or(record.outcome, |m| m.outcome),
+        _ => record.outcome,
+    };
+    Ok(Some(SendResult {
+        message_id: record.message_id,
+        address: record.session_id,
+        outcome,
+    }))
+}
+
 /// `send`'s delivery, under its reserved `message_id`.
 #[allow(clippy::too_many_arguments)]
 async fn deliver_send(

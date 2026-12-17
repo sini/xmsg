@@ -249,17 +249,32 @@ pub fn send(args: SendArgs) -> Result<()> {
             text
         }
     };
-    let mut body = json!({"to": args.to, "text": text, "from": args.from});
-    if let Some(key) = args.idempotency_key {
-        body["idempotency_key"] = json!(key);
-    }
-    let value = request(
+    let key = args
+        .idempotency_key
+        .unwrap_or_else(|| ulid::Ulid::new().to_string());
+    let mut body = json!({
+        "to": args.to,
+        "text": text,
+        "from": args.from,
+        "idempotency_key": key,
+    });
+    let value = match request(
         &args.options,
         "POST",
         endpoint(&["v1", "messages"]),
-        Some(body),
+        Some(body.take()),
         Duration::from_secs(5),
-    )?;
+    ) {
+        Ok(value) => value,
+        Err(err) if is_timeout(err.as_ref()) => resolve_timed_out_send(
+            &args.options,
+            &key,
+            err,
+            Duration::from_secs(30),
+            Duration::from_millis(200),
+        )?,
+        Err(err) => return Err(err),
+    };
     if args.options.json {
         print_json(&value, true)
     } else {
@@ -270,6 +285,88 @@ pub fn send(args: SendArgs) -> Result<()> {
             value["address"].as_str().ok_or("missing address")?
         );
         Ok(())
+    }
+}
+
+fn is_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
+    err.downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+}
+
+fn resolve_timed_out_send(
+    options: &Options,
+    key: &str,
+    original_err: Box<dyn std::error::Error>,
+    window: Duration,
+    poll_interval: Duration,
+) -> Result<Value> {
+    let socket = match &options.http_sock {
+        Some(socket) => socket.clone(),
+        None => xmsg::http::default_http_sock_path()?,
+    };
+    let path = endpoint(&["v1", "messages", "idempotency", key])
+        .path()
+        .to_owned();
+    let deadline = std::time::Instant::now() + window;
+    let mut saw_pending = false;
+    let mut saw_not_found = false;
+
+    loop {
+        match xmsg::http::http_request_unix_within(
+            &socket,
+            "GET",
+            &path,
+            None,
+            Duration::from_secs(5),
+        ) {
+            Ok((status, _body)) if status == reqwest::StatusCode::NOT_FOUND => {
+                saw_not_found = true;
+            }
+            Ok((status, body)) if status.is_success() => {
+                let value: Value = serde_json::from_str(&body)?;
+                match value["outcome"].as_str() {
+                    Some("pending") => {
+                        saw_pending = true;
+                    }
+                    Some("failed") => {
+                        return Err(format!("send failed (idempotency_key={key})").into());
+                    }
+                    _ => return Ok(value),
+                }
+            }
+            Ok((status, body)) => {
+                let value: Value =
+                    serde_json::from_str(&body).unwrap_or_else(|_| json!({ "error": body }));
+                if options.json {
+                    println!("{value}");
+                }
+                return Err(format!(
+                    "send status lookup failed with HTTP {}: {value}",
+                    status.as_u16()
+                )
+                .into());
+            }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {}
+            Err(err) => return Err(err.into()),
+        }
+
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            if saw_pending {
+                return Err(format!(
+                    "send timed out and is still pending (idempotency_key={key}); check status before resending"
+                )
+                .into());
+            }
+            if saw_not_found {
+                return Err(format!(
+                    "send timed out and was not admitted (idempotency_key={key}); safe to resend under a new key"
+                )
+                .into());
+            }
+            return Err(original_err);
+        }
+        std::thread::sleep(poll_interval.min(deadline - now));
     }
 }
 
