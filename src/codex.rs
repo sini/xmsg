@@ -4104,11 +4104,30 @@ mod readonly_attribution_tests {
 
     #[test]
     fn observation_proves_two_hundred_uncontended_admitted_roots() {
+        if std::env::var_os("XMSG_TEST_200_UNCONTENDED_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .env("XMSG_TEST_200_UNCONTENDED_CHILD", "1")
+                .arg("--exact")
+                .arg("codex::readonly_attribution_tests::observation_proves_two_hundred_uncontended_admitted_roots")
+                .arg("--nocapture")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
         let mut f = fixture();
         for (index, id) in inventory_ids().enumerate() {
             let pid = 101 + index as u32;
             fixture_owner(&f.config.proc_root, pid);
             root_with_owner(&mut f, &id, 7, pid);
+            // Release the simulated Codex writer-lock fd immediately; the daemon only holds O_EVTONLY.
+            f.locks.clear();
         }
         assert_inventory_budget(&inventory_state(&mut f));
     }
@@ -4141,6 +4160,32 @@ mod readonly_attribution_tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn observation_proves_two_hundred_native_owner_descriptors_within_budget() {
+        if std::env::var_os("XMSG_TEST_200_NATIVE_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .env("XMSG_TEST_200_NATIVE_CHILD", "1")
+                .arg("--exact")
+                .arg("codex::readonly_attribution_tests::observation_proves_two_hundred_native_owner_descriptors_within_budget")
+                .arg("--nocapture")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        // This test fixture simulates 200 external Codex writer-lock flock fds alongside the
+        // daemon's 201 watcher fds in a single process (401 fds > macOS default soft 256).
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 && rl.rlim_cur < 1024 {
+            rl.rlim_cur = rl.rlim_max.min(1024);
+            unsafe {
+                libc::setrlimit(libc::RLIMIT_NOFILE, &rl);
+            }
+        }
         struct Owners(Vec<std::process::Child>);
         impl Drop for Owners {
             fn drop(&mut self) {
