@@ -5,7 +5,7 @@
  * draft are kept by that design, and the tests assert it.
  */
 import { Component, Fragment, h } from "preact";
-import { NodeView, nodeRequestKey } from "./node.tsx";
+import { nodeRequestKey } from "./node.tsx";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/chat-text.ts";
@@ -1884,6 +1884,19 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
 }
 
 export const inboxDeps = { h, Fragment, useEffect, requestsFor, decisionText, choiceRequestKey, decisionKey, sanitize, choiceDelivery, requestCoverage, requestsHref, RequestCards, requestSig, choiceSubmitReady, choiceReceiptLabel, choiceClosedLabel, Expiry };
+type NodePanel = ReturnType<typeof import("./node.tsx").createNode>;
+function NodeView(props: Parameters<NodePanel>[0]) {
+  const [view, setView] = useState<NodePanel | false>();
+  useEffect(() => {
+    let mounted = true;
+    import(GRAPH_MODULE).then(({ createNode }) => {
+      if (mounted) setView(() => createNode(h, Fragment, useEffect, useState));
+    }, () => { if (mounted) setView(false); });
+    return () => { mounted = false; };
+  }, []);
+  return view ? h(view, props) : <p role="status">{view === false ? "Node unavailable." : "Loading node…"}</p>;
+}
+
 type Inbox = ReturnType<typeof import("./routes.tsx").createInbox>;
 
 function RequestsView(props: Parameters<Inbox>[0]) {
