@@ -300,7 +300,7 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
 .mc-account summary{cursor:pointer}
 .mc-account-classic{display:none}
 @media(max-width:47.99rem),(max-height:30rem){
-  .mc-account nav{position:fixed;top:3.25rem;inset-inline-end:.5rem}
+  .mc-account nav{position:fixed;inset-inline-end:.5rem}
   .mc-bar:has(.mc-account)>a[href="/"]{display:none}
   .mc-account-classic{display:block}
 }

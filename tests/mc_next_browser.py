@@ -6282,6 +6282,15 @@ def cell_next_account(run):
             assert page.url == run.origin + route
         assert run.fx.account_gets == [("/device", "owner"), ("/invites", "owner")]
 
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.goto(destination)
+        account = page.get_by_text("Account", exact=True)
+        account.click()
+        expect(page.get_by_role("navigation", name="Account").get_by_role("link", name="Current view")).to_be_visible()
+        account.click()
+        expect(page.get_by_role("navigation", name="Account")).not_to_be_visible()
+        page.set_viewport_size(run.viewport)
+
         run.fx.account_role = "reviewer"
         run.fx.viewer = True
         run.fx.principal = "p_reviewer"
