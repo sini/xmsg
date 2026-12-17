@@ -5,10 +5,11 @@
  * draft are kept by that design, and the tests assert it.
  */
 import { Component, Fragment, h } from "preact";
+import { NodeView, nodeRequestKey } from "./node.tsx";
 import type { ComponentChildren } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { messageTextParts, submitComposerOnEnter } from "../../mc-roster/src/chat-text.ts";
-import type { ExecutorSessionRow, HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
+import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/protocol.ts";
 import { type ChannelMessageRow, type ResolvedAddressName, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
 import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady } from "../../mc-roster/src/commands.ts";
@@ -16,7 +17,7 @@ import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type ChoiceTarget, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
   type Access, type Conversation, DEFAULT_FILTERS, type PendingRequest, type Place, type RowText, type StreamFilters,
-  attestedGeneration, choiceRequestKey, decisionKey, exactConversationHash, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
+  choiceRequestKey, decisionKey, exactConversationHash, forgetPlaces, formatHash, hasAnyTranscriptFilter, hasAttention, harnessTarget, HARNESS_TARGET_REASONS, listConversations,
   loadFilters, loadPlace, nodeHash, pickerGroups, requestAtAddress, parseHash, parseRequestsHash, partition, purgeObsolete, recallLast, rememberLast,
   requestCoverage, actionText, requestsFor, requestsHref, rowText, rowsFor, sanitize, saveFilters, savePlace,
   transcriptFilterKey, waitsOnPerson,
@@ -790,7 +791,7 @@ function FoldRow({ item, names, serverNow, folds }: {
 }
 
 function resizeDraft(input: HTMLTextAreaElement): void {
-  input.style.height = "";
+  input.style.height = "auto";
   input.style.height = `${input.scrollHeight + 2}px`;
 }
 
@@ -918,7 +919,7 @@ function SendBar({ client, conv, place, box }: { client: Client; conv: Conversat
       ) : null}
       {!state && sameUnknownDraft ? <p role="status">The outcome of the previous send for this draft is unknown.</p> : null}
       {blocked !== null && !busy ? <p class="mc-muted mc-note" data-send-blocked={blocked}>{CANNOT_SEND[blocked]}</p> : null}
-      <p id="mc-draft-help" class="mc-sr">Drafts stay in this tab and are never stored. Enter sends. Shift+Enter adds a new line.</p>
+      <p id="mc-draft-help" class="mc-sr">Enter sends · Shift+Enter adds a new line · Draft stays in this tab.</p>
     </div>
   );
 }
@@ -1283,7 +1284,11 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const store = client.store;
   const [rawTrace, setRawTrace] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [pinned, setPinned] = useState(() => {
+    try { return localStorage.getItem("mc.next.pin") === "1"; } catch { return false; }
+  });
+  const [detailsOpen, setDetailsOpen] = useState(() => pinned && innerWidth >= 1340);
+  const [summary, setSummary] = useState(false);
   const filtersButton = useRef<HTMLButtonElement>(null);
   const detailsButton = useRef<HTMLButtonElement>(null);
   const closeFilters = () => {
@@ -1623,7 +1628,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const contextual: { key: keyof StreamFilters; label: string } | null = filter === "xmsg" ? { key: "xmsgReply", label: "Replies" }
     : filter === "transcript" ? { key: "txAssistant", label: "Assistant" } : null;
   const details = (
-    <section id="mc-session-details" class="mc-session-details" aria-label="Session details" hidden={!detailsOpen}
+    <section id="mc-session-details" class="mc-session-details mc-inspector" aria-label="Session details" hidden={!detailsOpen}
       onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.stopPropagation();
@@ -1631,6 +1636,15 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           detailsButton.current?.focus();
         }
       }}>
+      <div class="mc-heading">
+        <strong>{summary ? "Activity" : "Session details"}</strong>
+        <button type="button" class="mc-btn mc-pin" aria-pressed={pinned} onClick={() => {
+          setPinned(!pinned);
+          try { localStorage.setItem("mc.next.pin", pinned ? "0" : "1"); } catch { /* tab only */ }
+        }}>{pinned ? "Unpin" : "Pin"}</button>
+        <button type="button" class="mc-btn" aria-label="Close details" onClick={() => { setDetailsOpen(false); detailsButton.current?.focus(); }}>×</button>
+      </div>
+      {summary ? <p>{conv.harness} · {conv.node}</p> : null}
       <FilterBar filters={filters} hasThinking={hasThinking} onToggle={onToggleFilter} />
           <p class="mc-conv-meta">
             <span data-generation={conv.generation}>generation {conv.generation || "unknown"}</span>
@@ -1667,8 +1681,10 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           <span class="mc-session-origin" title={`${conv.harness} on ${conv.host}`}>{conv.harness} · {conv.host}</span>
           <SessionStatus client={client} node={conv.node} id={conv.id} />
         </div>
+        <button type="button" class="mc-btn mc-activity" aria-expanded={detailsOpen && summary}
+          onClick={() => { setDetailsOpen(!detailsOpen || !summary); setSummary(true); }}>Activity</button>
         <button type="button" ref={detailsButton} class="mc-btn" data-session-details-toggle
-          aria-expanded={detailsOpen} aria-controls="mc-session-details" onClick={() => setDetailsOpen(!detailsOpen)}>Details</button>
+          aria-expanded={detailsOpen} aria-controls="mc-session-details" onClick={() => { setDetailsOpen(!detailsOpen || summary); setSummary(false); }}>Details</button>
         {!client.viewer ? <SessionDisclosure label="Actions" kind="actions">
           <SessionActions client={client} conv={conv} />
         </SessionDisclosure> : null}
@@ -1697,7 +1713,8 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
           {messageSource ? <span class="mc-muted mc-source-status" role="status">Messages: {messageSource}</span> : null}
         </div>
       </header>
-      {details}
+      <div class="mc-split">
+      <div class="mc-canvas">
       <SessionActionStatus client={client} conv={conv} />
       <div class="mc-xmsg" data-xmsg-pane={showXmsg ? "" : undefined}
         data-transcript-pane={showHarness ? "" : undefined}>
@@ -1725,6 +1742,9 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
       {unknown
         ? <p class="mc-muted mc-note mc-composer" data-no-draft>This session reports no generation, so Mission Control keeps no draft or place for it.</p>
         : <Composer place={place} onPlace={save} name={conv.name} client={client} conv={conv} />}
+      </div>
+      {details}
+      </div>
     </section>
   );
 }
@@ -1828,77 +1848,6 @@ function RequestsView({ client, conversations, selectedKey, now }: {
         : <p>No recent outcomes.</p>}
     </section>
   );
-}
-
-function nodeRequestKey(client: Client, c: Conversation, row: ExecutorSessionRow, now: number): string | undefined {
-  if (c.entry.activity_stale || attestedGeneration(row, c.entry) !== c.generation) return;
-  const choice = row.pending_choice;
-  if (choice && row.turn_id && choice.expires_at * 1000 > now && client.canChoose(c.node)) {
-    return choiceRequestKey(c.node, row.session_id, row.generation, row.turn_id, choice.choice_id);
-  }
-  const approval = row.attention.pending_approval;
-  if (approval?.approval_ref && approval.expires_at * 1000 > now && client.canDecide(c.node)) {
-    return decisionKey(c.node, row.session_id, row.generation, approval.approval_ref);
-  }
-}
-
-function NodeView({ client, node, conversations, now }: {
-  client: Client; node: string; conversations: Conversation[]; now: number;
-}) {
-  const store = client.store;
-  const source = store.nodes.get(node);
-  const available = !!source && !source.history_hidden && source.status !== "denied" && source.status !== "removed_retained";
-  const history = client.sessionHistory?.key === node ? client.sessionHistory : null;
-  useEffect(() => {
-    if (available && (!history || history.refreshNeeded && !history.error)) client.requestNodeHistory(node);
-  }, [node, available, history, history?.refreshNeeded, history?.pending, store.wsOpen]);
-  if (!available) return <p role="status" data-node-view>{source?.status === "removed_retained" ? "Node removed."
-    : source?.history_hidden ? "Node history is masked."
-    : source?.status === "denied" ? "Node access denied." : "Node unavailable to this sign-in."}</p>;
-  const endpointRows = conversations.filter((c) => c.node === node);
-  const execution = client.executorRead(node) === "ok" ? store.executors.get(node)?.sessions : undefined;
-  const delayed = nodeIsStale(store, source) || source.delivery === "delayed" || store.reconnecting;
-  const cursor = history?.store.historyCursor;
-  return <section class="mc-requests-inbox" data-node-view aria-label="Node">
-    <h2>{node}</h2>
-    <p data-node-route>{source.via_hub ? `Via ${source.via_hub}` : "Direct"} · {source.status.replaceAll("_", " ")}
-      {delayed ? " · Delayed" : ""} · {source.last_source_at === undefined ? "Source time unknown" : `Source reported ${formatWhen(source.last_source_at, now)}`}</p>
-    {source.endpoints_truncated || source.activity_authority === "incomplete" || source.source_gaps.length
-      ? <p role="status">Coverage incomplete.</p> : null}
-    <h3>Bus recipients</h3>
-    <ul>{endpointRows.map((c) => {
-      const href = exactConversationHash(c);
-      return <li key={c.key}>{href ? <a href={href}>{c.name}</a> : c.name}</li>;
-    })}
-    {source.endpoints.filter(({ descriptor }) => descriptor.kind === "service").map(({ descriptor }) =>
-      <li key={descriptor.id}>{descriptor.label ?? descriptor.id} · Service</li>)}</ul>
-    <h3>Managed executions</h3>
-    {execution ? <ul>{execution.map((r) => {
-      const c = endpointRows.find((item) => item.id === r.binding?.endpoint && !item.entry.activity_stale &&
-        attestedGeneration(r, item.entry) === item.generation);
-      const key = c && nodeRequestKey(client, c, r, now);
-      const exact = c && exactConversationHash(c);
-      const controls = c && (!client.sessionActionUnavailable(c, "stop") ||
-        !client.sessionActionUnavailable(c, "interrupt"));
-      return <li key={r.session_id}>{c?.name ?? r.session_id} · {r.state}
-        {key && exact ? <a href={`${requestsHref(key)}?${exact}`}>Review request</a> : null}
-        {exact && controls ? <a href={exact}>Open session controls</a> : null}</li>;
-    })}</ul> : <p>Executor view unavailable.</p>}
-    <h3>Retained history</h3>
-    {history?.store.historyTruncated || history?.store.channelNewerGap ? <p role="status">History incomplete.</p> : null}
-    {client.viewer ? <p>History unavailable to this sign-in.</p> : <>
-      {history?.error ? <p role="status">History unavailable.</p> : null}
-      <ul>{history?.store.channelRows.map((row) => <li key={row.key}>
-        {row.rowKind === "gap" ? "History gap" : `${row.from ?? "Hidden sender"} → ${row.to ?? "Hidden recipient"} · ${formatWhen(row.latest_at, now)}`}
-      </li>)}</ul>
-      {history?.store.historyLoaded && !history.store.channelRows.length && !cursor ? <p>No retained exchanges.</p> : null}
-      {history?.pending !== undefined ? <p role="status">Loading history…</p> : null}
-      {history?.store.channelNewerGap ? <button type="button" disabled={!store.wsOpen || history.pending !== undefined}
-        onClick={() => client.requestNodeHistory(node, undefined, true)}>Jump to latest</button> : null}
-      {history?.error || cursor ? <button type="button" disabled={!store.wsOpen || history?.pending !== undefined}
-        onClick={() => client.requestNodeHistory(node, history?.refreshNeeded ? undefined : cursor)}>{history?.error ? "Retry history" : "Load earlier"}</button> : null}
-    </>}
-  </section>;
 }
 
 declare const GRAPH_MODULE: string;
@@ -2050,9 +1999,13 @@ export function App({ client }: { client: Client }) {
         <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null && !nodeRoute && !traffic) || drawerOpen)}
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
         <h1>Mission Control <span class="mc-preview">preview</span></h1>
+        <a class="mc-tabs" aria-current={!traffic && !nodeRoute && requestsRoute === null ? "page" : undefined}
+          href={selected ? formatHash(selected) : "#/"}>Sessions</a>
+        {!client.viewer ? <a class="mc-tabs" aria-current={traffic ? "page" : undefined} href="#/graph">Graph</a> : null}
+        <a class="mc-tabs" aria-current={nodeRoute ? "page" : undefined} href={nodeRoute || nodeHash(selected?.node ?? all[0]?.node ?? "")}
+          hidden={!nodeRoute && !all.length}>Nodes</a>
+        <a class="mc-tabs" aria-current={requestsRoute !== null ? "page" : undefined} href={requestsHref()}>Requests</a>
         <ConnectionStatus client={client} />
-        <a class="mc-btn" href={requestsHref()}>Requests</a>
-        {!client.viewer ? <a class="mc-btn" href="#/graph">Graph</a> : null}
         <a class="mc-btn" href="/">Current view</a>
         {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
       </header>
