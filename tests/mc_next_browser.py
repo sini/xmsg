@@ -1036,7 +1036,9 @@ def make_handler(fx: Fixture):
                         self._send(200, "text/html", f"<h1>{path} account settings</h1>".encode())
                     return
                 if path in ("/", "/next/") and not fx.account_signed_in:
-                    self._send(200, "text/html", b'<a href="/login">Sign in</a>')
+                    body = (f'<a href="/login" data-next-signin>Sign in</a>'
+                            f'<script type="module" src="/assets/{fx.graph}"></script>') if path == "/next/" else '<a href="/login">Sign in</a>'
+                    self._send(200, "text/html", body.encode())
                     return
             if path == "/next/":
                 self._send(200, "text/html; charset=utf-8", fx.shell())
@@ -6337,6 +6339,7 @@ def cell_next_account(run):
         with page.expect_navigation():
             page.get_by_role("button", name="Sign out").click()
         run.fx.principal = "p_reviewer"
+        page.go_back(wait_until="load")
         page.get_by_role("link", name="Sign in", exact=True).click()
         expect(page).to_have_url(run.origin + "/next/")
         expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_have_count(0)
@@ -6368,7 +6371,117 @@ def cell_lazy_workspace_cold_link(run):
         context.close()
 
 
+
+def cell_legacy_forms(run, view):
+    run.fx.exec[BOX]["sessions"] = [exec_row("build-session", 7, BUILD, binding=bound(BUILD))]
+    general = view in {"conversations", "fleet", "workspace"}
+    bare = {
+        "conversations": "[data-state='none-selected']",
+        "fleet": "[data-legacy-fleet]",
+        "workspace": "[data-legacy-unavailable]",
+        "graph": "[data-traffic='graph']",
+        "channel": "[data-traffic='channel']",
+        "requests": "[data-next-requests]",
+    }[view]
+    for suffix, locator in (
+        ("", bare),
+        (f"/agent/{BOX}/{quote(BUILD, safe='')}", "[data-legacy-agent]" if general else "[data-legacy-unavailable]"),
+        (f"/session/{BOX}/build-session/7", "[data-next-workspace]" if general else "[data-legacy-unavailable]"),
+        ("/thread/old-thread", "[data-legacy-unavailable]"),
+    ):
+        page = run.browser.new_page(viewport=run.viewport)
+        try:
+            url = f"{run.origin}/next/#/{view}{suffix}"
+            page.goto(url)
+            result = page.locator(locator)
+            expect(result).to_be_visible()
+            expect(page).to_have_url(url)
+            if general and suffix.startswith("/session"):
+                expect(result).to_contain_text("Generation 7")
+                expect(result.get_by_role("link", name="Open conversation and transcript")).to_be_visible()
+            if general and suffix.startswith("/agent"):
+                expect(result).to_contain_text("generation 1")
+                expect(page.locator("[data-conversation]")).to_have_count(0)
+        finally:
+            page.close()
+
+
+def cell_legacy_bookmark_login(run):
+    run.fx.account_fixture = True
+    run.fx.account_signed_in = False
+    run.fx.principal = "p_new"
+    run.fx.exec[BOX]["sessions"] = [exec_row("build-session", 7, BUILD, binding=bound(BUILD))]
+    page = run.browser.new_page(viewport=run.viewport)
+    try:
+        url = f"{run.origin}/next/#/fleet/session/{BOX}/build-session/7"
+        page.goto(url, wait_until="load")
+        expect(page.locator("[data-next-workspace]")).to_have_count(0)
+        assert not frames_of(run.fx, "hello")
+        page.get_by_role("link", name="Sign in").click()
+        expect(page).to_have_url(url)
+        expect(page.locator("[data-next-workspace]")).to_contain_text("Generation 7")
+        expect(page.get_by_role("link", name="Open conversation and transcript")).to_be_visible()
+    finally:
+        page.close()
+
+
+def cell_legacy_back_forward(run):
+    url = f"{run.origin}/next/#/conversations/agent/{BOX}/{quote(BUILD, safe='')}"
+    page = run.browser.new_page(viewport=run.viewport)
+    try:
+        page.goto(url)
+        link = page.get_by_role("link", name="Open conversation and transcript")
+        expect(link).to_be_visible()
+        exact = link.get_attribute("href")
+        link.click()
+        expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_be_visible()
+        page.reload()
+        expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_be_visible()
+        expect(page).to_have_url(f"{run.origin}/next/{exact}")
+        page.go_back()
+        expect(page).to_have_url(url)
+        expect(link).to_be_visible()
+        run.fx.activity[BUILD] = act("working", NOW + 10, rev=2, incarnation=2)
+        run.fx.push({"kind": "endpoint_upserted", "node": BOX, **endpoint(
+            BUILD, BOX, "codex", "nix-builder", run.fx.activity[BUILD])})
+        expect(page.locator("[data-legacy-agent]")).to_contain_text("generation 2")
+        page.go_forward()
+        expect(page).to_have_url(f"{run.origin}/next/{exact}")
+        expect(page.locator("[data-state='not-available']")).to_be_visible()
+        expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_have_count(0)
+    finally:
+        page.close()
+
+
+def cell_legacy_revoked(run):
+    run.fx.exec[BOX]["sessions"] = [exec_row("build-session", 7, BUILD, binding=bound(BUILD))]
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    try:
+        url = f"{run.origin}/next/#/fleet/session/{BOX}/build-session/7"
+        page.goto(url)
+        page.get_by_role("link", name="Open conversation and transcript").click()
+        expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_be_visible()
+        run.fx.refuse_upgrade = True
+        run.fx.probe_status = 403
+        ws_send_close(run.fx.conns[-1], 4403, "revoked")
+        expect(page.locator("[data-state='revoked']")).to_be_visible()
+        expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_have_count(0)
+        page.go_back()
+        expect(page.locator("[data-next-workspace]")).to_have_count(0)
+        expect(page.get_by_role("link", name="Open conversation and transcript")).to_have_count(0)
+        expect(page.locator("[data-state='revoked']")).to_be_visible()
+    finally:
+        context.close()
+
+
+LEGACY_VIEWS = ("conversations", "fleet", "workspace", "graph", "channel", "requests")
+LEGACY_CELLS = tuple(f"legacy-{view}" for view in LEGACY_VIEWS)
 CELLS = {
+    **{f"legacy-{view}": (lambda run, view=view: cell_legacy_forms(run, view)) for view in LEGACY_VIEWS},
+    "legacy-bookmark-login": cell_legacy_bookmark_login,
+    "legacy-back-forward": cell_legacy_back_forward,
+    "legacy-revoked": cell_legacy_revoked,
     "lazy-workspace-cold-link": cell_lazy_workspace_cold_link,
     "next-account": cell_next_account,
     "next-workspace": cell_next_workspace,
@@ -6529,7 +6642,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = (*LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)

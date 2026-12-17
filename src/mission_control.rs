@@ -1549,14 +1549,18 @@ impl Issuer {
                         response(
                             StatusCode::OK,
                             "text/html; charset=utf-8",
-                            web_shell::no_data_shell(),
+                            if route == "/next/" {
+                                web_shell::next_open_shell()
+                            } else {
+                                web_shell::no_data_shell()
+                            },
                         )
                     }
                 }
                 None => response(
                     StatusCode::OK,
                     "text/html; charset=utf-8",
-                    web_shell::signin_shell(&self.community_buttons()),
+                    web_shell::signin_shell(&self.community_buttons(), route == "/next/"),
                 ),
             },
             (Method::GET, "/device") => self.device_page(request.headers()).await,

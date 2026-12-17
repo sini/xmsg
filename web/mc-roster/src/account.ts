@@ -9,6 +9,20 @@ export function keepNextReturn(principal?: string): void {
   }
 }
 
+export function keepNextBookmark(): void {
+  if (nextReturn()) return;
+  try {
+    sessionStorage.setItem(RETURN, JSON.stringify({ hash: location.hash, bookmark: true, expires: Date.now() + MAX_AGE }));
+  } catch {
+    // This tab can still sign in when storage is unavailable.
+  }
+}
+
+export function isNextBookmark(): boolean {
+  try { return JSON.parse(sessionStorage.getItem(RETURN) ?? "null")?.bookmark === true; }
+  catch { return false; }
+}
+
 export function hasNextReturn(): boolean {
   try { return sessionStorage.getItem(RETURN) !== null; } catch { return false; }
 }

@@ -587,6 +587,50 @@ Sign in again with the same account to return to your prior Next view in the
 same tab, if that view is still available. The tab remembers only the location
 during this short return window. A connection interruption keeps your draft.
 
+### Classic bookmarks in Next
+
+Planned. To open a Classic bookmark in Next, use its hash after `/next/`.
+Classic links at `/` continue to use Classic during the preview. Next keeps
+the bookmarked hash and shows a destination only when its current access
+and the identifiers in the link support it.
+
+Each suffix in the table applies to the corresponding view hash. Encode
+each node, address, session ID and thread key as a separate URL component.
+
+| Classic hash | No selection | `/agent/<node>/<address>` | `/session/<node>/<id>/<generation>` | `/thread/<key>` |
+| --- | --- | --- | --- | --- |
+| `#/conversations` | Next session picker | Choose the current verified conversation | Exact execution in Workspace | Unavailable |
+| `#/fleet` | Visible nodes in Next | Choose the current verified conversation | Exact execution in Workspace | Unavailable |
+| `#/workspace` | Choose a session or open Workspace from a managed execution | Choose the current verified conversation | Exact execution in Workspace | Unavailable |
+| `#/graph` | Next Graph | Unavailable | Unavailable | Unavailable |
+| `#/channel` | Next's bounded Channel evidence | Unavailable | Unavailable | Unavailable |
+| `#/requests` | Next Requests inbox | Unavailable | Unavailable | Unavailable |
+
+An empty hash opens the normal Next session picker and can restore a valid
+saved Next place. `#live/<node>/<id>/<generation>` opens the exact Workspace
+execution. A replaced execution reports that it moved without opening the
+successor. Address-only links ask you to choose because they carry no
+generation. A Classic thread key cannot identify one exact Next exchange.
+
+If you open a bookmark while signed out, use **Sign in** on the Next page.
+The initiating tab keeps the location briefly and checks the view again
+after sign-in. An intentionally saved sign-out location also requires the
+same verified principal. Revoked or unavailable views show a refusal or
+unavailable state. Refresh and Back/Forward keep the selected URL.
+
+#### Standalone Channel search
+
+Next Graph filters a bounded interval by direction, node or route. It
+opens the same authorized evidence in Channel, and **Open exchange** goes
+to the exact conversation entry where a current witness exists.
+
+The remaining Classic search features need an owner decision before
+retirement. Classic can filter retained rows by partial agent name or
+address and by thread ID, group matching rows by thread, and page older
+retained history beyond a Graph interval. Next's route controls do not
+provide those searches. Classic thread bookmarks and rows without an
+exact exchange witness therefore have no equivalent drill-through.
+
 ### Requests in the preview
 
 Planned. Open **Requests** from Next for pending executor approvals and typed

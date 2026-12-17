@@ -36,7 +36,16 @@ pub(super) fn escape_html(raw: &str) -> String {
 }
 
 /// `community` is `(id, label)` per community provider: one button each, after the owner's.
-pub(super) fn signin_shell(community: &[(String, String)]) -> String {
+pub(super) fn signin_shell(community: &[(String, String)], next: bool) -> String {
+    let marker = if next { " data-next-signin" } else { "" };
+    let script = if next {
+        format!(
+            "<script type=\"module\" src=\"{}\"></script>",
+            super::next_assets::GRAPH_PATH
+        )
+    } else {
+        String::new()
+    };
     let mut buttons = String::new();
     for (id, label) in community {
         // `id` is validated to `[a-z0-9-]`; the label is escaped.
@@ -47,7 +56,7 @@ pub(super) fn signin_shell(community: &[(String, String)]) -> String {
         );
     }
     format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\"><a class=\"mc-btn\" href=\"/login\">Sign in</a>{buttons}</nav></header><p class=\"mc-muted\">Sign in to inspect this fleet.</p></main></body></html>"
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\"><a class=\"mc-btn\" href=\"/login\"{marker}>Sign in</a>{buttons}</nav></header><p class=\"mc-muted\">Sign in to inspect this fleet.</p></main>{script}</body></html>"
     )
 }
 
@@ -63,6 +72,13 @@ pub(super) fn next_shell(viewer: bool, csrf: &str) -> String {
 pub(super) fn no_data_shell() -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"></head><body><main><header class=\"mc-shell-bar\"><h1>Mission Control</h1><nav class=\"mc-shell-actions\"><a class=\"mc-btn\" href=\"/\">Open Mission Control</a></nav></header><p class=\"mc-muted\">Open Mission Control directly to view fleet state.</p></main></body></html>"
+    )
+}
+
+pub(super) fn next_open_shell() -> String {
+    let graph = super::next_assets::GRAPH_PATH;
+    format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Mission Control</title><link rel=\"stylesheet\" href=\"{CSS_PATH}\"></head><body><main><h1>Mission Control</h1><a class=\"mc-btn\" href=\"/next/\" data-next-open>Open Mission Control</a></main><script type=\"module\" src=\"{graph}\"></script></body></html>"
     )
 }
 

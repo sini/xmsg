@@ -1152,7 +1152,7 @@ async fn login_page_has_one_button_per_provider_only_while_enabled() {
     let (_, _, body) = send_to_issuer(&issuer, None, Method::GET, "/", Vec::new(), b"").await;
     assert_eq!(
         body,
-        web_shell::signin_shell(&[]),
+        web_shell::signin_shell(&[], false),
         "the baseline page while off"
     );
     let (status, _, _) = send_to_issuer(
