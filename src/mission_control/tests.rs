@@ -793,6 +793,7 @@ async fn assert_viewer_cannot_open_or_review_device_grants(entry: ViewerEntry) {
     let body = format!("csrf={}&action=review&user_code=ABCD1234", csrf(handle));
     for (method, path) in [
         (Method::GET, "/device"),
+        (Method::GET, "/invites"),
         (Method::POST, "/device"),
         (Method::POST, "/oauth/device_authorization"),
         (Method::POST, "/oauth/token"),
@@ -4487,6 +4488,14 @@ async fn next_preview_is_served_only_when_switched_on() {
         assert_eq!(next_body.contains(super::next_assets::JS_PATH), signed_in);
         assert!(!next_body.contains("mc-ssr"));
         assert!(!next_body.contains(assets::JS_PATH));
+        assert_eq!(next_body.contains("href=\"/device\""), signed_in);
+        assert_eq!(next_body.contains("href=\"/invites\""), signed_in);
+        assert_eq!(next_body.contains("action=\"/logout\""), signed_in);
+        let handle = cookie_val.split_once('=').unwrap().1;
+        assert_eq!(
+            next_body.contains(&format!("name=\"csrf\" value=\"{}\"", csrf(handle))),
+            signed_in
+        );
     }
     let (status, _, _) = send_to_issuer(
         &issuer,
@@ -4525,6 +4534,18 @@ async fn next_preview_is_served_only_when_switched_on() {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(hdrs[header::CONTENT_TYPE], ctype);
         assert_eq!(served.as_bytes(), bytes);
+    }
+    for route in ["/device", "/invites"] {
+        let (status, _, _) = send_to_issuer(
+            &issuer,
+            Some(&hub),
+            Method::GET,
+            route,
+            vec![("cookie", cookie_val), ("sec-fetch-site", "same-origin")],
+            b"",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{route} refused the owner");
     }
 }
 

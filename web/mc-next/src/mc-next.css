@@ -294,3 +294,8 @@ form.mc-composer { display: grid; grid-template-columns: minmax(0,1fr) auto; ali
 .mc-req-review p{font-size:.85rem;margin:.35rem 0}
 .mc-participant{overflow-wrap:anywhere}
 @container mc-pane (max-width:40rem){.mc-session-origin{display:none}}
+
+.mc-account{position:relative}
+.mc-account nav{position:absolute;z-index:10;inset-inline-end:0;display:grid;gap:.7rem;min-width:max-content;padding:.9rem;border:1px solid var(--line);border-radius:.5rem;background:var(--panel);color:var(--ink)}
+.mc-account summary{cursor:pointer}
+@media(max-width:47.99rem),(max-height:30rem){.mc-account nav{position:fixed;top:3.25rem;inset-inline-end:.5rem}}

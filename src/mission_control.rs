@@ -1504,6 +1504,7 @@ impl Issuer {
                                 "text/html; charset=utf-8",
                                 web_shell::next_shell(
                                     record.grants.is_coarse_projection(record.class),
+                                    &csrf(&handle),
                                 ),
                             );
                         }

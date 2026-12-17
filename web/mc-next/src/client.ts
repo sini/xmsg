@@ -23,7 +23,7 @@ import type { ChoiceUi, ExecutorCommand } from "../../mc-roster/src/commands.ts"
 import type { PreparedCommand } from "../../mc-roster/src/protocol.ts";
 import { executorTargets } from "../../mc-roster/src/tree.ts";
 import { sendable } from "../../mc-roster/src/conversations.ts";
-import { INLINE_DECIDE, adoptPrincipal, attestedGeneration, choiceRequestKey, decisionKey, hasUsableAction } from "./model.ts";
+import { INLINE_DECIDE, adoptPrincipal, forgetPlaces, attestedGeneration, choiceRequestKey, decisionKey, hasUsableAction } from "./model.ts";
 import type { Conversation } from "./model.ts";
 import type { ExecutorBinding, ExecutorPendingAction } from "../../mc-roster/src/protocol.ts";
 
@@ -691,6 +691,16 @@ export class Client {
       this.probingAdmission = false;
       if (!this.ws && !this.stopped) this.reconnectSoon();
     }
+  }
+
+  signOut(): void {
+    this.stopped = "auth";
+    const socket = this.ws;
+    this.ws = null;
+    socket?.close();
+    this.unsettledDrafts.clear();
+    this.dropProtected("revoked");
+    forgetPlaces();
   }
 
   /** Clears everything the grant protected: rows, names, bodies and replies, and pending fetches. */

@@ -243,6 +243,11 @@ class Fixture:
         self.launch_drop = False
         self.launch_effects = {}
         self.launch_prepares = set()
+        self.account_fixture = False
+        self.account_signed_in = True
+        self.account_role = "owner"
+        self.account_posts = []
+        self.account_gets = []
         self.workspace_live = False
         self.workspace_pane = False
         self.workspace_pane_held = []
@@ -409,12 +414,18 @@ class Fixture:
 
     def shell(self) -> bytes:
         role = ' data-viewer="true"' if self.viewer else ""
+        account = (
+            '<template id="mc-account"><details class="mc-account"><summary class="mc-btn">Account</summary>'
+            '<nav aria-label="Account"><a href="/device">Connect a device</a><a href="/invites">Reviewer invites</a>'
+            '<form method="post" action="/logout"><input type="hidden" name="csrf" value="fixture-csrf">'
+            '<button type="submit">Sign out</button></form></nav></details></template>'
+        ) if self.account_fixture else ""
         return (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
             f"<title>Mission Control (preview)</title><link rel=\"stylesheet\" href=\"/assets/{self.css}\">"
             f"<script defer src=\"/assets/{self.js}\"></script></head><body><div id=\"mc-next\""
-            f"{role}></div></body></html>"
+            f"{role}></div>{account}</body></html>"
         ).encode()
 
     def send(self, obj):
@@ -949,10 +960,24 @@ def make_handler(fx: Fixture):
             else:
                 self.send_error(404)
 
+        def do_POST(self):
+            if not fx.account_fixture or self.path != "/logout":
+                self.send_error(404)
+                return
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode()
+            fx.account_posts.append((body, self.headers.get("Origin")))
+            if body != "csrf=fixture-csrf" or self.headers.get("Origin") != f"http://{self.headers['Host']}":
+                self._send(403, "text/plain", b"Sign-out refused")
+                return
+            fx.account_signed_in = False
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.end_headers()
+
         def do_GET(self):
             path = self.path.split("?")[0]
             if self.headers.get("Upgrade", "").lower() == "websocket":
-                if fx.refuse_upgrade:
+                if fx.refuse_upgrade or not fx.account_signed_in:
                     self._send(403, "text/plain", b"request refused\n")
                     return
                 key = self.headers.get("Sec-WebSocket-Key", "")
@@ -995,6 +1020,23 @@ def make_handler(fx: Fixture):
                         fx.closed_conns.append(conn)
                         fx.cond.notify_all()
                 return
+            if fx.account_fixture:
+                if path == "/login":
+                    fx.account_signed_in = True
+                    self.send_response(303)
+                    self.send_header("Location", "/")
+                    self.end_headers()
+                    return
+                if path in ("/device", "/invites"):
+                    fx.account_gets.append((path, fx.account_role))
+                    if fx.account_role != "owner":
+                        self._send(403, "text/plain", b"Access refused by the server")
+                    else:
+                        self._send(200, "text/html", f"<h1>{path} account settings</h1>".encode())
+                    return
+                if path in ("/", "/next/") and not fx.account_signed_in:
+                    self._send(200, "text/html", b'<a href="/login">Sign in</a>')
+                    return
             if path == "/next/":
                 self._send(200, "text/html; charset=utf-8", fx.shell())
             elif path == "/":
@@ -1012,6 +1054,7 @@ def make_handler(fx: Fixture):
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "same-origin")
             self.send_header("Content-Security-Policy", CANONICAL_CSP)
             self.end_headers()
             self.wfile.write(body)
@@ -6222,7 +6265,76 @@ def cell_next_workspace(run):
         page.close()
 
 
+
+def cell_next_account(run):
+    run.fx.account_fixture = True
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    destination = f"{run.origin}/next/{conv_hash(BOX, BUILD)}"
+    try:
+        for name, route in (("Connect a device", "/device"), ("Reviewer invites", "/invites")):
+            page.goto(destination)
+            page.get_by_text("Account", exact=True).click()
+            with page.expect_navigation() as nav:
+                page.get_by_role("link", name=name).click()
+            assert nav.value.status == 200
+            assert page.url == run.origin + route
+        assert run.fx.account_gets == [("/device", "owner"), ("/invites", "owner")]
+
+        run.fx.account_role = "reviewer"
+        run.fx.viewer = True
+        run.fx.principal = "p_reviewer"
+        page.goto(destination)
+        account = page.get_by_text("Account", exact=True)
+        expect(account).to_be_visible()
+        account.click()
+        with page.expect_navigation() as refused:
+            page.get_by_role("link", name="Reviewer invites").click()
+        assert refused.value.status == 403
+        assert run.fx.account_gets[-1] == ("/invites", "reviewer")
+        expect(page.get_by_text("Access refused by the server")).to_be_visible()
+
+        run.fx.account_role = "owner"
+        run.fx.viewer = False
+        run.fx.principal = "p_1"
+        page.goto(destination)
+        expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_be_visible()
+        editor = page.locator("[data-composer] textarea")
+        editor.fill("Draft before intentional sign-out")
+        other = context.new_page()
+        other.goto(destination)
+        expect(other.get_by_text(TX_ASSISTANT, exact=True)).to_be_visible()
+        classic = context.new_page()
+        classic.goto(run.origin + "/")
+        expect(classic.get_by_text("design-lead", exact=True).first).to_be_visible(timeout=8000)
+        page.get_by_text("Account", exact=True).click()
+        with page.expect_navigation():
+            page.get_by_role("button", name="Sign out").click()
+        assert run.fx.account_posts == [("csrf=fixture-csrf", run.origin)]
+        expect(other.get_by_text(TX_ASSISTANT, exact=True)).to_have_count(0)
+        expect(other.get_by_role("link", name="Sign in again")).to_be_visible()
+        expect(classic.get_by_text("design-lead", exact=True)).to_have_count(0)
+        page.go_back()
+        expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_have_count(0)
+        expect(page.get_by_role("link", name="Sign in", exact=True)).to_be_visible()
+        page.get_by_role("link", name="Sign in", exact=True).click()
+        expect(page).to_have_url(destination)
+        expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_be_visible()
+        expect(editor).to_have_value("")
+
+        page.get_by_text("Account", exact=True).click()
+        with page.expect_navigation():
+            page.get_by_role("button", name="Sign out").click()
+        run.fx.principal = "p_reviewer"
+        page.get_by_role("link", name="Sign in", exact=True).click()
+        expect(page).to_have_url(run.origin + "/next/")
+        expect(page.get_by_text(TX_ASSISTANT, exact=True)).to_have_count(0)
+    finally:
+        context.close()
+
+
 CELLS = {
+    "next-account": cell_next_account,
     "next-workspace": cell_next_workspace,
     "next-restart": cell_next_restart,
     "next-launch": cell_next_launch,
@@ -6381,11 +6493,13 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("next-workspace", "next-restart", "next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("next-account", "next-workspace", "next-restart", "next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("account-hides-reviewer-entry", "next-account", "app.tsx",
+     'if (menu && target) target.replaceChildren', 'if (menu && target && !document.querySelector("[data-viewer]")) target.replaceChildren'),
     ("workspace-follows-successor", "next-workspace", "workspace.tsx",
      'r.session_id === selection.session && r.generation === selection.generation',
      'r.session_id === selection.session'),
