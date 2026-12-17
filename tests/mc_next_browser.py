@@ -127,7 +127,7 @@ def bound(endpoint_id, incarnation=1, state_epoch="e1"):
     return {"endpoint": endpoint_id, "state_epoch": state_epoch, "incarnation": incarnation}
 
 
-ACTION = {"subject": "git push origin main", "more": 2}
+ACTION = {"subject": "git", "more": 3}
 
 
 def approval(ref=APPROVAL_REF, tool="Bash", expires=NOW + 300, action=ACTION):
@@ -2456,7 +2456,7 @@ def cell_request_handoff(run):
     try:
         c = card(page, "handoff")
         expect(c).to_contain_text("Request at this address: approval for the Bash tool")
-        expect(c.locator("[data-action]")).to_have_text("Action: git push origin main and 2 more")
+        expect(c.locator("[data-action]")).to_have_text("Action: git · additional details omitted")
         expect(c.locator("[data-unattested]")).to_contain_text("by its address only")
         expect(c.locator("[data-open-in-requests]")).to_have_attribute(
             "href", re.compile(r"^/next/#/requests/"))
@@ -2485,7 +2485,7 @@ def cell_request_sanitized(run):
         text = card(page, "handoff").inner_text()
         assert "\u202e" not in text and "\u0007" not in text, repr(text[:160])
         assert text.count("\\u{202e}") == 2 and "…" in text, repr(text[:400])
-        expect(card(page, "handoff").locator("[data-action]")).to_contain_text("and 1 more")
+        expect(card(page, "handoff").locator("[data-action]")).to_contain_text("additional details omitted")
         run.fx.set_approval(WS1, "lead-session", 1, LEAD, approval(ref="ar-synthetic-2", action={"withheld": True, "more": 0}))
         expect(card(page, "handoff").locator("[data-action]")).to_have_text("Action: details withheld by the executor", timeout=5000)
     finally:
@@ -2584,7 +2584,7 @@ def cell_inline_attested(run):
     run.fx.attest = True
     context, page = open_live_approval(run)
     try:
-        expect(card(page, "decide").locator("[data-action]")).to_have_text("Action: git push origin main and 2 more")
+        expect(card(page, "decide").locator("[data-action]")).to_have_text("Action: git · additional details omitted")
         expect(card(page, "decide").locator("[data-unattested]")).to_have_count(0)
         expect(marker(page, WS1, LEAD)).to_be_visible()
     finally:
@@ -2971,6 +2971,10 @@ def cell_flag_decide(run):
     try:
         c = card(page, "decide")
         open_review(page)
+        expect(c.locator("[data-review-target]")).to_have_text(f"{WS1} · lead-session · generation 1")
+        expect(c).to_contain_text("Only a summary is available. Approval covers the full tool request.")
+        expect(c.locator("[data-decide='approve']")).to_have_text("Approve request")
+        assert not frames_of(run.fx, "prepare") and not frames_of(run.fx, "commit")
         c.locator("[data-decide='approve']").click()
         expect(status_of(page)).to_have_attribute("data-decide-status", "committing", timeout=5000)
         expect(status_of(page)).to_contain_text("Not settled")
@@ -4170,8 +4174,8 @@ def exercise_both_transport_identity(run, verified):
                 expect(page.locator("[data-send]")).to_be_enabled()
         assert [frame.get("before") for frame in frames_of(run.fx,"history")] == [None, "reply-projections"]
         if verified:
-            expect(stream.locator("[data-item='msg:pushed-out:']")).to_contain_text("reply")
-            expect(stream.locator("[data-item='msg:pushed-in:']")).to_contain_text("reply")
+            expect(stream.locator("[data-item='msg:pushed-out:'] .mc-jump")).to_have_count(1)
+            expect(stream.locator("[data-item='msg:pushed-in:'] .mc-jump")).to_have_count(1)
             page.get_by_role("button", name="Show individual tool calls").click()
             expect(messages.get_by_text(sending, exact=True)).to_have_count(2)
             expect(messages.get_by_text(receiving, exact=True)).to_have_count(2)
@@ -4953,6 +4957,7 @@ def cell_phone_portrait(run):
         click_session_option(page, page.get_by_role("button", name="All", exact=True))
 
         open_review(page)
+        expect(page.locator("[data-decide='approve']")).to_be_in_viewport(ratio=0.98)
         # The menu and review buttons meet the touch target without taking fixed space.
         for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-send]", "[data-session-disclosure=actions] > summary"):
             box = page.locator(sel).first.bounding_box()
@@ -4981,6 +4986,7 @@ def cell_phone_landscape(run):
         expect(page.locator("[data-drawer-toggle]")).to_be_visible()
         expect(page.get_by_role("button", name="Transcript", exact=True)).to_be_visible()
         open_review(page)
+        expect(page.locator("[data-decide='approve']")).to_be_in_viewport(ratio=0.98)
         for sel in ("[data-decide='approve']", "[data-decide='deny']", "[data-draft]", "[data-send]"):
             box = page.locator(sel).bounding_box()
             assert box and box["y"] >= 0 and box["y"] + box["height"] <= 391, (sel, box)
@@ -5199,7 +5205,7 @@ def cell_catch_up_request_backscrolled(run):
         assert abs(anchor.evaluate(position) - top) <= 2
         shortcut.click()
         request = card(page, "decide")
-        expect(request.get_by_role("button", name="Approve", exact=True)).to_be_in_viewport()
+        expect(request.get_by_role("button", name="Approve request", exact=True)).to_be_in_viewport()
         expect(request.locator(".mc-req-review > summary")).to_be_focused()
         expect(shortcut).to_have_count(0)
         assert not frames_of(run.fx, "prepare"), "revealing the card sent a command"
@@ -5579,6 +5585,8 @@ def cell_exact_exchange(run):
         row = page.locator('[data-item="msg:proof-exchange:"]')
         expect(row).to_be_in_viewport()
         expect(row).to_be_focused()
+        expect(row).to_contain_text("arrival · Recipient text unavailable")
+        assert row.get_attribute("aria-busy") is None
         expect(page.locator('[data-item="msg:m-0:"]')).to_be_attached()
         page.go_back()
         expect(page.locator("[data-conversation]")).to_have_count(0)

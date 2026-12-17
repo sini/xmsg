@@ -552,8 +552,8 @@ Requests or ask you to answer in the session.
 
 - **A card in the conversation.** When the session's executor holds a tool approval or a question with
   choices, a card above the messages says what it is and when it expires. For an approval, the card
-  shows the executor's summary of the action, such as the command it would run, or says the details
-  were withheld. **Open in Requests** opens that exact request in Next. If it is no longer pending,
+  shows the executor's sanitized summary, such as an executable name or a file basename.
+  Arguments or other details may be omitted. The summary cannot establish a count of actions. **Open in Requests** opens that exact request in Next. If it is no longer pending,
   or a newer generation replaced it, Next keeps the original selection and reports it unavailable.
 - **"Request at this address" is not "needs you".** A request matched only by the session's address is
   marked **request at this address** in the list on the left, with its own count. It shows that a live
@@ -562,7 +562,10 @@ Requests or ask you to answer in the session.
   Claude session with `claude_session_mcp` on, the executor can attest the conversation
   ([attested activity](/reference/executor-contracts/#attested-activity-on-harness_address)).
   Inline controls require a visible action summary, a current decision grant and a match on the
-  endpoint, activity epoch and incarnation. When you select **Approve** or **Deny**, Mission Control compares the prepared
+  endpoint, activity epoch and incarnation. **Review** shows the target node, session and
+  generation. **Approve request** covers the entire tool request, including details absent
+  from the summary. If you need more information, inspect the request in its owning session.
+  When you select **Approve request** or **Deny**, Mission Control compares the prepared
   approval reference, action and binding with the card. Any mismatch, expired approval or replacement
   before commit stops the decision. The receipt reports whether the executor admitted it.
 - **Only live, verified requests count.** A request counts only when the executor reports it now,
