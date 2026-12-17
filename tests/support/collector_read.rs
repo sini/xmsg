@@ -2,6 +2,25 @@ use super::*;
 use std::os::unix::fs::PermissionsExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+async fn start_reads(root: &Path, config: &Path, state: &Path) -> (Collector, SocketAddr, u16) {
+    let (collector, web) = start_on(root, config, state, Some(0)).await;
+    // Web readiness follows both binds. The web listener keeps its bare address line.
+    let log = fs::read_to_string(root.join("collector.stderr")).unwrap();
+    let mut reads = log
+        .lines()
+        .filter_map(|line| line.strip_prefix("read-grpc "));
+    let read: SocketAddr = reads
+        .next()
+        .expect("missing read-grpc address")
+        .parse()
+        .unwrap();
+    assert!(reads.next().is_none(), "duplicate read-grpc address");
+    assert_eq!(read.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(read.port(), 0);
+    assert_ne!(read, web);
+    (collector, web, read.port())
+}
+
 struct Reader {
     process: tokio::process::Child,
     lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
@@ -141,8 +160,7 @@ async fn collector_grpc_reads() {
     fs::create_dir(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     seed_native_session(&config, &state, &provider.issuer);
-    let port = free_port();
-    let (mut collector, address) = start_on(root, &config, &state, Some(port)).await;
+    let (mut collector, address, port) = start_reads(root, &config, &state).await;
     let handle = machine(&config, &state, "authorized", "journal");
     let records: Value = serde_json::from_str(&admin(&config, &state, &["list"])).unwrap();
     let reader_id = records
@@ -193,8 +211,7 @@ async fn collector_grpc_reads() {
     watch.finish(75).await;
     println!("PASS unmodified Python Page/Watch readers plus live Directory replacement, real collector killed");
     append(&export, 3);
-    let second_port = free_port();
-    let (_restarted, _) = start_on(root, &config, &state, Some(second_port)).await;
+    let (_restarted, _, second_port) = start_reads(root, &config, &state).await;
     export.polled(2).await;
     let mut resumed = Reader::start("watch", second_port, root, &handle).await;
     resumed.expect("APPLIED ").await;

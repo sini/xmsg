@@ -128,7 +128,9 @@ admission, storage or WebSocket behavior changes.
 ## Collector process integration
 
 Build with `read-grpc` and opt in with `observe-collector --read-grpc-listen`
-on loopback. Use an existing Mission Control bearer. Select the configured
+on loopback. For an ephemeral port, pass `--read-grpc-listen 127.0.0.1:0`
+and read the `read-grpc <address>` line on stderr after each start. The
+line reports a bind, not readiness. Use an existing Mission Control bearer. Select the configured
 source by node name and use scope ID `node`, its original `public` alias or a
 narrower `session/<endpoint@node>`. These identifiers select data within the
 verified grant. The matching projection and current masks govern release.

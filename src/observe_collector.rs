@@ -28,7 +28,7 @@ pub struct Args {
     /// Web listener; non-loopback addresses require configured server TLS
     #[arg(long, default_value = "127.0.0.1:9428")]
     pub listen: SocketAddr,
-    /// Optional loopback-only Mission Control gRPC reads.
+    /// Optional loopback-only Mission Control gRPC reads. Port zero reports the bound address on stderr.
     #[cfg(feature = "read-grpc")]
     #[arg(long)]
     pub read_grpc_listen: Option<SocketAddr>,
@@ -1733,6 +1733,12 @@ pub async fn run_with_listener(
         let listener = tokio::net::TcpListener::bind(address)
             .await
             .map_err(|_| Error::Listener)?;
+        if address.port() == 0 {
+            eprintln!(
+                "read-grpc {}",
+                listener.local_addr().map_err(|_| Error::Listener)?
+            );
+        }
         let issuer = state
             .issuer
             .clone()

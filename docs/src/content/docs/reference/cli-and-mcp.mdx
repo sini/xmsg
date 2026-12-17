@@ -783,6 +783,12 @@ collector as ready. A non-loopback listener requires
 `web_tls.cert` and `web_tls.key` in configuration. It dispatches independently of
 `serve` and does not initialize the bus, enrollment or harness stores.
 
+With the planned `read-grpc` feature, `--read-grpc-listen 127.0.0.1:0`
+prints a separate stderr line such as `read-grpc 127.0.0.1:49231`.
+Match the label independently of line order. The web address remains
+unlabelled. A fixed read port emits no address line. Each restart can
+choose a different port. Check readiness before making a request.
+
 The JSON configuration supplies client mTLS files, owner authentication and a static inventory of at most 64 canonical nodes. `sources[].labels`
 and `sources[].outbound_only` default false. Outbound-only sources are visibly
 unsupported unless an explicit `sources[].relay` selects reverse transport. The
