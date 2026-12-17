@@ -86,6 +86,7 @@ export function createNode(h: typeof makeElement, Fragment: typeof fragment, use
         return <li key={r.session_id}>{c?.name ?? r.session_id} · {r.state.replaceAll("_", " ")}{" "}
           {key && exact ? <a class="mc-btn" href={`${requestsHref(key)}?${exact}`}>Review request</a> : null}{" "}
           {exact && controls ? <a class="mc-btn" href={exact}>Open session controls</a> : null}{" "}
+          {!client.viewer ? <a class="mc-btn" href={`#/workspace/session/${encodeURIComponent(node)}/${encodeURIComponent(r.session_id)}/${r.generation}`}>Open workspace</a> : null}{" "}
           {!client.viewer && restartReason(r, true, false) === null ?
             <button class="mc-btn" type="button" onClick={() => selectCommand(r)}>Restart</button> : null}</li>;
       })}</ul> : <p>Executor view unavailable.</p>}

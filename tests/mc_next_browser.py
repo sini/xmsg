@@ -27,6 +27,7 @@ import threading
 import time
 import traceback
 from pathlib import Path
+from urllib.parse import quote
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -242,6 +243,9 @@ class Fixture:
         self.launch_drop = False
         self.launch_effects = {}
         self.launch_prepares = set()
+        self.workspace_live = False
+        self.workspace_pane = False
+        self.workspace_pane_held = []
         self.restart_allowed = {"p_1"}
         self.restart_prepares = {}
         self.restart_receipts = {}
@@ -496,6 +500,30 @@ class Fixture:
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
                                                "fatal": False, "code": errors.pop(0)}))
                 return
+        if t == "subscribe" and msg["scope"]["kind"] == "live_view":
+            assert self.workspace_live
+            scope = msg["scope"]
+            ws_send_text(conn, json.dumps({"v": 1, "type": "subscribed", "re": msg["id"],
+                "sub": msg["sub"], "mode": "snapshot", "stream_epoch": "live"}))
+            ws_send_text(conn, json.dumps({"v": 1, "type": "live_rows", "sub": msg["sub"],
+                "generation": scope["generation"], "cursor": 1, "available": "ok",
+                "rows": [{"cursor": 1, "kind": "turn", "text": "Adapter started a turn"}]}))
+            return
+        if t == "pane_view":
+            if not self.workspace_pane:
+                ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
+                    "code": "not_found_or_denied", "fatal": False}))
+            else:
+                frame = {"v": 1, "type": "pane_view", "re": msg["id"],
+                         **{k: msg[k] for k in ("node", "session_id", "generation")},
+                         "text": 'Build finished\n<img src=x onerror="alert(1)">', "truncated": True}
+                if self.workspace_pane_held is not None:
+                    with self.cond:
+                        self.workspace_pane_held.append((conn, frame))
+                        self.cond.notify_all()
+                else:
+                    ws_send_text(conn, json.dumps(frame))
+            return
         if t == "hello":
             if self.hold_hello:
                 return
@@ -519,6 +547,10 @@ class Fixture:
             if not self.viewer and self.read_continuity and "read_continuity" in (offered or []):
                 caps.append("read_continuity")
                 self.continuity_sockets.add(conn)
+            if self.workspace_live and "live_view" in offered:
+                caps.append("live_view")
+            if self.workspace_pane and "pane_view" in offered:
+                caps.append("pane_view")
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": caps,
                 "connection": "c_1", "actor": {"principal": self.principal, "display": self.actor_display, "class": "browser",
@@ -6115,7 +6147,83 @@ def cell_next_restart(run):
         denied_context.close()
 
 
+
+def cell_next_workspace(run):
+    row = exec_row("build-session", 7, BUILD, binding=bound(BUILD))
+    run.fx.exec[BOX]["sessions"] = [row]
+    run.fx.workspace_live = True
+    run.fx.workspace_pane = True
+    run.fx.workspace_pane_held = None
+    page = run.browser.new_page(viewport=run.viewport)
+    path = f"{run.origin}/next/#live/{BOX}/build-session/7"
+    try:
+        page.goto(path)
+        workspace = page.locator("[data-next-workspace]")
+        expect(workspace).to_contain_text("Generation 7")
+        expect(workspace.get_by_text("Adapter started a turn", exact=False)).to_be_visible()
+        expect(workspace.get_by_role("link", name="Open conversation and transcript")).to_be_visible()
+        expect(page.get_by_text("alice.buildbox", exact=True).first).to_be_visible()
+        workspace.get_by_role("button", name="Watch pane").click()
+        expect(workspace.locator("pre")).to_contain_text('Build finished')
+        expect(workspace.locator("pre")).to_contain_text('<img src=x onerror="alert(1)">')
+        expect(workspace.locator("pre img")).to_have_count(0)
+        expect(workspace.get_by_text("Pane snapshot truncated.")).to_be_visible()
+        assert len(frames_of(run.fx, "pane_view")) == 1
+
+        run.fx.workspace_pane_held = []
+        old_sub = next(m for m in frames_of(run.fx, "subscribe") if m["scope"]["kind"] == "live_view")
+        with run.fx.cond:
+            socket = run.fx.conns[-1]
+        ws_send_close(socket, 1001, "reconnect")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: bool(run.fx.workspace_pane_held), timeout=10)
+            conn, frame = run.fx.workspace_pane_held.pop(0)
+        expect(workspace.locator("pre")).to_have_count(0)
+        live = [m for m in frames_of(run.fx, "subscribe") if m["scope"]["kind"] == "live_view"]
+        assert len(live) == 2 and live[-1]["sub"] != old_sub["sub"] and "cursor" not in live[-1]
+        frame["text"] = "Fresh pane after reconnect"
+        ws_send_text(conn, json.dumps(frame))
+        expect(workspace.get_by_text("Fresh pane after reconnect")).to_be_visible()
+        requests = frames_of(run.fx, "pane_view")
+        assert len(requests) == 2
+        assert {tuple(m[k] for k in ("node", "session_id", "generation")) for m in requests} == {
+            (BOX, "build-session", 7)}
+        assert not any(m["type"] in {"command", "pane_input", "live_input", "commit"} for m in run.fx.frames)
+        expect(workspace.get_by_text("Adapter started a turn", exact=False)).to_have_count(1)
+
+        row["generation"] = 8
+        row["backend"] = "headless"
+        run.fx.push_exec(BOX)
+        expect(workspace.get_by_text("This execution moved to a new generation.")).to_be_visible()
+        expect(workspace.locator("pre")).to_have_count(0)
+        assert page.url == path
+
+        page.evaluate("hash => location.hash = hash", f"#/workspace/session/{BOX}/build-session/8")
+        expect(workspace.get_by_text("This execution has no tmux pane.", exact=False)).to_be_visible()
+        page.evaluate("hash => location.hash = hash", f"#/workspace/agent/{BOX}/{quote(BUILD, safe='')}")
+        workspace.get_by_role("link", name="Open conversation and transcript").click()
+        timeline = page.locator("[data-conversation]")
+        expect(timeline.locator('[data-lane="harness"]').get_by_text(TX_ASSISTANT)).to_be_visible()
+        expect(timeline.locator('[data-lane="xmsg"] [data-text="msg:m-11:"]')).to_be_visible()
+    finally:
+        page.close()
+
+    row["backend"] = "tmux"
+    run.fx.workspace_pane = False
+    run.fx.principal = "p_limited"
+    page = run.browser.new_page(viewport=run.viewport)
+    try:
+        page.goto(f"{run.origin}/next/#live/{BOX}/build-session/8")
+        workspace = page.locator("[data-next-workspace]")
+        workspace.get_by_role("button", name="Watch pane").click()
+        expect(workspace.get_by_text("Pane unavailable for this execution or sign-in.")).to_be_visible()
+        expect(workspace.locator("pre")).to_have_count(0)
+    finally:
+        page.close()
+
+
 CELLS = {
+    "next-workspace": cell_next_workspace,
     "next-restart": cell_next_restart,
     "next-launch": cell_next_launch,
     "traffic-graph": cell_traffic_graph,
@@ -6273,11 +6381,14 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("next-restart", "next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("next-workspace", "next-restart", "next-launch", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("workspace-follows-successor", "next-workspace", "workspace.tsx",
+     'r.session_id === selection.session && r.generation === selection.generation',
+     'r.session_id === selection.session'),
     ("restart-drops-receipt-key", "next-restart", "lifecycle-review.tsx",
      'type: "commit", request_id: op.key,', 'type: "commit",'),
     ("restart-accepts-a-different-generation", "next-restart", "lifecycle-review.tsx",

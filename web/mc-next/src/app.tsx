@@ -1926,6 +1926,19 @@ function TrafficView(props: Parameters<TrafficComponent>[0]) {
   return view ? h(view, props) : <p role="status">{view === false ? "Traffic view unavailable." : "Loading traffic view…"}</p>;
 }
 
+function WorkspaceView(props: import("./workspace.tsx").WorkspaceProps) {
+  const [view, setView] = useState<ReturnType<typeof import("./workspace.tsx").createWorkspace> | false>();
+  useEffect(() => {
+    let mounted = true;
+    const module = GRAPH_MODULE;
+    import(module).then(({ createWorkspace }) => {
+      if (mounted) setView(() => createWorkspace(h, Fragment, useState, useEffect));
+    }, () => { if (mounted) setView(false); });
+    return () => { mounted = false; };
+  }, []);
+  return view ? h(view, props) : <p role="status">{view === false ? "Workspace unavailable." : "Loading workspace…"}</p>;
+}
+
 export function App({ client }: { client: Client }) {
   const [, setVersion] = useState(0);
   const [route, setRoute] = useState<string | null>(() => parseHash(window.location.hash));
@@ -1934,6 +1947,7 @@ export function App({ client }: { client: Client }) {
   const requestsRoute = parseRequestsHash(sectionHash);
   const traffic = sectionHash === "#/graph" || sectionHash === "#/channel";
   const nodeRoute = location.startsWith("#/node/") ? location : null;
+  const workspace = /^#(?:live\/|\/workspace(?:\/|$))/.test(sectionHash);
   const exactRoute = sectionHash.split("/").length === 6;
   const linked = sectionHash.startsWith("#/c/") && requestWitness !== undefined;
   const exchange = linked ? new URLSearchParams(requestWitness).get("exchange") : null;
@@ -1952,7 +1966,7 @@ export function App({ client }: { client: Client }) {
   });
 };
   // Read only after the hello has checked whose places these are (adoptPrincipal).
-  const remembered = useRef<boolean>(!linked && !route && requestsRoute === null && !nodeRoute && !traffic);
+  const remembered = useRef<boolean>(!linked && !route && requestsRoute === null && !nodeRoute && !traffic && !workspace);
   const seenEpoch = useRef(client.epoch);
   useState(() => purgeObsolete());
 
@@ -2039,6 +2053,8 @@ export function App({ client }: { client: Client }) {
     );
   } else if (!synced) {
     main = <p class="mc-state" data-state="connecting">Connecting to Mission Control… Waiting for the first fleet snapshot; wait a moment or reload if it does not appear.</p>;
+  } else if (workspace) {
+    main = <WorkspaceView key={location} hash={sectionHash} client={client} conversations={all} />;
   } else if (traffic) {
     main = <TrafficView client={client} channel={sectionHash === "#/channel"} query={requestWitness} now={serverNow} />;
   } else if (nodeRoute) {
@@ -2070,9 +2086,9 @@ export function App({ client }: { client: Client }) {
   }
 
   return (
-    <div class="mc-app" data-mc-next data-session-selected={selected || requestsRoute !== null || nodeRoute || traffic ? "" : undefined} data-renders={renders.current}>
+    <div class="mc-app" data-mc-next data-session-selected={selected || requestsRoute !== null || nodeRoute || traffic || workspace ? "" : undefined} data-renders={renders.current}>
       <header class="mc-bar">
-        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null && !nodeRoute && !traffic) || drawerOpen)}
+        <button type="button" class="mc-btn mc-drawer-toggle" data-drawer-toggle aria-expanded={Boolean((!selected && requestsRoute === null && !nodeRoute && !traffic && !workspace) || drawerOpen)}
           onClick={() => setDrawerOpen(!drawerOpen)}>Sessions</button>
         <h1><Icon d="M2 4l6 8-6 8M9 4l6 8-6 8M22 4l-6 8 6 8"/> Mission Control</h1>
         <a class="mc-tabs" aria-current={!traffic && !nodeRoute && requestsRoute === null ? "page" : undefined}
@@ -2087,7 +2103,7 @@ export function App({ client }: { client: Client }) {
       </header>
       <div class="mc-body">
         <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} pinned={pinned}
-          selected={selected?.key ?? null} drawerOpen={(!selected && requestsRoute === null && !nodeRoute && !traffic) || drawerOpen} host={host} onHost={setHost} />
+          selected={selected?.key ?? null} drawerOpen={(!selected && requestsRoute === null && !nodeRoute && !traffic && !workspace) || drawerOpen} host={host} onHost={setHost} />
         <main class="mc-main">{main}</main>
       </div>
     </div>

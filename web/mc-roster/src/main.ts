@@ -13,7 +13,7 @@ import type { ExecutorSessionRow, HarnessPage, ReadContinuity, ServerMessage, Te
 import { RosterRenderer } from "./render.ts";
 import type { Agent, SendView } from "./conversations.ts";
 import { executorTargets, hostGroup } from "./tree.ts";
-import { formatRoute, parseRoute, type Route, type RouteSelection, type View } from "./route.ts";
+import { parseLiveHash, formatRoute, parseRoute, type Route, type RouteSelection, type View } from "./route.ts";
 
 const PANE_REFRESH_MS = 5_000;
 /** Message text is read without a click, a few reads at a time; the server allows 30 a minute per sign-in. */
@@ -25,10 +25,6 @@ const TEXT_BATCH_BYTES = 12 * 1024;
 
 /** `#live/<node>/<session_id>/<generation>` */
 const REQUEST_OUTCOME_BUDGET_MS = 120_000;
-
-function liveHash(): RegExpExecArray | null {
-  return /^#live\/([A-Za-z0-9._-]{1,128})\/([A-Za-z0-9._-]{1,128})\/([1-9][0-9]{0,15})$/.exec(window.location.hash);
-}
 
 function sendKey(node: string, id: string): string {
   return `${node}\u0000${id}`;
@@ -192,7 +188,7 @@ class MissionControlClient {
   /** The view and selection follow the URL; `#live/...` keeps its own meaning and opens the Fleet view. */
   private readRoute(): void {
     this.routeHash = window.location.hash;
-    if (liveHash()) {
+    if (parseLiveHash(window.location.hash)) {
       this.view = "roster";
       return;
     }
@@ -227,7 +223,7 @@ class MissionControlClient {
   }
 
   private writeRoute(): void {
-    if (liveHash() || this.pendingRoute) return;
+    if (parseLiveHash(window.location.hash) || this.pendingRoute) return;
     if (window.location.hash !== this.routeHash && parseRoute(window.location.hash)) return;
     const hash = formatRoute({ view: this.view, selection: this.routeSelection() });
     if (window.location.hash !== hash) history.replaceState(history.state, "", hash);
@@ -1030,7 +1026,7 @@ class MissionControlClient {
 
   /** `#live/<node>/<session_id>/<generation>` opens that executor session's live view. */
   private followHash(): void {
-    const m = this.viewer ? null : liveHash();
+    const m = this.viewer ? null : parseLiveHash(window.location.hash);
     if (m && this.ws && this.store.wsOpen && !this.offeredLive) {
       // Renegotiate once so hello can offer live_view; an owner without it stays refused.
       const old = this.ws;
@@ -1041,7 +1037,7 @@ class MissionControlClient {
       return;
     }
     const old = this.store.live;
-    if (old && !(m && old.node === m[1] && old.sessionId === m[2] && old.generation === Number(m[3]))) {
+    if (old && !(m && old.node === m.node && old.sessionId === m.session && old.generation === m.generation)) {
       this.sendJson({ v: 1, type: "unsubscribe", id: this.nextId++, sub: old.sub });
       this.store.live = null;
     }
@@ -1051,9 +1047,9 @@ class MissionControlClient {
       const sub = `live-${id}`;
       this.store.live = {
         sub,
-        node: m[1],
-        sessionId: m[2],
-        generation: Number(m[3]),
+        node: m.node,
+        sessionId: m.session,
+        generation: m.generation,
         subscribeId: id,
         rows: [],
         available: null,
@@ -1064,22 +1060,22 @@ class MissionControlClient {
         type: "subscribe",
         id,
         sub,
-        scope: { kind: "live_view", node: m[1], session_id: m[2], generation: Number(m[3]) },
+        scope: { kind: "live_view", node: m.node, session_id: m.session, generation: m.generation },
       });
-      if (this.store.selectedNode !== m[1]) this.selectNode(m[1]);
+      if (this.store.selectedNode !== m.node) this.selectNode(m.node);
     } else if (m && !this.store.live && this.store.wsOpen) {
       // Not offered: this record does not hold live_view, or the node has it switched off.
       this.store.live = {
         sub: "live-none",
-        node: m[1],
-        sessionId: m[2],
-        generation: Number(m[3]),
+        node: m.node,
+        sessionId: m.session,
+        generation: m.generation,
         subscribeId: -1,
         rows: [],
         available: null,
         ended: "not available",
       };
-      if (this.store.selectedNode !== m[1]) this.selectNode(m[1]);
+      if (this.store.selectedNode !== m.node) this.selectNode(m.node);
     }
     this.renderNow();
   }

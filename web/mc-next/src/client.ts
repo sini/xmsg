@@ -258,6 +258,23 @@ export class Client {
     this.send(message);
     return id;
   }
+  receiveWorkspace?: (msg: ServerMessage) => boolean;
+  receiveWorkspacePane?: (msg: ServerMessage) => boolean;
+
+  focusWorkspaceNode(node: string | null): void {
+    this.store.selectedNode = node;
+    this.syncExecutors();
+  }
+
+  workspaceFrame(frame: { type: "pane_view"; node: string; session_id: string; generation: number }
+    | { type: "subscribe"; sub: string; scope: { kind: "live_view"; node: string; session_id: string; generation: number } }
+    | { type: "unsubscribe"; sub: string }): number | undefined {
+    if (this.viewer || !this.store.wsOpen) return;
+    const id = this.nextId++;
+    this.send({ ...frame, v: 1, id });
+    return id;
+  }
+
   private sendScope?: string;
   private confirmedReadScope?: ReadContinuity;
   private helloReadScope?: ReadContinuity;
@@ -788,7 +805,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -866,7 +883,7 @@ export class Client {
         // A text answer that is not the in-flight read (it was dropped by a reset) is never applied.
         if (msg.type === "message_body" || msg.type === "transcript" || msg.type === "harness_transcript" || msg.type === "harness_live" || msg.type === "harness_live_end" || msg.type === "text_item" || msg.type === "text_batch_done") return;
         if (this.receiveSend(msg) || this.receiveSessionAction(msg)) return;
-        if (this.receiveLaunch?.(msg)) { this.emit("data"); return; }
+        if (this.receiveLaunch?.(msg) || this.receiveWorkspace?.(msg) || this.receiveWorkspacePane?.(msg)) { this.emit("data"); return; }
         if (this.receiveChoice(msg) || this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
           if (this.harnessLivePrincipal !== msg.actor.principal || !msg.capabilities.includes("harness_live_lane")) {

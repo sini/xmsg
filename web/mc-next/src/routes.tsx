@@ -2,6 +2,7 @@ import type { Client, ChoiceTarget } from "./client.ts";
 import type { Conversation, PendingRequest } from "./model.ts";
 export { createNode } from "./node.tsx";
 export { createTraffic } from "./traffic.tsx";
+export { createWorkspace } from "./workspace.tsx";
 
 export function createInbox({ h, Fragment, useEffect, requestsFor, decisionText, choiceRequestKey, decisionKey, sanitize, choiceDelivery, requestCoverage, requestsHref, RequestCards, requestSig, choiceSubmitReady, choiceReceiptLabel, choiceClosedLabel, Expiry }: typeof import("./app.tsx").inboxDeps) {
   return function RequestsView({ client, conversations, selectedKey, now }: {
