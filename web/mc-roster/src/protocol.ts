@@ -317,7 +317,7 @@ const EXECUTOR_VERBS = new Set(["dispatch", "stop", "interrupt", "replace", "cho
 const INTERRUPT_STATES = new Set(["requested", "protocol_cancelled", "turn_finished", "stop_unqualified", "prompt_failed", "transport_lost", "replaced"] as const);
 const COMMAND_OUTCOMES = new Set(["admitted", "refused", "effect_unknown", "held"]);
 const COMMAND_TRANSPORT_PHASES = new Set(["connecting", "sent"]);
-const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
+const CAPABILITIES = new Set(["observe", "activity", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "harness_live_history", "harness_live_claude", "harness_live_timestamps", "harness_live", "harness_live_errors", "harness_live_lane", "message_body", "text_batch", "body_capture_reasons", "recipient_body"]);
 const LIVE_KINDS = new Set(["message", "user", "tool", "permission", "turn", "status", "unsupported"]);
 const LIVE_AVAILABLE_RE = /^[a-z_]{1,64}$/;
 
@@ -648,6 +648,34 @@ export interface ExecutorView {
   allow_unsafe_launch?: boolean;
 }
 
+export type ReviewDetail = {
+  action: "execute" | "read" | "edit" | "delete" | "move" | "fetch";
+  items: { kind: "command" | "location" | "destination"; withholding: "redacted" | "unavailable" }[];
+  counts?: { total_items: number; omitted_items: number } | null;
+};
+
+function decodeReviewDetail(value: unknown): ReviewDetail {
+  const detail = asObject(value, "review detail", new Set(["action", "items", "counts"]));
+  const items = asArray(detail.items, "review items");
+  if (items.length > 16 || (detail.counts != null && (
+    !Number.isSafeInteger((detail.counts as ReviewDetail["counts"])?.total_items) ||
+    !Number.isSafeInteger((detail.counts as ReviewDetail["counts"])?.omitted_items) ||
+    ((detail.counts as NonNullable<ReviewDetail["counts"]>).omitted_items < 0) ||
+    (detail.counts as NonNullable<ReviewDetail["counts"]>).total_items -
+      (detail.counts as NonNullable<ReviewDetail["counts"]>).omitted_items !== items.length
+  ))) throw new DecodeError("review bounds");
+  for (const item of items) {
+    const row = asObject(item, "review item", new Set(["kind", "withholding"]));
+    if (!["command", "location", "destination"].includes(row.kind as string) ||
+        !["redacted", "unavailable"].includes(row.withholding as string)) throw new DecodeError("review item");
+  }
+  if (!["execute", "read", "edit", "delete", "move", "fetch"].includes(detail.action as string)) {
+    throw new DecodeError("review action");
+  }
+  if (detail.counts != null) asObject(detail.counts, "review counts", new Set(["total_items", "omitted_items"]));
+  return detail as ReviewDetail;
+}
+
 export type PreparedCommand = {
   v: 1;
   type: "prepared";
@@ -656,6 +684,7 @@ export type PreparedCommand = {
   intent: string;
   expires_at: number;
   digest: string;
+  review_detail?: ReviewDetail;
   presentation: {
     verb: ExecutorVerb | "send";
     node: string;
@@ -1740,10 +1769,14 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
     }
     case "prepared": {
       if (!commands) throw new DecodeError("unsolicited prepared command");
-      asObject(o, "prepared", new Set(["v", "type", "re", "request_id", "intent", "expires_at", "digest", "presentation"]));
-      if ((o.presentation as { verb?: unknown } | null)?.verb === "send") return decodePreparedSend(o);
+      asObject(o, "prepared", new Set(["v", "type", "re", "request_id", "intent", "expires_at", "digest", "presentation", "review_detail"]));
+      if ((o.presentation as { verb?: unknown } | null)?.verb === "send") {
+        if (o.review_detail !== undefined) throw new DecodeError("unexpected review detail");
+        return decodePreparedSend(o);
+      }
       const p = asObject(o.presentation, "prepared.presentation", new Set(["verb", "node", "selector", "params", "template", "attention", "expires_at"]));
       const verb = asEnum<ExecutorVerb>(p.verb, EXECUTOR_VERBS, "prepared.presentation.verb");
+      if (o.review_detail !== undefined && verb !== "decide") throw new DecodeError("unexpected review detail");
       const turn = verb === "interrupt" || verb === "choose";
       const selector = asObject(p.selector, "prepared.presentation.selector", new Set(
         verb === "dispatch" ? ["kind", "team_id"]
@@ -1771,6 +1804,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         intent: asString(o.intent, "prepared.intent"),
         expires_at: asInt(o.expires_at, "prepared.expires_at", 0),
         digest: asString(o.digest, "prepared.digest"),
+        ...(o.review_detail === undefined ? {} : { review_detail: decodeReviewDetail(o.review_detail) }),
         presentation: {
           verb,
           node: asString(p.node, "prepared.presentation.node"),

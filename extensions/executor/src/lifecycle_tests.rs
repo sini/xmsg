@@ -488,11 +488,30 @@ fn pending_decision_titled(
     f: &mut Fixture,
     title: &str,
 ) -> crate::approval::ApprovalChannelDecisionCall {
+    pending_decision_with_kind(f, title, None)
+}
+
+fn pending_decision_with_kind(
+    f: &mut Fixture,
+    title: &str,
+    kind: Option<&str>,
+) -> crate::approval::ApprovalChannelDecisionCall {
     let id = queue(f);
     let (result, _) = submit(f, id, EPOCH);
     assert!(result.unwrap());
     let request_id = crate::framing::RequestId::Number(77);
-    f.driver.observe(Frame::Request(crate::framing::Request {jsonrpc:"2.0".into(),id:request_id.clone(),method:"session/request_permission".into(),params:Some(serde_json::json!({"sessionId":"native","toolCall":{"toolCallId":"tool","title":title,"rawInput":{"command":"untrusted data"}},"options":[{"optionId":"once","name":"Once","kind":"allow_once"},{"optionId":"always","name":"Persistent","kind":"allow_always"}]}))})).unwrap();
+    let mut params = serde_json::json!({"sessionId":"native","toolCall":{"toolCallId":"tool","title":title,"rawInput":{"command":"untrusted data"}},"options":[{"optionId":"once","name":"Once","kind":"allow_once"},{"optionId":"always","name":"Persistent","kind":"allow_always"}]});
+    if let Some(kind) = kind {
+        params["toolCall"]["kind"] = serde_json::json!(kind);
+    }
+    f.driver
+        .observe(Frame::Request(crate::framing::Request {
+            jsonrpc: "2.0".into(),
+            id: request_id.clone(),
+            method: "session/request_permission".into(),
+            params: Some(params),
+        }))
+        .unwrap();
     let native = binding(&f.service.journal.lock().unwrap().db, "session-1", 1).unwrap();
     let pending = f
         .service
@@ -1320,6 +1339,7 @@ fn approval_pending_query_is_authenticated_current_and_does_not_confirm_intent()
     let mut f = fixture();
     let call = pending_decision(&mut f);
     let query = crate::approval::ApprovalChannelPendingQuery {
+        review_ref: None,
         operation: crate::approval::ApprovalChannelQueryKind::Pending,
         session_id: "session-1".into(),
         generation: 1,
@@ -1416,6 +1436,7 @@ fn approval_credential_without_exact_per_request_confirmation_has_no_decision_ef
             peer(),
             APPROVAL_PROOF,
             crate::approval::ApprovalChannelPendingQuery {
+                review_ref: None,
                 operation: crate::approval::ApprovalChannelQueryKind::Pending,
                 session_id: "session-1".into(),
                 generation: 1,
@@ -1531,6 +1552,7 @@ fn background_silence_without_structured_request_never_becomes_approval_review()
     finish_initial_brief(&mut f);
     let mut journal = f.service.journal.lock().unwrap();
     let query = crate::approval::ApprovalChannelPendingQuery {
+        review_ref: None,
         operation: crate::approval::ApprovalChannelQueryKind::Pending,
         session_id: "session-1".into(),
         generation: 1,
@@ -6847,6 +6869,7 @@ fn c1_two_pending_asks_list_and_approval_pending_pick_oldest() {
             peer(),
             APPROVAL_PROOF,
             crate::approval::ApprovalChannelPendingQuery {
+                review_ref: None,
                 operation: crate::approval::ApprovalChannelQueryKind::Pending,
                 session_id: "session-1".into(),
                 generation: 1,
@@ -6930,6 +6953,7 @@ fn c1_oldest_expired_newer_live_list_and_approval_pending_agree() {
             peer(),
             APPROVAL_PROOF,
             crate::approval::ApprovalChannelPendingQuery {
+                review_ref: None,
                 operation: crate::approval::ApprovalChannelQueryKind::Pending,
                 session_id: "session-1".into(),
                 generation: 1,
@@ -7057,7 +7081,16 @@ fn remote_approval_with_grant(
     principal: &str,
     target: crate::auth::GrantTarget,
 ) -> crate::approval::ApprovalChannelDecisionCall {
-    let mut call = pending_decision(f);
+    let call = pending_decision(f);
+    grant_remote_approval(f, call, principal, target)
+}
+
+fn grant_remote_approval(
+    f: &mut Fixture,
+    mut call: crate::approval::ApprovalChannelDecisionCall,
+    principal: &str,
+    target: crate::auth::GrantTarget,
+) -> crate::approval::ApprovalChannelDecisionCall {
     call.carrier = Some(crate::approval::ApprovalChannelCarrier::MissionControl {
         issuer: "collector".into(),
         subject: "https://issuer.example.test#subject".into(),
@@ -7209,8 +7242,10 @@ fn remote_approval_review_requires_credential_current_grant_and_exact_pending() 
     use std::os::unix::net::UnixStream;
 
     let mut f = fixture();
-    let decision = remote_approval_with_grant(
+    let pending = pending_decision_with_kind(&mut f, "untrusted tool title", Some("execute"));
+    let decision = grant_remote_approval(
         &mut f,
+        pending,
         REMOTE_APPROVER,
         crate::auth::GrantTarget::Turn {
             session_id: "session-1".into(),
@@ -7243,6 +7278,18 @@ fn remote_approval_review_requires_credential_current_grant_and_exact_pending() 
         request(APPROVAL_PROOF, &query)["result"]["approval_id"],
         query["approval_id"]
     );
+    assert!(request(APPROVAL_PROOF, &query)["result"]
+        .get("review_detail")
+        .is_none());
+    let mut query = query;
+    query["review_detail"] = json!(true);
+    let detail = request(APPROVAL_PROOF, &query)["result"]["review_detail"].clone();
+    assert_eq!(detail["action"], "execute");
+    assert_eq!(
+        detail["items"],
+        json!([{"kind":"command","withholding":"redacted"}])
+    );
+    assert!(!detail.to_string().contains("untrusted"));
     for (key, value) in [
         ("approval_id", json!("another-approval")),
         ("generation", json!(2)),

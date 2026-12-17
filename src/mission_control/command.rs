@@ -32,6 +32,7 @@ struct DecideReview {
     /// Computed from the live pending, never from the view, so the echo describes the approval frozen.
     action: Option<crate::approval_action::ActionSummary>,
     option_available: bool,
+    review_detail: Option<crate::approval_action::review_detail::ReviewDetail>,
 }
 
 impl DecideReview {
@@ -56,6 +57,9 @@ impl DecideReview {
             tool_label,
             action,
             option_available: option_id.is_some(),
+            review_detail: pending
+                .review_detail
+                .and_then(|detail| detail.revalidated()),
             approval: FrozenApproval {
                 approval_id: pending.approval_id,
                 expires_at: pending.expires_at,
@@ -84,6 +88,9 @@ impl DecideReview {
                 .action
                 .and_then(crate::approval_action::ActionSummary::revalidated),
             option_available: option_id.is_some(),
+            review_detail: pending
+                .review_detail
+                .and_then(|detail| detail.revalidated()),
             approval: FrozenApproval {
                 approval_id: pending.approval_id,
                 expires_at: pending.expires_at,
@@ -1660,7 +1667,13 @@ impl Issuer {
         let mut state = self.authority.locked()?;
         let at = self.commands.now();
         match message {
-            CommandRequest::Prepare { id, request } => {
+            CommandRequest::Prepare { id, mut request } => {
+                let review_requested = match &mut request {
+                    PreparedRequest::Decide(decide) => {
+                        std::mem::take(&mut decide.params.review_detail)
+                    }
+                    _ => false,
+                };
                 let record = self.command_entitled(&state, &record.record_id, &request)?;
                 let client_digest = request.client_digest();
                 let request_id = request.request_id().to_owned();
@@ -1728,6 +1741,7 @@ impl Issuer {
                 }
                 self.commands.charge_action(&record, at, Charge::Prepare)?;
 
+                let mut review_detail = None;
                 let (stored_req, presentation) = match request {
                     PreparedRequest::Send(mut send) => {
                         if send.executor.is_some() {
@@ -1927,7 +1941,12 @@ impl Issuer {
                             let runtime = tokio::runtime::Handle::try_current()
                                 .map_err(|_| Refusal::UNAVAILABLE)?;
                             runtime
-                                .block_on(self.lookup_remote_approval(&record, actor, &decide))
+                                .block_on(self.lookup_remote_approval(
+                                    &record,
+                                    actor,
+                                    &decide,
+                                    review_requested,
+                                ))
                                 .map(|pending| {
                                     pending.map(|pending| {
                                         DecideReview::remote(pending, decide.params.decision)
@@ -1939,12 +1958,19 @@ impl Issuer {
                                 .approval_channel
                                 .as_ref()
                                 .ok_or(Refusal::UNAVAILABLE)?;
-                            executor_wire::approval_pending(
-                                door,
-                                &decide.target.selector.session_id,
-                                decide.target.selector.generation,
-                            )
-                            .map(|pending| {
+                            let session = &decide.target.selector.session_id;
+                            let generation = decide.target.selector.generation;
+                            let pending = if review_requested {
+                                executor_wire::approval_pending_review(
+                                    door,
+                                    session,
+                                    generation,
+                                    &decide.params.approval_ref,
+                                )
+                            } else {
+                                executor_wire::approval_pending(door, session, generation)
+                            };
+                            pending.map(|pending| {
                                 pending.map(|pending| {
                                     DecideReview::local(pending, decide.params.decision)
                                 })
@@ -2073,6 +2099,9 @@ impl Issuer {
                         if let Some(binding) = binding {
                             params.push(json!({"name":"binding","value":binding}));
                         }
+                        if review_requested {
+                            review_detail = pending.review_detail;
+                        }
                         let frozen = FrozenDecide {
                             approval: pending.approval,
                             request: decide,
@@ -2107,15 +2136,15 @@ impl Issuer {
                     },
                 )
                 .map_err(store_error)?;
-                Ok(Reply::new(
-                    json!({
-                        "type":"prepared", "request_id":request_id,
-                        "intent":intent,"expires_at":expires_at,"digest":digest,
-                        "presentation":presentation
-                    }),
-                    id,
-                    Some(stored_req),
-                ))
+                let mut prepared = json!({
+                    "type":"prepared", "request_id":request_id,
+                    "intent":intent,"expires_at":expires_at,"digest":digest,
+                    "presentation":presentation
+                });
+                if let Some(detail) = review_detail {
+                    prepared["review_detail"] = json!(detail);
+                }
+                Ok(Reply::new(prepared, id, Some(stored_req)))
             }
             CommandRequest::Lookup { id, request_id } => {
                 state.command_record(&record.record_id)?;
@@ -2914,6 +2943,7 @@ impl Issuer {
         record: &Record,
         actor: &DecideActor,
         decide: &DecidePreparedRequest,
+        review_requested: bool,
     ) -> Result<Option<executor_wire::RemoteApprovalReview>, ApprovalChannelError> {
         let client = self
             .commands
@@ -2922,7 +2952,7 @@ impl Issuer {
             .ok_or(ApprovalChannelError::Unreachable)?;
         let node = &decide.target.node;
         let request_id = executor_request_id(&record.principal, &decide.request_id);
-        let body = json!({
+        let mut body = json!({
             "actor": actor.wire(),
             "call": {"request": {
                 "version": 1, "request_id": format!("{request_id}-review"), "verb": "approval_review",
@@ -2952,6 +2982,18 @@ impl Issuer {
                     == Some(&guard_actor)
             })
         };
+        if review_requested {
+            body["call"]["request"]["args"]["review_detail"] = Value::Bool(true);
+            let result = executor_wire::remote_approval_review_reply(
+                client
+                    .executor_guarded_read(node, &body, recheck.clone())
+                    .await,
+            );
+            if !matches!(result, Err(ApprovalChannelError::Refused("approval_shape"))) {
+                return result;
+            }
+            body["call"]["request"]["args"] = json!({"approval_id": decide.params.approval_ref});
+        }
         executor_wire::remote_approval_review_reply(
             client.executor_guarded_read(node, &body, recheck).await,
         )
@@ -8245,6 +8287,68 @@ pub(super) mod tests {
             &json!({"subject":"ls","more":0})
         ));
         assert!(client_commits(&prepared, "appr-u5-1", &curl));
+        assert!(prepared.body.get("review_detail").is_none());
+    }
+
+    #[tokio::test]
+    async fn review_detail_is_furnished_only_for_the_current_preparation() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_approval_channel("laptop-a");
+        let dir = tempfile::tempdir().unwrap();
+        let issuer = u5_issuer(&oidc, &dir, fake.door.clone()).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let owner = owner.record;
+        let exp = fake.pending_expires_at.load(Ordering::SeqCst);
+        let detail = json!({"action":"execute","items":[{"kind":"command","withholding":"redacted"}],"counts":null});
+        let mut supplied = json!({
+            "approval_id": "appr-u5-1",
+            "binding": { "identity": { "session_id": "session-1", "generation": 1 } },
+            "turn_id": "turn-1",
+            "operation_digest": "a".repeat(64),
+            "policy_revision": 1,
+            "expires_at": exp,
+            "options": [{ "option_id": "opt-allow", "kind": "allow_once", "name": "Allow once" }],
+            "raw": {"toolCall":{"kind":"execute","rawInput":{"command":"printf private-arguments"}}}
+        });
+        supplied["review_detail"] = detail.clone();
+        *fake.pending_override.lock().unwrap() = Some(supplied);
+        let PreparedRequest::Decide(mut request) =
+            decide_req(7340, now_ms(), "laptop-a", "approve", exp)
+        else {
+            unreachable!()
+        };
+        request.params.review_detail = true;
+        let prepared = prepare(
+            &issuer,
+            &owner,
+            "ws",
+            PreparedRequest::Decide(request.clone()),
+        )
+        .unwrap();
+        assert_eq!(prepared.body["review_detail"], detail);
+        assert!(!prepared.body.to_string().contains("private-arguments"));
+        let replay = prepare(
+            &issuer,
+            &owner,
+            "ws",
+            PreparedRequest::Decide(request.clone()),
+        )
+        .unwrap();
+        assert_eq!(replay.body["review_detail"], detail);
+        *fake.pending_override.lock().unwrap() = Some(Value::Null);
+        let stale = prepare(&issuer, &owner, "ws", PreparedRequest::Decide(request)).unwrap();
+        assert_eq!(stale.body["code"], "not_pending");
+        assert!(stale.body.get("review_detail").is_none());
+        let settled = commit(&issuer, &owner, "ws", &prepared).unwrap();
+        assert!(settled.body.get("review_detail").is_none());
+        let receipt = lookup(
+            &issuer,
+            &owner,
+            "ws",
+            prepared.body["request_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert!(receipt.body.get("review_detail").is_none());
     }
 
     /// The client's binding check (`receiveExecutor`, M5): the echoed `binding` equals the

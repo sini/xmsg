@@ -5,6 +5,8 @@
 //! and it is not a secrecy guarantee: a short secret without a listed prefix can still pass, so only
 //! the people entitled to decide the approval receive it.
 
+pub mod review_detail;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

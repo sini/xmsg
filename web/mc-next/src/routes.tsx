@@ -54,7 +54,7 @@ export function createInbox(deps: typeof import("./app.tsx").inboxDeps) {
       }
       for (const [key, decision] of client.store.executorDecisions) {
         const [node, session] = JSON.parse(key) as [string, string];
-        if (client.executorRead(node) === "ok" && decision.state !== "preparing" && decision.state !== "committing") {
+        if (client.executorRead(node) === "ok" && decision.state !== "preparing" && decision.state !== "review" && decision.state !== "committing") {
           recent.push({ key, label: `${session} · ${decisionText(decision.state, decision.choice, decision.code,
             client.wasReconciled(decision.requestId))}` });
         }

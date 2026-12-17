@@ -117,7 +117,7 @@ pub struct OperationKey {
 pub struct Command {
     #[prost(message, optional, tag = "1")]
     pub key: ::core::option::Option<OperationKey>,
-    #[prost(oneof = "command::Action", tags = "2, 3")]
+    #[prost(oneof = "command::Action", tags = "2, 3, 4")]
     pub action: ::core::option::Option<command::Action>,
 }
 /// Nested message and enum types in `Command`.
@@ -128,7 +128,19 @@ pub mod command {
         Stop(super::ExecutionRef),
         #[prost(message, tag = "3")]
         Interrupt(super::ExecutionRef),
+        #[prost(message, tag = "4")]
+        DecidePermission(super::DecidePermission),
     }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DecidePermission {
+    #[prost(message, optional, tag = "1")]
+    pub execution: ::core::option::Option<ExecutionRef>,
+    /// Identifies a single pending request revision in the exact execution above.
+    #[prost(string, tag = "2")]
+    pub approval_ref: ::prost::alloc::string::String,
+    #[prost(enumeration = "PermissionDecision", tag = "3")]
+    pub decision: i32,
 }
 /// Echo exactly the reviewed command and the authority-issued opaque intent.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -147,8 +159,37 @@ pub struct CommandReceipt {
     #[prost(enumeration = "Effect", tag = "2")]
     pub effect: i32,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReviewItem {
+    #[prost(enumeration = "ReviewItemKind", tag = "1")]
+    pub kind: i32,
+    #[prost(enumeration = "ReviewWithholding", tag = "2")]
+    pub withholding: i32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReviewCounts {
+    #[prost(uint32, tag = "1")]
+    pub total_items: u32,
+    #[prost(uint32, tag = "2")]
+    pub omitted_items: u32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReviewDetail {
+    #[prost(enumeration = "ReviewAction", tag = "1")]
+    pub action: i32,
+    /// At most 16 items, with a 4 KiB bound on the encoded detail.
+    #[prost(message, repeated, tag = "2")]
+    pub items: ::prost::alloc::vec::Vec<ReviewItem>,
+    /// Absent when the source cannot count items or policy withholds their shape.
+    #[prost(message, optional, tag = "3")]
+    pub counts: ::core::option::Option<ReviewCounts>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CommandResult {
+    /// Furnished only by Prepare with a prepared result and current review authority.
+    /// Lookup responses omit it.
+    #[prost(message, optional, tag = "4")]
+    pub review_detail: ::core::option::Option<ReviewDetail>,
     #[prost(oneof = "command_result::Result", tags = "1, 2, 3")]
     pub result: ::core::option::Option<command_result::Result>,
 }
@@ -162,6 +203,35 @@ pub mod command_result {
         Receipt(super::CommandReceipt),
         #[prost(enumeration = "super::CommandFailure", tag = "3")]
         Failure(i32),
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PermissionDecision {
+    Unspecified = 0,
+    AllowOnce = 1,
+    Deny = 2,
+}
+impl PermissionDecision {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PERMISSION_DECISION_UNSPECIFIED",
+            Self::AllowOnce => "PERMISSION_DECISION_ALLOW_ONCE",
+            Self::Deny => "PERMISSION_DECISION_DENY",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PERMISSION_DECISION_UNSPECIFIED" => Some(Self::Unspecified),
+            "PERMISSION_DECISION_ALLOW_ONCE" => Some(Self::AllowOnce),
+            "PERMISSION_DECISION_DENY" => Some(Self::Deny),
+            _ => None,
+        }
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
@@ -239,6 +309,108 @@ impl CommandFailure {
             "COMMAND_FAILURE_DENIED" => Some(Self::Denied),
             "COMMAND_FAILURE_UNSUPPORTED" => Some(Self::Unsupported),
             "COMMAND_FAILURE_INVALID" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ReviewAction {
+    Unspecified = 0,
+    Execute = 1,
+    Read = 2,
+    Edit = 3,
+    Delete = 4,
+    Move = 5,
+    Fetch = 6,
+}
+impl ReviewAction {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "REVIEW_ACTION_UNSPECIFIED",
+            Self::Execute => "REVIEW_ACTION_EXECUTE",
+            Self::Read => "REVIEW_ACTION_READ",
+            Self::Edit => "REVIEW_ACTION_EDIT",
+            Self::Delete => "REVIEW_ACTION_DELETE",
+            Self::Move => "REVIEW_ACTION_MOVE",
+            Self::Fetch => "REVIEW_ACTION_FETCH",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "REVIEW_ACTION_UNSPECIFIED" => Some(Self::Unspecified),
+            "REVIEW_ACTION_EXECUTE" => Some(Self::Execute),
+            "REVIEW_ACTION_READ" => Some(Self::Read),
+            "REVIEW_ACTION_EDIT" => Some(Self::Edit),
+            "REVIEW_ACTION_DELETE" => Some(Self::Delete),
+            "REVIEW_ACTION_MOVE" => Some(Self::Move),
+            "REVIEW_ACTION_FETCH" => Some(Self::Fetch),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ReviewItemKind {
+    Unspecified = 0,
+    Command = 1,
+    Location = 2,
+    Destination = 3,
+}
+impl ReviewItemKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "REVIEW_ITEM_KIND_UNSPECIFIED",
+            Self::Command => "REVIEW_ITEM_KIND_COMMAND",
+            Self::Location => "REVIEW_ITEM_KIND_LOCATION",
+            Self::Destination => "REVIEW_ITEM_KIND_DESTINATION",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "REVIEW_ITEM_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "REVIEW_ITEM_KIND_COMMAND" => Some(Self::Command),
+            "REVIEW_ITEM_KIND_LOCATION" => Some(Self::Location),
+            "REVIEW_ITEM_KIND_DESTINATION" => Some(Self::Destination),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ReviewWithholding {
+    Unspecified = 0,
+    Redacted = 1,
+    Unavailable = 2,
+}
+impl ReviewWithholding {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "REVIEW_WITHHOLDING_UNSPECIFIED",
+            Self::Redacted => "REVIEW_WITHHOLDING_REDACTED",
+            Self::Unavailable => "REVIEW_WITHHOLDING_UNAVAILABLE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "REVIEW_WITHHOLDING_UNSPECIFIED" => Some(Self::Unspecified),
+            "REVIEW_WITHHOLDING_REDACTED" => Some(Self::Redacted),
+            "REVIEW_WITHHOLDING_UNAVAILABLE" => Some(Self::Unavailable),
             _ => None,
         }
     }

@@ -25,6 +25,7 @@ pub(crate) fn run(
 ) -> Result<(), ErrorCode> {
     let proof = configuration.approval_proof()?;
     let query = ApprovalChannelPendingQuery {
+        review_ref: None,
         operation: ApprovalChannelQueryKind::Pending,
         session_id: session,
         generation,

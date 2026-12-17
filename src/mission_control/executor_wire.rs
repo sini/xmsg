@@ -3,7 +3,7 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use crate::approval_action::ActionSummary;
+use crate::approval_action::{review_detail::ReviewDetail, ActionSummary};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -1300,6 +1300,8 @@ pub(crate) struct NativePendingView {
     pub options: Vec<PendingOptionView>,
     #[serde(default)]
     pub raw: serde_json::Value,
+    #[serde(default)]
+    pub review_detail: Option<ReviewDetail>,
 }
 
 impl NativePendingView {
@@ -1343,6 +1345,7 @@ fn map_executor_error_code(code: &str) -> &'static str {
         "deadline_expired" => "expired",
         "already_consumed" => "already_decided",
         "pending_mismatch" | "stale_turn" | "stale_generation" => "stale_approval",
+        "malformed_frame" => "malformed_frame",
         _ => "refused",
     }
 }
@@ -1411,18 +1414,39 @@ pub(crate) fn approval_pending(
     session_id: &str,
     generation: u64,
 ) -> Result<Option<NativePendingView>, ApprovalChannelError> {
-    exchange_approval(
-        door,
-        &approval_pending_call(session_id, generation),
-        |stream, frame| {
-            stream
-                .write_all(frame)
-                .map_err(|_| ApprovalChannelError::Unreachable)?;
-            stream
-                .flush()
-                .map_err(|_| ApprovalChannelError::EffectUnknown)
-        },
-    )
+    read_approval_pending(door, &approval_pending_call(session_id, generation))
+}
+
+pub(super) fn approval_pending_review(
+    door: &ApprovalChannelConfig,
+    session_id: &str,
+    generation: u64,
+    review_ref: &str,
+) -> Result<Option<NativePendingView>, ApprovalChannelError> {
+    let query = serde_json::json!({
+        "operation": "pending", "session_id": session_id, "generation": generation,
+        "review_ref": review_ref,
+    });
+    match read_approval_pending(door, &query) {
+        Err(ApprovalChannelError::Refused("malformed_frame")) => {
+            approval_pending(door, session_id, generation)
+        }
+        response => response,
+    }
+}
+
+fn read_approval_pending(
+    door: &ApprovalChannelConfig,
+    query: &impl Serialize,
+) -> Result<Option<NativePendingView>, ApprovalChannelError> {
+    exchange_approval(door, query, |stream, frame| {
+        stream
+            .write_all(frame)
+            .map_err(|_| ApprovalChannelError::Unreachable)?;
+        stream
+            .flush()
+            .map_err(|_| ApprovalChannelError::EffectUnknown)
+    })
 }
 
 pub(crate) fn approval_pending_call(session_id: &str, generation: u64) -> impl Serialize + '_ {
@@ -2006,6 +2030,8 @@ pub(super) struct RemoteApprovalReview {
     /// Computed on the executor host from the live pending; re-validated by the reader.
     #[serde(default)]
     pub action: Option<ActionSummary>,
+    #[serde(default)]
+    pub review_detail: Option<ReviewDetail>,
 }
 
 pub(super) fn remote_approval_review_reply(
@@ -2017,6 +2043,9 @@ pub(super) fn remote_approval_review_reply(
             map_executor_error_code(&code),
         )),
         Err(ExchangeError::Withdrawn) => Err(ApprovalChannelError::Refused("denied")),
+        Err(ExchangeError::NodeRefused(code)) if code == "approval_shape" => {
+            Err(ApprovalChannelError::Refused("approval_shape"))
+        }
         Err(ExchangeError::NodeRefused(_)) => Err(ApprovalChannelError::Refused("refused")),
         Err(_) => Err(ApprovalChannelError::Unreachable),
     }

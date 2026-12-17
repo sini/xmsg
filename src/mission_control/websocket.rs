@@ -52,6 +52,7 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "activity",
     "executor",
     "commands",
+    "approval_review_detail_v1",
     "send",
     "send_attribution",
     "destination_receipts",
@@ -308,7 +309,7 @@ async fn session(
             }
         })
         .filter(|name| *name != "executor" || observe_executor)
-        .filter(|name| *name != "commands" || commands)
+        .filter(|name| !matches!(*name, "commands" | "approval_review_detail_v1") || commands)
         .filter(|name| {
             *name != "history_watch"
                 || (issuer.commands.contracts() && record.grants == super::authority::Grants::Owner)
