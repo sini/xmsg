@@ -14,6 +14,12 @@
         __darwinAllowLocalNetworking = true;
       };
       artifacts = craneLib.buildDepsOnly args;
+      linux = pkgs.stdenv.hostPlatform.isLinux;
+      reader = pkgs.python3.withPackages (ps: [
+        ps.grpcio
+        ps.grpcio-tools
+        ps.protobuf
+      ]);
     in
     {
       checks.tests =
@@ -21,13 +27,28 @@
           args
           // {
             cargoArtifacts = artifacts;
-            nativeBuildInputs = [ pkgs.python3 ];
+            nativeBuildInputs =
+              if linux then
+                [
+                  reader
+                  pkgs.protobuf
+                ]
+              else
+                [ pkgs.python3 ];
           }
         )).overrideAttrs
           {
             checkPhase = ''
               runHook preCheck
               set -o pipefail
+              ${pkgs.lib.optionalString linux ''
+                (
+                  export PYTHONPATH="$TMPDIR/bindings" XMSG_READ_PYTHON="${reader}/bin/python"
+                  mkdir -p "$PYTHONPATH"
+                  python3 -m grpc_tools.protoc -Iproto --python_out="$PYTHONPATH" --grpc_python_out="$PYTHONPATH" proto/xmsg/*/v1/*.proto
+                  python3 ${../checks/contract-tests.py} ${../contract-tests.json} | tee contract-tests.log
+                )
+              ''}
               cargoWithProfile test --locked --color never 2>&1 | tee ordinary-tests.log
               python3 ${../checks/ordinary-counts.py} \
                 --expected ${../ordinary-counts.json} \
@@ -37,7 +58,7 @@
             '';
             installPhase = ''
               mkdir -p "$out"
-              cp ordinary-tests.log "$out/"
+              cp ordinary-tests.log ${pkgs.lib.optionalString linux "contract-tests.log"} "$out/"
             '';
           };
       checks.ordinary-counts =
