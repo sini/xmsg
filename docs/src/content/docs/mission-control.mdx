@@ -289,7 +289,7 @@ In this first version you can:
 
 - **Find the sessions that matter.** The list on the left shows current registrations on reachable
   hosts first. A stale activity reading or lack of recent messages leaves a live session in the list.
-  The most recently active come first.
+  Hosts are ordered by their most recent active session. Within each host the most recently active sessions come first.
   Each shows a status dot with a tooltip and accessible label naming the state and when it was last
   verified: green for running or awaiting background work, amber for needs you, muted grey for reported
   idle, a dashed grey ring for unknown or no activity reported, and a hollow ring for offline. A **?**
@@ -311,6 +311,9 @@ In this first version you can:
 - **Inspect an exchange.** In **Details**, select a participant to narrow the
   message list. **Show all participants** restores the full conversation.
   Use the reply link to jump to its original message when it is in the loaded view.
+  Each turn shows the sender once. A quoted reply previews the original text
+  only when that text is already visible. The inspector shows current work
+  only from a fresh report for this session generation.
   **Open exchange** links retain the exact recipient, state epoch, generation and
   message key. The linked turn opens in context. Missing, stale or unauthorized
   evidence gives an unavailable view. Use browser Back to return to the route.
