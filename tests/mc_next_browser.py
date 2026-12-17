@@ -230,6 +230,7 @@ class Fixture:
         self.delay = {}             # message_id -> seconds before its body answer
         self.body_gates = {}        # message_id -> (request arrived, allow response)
         self.deny = False           # every node now denies body and reply reads
+        self.body_attempts = {}
         self.rate_limit_once = set()  # message_ids whose first body read is refused rate_limited
         self.revoke_at_read = 0     # answer the Nth body read with a correlated fatal `revoked`
         self.body_reads = 0
@@ -540,6 +541,7 @@ class Fixture:
                 **({"before": next_before} if next_before else {})}))
         elif t == "message_body":
             mid = msg["message_id"]
+            self.body_attempts.setdefault(mid, []).append(time.monotonic())
             self.body_reads += 1
             if self.revoke_at_read and self.body_reads == self.revoke_at_read:
                 self.refuse_upgrade = True
@@ -1162,6 +1164,8 @@ def cell_rate_limited(run):
         wait_quiet(page, 1000)
         expect(page.locator("[data-fold]")).to_have_count(0)
         expect(page.locator(".mc-text").filter(has_text=send_text(PAIRS - 1))).to_be_visible(timeout=25000)
+        attempts = run.fx.body_attempts[f"m-{PAIRS - 1}"]
+        assert len(attempts) == 2 and attempts[1] - attempts[0] >= 14.9, attempts
     finally:
         context.close()
 
@@ -5635,6 +5639,8 @@ def cell_node_view(run):
     try:
         page.goto(url)
         view = page.locator("[data-node-view]")
+        if run.viewport["width"] <= 1120:
+            view.get_by_role("button", name="Details", exact=True).click()
         expect(view).to_contain_text("Via relay.fixture")
         expect(view).to_contain_text("Delayed")
         expect(view).to_contain_text("Coverage incomplete.")
@@ -5794,6 +5800,8 @@ def cell_traffic_graph(run):
         expect(traffic.locator(".mc-map-selected")).to_have_count(1)
         channel_href = edge.get_attribute("href")
         assert "minutes=5" in channel_href and "end=" in channel_href and "edge=" in channel_href
+        if run.viewport["width"] <= 1120 and inspect.is_visible():
+            inspect.get_by_role("button", name="Close exchange details").click()
         edge.click()
         channel = page.locator("[data-traffic='channel']")
         expect(channel.locator("[data-traffic-row]")).to_have_count(3)
@@ -5806,6 +5814,8 @@ def cell_traffic_graph(run):
         channel.get_by_role("link", name="Back to graph").click()
         expect(traffic.get_by_label("Window")).to_have_value("5")
         expect(traffic.get_by_label("Direction")).to_have_value("in")
+        if run.viewport["width"] <= 1120 and inspect.is_visible():
+            inspect.get_by_role("button", name="Close exchange details").click()
         traffic.get_by_role("link", name="3 observed rows").click()
         channel.locator(".mc-canvas").get_by_role("link", name=BOX, exact=True).click()
         expect(page.locator("[data-node-view]")).to_contain_text(BOX)
