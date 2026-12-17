@@ -4962,43 +4962,59 @@ mod readonly_attribution_tests {
     }
 
     #[cfg(target_os = "macos")]
-    rusty_fork::rusty_fork_test! {
-        #[test]
-        fn macos_shared_kqueue_watches_two_hundred_roots_under_rlimit_256() {
-            let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
-            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) }, 0);
-            rl.rlim_cur = 256;
-            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) }, 0);
-
-            let dir = tempfile::tempdir().unwrap();
-            let home = dir.path().join("codex-home");
-            std::fs::create_dir_all(home.join("locks")).unwrap();
-            let mut watches = Vec::with_capacity(200);
-            let mut files = Vec::with_capacity(200);
-            for i in 0..200 {
-                let root_id = format!("root-{i:03}");
-                let lock_path = home.join("locks").join(format!("{root_id}.lock"));
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(&lock_path)
-                    .unwrap();
-                files.push((root_id.clone(), lock_path, file));
-                let watch = LockLeaseWatch::install(&home, &root_id)
-                    .unwrap_or_else(|e| panic!("install failed at root {i}: {e}"));
-                watches.push(watch);
-            }
-            for watch in &watches {
-                watch.drain_events().unwrap();
-            }
-            std::io::Write::write_all(&mut files[0].2, b"x").unwrap();
+    #[test]
+    fn macos_shared_kqueue_watches_two_hundred_roots_under_rlimit_256() {
+        if std::env::var_os("XMSG_TEST_RLIMIT_256_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .env("XMSG_TEST_RLIMIT_256_CHILD", "1")
+                .arg("--exact")
+                .arg("codex::tests::macos_shared_kqueue_watches_two_hundred_roots_under_rlimit_256")
+                .arg("--nocapture")
+                .output()
+                .unwrap();
             assert!(
-                watches[0].drain_events().is_err(),
-                "shared kqueue must still report lock discontinuity"
+                out.status.success(),
+                "child failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
             );
-            watches[1].drain_events().unwrap();
+            return;
         }
+
+        let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) }, 0);
+        rl.rlim_cur = 256;
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &rl) }, 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex-home");
+        std::fs::create_dir_all(home.join("locks")).unwrap();
+        let mut watches = Vec::with_capacity(200);
+        let mut files = Vec::with_capacity(200);
+        for i in 0..200 {
+            let root_id = format!("root-{i:03}");
+            let lock_path = home.join("locks").join(format!("{root_id}.lock"));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&lock_path)
+                .unwrap();
+            files.push((root_id.clone(), lock_path, file));
+            let watch = LockLeaseWatch::install(&home, &root_id)
+                .unwrap_or_else(|e| panic!("install failed at root {i}: {e}"));
+            watches.push(watch);
+        }
+        for watch in &watches {
+            watch.drain_events().unwrap();
+        }
+        std::io::Write::write_all(&mut files[0].2, b"x").unwrap();
+        assert!(
+            watches[0].drain_events().is_err(),
+            "shared kqueue must still report lock discontinuity"
+        );
+        watches[1].drain_events().unwrap();
     }
 
     #[cfg(target_os = "macos")]
