@@ -417,8 +417,9 @@ class Fixture:
         account = (
             '<template id="mc-account"><details class="mc-account"><summary class="mc-btn">Account</summary>'
             '<nav aria-label="Account"><a href="/device">Connect a device</a><a href="/invites">Reviewer invites</a>'
+            '<a class="mc-account-classic" href="/">Current view</a>'
             '<form method="post" action="/logout"><input type="hidden" name="csrf" value="fixture-csrf">'
-            '<button type="submit">Sign out</button></form></nav></details></template>'
+            '<button class="mc-btn" type="submit">Sign out</button></form></nav></details></template>'
         ) if self.account_fixture else ""
         return (
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
