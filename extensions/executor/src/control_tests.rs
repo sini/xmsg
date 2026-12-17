@@ -972,11 +972,19 @@ fn production_unix_handler_denies_without_host_attestation() {
         let mut wire = serde_json::to_vec(&send("wire")).unwrap();
         wire.push(b'\n');
         client.write_all(&wire).unwrap();
-        client.shutdown(std::net::Shutdown::Write).unwrap();
+        worker.join().unwrap();
+        // Darwin may report ENOTCONN after the peer closes. Exercise that outcome on Linux too.
+        for shutdown in [
+            client.shutdown(std::net::Shutdown::Write),
+            Err(std::io::ErrorKind::NotConnected.into()),
+        ] {
+            if let Err(error) = shutdown {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotConnected);
+            }
+        }
         let mut reply = String::new();
         client.read_to_string(&mut reply).unwrap();
         assert!(reply.contains("attestation_unavailable"));
-        worker.join().unwrap();
     });
     assert_eq!(count(&f.service, "admissions"), 0);
 }
