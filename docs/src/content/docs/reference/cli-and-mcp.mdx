@@ -775,7 +775,11 @@ xmsg observe-collector --config collector.json --state-dir ./observer-state --li
 ```
 
 `--config` and `--state-dir` are
-required; `--listen` defaults to `127.0.0.1:9428`. A non-loopback listener requires
+required. `--listen` defaults to `127.0.0.1:9428`. With a loopback address
+and port zero, for example `--listen 127.0.0.1:0`, the collector asks the OS
+for a free port and prints the bound address on its own line on stderr.
+This reports the bind. Wait for the expected data before treating the
+collector as ready. A non-loopback listener requires
 `web_tls.cert` and `web_tls.key` in configuration. It dispatches independently of
 `serve` and does not initialize the bus, enrollment or harness stores.
 

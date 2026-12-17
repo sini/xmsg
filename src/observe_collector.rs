@@ -1529,6 +1529,9 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .map_err(|_| Error::Listener)?;
+    if args.listen.port() == 0 && args.listen.ip().is_loopback() {
+        eprintln!("{}", listener.local_addr().map_err(|_| Error::Listener)?);
+    }
     let mut issuer_tasks = tokio::task::JoinSet::new();
     let issuer = if let Some(settings) = config.mission_control.take() {
         use crate::mission_control::{

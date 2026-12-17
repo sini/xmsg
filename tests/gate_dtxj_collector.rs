@@ -5,7 +5,7 @@ use hyper::body::Bytes;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::io::Read;
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -388,9 +388,6 @@ async fn cli_fixture(ca_mode: bool) {
     let config = json!({"client_cert":"client.pem","client_key":"client.key","auth":{"issuer":"https://owner.invalid","introspection_url":format!("https://localhost:{}/introspect",provider_addr.port()),"subjects":["fixture-owner"],"audience":"collector","hosted_client":"hosted","lookup_client":"observer-lookup","lookup_secret_file":"lookup-secret","provider_ca":"provider.pem"},"sources":[source,{"node":"outbound.leaf","outbound_only":true}]});
     let config_file = files.path().join("collector.json");
     std::fs::write(&config_file, config.to_string()).unwrap();
-    let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = reservation.local_addr().unwrap();
-    drop(reservation);
     let state_dir = files.path().join("collector-state");
     if !ca_mode {
         let retained = xmsg::observe_collector_store::Store::open(
@@ -421,7 +418,7 @@ async fn cli_fixture(ca_mode: bool) {
             .arg("--state-dir")
             .arg(&state_dir)
             .arg("--listen")
-            .arg(address.to_string())
+            .arg("127.0.0.1:0")
             .current_dir(&untouched)
             .env("HOME", &untouched)
             .env("XDG_RUNTIME_DIR", &untouched)
@@ -435,6 +432,37 @@ async fn cli_fixture(ca_mode: bool) {
             .spawn()
             .unwrap(),
     );
+    let mut stderr = BufReader::new(child.0.stderr.take().unwrap());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let reader = std::thread::spawn(move || {
+        let mut diagnostics = Vec::new();
+        let mut sender = Some(tx);
+        loop {
+            let start = diagnostics.len();
+            if stderr.read_until(b'\n', &mut diagnostics).unwrap() == 0 {
+                break;
+            }
+            let line = String::from_utf8_lossy(&diagnostics[start..]);
+            if let Ok(addr) = line.trim().parse::<std::net::SocketAddr>() {
+                if let Some(tx) = sender.take() {
+                    let _ = tx.send(addr);
+                }
+            }
+        }
+        diagnostics
+    });
+    let address = match tokio::time::timeout(Duration::from_secs(12), rx).await {
+        Ok(Ok(addr)) => addr,
+        Ok(Err(_)) => {
+            let diagnostics = reader.join().unwrap();
+            assert_eq!(scan(&diagnostics), 0);
+            let listener = String::from_utf8_lossy(&diagnostics).contains("Error: Listener");
+            panic!("collector CLI exited before bind, listener_unavailable={listener}");
+        }
+        Err(_) => panic!("collector CLI did not report its loopback address"),
+    };
+    assert_eq!(address.ip(), std::net::Ipv4Addr::LOCALHOST);
+    assert_ne!(address.port(), 0);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(3))
         .build()
@@ -443,10 +471,11 @@ async fn cli_fixture(ca_mode: bool) {
     let index = usize::from(node.as_str() > "outbound.leaf");
     let deadline = Instant::now() + Duration::from_secs(12);
     let html = loop {
-        assert!(
-            child.0.try_wait().unwrap().is_none(),
-            "collector CLI exited during isolated startup"
-        );
+        if let Some(status) = child.0.try_wait().unwrap() {
+            let diagnostics = reader.join().unwrap();
+            assert_eq!(scan(&diagnostics), 0);
+            panic!("collector CLI exited after bind during isolated startup: {status}");
+        }
         let events_started = source_ledger
             .lock()
             .unwrap()
@@ -584,14 +613,7 @@ async fn cli_fixture(ca_mode: bool) {
     );
     child.0.kill().unwrap();
     child.0.wait().unwrap();
-    let mut diagnostics = Vec::new();
-    child
-        .0
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_end(&mut diagnostics)
-        .unwrap();
+    let diagnostics = reader.join().unwrap();
     assert_eq!(
         scan(&diagnostics),
         0,
