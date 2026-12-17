@@ -4025,6 +4025,145 @@ mod u5b_audit {
         );
     }
 
+    #[tokio::test]
+    async fn community_ws_transcript_fences_poll_withdrawal_during_audit() {
+        use crate::mission_control::community_provider::tests as provider;
+        struct StubPublicTranscriptFetcher;
+        impl crate::mission_control::upstream::TranscriptFetcher for StubPublicTranscriptFetcher {
+            fn fetch_message_body<'a>(
+                &'a self,
+                _node: &'a str,
+                _message_id: &'a str,
+            ) -> crate::mission_control::upstream::MessageBodyFuture<'a> {
+                Box::pin(async { Err(crate::observe_collector_net::Error::Unavailable) })
+            }
+
+            fn fetch_replies<'a>(
+                &'a self,
+                _node: &'a str,
+                _message_id: &'a str,
+                _after: Option<i64>,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                crate::observe_export::ExportRepliesResponse,
+                                crate::observe_collector_net::Error,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                Box::pin(async { Err(crate::observe_collector_net::Error::Unavailable) })
+            }
+
+            fn fetch_public_replies<'a>(
+                &'a self,
+                node: &'a str,
+                message_id: &'a str,
+                _after: Option<i64>,
+                _private_counterparty: crate::mission_control::public_projection::PrivateCounterparty,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<
+                                crate::observe_export::PublicRepliesResponse,
+                                crate::observe_collector_net::Error,
+                            >,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let node = node.to_string();
+                let message_id = message_id.to_string();
+                Box::pin(async move {
+                    Ok(crate::observe_export::PublicRepliesResponse {
+                        v: 2,
+                        node,
+                        message_id,
+                        replies: vec![crate::observe_export::PublicReplyItem {
+                            seq: 1,
+                            created_at: 1700000001,
+                            replier: "Private".into(),
+                            text: "public-reply".into(),
+                            truncated: false,
+                        }],
+                        has_more: false,
+                    })
+                })
+            }
+        }
+
+        let harness = provider::harness(|settings| {
+            settings.community.capabilities = vec![
+                crate::mission_control::authority::CommunityCapability::PublicRoster,
+                crate::mission_control::authority::CommunityCapability::PublicMessages,
+            ];
+            settings.community.private_counterparty =
+                crate::mission_control::public_projection::PrivateCounterparty::Masked;
+            settings.community.content_reads_per_principal_per_min = 20;
+            settings.community.content_reads_per_minute = 1000;
+        })
+        .await;
+        let issuer = harness.issuer.clone();
+        let (_, member) = provider::sign_in(&issuer, "a", &harness.a, &[]).await;
+        let cookie = format!("{SESSION_COOKIE}={}", member.unwrap());
+        let fixture = Fixture::command_fixture(issuer.clone()).await;
+        let hub = fixture.command_read_hub();
+        hub.set_transcript_fetcher(Arc::new(StubPublicTranscriptFetcher));
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![crate::mission_control::public_projection::tests::source(
+                    "node-a",
+                )],
+            }));
+
+        // 1. Positive control: entitled Community user receives the transcript.
+        let mut ok_socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut ok_socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster","message_body"]}),
+        )
+        .await;
+        let _hello = receive(&mut ok_socket).await;
+        send_json(
+            &mut ok_socket,
+            json!({"v":1,"type":"transcript","id":2,"node":"node-a","message_id":"m1"}),
+        )
+        .await;
+        let ok = receive(&mut ok_socket).await;
+        assert_eq!(ok["type"], "transcript", "{ok}");
+
+        // 2. Withdrawn-publication control: poll changes during the held audit -> no transcript frame.
+        let gate = crate::mission_control::tests::arm_projection(&issuer, true);
+        let mut fenced_socket = connect(&fixture, &cookie).await.unwrap();
+        send_json(
+            &mut fenced_socket,
+            json!({"v":1,"type":"hello","id":1,"protocol":1,"capabilities":["public_roster","message_body"]}),
+        )
+        .await;
+        let _hello2 = receive(&mut fenced_socket).await;
+
+        send_json(
+            &mut fenced_socket,
+            json!({"v":1,"type":"transcript","id":3,"node":"node-a","message_id":"m1"}),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), gate.ready.notified())
+            .await
+            .unwrap();
+
+        hub.public_poll
+            .send_replace(Arc::new(crate::mission_control::public_projection::Poll {
+                nodes: vec![],
+            }));
+        gate.release.notify_one();
+
+        let denied = receive(&mut fenced_socket).await;
+        assert_eq!(denied["type"], "error", "{denied}");
+        assert_eq!(denied["code"], "not_found_or_denied", "{denied}");
+    }
+
     async fn avoid_minute_boundary() {
         let rem = crate::storage::now_epoch_secs().rem_euclid(60);
         if rem >= 54 {
