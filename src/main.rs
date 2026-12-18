@@ -21,7 +21,7 @@ mod watch;
 #[derive(Parser, Debug)]
 #[command(
     name = "xmsg",
-    version,
+    version = "0.1.0+f7354acb70f60c1ade71b750a7e95e1083a4b997",
     about = "Fast, lightweight local HTTP bridge into live agent sessions"
 )]
 struct Cli {
