@@ -48,3 +48,23 @@ The separate 49262796051 incident recorded a cancelled state shard 3 with 55
 minutes of wall time. The step had no completion timestamp and its log is
 missing from the retained attempt archive. That incident does not establish
 a completed duration or identify a slow case.
+
+## Executor contract logs
+
+The standalone GitHub job and Nix check source the same Bash capture helper.
+Both stream test output through two pipes. The census reads only stdout.
+Cargo diagnostics remain in the separate stderr log. The first group
+truncates the logs and subsequent groups append. The upload step uses
+`always()` so it can collect partial files when the runner survives
+cancellation. A lost runner cannot guarantee an artifact.
+
+Parallel libtest reports completed cases and names tests still running after
+60 seconds. A cancellation before that warning can leave the running case
+unknown. Run `python3 extensions/executor/scripts/test_capture.py --cancel`
+on Linux with GNU timeout and Rust 1.88 to exercise the 75-second interruption
+control. Omit `--cancel` for the fast stream and exit-status checks.
+
+Keep the four test threads and existing job budget. If future measurements
+justify sharding, the supervisor library cases and their complement are a
+candidate split. Run integration and doc tests once and require the disjoint
+union to match the exact platform inventory.
