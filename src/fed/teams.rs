@@ -171,7 +171,9 @@ pub(crate) async fn spawn(
     } else {
         client.launch(request).await
     };
-    authority.check()?;
+    if authority.check().is_err() {
+        return Ok(unknown());
+    }
     let Ok(result) = result else {
         return Ok(unknown());
     };

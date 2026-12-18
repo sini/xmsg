@@ -926,6 +926,18 @@ mod tests {
             .unwrap()
         });
         assert_eq!(worker_id, id);
+        assert!(matches!(
+            reserve_remote(
+                &mut destination,
+                parent.clone(),
+                "codex".into(),
+                remote,
+                "changed brief",
+                2,
+                120,
+            ),
+            Err(AppError::Conflict(_))
+        ));
         let mut registered_worker = Endpoint {
             session: "codex-registration-address".into(),
             harness: "codex".into(),
