@@ -267,6 +267,18 @@ preserve keyboard focus on controls and session rows that have not changed.
   or the phone list, focus moves to the picker or to **← Back to sessions**, whichever is on screen.
   Every control is at least 44 pixels tall for touch.
 
+For activity-only Claude sessions, a verified tool completion can clear a
+permission wait in correlated mode when it carries the matching tool-use correlation. The
+collector streams accepted activity transitions where available and polls
+otherwise. A missing or uncorrelated completion can leave the wait visible
+until another verified transition or freshness expiry. It does not confirm
+that the terminal is still blocked.
+
+Collector logs under `xmsg::attention_audit` record endpoint attention raises
+and clears with the source node, subject address and timestamps. A clear time
+marks removal from the collector projection, which can also happen because a
+source goes stale or is withdrawn.
+
 ## Planned preview client at `/next/`
 
 <Status id="mission-control.next-preview" />

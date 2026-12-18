@@ -86,8 +86,8 @@ fn claude_labels(
         if !crate::registry::validate_session_file_entry(&entry) {
             continue;
         }
-        let claims =
-            crate::claim::get_all_claims_for_id(connection, &entry.session_id).unwrap_or_default();
+        let claims = crate::claim::get_active_claims_for_id(connection, &entry.session_id)
+            .unwrap_or_default();
         for claim in claims {
             if claim.pid == entry.pid && claim.proc_start == entry.proc_start {
                 labels.insert(claim.address(), name.to_string());

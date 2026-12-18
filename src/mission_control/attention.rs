@@ -186,7 +186,10 @@ mod tests {
         let (mut reducer, _, _) = ActivityEngine::load_or_init(
             &mut db,
             true,
-            ProofFlags::default(),
+            ProofFlags {
+                correlated_mode: true,
+                ..ProofFlags::default()
+            },
             &VerifiedClaude,
             100,
             clock,
@@ -217,8 +220,7 @@ mod tests {
         });
 
         let mut ingest = |payload: &[u8], seconds| {
-            let frame =
-                normalize_hook_payload(ActivityHarness::Claude, payload, false, Some(OWNER));
+            let frame = normalize_hook_payload(ActivityHarness::Claude, payload, true, Some(OWNER));
             frame.and_then(|frame| {
                 reducer
                     .ingest(&mut db, &frame, &VerifiedClaude, seconds, clock)
@@ -284,6 +286,46 @@ mod tests {
                 AttentionKind::BlockedInput
             ]
         );
+
+        assert!(ingest(
+            br#"{"hook_event_name":"PostToolUse","session_id":"claude","tool_use_id":"unrelated"}"#,
+            105,
+        )
+        .is_none());
+        assert!(ingest(
+            br#"{"hook_event_name":"PostToolUse","session_id":"claude","tool_use_id":"shell-1"}"#,
+            106,
+        ).is_none(), "another prompt still waits");
+        node.endpoints[0].activity = Some(
+            ingest(
+                br#"{"hook_event_name":"PostToolUse","session_id":"claude","tool_use_id":"ask-1"}"#,
+                107,
+            )
+            .unwrap(),
+        );
+        node.endpoints.truncate(1);
+        assert!(derive(&node, &condition).is_empty());
+
+        node.endpoints[0].activity = Some(ingest(
+            br#"{"hook_event_name":"PermissionRequest","session_id":"claude","tool_name":"Bash","tool_use_id":"never-cleared"}"#,
+            108,
+        ).unwrap());
+        let limit = crate::activity::model::ACTIVITY_STALE_BLOCKED_SECS;
+        let age = |reducer: &mut ActivityEngine, db: &mut rusqlite::Connection, seconds| {
+            reducer
+                .tick_aging(
+                    db,
+                    &VerifiedClaude,
+                    108 + seconds as i64,
+                    clock + std::time::Duration::from_secs(seconds),
+                )
+                .unwrap()
+        };
+        assert!(age(&mut reducer, &mut db, limit - 1).is_empty());
+        assert_eq!(derive(&node, &condition).len(), 1);
+        node.endpoints[0].activity =
+            Some(age(&mut reducer, &mut db, limit).pop().unwrap().descriptor);
+        assert!(derive(&node, &condition).is_empty());
 
         node.history_hidden = true;
         let unreachable = ObservedCondition {

@@ -231,6 +231,33 @@ impl Hub {
         {
             self.history_barriers.insert(node.node.clone(), self.seq);
         }
+        for (delta, _) in &entries {
+            let (item, cleared_at) = match delta {
+                Delta::AttentionUpserted { item } if !self.attention.contains_key(&item.id) => {
+                    (item, None)
+                }
+                Delta::AttentionCleared {
+                    removed,
+                    cleared_at,
+                    ..
+                } => (removed, Some(*cleared_at)),
+                _ => continue,
+            };
+            if let Some(subject) = &item.endpoint {
+                tracing::info!(
+                    target: "xmsg::attention_audit",
+                    source_kind = "activity",
+                    source = %item.node,
+                    subject = %subject,
+                    transition = if cleared_at.is_some() { "clear" } else { "raise" },
+                    kind = ?item.kind,
+                    source_changed_at_ms = item.since,
+                    observed_at_ms = at,
+                    cleared_at_ms = ?cleared_at,
+                    "attention transition"
+                );
+            }
+        }
         self.attention.retain(|_, item| item.node != node.node);
         self.attention.extend(next_items);
         self.nodes.insert(node.node.clone(), Arc::new(node));
@@ -738,6 +765,17 @@ mod tests {
             };
             assert!(!hub.scope_available(&denied));
         }
+        let mut cleared = (*hub.nodes["a"]).clone();
+        cleared.endpoints[0].activity = None;
+        let before_clear = hub.watermark();
+        hub.apply(cleared, vec![], vec![], 6, now).unwrap();
+        let batch = hub
+            .project_after(before_clear, &attention, 10, false, now)
+            .unwrap();
+        assert!(batch.events.iter().any(|entry| matches!(
+            &entry.delta, Delta::AttentionCleared { id, cleared_at: 6, .. } if id == "first"
+        )));
+        assert!(hub.snapshot(&attention).attention.unwrap().is_empty());
     }
 
     #[test]

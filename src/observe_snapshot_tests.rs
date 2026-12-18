@@ -460,6 +460,10 @@ async fn released_claude_claim_exports_seen() {
     let row = endpoint(&page, LIVE_CLAUDE).expect("released session missing from snapshot");
     assert_eq!(row["state"], "seen");
     assert_eq!(row["harness"], "claude");
+    assert!(
+        row.get("label").is_none(),
+        "released claim supplied a label"
+    );
 }
 
 #[tokio::test]
