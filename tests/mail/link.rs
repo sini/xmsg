@@ -537,6 +537,20 @@ async fn protected_controls_bind_endpoints_and_attempts_independently_of_carrier
             .encode_to_vec(),
         receipt.encode_to_vec()
     );
+    // Same route, a different sealed request: the valid result for the first must not answer it.
+    let mut other_approval = approval.clone();
+    other_approval.intent = vec![6; 32];
+    let sibling = Attempt::with_route(
+        src,
+        &f.keys,
+        &a.name,
+        input(Operation::Commit(other_approval)),
+        call.route.clone().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sibling.call().route, call.route);
+    assert_ne!(sibling.call().request, call.request);
+    assert!(sibling.verify(src, &f.keys, &a, &result).is_err());
     let mut swapped = result.clone();
     swapped.route = second.call().route.clone();
     assert!(second.verify(src, &f.keys, &b, &swapped).is_err());

@@ -175,6 +175,28 @@ impl Attempt {
         hop: &str,
         input: ControlInput,
     ) -> Result<Self, Status> {
+        Self::build(state, keys, hop, input, None)
+    }
+
+    /// Seal a different request under an existing route, to prove a result cannot answer it.
+    #[doc(hidden)]
+    pub fn with_route(
+        state: &FedState,
+        keys: &Keys,
+        hop: &str,
+        input: ControlInput,
+        route: ControlRoute,
+    ) -> Result<Self, Status> {
+        Self::build(state, keys, hop, input, Some(route))
+    }
+
+    fn build(
+        state: &FedState,
+        keys: &Keys,
+        hop: &str,
+        input: ControlInput,
+        fixed: Option<ControlRoute>,
+    ) -> Result<Self, Status> {
         if input.encoded_len() > MAX_PLAINTEXT {
             return Err(denied());
         }
@@ -182,7 +204,7 @@ impl Attempt {
         let keys = keys.active(state, None, None)?;
         let mut incarnation = vec![0; 16];
         getrandom::fill(&mut incarnation).map_err(|_| unavailable())?;
-        let route = ControlRoute {
+        let route = fixed.unwrap_or(ControlRoute {
             origin: canonical(&state.cert_chain()[0])?,
             destination: canonical(&keys.remote.cert_chain[0])?,
             incarnation,
@@ -191,7 +213,7 @@ impl Attempt {
             expires_unix_ms: now_ms() + 5000,
             source_generation: keys.local.gen,
             destination_generation: keys.remote.gen,
-        };
+        });
         let request = seal(
             &keys,
             EnvelopeKind::ControlRequest,
