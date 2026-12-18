@@ -49,27 +49,16 @@ impl Peer {
     }
 }
 
-fn outbound_only(peer: &PeerConfig) -> bool {
-    if !peer.leaf {
-        return false;
+fn informational_reason(peer: &PeerConfig) -> Option<&'static str> {
+    if peer.leaf && (peer.address.is_empty() || peer.has_placeholder_address()) {
+        Some("outbound_only")
+    } else if peer.is_observe_only() {
+        Some("observe_only")
+    } else if peer.is_inbound_placeholder() {
+        Some("inbound_only")
+    } else {
+        None
     }
-    if peer.address.is_empty() {
-        return true;
-    }
-    let Ok(address) = peer.address.parse::<axum::http::uri::Authority>() else {
-        return false;
-    };
-    let host = address.host().strip_suffix('.').unwrap_or(address.host());
-    !address.as_str().contains('@')
-        && (!address.as_str().contains(':') || address.port_u16().is_some())
-        && host
-            .rsplit('.')
-            .next()
-            .is_some_and(|label| label.eq_ignore_ascii_case("invalid"))
-}
-
-fn observe_only(peer: &PeerConfig) -> bool {
-    peer.is_observe_only()
 }
 
 #[derive(Debug, Serialize)]
@@ -165,8 +154,8 @@ async fn next_probe(probes: &mut Vec<Probe>) -> usize {
 }
 
 async fn probe(fed: Arc<FedState>, peer: PeerConfig, progress: Arc<Mutex<Peer>>) {
-    if observe_only(&peer) {
-        progress.lock().unwrap().reason = "observe_only";
+    if let Some(reason) = informational_reason(&peer) {
+        progress.lock().unwrap().reason = reason;
         return;
     }
     if peer.leaf || !crate::discovery::dial::is_direct(&fed, &peer) {
@@ -340,17 +329,15 @@ pub(crate) async fn collect(fed: Option<Arc<FedState>>) -> Report {
         .iter()
         .map(|peer| {
             let mut row = Peer::new(&peer.name);
-            if outbound_only(peer) {
-                row.reason = "outbound_only";
-            } else if observe_only(peer) {
-                row.reason = "observe_only";
+            if let Some(reason) = informational_reason(peer) {
+                row.reason = reason;
             }
             Arc::new(Mutex::new(row))
         })
         .collect::<Vec<_>>();
     let mut completed = configured
         .iter()
-        .map(|peer| outbound_only(peer) || observe_only(peer))
+        .map(|peer| informational_reason(peer).is_some())
         .collect::<Vec<_>>();
     let mut pending = Vec::<Probe>::new();
     let mut next = 0;
@@ -404,6 +391,7 @@ pub(crate) async fn collect(fed: Option<Arc<FedState>>) -> Report {
         || peers.iter().any(|peer| {
             peer.reason != "outbound_only"
                 && peer.reason != "observe_only"
+                && peer.reason != "inbound_only"
                 && (peer.reachability == "unknown"
                     || peer.expiry == "unknown"
                     || peer.offset_state == "unknown")

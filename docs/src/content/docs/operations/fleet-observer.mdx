@@ -38,10 +38,14 @@ collector certificate are existing operator-provided inputs. The peers-file
 loader requires `address` on non-leaf entries (unless mDNS discovery permits
 omission), so keep a placeholder such as `collector.example.org:7788`; `xmsg
 doctor` reports an entry whose `allow` is `["observe"]` as `observe-only, not
-dialled` (`INFO`) without dialling it, and `xmsg list` (as well as
-`/v1/recipients`) skips observe-only entries so no false unreachable node row
-appears. Bare-name send resolution and queue handoff claim lookup also skip
-these entries.
+dialled` (`INFO`). Bare-name send resolution and queue handoff claim lookup
+skip these entries.
+
+Planned for the next release, use a reserved placeholder such as
+`collector.invalid:7788` for a non-leaf collector that only dials in.
+`xmsg list` and `/v1/recipients` report it as `inbound-only (not dialed)`
+without probing it or marking tag coverage incomplete. Observe-only entries
+with ordinary addresses stay out of the list.
 
 Planned for the next release, leaf inbox and control polls skip peers whose
 only permission is `observe`, including after a peer reload. Setting
