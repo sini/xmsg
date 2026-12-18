@@ -27,6 +27,9 @@ impl Fixture {
     fn consume(&self, key: &RequestRef, witness: &Witness, native_choice: &'static str) -> Answer {
         let mut native = self.0.lock().unwrap();
         native.calls += 1;
+        if key.request_id == b"uncertain" {
+            return Answer::Unknown;
+        }
         if native.replace_at_answer {
             native.live.get_mut(key).unwrap().binding[1] += 1;
         }
@@ -332,6 +335,9 @@ async fn exercise(managed: bool) {
 #[ignore = "requires the generated Python client"]
 async fn public_request_peer() {
     revoke_at_release().await;
+    after_reservation(false, false).await;
+    after_reservation(true, false).await;
+    after_reservation(false, true).await;
     for managed in [false, true] {
         tokio::time::timeout(Duration::from_secs(45), exercise(managed))
             .await
@@ -386,4 +392,191 @@ async fn revoke_at_release() {
         }
         assert!(stream.next().await.is_none());
     }
+}
+
+async fn after_reservation(expire: bool, ambiguous: bool) {
+    use rpc::{
+        controls_server::Controls, decision_history_server::DecisionHistory,
+        requests_server::Requests,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use tokio_stream::StreamExt;
+    let native = Arc::new(Fixture(Mutex::default()));
+    let db = tempfile::tempdir().unwrap();
+    let file = db.path().join("proof.sqlite");
+    let writer = Connection::open(&file).unwrap();
+    let observer = Mutex::new(Connection::open(&file).unwrap());
+    let clock = Arc::new(AtomicI64::new(now()));
+    let armed = Arc::new(AtomicBool::new(true));
+    let enabled = armed.clone();
+    let time = clock.clone();
+    let mut source = Source::new(
+        writer,
+        "node".into(),
+        "one".into(),
+        target(false),
+        move |peer| {
+            if peer.0 == b"A" && enabled.load(Ordering::SeqCst) && !ambiguous {
+                let reserved: bool = observer
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM request_ops WHERE actor=?1 AND effect IS NOT NULL)",
+                        params![peer.0],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                if reserved {
+                    if !expire {
+                        return None;
+                    }
+                    time.fetch_add(31_000, Ordering::SeqCst);
+                }
+            }
+            Some(Access {
+                delegation: Some(peer.0.clone()),
+                ..access()
+            })
+        },
+        Arc::new(SyntheticHook(native.clone())),
+    )
+    .unwrap();
+    Arc::get_mut(&mut source.0).unwrap().clock = Box::new(move || clock.load(Ordering::SeqCst));
+    let name = if ambiguous { "uncertain" } else { "shared" };
+    publish(&source, &native, false, name).await;
+    let key = reference(false, name);
+    fn call<T>(actor: &[u8], body: T) -> Request<T> {
+        let mut req = Request::new(body);
+        req.extensions_mut().insert(Peer(actor.to_vec()));
+        req
+    }
+    let cmd = Command {
+        key: Some(OperationKey {
+            operation_id: "same".into(),
+        }),
+        action: Some(command::Action::DecideRequest(DecideRequest {
+            request: Some(key.clone()),
+            decision: PermissionDecision::AllowOnce.into(),
+        })),
+    };
+    let reply = source
+        .prepare(call(b"A", cmd.clone()))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(command_result::Result::Prepared(approval)) = reply.result else {
+        panic!()
+    };
+    let a = source.commit(call(b"A", approval.clone())).await;
+    if !ambiguous && !expire {
+        assert_eq!(a.unwrap_err().code(), tonic::Code::PermissionDenied);
+    }
+    armed.store(false, Ordering::SeqCst);
+    let replay = source
+        .commit(call(b"A", approval))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(command_result::Result::Receipt(receipt)) = replay.result else {
+        panic!()
+    };
+    {
+        let state = source.0.state.lock().unwrap();
+        assert_eq!(
+            state
+                .db
+                .query_row("SELECT count(*) FROM request_facts", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        if ambiguous {
+            assert_eq!(receipt.effect(), Effect::Unknown);
+            assert_eq!(native.0.lock().unwrap().calls, 1);
+            assert!(state.active(&key).is_none());
+            let locked: bool = state
+                .db
+                .query_row(
+                    "SELECT released=0 FROM request_ops WHERE actor=?1",
+                    [b"A".as_slice()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(locked);
+            return;
+        }
+        assert_eq!(receipt.effect(), Effect::Refused);
+        assert_eq!(native.0.lock().unwrap().calls, 0);
+        assert_eq!(state.seq, 1, "A's no-attempt must not emit Removed");
+    }
+    let mut stream = source
+        .watch(call(
+            b"B",
+            RequestSelection {
+                source_id: "node".into(),
+                scope_id: "one".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let Some(request_frame::Frame::Snapshot(snapshot)) =
+        stream.next().await.unwrap().unwrap().frame
+    else {
+        panic!()
+    };
+    assert_eq!(snapshot.pending[0].request.as_ref(), Some(&key));
+    let Some(command_result::Result::Prepared(b)) = source
+        .prepare(call(b"B", cmd))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+    else {
+        panic!()
+    };
+    let Some(command_result::Result::Receipt(winner)) = source
+        .commit(call(b"B", b))
+        .await
+        .unwrap()
+        .into_inner()
+        .result
+    else {
+        panic!()
+    };
+    assert_eq!(winner.effect(), Effect::Confirmed);
+    let facts = source
+        .page(call(
+            b"B",
+            DecisionPageRequest {
+                source_id: "node".into(),
+                page_size: 10,
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .facts;
+    assert_eq!(facts.len(), 1);
+    let proof = facts[0].evidence.as_ref().unwrap();
+    assert_eq!(proof.actor_ref, b"B");
+    assert_eq!(proof.delegation_ref.as_deref(), Some(b"B".as_slice()));
+    assert_eq!(proof.request.as_ref(), Some(&key));
+    let a_lookup = source
+        .lookup(call(
+            b"A",
+            OperationKey {
+                operation_id: "same".into(),
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        a_lookup.result,
+        Some(command_result::Result::Receipt(receipt))
+    );
+    assert_eq!(native.0.lock().unwrap().calls, 1);
 }
