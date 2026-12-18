@@ -171,6 +171,48 @@ pub struct LastDecision {
     pub decider: DecisionAuthority,
     /// `None` only for a decision recorded before the decision audit event existed.
     pub decided_at: Option<i64>,
+    #[serde(default, skip_serializing)]
+    pub delivery: Option<ApprovalDelivery>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDelivery {
+    Unknown,
+}
+
+// A missing epoch is valid only after the exact execution's writer is confirmed gone.
+pub(crate) fn settle_lost_approvals(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    generation: i64,
+    transport_epoch: Option<&str>,
+) -> Result<(), ErrorCode> {
+    let scope = "session_id=?1 AND generation=?2 AND (?3 IS NULL OR transport_epoch=?3)
+                 AND state IN('pending','decision_recorded','response_submitting','unknown')";
+    let args = params![session_id, generation, transport_epoch];
+    tx.execute(
+        &format!("UPDATE approvals SET consumed=1 WHERE id IN(SELECT approval_id FROM native_pending WHERE {scope})"),
+        args,
+    )
+    .map_err(crate::journal::metadata_error)?;
+    tx.execute(
+        &format!("UPDATE decisions SET payload='{{}}' WHERE approval_id IN(SELECT approval_id FROM native_pending WHERE {scope})"),
+        args,
+    )
+    .map_err(crate::journal::metadata_error)?;
+    tx.execute(
+        &format!(
+            "UPDATE native_pending
+                  SET state=CASE WHEN ?3 IS NULL AND state IN('pending','decision_recorded')
+                                 THEN 'cancelled' ELSE 'unknown' END,
+                      record=json_set(record,'$.raw',NULL)
+                  WHERE {scope}"
+        ),
+        args,
+    )
+    .map_err(crate::journal::metadata_error)?;
+    Ok(())
 }
 
 /// What became of one notification address for one parked request.

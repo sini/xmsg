@@ -4456,6 +4456,226 @@ fn native_state(f: &Fixture, approval_id: &str) -> String {
         )
         .unwrap()
 }
+fn approval_restart_fixture(
+    state: &str,
+) -> (
+    Fixture,
+    crate::approval::ApprovalChannelDecisionCall,
+    NativeBinding,
+) {
+    let mut f = fixture();
+    let call = pending_decision(&mut f);
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call.clone())
+        .unwrap();
+    let native = {
+        let journal = f.service.journal.lock().unwrap();
+        assert_eq!(journal.db.execute(
+            "UPDATE native_pending SET state=?2 WHERE approval_id=?1 AND state='decision_recorded'",
+            rusqlite::params![call.confirmation.approval_id, state],
+        ).unwrap(), 1);
+        binding(&journal.db, "session-1", 1).unwrap()
+    };
+    let mut restarted =
+        crate::journal::Journal::open_existing(&f.configuration.paths.journal).unwrap();
+    let mut journal = f.service.journal.lock().unwrap();
+    restarted.runtime_policy = journal.runtime_policy.clone();
+    *journal = restarted;
+    drop(journal);
+    (f, call, native)
+}
+
+fn approval_recovery_payload(f: &Fixture, approval: &str) -> (String, String) {
+    f.service.journal.lock().unwrap().db.query_row(
+        "SELECT json_type(p.record,'$.raw'),d.payload FROM native_pending p JOIN decisions d ON d.approval_id=p.approval_id WHERE p.approval_id=?1",
+        [approval], |r| Ok((r.get(0)?, r.get(1)?)),
+    ).unwrap()
+}
+
+#[test]
+fn interrupted_approval_transport_loss_settles_only_the_current_binding() {
+    for changed_mode in [false, true] {
+        let (mut f, call, native) = approval_restart_fixture("response_submitting");
+        let approval = &call.confirmation.approval_id;
+        assert_eq!(native_state(&f, approval), "response_submitting");
+        let mut stale = native.clone();
+        stale.transport_epoch = "b".repeat(32);
+        {
+            let mut journal = f.service.journal.lock().unwrap();
+            let observation = journal.execution("session-1", 1).unwrap().unwrap();
+            journal
+                .readopt_running(
+                    &native.identity,
+                    std::process::id(),
+                    observation.cursor,
+                    104,
+                )
+                .unwrap();
+            assert_eq!(
+                journal.native_transport_unknown(&stale),
+                Err(ErrorCode::PendingMismatch)
+            );
+        }
+        let (raw, payload) = approval_recovery_payload(&f, approval);
+        assert_eq!(raw, "object");
+        assert!(payload.contains("confirmation"));
+        assert_eq!(native_state(&f, approval), "response_submitting");
+        {
+            let mut journal = f.service.journal.lock().unwrap();
+            if changed_mode {
+                journal
+                    .observe_native(
+                        &native,
+                        &f.driver,
+                        &crate::acp::Event::ModeObserved {
+                            native_session_id: native.native_session_id.clone(),
+                            mode_id: "different-mode".into(),
+                        },
+                        None,
+                        &|| Ok(104),
+                    )
+                    .unwrap();
+            } else {
+                journal.native_transport_unknown(&native).unwrap();
+            }
+        }
+        assert_eq!(native_state(&f, approval), "unknown");
+        assert_eq!(
+            approval_recovery_payload(&f, approval),
+            ("null".into(), "{}".into())
+        );
+        let replay = f
+            .service
+            .native_approval(peer(), APPROVAL_PROOF, call.clone())
+            .unwrap();
+        assert!(replay.historical && replay.replayed);
+        assert_eq!(
+            attention_status(&f).attention.state,
+            crate::protocol::AttentionState::Unknown
+        );
+        let (result, wire) = respond(&mut f, approval, EPOCH, 104);
+        assert_eq!(result, Err(ErrorCode::AlreadyConsumed));
+        assert!(wire.is_empty());
+        assert_eq!(decision_count(&f), 1);
+    }
+}
+
+#[test]
+fn interrupted_approval_verified_exit_settles_submitting_without_replay() {
+    for (state, expected) in [
+        ("response_submitting", "unknown"),
+        ("decision_recorded", "cancelled"),
+        ("unknown", "unknown"),
+        ("response_submitted", "response_submitted"),
+    ] {
+        let (mut f, call, native) = approval_restart_fixture(state);
+        let approval = &call.confirmation.approval_id;
+        {
+            let mut journal = f.service.journal.lock().unwrap();
+            let mut wrong = native.identity.clone();
+            wrong.launch_nonce.push('x');
+            assert_eq!(
+                journal.mark_exited(&wrong, 0, 104),
+                Err(ErrorCode::RequestConflict)
+            );
+        }
+        assert_eq!(native_state(&f, approval), state);
+        {
+            let mut journal = f.service.journal.lock().unwrap();
+            let observation = journal.execution("session-1", 1).unwrap().unwrap();
+            journal
+                .mark_exited(&observation.identity, observation.cursor, 104)
+                .unwrap();
+            assert_eq!(
+                journal
+                    .db
+                    .query_row(
+                        "SELECT consumed FROM approvals WHERE id=?1",
+                        [approval],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+        assert_eq!(native_state(&f, approval), expected, "{state}");
+        if state != "response_submitted" {
+            assert_eq!(
+                approval_recovery_payload(&f, approval),
+                ("null".into(), "{}".into())
+            );
+        }
+        let (result, wire) = respond(&mut f, approval, EPOCH, 104);
+        assert_eq!(result, Err(ErrorCode::AlreadyConsumed));
+        assert!(wire.is_empty());
+        assert_eq!(decision_count(&f), 1);
+    }
+}
+
+#[test]
+fn interrupted_approval_after_frame_before_final_commit_never_resends() {
+    let mut f = fixture();
+    let call = pending_decision(&mut f);
+    let approval = &call.confirmation.approval_id;
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call.clone())
+        .unwrap();
+    {
+        let journal = f.service.journal.lock().unwrap();
+        journal
+            .db
+            .execute_batch(
+                "CREATE TRIGGER missing_final_commit BEFORE UPDATE OF state ON native_pending
+             WHEN NEW.state='response_submitted'
+             BEGIN SELECT RAISE(ABORT,'synthetic final commit interruption'); END;",
+            )
+            .unwrap();
+    }
+    let (result, wire) = respond(&mut f, approval, EPOCH, 104);
+    assert_eq!(result, Err(ErrorCode::Storage));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&wire).unwrap()["id"],
+        77
+    );
+    assert_eq!(native_state(&f, approval), "unknown");
+    {
+        let mut reopened =
+            crate::journal::Journal::open_existing(&f.configuration.paths.journal).unwrap();
+        let native = binding(&reopened.db, "session-1", 1).unwrap();
+        reopened.native_transport_unknown(&native).unwrap();
+    }
+    assert_eq!(
+        approval_recovery_payload(&f, approval),
+        ("null".into(), "{}".into())
+    );
+    let (result, wire) = respond(&mut f, approval, EPOCH, 105);
+    assert_eq!(result, Err(ErrorCode::AlreadyConsumed));
+    assert!(wire.is_empty());
+}
+
+#[test]
+fn approval_delivery_reader_accepts_staged_metadata_without_emitting_it() {
+    let mut f = fixture();
+    let call = pending_decision(&mut f);
+    f.service
+        .native_approval(peer(), APPROVAL_PROOF, call)
+        .unwrap();
+    let status = attention_status(&f);
+    let mut wire = serde_json::to_value(&status).unwrap();
+    let decision = &mut wire["attention"]["last_decision"];
+    assert!(decision.get("delivery").is_none());
+    decision["delivery"] = serde_json::json!("unknown");
+    let decoded: crate::protocol::StatusReport = serde_json::from_value(wire).unwrap();
+    let outgoing = serde_json::to_value(&decoded).unwrap();
+    assert!(outgoing["attention"]["last_decision"]
+        .get("delivery")
+        .is_none());
+    assert_eq!(
+        decoded.attention.last_decision.unwrap().delivery,
+        Some(crate::approval::ApprovalDelivery::Unknown)
+    );
+}
+
 fn decision_count(f: &Fixture) -> i64 {
     f.service
         .journal
@@ -4526,6 +4746,7 @@ fn an_approval_channel_decision_records_its_decider_and_status_shows_it() {
                 carrier: None,
             },
             decided_at: Some(103),
+            delivery: None,
         })
     );
 }
