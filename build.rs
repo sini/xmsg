@@ -18,6 +18,7 @@ fn main() {
         let schemas = [
             "proto/xmsg/sessions/v1/control.proto",
             "proto/xmsg/sessions/v1/decision_history.proto",
+            "proto/xmsg/sessions/v1/requests.proto",
         ];
         for schema in schemas {
             println!("cargo:rerun-if-changed={schema}");
@@ -27,7 +28,7 @@ fn main() {
             .build_client(false)
             .extern_path(".xmsg.sessions.v1", "crate::session_reads::wire")
             .compile_protos(&schemas, &["proto"])
-            .expect("generate staged Controls and DecisionHistory server traits");
+            .expect("generate staged Sessions server traits");
     }
     #[cfg(feature = "mail-grpc")]
     {
