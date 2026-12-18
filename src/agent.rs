@@ -820,6 +820,26 @@ pub async fn run_agent_server_with_listener(
         listener,
         state,
         my_uid,
+        #[cfg(feature = "mc-contracts")]
+        None,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(feature = "mc-contracts")]
+pub async fn run_agent_server_with_listener_and_requests(
+    listener: UnixListener,
+    state: Arc<AppState>,
+    my_uid: u32,
+    requests: Option<Arc<crate::session_reads::requests::daemon::DaemonRequests>>,
+) -> io::Result<()> {
+    run_agent_listener(
+        listener,
+        state,
+        my_uid,
+        requests,
         #[cfg(test)]
         None,
     )
@@ -830,6 +850,9 @@ async fn run_agent_listener(
     listener: UnixListener,
     state: Arc<AppState>,
     my_uid: u32,
+    #[cfg(feature = "mc-contracts")] requests: Option<
+        Arc<crate::session_reads::requests::daemon::DaemonRequests>,
+    >,
     #[cfg(test)] after_activity_ack: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> io::Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
@@ -897,6 +920,8 @@ async fn run_agent_listener(
         };
 
         let state_clone = state.clone();
+        #[cfg(feature = "mc-contracts")]
+        let requests_clone = requests.clone();
         #[cfg(test)]
         let after_activity_ack = after_activity_ack.clone();
 
@@ -1141,6 +1166,69 @@ async fn run_agent_listener(
                 if peer_dead {
                     tracing::warn!("peer PID {peer_pid} died or starttime changed");
                     break;
+                }
+
+                #[cfg(feature = "mc-contracts")]
+                if let Ok(perm_frame) = serde_json::from_str::<
+                    crate::session_reads::requests::daemon::ClaudePermissionFrame,
+                >(trimmed)
+                {
+                    if perm_frame.action
+                        == crate::session_reads::requests::daemon::CLAUDE_PERMISSION_ACTION
+                    {
+                        let Some(reqs) = requests_clone.as_ref() else {
+                            let _ = writer
+                                .write_all(b"{\"status\":\"unavailable\"}\n")
+                                .await;
+                            let _ = writer.flush().await;
+                            break;
+                        };
+                        match reqs.publish_frame(&perm_frame).await {
+                            Ok((req_ref, mut rx)) => {
+                                if writer.write_all(b"{\"status\":\"pending\"}\n").await.is_err()
+                                    || writer.flush().await.is_err()
+                                {
+                                    reqs.withdraw(req_ref).await;
+                                    break;
+                                }
+                                let mut cancel_buf = Vec::new();
+                                let mut limited_cancel = (&mut buf_reader).take(64);
+                                tokio::select! {
+                                    res = &mut rx => {
+                                        if let Ok(choice) = res {
+                                            let decision = match choice {
+                                                crate::session_reads::wire::PermissionDecision::AllowOnce => "allow_once",
+                                                crate::session_reads::wire::PermissionDecision::Deny => "deny",
+                                                _ => "",
+                                            };
+                                            if !decision.is_empty() {
+                                                let msg = serde_json::json!({
+                                                    "status": "decided",
+                                                    "decision": decision,
+                                                });
+                                                let _ = writer.write_all(format!("{msg}\n").as_bytes()).await;
+                                                let _ = writer.flush().await;
+                                            }
+                                        } else {
+                                            reqs.withdraw(req_ref).await;
+                                        }
+                                    }
+                                    _ = limited_cancel.read_until(b'\n', &mut cancel_buf) => {
+                                        reqs.withdraw(req_ref).await;
+                                    }
+                                }
+                            }
+                            Err(status) => {
+                                let msg = serde_json::json!({
+                                    "status": "error",
+                                    "detail": status.message(),
+                                });
+                                let _ = writer.write_all(format!("{msg}\n").as_bytes()).await;
+                                let _ = writer.flush().await;
+                            }
+                        }
+                        break;
+                    }
                 }
 
                 let frame: AgentFrame = match parse_agent_frame(trimmed) {

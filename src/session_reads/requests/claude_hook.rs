@@ -53,8 +53,17 @@ pub struct Pending {
     pub source: Source,
     pub request: RequestRef,
     pub witness: Witness,
+    pub action: ReviewAction,
+    pub resource: request_scope::Resource,
+    pub resource_ref: Vec<u8>,
+    pub allowed: Vec<PermissionDecision>,
     hook: Arc<ClaudeHook>,
     receive: oneshot::Receiver<PermissionDecision>,
+}
+
+/// Extracts the leading semantic version from `claude --version` output (e.g. `"2.1.347 (Claude Code)"`).
+pub fn parse_claude_version(raw: &str) -> Option<&str> {
+    raw.split_whitespace().next().filter(|s| !s.is_empty())
 }
 
 /// SIGTERM is how Claude 2.1.347 ends the hook when the terminal answers first.
@@ -157,6 +166,8 @@ pub async fn begin(version: &str, input: &str, host: Host) -> Result<Option<Pend
         host.authorize,
         hook.clone(),
     )?;
+    let resource_ref = hex::encode(&content[..16]).into_bytes();
+    let allowed = vec![PermissionDecision::AllowOnce, PermissionDecision::Deny];
     source
         .publish(PendingRequest {
             request: Some(request.clone()),
@@ -166,12 +177,9 @@ pub async fn begin(version: &str, input: &str, host: Host) -> Result<Option<Pend
                 resource: resource.into(),
                 extent: request_scope::Extent::SingleRequest.into(),
                 // Opaque reference; raw arguments never leave the hook.
-                resource_ref: hex::encode(&content[..16]).into_bytes(),
+                resource_ref: resource_ref.clone(),
             }),
-            allowed: vec![
-                PermissionDecision::AllowOnce.into(),
-                PermissionDecision::Deny.into(),
-            ],
+            allowed: allowed.iter().map(|&d| i32::from(d)).collect(),
             ..Default::default()
         })
         .await?;
@@ -179,6 +187,10 @@ pub async fn begin(version: &str, input: &str, host: Host) -> Result<Option<Pend
         source,
         request,
         witness,
+        action,
+        resource,
+        resource_ref,
+        allowed,
         hook,
         receive,
     }))

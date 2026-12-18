@@ -9,6 +9,7 @@ use tonic::{Request, Response, Status};
 
 pub mod claude_hook;
 mod controls;
+pub mod daemon;
 mod feed;
 #[cfg(test)]
 mod tests;
