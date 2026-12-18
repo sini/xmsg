@@ -115,6 +115,21 @@ fn decode_reply(value: &Value) -> Option<wire::CommandResult> {
     })
 }
 
+fn permits_stop(
+    policy: &super::PeersMap,
+    peer: &super::AuthenticatedPeer,
+    origin: &str,
+    lead: &str,
+    target: &str,
+) -> bool {
+    policy
+        .get_authenticated_peer_config(peer)
+        .is_ok_and(|config| {
+            crate::executor_forward::permitted_scope(&config, "execute", Some(target)).is_ok()
+                && super::teams::permits_agent(&config, origin, lead)
+        })
+}
+
 impl DirectControls {
     async fn call<T>(
         &self,
@@ -172,15 +187,7 @@ impl DirectControls {
             return not_found();
         };
         let permitted = |policy: &crate::fed::PeersMap| {
-            policy
-                .get_authenticated_peer_config(&peer)
-                .is_ok_and(|config| {
-                    config.allow.iter().any(|right| right == "execute")
-                        && config
-                            .targets
-                            .as_ref()
-                            .is_none_or(|targets| targets.contains(&target.session_id))
-                })
+            permits_stop(policy, &peer, &origin, &lead.session, &target.session_id)
         };
         if !permitted(&policy) {
             return not_found();
@@ -205,22 +212,21 @@ impl DirectControls {
         let state = self.0.clone();
         let actor_peer = peer.clone();
         let target_id = target.session_id.clone();
+        let node_id = origin.clone();
+        let lead_id = lead.session.clone();
         let reply = tokio::task::spawn_blocking(move || {
             session_launches::executor_exchange_checked(
                 &socket,
                 frame,
                 session_launches::TEAMS_EXECUTOR_TIMEOUT,
                 || {
-                    state
-                        .current_peers()
-                        .get_authenticated_peer_config(&actor_peer)
-                        .is_ok_and(|config| {
-                            config.allow.iter().any(|right| right == "execute")
-                                && config
-                                    .targets
-                                    .as_ref()
-                                    .is_none_or(|targets| targets.contains(&target_id))
-                        })
+                    permits_stop(
+                        &state.current_peers(),
+                        &actor_peer,
+                        &node_id,
+                        &lead_id,
+                        &target_id,
+                    )
                 },
             )
         })

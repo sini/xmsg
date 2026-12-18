@@ -683,24 +683,24 @@ impl DirectTeams {
 }
 
 fn permits_launch(config: &PeerConfig, template: &str) -> bool {
-    config.allow.iter().any(|right| right == "execute")
-        && config
-            .targets
-            .as_ref()
-            .is_none_or(|scope| scope.iter().any(|target| target == template))
+    crate::executor_forward::permitted_scope(config, "execute", Some(template)).is_ok()
 }
 
 fn permits_lead(peer: &PeerConfig, lead: &v1::LeadRef) -> bool {
     let Some(session) = lead.session.as_ref() else {
         return false;
     };
+    permits_agent(peer, &session.node, &session.session_id)
+}
+
+pub(super) fn permits_agent(peer: &PeerConfig, node: &str, instance: &str) -> bool {
     peer.principals.is_empty()
         || super::principal_allowed(
             &crate::storage::Origin {
-                id: Some(session.session_id.clone()),
+                id: Some(instance.to_owned()),
                 service: None,
                 label: None,
-                node: session.node.clone(),
+                node: node.to_owned(),
             },
             &peer.principals,
         )
@@ -954,7 +954,7 @@ impl Teams for DirectTeams {
             &origin,
             &self.0.node_name,
             now_epoch_secs(),
-            |template| permits_launch(&peer, template),
+            |template, lead| permits_launch(&peer, template) && permits_agent(&peer, &origin, lead),
         )
         .map_err(|_| Status::unavailable("brief store unavailable"))?;
         Ok(Response::new(match result {

@@ -681,7 +681,7 @@ pub(crate) fn remote_completion(
     origin: &str,
     destination: &str,
     now: i64,
-    permits_template: impl FnOnce(&str) -> bool,
+    permits: impl FnOnce(&str, &str) -> bool,
 ) -> Result<Result<Handback, HandbackFailure>, AppError> {
     if let Err(failure) = selection.validate() {
         return Ok(Err(failure));
@@ -703,7 +703,7 @@ pub(crate) fn remote_completion(
         Err(error) => return Err(error),
     };
     if binding.digest != hex::encode(&brief.body_digest)
-        || !permits_template(&binding.team)
+        || !permits(&binding.team, &binding.parent.session)
         || !binding.remote.is_some_and(|remote| {
             remote.origin == origin
                 && remote.destination == destination
@@ -1031,12 +1031,28 @@ mod tests {
         drop(destination);
         let mut lead = Connection::open(lead_path).unwrap();
         let destination = Connection::open(worker_path).unwrap();
-        let recovered =
-            remote_completion(&destination, &result.lookup(), "lead", "worker", 5, |_| {
-                true
-            })
-            .unwrap()
-            .unwrap();
+        assert_eq!(
+            remote_completion(
+                &destination,
+                &result.lookup(),
+                "lead",
+                "worker",
+                5,
+                |_, _| false
+            )
+            .unwrap(),
+            Err(HandbackFailure::Denied)
+        );
+        let recovered = remote_completion(
+            &destination,
+            &result.lookup(),
+            "lead",
+            "worker",
+            5,
+            |_, _| true,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(recovered, result);
         assert_eq!(
             join_remote_completion(&mut lead, "lead", "worker", &parent, &recovered, 5).unwrap(),
