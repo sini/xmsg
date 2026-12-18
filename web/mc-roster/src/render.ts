@@ -307,6 +307,13 @@ export class RosterRenderer {
 
     if (store.stoppedIncompatible) {
       banner.appendChild(el("span", "mc-error", "client incompatible"));
+    } else if (store.stoppedReload) {
+      banner.setAttribute("data-reload-required", "true");
+      banner.appendChild(el("span", "mc-error", "Reload required: protocol or decode error."));
+      const reloadBtn = el("button", "mc-btn", "Reload");
+      reloadBtn.setAttribute("type", "button");
+      reloadBtn.addEventListener("click", () => location.reload());
+      banner.appendChild(reloadBtn);
     } else if (store.stoppedAuth) {
       banner.setAttribute("data-signed-out", "true");
       banner.appendChild(el("span", "mc-error", "Signed out: this session expired or was revoked."));

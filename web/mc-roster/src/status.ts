@@ -158,6 +158,7 @@ export function feedSignal(store: RosterStore, nowClientMs: number): Signal {
   const badge = store.connectionBadge(nowClientMs);
   const heard = store.lastServerMessageAtMs > 0 ? `last server message ${formatAgeMs(store.silenceMs(nowClientMs))} ago` : "";
   if (store.stoppedAuth) return sig("signed_out", "signed out");
+  if (store.stoppedReload) return sig("incompatible", "reload required", "stopped: reload required");
   if (store.stoppedIncompatible) return sig("incompatible", "stopped", "stopped: client incompatible");
   if (badge === "Reconnecting") return sig("reconnecting", "reconnecting");
   if (badge === "Stale") return sig("stale", "stale", heard ? `stale, ${heard}` : "stale, no server message yet");
