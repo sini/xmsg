@@ -302,7 +302,7 @@ pub fn resolve_caller_session_peer(
 ) -> Result<Session, AppError> {
     match resolve_caller_session_peer_inner(
         proc_root,
-        sessions_dirs,
+        &registry::read_session_entries(sessions_dirs),
         agy_config,
         agy_store,
         pi_store,
@@ -335,10 +335,11 @@ pub fn trace_caller_or_codex_owner(
         cfg.proc_root = state.agy_config.proc_root.clone();
         Some(cfg)
     };
+    let claude_sessions = registry::read_session_entries(&state.sessions_dirs);
     let db = state.db.lock().ok();
     resolve_caller_session_peer_inner(
         &state.agy_config.proc_root,
-        &state.sessions_dirs,
+        &claude_sessions,
         &state.agy_config,
         &state.agy_store,
         &state.pi_store,
@@ -352,7 +353,7 @@ pub fn trace_caller_or_codex_owner(
 #[allow(clippy::too_many_arguments)]
 fn resolve_caller_session_peer_inner(
     proc_root: &Path,
-    sessions_dirs: &(impl crate::registry::SessionDirs + ?Sized),
+    claude_sessions: &[crate::registry::SessionFileEntry],
     _agy_config: &AgyConfig,
     agy_store: &crate::agy::AgyStore,
     pi_store: &PiStore,
@@ -379,7 +380,6 @@ fn resolve_caller_session_peer_inner(
         }
 
         // 1. Check Claude sessions
-        let claude_sessions = registry::read_session_entries(sessions_dirs);
         for entry in claude_sessions {
             if entry.pid == curr_pid
                 && crate::process::claude_start_token_matches(proc_root, &st, &entry.proc_start)
@@ -395,6 +395,9 @@ fn resolve_caller_session_peer_inner(
                     if let Ok(Some(claim)) =
                         crate::claim::get_active_claim_for_proc(c, entry.pid, &entry.proc_start)
                     {
+                        if claim.id != entry.session_id {
+                            continue;
+                        }
                         session.session_id = claim.address();
                         reg = Some(claim.reg());
                     }
@@ -1317,15 +1320,6 @@ async fn run_agent_listener(
                     continue;
                 }
 
-                let _ = crate::claim::sync_claims(
-                    &state_clone.db,
-                    &state_clone.agy_config.proc_root,
-                    &state_clone.sessions_dirs,
-                    &state_clone.node_name,
-                )
-                .await;
-                let caller_trace = trace_caller_or_codex_owner(&state_clone, &peer);
-
                 let resp: Result<serde_json::Value, AppError> = match frame {
                     AgentFrame::CodexHook { .. } | AgentFrame::CodexRevoke { .. } | AgentFrame::ExecutorLaunchLookup { .. } => unreachable!(),
                     AgentFrame::McpStart {
@@ -1336,6 +1330,15 @@ async fn run_agent_listener(
                         executor_launch,
                         ..
                     } => {
+                        let _ = crate::claim::sync_claims(
+                            &state_clone.db,
+                            &state_clone.agy_config.proc_root,
+                            &state_clone.sessions_dirs,
+                            &state_clone.node_name,
+                        )
+                        .await;
+                        let caller_trace = trace_caller_or_codex_owner(&state_clone, &peer);
+
                         let has_escrow_fields = ls_address.is_some()
                             || csrf_token.is_some()
                             || label.is_some()
@@ -1781,6 +1784,16 @@ async fn run_agent_listener(
 
 /// Evaluates a non-`McpStart`/`CodexHook` `AgentFrame` on `agent.sock`.
 pub async fn handle_agent_frame(
+    state: &Arc<AppState>,
+    peer: &crate::process::PeerCred,
+    frame: AgentFrame,
+) -> Result<serde_json::Value, AppError> {
+    let request = matches!(&frame, AgentFrame::List { .. } | AgentFrame::Send { .. })
+        .then(|| crate::claim::ClaimRequest::new(&state.db));
+    crate::claim::in_claim_request(request, handle_agent_frame_in_request(state, peer, frame)).await
+}
+
+async fn handle_agent_frame_in_request(
     state: &Arc<AppState>,
     peer: &crate::process::PeerCred,
     frame: AgentFrame,

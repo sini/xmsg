@@ -958,16 +958,21 @@ pub(crate) async fn resolve_target(
     let is_id = |id: &str| instance && is(id);
 
     // One claim scan answers the Claude half of every step.
-    let (claude_by_id, claude_labelled, claude_absence, seen) =
-        crate::claim::with_claims(db, proc_root, sessions_dirs, node_name, |conn, pairs| {
+    let (claude_by_id, claude_labelled, claude_absence, seen) = crate::claim::with_claim_snapshot(
+        db,
+        proc_root,
+        sessions_dirs,
+        node_name,
+        |conn, pairs, entries| {
             (
                 crate::claim::resolve_claude_id_in(conn, pairs, node_name, ref_str),
                 crate::claim::claude_label_matches(pairs, ref_str),
-                crate::claim::claude_absence_in(conn, sessions_dirs, ref_str),
+                crate::claim::claude_absence_in_snapshot(conn, entries, ref_str),
                 storage::seen_instance(conn, ref_str, now, reply_ttl.as_secs() as i64),
             )
-        })
-        .await?;
+        },
+    )
+    .await?;
     let seen = seen.map_err(|e| AppError::Internal(e.to_string()))?;
 
     // 1. Instance IDs.
@@ -1105,7 +1110,9 @@ pub(crate) async fn resolve_target(
 
     // 5. No queue here. A recorded instance whose process still runs has moved to another
     // conversation: not this one.
-    match claude_absence {
+    match claude_absence
+        .unwrap_or_else(|| crate::claim::claude_absence_from_files(sessions_dirs, ref_str))
+    {
         AppError::Gone { pid, .. } if crate::process::starttime(proc_root, pid).is_ok() => {
             Err(AppError::NotFound(ref_str.to_string()))
         }
