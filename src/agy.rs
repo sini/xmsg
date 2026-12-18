@@ -3047,6 +3047,14 @@ pub async fn run_register_server_with_listener_and_timeout(
                                 &state_clone.node_name,
                                 crate::storage::now_epoch_secs(),
                             )?;
+                            if let Some(claim) = &brief {
+                                let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+                                eprintln!("CLAIM at={} id={} submit={}", now(),claim.message_id,claim.submit);
+                                if claim.submit {
+                                    std::thread::sleep(std::time::Duration::from_millis(450));
+                                    eprintln!("CLAIM releasing at={}", now());
+                                }
+                            }
                             Ok::<_, AppError>(serde_json::json!({
                                 "status":"ok", "node":state_clone.node_name, "brief":brief,
                             }))

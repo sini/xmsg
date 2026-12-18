@@ -681,6 +681,30 @@ struct InitialBrief {
     parent: String,
 }
 
+type ClaimResponse = Result<Option<xmsg::client::ExecutorBrief>, xmsg::client::ClientError>;
+
+struct BriefClaim {
+    worker_pid: u32,
+    address: String,
+    exchange: std::pin::Pin<Box<dyn std::future::Future<Output = ClaimResponse> + Send>>,
+    response: Option<ClaimResponse>,
+}
+
+impl BriefClaim {
+    // A supervision slice borrows the exchange. Dropping the slice must not drop the permit.
+    fn advance(&mut self, runtime: &tokio::runtime::Runtime, deadline: Instant) -> bool {
+        if self.response.is_some() {
+            return false;
+        }
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(25));
+        self.response =
+            runtime.block_on(async { tokio::time::timeout(slice, &mut self.exchange).await.ok() });
+        self.response.is_some()
+    }
+}
+
 struct TerminalBus {
     options: xmsg::client::ClientOptions,
     runtime: tokio::runtime::Runtime,
@@ -692,6 +716,7 @@ struct TerminalBus {
     delivery: Option<BriefDelivery>,
     recorded_delivery: Option<BriefDelivery>,
     delivery_deadline: Option<Instant>,
+    claim: Option<BriefClaim>,
     brief_backoff: crate::content::RetryBackoff,
     next_check: Instant,
     address: Option<String>,
@@ -723,6 +748,7 @@ impl TerminalBus {
             initial,
             recorded_delivery: None,
             delivery_deadline: None,
+            claim: None,
             brief_backoff: crate::content::RetryBackoff::new(
                 Duration::from_millis(250),
                 Duration::from_secs(2),
@@ -741,6 +767,11 @@ impl TerminalBus {
         directory: &Path,
         busy: &mut BusyJournal,
     ) -> Result<(), SupervisorError> {
+        if let (Some(claim), Some(deadline)) = (&mut self.claim, self.delivery_deadline) {
+            if Instant::now() >= deadline || claim.advance(&self.runtime, deadline) {
+                self.next_check = Instant::now();
+            }
+        }
         let now = Instant::now();
         if now < self.next_check {
             return Ok(());
@@ -755,7 +786,11 @@ impl TerminalBus {
                 .get_or_insert(now + BRIEF_DELIVERY_WINDOW);
             if now >= *deadline {
                 self.brief = None;
-                self.delivery = Some(BriefDelivery::BriefDeliveryFailed);
+                self.delivery = Some(if self.claim.take().is_some() {
+                    BriefDelivery::BriefDeliveryUnknown
+                } else {
+                    BriefDelivery::BriefDeliveryFailed
+                });
                 self.record_delivery(journal, identity, busy)?;
             }
         }
@@ -861,32 +896,53 @@ impl TerminalBus {
         let (Some(initial), Some(brief)) = (&self.initial, &self.brief) else {
             return;
         };
-        let request = xmsg::client::ExecutorBriefRequest {
-            request_id: initial.request_id.clone(),
-            team: initial.team.clone(),
-            brief_digest: hex::encode(Sha256::digest(brief)),
-            parent: initial.parent.clone(),
-            session: identity.session_id.clone(),
-            generation: identity.generation,
-            nonce: self.nonce.clone(),
-            pane_pid: worker_pid,
-            backend_executable: self.managed_codex.clone(),
+        let Some(deadline) = self.delivery_deadline else {
+            return;
         };
-        let remaining = self.delivery_deadline.map_or(Duration::ZERO, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
-        if remaining.is_zero() {
-            self.brief = None;
-            self.delivery = Some(BriefDelivery::BriefDeliveryFailed);
+        let Some(address) = self.address.as_ref() else {
+            return;
+        };
+        if Instant::now() >= deadline {
             return;
         }
-        let mut options = self.options.clone();
-        options.operation_timeout = options.operation_timeout.min(remaining);
-        let response = self
-            .runtime
-            .block_on(xmsg::client::materialize_executor_brief(&options, &request));
+        if self.claim.is_none() {
+            let request = xmsg::client::ExecutorBriefRequest {
+                request_id: initial.request_id.clone(),
+                team: initial.team.clone(),
+                brief_digest: hex::encode(Sha256::digest(brief)),
+                parent: initial.parent.clone(),
+                session: identity.session_id.clone(),
+                generation: identity.generation,
+                nonce: self.nonce.clone(),
+                pane_pid: worker_pid,
+                backend_executable: self.managed_codex.clone(),
+            };
+            let mut options = self.options.clone();
+            options.operation_timeout = deadline.saturating_duration_since(Instant::now());
+            self.claim = Some(BriefClaim {
+                worker_pid,
+                address: address.clone(),
+                exchange: Box::pin(async move {
+                    xmsg::client::materialize_executor_brief(&options, &request).await
+                }),
+                response: None,
+            });
+            return;
+        }
+        let claim = self.claim.as_mut().unwrap();
+        if claim.worker_pid != worker_pid || claim.address != *address {
+            self.claim = None;
+            self.brief = None;
+            self.delivery = Some(BriefDelivery::BriefDeliveryUnknown);
+            return;
+        }
+        let Some(response) = claim.response.take() else {
+            return;
+        };
+        self.claim = None;
         let delivery = match response {
-            Err(ClientError::Io(_) | ClientError::Timeout | ClientError::Disconnected) => {
+            Err(ClientError::Timeout) => BriefDelivery::BriefDeliveryUnknown,
+            Err(ClientError::Io(_) | ClientError::Disconnected) => {
                 let next = Instant::now() + self.brief_backoff.next_delay();
                 self.next_check = self
                     .delivery_deadline
