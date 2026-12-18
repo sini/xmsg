@@ -683,3 +683,111 @@ async fn generated_classifier_keeps_claude_hook_submission_unknown(
     task.abort();
     let _ = task.await;
 }
+
+mod claude_hook_host {
+    use super::super::claude_hook::{begin, sigterm, Host, Outcome};
+    use super::*;
+
+    const INPUT: &str = r#"{"session_id":"s1","prompt_id":"p1","hook_event_name":"PermissionRequest","tool_name":"Read","tool_input":{"file_path":"/work/a.txt"},"cwd":"/work"}"#;
+
+    fn host() -> Host {
+        Host {
+            source_id: "node".into(),
+            scope: "one".into(),
+            target: target(false),
+            db: Connection::open_in_memory().unwrap(),
+            authorize: Box::new(|peer| (peer.0 == b"classifier").then(access)),
+        }
+    }
+
+    #[tokio::test]
+    async fn other_versions_and_malformed_input_fall_back_without_publishing() {
+        assert!(begin("2.1.348", INPUT, host()).await.unwrap().is_none());
+        for bad in ["", "{", r#"{"session_id":"s1","tool_name":"Read"}"#] {
+            assert!(begin("2.1.347", bad, host()).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_prints_the_native_reply_once_and_stays_unknown() {
+        let pending = begin("2.1.347", INPUT, host()).await.unwrap().unwrap();
+        let (source, request, witness) = (
+            pending.source.clone(),
+            pending.request.clone(),
+            pending.witness.clone(),
+        );
+        assert_eq!(witness.relation, WorkspaceRelation::Inside);
+        let hook = pending.hook();
+        assert!(matches!(
+            hook.answer(&request, &witness, PermissionDecision::Deny),
+            Answer::Unknown
+        ));
+        assert!(matches!(
+            hook.answer(&request, &witness, PermissionDecision::AllowOnce),
+            Answer::Stale
+        ));
+        let outcome = pending
+            .finish(std::future::pending::<()>(), Duration::from_secs(5))
+            .await;
+        assert!(matches!(
+            outcome,
+            Outcome::Decided(PermissionDecision::Deny)
+        ));
+        let out: serde_json::Value = serde_json::from_str(&outcome.stdout().unwrap()).unwrap();
+        assert_eq!(
+            out["hookSpecificOutput"]["hookEventName"],
+            "PermissionRequest"
+        );
+        assert_eq!(out["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        drop(source);
+    }
+
+    #[tokio::test]
+    async fn sigterm_withdraws_and_prints_nothing() {
+        let pending = begin("2.1.347", INPUT, host()).await.unwrap().unwrap();
+        let (request, witness, hook) = (
+            pending.request.clone(),
+            pending.witness.clone(),
+            pending.hook(),
+        );
+        let outcome = pending
+            .finish(std::future::ready(()), Duration::from_secs(5))
+            .await;
+        assert!(matches!(outcome, Outcome::Withdrawn));
+        assert!(outcome.stdout().is_none());
+        assert!(hook.current(&request).is_none());
+        assert!(matches!(
+            hook.answer(&request, &witness, PermissionDecision::AllowOnce),
+            Answer::Stale
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn timeout_withdraws_and_falls_back_to_the_terminal_prompt() {
+        let pending = begin("2.1.347", INPUT, host()).await.unwrap().unwrap();
+        let hook = pending.hook();
+        let request = pending.request.clone();
+        let outcome = pending
+            .finish(std::future::pending::<()>(), Duration::from_secs(30))
+            .await;
+        assert!(matches!(outcome, Outcome::TimedOut));
+        assert!(outcome.stdout().is_none());
+        assert!(hook.current(&request).is_none());
+    }
+
+    #[tokio::test]
+    async fn outside_the_working_directory_is_attested_outside() {
+        let input = INPUT.replace("/work/a.txt", "/work/../etc/a");
+        let pending = begin("2.1.347", &input, host()).await.unwrap().unwrap();
+        assert_eq!(pending.witness.relation, WorkspaceRelation::Outside);
+    }
+
+    #[tokio::test]
+    async fn sigterm_signal_is_delivered() {
+        let mut signal = sigterm().unwrap();
+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        tokio::time::timeout(Duration::from_secs(5), signal.recv())
+            .await
+            .unwrap();
+    }
+}
