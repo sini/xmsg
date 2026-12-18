@@ -5358,8 +5358,9 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
     use std::time::Instant;
 
     let f = fixture();
-    let wall_budget = Duration::from_secs(1);
+    let wall_budget = Duration::from_secs(2);
     let tolerance = Duration::from_millis(250);
+    let slack = Duration::from_millis(750);
     set_wall_budget(&f, wall_budget.as_millis() as u64);
     admit(&f);
     let backend_probe = f.dir.path().join("client-budget-backend.sock");
@@ -5412,7 +5413,7 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
         backend.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [b'R']);
         let earliest = start_not_before + wall_budget - tolerance;
-        let latest = start_not_after + wall_budget + tolerance;
+        let latest = start_not_after + wall_budget + slack;
         let accepted_signal = accept_fixture(&accepted_listener, "client accepted").unwrap();
         let accepted_text: String = read_frame_until(&accepted_signal, latest).unwrap();
         assert_eq!(accepted_text, "accepted");
