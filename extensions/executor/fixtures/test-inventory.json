@@ -528,6 +528,7 @@
   "pane_view_excludes_scrollback",
   "pane_view_rechecks_binding_after_capturing_text",
   "pane_view_refuses_a_pane_moved_to_another_window",
+  "pane_reply_reads_complete_line_after_peer_close",
   "pane_view_refuses_replaced_generation_after_capture",
   "pane_view_requires_source_consent_and_a_recorded_live_binding",
   "pane_view_stall_is_reaped_without_blocking_stop_admission",

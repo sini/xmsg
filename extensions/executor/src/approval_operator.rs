@@ -200,6 +200,8 @@ fn exchange<B: serde::Serialize, R: serde::de::DeserializeOwned>(
             Ok(()) => {}
             Err(ErrorCode::InvalidConfiguration) => return Err(ErrorCode::InvalidConfiguration),
             Err(ErrorCode::SocketUnavailable) => {
+                #[cfg(test)]
+                tests::publish_on_miss(&socket);
                 if attempt + 1 < REQUEST_MAX_ATTEMPTS {
                     std::thread::sleep(backoff.next_delay());
                     continue;
@@ -407,9 +409,41 @@ pub(crate) fn confirm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    thread_local! {
+        static ON_MISS: std::cell::Cell<Option<mpsc::Sender<std::os::unix::net::UnixListener>>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn publish_on_miss(socket: &std::path::Path) {
+        if let Some(tx) = ON_MISS.take() {
+            tx.send(crate::unix::bind_private_socket(socket).unwrap())
+                .unwrap();
+        }
+    }
+
+    // A panic in another thread cannot unwind a scoped join stuck in accept.
+    fn join_watchdog() -> mpsc::Sender<()> {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let (disarm, wait) = mpsc::channel();
+        std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(Duration::from_secs(30))
+            {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "executor test watchdog: {name} timed out waiting for a helper"
+                );
+                std::process::exit(101);
+            }
+        });
+        disarm
+    }
+
     // A broker still working past the client's deadline may yet admit the request.
     #[test]
     fn a_reply_that_misses_the_deadline_is_outcome_unknown_not_malformed() {
+        let _watchdog = join_watchdog();
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         let private = root.path().join("private");
@@ -436,6 +470,7 @@ mod tests {
     }
     #[test]
     fn role_client_uses_the_same_canonical_parent_as_the_bound_server() {
+        let _watchdog = join_watchdog();
         use std::os::{fd::AsRawFd, unix::fs::PermissionsExt};
         let root = tempfile::tempdir().unwrap();
         let actual = root.path().join("private");
@@ -654,6 +689,7 @@ mod tests {
 
     #[test]
     fn lifecycle_request_retries_safe_reads_with_backoff() {
+        let _watchdog = join_watchdog();
         use std::os::unix::fs::PermissionsExt;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -708,6 +744,7 @@ mod tests {
 
     #[test]
     fn lifecycle_request_never_replays_unconfirmed_side_effect() {
+        let _watchdog = join_watchdog();
         use std::os::unix::fs::PermissionsExt;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -744,6 +781,7 @@ mod tests {
 
     #[test]
     fn lifecycle_request_retries_transient_connect_failure_before_send() {
+        let _watchdog = join_watchdog();
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -752,13 +790,30 @@ mod tests {
             request: ControlRequest::dispatch("connect-retry".into(), "brief".into()),
             caller_context: None,
         };
+        use std::os::fd::AsRawFd;
+        let (tx, rx) = mpsc::channel();
+        ON_MISS.set(Some(tx));
         let reply = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(Duration::from_millis(30));
-                let listener = crate::unix::bind_private_socket(&socket).unwrap();
+            scope.spawn(move || {
+                let listener = rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("first socket miss");
+                listener.set_nonblocking(true).unwrap();
+                let mut ready = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                assert_eq!(
+                    unsafe { libc::poll(&mut ready, 1, 2000) },
+                    1,
+                    "retry never connected"
+                );
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = std::io::Read::read(&mut stream, &mut buf);
+                stream.set_nonblocking(false).unwrap();
+                let mut frame = String::new();
+                BufReader::new(&stream).read_line(&mut frame).unwrap();
+                assert!(frame.ends_with('\n'));
                 let mut body = serde_json::to_vec(&crate::unix::WireReply::Ok {
                     result: fake_control_reply("connect-retry"),
                 })
@@ -774,6 +829,7 @@ mod tests {
 
     #[test]
     fn lifecycle_request_survives_slow_contended_dispatch_past_two_seconds() {
+        let _watchdog = join_watchdog();
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -804,6 +860,7 @@ mod tests {
 
     #[test]
     fn lifecycle_request_truncated_reply_is_outcome_unknown_without_replay() {
+        let _watchdog = join_watchdog();
         use std::os::unix::fs::PermissionsExt;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
@@ -836,6 +893,7 @@ mod tests {
 
     #[test]
     fn proof_request_lost_reply_is_outcome_unknown_without_replay() {
+        let _watchdog = join_watchdog();
         use std::os::unix::fs::PermissionsExt;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
