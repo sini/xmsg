@@ -60,6 +60,85 @@ pub struct KeyPublication {
     #[prost(bytes = "vec", tag = "5")]
     pub signed_record: ::prost::alloc::vec::Vec<u8>,
 }
+/// The carrier is a hop-local transport witness, never a field of this route.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlRoute {
+    #[prost(string, tag = "1")]
+    pub origin: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub destination: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub incarnation: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint64, tag = "4")]
+    pub call_id: u64,
+    #[prost(uint32, tag = "5")]
+    pub version: u32,
+    #[prost(int64, tag = "6")]
+    pub expires_unix_ms: i64,
+    #[prost(uint64, tag = "7")]
+    pub source_generation: u64,
+    #[prost(uint64, tag = "8")]
+    pub destination_generation: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlCall {
+    #[prost(message, optional, tag = "1")]
+    pub route: ::core::option::Option<ControlRoute>,
+    #[prost(message, optional, tag = "2")]
+    pub request: ::core::option::Option<Protected>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlResult {
+    #[prost(message, optional, tag = "1")]
+    pub route: ::core::option::Option<ControlRoute>,
+    #[prost(message, optional, tag = "2")]
+    pub response: ::core::option::Option<Protected>,
+}
+/// Plaintext only inside the endpoints. The origin signs the entire exchange.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlOrigin {
+    #[prost(string, tag = "1")]
+    pub issuer: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub subject: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub presenter: ::prost::alloc::string::String,
+    #[prost(string, optional, tag = "4")]
+    pub delegation_ref: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(int64, tag = "5")]
+    pub requested_at_unix_ms: i64,
+    #[prost(int64, tag = "6")]
+    pub deadline_unix_ms: i64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlInput {
+    #[prost(message, optional, tag = "1")]
+    pub actor: ::core::option::Option<ControlOrigin>,
+    #[prost(oneof = "control_input::Operation", tags = "2, 3, 4")]
+    pub operation: ::core::option::Option<control_input::Operation>,
+}
+/// Nested message and enum types in `ControlInput`.
+pub mod control_input {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Operation {
+        #[prost(message, tag = "2")]
+        Prepare(super::super::super::sessions::v1::Command),
+        #[prost(message, tag = "3")]
+        Commit(super::super::super::sessions::v1::Approval),
+        #[prost(message, tag = "4")]
+        Lookup(super::super::super::sessions::v1::OperationKey),
+    }
+}
+/// The destination signs the request signature as well as the response envelope.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlOutput {
+    #[prost(enumeration = "ControlPhase", tag = "1")]
+    pub phase: i32,
+    #[prost(message, optional, tag = "2")]
+    pub key: ::core::option::Option<super::super::sessions::v1::OperationKey>,
+    #[prost(message, optional, tag = "3")]
+    pub result: ::core::option::Option<super::super::sessions::v1::CommandResult>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum Method {
@@ -85,6 +164,38 @@ impl Method {
             "METHOD_UNSPECIFIED" => Some(Self::Unspecified),
             "METHOD_SUBMIT" => Some(Self::Submit),
             "METHOD_RECONCILE" => Some(Self::Reconcile),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ControlPhase {
+    Unspecified = 0,
+    Prepare = 1,
+    Commit = 2,
+    Lookup = 3,
+}
+impl ControlPhase {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "CONTROL_PHASE_UNSPECIFIED",
+            Self::Prepare => "CONTROL_PHASE_PREPARE",
+            Self::Commit => "CONTROL_PHASE_COMMIT",
+            Self::Lookup => "CONTROL_PHASE_LOOKUP",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "CONTROL_PHASE_UNSPECIFIED" => Some(Self::Unspecified),
+            "CONTROL_PHASE_PREPARE" => Some(Self::Prepare),
+            "CONTROL_PHASE_COMMIT" => Some(Self::Commit),
+            "CONTROL_PHASE_LOOKUP" => Some(Self::Lookup),
             _ => None,
         }
     }

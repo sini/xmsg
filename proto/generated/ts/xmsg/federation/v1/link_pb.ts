@@ -4,13 +4,15 @@
 
 import type { GenEnum, GenFile, GenMessage, GenService } from "@bufbuild/protobuf/codegenv2";
 import { enumDesc, fileDesc, messageDesc, serviceDesc } from "@bufbuild/protobuf/codegenv2";
+import type { Approval, Command, CommandResult, OperationKey } from "../../sessions/v1/control_pb";
+import { file_xmsg_sessions_v1_control } from "../../sessions/v1/control_pb";
 import type { Message } from "@bufbuild/protobuf";
 
 /**
  * Describes the file xmsg/federation/v1/link.proto.
  */
 export const file_xmsg_federation_v1_link: GenFile = /*@__PURE__*/
-  fileDesc("Ch14bXNnL2ZlZGVyYXRpb24vdjEvbGluay5wcm90bxISeG1zZy5mZWRlcmF0aW9uLnYxItQBCgdSb3V0aW5nEg4KBm9yaWdpbhgBIAEoCRITCgtkZXN0aW5hdGlvbhgCIAEoCRITCgtpbmNhcm5hdGlvbhgDIAEoDBIPCgdjYWxsX2lkGAQgASgEEioKBm1ldGhvZBgFIAEoDjIaLnhtc2cuZmVkZXJhdGlvbi52MS5NZXRob2QSFwoPZXhwaXJlc191bml4X21zGAYgASgDEhkKEXNvdXJjZV9nZW5lcmF0aW9uGAcgASgEEh4KFmRlc3RpbmF0aW9uX2dlbmVyYXRpb24YCCABKAQiTAoJUHJvdGVjdGVkEhgKEGVuY2Fwc3VsYXRlZF9rZXkYASABKAwSEgoKY2lwaGVydGV4dBgCIAEoDBIRCglzaWduYXR1cmUYAyABKAwiZgoITWFpbENhbGwSKgoFcm91dGUYASABKAsyGy54bXNnLmZlZGVyYXRpb24udjEuUm91dGluZxIuCgdyZXF1ZXN0GAIgASgLMh0ueG1zZy5mZWRlcmF0aW9uLnYxLlByb3RlY3RlZCJoCgpNYWlsUmVzdWx0EioKBXJvdXRlGAEgASgLMhsueG1zZy5mZWRlcmF0aW9uLnYxLlJvdXRpbmcSLgoHcmVjZWlwdBgCIAEoCzIdLnhtc2cuZmVkZXJhdGlvbi52MS5Qcm90ZWN0ZWQidAoOS2V5UHVibGljYXRpb24SDgoGb3JpZ2luGAEgASgJEhMKC2Rlc3RpbmF0aW9uGAIgASgJEhcKD3Jldm9rZWRfdGhyb3VnaBgDIAEoBBINCgVub25jZRgEIAEoDBIVCg1zaWduZWRfcmVjb3JkGAUgASgMKkkKBk1ldGhvZBIWChJNRVRIT0RfVU5TUEVDSUZJRUQQABIRCg1NRVRIT0RfU1VCTUlUEAESFAoQTUVUSE9EX1JFQ09OQ0lMRRACMvMBCgRMaW5rEkoKBkF0dGFjaBIcLnhtc2cuZmVkZXJhdGlvbi52MS5NYWlsQ2FsbBoeLnhtc2cuZmVkZXJhdGlvbi52MS5NYWlsUmVzdWx0KAEwARJHCgdGb3J3YXJkEhwueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxDYWxsGh4ueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxSZXN1bHQSVgoMRXhjaGFuZ2VLZXlzEiIueG1zZy5mZWRlcmF0aW9uLnYxLktleVB1YmxpY2F0aW9uGiIueG1zZy5mZWRlcmF0aW9uLnYxLktleVB1YmxpY2F0aW9uYgZwcm90bzM");
+  fileDesc("Ch14bXNnL2ZlZGVyYXRpb24vdjEvbGluay5wcm90bxISeG1zZy5mZWRlcmF0aW9uLnYxItQBCgdSb3V0aW5nEg4KBm9yaWdpbhgBIAEoCRITCgtkZXN0aW5hdGlvbhgCIAEoCRITCgtpbmNhcm5hdGlvbhgDIAEoDBIPCgdjYWxsX2lkGAQgASgEEioKBm1ldGhvZBgFIAEoDjIaLnhtc2cuZmVkZXJhdGlvbi52MS5NZXRob2QSFwoPZXhwaXJlc191bml4X21zGAYgASgDEhkKEXNvdXJjZV9nZW5lcmF0aW9uGAcgASgEEh4KFmRlc3RpbmF0aW9uX2dlbmVyYXRpb24YCCABKAQiTAoJUHJvdGVjdGVkEhgKEGVuY2Fwc3VsYXRlZF9rZXkYASABKAwSEgoKY2lwaGVydGV4dBgCIAEoDBIRCglzaWduYXR1cmUYAyABKAwiZgoITWFpbENhbGwSKgoFcm91dGUYASABKAsyGy54bXNnLmZlZGVyYXRpb24udjEuUm91dGluZxIuCgdyZXF1ZXN0GAIgASgLMh0ueG1zZy5mZWRlcmF0aW9uLnYxLlByb3RlY3RlZCJoCgpNYWlsUmVzdWx0EioKBXJvdXRlGAEgASgLMhsueG1zZy5mZWRlcmF0aW9uLnYxLlJvdXRpbmcSLgoHcmVjZWlwdBgCIAEoCzIdLnhtc2cuZmVkZXJhdGlvbi52MS5Qcm90ZWN0ZWQidAoOS2V5UHVibGljYXRpb24SDgoGb3JpZ2luGAEgASgJEhMKC2Rlc3RpbmF0aW9uGAIgASgJEhcKD3Jldm9rZWRfdGhyb3VnaBgDIAEoBBINCgVub25jZRgEIAEoDBIVCg1zaWduZWRfcmVjb3JkGAUgASgMIr4BCgxDb250cm9sUm91dGUSDgoGb3JpZ2luGAEgASgJEhMKC2Rlc3RpbmF0aW9uGAIgASgJEhMKC2luY2FybmF0aW9uGAMgASgMEg8KB2NhbGxfaWQYBCABKAQSDwoHdmVyc2lvbhgFIAEoDRIXCg9leHBpcmVzX3VuaXhfbXMYBiABKAMSGQoRc291cmNlX2dlbmVyYXRpb24YByABKAQSHgoWZGVzdGluYXRpb25fZ2VuZXJhdGlvbhgIIAEoBCJuCgtDb250cm9sQ2FsbBIvCgVyb3V0ZRgBIAEoCzIgLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUm91dGUSLgoHcmVxdWVzdBgCIAEoCzIdLnhtc2cuZmVkZXJhdGlvbi52MS5Qcm90ZWN0ZWQicQoNQ29udHJvbFJlc3VsdBIvCgVyb3V0ZRgBIAEoCzIgLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUm91dGUSLwoIcmVzcG9uc2UYAiABKAsyHS54bXNnLmZlZGVyYXRpb24udjEuUHJvdGVjdGVkIqsBCg1Db250cm9sT3JpZ2luEg4KBmlzc3VlchgBIAEoCRIPCgdzdWJqZWN0GAIgASgJEhEKCXByZXNlbnRlchgDIAEoCRIbCg5kZWxlZ2F0aW9uX3JlZhgEIAEoCUgAiAEBEhwKFHJlcXVlc3RlZF9hdF91bml4X21zGAUgASgDEhgKEGRlYWRsaW5lX3VuaXhfbXMYBiABKANCEQoPX2RlbGVnYXRpb25fcmVmItsBCgxDb250cm9sSW5wdXQSMAoFYWN0b3IYASABKAsyIS54bXNnLmZlZGVyYXRpb24udjEuQ29udHJvbE9yaWdpbhIsCgdwcmVwYXJlGAIgASgLMhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kSAASLAoGY29tbWl0GAMgASgLMhoueG1zZy5zZXNzaW9ucy52MS5BcHByb3ZhbEgAEjAKBmxvb2t1cBgEIAEoCzIeLnhtc2cuc2Vzc2lvbnMudjEuT3BlcmF0aW9uS2V5SABCCwoJb3BlcmF0aW9uIp4BCg1Db250cm9sT3V0cHV0Ei8KBXBoYXNlGAEgASgOMiAueG1zZy5mZWRlcmF0aW9uLnYxLkNvbnRyb2xQaGFzZRIrCgNrZXkYAiABKAsyHi54bXNnLnNlc3Npb25zLnYxLk9wZXJhdGlvbktleRIvCgZyZXN1bHQYAyABKAsyHy54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZXN1bHQqSQoGTWV0aG9kEhYKEk1FVEhPRF9VTlNQRUNJRklFRBAAEhEKDU1FVEhPRF9TVUJNSVQQARIUChBNRVRIT0RfUkVDT05DSUxFEAIqfAoMQ29udHJvbFBoYXNlEh0KGUNPTlRST0xfUEhBU0VfVU5TUEVDSUZJRUQQABIZChVDT05UUk9MX1BIQVNFX1BSRVBBUkUQARIYChRDT05UUk9MX1BIQVNFX0NPTU1JVBACEhgKFENPTlRST0xfUEhBU0VfTE9PS1VQEAMyogMKBExpbmsSSgoGQXR0YWNoEhwueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxDYWxsGh4ueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxSZXN1bHQoATABEkcKB0ZvcndhcmQSHC54bXNnLmZlZGVyYXRpb24udjEuTWFpbENhbGwaHi54bXNnLmZlZGVyYXRpb24udjEuTWFpbFJlc3VsdBJWCgxFeGNoYW5nZUtleXMSIi54bXNnLmZlZGVyYXRpb24udjEuS2V5UHVibGljYXRpb24aIi54bXNnLmZlZGVyYXRpb24udjEuS2V5UHVibGljYXRpb24SVwoNQXR0YWNoQ29udHJvbBIfLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sQ2FsbBohLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUmVzdWx0KAEwARJUCg5Gb3J3YXJkQ29udHJvbBIfLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sQ2FsbBohLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUmVzdWx0YgZwcm90bzM", [file_xmsg_sessions_v1_control]);
 
 /**
  * @generated from message xmsg.federation.v1.Routing
@@ -181,6 +183,217 @@ export const KeyPublicationSchema: GenMessage<KeyPublication> = /*@__PURE__*/
   messageDesc(file_xmsg_federation_v1_link, 4);
 
 /**
+ * The carrier is a hop-local transport witness, never a field of this route.
+ *
+ * @generated from message xmsg.federation.v1.ControlRoute
+ */
+export type ControlRoute = Message<"xmsg.federation.v1.ControlRoute"> & {
+  /**
+   * @generated from field: string origin = 1;
+   */
+  origin: string;
+
+  /**
+   * @generated from field: string destination = 2;
+   */
+  destination: string;
+
+  /**
+   * @generated from field: bytes incarnation = 3;
+   */
+  incarnation: Uint8Array;
+
+  /**
+   * @generated from field: uint64 call_id = 4;
+   */
+  callId: bigint;
+
+  /**
+   * @generated from field: uint32 version = 5;
+   */
+  version: number;
+
+  /**
+   * @generated from field: int64 expires_unix_ms = 6;
+   */
+  expiresUnixMs: bigint;
+
+  /**
+   * @generated from field: uint64 source_generation = 7;
+   */
+  sourceGeneration: bigint;
+
+  /**
+   * @generated from field: uint64 destination_generation = 8;
+   */
+  destinationGeneration: bigint;
+};
+
+/**
+ * Describes the message xmsg.federation.v1.ControlRoute.
+ * Use `create(ControlRouteSchema)` to create a new message.
+ */
+export const ControlRouteSchema: GenMessage<ControlRoute> = /*@__PURE__*/
+  messageDesc(file_xmsg_federation_v1_link, 5);
+
+/**
+ * @generated from message xmsg.federation.v1.ControlCall
+ */
+export type ControlCall = Message<"xmsg.federation.v1.ControlCall"> & {
+  /**
+   * @generated from field: xmsg.federation.v1.ControlRoute route = 1;
+   */
+  route?: ControlRoute | undefined;
+
+  /**
+   * @generated from field: xmsg.federation.v1.Protected request = 2;
+   */
+  request?: Protected | undefined;
+};
+
+/**
+ * Describes the message xmsg.federation.v1.ControlCall.
+ * Use `create(ControlCallSchema)` to create a new message.
+ */
+export const ControlCallSchema: GenMessage<ControlCall> = /*@__PURE__*/
+  messageDesc(file_xmsg_federation_v1_link, 6);
+
+/**
+ * @generated from message xmsg.federation.v1.ControlResult
+ */
+export type ControlResult = Message<"xmsg.federation.v1.ControlResult"> & {
+  /**
+   * @generated from field: xmsg.federation.v1.ControlRoute route = 1;
+   */
+  route?: ControlRoute | undefined;
+
+  /**
+   * @generated from field: xmsg.federation.v1.Protected response = 2;
+   */
+  response?: Protected | undefined;
+};
+
+/**
+ * Describes the message xmsg.federation.v1.ControlResult.
+ * Use `create(ControlResultSchema)` to create a new message.
+ */
+export const ControlResultSchema: GenMessage<ControlResult> = /*@__PURE__*/
+  messageDesc(file_xmsg_federation_v1_link, 7);
+
+/**
+ * Plaintext only inside the endpoints. The origin signs the entire exchange.
+ *
+ * @generated from message xmsg.federation.v1.ControlOrigin
+ */
+export type ControlOrigin = Message<"xmsg.federation.v1.ControlOrigin"> & {
+  /**
+   * @generated from field: string issuer = 1;
+   */
+  issuer: string;
+
+  /**
+   * @generated from field: string subject = 2;
+   */
+  subject: string;
+
+  /**
+   * @generated from field: string presenter = 3;
+   */
+  presenter: string;
+
+  /**
+   * @generated from field: optional string delegation_ref = 4;
+   */
+  delegationRef?: string | undefined;
+
+  /**
+   * @generated from field: int64 requested_at_unix_ms = 5;
+   */
+  requestedAtUnixMs: bigint;
+
+  /**
+   * @generated from field: int64 deadline_unix_ms = 6;
+   */
+  deadlineUnixMs: bigint;
+};
+
+/**
+ * Describes the message xmsg.federation.v1.ControlOrigin.
+ * Use `create(ControlOriginSchema)` to create a new message.
+ */
+export const ControlOriginSchema: GenMessage<ControlOrigin> = /*@__PURE__*/
+  messageDesc(file_xmsg_federation_v1_link, 8);
+
+/**
+ * @generated from message xmsg.federation.v1.ControlInput
+ */
+export type ControlInput = Message<"xmsg.federation.v1.ControlInput"> & {
+  /**
+   * @generated from field: xmsg.federation.v1.ControlOrigin actor = 1;
+   */
+  actor?: ControlOrigin | undefined;
+
+  /**
+   * @generated from oneof xmsg.federation.v1.ControlInput.operation
+   */
+  operation: {
+    /**
+     * @generated from field: xmsg.sessions.v1.Command prepare = 2;
+     */
+    value: Command;
+    case: "prepare";
+  } | {
+    /**
+     * @generated from field: xmsg.sessions.v1.Approval commit = 3;
+     */
+    value: Approval;
+    case: "commit";
+  } | {
+    /**
+     * @generated from field: xmsg.sessions.v1.OperationKey lookup = 4;
+     */
+    value: OperationKey;
+    case: "lookup";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message xmsg.federation.v1.ControlInput.
+ * Use `create(ControlInputSchema)` to create a new message.
+ */
+export const ControlInputSchema: GenMessage<ControlInput> = /*@__PURE__*/
+  messageDesc(file_xmsg_federation_v1_link, 9);
+
+/**
+ * The destination signs the request signature as well as the response envelope.
+ *
+ * @generated from message xmsg.federation.v1.ControlOutput
+ */
+export type ControlOutput = Message<"xmsg.federation.v1.ControlOutput"> & {
+  /**
+   * @generated from field: xmsg.federation.v1.ControlPhase phase = 1;
+   */
+  phase: ControlPhase;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.OperationKey key = 2;
+   */
+  key?: OperationKey | undefined;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.CommandResult result = 3;
+   */
+  result?: CommandResult | undefined;
+};
+
+/**
+ * Describes the message xmsg.federation.v1.ControlOutput.
+ * Use `create(ControlOutputSchema)` to create a new message.
+ */
+export const ControlOutputSchema: GenMessage<ControlOutput> = /*@__PURE__*/
+  messageDesc(file_xmsg_federation_v1_link, 10);
+
+/**
  * @generated from enum xmsg.federation.v1.Method
  */
 export enum Method {
@@ -207,7 +420,38 @@ export const MethodSchema: GenEnum<Method> = /*@__PURE__*/
   enumDesc(file_xmsg_federation_v1_link, 0);
 
 /**
- * One scoped exchange per Attach. Only sealed direct mail can cross this link.
+ * @generated from enum xmsg.federation.v1.ControlPhase
+ */
+export enum ControlPhase {
+  /**
+   * @generated from enum value: CONTROL_PHASE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: CONTROL_PHASE_PREPARE = 1;
+   */
+  PREPARE = 1,
+
+  /**
+   * @generated from enum value: CONTROL_PHASE_COMMIT = 2;
+   */
+  COMMIT = 2,
+
+  /**
+   * @generated from enum value: CONTROL_PHASE_LOOKUP = 3;
+   */
+  LOOKUP = 3,
+}
+
+/**
+ * Describes the enum xmsg.federation.v1.ControlPhase.
+ */
+export const ControlPhaseSchema: GenEnum<ControlPhase> = /*@__PURE__*/
+  enumDesc(file_xmsg_federation_v1_link, 1);
+
+/**
+ * One scoped exchange per attachment.
  *
  * @generated from service xmsg.federation.v1.Link
  */
@@ -235,6 +479,24 @@ export const Link: GenService<{
     methodKind: "unary";
     input: typeof KeyPublicationSchema;
     output: typeof KeyPublicationSchema;
+  },
+  /**
+   * Reserved for protected Controls. Both return UNIMPLEMENTED until enabled.
+   *
+   * @generated from rpc xmsg.federation.v1.Link.AttachControl
+   */
+  attachControl: {
+    methodKind: "bidi_streaming";
+    input: typeof ControlCallSchema;
+    output: typeof ControlResultSchema;
+  },
+  /**
+   * @generated from rpc xmsg.federation.v1.Link.ForwardControl
+   */
+  forwardControl: {
+    methodKind: "unary";
+    input: typeof ControlCallSchema;
+    output: typeof ControlResultSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_xmsg_federation_v1_link, 0);

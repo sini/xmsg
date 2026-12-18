@@ -395,3 +395,182 @@ async fn stale_or_changed_publication_cannot_replace_an_installed_generation() {
     );
     assert_eq!(counts(&f.dest), (0, 0));
 }
+
+#[tokio::test]
+async fn protected_controls_bind_endpoints_and_attempts_independently_of_carrier() {
+    use link::controls::{Attempt, Opened};
+    use link::wire::{control_input::Operation, ControlInput, ControlOrigin};
+    use prost::Message;
+    use xmsg::fed::{AdmissionMode, AuthenticatedPeer, LeafAuthority};
+    use xmsg::session_reads::wire::{
+        command::Action, command_result::Result as Outcome, Approval, Command, CommandReceipt,
+        CommandResult, Effect, ExecutionRef, OperationKey, SessionRef,
+    };
+
+    fn carrier(name: &str, id: &Credentials) -> AuthenticatedPeer {
+        let leaf_authority = LeafAuthority::from_certificate(
+            &CertificateDer::from(id.0.as_slice()),
+            AdmissionMode::Pin,
+        )
+        .unwrap();
+        AuthenticatedPeer {
+            name: name.into(),
+            pin: leaf_authority.pin.clone(),
+            leaf_authority,
+            uri: None,
+            certificate_has_uri: false,
+            user: String::new(),
+            remote_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+        }
+    }
+    let f = fleet().await;
+    let src = f.source.state.fed_state.as_ref().unwrap();
+    let dst = f.dest.state.fed_state.as_ref().unwrap();
+    let second = generate_self_signed_ed25519("other-hub").unwrap();
+    for state in [src, dst] {
+        let mut peers = (*state.current_peers()).clone();
+        peers
+            .insert(entry("other-hub", &second, f.dest_addr, &["relayed"]))
+            .unwrap();
+        state.fixture_replace_initial_peers(Arc::new(peers));
+    }
+    let a = carrier("hub", &f.hub_id);
+    let b = carrier("other-hub", &second);
+    let key = OperationKey {
+        operation_id: "stable-operation".into(),
+    };
+    let command = Command {
+        key: Some(key.clone()),
+        action: Some(Action::Stop(ExecutionRef {
+            session: Some(SessionRef {
+                node: xmsg::node::node_name_from_cert(&f.dest.cert_der).unwrap(),
+                session_id: "hidden-session".into(),
+            }),
+            generation: 7,
+            turn_id: None,
+        })),
+    };
+    let now = storage::now_epoch_secs() * 1000;
+    let actor = ControlOrigin {
+        issuer: "https://issuer.example".into(),
+        subject: "hidden-subject".into(),
+        presenter: "collector".into(),
+        delegation_ref: Some("hidden-delegation".into()),
+        requested_at_unix_ms: now,
+        deadline_unix_ms: now + 60_000,
+    };
+    let approval = Approval {
+        command: Some(command.clone()),
+        intent: vec![5; 32],
+        expires_unix_ms: (now + 30_000) as u64,
+    };
+    let receipt = CommandResult {
+        result: Some(Outcome::Receipt(CommandReceipt {
+            command: Some(command.clone()),
+            effect: Effect::Admitted.into(),
+        })),
+    };
+    let input = |operation| ControlInput {
+        actor: Some(actor.clone()),
+        operation: Some(operation),
+    };
+    let original = input(Operation::Commit(approval.clone()));
+    let first = Attempt::new(src, &f.keys, &a.name, original.clone()).unwrap();
+    let call = first.call();
+    let origin = xmsg::node::node_name_from_cert(&f.leaf_id.0).unwrap();
+    assert_eq!(call.route.as_ref().unwrap().origin, origin);
+    let opened = Opened::receive(dst, &f.receiver, &a.name, &a, call).unwrap();
+    assert_eq!(opened.input(), &original);
+    assert_eq!(opened.origin(), origin);
+    let result = opened.respond(dst, &f.receiver, receipt.clone()).unwrap();
+    assert_eq!(first.verify(src, &f.keys, &a, &result).unwrap(), receipt);
+    for frame in [call.encode_to_vec(), result.encode_to_vec()] {
+        for marker in [
+            "hidden-session",
+            "hidden-subject",
+            "hidden-delegation",
+            "stable-operation",
+        ] {
+            assert!(!frame
+                .windows(marker.len())
+                .any(|bytes| bytes == marker.as_bytes()));
+        }
+    }
+    assert!(Opened::receive(dst, &f.receiver, &a.name, &b, call).is_err());
+    assert!(first.verify(src, &f.keys, &b, &result).is_err());
+    let mut renamed = b.clone();
+    renamed.name = a.name.clone();
+    assert!(Opened::receive(dst, &f.receiver, &a.name, &renamed, call).is_err());
+    for index in 0..10 {
+        let mut bad = call.clone();
+        let route = bad.route.as_mut().unwrap();
+        match index {
+            0 => route.origin = b.name.clone(),
+            1 => route.destination = a.name.clone(),
+            2 => route.incarnation[0] ^= 1,
+            3 => route.call_id += 1,
+            4 => route.expires_unix_ms -= 1,
+            5 => route.source_generation += 1,
+            6 => route.destination_generation += 1,
+            7 => route.version += 1,
+            8 => bad.request.as_mut().unwrap().ciphertext[0] ^= 1,
+            _ => bad.request.as_mut().unwrap().signature[0] ^= 1,
+        }
+        assert!(
+            Opened::receive(dst, &f.receiver, &a.name, &a, &bad).is_err(),
+            "field {index}"
+        );
+    }
+    let mut bad = result.clone();
+    bad.response.as_mut().unwrap().signature[0] ^= 1;
+    assert!(first.verify(src, &f.keys, &a, &bad).is_err());
+    let second = Attempt::new(src, &f.keys, &b.name, original.clone()).unwrap();
+    assert_ne!(second.call().route, call.route);
+    let other = Opened::receive(dst, &f.receiver, &b.name, &b, second.call()).unwrap();
+    assert_eq!(other.input(), &original);
+    let fresh = other.respond(dst, &f.receiver, receipt.clone()).unwrap();
+    assert_ne!(fresh.response, result.response);
+    assert_eq!(
+        second
+            .verify(src, &f.keys, &b, &fresh)
+            .unwrap()
+            .encode_to_vec(),
+        receipt.encode_to_vec()
+    );
+    let mut swapped = result.clone();
+    swapped.route = second.call().route.clone();
+    assert!(second.verify(src, &f.keys, &b, &swapped).is_err());
+    for (operation, expected) in [
+        (
+            Operation::Prepare(command),
+            CommandResult {
+                result: Some(Outcome::Prepared(approval)),
+            },
+        ),
+        (Operation::Lookup(key), receipt.clone()),
+    ] {
+        let attempt = Attempt::new(src, &f.keys, &b.name, input(operation)).unwrap();
+        let opened = Opened::receive(dst, &f.receiver, &b.name, &b, attempt.call()).unwrap();
+        let answer = opened.respond(dst, &f.receiver, expected.clone()).unwrap();
+        assert_eq!(attempt.verify(src, &f.keys, &b, &answer).unwrap(), expected);
+    }
+    let mut client = LinkClient::new(channel(f.dest_addr, &f.hub_id, &f.dest.pin).await.unwrap());
+    assert_eq!(
+        client
+            .forward_control(call.clone())
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unimplemented
+    );
+    assert_eq!(
+        client
+            .attach_control(tokio_stream::iter([call.clone()]))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Unimplemented
+    );
+    assert_eq!(counts(&f.dest), (0, 0));
+    assert_eq!(counts(&f.hub), (0, 0));
+}

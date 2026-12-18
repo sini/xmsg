@@ -2,11 +2,16 @@ syntax = "proto3";
 
 package xmsg.federation.v1;
 
-// One scoped exchange per Attach. Only sealed direct mail can cross this link.
+import "xmsg/sessions/v1/control.proto";
+
+// One scoped exchange per attachment.
 service Link {
   rpc Attach(stream MailCall) returns (stream MailResult);
   rpc Forward(MailCall) returns (MailResult);
   rpc ExchangeKeys(KeyPublication) returns (KeyPublication);
+  // Reserved for protected Controls. Both return UNIMPLEMENTED until enabled.
+  rpc AttachControl(stream ControlCall) returns (stream ControlResult);
+  rpc ForwardControl(ControlCall) returns (ControlResult);
 }
 
 enum Method {
@@ -53,4 +58,59 @@ message KeyPublication {
   uint64 revoked_through = 3;
   bytes nonce = 4;
   bytes signed_record = 5;
+}
+
+// The carrier is a hop-local transport witness, never a field of this route.
+message ControlRoute {
+  string origin = 1;
+  string destination = 2;
+  bytes incarnation = 3;
+  uint64 call_id = 4;
+  uint32 version = 5;
+  int64 expires_unix_ms = 6;
+  uint64 source_generation = 7;
+  uint64 destination_generation = 8;
+}
+
+message ControlCall {
+  ControlRoute route = 1;
+  Protected request = 2;
+}
+
+message ControlResult {
+  ControlRoute route = 1;
+  Protected response = 2;
+}
+
+// Plaintext only inside the endpoints. The origin signs the entire exchange.
+message ControlOrigin {
+  string issuer = 1;
+  string subject = 2;
+  string presenter = 3;
+  optional string delegation_ref = 4;
+  int64 requested_at_unix_ms = 5;
+  int64 deadline_unix_ms = 6;
+}
+
+message ControlInput {
+  ControlOrigin actor = 1;
+  oneof operation {
+    xmsg.sessions.v1.Command prepare = 2;
+    xmsg.sessions.v1.Approval commit = 3;
+    xmsg.sessions.v1.OperationKey lookup = 4;
+  }
+}
+
+enum ControlPhase {
+  CONTROL_PHASE_UNSPECIFIED = 0;
+  CONTROL_PHASE_PREPARE = 1;
+  CONTROL_PHASE_COMMIT = 2;
+  CONTROL_PHASE_LOOKUP = 3;
+}
+
+// The destination signs the request signature as well as the response envelope.
+message ControlOutput {
+  ControlPhase phase = 1;
+  xmsg.sessions.v1.OperationKey key = 2;
+  xmsg.sessions.v1.CommandResult result = 3;
 }

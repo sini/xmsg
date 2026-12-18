@@ -120,6 +120,14 @@ fn receipt(service: &ControlService, admission: i64) -> Value {
 // FS-5 (executor leg): `remote` is accepted only alone, well formed, on an owner-trust connection.
 #[test]
 fn remote_with_caller_context_or_without_owner_trust_is_refused() {
+    let golden = br#"{"principal":"remote:collector.fixture/https://issuer.fixture#subject-1","peer":"collector.fixture","requested_at":1700000000000}"#;
+    let caller: crate::control::RemoteCaller = serde_json::from_value(remote()).unwrap();
+    assert!(caller.valid());
+    assert_eq!(serde_json::to_vec(&caller).unwrap(), golden);
+    assert_eq!(
+        serde_json::from_slice::<xmsg::client::remote_caller::RemoteCaller>(golden).unwrap(),
+        caller
+    );
     let f = base();
     let on = service(&configuration(&f, true, vec![]));
     let both = call(
