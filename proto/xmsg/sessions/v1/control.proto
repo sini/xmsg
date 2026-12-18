@@ -21,7 +21,20 @@ message Command {
   oneof action {
     ExecutionRef stop = 2;
     ExecutionRef interrupt = 3;
+    DecidePermission decide_permission = 4;
   }
+}
+
+message DecidePermission {
+  ExecutionRef execution = 1;
+  string approval_ref = 2;
+  PermissionDecision decision = 3;
+}
+
+enum PermissionDecision {
+  PERMISSION_DECISION_UNSPECIFIED = 0;
+  PERMISSION_DECISION_ALLOW_ONCE = 1;
+  PERMISSION_DECISION_DENY = 2;
 }
 
 // Echo exactly the reviewed command and the authority-issued opaque intent.
@@ -55,10 +68,54 @@ enum CommandFailure {
   COMMAND_FAILURE_INVALID = 7;
 }
 
+enum ReviewAction {
+  REVIEW_ACTION_UNSPECIFIED = 0;
+  REVIEW_ACTION_EXECUTE = 1;
+  REVIEW_ACTION_READ = 2;
+  REVIEW_ACTION_EDIT = 3;
+  REVIEW_ACTION_DELETE = 4;
+  REVIEW_ACTION_MOVE = 5;
+  REVIEW_ACTION_FETCH = 6;
+}
+
+enum ReviewItemKind {
+  REVIEW_ITEM_KIND_UNSPECIFIED = 0;
+  REVIEW_ITEM_KIND_COMMAND = 1;
+  REVIEW_ITEM_KIND_LOCATION = 2;
+  REVIEW_ITEM_KIND_DESTINATION = 3;
+}
+
+enum ReviewWithholding {
+  REVIEW_WITHHOLDING_UNSPECIFIED = 0;
+  REVIEW_WITHHOLDING_REDACTED = 1;
+  REVIEW_WITHHOLDING_UNAVAILABLE = 2;
+}
+
+message ReviewItem {
+  ReviewItemKind kind = 1;
+  ReviewWithholding withholding = 2;
+}
+
+message ReviewCounts {
+  uint32 total_items = 1;
+  uint32 omitted_items = 2;
+}
+
+message ReviewDetail {
+  ReviewAction action = 1;
+  // At most 16 items, with a 4 KiB bound on the encoded detail.
+  repeated ReviewItem items = 2;
+  // Absent when the source cannot count items or policy withholds their shape.
+  ReviewCounts counts = 3;
+}
+
 message CommandResult {
   oneof result {
     Approval prepared = 1;
     CommandReceipt receipt = 2;
     CommandFailure failure = 3;
   }
+  // Furnished only by Prepare with a prepared result and current review authority.
+  // Lookup responses omit it.
+  ReviewDetail review_detail = 4;
 }
