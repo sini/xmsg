@@ -27,8 +27,11 @@ A generated client can use the proposed [Requests contract](https://github.com/s
 to page pending requests newest first, then follow changes from a checkpoint.
 A request may remain visible after decision authority is withdrawn.
 
-For example, a delegated classifier that receives a supported file-read request
-can prepare and commit one allowed answer for that exact request revision.
+For example, a delegated classifier can allow one file read inside the
+registered workspace and deny a different file read outside it. The source
+attests that relation for the exact request revision without sending a path.
+When the source withholds the relation or cannot establish it, this classifier
+sends no command.
 After a lost response it looks up the original operation. Decision history
 identifies the classifier and delegation. Deferring leaves the local prompt
 alone. Observing a request never grants permission to answer it.
