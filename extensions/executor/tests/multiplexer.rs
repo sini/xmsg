@@ -3296,7 +3296,7 @@ fn demo_config(config: &mut RuntimeConfig, headless: bool) {
 
 #[test]
 fn demo_tmux_prints_and_closes_without_inheriting_a_token() {
-    let Some(f) = start_with(&[], |_, _, cfg| {
+    let Some(f) = start_with_budget(&[], Some(Duration::from_secs(3)), |_, _, cfg| {
         demo_config(cfg, false);
         cfg.bus = Some(xmsg_executor::content::BusConfig {
             node: "fixture.node".into(),
