@@ -1224,13 +1224,12 @@ async fn inbound_only_placeholders_are_informational_in_list_and_doctor() {
             && check["status"] == "info"
             && check["message"] == "inbound-only (not dialed)"));
 
-    let bound = tokio::net::TcpSocket::new_v4().unwrap();
-    bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let failed = configured(
-        "down.example",
-        &bound.local_addr().unwrap().to_string(),
-        &["observe", "list"],
-    );
+    // Bind, capture the port, and close the listener so both Linux and Darwin refuse connects immediately
+    // (a bound-but-not-listening TCP socket stalls until timeout on Darwin).
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    let failed = configured("down.example", &closed_addr, &["observe", "list"]);
     let offline = Fixture::new(Identity::new(NODE, 1, 2), vec![failed]).await;
     let listing = list(&offline, &["--tag", "sample"]);
     assert!(
@@ -1241,4 +1240,24 @@ async fn inbound_only_placeholders_are_informational_in_list_and_doctor() {
         peer(&offline.diagnostics().await, "down.example")["reachability"],
         "unreachable"
     );
+
+    // Deliberate timeout control: a listener that accepts TCP connections but never replies must report
+    // `timeout` (distinct from `unreachable`) while preserving `coverage incomplete`.
+    let slow = Peer::blackhole("slow.example").await;
+    let timed_out = Fixture::new(Identity::new(NODE, 1, 2), vec![slow.config.clone()]).await;
+    let slow_listing = list(&timed_out, &["--tag", "sample"]);
+    assert!(
+        slow_listing.contains("slow.example\ttimeout")
+            && slow_listing.contains("coverage incomplete"),
+        "{slow_listing}"
+    );
+    assert!(
+        slow.accepted.load(Ordering::SeqCst) > 0,
+        "timeout control listener never accepted a connection"
+    );
+    let slow_diag = timed_out.diagnostics().await;
+    let slow_row = peer(&slow_diag, "slow.example");
+    assert_eq!(slow_row["reachability"], "unreachable", "{slow_row}");
+    assert_eq!(slow_row["reason"], "peer_timeout", "{slow_row}");
+    slow.task.abort();
 }
