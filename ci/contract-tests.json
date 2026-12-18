@@ -49,6 +49,12 @@
   "mc-contracts": {
     "src/lib.rs": [
       "mission_control::command::tests::typed_held_decline_is_exact_carrier_independent_and_history_is_scoped",
+      "session_reads::requests::tests::claude_hook_host::answer_prints_the_native_reply_once_and_stays_unknown",
+      "session_reads::requests::tests::claude_hook_host::other_versions_and_malformed_input_fall_back_without_publishing",
+      "session_reads::requests::tests::claude_hook_host::outside_the_working_directory_is_attested_outside",
+      "session_reads::requests::tests::claude_hook_host::sigterm_signal_is_delivered",
+      "session_reads::requests::tests::claude_hook_host::sigterm_withdraws_and_prints_nothing",
+      "session_reads::requests::tests::claude_hook_host::timeout_withdraws_and_falls_back_to_the_terminal_prompt",
       "session_reads::requests::tests::public_request_peer"
     ],
     "tests/gate_dtxj_command_production.rs": [
