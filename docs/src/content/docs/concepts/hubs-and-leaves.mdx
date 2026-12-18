@@ -80,6 +80,9 @@ Matrix bridge sidecar. For them, `xmsg serve --leaf` runs as an outbound-only si
   `targets` filter and stores the message in its durable SQLite
   [`peer_mailbox`](/glossary/#peer-mailbox). The send returns `outcome: "queued"`. See
   [mailbox retention](/concepts/federation/#mailbox-retention).
+- **Poll targets:** In the next release, a peer with only `allow: ["observe"]` is a collector.
+  The leaf keeps its identity for [reverse observation](/operations/fleet-observer/)
+  and skips it for mailbox polls and message routing.
 - **Long-poll and strict `ack` ordering:** The leaf's background loop long-polls
   `GET /fed/v2/inbox?wait=<s>` on the hub. It puts each message into the local service inbox. The
   local service daemon then acknowledges the delivery over `register.sock`. **Only after that**,

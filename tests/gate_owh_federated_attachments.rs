@@ -1583,3 +1583,91 @@ async fn leaf_acks_configured_oversize_ref_and_delivers_next_plain_message() {
         "permanent bad metadata must not enter retryable storage failure path"
     );
 }
+
+#[tokio::test]
+async fn leaf_skips_observe_only_peers_before_poll_and_explicit_send() {
+    let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = trap.local_addr().unwrap().port();
+    let mut observer = Identity::new("observer").entry(port, &["observe"]);
+    observer["dial"] = "outbound".into();
+    observer["default_route"] = true.into();
+    let mut offline = Identity::new("offline").entry(1, &["observe"]);
+    offline["address"] = "collector.invalid:7788".into();
+    let hub_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub = Identity::new("hub").entry(hub_listener.local_addr().unwrap().port(), &["list"]);
+    let mut leaf = Node::new(
+        Identity::new("leaf"),
+        ALICE,
+        "Leaf",
+        json!({"peers":{"observer":observer, "offline":offline, "hub":hub}}),
+        &["--leaf", "--leaf-principal", "demo"],
+    )
+    .await;
+    let full = Node::new(
+        Identity::new("node"),
+        BOB,
+        "Node",
+        json!({"peers":{"observer":observer}}),
+        &[],
+    )
+    .await;
+    // Reject connections on a held listener to witness ordinary hub polls.
+    async fn reject_polls(listener: &tokio::net::TcpListener) {
+        tokio::time::timeout(WAIT, async {
+            for _ in 0..4 {
+                drop(listener.accept().await.unwrap());
+            }
+        })
+        .await
+        .expect("list-only hub must be polled");
+    }
+    reject_polls(&hub_listener).await;
+    assert!(
+        leaf.output
+            .wait_for_line_count("Leaf inbox poll error for peer hub:", 1, WAIT),
+        "{}",
+        leaf.output.snapshot()
+    );
+    for target in ["demo@observer", "demo@unlisted"] {
+        let reply = leaf
+            .agent(json!({"action":"send","to":target,"text":"probe"}))
+            .await;
+        assert_eq!(reply["status"], "error", "{reply}");
+    }
+    assert_eq!(
+        leaf.output
+            .line_count_containing("Leaf inbox poll error for peer observer:"),
+        0
+    );
+    assert_eq!(
+        full.output
+            .line_count_containing("starting outbound link pull loop"),
+        0
+    );
+    let mut changed = leaf.config.clone();
+    changed["peers"]["hub"]["allow"] = json!(["observe"]);
+    changed["peers"]["hub"]["address"] = json!(format!("127.0.0.1:{port}"));
+    changed["peers"]["observer"]["allow"] = json!(["list"]);
+    changed["peers"]["observer"]["address"] = json!(hub["address"]);
+    leaf.reload(changed);
+    reject_polls(&hub_listener).await;
+    assert!(
+        leaf.output
+            .wait_for_line_count("Leaf inbox poll error for peer observer:", 1, WAIT),
+        "{}",
+        leaf.output.snapshot()
+    );
+    assert_eq!(
+        leaf.output
+            .line_count_containing("Leaf inbox poll error for peer offline:"),
+        0,
+        "{}",
+        leaf.output.snapshot()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), trap.accept())
+            .await
+            .is_err(),
+        "observer received a connection at startup, send or reload"
+    );
+}

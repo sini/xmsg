@@ -41,7 +41,16 @@ doctor` reports an entry whose `allow` is `["observe"]` as `observe-only, not
 dialled` (`INFO`) without dialling it, and `xmsg list` (as well as
 `/v1/recipients`) skips observe-only entries so no false unreachable node row
 appears. Bare-name send resolution and queue handoff claim lookup also skip
-these entries. This grant does not authorize send, reply or recipient discovery. Omit `targets` only when
+these entries.
+
+Planned for the next release, leaf inbox and control polls skip peers whose
+only permission is `observe`, including after a peer reload. Setting
+`dial: outbound` or `default_route: true` cannot turn an observe-only collector
+into a messaging hub. Keep the entry for reverse observation. The leaf still
+checks the collector identity and observation grant on requests via its hub.
+List-only chart hubs and send/reply hubs continue to work.
+
+This grant does not authorize send, reply or recipient discovery. Omit `targets` only when
 node-wide export is intended; an empty array permits no event or descriptor data.
 To permit labels, set `observe_labels: true` and request `labels=true`.
 

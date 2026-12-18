@@ -1112,6 +1112,13 @@ pub async fn run_leaf_inbox_task(
 
     loop {
         crate::fed::test_hold("leaf-pull").await;
+        if !fed_state
+            .current_peers()
+            .get(&peer_name)
+            .is_some_and(|p| p.polls_inbox(true))
+        {
+            return;
+        }
         match crate::fed::get_federated_messages(
             &fed_state,
             &peer_name,

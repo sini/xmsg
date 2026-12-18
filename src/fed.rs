@@ -124,6 +124,10 @@ impl PeerConfig {
         self.dial.as_deref() == Some("outbound")
     }
 
+    pub(crate) fn polls_inbox(&self, leaf: bool) -> bool {
+        !self.is_observe_only() && (leaf || self.is_outbound())
+    }
+
     pub fn is_observe_only(&self) -> bool {
         self.allow.len() == 1 && self.allow[0] == "observe"
     }
@@ -814,14 +818,18 @@ impl PeersMap {
     }
 
     pub fn default_route_link(&self) -> Option<&PeerConfig> {
-        self.default_route_peer.as_deref().and_then(|p| self.get(p))
+        self.default_route_peer
+            .as_deref()
+            .and_then(|p| self.get(p))
+            .filter(|p| !p.is_observe_only())
     }
 
     /// The hub entry a send to the member node `node` is routed through.
     pub fn route_for(&self, node: &str) -> Option<&str> {
         let route = self.route.as_ref()?;
-        (route.members.iter().any(|m| m == node) && self.get(&route.via).is_some())
-            .then_some(route.via.as_str())
+        (route.members.iter().any(|m| m == node)
+            && self.get(&route.via).is_some_and(|p| !p.is_observe_only()))
+        .then_some(route.via.as_str())
     }
 
     /// The route's member nodes this node lists through its hub: every member but itself and
@@ -829,11 +837,10 @@ impl PeersMap {
     /// allows `list`: one route policy covers every member, so without it no member would
     /// answer, and discovery stays as it was.
     pub fn routed_members(&self) -> Vec<String> {
-        let Some(route) = self
-            .route
-            .as_ref()
-            .filter(|r| self.get(&r.via).is_some() && r.allow.iter().any(|op| op == "list"))
-        else {
+        let Some(route) = self.route.as_ref().filter(|r| {
+            self.get(&r.via).is_some_and(|p| !p.is_observe_only())
+                && r.allow.iter().any(|op| op == "list")
+        }) else {
             return Vec::new();
         };
         route
@@ -3953,6 +3960,44 @@ pub struct FedState {
 }
 
 impl FedState {
+    /// Startup and peer reload share the same eligibility and one worker per peer.
+    pub fn start_inbox_pulls(
+        self: &Arc<Self>,
+        active: &Arc<Mutex<std::collections::HashSet<String>>>,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let peers = self.current_peers();
+        let mut running = active.lock().unwrap();
+        let mut tasks = Vec::new();
+        for (name, config) in peers.iter() {
+            if !config.polls_inbox(self.is_leaf) || !running.insert(name.clone()) {
+                continue;
+            }
+            let active = active.clone();
+            let fs = self.clone();
+            let peer = name.clone();
+            tasks.push(tokio::spawn(async move {
+                if fs.is_leaf {
+                    let principal = fs
+                        .leaf_principal
+                        .as_ref()
+                        .expect("leaf requires --leaf-principal");
+                    crate::svc::run_leaf_inbox_task(
+                        fs.clone(),
+                        peer.clone(),
+                        principal.clone(),
+                        fs.db.clone(),
+                        fs.svc_notify_tx.clone(),
+                    )
+                    .await;
+                } else {
+                    run_outbound_peer_pull_loop(fs, peer.clone()).await;
+                }
+                active.lock().unwrap().remove(&peer);
+            }));
+        }
+        tasks
+    }
+
     #[doc(hidden)]
     pub fn leaf_poll_active(&self, peer: &str) -> bool {
         self.list_queries
@@ -7409,7 +7454,7 @@ pub(crate) async fn send_federated_message_with_mark(
             let crate::discovery::dial::PreparedDirect {
                 stream: tls_stream,
                 authority,
-            } = crate::discovery::dial::resolve_dial(fed_state, peer)
+            } = crate::discovery::dial::resolve_messaging_dial(fed_state, peer)
                 .await?
                 .into_direct()?;
             let io = hyper_util::rt::TokioIo::new(tls_stream);
@@ -7633,7 +7678,7 @@ pub async fn send_federated_reply(
         let crate::discovery::dial::PreparedDirect {
             stream: tls_stream,
             authority,
-        } = crate::discovery::dial::resolve_dial(fed_state, peer)
+        } = crate::discovery::dial::resolve_messaging_dial(fed_state, peer)
             .await?
             .into_direct()?;
         let io = hyper_util::rt::TokioIo::new(tls_stream);
@@ -7736,7 +7781,7 @@ pub async fn poll_federated_replies(
         let crate::discovery::dial::PreparedDirect {
             stream: tls_stream,
             authority,
-        } = crate::discovery::dial::resolve_dial(fed_state, peer)
+        } = crate::discovery::dial::resolve_messaging_dial(fed_state, peer)
             .await?
             .into_direct()?;
         let io = hyper_util::rt::TokioIo::new(tls_stream);
@@ -7963,7 +8008,7 @@ async fn get_federated_inbox_witnessed_with_strict(
         let crate::discovery::dial::PreparedDirect {
             stream: tls_stream,
             authority,
-        } = crate::discovery::dial::resolve_dial(fed_state, peer)
+        } = crate::discovery::dial::resolve_messaging_dial(fed_state, peer)
             .await?
             .into_direct()?;
         let remote_ip = tls_stream
@@ -8183,7 +8228,7 @@ pub async fn ack_federated_inbox(
         let crate::discovery::dial::PreparedDirect {
             stream: tls_stream,
             authority,
-        } = crate::discovery::dial::resolve_dial(fed_state, peer)
+        } = crate::discovery::dial::resolve_messaging_dial(fed_state, peer)
             .await?
             .into_direct()?;
         let io = hyper_util::rt::TokioIo::new(tls_stream);
@@ -8441,7 +8486,10 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
     loop {
         // Relay permission must use the same peer identity that authenticates this pull.
         let pull_peers = fed_state.current_peers();
-        if !pull_peers.get(&peer_name).is_some_and(|p| p.is_outbound()) {
+        if !pull_peers
+            .get(&peer_name)
+            .is_some_and(|p| p.polls_inbox(false))
+        {
             info!(peer = %peer_name, "outbound peer removed or no longer outbound, exiting pull loop");
             break;
         }
@@ -9225,7 +9273,7 @@ async fn list_direct_peer_routed(
     let crate::discovery::dial::PreparedDirect {
         stream: tls_stream,
         authority,
-    } = crate::discovery::dial::resolve_dial(fed_state, peer)
+    } = crate::discovery::dial::resolve_messaging_dial(fed_state, peer)
         .await?
         .into_direct()?;
     // The user the peer's certificate names (A16), read from the certificate it presented.
@@ -9402,7 +9450,7 @@ pub(crate) async fn answer_list_query_mode(
         let crate::discovery::dial::PreparedDirect {
             stream: tls,
             authority,
-        } = crate::discovery::dial::resolve_dial(fed_state, &peer)
+        } = crate::discovery::dial::resolve_messaging_dial(fed_state, &peer)
             .await?
             .into_direct()?;
         let (sender, conn) =
@@ -10265,26 +10313,10 @@ impl CredentialReloader {
                 *self.ca_paths.lock().unwrap() = new_ca_paths;
                 new_peers_map.log_ambiguous_alias_classes();
 
-                // Reconcile outbound pull loops (non-leaf nodes; `--leaf` runs `run_leaf_inbox_task`)
-                if let Some(ref fs) = self.fed_state {
-                    if fs.leaf_principal.is_none() {
-                        let mut active = self.active_pull_loops.lock().unwrap();
-                        for (peer_name, peer_cfg) in new_peers_map.iter() {
-                            if peer_cfg.is_outbound() && !active.contains(peer_name) {
-                                active.insert(peer_name.clone());
-                                let fs_clone = fs.clone();
-                                let peer_clone = peer_name.clone();
-                                let active_clone = self.active_pull_loops.clone();
-                                tokio::spawn(async move {
-                                    run_outbound_peer_pull_loop(fs_clone, peer_clone.clone()).await;
-                                    active_clone.lock().unwrap().remove(&peer_clone);
-                                });
-                            }
-                        }
-                    }
-                }
-
                 if initialized {
+                    if let Some(fs) = &self.fed_state {
+                        drop(fs.start_inbox_pulls(&self.active_pull_loops));
+                    }
                     crate::systemd::notify_ready();
                 }
                 tracing::info!("successfully reloaded federation TLS credentials and peers");
@@ -10910,7 +10942,7 @@ async fn attachment_http(
         let crate::discovery::dial::PreparedDirect {
             stream: tls,
             authority,
-        } = crate::discovery::dial::resolve_dial(fs, peer)
+        } = crate::discovery::dial::resolve_messaging_dial(fs, peer)
             .await?
             .into_direct()?;
         let (sender, conn) =
@@ -11185,6 +11217,9 @@ pub(crate) fn spawn_control_worker(fs: Arc<FedState>, peer: String) -> ControlWo
             crate::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
         loop {
             let peers = fs.current_peers();
+            if peers.get(&peer).is_none_or(PeerConfig::is_observe_only) {
+                return;
+            }
             let advertise = peers.reverse_observe.leaf_enabled;
             match get_federated_inbox_witnessed(&fs, &peers, &peer, 30, Some(true), advertise).await
             {

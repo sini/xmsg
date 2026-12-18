@@ -239,8 +239,24 @@ pub async fn resolve_dial(fs: &FedState, peer: &PeerConfig) -> Result<Dial, AppE
     resolve_with_policy(fs, peer, policy).await
 }
 
+/// Keep the observe transport's own dial policy independent of messaging.
+pub(crate) async fn resolve_messaging_dial(
+    fs: &FedState,
+    peer: &PeerConfig,
+) -> Result<Dial, AppError> {
+    let policy = fs.current_peers();
+    let peer = policy
+        .get_peer_config(&peer.name)
+        .filter(|p| !p.is_observe_only())
+        .ok_or_else(|| AppError::UnknownPeer(peer.name.clone()))?;
+    resolve_with_policy(fs, peer, policy).await
+}
+
 pub(crate) async fn prepare_send(fs: &FedState, name: &str) -> Result<Option<Dial>, AppError> {
     let policy = fs.current_peers();
+    if policy.get(name).is_some_and(PeerConfig::is_observe_only) {
+        return Err(AppError::UnknownPeer(name.to_owned()));
+    }
     let Some(peer) = policy
         .get(name)
         .filter(|peer| !peer.leaf && peer.address.is_empty() && exact_identity(peer).is_some())
@@ -337,7 +353,7 @@ async fn resolve_with_policy(
             policy,
         });
     }
-    if let Some(hub) = &policy.default_route_peer {
+    if let Some(hub) = policy.default_route_link().map(|p| &p.name) {
         if hub != &peer.name {
             return Ok(Dial {
                 inner: Route::ViaHub(hub.clone()),
@@ -475,7 +491,10 @@ pub fn spawn_sweep(fs: &Arc<FedState>) -> tokio::task::JoinHandle<()> {
             let mut peers = policy
                 .values()
                 .filter(|peer| {
-                    !peer.leaf && peer.address.is_empty() && exact_identity(peer).is_some()
+                    !peer.leaf
+                        && !peer.is_observe_only()
+                        && peer.address.is_empty()
+                        && exact_identity(peer).is_some()
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -487,7 +506,7 @@ pub fn spawn_sweep(fs: &Arc<FedState>) -> tokio::task::JoinHandle<()> {
                 for _ in 0..peers.len() {
                     let index = next % peers.len();
                     next = next.wrapping_add(1);
-                    let _ = resolve_dial(&fs, &peers[index]).await;
+                    let _ = resolve_messaging_dial(&fs, &peers[index]).await;
                 }
             };
             let _ = tokio::time::timeout(Duration::from_secs(8), sweep).await;

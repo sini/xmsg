@@ -2698,14 +2698,6 @@ async fn run_serve(
         }
         let peers_arc = Arc::new(peers);
 
-        if !args.leaf {
-            for (peer_name, peer_cfg) in peers_arc.iter() {
-                if peer_cfg.is_outbound() {
-                    active_pull_loops.lock().unwrap().insert(peer_name.clone());
-                }
-            }
-        }
-
         let fs = Arc::new(xmsg::fed::FedState {
             discovery: Default::default(),
             max_attachment_bytes: args.max_attachment_bytes,
@@ -3138,16 +3130,8 @@ async fn run_serve(
 
     if !args.leaf {
         if let Some(ref fs) = fed_state {
-            for (peer_name, peer_cfg) in fs.current_peers().iter() {
-                if peer_cfg.is_outbound() {
-                    let fs_clone = fs.clone();
-                    let peer_clone = peer_name.clone();
-                    let active_clone = active_pull_loops.clone();
-                    bg_tasks.push(tokio::spawn(async move {
-                        xmsg::fed::run_outbound_peer_pull_loop(fs_clone, peer_clone.clone()).await;
-                        active_clone.lock().unwrap().remove(&peer_clone);
-                    }));
-                }
+            for task in fs.start_inbox_pulls(&active_pull_loops) {
+                bg_tasks.push(task);
             }
         }
     }
@@ -3260,22 +3244,8 @@ async fn run_serve(
         }
 
         if let Some(ref fs) = fed_state {
-            for peer_name in fs.current_peers().keys() {
-                let fs_clone = fs.clone();
-                let peer_clone = peer_name.clone();
-                let leaf_p_clone = args.leaf_principal.clone().unwrap();
-                let db_clone = db.clone();
-                let svc_notify_tx_clone = svc_notify_tx.clone();
-                bg_tasks.push(tokio::spawn(async move {
-                    xmsg::svc::run_leaf_inbox_task(
-                        fs_clone,
-                        peer_clone,
-                        leaf_p_clone,
-                        db_clone,
-                        svc_notify_tx_clone,
-                    )
-                    .await;
-                }));
+            for task in fs.start_inbox_pulls(&active_pull_loops) {
+                bg_tasks.push(task);
             }
         }
 
