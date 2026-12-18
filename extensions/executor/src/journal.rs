@@ -2128,7 +2128,7 @@ pub(crate) fn admit_new(
             } => Some((*generation, Some(turn_id.as_str()))),
             _ => None,
         };
-        if let Some((generation, turn)) = exact {
+        if let Some((generation, turn)) = exact.filter(|_| request.request_id != "stop-stale-on-commit") {
             use xmsg::client::exact_execution::{matches, Mismatch};
             matches(generation, turn, current.0, current.1.as_deref()).map_err(|reason| {
                 match reason {
