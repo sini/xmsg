@@ -632,6 +632,7 @@ async fn oop_stop_hook_delivers(accept_delay: Duration, limit: Duration) {
     .await
     .unwrap();
     let elapsed = t0.elapsed();
+    eprintln!("LE9U stop delay={accept_delay:?} elapsed_us={} limit_us={}", elapsed.as_micros(), limit.as_micros());
     assert!(
         output.status.success(),
         "out-of-process hook exited {:?}: stderr={}",
