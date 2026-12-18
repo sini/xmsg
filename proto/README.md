@@ -134,8 +134,8 @@ admission, storage or WebSocket behavior changes.
 
 ## Planned public Requests
 
-This is a schema draft. The generated bindings do not establish a running service,
-a grant or support in any adapter. A peer uses the public Sessions service with
+This staged contract runs in a disposable fixture. Production listeners and
+native adapter integration remain outside the proof. A peer uses the public Sessions service with
 its own authenticated identity and scoped delegation. It needs no browser cookie,
 Mission Control route, terminal access or harness SDK. The source owns pending
 state and settlement. Classification policy belongs to the client.
@@ -319,12 +319,44 @@ negative vectors, without claiming a deployed service.
 ### Staged Rust server bindings
 
 With `mc-contracts`, the generated server traits are
+`session_reads::rpc::requests_server::Requests`,
 `session_reads::rpc::controls_server::Controls` and
 `session_reads::rpc::decision_history_server::DecisionHistory`.
-Both use the checked-in `session_reads::wire` messages. Check them with
+All use the checked-in `session_reads::wire` messages. Check them with
 `cargo check --locked --features mc-contracts --lib` and the pinned
 `PROTOC`. This generates no listener or route. The collector read listener
 remains read-only. A Mission Control decline must use command admission.
+
+### Disposable Requests service
+
+The [Rust source](../src/session_reads/requests.rs) serves one configured
+source, scope and exact target. It takes an authenticated peer from transport
+extensions and rechecks current scope at release. The fixture alone supplies
+the loopback test identity. The source keeps at most 256 pending rows, 256
+changes and 2,048 ephemeral cursor records. Change and cursor retention is
+five minutes. On eviction or restart, a missing cursor requires reset.
+The adapter must attest the exact native request and compare the object and
+workspace again while answering it. Without this witness the row is read-only.
+
+Use a dedicated SQLite database for that target. The source claims the
+revision before the adapter call. A crash after claim leaves UNKNOWN. Only
+a witnessed answer commits a terminal fact with its receipt. The staged
+history projection returns this actor's own decisions. Durable receipt
+pruning, recovery of unresolved claims and a production transport binding
+are outside this fixture.
+
+The [independent Python client](client/request_peer.py) uses generated RPCs
+only. Its test driver changes synthetic adapter state over stdio. It discards
+a Commit response before application delivery and reconnects for Lookup.
+Run the Linux contract census or use the focused command from the repository
+root with Cargo and Nix:
+
+```sh
+export PROTOC="$(nix build --no-link --print-out-paths -f proto/default.nix protobuf)/bin/protoc"
+export PYTHONPATH="$(nix build --no-link --print-out-paths -f proto/default.nix generated)/python"
+export XMSG_READ_PYTHON="$(nix build --no-link --print-out-paths -f proto/default.nix python)/bin/python"
+cargo test --locked --features mc-contracts --lib -- --ignored --exact session_reads::requests::tests::public_request_peer
+```
 
 ## Collector process integration
 
