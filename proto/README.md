@@ -159,8 +159,11 @@ subset of current authority. It cannot expand it.
    cannot resume live changes. An interrupted final page can be requested again
    with its input cursor. A lost initial call restarts the snapshot.
 3. Apply each change and its `after` atomically. Reconnect with that token on a
-   fresh channel. Replay strictly after it, emit Ready at the replay watermark
-   (also when no changes occurred), then continue live. Reapplying the same
+   fresh channel. Replay strictly after it. On resume, `Ready.after` must equal
+   the last replayed change token byte for byte, or the supplied `after` if
+   replay was empty. Persist it only after applying every preceding change
+   durably. Reject an unexpected advance. On interruption resume from the
+   last durably applied token. Reapplying the same
    revision updates one row. Remove an old revision before publishing its
    replacement. Removal ends the pending revision without implying an outcome.
    Decision withdrawal leaves the authorized row visible as observe-only and
@@ -173,6 +176,13 @@ subset of current authority. It cannot expand it.
    bounded-buffer overflow or reset. Stop acting, discard stale state and
    obtain a fresh snapshot. Never advance on a gap or infer no pending work
    from a disconnect. Do not silently drop changes or resume across scopes.
+
+Immediately before releasing each page (including a cache hit) and Ready,
+recheck membership and row and policy-fact visibility against the frozen
+selection. Lost membership terminates with `PERMISSION_DENIED` and no data,
+metadata or cursor. For an admitted peer whose visibility changed, return
+only `RESET_REQUIRED`. Discard staged and previously protected state. Never
+send a cached page or Ready under a superseded visibility fence.
 
 ### Decide one exact revision
 
@@ -191,6 +201,22 @@ enum or unsupported choice is never actionable. Only DECIDE with an explicitly
 allowed choice is eligible. Detail access and observation confer no decision
 rights. Deferral makes no command call. Local policy and the ordinary terminal
 fallback remain in force on timeout or disconnect.
+
+For one READ of one FILE, `workspace_relation` conveys a source-attested
+fact about the resolved object relative to the registered session workspace.
+The source binds both identities and the relation to the request revision,
+rechecks them on Prepare and Commit, and invalidates stale preparations.
+A lexical prefix or caller-supplied path cannot establish containment. Return
+`WITHHELD` whenever review visibility is absent, even if the underlying fact
+is unknown. For an entitled reader use `UNAVAILABLE` if the source cannot
+establish one relation, including ambiguous or multi-target operations.
+No raw path, arguments or workspace name travel in this enum.
+
+The [generated-client example](client/request_policy.py) chooses allow once
+for INSIDE and deny for OUTSIDE when both are eligible. It abstains for
+withheld, unavailable, absent or unrecognized values. These are synthetic
+wire vectors for both target forms. Running the same policy against actual
+adapters remains a separate acceptance check.
 
 Use [Controls](xmsg/sessions/v1/control.proto) with a fresh actor-scoped operation
 key and `decide_request` (tag 6). Older servers must refuse unknown actions.
