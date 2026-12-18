@@ -8,6 +8,8 @@ use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 use xmsg::client::{ClientError, ClientOptions, ListQuery, RegisteredService};
 
+const READINESS: Duration = Duration::from_secs(30);
+
 struct Node(Child);
 impl Drop for Node {
     fn drop(&mut self) {
@@ -26,7 +28,7 @@ async fn wait_for_daemon_sockets(
     agent_socket: &Path,
     label: &str,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + READINESS;
     while !socket_listening(agent_socket) || !socket_listening(register_socket) {
         assert!(Instant::now() < deadline, "{label}");
         assert!(
@@ -105,7 +107,38 @@ async fn bind_without_listen_race_control() {
     }
 }
 
-async fn exercise(binary: &Path) {
+async fn register_ready(options: ClientOptions, leg: &str) -> RegisteredService {
+    let started = Instant::now();
+    let service = &options.service;
+    eprintln!("shared-client: leg={leg} service={service} phase=register");
+    let client = RegisteredService::register(options.clone())
+        .await
+        .unwrap_or_else(|err| panic!("leg={leg} service={service} register: {err:?}"));
+    let address = client.address().expect("live registration");
+    // The registration ACK precedes agent.sock claim synchronization. Probe it once, without sending.
+    let query = serde_json::json!({"action":"list","kind":"service","name":service});
+    let listed = xmsg::mcp::call_agent_sock_within(
+        &options.agent_socket,
+        &query,
+        READINESS.saturating_sub(started.elapsed()),
+    )
+    .unwrap_or_else(|err| panic!("leg={leg} service={service} agent List readiness: {err}"));
+    assert!(
+        listed["status"] == "ok"
+            && listed["recipients"].as_array().is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["address"] == address && row["kind"] == "service")),
+        "leg={leg} service={service} agent List missing registered {address}"
+    );
+    eprintln!(
+        "shared-client: leg={leg} service={service} phase=agent-ready elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
+    client
+}
+
+async fn exercise(binary: &Path, leg: &str) {
+    eprintln!("shared-client: leg={leg} phase=start");
     assert!(binary.is_file(), "required real-xmsg binary missing");
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().join("state");
@@ -156,7 +189,7 @@ async fn exercise(binary: &Path) {
         "real-xmsg readiness deadline",
     )
     .await;
-    let mut client = RegisteredService::register(options.clone()).await.unwrap();
+    let mut client = register_ready(options.clone(), leg).await;
     assert_eq!(client.reply_ttl_secs(), Some(604_800));
     assert_eq!(client.idempotency_ttl_secs(), Some(86_400));
     assert_eq!(client.svc_queue_cap(), Some(100));
@@ -231,7 +264,7 @@ async fn exercise(binary: &Path) {
         "restarted daemon readiness",
     )
     .await;
-    let mut recovered = RegisteredService::register(options).await.unwrap();
+    let mut recovered = register_ready(options, &format!("{leg}/restart")).await;
     let sent = recovered
         .send(&address, "after restart", None)
         .await
@@ -272,9 +305,9 @@ async fn pinned_and_candidate_service_contract() {
         format!("xmsg 0.1.0+{revision}"),
         "baseline binary provenance mismatch"
     );
-    exercise(&baseline).await;
+    exercise(&baseline, "pinned").await;
     let candidate = Path::new(env!("CARGO_BIN_EXE_xmsg"));
-    exercise(candidate).await;
+    exercise(candidate, "candidate").await;
     exercise_candidate_service_name_validation(candidate).await;
     exercise_candidate_effective_limits(candidate).await;
     println!("shared-client: verified baseline and candidate service contract completed");
@@ -390,6 +423,7 @@ async fn exercise_candidate_service_name_validation(binary: &Path) {
             xmsg::fed::check_origin(&xmsg::storage::Origin::service(live_svc, "test-node")).is_ok(),
             "live mesh service {live_svc:?} must pass check_origin"
         );
+        eprintln!("shared-client: leg=candidate/mesh service={live_svc} phase=child");
         let out = spawn::command(&executable)
             .env("XMSG_LIVE_SVC_CHILD", live_svc)
             .env("XMSG_LIVE_REG_SOCK", &register_socket)
@@ -400,6 +434,11 @@ async fn exercise_candidate_service_name_validation(binary: &Path) {
             .arg("--nocapture")
             .output()
             .expect("spawn per-service positive-control child");
+        for line in String::from_utf8_lossy(&out.stderr).lines() {
+            if line.starts_with("shared-client: leg=") {
+                eprintln!("{line}");
+            }
+        }
         assert!(
             out.status.success(),
             "live mesh service {live_svc:?} child failed: stdout={} stderr={}",
@@ -418,9 +457,7 @@ async fn exercise_candidate_service_name_validation(binary: &Path) {
         expected_node: Some(xmsg::node::local_node_name()),
         daemon_uid: xmsg::client::current_uid(),
     };
-    let mut client = RegisteredService::register(valid_options.clone())
-        .await
-        .unwrap();
+    let mut client = register_ready(valid_options.clone(), "candidate/name").await;
     let address = client.address().unwrap().to_owned();
     let listed = client.list(ListQuery::default()).await.unwrap();
     assert!(listed
@@ -467,7 +504,7 @@ async fn exercise_candidate_service_name_validation(binary: &Path) {
     // re-registers `"gateway-child"`, connection 1 is closed and its server-side EOF runs,
     // and `"gateway-child"` remains registered while connection 2's sends remain stamped
     // with `"gateway-child"`.
-    let mut reregistered = RegisteredService::register(valid_options).await.unwrap();
+    let mut reregistered = register_ready(valid_options, "candidate/reregister").await;
     drop(client);
     tokio::time::sleep(Duration::from_millis(50)).await;
     let listed_after_eof = reregistered.list(ListQuery::default()).await.unwrap();
@@ -506,12 +543,12 @@ async fn exercise_single_live_service(
         expected_node: Some(xmsg::node::local_node_name()),
         daemon_uid: xmsg::client::current_uid(),
     };
-    let mut client = RegisteredService::register(live_opts).await.unwrap();
+    let mut client = register_ready(live_opts, "candidate/mesh").await;
     let address = client.address().unwrap().to_owned();
     let sent = client
         .send(&address, "mesh positive control", None)
         .await
-        .unwrap();
+        .unwrap_or_else(|err| panic!("leg=candidate/mesh service={live_svc} self-Send: {err:?}"));
     let delivery = client.poll(1).await.unwrap().unwrap();
     assert_eq!(delivery.message_id(), sent.message_id);
     assert_eq!(delivery.origin().service.as_deref(), Some(live_svc));
@@ -652,7 +689,7 @@ async fn exercise_candidate_effective_limits(binary: &Path) {
             expected_node: Some(xmsg::node::local_node_name()),
             daemon_uid: xmsg::client::current_uid(),
         };
-        let mut client = RegisteredService::register(options).await.unwrap();
+        let mut client = register_ready(options, "candidate/limits").await;
         assert_eq!(client.reply_ttl_secs(), Some(exp_reply_ttl));
         assert_eq!(client.idempotency_ttl_secs(), Some(exp_idem_ttl));
         assert_eq!(client.svc_queue_cap(), Some(exp_queue_cap));
