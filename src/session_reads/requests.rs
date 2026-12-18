@@ -62,6 +62,7 @@ pub struct Source(Arc<Inner>);
 type Authorize = dyn Fn(&Peer) -> Option<Access> + Send + Sync;
 
 struct Inner {
+    clock: Box<dyn Fn() -> i64 + Send + Sync>,
     source: String,
     scope: String,
     target: DecisionTarget,
@@ -178,6 +179,7 @@ impl Source {
         }
         controls::init(&db, &source, &scope, &target)?;
         Ok(Self(Arc::new(Inner {
+            clock: Box::new(now),
             source,
             scope,
             target,
