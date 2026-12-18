@@ -362,6 +362,13 @@ pub fn read_session_entries(sessions_dirs: &(impl SessionDirs + ?Sized)) -> Vec<
 pub(crate) fn read_session_entries_for_inventory(
     sessions_dirs: &(impl SessionDirs + ?Sized),
 ) -> (Vec<SessionFileEntry>, bool) {
+    read_session_entries_with_witness(sessions_dirs, |_, _| {})
+}
+
+pub(crate) fn read_session_entries_with_witness(
+    sessions_dirs: &(impl SessionDirs + ?Sized),
+    mut witness: impl FnMut(&Path, Option<&std::fs::Metadata>),
+) -> (Vec<SessionFileEntry>, bool) {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
@@ -377,8 +384,13 @@ pub(crate) fn read_session_entries_for_inventory(
     let mut partial = dirs.len() > MAX_DIRS;
     for dir in dirs.into_iter().take(MAX_DIRS) {
         match std::fs::symlink_metadata(&dir) {
-            Ok(meta) if meta.is_dir() && meta.uid() == crate::agent::current_uid() => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(meta) if meta.is_dir() && meta.uid() == crate::agent::current_uid() => {
+                witness(&dir, Some(&meta));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                witness(&dir, None);
+                continue;
+            }
             _ => {
                 partial = true;
                 continue;
@@ -409,11 +421,12 @@ pub(crate) fn read_session_entries_for_inventory(
                 NotFound,
                 Failed,
             }
-            let read = || -> ReadOutcome {
+            let file_path = file.path();
+            let mut read = || -> ReadOutcome {
                 let file = match std::fs::OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-                    .open(file.path())
+                    .open(&file_path)
                 {
                     Ok(f) => f,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -427,6 +440,7 @@ pub(crate) fn read_session_entries_for_inventory(
                 if !meta.is_file() || meta.uid() != crate::agent::current_uid() {
                     return ReadOutcome::Failed;
                 }
+                witness(&file_path, Some(&meta));
                 let mut bytes = Vec::new();
                 if file
                     .take((MAX_FILE_BYTES.min(MAX_BYTES - bytes_read) + 1) as u64)

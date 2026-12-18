@@ -3220,9 +3220,13 @@ async fn send_impl(
             text.to_string(),
         );
         let key = idempotency_key.map(str::to_string);
+        let claim_request = crate::claim::ClaimRequest::current(&state.db);
         tokio::spawn(async move {
-            let res = deliver_send(
-                &state, &sender, &to, &text, &from_name, message_id, &refs, mode,
+            let res = crate::claim::in_claim_request(
+                claim_request,
+                deliver_send(
+                    &state, &sender, &to, &text, &from_name, message_id, &refs, mode,
+                ),
             )
             .await;
             if let Some(key) = key {

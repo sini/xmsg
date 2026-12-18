@@ -249,6 +249,7 @@ pub struct ForkNoticeToSend {
 
 pub const UNCERTAIN_CLAIM_RETIRE_SECS: i64 = 300;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ProcLiveness {
     Live,
     Gone,
@@ -439,50 +440,23 @@ pub fn sync_claims_entries_with_observation(
     ),
     AppError,
 > {
-    // One transaction per scan: an error part-way rolls back every claim and
-    // every notice claim it made, so none is recorded without being returned.
-    let tx = conn
-        .unchecked_transaction()
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let initial_claims = active_claims(conn)?;
+    let observations =
+        ClaimObservations::collect(proc_root, raw_entries, dir_partial, &initial_claims);
+    apply_claims(conn, observations, initial_claims, node_name)
+}
 
-    // Filter to live entries where process is still alive, proc_start matches, the entry passes
-    // SessionFileEntry validation (XB2 F3), and the presented session_id is not already recorded
-    // for a non-Claude harness (XS3).
-    let backend = classify_probe_backend(proc_root);
-    let mut valid_entries = Vec::new();
-    let mut live_entries = Vec::new();
-    let mut proc_uncertain = std::collections::HashSet::new();
-    for e in raw_entries {
-        if !registry::validate_session_file_entry(&e) {
-            continue;
-        }
-        if is_non_claude_instance(conn, &e.session_id)
-            .map_err(|err| AppError::Internal(err.to_string()))?
-        {
-            continue;
-        }
-        match probe_claude_proc(proc_root, backend, e.pid, &e.proc_start) {
-            ProcLiveness::Live => {
-                valid_entries.push(e.clone());
-                live_entries.push(e);
-            }
-            ProcLiveness::Gone => {
-                valid_entries.push(e);
-            }
-            ProcLiveness::Uncertain => {
-                proc_uncertain.insert((e.session_id.clone(), e.pid, e.proc_start.clone()));
-                valid_entries.push(e);
-            }
-        }
-    }
+type ClaimPairs = Vec<(InstanceClaim, SessionFileEntry)>;
+type ClaimEffects = (ClaimPairs, Vec<ForkNoticeToSend>);
 
-    let now = now_epoch_secs();
-
-    // 1. Recheck all active claims (released = 0)
+fn active_claims(conn: &Connection) -> Result<Vec<InstanceClaim>, AppError> {
     let mut stmt = conn
-        .prepare("SELECT id, pid, proc_start, suffix, released, created_at FROM instance_claims WHERE released = 0")
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    let active_claim_rows = stmt
+        .prepare(
+            "SELECT id,pid,proc_start,suffix,released,created_at
+         FROM instance_claims WHERE released=0 ORDER BY id,pid,proc_start",
+        )
+        .map_err(claim_db_error)?;
+    let rows = stmt
         .query_map([], |row| {
             Ok(InstanceClaim {
                 id: row.get(0)?,
@@ -493,15 +467,121 @@ pub fn sync_claims_entries_with_observation(
                 created_at: row.get(5)?,
             })
         })
+        .map_err(claim_db_error)?;
+    rows.collect::<Result<_, _>>().map_err(claim_db_error)
+}
+
+fn claim_db_error(error: impl std::fmt::Display) -> AppError {
+    AppError::Internal(error.to_string())
+}
+
+type ObservedProcess = (u32, String);
+
+struct ClaimObservations {
+    entries: Vec<(SessionFileEntry, ProcLiveness)>,
+    by_process: HashMap<ObservedProcess, HashMap<String, usize>>,
+    missing: HashMap<ObservedProcess, ProcLiveness>,
+    backend: ProbeBackend,
+    partial: bool,
+}
+
+impl ClaimObservations {
+    fn collect(
+        proc_root: &Path,
+        raw: Vec<SessionFileEntry>,
+        partial: bool,
+        active: &[InstanceClaim],
+    ) -> Self {
+        let backend = classify_probe_backend(proc_root);
+        let mut probes = HashMap::new();
+        let entries: Vec<_> = raw
+            .into_iter()
+            .filter(registry::validate_session_file_entry)
+            .map(|entry| {
+                let liveness = *probes
+                    .entry((entry.pid, entry.proc_start.clone()))
+                    .or_insert_with(|| {
+                        probe_claude_proc(proc_root, backend, entry.pid, &entry.proc_start)
+                    });
+                (entry, liveness)
+            })
+            .collect();
+        let mut by_process = HashMap::<_, HashMap<_, _>>::new();
+        for (index, (entry, _)) in entries.iter().enumerate() {
+            by_process
+                .entry((entry.pid, entry.proc_start.clone()))
+                .or_default()
+                .entry(entry.session_id.clone())
+                .or_insert(index);
+        }
+        let missing = if partial && backend != ProbeBackend::Transient {
+            active
+                .iter()
+                .map(|claim| {
+                    let key = (claim.pid, claim.proc_start.clone());
+                    let liveness = *probes.entry(key.clone()).or_insert_with(|| {
+                        probe_claude_proc(proc_root, backend, claim.pid, &claim.proc_start)
+                    });
+                    (key, liveness)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        Self {
+            entries,
+            by_process,
+            missing,
+            backend,
+            partial,
+        }
+    }
+}
+
+fn apply_claims(
+    conn: &Connection,
+    observations: ClaimObservations,
+    initial_claims: Vec<InstanceClaim>,
+    node_name: &str,
+) -> Result<ClaimEffects, AppError> {
+    // One transaction per scan: an error part-way rolls back every claim and
+    // every notice claim it made, so none is recorded without being returned.
+    let tx = conn
+        .unchecked_transaction()
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
-    for claim_res in active_claim_rows {
-        let claim = claim_res.map_err(|e| AppError::Internal(e.to_string()))?;
-        let still_presented = live_entries.iter().any(|e| {
-            e.pid == claim.pid && e.proc_start == claim.proc_start && e.session_id == claim.id
-        });
+    let ClaimObservations {
+        entries,
+        by_process,
+        missing,
+        backend,
+        partial,
+    } = observations;
+    let mut non_claude = std::collections::HashSet::new();
+    let mut checked = std::collections::HashSet::new();
+    for (entry, _) in &entries {
+        if checked.insert(entry.session_id.as_str())
+            && is_non_claude_instance(conn, &entry.session_id).map_err(claim_db_error)?
+        {
+            non_claude.insert(entry.session_id.as_str());
+        }
+    }
+    let lookup = |claim: &InstanceClaim| {
+        if non_claude.contains(claim.id.as_str()) {
+            return None;
+        }
+        by_process
+            .get(&(claim.pid, claim.proc_start.clone()))?
+            .get(claim.id.as_str())
+            .map(|&index| &entries[index])
+    };
 
-        if still_presented {
+    let now = now_epoch_secs();
+
+    // 1. Recheck all active claims.
+    for claim in initial_claims {
+        let observed = lookup(&claim);
+        if matches!(observed, Some((_, ProcLiveness::Live))) {
             let cleared = conn
                 .execute(
                     "DELETE FROM instance_claim_uncertainty WHERE id = ?1 AND pid = ?2 AND proc_start = ?3",
@@ -514,20 +594,16 @@ pub fn sync_claims_entries_with_observation(
             continue;
         }
 
-        let in_proc_uncertain =
-            proc_uncertain.contains(&(claim.id.clone(), claim.pid, claim.proc_start.clone()));
-        let switched_session = valid_entries.iter().any(|e| {
-            e.pid == claim.pid && e.proc_start == claim.proc_start && e.session_id != claim.id
+        let in_proc_uncertain = matches!(observed, Some((_, ProcLiveness::Uncertain)));
+        let process = (claim.pid, claim.proc_start.clone());
+        let switched_session = by_process.get(&process).is_some_and(|ids| {
+            ids.keys()
+                .any(|id| id != &claim.id && !non_claude.contains(id.as_str()))
         });
-
-        let should_retire = if !in_proc_uncertain
+        let should_retire = !in_proc_uncertain
             && backend != ProbeBackend::Transient
-            && (!dir_partial
-                || switched_session
-                || matches!(
-                    probe_claude_proc(proc_root, backend, claim.pid, &claim.proc_start),
-                    ProcLiveness::Gone
-                )) {
+            && (!partial || switched_session || missing.get(&process) == Some(&ProcLiveness::Gone));
+        let should_retire = if should_retire {
             true
         } else {
             conn.execute(
@@ -583,7 +659,9 @@ pub fn sync_claims_entries_with_observation(
     // 2. Discover newly observed processes. A released (ID, process) row is not a holder:
     //    a process that presents X again after switching away is a new observation (D-2).
     let mut new_observations_by_id: HashMap<String, Vec<SessionFileEntry>> = HashMap::new();
-    for entry in &live_entries {
+    for (entry, _) in entries.iter().filter(|(entry, liveness)| {
+        *liveness == ProcLiveness::Live && !non_claude.contains(entry.session_id.as_str())
+    }) {
         let mut check_stmt = conn
             .prepare("SELECT COUNT(*) FROM instance_claims WHERE id = ?1 AND pid = ?2 AND proc_start = ?3 AND released = 0")
             .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -683,9 +761,7 @@ pub fn sync_claims_entries_with_observation(
 
     for claim_res in active_claim_rows {
         let claim = claim_res.map_err(|e| AppError::Internal(e.to_string()))?;
-        if let Some(entry) = live_entries.iter().find(|e| {
-            e.pid == claim.pid && e.proc_start == claim.proc_start && e.session_id == claim.id
-        }) {
+        if let Some((entry, ProcLiveness::Live)) = lookup(&claim) {
             active_pairs.push((claim.clone(), entry.clone()));
             claims_by_id
                 .entry(claim.id.clone())
@@ -720,9 +796,7 @@ pub fn sync_claims_entries_with_observation(
                 };
 
                 for (me, other) in [(c1, c2), (c2, c1)] {
-                    let Some(entry) = live_entries.iter().find(|e| {
-                        e.pid == me.pid && e.proc_start == me.proc_start && e.session_id == me.id
-                    }) else {
+                    let Some((entry, ProcLiveness::Live)) = lookup(me) else {
                         continue;
                     };
                     let claimed = conn
@@ -846,6 +920,18 @@ pub fn take_queued_for(
     proc_root: &Path,
     active_pairs: &[(InstanceClaim, SessionFileEntry)],
 ) -> Result<Vec<QueuedDelivery>, AppError> {
+    let subagents = storage::list_all_subagents(conn).map_err(claim_db_error)?;
+    let ready = subagents
+        .into_iter()
+        .filter(|sub| !is_subagent_in_turn(proc_root, sub));
+    take_observed_queues(conn, active_pairs, ready)
+}
+
+fn take_observed_queues(
+    conn: &Connection,
+    active_pairs: &[(InstanceClaim, SessionFileEntry)],
+    ready_subagents: impl IntoIterator<Item = storage::SubagentBinding>,
+) -> Result<Vec<QueuedDelivery>, AppError> {
     let now = now_epoch_secs();
     let mut out = Vec::new();
     for (claim, entry) in active_pairs.iter().filter(|(c, _)| c.suffix == 1) {
@@ -859,21 +945,18 @@ pub fn take_queued_for(
             });
         }
     }
-    // OQ2 (recommended arm: fallback) + E4 + D3: sweep every not-in-turn child (`turn_pid`
-    // NULL or dead) across all `subagents` rows, whatever the parent's harness.
-    let all_subagents =
-        storage::list_all_subagents(conn).map_err(|e| AppError::Internal(e.to_string()))?;
-    for sub in all_subagents {
-        if is_subagent_in_turn(proc_root, &sub) {
-            continue;
-        }
+    let mut parents = HashMap::new();
+    for (claim, entry) in active_pairs {
+        parents.entry(claim.address()).or_insert(entry);
+    }
+    for sub in ready_subagents {
         if sub.turn_pid.is_some() {
             let _ = storage::subagent_stop_turn(conn, &sub.parent, &sub.agent_id);
         }
         let sub_queue_id = format!("{}/{}", sub.parent, sub.agent_id);
         let child_part = sub.name.as_deref().unwrap_or(&sub.agent_id);
         let header = format!("to={}/{} agent_id={}", sub.parent, child_part, sub.agent_id);
-        if let Some((_, entry)) = active_pairs.iter().find(|(c, _)| c.address() == sub.parent) {
+        if let Some(entry) = parents.get(&sub.parent) {
             for message in storage::take_queued(conn, &sub_queue_id, now)
                 .map_err(|e| AppError::Internal(e.to_string()))?
             {
@@ -985,6 +1068,204 @@ pub async fn deliver_queued(db: &std::sync::Mutex<Connection>, deliveries: Vec<Q
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct FileWitness {
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<&std::fs::Metadata> for FileWitness {
+    fn from(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.size(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+fn witness_still_current(path: &Path, expected: Option<&FileWitness>) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Some(&FileWitness::from(&meta)) == expected,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound && expected.is_none(),
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ClaimRequest {
+    db: Arc<Mutex<Connection>>,
+    snapshot: Arc<Mutex<Option<Arc<ClaimSnapshot>>>>,
+}
+
+struct ClaimSnapshot {
+    pairs: ClaimPairs,
+    entries: Vec<SessionFileEntry>,
+    active: Vec<InstanceClaim>,
+    witnesses: Vec<(PathBuf, Option<FileWitness>)>,
+}
+
+tokio::task_local! {
+    static CLAIM_REQUEST: ClaimRequest;
+}
+
+impl ClaimRequest {
+    pub(crate) fn new(db: &Arc<Mutex<Connection>>) -> Self {
+        Self {
+            db: Arc::clone(db),
+            snapshot: Default::default(),
+        }
+    }
+
+    pub(crate) fn current(db: &Arc<Mutex<Connection>>) -> Option<Self> {
+        CLAIM_REQUEST
+            .try_with(|request| request.clone())
+            .ok()
+            .filter(|request| Arc::ptr_eq(&request.db, db))
+    }
+}
+
+pub(crate) async fn in_claim_request<T>(
+    request: Option<ClaimRequest>,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    match request {
+        Some(request) => CLAIM_REQUEST.scope(request, work).await,
+        None => work.await,
+    }
+}
+
+fn witnesses_current(witnesses: &[(PathBuf, Option<FileWitness>)]) -> bool {
+    witnesses
+        .iter()
+        .all(|(path, witness)| witness_still_current(path, witness.as_ref()))
+}
+
+fn claim_commit_lock(
+    db: &Mutex<Connection>,
+) -> Result<Option<std::sync::MutexGuard<'_, Connection>>, AppError> {
+    match db.try_lock() {
+        Ok(guard) => Ok(Some(guard)),
+        Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(claim_db_error(error)),
+    }
+}
+
+async fn claim_scan<T>(
+    db: &Arc<Mutex<Connection>>,
+    proc_root: &Path,
+    sessions_dirs: &(impl SessionDirs + ?Sized),
+    node_name: &str,
+    f: impl FnOnce(&Connection, &[(InstanceClaim, SessionFileEntry)], &[SessionFileEntry]) -> T,
+) -> Result<(T, Vec<ForkNoticeToSend>, Vec<QueuedDelivery>), AppError> {
+    let request = ClaimRequest::current(db);
+    let cached = request
+        .as_ref()
+        .and_then(|request| request.snapshot.lock().ok()?.clone());
+    if let Some(cached) = cached {
+        let check = Arc::clone(&cached);
+        let proc_root = proc_root.to_owned();
+        if tokio::task::spawn_blocking(move || {
+            let backend = classify_probe_backend(&proc_root);
+            witnesses_current(&check.witnesses)
+                && check.pairs.iter().all(|(claim, entry)| {
+                    registry::validate_session_file_entry(entry)
+                        && probe_claude_proc(&proc_root, backend, claim.pid, &claim.proc_start)
+                            == ProcLiveness::Live
+                })
+        })
+        .await
+        .map_err(claim_db_error)?
+        {
+            if let Some(conn) = claim_commit_lock(db)? {
+                let valid = active_claims(&conn)? == cached.active
+                    && cached.pairs.iter().all(|(claim, _)| {
+                        matches!(is_non_claude_instance(&conn, &claim.id), Ok(false))
+                    });
+                if valid {
+                    return Ok((
+                        f(&conn, &cached.pairs, &cached.entries),
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
+    }
+    let dirs = sessions_dirs.to_dirs();
+    for _ in 0..2 {
+        let (claims, subagents) = {
+            let conn = db.lock().map_err(claim_db_error)?;
+            (
+                active_claims(&conn)?,
+                storage::list_all_subagents(&conn).map_err(claim_db_error)?,
+            )
+        };
+        let dirs = dirs.clone();
+        let proc_root = proc_root.to_owned();
+        let Some((claims, subagents, observations, ready, entries, witnesses)) =
+            tokio::task::spawn_blocking(move || {
+                let mut witnesses = Vec::new();
+                let (entries, partial) =
+                    registry::read_session_entries_with_witness(&dirs, |path, meta| {
+                        witnesses.push((path.to_owned(), meta.map(FileWitness::from)));
+                    });
+                let observations =
+                    ClaimObservations::collect(&proc_root, entries.clone(), partial, &claims);
+                let ready = subagents
+                    .iter()
+                    .filter(|sub| !is_subagent_in_turn(&proc_root, sub))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                witnesses_current(&witnesses).then_some((
+                    claims,
+                    subagents,
+                    observations,
+                    ready,
+                    entries,
+                    witnesses,
+                ))
+            })
+            .await
+            .map_err(claim_db_error)?
+        else {
+            continue;
+        };
+        let Some(conn) = claim_commit_lock(db)? else {
+            continue;
+        };
+        if active_claims(&conn)? != claims
+            || storage::list_all_subagents(&conn).map_err(claim_db_error)? != subagents
+        {
+            continue;
+        }
+        let complete = !observations.partial && observations.backend != ProbeBackend::Transient;
+        let (pairs, notices) = apply_claims(&conn, observations, claims, node_name)?;
+        let queued = take_observed_queues(&conn, &pairs, ready)?;
+        let out = f(&conn, &pairs, &entries);
+        if let Some(request) = request.filter(|_| complete) {
+            if let (Ok(active), Ok(mut snapshot)) = (active_claims(&conn), request.snapshot.lock())
+            {
+                *snapshot = Some(Arc::new(ClaimSnapshot {
+                    pairs,
+                    entries,
+                    witnesses,
+                    active,
+                }));
+            }
+        }
+        return Ok((out, notices, queued));
+    }
+    Err(AppError::ServiceUnavailable(
+        "claim registry changed during observation".into(),
+    ))
+}
+
 /// Runs one claim scan, then `f` over its live (claim, session file) pairs,
 /// under the DB lock; then delivers the fork notices that scan claimed and the
 /// queued messages it took (A14).
@@ -1001,12 +1282,20 @@ pub async fn with_claims<T>(
     node_name: &str,
     f: impl FnOnce(&Connection, &[(InstanceClaim, SessionFileEntry)]) -> T,
 ) -> Result<T, AppError> {
-    let (out, notices, queued) = {
-        let conn = db.lock().map_err(|e| AppError::Internal(e.to_string()))?;
-        let (pairs, notices) = sync_claims_db(&conn, proc_root, sessions_dirs, node_name)?;
-        let queued = take_queued_for(&conn, proc_root, &pairs)?;
-        (f(&conn, &pairs), notices, queued)
-    };
+    with_claim_snapshot(db, proc_root, sessions_dirs, node_name, |conn, pairs, _| {
+        f(conn, pairs)
+    })
+    .await
+}
+
+pub(crate) async fn with_claim_snapshot<T>(
+    db: &Arc<Mutex<Connection>>,
+    proc_root: &Path,
+    sessions_dirs: &(impl SessionDirs + ?Sized),
+    node_name: &str,
+    f: impl FnOnce(&Connection, &[(InstanceClaim, SessionFileEntry)], &[SessionFileEntry]) -> T,
+) -> Result<T, AppError> {
+    let (out, notices, queued) = claim_scan(db, proc_root, sessions_dirs, node_name, f).await?;
     if !notices.is_empty() || !queued.is_empty() {
         let db = Arc::clone(db);
         let delivery = tokio::spawn(async move {
@@ -1131,6 +1420,15 @@ pub fn claude_absence_in(
     sessions_dirs: &(impl SessionDirs + ?Sized),
     ref_str: &str,
 ) -> AppError {
+    claude_absence_in_snapshot(conn, &[], ref_str)
+        .unwrap_or_else(|| claude_absence_from_files(sessions_dirs, ref_str))
+}
+
+pub(crate) fn claude_absence_in_snapshot(
+    conn: &Connection,
+    entries: &[SessionFileEntry],
+    ref_str: &str,
+) -> Option<AppError> {
     let recorded = conn.query_row(
         "SELECT pid FROM instance_claims WHERE id = ?1 ORDER BY created_at DESC LIMIT 1",
         params![ref_str],
@@ -1138,32 +1436,37 @@ pub fn claude_absence_in(
     );
     match recorded {
         Ok(pid) => {
-            return AppError::Gone {
+            return Some(AppError::Gone {
                 session_id: ref_str.to_string(),
                 pid,
-            }
+            })
         }
         Err(rusqlite::Error::QueryReturnedNoRows) => {}
-        Err(e) => return AppError::Internal(e.to_string()),
+        Err(e) => return Some(claim_db_error(e)),
     }
-    // A bare ID no Claude process here was ever observed presenting is `not_found` (A14, XS3),
-    // even when a session file still names it.
     match storage::seen_instance(conn, ref_str, 0, 0) {
-        Ok(Some(seen)) if seen.harness == "claude" => {}
-        Ok(_) => return AppError::NotFound(ref_str.to_string()),
-        Err(e) => return AppError::Internal(e.to_string()),
+        Ok(Some(seen)) if seen.harness == "claude" => gone_entry(entries, ref_str),
+        Ok(_) => Some(AppError::NotFound(ref_str.to_string())),
+        Err(e) => Some(claim_db_error(e)),
     }
+}
 
-    for entry in registry::read_session_entries(sessions_dirs) {
-        if entry.session_id == ref_str || entry.name.as_deref() == Some(ref_str) {
-            return AppError::Gone {
-                session_id: entry.session_id,
-                pid: entry.pid,
-            };
-        }
-    }
+fn gone_entry(entries: &[SessionFileEntry], ref_str: &str) -> Option<AppError> {
+    entries
+        .iter()
+        .find(|entry| entry.session_id == ref_str || entry.name.as_deref() == Some(ref_str))
+        .map(|entry| AppError::Gone {
+            session_id: entry.session_id.clone(),
+            pid: entry.pid,
+        })
+}
 
-    AppError::NotFound(ref_str.to_string())
+pub(crate) fn claude_absence_from_files(
+    sessions_dirs: &(impl SessionDirs + ?Sized),
+    ref_str: &str,
+) -> AppError {
+    gone_entry(&registry::read_session_entries(sessions_dirs), ref_str)
+        .unwrap_or_else(|| AppError::NotFound(ref_str.to_string()))
 }
 
 /// Resolves a Claude session reference against one scan's live pairs: by instance ID,
@@ -1175,20 +1478,31 @@ pub fn resolve_claude_in(
     node_name: &str,
     ref_str: &str,
 ) -> Result<ClaudeTarget, AppError> {
+    resolve_claude_in_snapshot(conn, &[], active_pairs, node_name, ref_str)
+        .map_err(|error| error.unwrap_or_else(|| claude_absence_from_files(sessions_dirs, ref_str)))
+}
+
+fn resolve_claude_in_snapshot(
+    conn: &Connection,
+    entries: &[SessionFileEntry],
+    active_pairs: &[(InstanceClaim, SessionFileEntry)],
+    node_name: &str,
+    ref_str: &str,
+) -> Result<ClaudeTarget, Option<AppError>> {
     if let Some(res) = resolve_claude_id_in(conn, active_pairs, node_name, ref_str) {
-        return res;
+        return res.map_err(Some);
     }
     let mut labelled = claude_label_matches(active_pairs, ref_str);
     match labelled.len() {
-        0 => Err(claude_absence_in(conn, sessions_dirs, ref_str)),
+        0 => Err(claude_absence_in_snapshot(conn, entries, ref_str)),
         1 => Ok(labelled.remove(0)),
-        _ => Err(AppError::Ambiguous(
+        _ => Err(Some(AppError::Ambiguous(
             labelled
                 .iter()
                 .map(|(s, _)| format!("{}@{node_name}", s.session_id))
                 .collect::<Vec<_>>()
                 .join(", "),
-        )),
+        ))),
     }
 }
 
@@ -1199,8 +1513,126 @@ pub async fn resolve_claude_session_and_deliver(
     node_name: &str,
     ref_str: &str,
 ) -> Result<(Session, PathBuf), AppError> {
-    with_claims(db, proc_root, sessions_dirs, node_name, |conn, pairs| {
-        resolve_claude_in(conn, sessions_dirs, pairs, node_name, ref_str)
-    })
+    with_claim_snapshot(
+        db,
+        proc_root,
+        sessions_dirs,
+        node_name,
+        |conn, pairs, entries| resolve_claude_in_snapshot(conn, entries, pairs, node_name, ref_str),
+    )
     .await?
+    .map_err(|error| error.unwrap_or_else(|| claude_absence_from_files(sessions_dirs, ref_str)))
+}
+
+#[cfg(test)]
+mod lock_scope_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct MeteredRegistry<'a> {
+        db: &'a Mutex<Connection>,
+        entries: usize,
+        denied: Cell<usize>,
+        calls: Cell<usize>,
+        dirs: Vec<PathBuf>,
+    }
+
+    impl SessionDirs for MeteredRegistry<'_> {
+        fn to_dirs(&self) -> Vec<PathBuf> {
+            self.calls.set(self.calls.get() + 1);
+            for _ in 0..self.entries {
+                if self.db.try_lock().is_err() {
+                    self.denied.set(self.denied.get() + 1);
+                }
+            }
+            self.dirs.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn registry_observation_does_not_hold_the_primary_database() {
+        let conn = Connection::open_in_memory().unwrap();
+        storage::init_db(&conn).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let blocked = async |entries| {
+            let registry = MeteredRegistry {
+                db: &db,
+                entries,
+                denied: Cell::new(0),
+                calls: Cell::new(0),
+                dirs: Vec::new(),
+            };
+            with_claims(&db, Path::new("/proc"), &registry, "fixture", |_, pairs| {
+                assert!(pairs.is_empty());
+            })
+            .await
+            .unwrap();
+            registry.denied.get()
+        };
+        let observed = [blocked(8).await, blocked(2048).await];
+        eprintln!("denied acquisitions for 8 and 2048 synthetic reads: {observed:?}");
+        assert_eq!(
+            observed,
+            [0, 0],
+            "blocked primary DB acquisitions at N=8 and N=2048"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_snapshot_reuses_stable_registry_and_rechecks_replaced_entry() {
+        let conn = Connection::open_in_memory().unwrap();
+        storage::init_db(&conn).unwrap();
+        let db = Arc::new(Mutex::new(conn));
+        let fixture = tempfile::tempdir().unwrap();
+        let proc_root = fixture.path().join("proc");
+        let sessions = fixture.path().join("sessions");
+        std::fs::create_dir(&proc_root).unwrap();
+        std::fs::create_dir(&sessions).unwrap();
+        let entry = sessions.join("fixture.json");
+        let old = "11111111-1111-4111-8111-111111111111";
+        let new = "22222222-2222-4222-8222-222222222222";
+        let replace = |id: &str| {
+            let next = sessions.join("next");
+            std::fs::write(
+                &next,
+                serde_json::json!({
+                    "pid": 34, "sessionId": id, "cwd": "/", "status": "idle",
+                    "kind": "interactive", "startedAt": 1, "updatedAt": 1,
+                    "procStart": "1", "messagingSocketPath": fixture.path().join("claim.sock")
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::rename(next, &entry).unwrap();
+        };
+        replace(old);
+        let registry = MeteredRegistry {
+            db: &db,
+            entries: 8,
+            denied: Cell::new(0),
+            calls: Cell::new(0),
+            dirs: vec![sessions.clone()],
+        };
+        in_claim_request(Some(ClaimRequest::new(&db)), async {
+            let scan = || async {
+                with_claims(&db, &proc_root, &registry, "fixture", |_, pairs| {
+                    assert_eq!(pairs.len(), 1);
+                    pairs[0].0.address()
+                })
+                .await
+                .unwrap()
+            };
+            assert_eq!(scan().await, old);
+            assert_eq!(scan().await, old);
+            assert_eq!(registry.calls.get(), 1);
+            replace(new);
+            assert_eq!(scan().await, new);
+            assert_eq!(registry.calls.get(), 2);
+            assert_eq!(registry.denied.get(), 0);
+            let conn = db.lock().unwrap();
+            assert!(get_active_claims_for_id(&conn, old).unwrap().is_empty());
+            assert_eq!(get_active_claims_for_id(&conn, new).unwrap().len(), 1);
+        })
+        .await;
+    }
 }
