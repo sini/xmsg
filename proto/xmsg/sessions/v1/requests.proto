@@ -54,6 +54,13 @@ enum WorkspaceRelation {
   WORKSPACE_RELATION_UNAVAILABLE = 4;
 }
 
+// Each kind occurs at most once. Unknown cases are never decision evidence.
+message PolicyFact {
+  oneof fact {
+    WorkspaceRelation workspace_relation = 1;
+  }
+}
+
 message PendingRequest {
   RequestRef request = 1;
   ReviewAction action = 2;
@@ -61,7 +68,8 @@ message PendingRequest {
   RequestCapability capability = 4;
   repeated PermissionDecision allowed = 5; // Empty unless DECIDE.
   optional int64 expires_unix_ms = 6;
-  WorkspaceRelation workspace_relation = 7; // Subject to current review visibility.
+  // At most 8 entries and 256 encoded bytes including field tags and lengths.
+  repeated PolicyFact policy_facts = 7;
 }
 
 // Recheck membership and visibility at release, including cached continuations.
