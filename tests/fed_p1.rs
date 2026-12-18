@@ -4401,3 +4401,217 @@ async fn test_n7_f6_cert_key_required() {
         "Stderr must state cert/key requirement, got: {stderr}"
     );
 }
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+async fn routed_v1_real_worker_commits_and_settles_custody() {
+    const ORIGIN: &str = "fixture-origin";
+    const HUB: &str = "fixture-hub";
+    const LEAF: &str = "fixture-leaf";
+    const PRINCIPAL: &str = "fixture-sender";
+    const SERVICE: &str = "fixture-service";
+    let origin_credentials = generate_self_signed_ed25519(ORIGIN).unwrap();
+    let hub_credentials = generate_self_signed_ed25519(HUB).unwrap();
+    let leaf_credentials = generate_self_signed_ed25519(LEAF).unwrap();
+    let hub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_addr = hub_listener.local_addr().unwrap().to_string();
+    let peer = |name: &str, pin: &str, address: String, allow: &[&str]| PeerConfig {
+        name: name.into(),
+        address,
+        pin: Some(pin.into()),
+        ca: None,
+        identities: None,
+        allow: allow.iter().map(|op| (*op).into()).collect(),
+        observe_labels: false,
+        from: None,
+        leaf: false,
+        principals: vec![],
+        targets: None,
+        dial: None,
+    };
+    let mut leaf_peer = peer(LEAF, &leaf_credentials.2, String::new(), &["send"]);
+    leaf_peer.leaf = true;
+    let hub = create_test_node_full(
+        HUB,
+        "0199cecf-000b-7000-8000-00000000000b",
+        vec![
+            peer(
+                ORIGIN,
+                &origin_credentials.2,
+                String::new(),
+                &["send", "forward"],
+            ),
+            leaf_peer,
+        ],
+        Some(hub_listener),
+        Some(hub_credentials.clone()),
+    )
+    .await;
+    let origin = create_test_node_full(
+        ORIGIN,
+        "0199cecf-000a-7000-8000-00000000000a",
+        vec![peer(HUB, &hub_credentials.2, hub_addr.clone(), &["send"])],
+        None,
+        Some(origin_credentials),
+    )
+    .await;
+    let mut outbound = peer(HUB, &hub_credentials.2, hub_addr, &["send", "relayed"]);
+    outbound.dial = Some("outbound".into());
+    let leaf = create_test_node_full(
+        LEAF,
+        "0199cecf-000c-7000-8000-00000000000c",
+        vec![outbound],
+        None,
+        Some(leaf_credentials),
+    )
+    .await;
+    let enrolled_origin = hub
+        .fed_state
+        .current_peers()
+        .canonical_name(ORIGIN)
+        .unwrap()
+        .to_owned();
+    for node in [&hub, &leaf] {
+        let db = rusqlite::Connection::open(node._tmp_dir.path().join("fixture.sqlite")).unwrap();
+        storage::init_db(&db).unwrap();
+        *node.db.lock().unwrap() = db;
+    }
+    assert!(!xmsg::fed::routed_send::receives(&leaf.fed_state, HUB));
+    xmsg::fed::routed_send::inject_hub(
+        &hub.fed_state,
+        LEAF,
+        storage::Origin::service(PRINCIPAL, &enrolled_origin),
+        SERVICE,
+        "fixture-context:1",
+    );
+    let envelope = FedEnvelope {
+        v: xmsg::fed::WIRE_VERSION,
+        id: ulid::Ulid::new().to_string(),
+        origin: storage::Origin::service(PRINCIPAL, ORIGIN),
+        to: FedTarget {
+            r#ref: format!("{SERVICE}@{LEAF}"),
+        },
+        body: "synthetic milestone text".into(),
+        attachments: vec![],
+        thread_id: "fixture-thread".into(),
+        created_at: storage::now_epoch_secs(),
+        forwarded: None,
+    };
+    let result = send_federated_message(&origin.fed_state, HUB, &envelope)
+        .await
+        .unwrap();
+    assert_eq!(result.outcome.as_deref(), Some("queued"));
+    assert_eq!(result.message_id, envelope.id);
+
+    assert!(xmsg::fed::get_federated_inbox(&leaf.fed_state, HUB, 0)
+        .await
+        .unwrap()
+        .is_none());
+    xmsg::fed::routed_send::inject_recipient(
+        &leaf.fed_state,
+        HUB,
+        &enrolled_origin,
+        PRINCIPAL,
+        SERVICE,
+    );
+
+    for node in [&hub, &leaf] {
+        let mut db = node.db.lock().unwrap();
+        drop(std::mem::replace(
+            &mut *db,
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        *db = rusqlite::Connection::open(node._tmp_dir.path().join("fixture.sqlite")).unwrap();
+        storage::init_db(&db).unwrap();
+    }
+    let pid = std::process::id();
+    leaf.fed_state.svc_store.write().unwrap().insert(
+        SERVICE.into(),
+        xmsg::svc::SvcSessionInfo {
+            session_id: SERVICE.into(),
+            name: SERVICE.into(),
+            pid,
+            starttime: xmsg::process::starttime(&leaf.fed_state.agy_config.proc_root, pid).unwrap(),
+            cwd: "/fixture".into(),
+            registered_at: storage::now_epoch_secs(),
+            token: xmsg::svc::next_svc_token(),
+            liveness: None,
+        },
+    );
+    fs::set_permissions(leaf._tmp_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let observer = xmsg::observe::Observer::start(
+        &leaf.db,
+        &leaf._tmp_dir.path().join("fixture-observe.sqlite"),
+        LEAF,
+        Default::default(),
+    );
+    let mut notifications = leaf.fed_state.svc_notify_tx.subscribe();
+    assert!(storage::get_message(&leaf.db.lock().unwrap(), &envelope.id)
+        .unwrap()
+        .is_none());
+    assert!(
+        storage::get_next_pending_svc_message(&leaf.db.lock().unwrap(), SERVICE)
+            .unwrap()
+            .is_none()
+    );
+    assert!(notifications.try_recv().is_err());
+    let worker = tokio::spawn(xmsg::fed::run_outbound_peer_pull_loop(
+        leaf.fed_state.clone(),
+        HUB.into(),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        assert_eq!(notifications.recv().await.unwrap(), SERVICE);
+        loop {
+            let count: i64 = hub
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT count(*) FROM routed_mailbox", [], |row| row.get(0))
+                .unwrap();
+            if count == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    assert!(notifications.try_recv().is_err());
+    assert!(observer.flush_for_test(Duration::from_secs(3)));
+    assert!(observer
+        .page(Default::default())
+        .unwrap()
+        .events
+        .iter()
+        .any(|event| { event.observation.message_id.as_deref() == Some(envelope.id.as_str()) }));
+    let receipt = storage::get_next_pending_svc_message(&leaf.db.lock().unwrap(), SERVICE)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(receipt.id, envelope.id);
+    assert_eq!(
+        storage::get_message(&leaf.db.lock().unwrap(), &envelope.id)
+            .unwrap()
+            .unwrap()
+            .thread_id,
+        envelope.thread_id
+    );
+    assert_eq!(receipt.origin.node, enrolled_origin);
+    assert_eq!(receipt.origin.service.as_deref(), Some(PRINCIPAL));
+    assert_eq!(receipt.text, envelope.body);
+    assert!(receipt.delivered_at.is_none());
+    let db = leaf.db.lock().unwrap();
+    let receipts: i64 = db
+        .query_row("SELECT count(*) FROM routed_effect_receipt", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(receipts, 1);
+    assert!(storage::ack_svc_message(&db, SERVICE, &receipt.id).unwrap());
+    assert!(storage::get_next_pending_svc_message(&db, SERVICE)
+        .unwrap()
+        .is_none());
+    assert!(storage::is_svc_message_acked(&db, &receipt.id).unwrap());
+}

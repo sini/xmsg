@@ -24,6 +24,10 @@ use crate::error::AppError;
 use crate::inbox::{self, DeliveryResponse};
 use crate::storage::{self, MessageRecord};
 
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod routed_send;
+
 #[derive(Deserialize)]
 struct WireErrorResponse {
     #[serde(default)]
@@ -3094,6 +3098,9 @@ pub struct FedInboxMessage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FedInboxItem {
+    #[cfg(feature = "test-hooks")]
+    #[serde(skip)]
+    Routed(routed_send::RoutedTextSend),
     Message(FedInboxMessage),
     Observe {
         request: crate::observe_relay::Control,
@@ -3633,7 +3640,10 @@ pub fn build_fed_router(fed_state: Arc<FedState>) -> Router {
     let observe = crate::observe_fed::router(fed_state.clone());
     let relay = crate::observe_relay::router(fed_state.clone());
     let max_body_limit = fed_state.max_body + 4096 + 8 * 330;
-    Router::new()
+    let router = Router::new();
+    #[cfg(feature = "test-hooks")]
+    let router = router.route(routed_send::ACK_PATH, post(routed_send::ack_handler));
+    router
         .route(
             "/fed/v2/attachments/{item}/{index}",
             get(fed_attachment_handler),
@@ -5157,6 +5167,8 @@ async fn fed_list_answer_handler(
 
 #[derive(Debug, Deserialize)]
 pub struct FedInboxQuery {
+    #[cfg(feature = "test-hooks")]
+    pub routed: Option<u8>,
     pub wait: Option<u64>,
     pub control: Option<bool>,
     pub observe_relay: Option<u8>,
@@ -5174,6 +5186,24 @@ async fn fed_get_inbox_handler(
 
     if !peer_cfg.leaf {
         return Err(AppError::OpDenied("peer is not a leaf".to_string()));
+    }
+
+    #[cfg(feature = "test-hooks")]
+    if query.routed.is_some() && routed_send::serves(&fed_state, &peer.name) {
+        if query.routed != Some(1) || query.control == Some(true) {
+            return Err(routed_send::refused());
+        }
+        if !fed_state
+            .rate_limiter
+            .check_and_consume(&peer.name, Some(&format!("inbox:{}", peer.name)))
+        {
+            return Err(routed_send::refused());
+        }
+        return Ok((
+            [(routed_send::HEADER, "1")],
+            Json(routed_send::next(&fed_state, &peer.name)?),
+        )
+            .into_response());
     }
 
     let admitted = if query.control == Some(true) {
@@ -5387,6 +5417,19 @@ fn queue_leaf_mailbox_message_inner(
     from_name: &str,
     in_reply_to: Option<&str>,
 ) -> Result<DeliveryResponse, AppError> {
+    #[cfg(feature = "test-hooks")]
+    if in_reply_to.is_none() {
+        if let Some(result) = routed_send::enqueue(fed_state, peer_name, target_ref, envelope) {
+            result?;
+            return Ok(DeliveryResponse {
+                session_id: target_ref.to_string(),
+                from_name: from_name.to_string(),
+                bytes: envelope.body.len(),
+                message_id: envelope.id.clone(),
+                outcome: Some("queued".into()),
+            });
+        }
+    }
     let db = fed_state
         .db
         .lock()
@@ -6351,6 +6394,11 @@ pub(crate) async fn get_federated_inbox_witnessed(
         .ok_or_else(|| AppError::UnknownPeer(peer_name.to_string()))?;
     let peer_name = peer.name.as_str();
 
+    #[cfg(feature = "test-hooks")]
+    let quiet = routed_send::receives(fed_state, peer_name);
+    #[cfg(feature = "test-hooks")]
+    let routed = quiet && control != Some(true);
+
     let poll_fut = async {
         let crate::discovery::dial::PreparedDirect {
             stream: tls_stream,
@@ -6401,6 +6449,12 @@ pub(crate) async fn get_federated_inbox_witnessed(
             ""
         };
         let uri = format!("/fed/v2/inbox?wait={wait_secs}{mode}{capability}");
+        #[cfg(feature = "test-hooks")]
+        let uri = if routed {
+            format!("{uri}&routed=1")
+        } else {
+            uri
+        };
         let req = hyper::Request::builder()
             .method("GET")
             .uri(uri)
@@ -6413,6 +6467,20 @@ pub(crate) async fn get_federated_inbox_witnessed(
             .await
             .map_err(|e| AppError::PeerUnreachable(format!("Request failed: {e}")))?;
 
+        #[cfg(feature = "test-hooks")]
+        if routed
+            && (!resp.status().is_success()
+                || resp
+                    .headers()
+                    .get(routed_send::HEADER)
+                    .is_none_or(|v| v != "1"))
+        {
+            return Err(routed_send::refused());
+        }
+        #[cfg(feature = "test-hooks")]
+        if quiet && !resp.status().is_success() {
+            return Err(routed_send::refused());
+        }
         let status = resp.status();
         let max_limit = if advertise {
             8192
@@ -6448,9 +6516,23 @@ pub(crate) async fn get_federated_inbox_witnessed(
             })?
             .to_bytes();
 
+        #[cfg(feature = "test-hooks")]
+        if routed {
+            let item = serde_json::from_slice::<Option<routed_send::RoutedInboxItem>>(&body_bytes)
+                .map_err(|_| routed_send::refused())?;
+            return Ok((
+                item.map(|routed_send::RoutedInboxItem::RoutedV1(item)| FedInboxItem::Routed(item)),
+                None,
+            ));
+        }
         if status.is_success() {
-            let msg: Option<FedInboxItem> = serde_json::from_slice(&body_bytes)
-                .map_err(|e| AppError::Internal(format!("failed to parse inbox message: {e}")))?;
+            let msg: Option<FedInboxItem> = serde_json::from_slice(&body_bytes).map_err(|e| {
+                #[cfg(feature = "test-hooks")]
+                if quiet {
+                    return routed_send::refused();
+                }
+                AppError::Internal(format!("failed to parse inbox message: {e}"))
+            })?;
             #[cfg(any(test, feature = "test-hooks"))]
             if advertise {
                 if let Some(controls) =
@@ -6512,6 +6594,21 @@ pub async fn ack_federated_inbox(
     peer_name: &str,
     message_id: &str,
 ) -> Result<(), AppError> {
+    ack_federated_inbox_at(
+        fed_state,
+        peer_name,
+        &format!("/fed/v2/inbox/{message_id}/ack"),
+        false,
+    )
+    .await
+}
+
+async fn ack_federated_inbox_at(
+    fed_state: &FedState,
+    peer_name: &str,
+    uri: &str,
+    quiet: bool,
+) -> Result<(), AppError> {
     let current_peers = fed_state.current_peers();
     let peer = current_peers
         .get(peer_name)
@@ -6537,7 +6634,6 @@ pub async fn ack_federated_inbox(
             }
         });
 
-        let uri = format!("/fed/v2/inbox/{message_id}/ack");
         let req = hyper::Request::builder()
             .method("POST")
             .uri(uri)
@@ -6550,6 +6646,13 @@ pub async fn ack_federated_inbox(
             .await
             .map_err(|e| AppError::PeerUnreachable(format!("Request failed: {e}")))?;
 
+        if quiet {
+            return if resp.status() == StatusCode::NO_CONTENT {
+                Ok(())
+            } else {
+                Err(AppError::OpDenied("routed custody unconfirmed".into()))
+            };
+        }
         let status = resp.status();
         let max_limit = 4096;
         let limited = http_body_util::Limited::new(resp.into_body(), max_limit);
@@ -6815,6 +6918,16 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 backoff_millis = 100;
                 answer_list_query_mode(&fed_state, &peer_name, &query, v.unwrap_or(1), read_only)
                     .await;
+            }
+            #[cfg(feature = "test-hooks")]
+            Ok(Some(FedInboxItem::Routed(item))) => {
+                if routed_send::receive(&fed_state, &peer_name, &item)
+                    .await
+                    .is_err()
+                {
+                    debug!("routed custody unconfirmed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             }
             Ok(Some(FedInboxItem::Message(msg))) => {
                 backoff_millis = 100;
@@ -7189,9 +7302,20 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 }
             }
             Ok(None) => {
+                #[cfg(feature = "test-hooks")]
+                if routed_send::receives(&fed_state, &peer_name) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
                 backoff_millis = 100;
             }
             Err(e) => {
+                #[cfg(feature = "test-hooks")]
+                if routed_send::receives(&fed_state, &peer_name) {
+                    debug!("routed custody unconfirmed");
+                    tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
+                    backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                    continue;
+                }
                 tracing::warn!(
                     "Outbound pull loop error from hub {}: {e}, retrying in {backoff_millis}ms",
                     peer_name
@@ -9287,6 +9411,8 @@ pub(crate) fn spawn_control_answer(fs: &Arc<FedState>, peer: &str, item: FedInbo
                 answer_list_query_mode(&fs, &peer, &query, v.unwrap_or(1), read_only).await;
             });
         }
+        #[cfg(feature = "test-hooks")]
+        FedInboxItem::Routed(_) => {}
         FedInboxItem::Observe { .. } | FedInboxItem::Message(_) => {}
     }
 }
