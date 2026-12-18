@@ -436,7 +436,7 @@ async fn test_mcp_send_and_reply_with_derived_caller() {
             "name": "send",
             "arguments": {
                 "to": "target-agent",
-                "text": "Please report status on milestone 2"
+                "text": "REPORT: fixture checksum is 21."
             }
         }
     });
@@ -466,13 +466,14 @@ async fn test_mcp_send_and_reply_with_derived_caller() {
     let lines = harness.received_lines.lock().await;
     assert_eq!(lines.len(), 1);
     let inbox_line: InboxLine = serde_json::from_str(lines[0].trim()).unwrap();
+    println!("CL_RECEIVE {}", serde_json::json!(inbox_line.message.content));
     assert!(inbox_line.message.content.contains(
         "from-name=\"calling-orchestrator · 0199cecf-6000-7000-8000-000000006000@test-host\""
     ));
     assert!(inbox_line
         .message
         .content
-        .contains("Please report status on milestone 2"));
+        .contains("REPORT: fixture checksum is 21."));
     let expected_footer = format!(
         "[xmsg] ref=0199cecf-6000-7000-8000-000000006000@test-host message_id={message_id} — reply with the xmsg reply tool (tools: send, reply, list, replies)"
     );

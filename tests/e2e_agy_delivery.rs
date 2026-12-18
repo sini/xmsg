@@ -147,7 +147,7 @@ exit 0
         .post(&send_url)
         .json(&serde_json::json!({"to": conv_id,
             "from": "claude-orch",
-            "text": "Hello Antigravity session!"
+            "text": "REPORT: fixture checksum is 21."
         }))
         .send()
         .await
@@ -161,9 +161,10 @@ exit 0
 
     // Verify argv: contains session, title, and envelope; NEVER contains csrf_token
     let captured_argv = fs::read_to_string(&argv_log).unwrap();
+    println!("AGY_RECEIVE {}", serde_json::json!(captured_argv));
     assert!(captured_argv.contains("agentapi send-message --title claude-orch · anon@test-host"));
     assert!(captured_argv.contains(conv_id));
-    assert!(captured_argv.contains(&format!("[xmsg] from=claude-orch · anon@test-host message_id={msg_id} — reply with the xmsg reply tool (tools: send, reply, list, replies)\n\nHello Antigravity session!")));
+    assert!(captured_argv.contains(&format!("[xmsg] from=claude-orch · anon@test-host message_id={msg_id} — reply with the xmsg reply tool (tools: send, reply, list, replies)\n\nREPORT: fixture checksum is 21.")));
     assert!(
         !captured_argv.contains("super-secret-token-xyz"),
         "Security Invariant: CSRF token MUST NOT appear in argv"

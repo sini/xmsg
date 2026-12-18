@@ -252,7 +252,7 @@ async fn test_e2e_pi_registration_delivery_and_reply_flow() {
         .post(format!("http://127.0.0.1:{http_port}/v1/messages"))
         .json(&serde_json::json!({"to": "worker-one",
             "from": "alice-orch",
-            "text": "Hello Pi agent, please run unit tests!"
+            "text": "REPORT: fixture checksum is 21."
         }))
         .send()
         .await
@@ -275,9 +275,10 @@ async fn test_e2e_pi_registration_delivery_and_reply_flow() {
     assert_eq!(delivered_val["action"], "deliver");
     assert_eq!(delivered_val["messageId"], message_id);
     let envelope = delivered_val["envelope"].as_str().unwrap();
+    println!("PI_RECEIVE {}", serde_json::json!(envelope));
     assert!(envelope.contains("[xmsg] from=alice-orch · anon@test-host message_id="));
     assert!(envelope.contains("reply with the xmsg reply tool"));
-    assert!(envelope.contains("Hello Pi agent, please run unit tests!"));
+    assert!(envelope.contains("REPORT: fixture checksum is 21."));
 
     // 8a. Red Demo 1: an HTTP caller cannot reply for the pi session. The reply route
     // exists (A13), but an anonymous caller has received nothing (A15) and the old body,

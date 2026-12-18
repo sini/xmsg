@@ -1100,7 +1100,7 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
         } else {
             ulid::Ulid::new().to_string()
         };
-        let text = "synthetic direct-hop instruction";
+        let text = "REPORT: fixture checksum is 21.";
         let now = storage::now_epoch_secs();
         let mut msg = serde_json::json!({
             "v":xmsg::fed::WIRE_VERSION,"id":id,"origin":{"service":"mission-control","node":"mc-leaf"},
@@ -1160,6 +1160,7 @@ async fn owner_attested_send_direct_mtls_only_marks_the_live_exact_endpoint() {
         .unwrap();
         let line: Value = serde_json::from_str(&inbox.lock().unwrap()[deliveries - 1]).unwrap();
         let content = line["message"]["content"].as_str().unwrap();
+        if matches!(arm, "valid" | "relay") { println!("MC_CAPTURE {arm} {}", serde_json::json!(content)); }
         assert_eq!(
             content.contains("authority=\"mc-attested-owner\""),
             marked,
