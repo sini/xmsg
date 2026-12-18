@@ -6,21 +6,36 @@ from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from xmsg.sessions.v1 import control_pb2 as c
 from xmsg.sessions.v1 import decision_history_pb2 as h
 from xmsg.sessions.v1 import session_pb2 as s
+from xmsg.sessions.v1 import requests_pb2 as r
 
 from controls import Owner
 
 
-def old_command_type():
-    # Pin the generated descriptor before tag 5, including its tag-4 action.
+def old_command_type(before=5):
+    # Reconstruct both pinned predecessors.
     file = descriptor_pb2.FileDescriptorProto()
     c.DESCRIPTOR.CopyToProto(file)
     command = next(m for m in file.message_type if m.name == "Command")
+    assert command.field[-1].number == 6 and file.message_type[-1].name == "DecideRequest"
+    assert file.dependency[-1] == "xmsg/sessions/v1/decision_history.proto"
+    del command.field[-1]
+    del file.message_type[-1]
+    del file.dependency[-1]
+    assert sha256(file.SerializeToString(deterministic=True)).hexdigest() == (
+        "6112285b5d4773c4c7c60ff0c8c4692d22e21c6638cea6d8466f51cd357f816d"
+    )
+    if before == 6:
+        return decoder(file)
     assert command.field[-1].number == 5 and file.message_type[-1].name == "DeclineHeldIntent"
     del command.field[-1]
     del file.message_type[-1]
     assert sha256(file.SerializeToString(deterministic=True)).hexdigest() == (
         "4801bd03f2eb4d9c1cbd42152daa5dd0b8fcf305713ef1c1fa595db9725dc4cc"
     )
+    return decoder(file)
+
+
+def decoder(file):
     pool = descriptor_pool.DescriptorPool()
     pool.AddSerializedFile(s.DESCRIPTOR.serialized_pb)
     return message_factory.GetMessageClass(pool.Add(file).message_types_by_name["Command"])
@@ -112,6 +127,20 @@ def reject(fn, *args):
 
 if __name__ == "__main__":
     assert __debug__
+    pre6 = old_command_type(before=6)
+    bound = c.Command(key=c.OperationKey(operation_id="client-1"), decide_request=c.DecideRequest(
+        request=h.RequestRef(source_id="node", request_id=b"id", revision=b"revision",
+                             target=h.DecisionTarget(endpoint=h.DecisionEndpoint(
+                                 node="node", endpoint="session", state_epoch="epoch", incarnation=7))),
+        decision=c.PERMISSION_DECISION_ALLOW_ONCE))
+    unknown = pre6.FromString(bound.SerializeToString())
+    assert unknown.WhichOneof("action") is None
+    assert c.Command.FromString(unknown.SerializeToString()) == bound
+    unsupported = Owner()
+    for item in (unknown, bound):
+        assert unsupported.Prepare(item, None).failure == c.COMMAND_FAILURE_UNSUPPORTED
+    assert not unsupported.records and not unsupported.effects
+    print("PASS pre-6 decoder cannot reinterpret the bound decision, no effects")
     old = old_command_type()
     hold = b"r_" + b"0" * 32
     cmd = decline("sender", hold, b"x" * 32)
@@ -162,6 +191,29 @@ if __name__ == "__main__":
     req.page_size = 51
     reject(check_page, req, more)
     assert set(h.DecisionFact.DESCRIPTOR.fields_by_name) == {
-        "event_id", "target", "kind", "outcome", "settled_unix_ms", "display_actor"
+        "event_id", "target", "kind", "outcome", "settled_unix_ms", "display_actor", "evidence"
     }
+    assert set(h.DecisionEvidence.DESCRIPTOR.fields_by_name) == {"request", "actor_ref", "delegation_ref"}
+    assert not fact.HasField("evidence")
+    ref = bound.decide_request.request
+    assert ref.target.WhichOneof("selector") == "endpoint"
+    pending = r.PendingRequest(request=ref, action=c.REVIEW_ACTION_READ,
+                               scope=r.RequestScope(resource=r.RequestScope.RESOURCE_FILE,
+                                                    resource_ref=b"resource", extent=r.RequestScope.EXTENT_SINGLE_REQUEST),
+                               capability=r.REQUEST_CAPABILITY_DECIDE, allowed=[c.PERMISSION_DECISION_ALLOW_ONCE, c.PERMISSION_DECISION_DENY])
+    frames = [
+        r.RequestFrame(snapshot=r.RequestSnapshot(pending=[pending], next_before=b"older")),
+        r.RequestFrame(ready=r.RequestReady(after=b"cut")),
+        r.RequestFrame(change=r.RequestChange(after=b"a", decision_withdrawn=ref)),
+        r.RequestFrame(change=r.RequestChange(after=b"b", removed=ref)),
+        r.RequestFrame(gap=r.REQUEST_GAP_LAGGED),
+    ]
+    decoded = [r.RequestFrame.FromString(frame.SerializeToString()) for frame in frames]
+    assert decoded == frames
+    assert [frame.change.WhichOneof("change") for frame in decoded[2:4]] == ["decision_withdrawn", "removed"]
+    audit = h.DecisionFact(target=ref.target, kind=h.DECISION_KIND_PERMISSION,
+                           outcome=h.DECISION_OUTCOME_ALLOWED_ONCE, event_id=b"event", settled_unix_ms=1,
+                           evidence=h.DecisionEvidence(request=ref, actor_ref=b"classifier", delegation_ref=b"grant"))
+    assert h.DecisionFact.FromString(audit.SerializeToString()).evidence.request == ref
+    print("PASS request wire shapes: endpoint without turn, withdrawal vs removal, correlated evidence")
     print("PASS per-source decisions, exact filter, completion, gap, reset, refusal, cursor and bounds controls")
