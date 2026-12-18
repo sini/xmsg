@@ -24,6 +24,9 @@ else:
         connection.sendall(b"hello")
         assert connection.recv(512).decode() == os.environ["CODEX_HOME"]
     runtime = Path(args[1].removeprefix("unix://")).parent
-    (runtime / "policy").write_text(args[args.index("--sandbox") + 1])
+    # The policy name is the readiness signal for both managed-backend tests.
+    staged = runtime / "policy.tmp"
+    staged.write_text(args[args.index("--sandbox") + 1])
+    staged.replace(runtime / "policy")
     while not (runtime / "exit").exists():
         time.sleep(.02)

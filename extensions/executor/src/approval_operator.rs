@@ -12,6 +12,7 @@ use std::{
     os::fd::AsRawFd,
     time::{Duration, Instant},
 };
+use xmsg::client::caller_attribution as wire;
 
 fn failure(_: impl std::fmt::Display) -> ErrorCode {
     ErrorCode::ApprovalChannelRequired
@@ -79,7 +80,14 @@ pub(crate) fn request<B: serde::Serialize, R: serde::de::DeserializeOwned>(
     proof: &[u8],
     body: &B,
 ) -> Result<R, ErrorCode> {
-    exchange(socket, Some(proof), body, false, REQUEST_ATTEMPT_TIMEOUT)
+    exchange(
+        socket,
+        Some(proof),
+        body,
+        false,
+        REQUEST_ATTEMPT_TIMEOUT,
+        wire::connect,
+    )
 }
 
 pub(crate) fn lifecycle_request(
@@ -94,12 +102,25 @@ pub(crate) fn lifecycle_request_with_timeout(
     call: &crate::control::LifecycleCall,
     timeout: Duration,
 ) -> Result<ControlReply, ErrorCode> {
+    lifecycle_request_via(socket, call, timeout, wire::connect)
+}
+
+fn lifecycle_request_via(
+    socket: &std::path::Path,
+    call: &crate::control::LifecycleCall,
+    timeout: Duration,
+    connect: impl FnMut(
+        &std::path::Path,
+        Instant,
+    ) -> Result<std::os::unix::net::UnixStream, wire::FailureReason>,
+) -> Result<ControlReply, ErrorCode> {
     exchange(
         socket,
         None,
         call,
         is_safe_read(&call.request.action),
         timeout,
+        connect,
     )
 }
 
@@ -171,8 +192,11 @@ fn exchange<B: serde::Serialize, R: serde::de::DeserializeOwned>(
     body: &B,
     safe_read: bool,
     timeout: Duration,
+    mut connect: impl FnMut(
+        &std::path::Path,
+        Instant,
+    ) -> Result<std::os::unix::net::UnixStream, wire::FailureReason>,
 ) -> Result<R, ErrorCode> {
-    use xmsg::client::caller_attribution as wire;
     let uid = xmsg::client::current_uid();
     let socket = crate::unix::private_parent(socket, uid)?;
     let encoded = serde_json::to_vec(body).map_err(|error| {
@@ -210,7 +234,7 @@ fn exchange<B: serde::Serialize, R: serde::de::DeserializeOwned>(
             }
             Err(code) => return Err(code),
         }
-        let mut stream = match wire::connect(&socket, expires) {
+        let mut stream = match connect(&socket, expires) {
             Ok(stream) => stream,
             Err(_) => {
                 if attempt + 1 < REQUEST_MAX_ATTEMPTS {
@@ -463,6 +487,7 @@ mod tests {
             &serde_json::json!({}),
             false,
             Duration::from_secs(2),
+            wire::connect,
         );
         assert_eq!(result.unwrap_err(), ErrorCode::OutcomeUnknown);
         assert!(started.elapsed() < Duration::from_secs(3));
@@ -691,10 +716,6 @@ mod tests {
     fn lifecycle_request_retries_safe_reads_with_backoff() {
         let _watchdog = join_watchdog();
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
-        };
         let root = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let socket = root.path().join("lifecycle.sock");
@@ -714,32 +735,44 @@ mod tests {
             },
             caller_context: None,
         };
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let server_attempts = Arc::clone(&attempts);
+        // A failed dial consumes an attempt without reaching accept. Isolate the three wire exchanges.
+        listener.set_nonblocking(true).unwrap();
+        let (clients, servers): (Vec<_>, Vec<_>) = (0..3)
+            .map(|_| {
+                let client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+                let (server, _) = listener.accept().unwrap();
+                (client, server)
+            })
+            .unzip();
+        let expected = serde_json::to_vec(&call).unwrap();
         let reply = std::thread::scope(|scope| {
             scope.spawn(move || {
-                for idx in 0..3 {
-                    let (mut stream, _) = listener.accept().unwrap();
-                    server_attempts.fetch_add(1, Ordering::SeqCst);
-                    let mut buf = [0u8; 4096];
-                    let _ = std::io::Read::read(&mut stream, &mut buf);
-                    if idx < 2 {
-                        drop(stream);
-                        continue;
+                for (idx, mut stream) in servers.into_iter().enumerate() {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let mut io = crate::supervisor::DeadlineIo::new(&mut stream, deadline).unwrap();
+                    let request = crate::unix::line(
+                        &mut BufReader::new(&mut io),
+                        crate::framing::MAX_FRAME_BYTES,
+                    )
+                    .unwrap_or_else(|err| panic!("safe read attempt {}: {err:?}", idx + 1));
+                    assert_eq!(request, expected);
+                    if idx == 2 {
+                        let mut body = serde_json::to_vec(&crate::unix::WireReply::Ok {
+                            result: fake_control_reply("safe-read"),
+                        })
+                        .unwrap();
+                        body.push(b'\n');
+                        io.write_all(&body).unwrap();
                     }
-                    let mut body = serde_json::to_vec(&crate::unix::WireReply::Ok {
-                        result: fake_control_reply("safe-read"),
-                    })
-                    .unwrap();
-                    body.push(b'\n');
-                    stream.write_all(&body).unwrap();
                 }
             });
-            lifecycle_request_with_timeout(&socket, &call, Duration::from_millis(500))
+            let mut clients = clients.into_iter();
+            lifecycle_request_via(&socket, &call, Duration::from_millis(500), move |_, _| {
+                Ok(clients.next().expect("unexpected fourth safe-read attempt"))
+            })
         })
         .unwrap();
         assert_eq!(reply.request_id, "safe-read");
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
 
     #[test]
