@@ -14,7 +14,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/sessions/v1/requests.proto.
  */
 export const file_xmsg_sessions_v1_requests: GenFile = /*@__PURE__*/
-  fileDesc("Ch94bXNnL3Nlc3Npb25zL3YxL3JlcXVlc3RzLnByb3RvEhB4bXNnLnNlc3Npb25zLnYxInkKEFJlcXVlc3RTZWxlY3Rpb24SEQoJc291cmNlX2lkGAEgASgJEhAKCHNjb3BlX2lkGAIgASgJEhAKBmJlZm9yZRgDIAEoDEgAEg8KBWFmdGVyGAQgASgMSAASEQoJcGFnZV9zaXplGAUgASgNQgoKCHBvc2l0aW9uItACCgxSZXF1ZXN0U2NvcGUSOQoIcmVzb3VyY2UYASABKA4yJy54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RTY29wZS5SZXNvdXJjZRIUCgxyZXNvdXJjZV9yZWYYAiABKAwSNQoGZXh0ZW50GAMgASgOMiUueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2NvcGUuRXh0ZW50InsKCFJlc291cmNlEhgKFFJFU09VUkNFX1VOU1BFQ0lGSUVEEAASFAoQUkVTT1VSQ0VfUFJPQ0VTUxABEhEKDVJFU09VUkNFX0ZJTEUQAhIWChJSRVNPVVJDRV9ESVJFQ1RPUlkQAxIUChBSRVNPVVJDRV9ORVRXT1JLEAQiOwoGRXh0ZW50EhYKEkVYVEVOVF9VTlNQRUNJRklFRBAAEhkKFUVYVEVOVF9TSU5HTEVfUkVRVUVTVBABIsACCg5QZW5kaW5nUmVxdWVzdBItCgdyZXF1ZXN0GAEgASgLMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVmEi4KBmFjdGlvbhgCIAEoDjIeLnhtc2cuc2Vzc2lvbnMudjEuUmV2aWV3QWN0aW9uEi0KBXNjb3BlGAMgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2NvcGUSNwoKY2FwYWJpbGl0eRgEIAEoDjIjLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdENhcGFiaWxpdHkSNQoHYWxsb3dlZBgFIAMoDjIkLnhtc2cuc2Vzc2lvbnMudjEuUGVybWlzc2lvbkRlY2lzaW9uEhwKD2V4cGlyZXNfdW5peF9tcxgGIAEoA0gAiAEBQhIKEF9leHBpcmVzX3VuaXhfbXMiWQoPUmVxdWVzdFNuYXBzaG90EjEKB3BlbmRpbmcYASADKAsyIC54bXNnLnNlc3Npb25zLnYxLlBlbmRpbmdSZXF1ZXN0EhMKC25leHRfYmVmb3JlGAIgASgMIh0KDFJlcXVlc3RSZWFkeRINCgVhZnRlchgBIAEoDCLJAQoNUmVxdWVzdENoYW5nZRINCgVhZnRlchgBIAEoDBIyCgZ1cHNlcnQYAiABKAsyIC54bXNnLnNlc3Npb25zLnYxLlBlbmRpbmdSZXF1ZXN0SAASLwoHcmVtb3ZlZBgDIAEoCzIcLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdFJlZkgAEjoKEmRlY2lzaW9uX3dpdGhkcmF3bhgEIAEoCzIcLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdFJlZkgAQggKBmNoYW5nZSLfAQoMUmVxdWVzdEZyYW1lEjUKCHNuYXBzaG90GAEgASgLMiEueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U25hcHNob3RIABIvCgVyZWFkeRgCIAEoCzIeLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdFJlYWR5SAASMQoGY2hhbmdlGAMgASgLMh8ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0Q2hhbmdlSAASKwoDZ2FwGAQgASgOMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0R2FwSABCBwoFZnJhbWUqewoRUmVxdWVzdENhcGFiaWxpdHkSIgoeUkVRVUVTVF9DQVBBQklMSVRZX1VOU1BFQ0lGSUVEEAASIwofUkVRVUVTVF9DQVBBQklMSVRZX09CU0VSVkVfT05MWRABEh0KGVJFUVVFU1RfQ0FQQUJJTElUWV9ERUNJREUQAiqbAQoKUmVxdWVzdEdhcBIbChdSRVFVRVNUX0dBUF9VTlNQRUNJRklFRBAAEhkKFVJFUVVFU1RfR0FQX1JFVEVOVElPThABEh0KGVJFUVVFU1RfR0FQX0VQT0NIX0NIQU5HRUQQAhIWChJSRVFVRVNUX0dBUF9MQUdHRUQQAxIeChpSRVFVRVNUX0dBUF9SRVNFVF9SRVFVSVJFRBAEMlkKCFJlcXVlc3RzEk0KBVdhdGNoEiIueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2VsZWN0aW9uGh4ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0RnJhbWUwAWIGcHJvdG8z", [file_xmsg_sessions_v1_control, file_xmsg_sessions_v1_decision_history]);
+  fileDesc("Ch94bXNnL3Nlc3Npb25zL3YxL3JlcXVlc3RzLnByb3RvEhB4bXNnLnNlc3Npb25zLnYxInkKEFJlcXVlc3RTZWxlY3Rpb24SEQoJc291cmNlX2lkGAEgASgJEhAKCHNjb3BlX2lkGAIgASgJEhAKBmJlZm9yZRgDIAEoDEgAEg8KBWFmdGVyGAQgASgMSAASEQoJcGFnZV9zaXplGAUgASgNQgoKCHBvc2l0aW9uItACCgxSZXF1ZXN0U2NvcGUSOQoIcmVzb3VyY2UYASABKA4yJy54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RTY29wZS5SZXNvdXJjZRIUCgxyZXNvdXJjZV9yZWYYAiABKAwSNQoGZXh0ZW50GAMgASgOMiUueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2NvcGUuRXh0ZW50InsKCFJlc291cmNlEhgKFFJFU09VUkNFX1VOU1BFQ0lGSUVEEAASFAoQUkVTT1VSQ0VfUFJPQ0VTUxABEhEKDVJFU09VUkNFX0ZJTEUQAhIWChJSRVNPVVJDRV9ESVJFQ1RPUlkQAxIUChBSRVNPVVJDRV9ORVRXT1JLEAQiOwoGRXh0ZW50EhYKEkVYVEVOVF9VTlNQRUNJRklFRBAAEhkKFUVYVEVOVF9TSU5HTEVfUkVRVUVTVBABIoEDCg5QZW5kaW5nUmVxdWVzdBItCgdyZXF1ZXN0GAEgASgLMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVmEi4KBmFjdGlvbhgCIAEoDjIeLnhtc2cuc2Vzc2lvbnMudjEuUmV2aWV3QWN0aW9uEi0KBXNjb3BlGAMgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2NvcGUSNwoKY2FwYWJpbGl0eRgEIAEoDjIjLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdENhcGFiaWxpdHkSNQoHYWxsb3dlZBgFIAMoDjIkLnhtc2cuc2Vzc2lvbnMudjEuUGVybWlzc2lvbkRlY2lzaW9uEhwKD2V4cGlyZXNfdW5peF9tcxgGIAEoA0gAiAEBEj8KEndvcmtzcGFjZV9yZWxhdGlvbhgHIAEoDjIjLnhtc2cuc2Vzc2lvbnMudjEuV29ya3NwYWNlUmVsYXRpb25CEgoQX2V4cGlyZXNfdW5peF9tcyJZCg9SZXF1ZXN0U25hcHNob3QSMQoHcGVuZGluZxgBIAMoCzIgLnhtc2cuc2Vzc2lvbnMudjEuUGVuZGluZ1JlcXVlc3QSEwoLbmV4dF9iZWZvcmUYAiABKAwiHQoMUmVxdWVzdFJlYWR5Eg0KBWFmdGVyGAEgASgMIskBCg1SZXF1ZXN0Q2hhbmdlEg0KBWFmdGVyGAEgASgMEjIKBnVwc2VydBgCIAEoCzIgLnhtc2cuc2Vzc2lvbnMudjEuUGVuZGluZ1JlcXVlc3RIABIvCgdyZW1vdmVkGAMgASgLMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVmSAASOgoSZGVjaXNpb25fd2l0aGRyYXduGAQgASgLMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVmSABCCAoGY2hhbmdlIt8BCgxSZXF1ZXN0RnJhbWUSNQoIc25hcHNob3QYASABKAsyIS54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RTbmFwc2hvdEgAEi8KBXJlYWR5GAIgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVhZHlIABIxCgZjaGFuZ2UYAyABKAsyHy54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RDaGFuZ2VIABIrCgNnYXAYBCABKA4yHC54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RHYXBIAEIHCgVmcmFtZSp7ChFSZXF1ZXN0Q2FwYWJpbGl0eRIiCh5SRVFVRVNUX0NBUEFCSUxJVFlfVU5TUEVDSUZJRUQQABIjCh9SRVFVRVNUX0NBUEFCSUxJVFlfT0JTRVJWRV9PTkxZEAESHQoZUkVRVUVTVF9DQVBBQklMSVRZX0RFQ0lERRACKrsBChFXb3Jrc3BhY2VSZWxhdGlvbhIiCh5XT1JLU1BBQ0VfUkVMQVRJT05fVU5TUEVDSUZJRUQQABIdChlXT1JLU1BBQ0VfUkVMQVRJT05fSU5TSURFEAESHgoaV09SS1NQQUNFX1JFTEFUSU9OX09VVFNJREUQAhIfChtXT1JLU1BBQ0VfUkVMQVRJT05fV0lUSEhFTEQQAxIiCh5XT1JLU1BBQ0VfUkVMQVRJT05fVU5BVkFJTEFCTEUQBCqbAQoKUmVxdWVzdEdhcBIbChdSRVFVRVNUX0dBUF9VTlNQRUNJRklFRBAAEhkKFVJFUVVFU1RfR0FQX1JFVEVOVElPThABEh0KGVJFUVVFU1RfR0FQX0VQT0NIX0NIQU5HRUQQAhIWChJSRVFVRVNUX0dBUF9MQUdHRUQQAxIeChpSRVFVRVNUX0dBUF9SRVNFVF9SRVFVSVJFRBAEMlkKCFJlcXVlc3RzEk0KBVdhdGNoEiIueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2VsZWN0aW9uGh4ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0RnJhbWUwAWIGcHJvdG8z", [file_xmsg_sessions_v1_control, file_xmsg_sessions_v1_decision_history]);
 
 /**
  * @generated from message xmsg.sessions.v1.RequestSelection
@@ -189,6 +189,13 @@ export type PendingRequest = Message<"xmsg.sessions.v1.PendingRequest"> & {
    * @generated from field: optional int64 expires_unix_ms = 6;
    */
   expiresUnixMs?: bigint | undefined;
+
+  /**
+   * Subject to current review visibility.
+   *
+   * @generated from field: xmsg.sessions.v1.WorkspaceRelation workspace_relation = 7;
+   */
+  workspaceRelation: WorkspaceRelation;
 };
 
 /**
@@ -199,6 +206,8 @@ export const PendingRequestSchema: GenMessage<PendingRequest> = /*@__PURE__*/
   messageDesc(file_xmsg_sessions_v1_requests, 2);
 
 /**
+ * Recheck membership and visibility at release, including cached continuations.
+ *
  * @generated from message xmsg.sessions.v1.RequestSnapshot
  */
 export type RequestSnapshot = Message<"xmsg.sessions.v1.RequestSnapshot"> & {
@@ -225,6 +234,9 @@ export const RequestSnapshotSchema: GenMessage<RequestSnapshot> = /*@__PURE__*/
   messageDesc(file_xmsg_sessions_v1_requests, 3);
 
 /**
+ * On resume, echo the final replayed change token, or the input after if none.
+ * Checkpoint only after all preceding frames have been applied durably.
+ *
  * @generated from message xmsg.sessions.v1.RequestReady
  */
 export type RequestReady = Message<"xmsg.sessions.v1.RequestReady"> & {
@@ -357,6 +369,45 @@ export const RequestCapabilitySchema: GenEnum<RequestCapability> = /*@__PURE__*/
   enumDesc(file_xmsg_sessions_v1_requests, 0);
 
 /**
+ * Attested for one READ/FILE revision against the source's registered workspace.
+ * Only INSIDE and OUTSIDE convey a relation. Never infer one from resource_ref.
+ *
+ * @generated from enum xmsg.sessions.v1.WorkspaceRelation
+ */
+export enum WorkspaceRelation {
+  /**
+   * @generated from enum value: WORKSPACE_RELATION_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: WORKSPACE_RELATION_INSIDE = 1;
+   */
+  INSIDE = 1,
+
+  /**
+   * @generated from enum value: WORKSPACE_RELATION_OUTSIDE = 2;
+   */
+  OUTSIDE = 2,
+
+  /**
+   * @generated from enum value: WORKSPACE_RELATION_WITHHELD = 3;
+   */
+  WITHHELD = 3,
+
+  /**
+   * @generated from enum value: WORKSPACE_RELATION_UNAVAILABLE = 4;
+   */
+  UNAVAILABLE = 4,
+}
+
+/**
+ * Describes the enum xmsg.sessions.v1.WorkspaceRelation.
+ */
+export const WorkspaceRelationSchema: GenEnum<WorkspaceRelation> = /*@__PURE__*/
+  enumDesc(file_xmsg_sessions_v1_requests, 1);
+
+/**
  * @generated from enum xmsg.sessions.v1.RequestGap
  */
 export enum RequestGap {
@@ -390,7 +441,7 @@ export enum RequestGap {
  * Describes the enum xmsg.sessions.v1.RequestGap.
  */
 export const RequestGapSchema: GenEnum<RequestGap> = /*@__PURE__*/
-  enumDesc(file_xmsg_sessions_v1_requests, 1);
+  enumDesc(file_xmsg_sessions_v1_requests, 2);
 
 /**
  * One bounded snapshot page per call. Only the last page continues live.

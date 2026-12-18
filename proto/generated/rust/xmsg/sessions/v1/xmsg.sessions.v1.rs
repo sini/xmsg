@@ -897,7 +897,11 @@ pub struct PendingRequest {
     pub allowed: ::prost::alloc::vec::Vec<i32>,
     #[prost(int64, optional, tag = "6")]
     pub expires_unix_ms: ::core::option::Option<i64>,
+    /// Subject to current review visibility.
+    #[prost(enumeration = "WorkspaceRelation", tag = "7")]
+    pub workspace_relation: i32,
 }
+/// Recheck membership and visibility at release, including cached continuations.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RequestSnapshot {
     /// Newest first, at most 50 rows and 64 KiB.
@@ -907,6 +911,8 @@ pub struct RequestSnapshot {
     #[prost(bytes = "vec", tag = "2")]
     pub next_before: ::prost::alloc::vec::Vec<u8>,
 }
+/// On resume, echo the final replayed change token, or the input after if none.
+/// Checkpoint only after all preceding frames have been applied durably.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RequestReady {
     #[prost(bytes = "vec", tag = "1")]
@@ -979,6 +985,43 @@ impl RequestCapability {
             "REQUEST_CAPABILITY_UNSPECIFIED" => Some(Self::Unspecified),
             "REQUEST_CAPABILITY_OBSERVE_ONLY" => Some(Self::ObserveOnly),
             "REQUEST_CAPABILITY_DECIDE" => Some(Self::Decide),
+            _ => None,
+        }
+    }
+}
+/// Attested for one READ/FILE revision against the source's registered workspace.
+/// Only INSIDE and OUTSIDE convey a relation. Never infer one from resource_ref.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum WorkspaceRelation {
+    Unspecified = 0,
+    Inside = 1,
+    Outside = 2,
+    Withheld = 3,
+    Unavailable = 4,
+}
+impl WorkspaceRelation {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "WORKSPACE_RELATION_UNSPECIFIED",
+            Self::Inside => "WORKSPACE_RELATION_INSIDE",
+            Self::Outside => "WORKSPACE_RELATION_OUTSIDE",
+            Self::Withheld => "WORKSPACE_RELATION_WITHHELD",
+            Self::Unavailable => "WORKSPACE_RELATION_UNAVAILABLE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "WORKSPACE_RELATION_UNSPECIFIED" => Some(Self::Unspecified),
+            "WORKSPACE_RELATION_INSIDE" => Some(Self::Inside),
+            "WORKSPACE_RELATION_OUTSIDE" => Some(Self::Outside),
+            "WORKSPACE_RELATION_WITHHELD" => Some(Self::Withheld),
+            "WORKSPACE_RELATION_UNAVAILABLE" => Some(Self::Unavailable),
             _ => None,
         }
     }
