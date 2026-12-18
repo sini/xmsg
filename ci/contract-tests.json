@@ -19,6 +19,7 @@
       "direct::link_tests::interrupted_attach_reconciles_on_fresh_link",
       "direct::link_tests::leaf_attach_and_direct_share_custody",
       "direct::link_tests::overlap_then_revocation_survives_reopen",
+      "direct::link_tests::protected_controls_bind_endpoints_and_attempts_independently_of_carrier",
       "direct::link_tests::relay_cannot_substitute_origin_or_receipt",
       "direct::link_tests::repeated_stream_loss_stops_and_only_looks_up",
       "direct::link_tests::rotate_with_inflight_submit_uses_new_generation_for_lookup",

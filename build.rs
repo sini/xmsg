@@ -36,7 +36,9 @@ fn main() {
         println!("cargo:rerun-if-changed={schema}");
         let link = "proto/xmsg/federation/v1/link.proto";
         println!("cargo:rerun-if-changed={link}");
+        println!("cargo:rerun-if-changed=proto/xmsg/sessions/v1");
         tonic_prost_build::configure()
+            .extern_path(".xmsg.sessions.v1", "crate::session_reads::wire")
             .compile_protos(&[schema, link], &["proto"])
             .expect("generate the staged messaging service with protoc");
     }

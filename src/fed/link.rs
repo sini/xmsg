@@ -2,6 +2,7 @@
 use super::*;
 use crate::e2e::suite::{self, EnvelopeKind};
 use crate::e2e::transcript::RecordPayload;
+pub mod controls;
 mod enrollment;
 use crate::pairing::auth::{Operation, Resource};
 use enrollment::Active;
@@ -222,6 +223,22 @@ fn enrolled(state: &FedState, remote: &RecordPayload) -> Result<Arc<Authenticate
 #[tonic::async_trait]
 impl Link for Service {
     type AttachStream = tokio_stream::Once<Result<MailResult, Status>>;
+
+    type AttachControlStream = tokio_stream::Once<Result<wire::ControlResult, Status>>;
+
+    async fn attach_control(
+        &self,
+        _: Request<tonic::Streaming<wire::ControlCall>>,
+    ) -> Result<Reply<Self::AttachControlStream>, Status> {
+        Err(Status::unimplemented("protected controls unavailable"))
+    }
+
+    async fn forward_control(
+        &self,
+        _: Request<wire::ControlCall>,
+    ) -> Result<Reply<wire::ControlResult>, Status> {
+        Err(Status::unimplemented("protected controls unavailable"))
+    }
 
     async fn exchange_keys(
         &self,

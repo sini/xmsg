@@ -55,6 +55,7 @@ in
         python ${./client}/fixture.py
         python ${./client}/controls.py
         python ${./client}/decisions.py
+        python ${./client}/link_controls.py
         touch "$out"
       '';
 }

@@ -28,6 +28,8 @@ pub enum EnvelopeKind {
     Reply,
     Status,
     Handoff,
+    ControlRequest,
+    ControlResult,
 }
 
 impl EnvelopeKind {
@@ -37,6 +39,8 @@ impl EnvelopeKind {
             Self::Reply => "reply",
             Self::Status => "status",
             Self::Handoff => "handoff",
+            Self::ControlRequest => "control-request",
+            Self::ControlResult => "control-result",
         }
     }
 
@@ -46,6 +50,8 @@ impl EnvelopeKind {
             "reply" => Ok(Self::Reply),
             "status" => Ok(Self::Status),
             "handoff" => Ok(Self::Handoff),
+            "control-request" => Ok(Self::ControlRequest),
+            "control-result" => Ok(Self::ControlResult),
             _ => Err(E2eError::Cbor("unknown envelope kind")),
         }
     }

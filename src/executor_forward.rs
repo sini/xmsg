@@ -11,6 +11,7 @@
 //! original Unix-millisecond timestamp. Forwarding is off
 //! unless `xmsg serve --executor-forward-socket` names the executor's lifecycle socket.
 
+use crate::client::remote_caller::{RemoteCaller, REMOTE_PRINCIPAL_PREFIX};
 use crate::mission_control::executor_wire::{ApprovalChannelDecisionCarrier, NativePendingView};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -339,19 +340,16 @@ pub(crate) fn permitted(
 }
 
 pub(crate) fn principal(peer: &str, actor: &Actor) -> String {
-    format!("remote:{peer}/{}#{}", actor.iss, actor.sub)
+    format!(
+        "{REMOTE_PRINCIPAL_PREFIX}{peer}/{}#{}",
+        actor.iss, actor.sub
+    )
 }
 
 #[derive(Serialize)]
-struct Remote<'a> {
-    principal: &'a str,
-    peer: &'a str,
-    requested_at: i64,
-}
-#[derive(Serialize)]
 struct Envelope<'a> {
     request: &'a RawValue,
-    remote: Remote<'a>,
+    remote: RemoteCaller,
 }
 
 /// What the route answers. Before the write: `forwarded:false`; after it: `forwarded:true`.
@@ -519,9 +517,9 @@ pub(crate) fn forward_with_reason(
         if !reserve_pane_attempt(&target.pane_attempts) {
             return refuse("pane_budget", Outcome::RateLimited);
         }
-        let remote = Remote {
-            principal: &principal,
-            peer,
+        let remote = RemoteCaller {
+            principal: principal.clone(),
+            peer: peer.to_owned(),
             requested_at,
         };
         let (outcome, bytes) = match forward_pane(
@@ -629,7 +627,7 @@ fn forward_pane(
     target: &Config,
     pane: &PaneView,
     request_id: &str,
-    remote: Remote<'_>,
+    remote: RemoteCaller,
     deadline: Instant,
     recheck: impl Fn() -> bool,
 ) -> Result<(Outcome, usize), (&'static str, Outcome)> {
@@ -638,7 +636,7 @@ fn forward_pane(
     #[derive(Serialize)]
     struct PaneEnvelope<'a> {
         pane_view: &'a PaneView,
-        remote: Remote<'a>,
+        remote: RemoteCaller,
         request_id: &'a str,
     }
 
@@ -710,9 +708,9 @@ fn forward_lifecycle(
 ) -> ForwardResult {
     let envelope = Envelope {
         request: &call.request,
-        remote: Remote {
-            principal,
-            peer,
+        remote: RemoteCaller {
+            principal: principal.to_owned(),
+            peer: peer.to_owned(),
             requested_at,
         },
     };

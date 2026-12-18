@@ -4,6 +4,7 @@ pub mod caller_attribution;
 pub mod exact_execution;
 mod health;
 mod origin;
+pub mod remote_caller;
 pub(crate) mod wire;
 
 pub use origin::Origin;
