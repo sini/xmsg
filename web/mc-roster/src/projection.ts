@@ -392,6 +392,7 @@ export class RosterStore {
   reconnecting = false;
   stoppedAuth = false;
   stoppedIncompatible = false;
+  stoppedReload = false;
   defectMessage: string | null = null;
 
   serverAtMs = 0;
@@ -640,6 +641,7 @@ export class RosterStore {
 
   connectionBadge(nowClientMs: number): ConnectionBadge {
     if (this.stoppedIncompatible) return "Unknown";
+    if (this.stoppedReload) return "Unknown";
     if (this.stoppedAuth) return "Unknown";
 
     const silence = this.silenceMs(nowClientMs);

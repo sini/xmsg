@@ -80,6 +80,7 @@ function ConnectionStatus({ client }: { client: Client }) {
   const store = client.store;
   let text: string = store.connectionBadge(now);
   if (client.stopped === "auth") text = "Signed out";
+  else if (client.stopped === "reload") text = "Reload required";
   else if (client.stopped === "incompatible") text = "Needs a newer page: reload";
   return (
     <span class="mc-conn" data-connection={text} role="status">
@@ -1900,6 +1901,13 @@ export function App({ client }: { client: Client }) {
     main = <p class="mc-state" data-state="incompatible" role="status">
       This page and the server use incompatible protocol versions. Reload Mission Control.
     </p>;
+  } else if (client.stopped === "reload" && !synced) {
+    main = (
+      <p class="mc-state" data-state="reload-required" role="status">
+        Protocol or decode error. Reload Mission Control.{" "}
+        <button type="button" class="mc-btn" onClick={() => window.location.reload()}>Reload</button>
+      </p>
+    );
   } else if (client.authorityLost && !synced) {
     const reason = client.authorityLost === "revoked" || client.authorityLost === "auth"
       ? "Your access was revoked"
@@ -1958,6 +1966,7 @@ export function App({ client }: { client: Client }) {
         <a class="mc-btn" href="/">Current view</a>
         {!client.stopped ? <div ref={mountAccount} /> : null}
         {client.stopped === "auth" ? <a class="mc-btn" href="/login">Sign in again</a> : null}
+        {client.stopped === "reload" ? <button type="button" class="mc-btn" data-reload-required="true" onClick={() => window.location.reload()}>Reload</button> : null}
       </header>
       <div class="mc-body">
         <Picker client={client} conversations={all} waiting={waiting} atAddress={atAddress} pinned={pinned}

@@ -281,7 +281,8 @@ def check_grant_scoped_caches(browser, origin, page, state):
         conns = len(state.ws_conns)
         state.withhold_caps = set(withhold)
         start = len(state.client_frames)
-        ws_send_close(state.ws_conns[-1], code, "grant narrowed")
+        reason = "lease_expired" if code == 4401 else "grant narrowed"
+        ws_send_close(state.ws_conns[-1], code, reason)
         state.wait_for_ws_conns(conns + 1)
         # A 4403 drops the channel; the re-admit reloads the newest page, and msg-hist-0 sits one page older.
         page.locator("[data-channel-message='msg-hist-1']").wait_for(timeout=5000)
@@ -1650,11 +1651,12 @@ def main():
                     )
                     page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
 
-                    # WR-5(c): two rapid lease rotations each re-admit and resume the cursor.
+                    # WR-5(c): two rapid lease rotations each re-admit via backoff and resume the cursor.
                     for _ in range(2):
                         state.client_frames.clear()
                         conns_before = len(state.ws_conns)
-                        ws_send_close(state.ws_conns[-1], 4401, "auth expired")
+                        ws_send_close(state.ws_conns[-1], 4401, "lease_expired")
+                        page.clock.run_for(1200)
                         state.wait_for_ws_conns(conns_before + 1)
                         page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
                         assert len(state.ws_conns) == conns_before + 1
@@ -1695,6 +1697,34 @@ def main():
                     page.wait_for_selector(".mc-error", state="attached", timeout=5000)
                     page.clock.run_for(5000)
                     assert "client incompatible" in (page.locator(".mc-banner").text_content() or "")
+                    assert state.ws_attempts == prev_attempts
+                    ctx.close()
+
+                    # WR-5(f): 4400 malformed frame after admission -> reload required, 0 retries, context kept
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.clock.install()
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
+                    prev_attempts = state.ws_attempts
+                    ws_send_text(state.ws_conns[-1], "{not-json")
+                    page.wait_for_selector("[data-reload-required='true']", timeout=5000)
+                    page.clock.run_for(5000)
+                    assert "Reload required" in (page.locator(".mc-banner").text_content() or "")
+                    assert page.locator("[data-node='laptop-a']").count() >= 1
+                    assert state.ws_attempts == prev_attempts
+                    ctx.close()
+
+                    # WR-5(c2): non-lease 4401 (invalid credentials) -> terminal sign-in state, 0 retries
+                    ctx = browser.new_context()
+                    page = ctx.new_page()
+                    page.clock.install()
+                    page.goto(f"{origin}/#/fleet", wait_until="domcontentloaded")
+                    page.wait_for_selector("[data-connection-badge='Delayed']", timeout=5000)
+                    prev_attempts = state.ws_attempts
+                    ws_send_close(state.ws_conns[-1], 4401, "invalid credentials")
+                    page.wait_for_selector("[data-signed-out='true']", timeout=5000)
+                    page.clock.run_for(5000)
                     assert state.ws_attempts == prev_attempts
                     ctx.close()
 

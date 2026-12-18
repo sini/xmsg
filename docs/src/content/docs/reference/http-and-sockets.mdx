@@ -1274,8 +1274,8 @@ A `tick` proves the connection is alive and leaves event age unchanged.
 | WebSocket close | Meaning |
 | --- | --- |
 | 1002, 1003, 1009 | Invalid framing, binary frame, or size limit |
-| 4400 | Invalid message or hello timeout |
-| 4401 | Lease expired |
+| 4400 | Invalid message, decode error, or hello timeout (terminal; reload required) |
+| 4401 | Lease expired (`lease_expired` reconnects with cursor resume) or invalid/expired credentials (terminal; sign in required) |
 | 4403 | Revoked or policy changed |
 | 4408 | Slow consumer |
 | 4409 | Version or required capability unavailable |

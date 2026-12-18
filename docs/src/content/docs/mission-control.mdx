@@ -81,7 +81,10 @@ whose session had already ended is recorded as `logout_stale_cleared`, not as a
 refusal.
 
 When an open page loses its session, it shows **Signed out** with a **Sign in**
-link in place of the roster, and it hides **Sign out**. A page that the browser
+link in place of the roster, and it hides **Sign out**. When a protocol or
+decode error closes the connection (`4400`), Mission Control stops
+reconnecting and shows **Reload required** with a **Reload** button while
+keeping your current view and draft intact. A page that the browser
 restores from its back-forward cache (Back, or reopening a suspended tab) reloads
 itself, so it never reuses an old session's token or connection.
 
