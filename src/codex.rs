@@ -166,19 +166,25 @@ fn resolve_wrapper_exec_target(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let text = std::str::from_utf8(head).ok()?;
-    for line in text.lines().rev() {
+    let mut exec_lines = text.lines().filter_map(|line| {
         let trimmed = line.trim();
-        let Some(rest) = trimmed
+        trimmed
             .strip_prefix("exec ")
             .or_else(|| trimmed.strip_prefix("exec\t"))
-        else {
-            continue;
-        };
-        if let Some(target) = extract_exec_abs_path(rest) {
-            return Some(PathBuf::from(target));
-        }
+    });
+    let only_rest = exec_lines.next()?;
+    if exec_lines.next().is_some() {
+        // Multi-exec wrappers are ambiguous; fail closed without resolving any target.
+        return None;
     }
-    None
+    if only_rest.contains(';')
+        || only_rest.contains("&&")
+        || only_rest.contains("||")
+        || only_rest.contains('|')
+    {
+        return None;
+    }
+    extract_exec_abs_path(only_rest).map(PathBuf::from)
 }
 
 fn extract_exec_abs_path(mut rest: &str) -> Option<&str> {
@@ -5290,5 +5296,52 @@ mod readonly_attribution_tests {
             Some(libexec_canon)
         );
         assert_eq!(is_trusted_codex_owner_step(&cfg, 1002, "43"), None);
+    }
+
+    #[test]
+    fn resolve_codex_exe_paths_refuses_multi_exec_and_relative_wrappers() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_a = dir.path().join("a/codex");
+        let target_b = dir.path().join("b/codex");
+        let multi_wrapper = dir.path().join("bin/multi-codex");
+        let rel_wrapper = dir.path().join("bin/rel-codex");
+        std::fs::create_dir_all(target_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(target_b.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(multi_wrapper.parent().unwrap()).unwrap();
+        std::fs::write(&target_a, b"elf-a").unwrap();
+        std::fs::write(&target_b, b"elf-b").unwrap();
+        std::fs::write(
+            &multi_wrapper,
+            format!(
+                "#!/bin/sh\nif [ -n \"$1\" ]; then\nexec \"{}\" \"$@\"\nfi\nexec \"{}\" \"$@\"\n",
+                target_a.display(),
+                target_b.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(&rel_wrapper, "#!/bin/sh\nexec codex \"$@\"\n").unwrap();
+
+        let resolved_multi = resolve_codex_exe_paths(std::slice::from_ref(&multi_wrapper)).unwrap();
+        assert_eq!(resolved_multi, vec![multi_wrapper.canonicalize().unwrap()]);
+
+        let resolved_rel = resolve_codex_exe_paths(std::slice::from_ref(&rel_wrapper)).unwrap();
+        assert_eq!(resolved_rel, vec![rel_wrapper.canonicalize().unwrap()]);
+
+        let mut cfg = CodexConfig {
+            trusted_codex_exes: resolved_multi,
+            codex_exe_strict: true,
+            ..Default::default()
+        };
+        let proc_dir = dir.path().join("proc");
+        cfg.proc_root = proc_dir.clone();
+        let pid_dir = proc_dir.join("2001");
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        std::fs::write(
+            pid_dir.join("stat"),
+            "2001 (codex) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1 55 0 0\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(target_b.canonicalize().unwrap(), pid_dir.join("exe")).unwrap();
+        assert_eq!(is_trusted_codex_owner_step(&cfg, 2001, "55"), None);
     }
 }
