@@ -12,7 +12,7 @@ const PROVIDER: &str = "fixture";
 const DIGEST: &str = "fixture-digest-1";
 const NODE: &str = "fixture.node";
 
-const ALL_PERMISSIONS: [Permission; 21] = [
+const ALL_PERMISSIONS: [Permission; 22] = [
     Permission::Observe,
     Permission::ObserveFull,
     Permission::History,
@@ -33,6 +33,7 @@ const ALL_PERMISSIONS: [Permission; 21] = [
     Permission::RetiredDecide,
     Permission::Approve,
     Permission::Device,
+    Permission::DeclineHeld,
     Permission::Admin,
 ];
 
@@ -60,6 +61,7 @@ fn listed(permission: Permission) {
         | Permission::RetiredDecide
         | Permission::Approve
         | Permission::Device
+        | Permission::DeclineHeld
         | Permission::Admin => {}
     }
 }

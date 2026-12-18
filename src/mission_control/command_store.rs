@@ -285,6 +285,132 @@ pub(super) fn transition(
     Ok(changed)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HeldDeclineCommit {
+    Committed,
+    Replay,
+    Conflict,
+    Stale,
+    Expired,
+}
+
+/// Only called after the owning authority has verified current decline and read rights.
+pub(super) fn commit_held_decline(
+    conn: &mut Connection,
+    expected: &Reservation,
+    operation: &Reservation,
+    now: i64,
+    expires_at: i64,
+    record_fact: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+) -> Result<HeldDeclineCommit> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(existing) = reservation(&tx, &operation.principal, &operation.request_id)? {
+        return Ok(if existing.digest == operation.digest {
+            HeldDeclineCommit::Replay
+        } else {
+            HeldDeclineCommit::Conflict
+        });
+    }
+    if now >= expires_at {
+        return Ok(HeldDeclineCommit::Expired);
+    }
+    let current = reservation(&tx, &expected.principal, &expected.request_id)?;
+    if expected.state != State::Held || current.as_ref() != Some(expected) {
+        return Ok(HeldDeclineCommit::Stale);
+    }
+    if !transition(
+        &tx,
+        &expected.principal,
+        &expected.request_id,
+        Transition {
+            from: State::Held,
+            to: State::Refused,
+            code: Some("declined"),
+            now,
+            held_at: None,
+        },
+    )? {
+        return Ok(HeldDeclineCommit::Stale);
+    }
+    if !insert_reservation(&tx, operation)? {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    record_fact(&tx)?;
+    tx.commit()?;
+    Ok(HeldDeclineCommit::Committed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HeldDeclineFact {
+    pub sequence: i64,
+    pub settled_at: i64,
+    pub receipt_id: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HeldDeclinePage {
+    pub facts: Vec<HeldDeclineFact>,
+    pub through: i64,
+    pub has_more: bool,
+}
+
+/// Read terminal metadata for one exact, already-authorized endpoint in a frozen source window.
+pub(super) fn held_decline_page(
+    conn: &Connection,
+    node: &str,
+    endpoint: &str,
+    start: i64,
+    end: i64,
+    after: i64,
+    through: Option<i64>,
+    limit: u32,
+) -> Result<HeldDeclinePage> {
+    let through = match through {
+        Some(value) => value,
+        None => conn.query_row(
+            "SELECT COALESCE(MAX(sequence), 0) FROM audit
+             WHERE action = 'held_intent_declined' AND node = ?1 AND endpoint = ?2
+               AND at BETWEEN ?3 AND ?4",
+            params![node, endpoint, start, end],
+            |row| row.get(0),
+        )?,
+    };
+    let limit = limit.clamp(1, 50) as usize;
+    let mut stmt = conn.prepare(
+        "SELECT sequence, at, receipt_id FROM audit
+         WHERE action = 'held_intent_declined' AND node = ?1 AND endpoint = ?2
+           AND at BETWEEN ?3 AND ?4 AND sequence > ?5 AND sequence <= ?6
+         ORDER BY sequence LIMIT ?7",
+    )?;
+    let mut facts = stmt
+        .query_map(
+            params![
+                node,
+                endpoint,
+                start,
+                end,
+                after,
+                through,
+                i64::from(limit as u32) + 1
+            ],
+            |row| {
+                Ok(HeldDeclineFact {
+                    sequence: row.get(0)?,
+                    settled_at: row.get(1)?,
+                    receipt_id: row.get(2)?,
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>>>()?;
+    let has_more = facts.len() > limit;
+    facts.truncate(limit);
+    Ok(HeldDeclinePage {
+        facts,
+        through,
+        has_more,
+    })
+}
+
 /// A settled `choose` keeps metadata only: its picked values leave the reservation and its
 /// consumed intent in the transaction that writes the final state. Its digests cover
 /// `answer_digest`, never the values, so replay is unchanged. `None` scrubs every settled row.
@@ -478,6 +604,198 @@ mod tests {
             expires_at,
             consumed: false,
         }
+    }
+
+    #[test]
+    fn held_decline_atomic_receipt_and_lost_response_replay() {
+        let mut conn = open();
+        conn.execute("CREATE TABLE history_facts(receipt_id TEXT UNIQUE)", [])
+            .unwrap();
+        let hold = row("sender", "original", State::Held);
+        let op = row("owner", "decline", State::Admitted);
+        let record = |tx: &rusqlite::Transaction<'_>| {
+            tx.execute("INSERT INTO history_facts VALUES (?1)", [&hold.receipt_id])?;
+            Ok(())
+        };
+        insert_reservation(&conn, &hold).unwrap();
+        assert!(commit_held_decline(&mut conn, &hold, &op, 111, 115, |tx| {
+            record(tx)?;
+            Err(rusqlite::Error::InvalidQuery)
+        })
+        .is_err());
+        assert_eq!(
+            reservation(&conn, "sender", "original").unwrap(),
+            Some(hold.clone())
+        );
+        assert!(reservation(&conn, "owner", "decline").unwrap().is_none());
+
+        assert_eq!(
+            commit_held_decline(&mut conn, &hold, &op, 111, 115, record).unwrap(),
+            HeldDeclineCommit::Committed
+        );
+        assert_eq!(
+            commit_held_decline(&mut conn, &hold, &op, 116, 115, |_| unreachable!()).unwrap(),
+            HeldDeclineCommit::Replay
+        );
+        let mut conflicting = op.clone();
+        conflicting.digest = "changed-intent".into();
+        assert_eq!(
+            commit_held_decline(&mut conn, &hold, &conflicting, 114, 115, |_| unreachable!())
+                .unwrap(),
+            HeldDeclineCommit::Conflict
+        );
+        let original = reservation(&conn, "sender", "original").unwrap().unwrap();
+        assert_eq!(original.state, State::Refused);
+        assert_eq!(original.code.as_deref(), Some("declined"));
+        assert_eq!(reservation(&conn, "owner", "decline").unwrap(), Some(op));
+        let fact_count: i64 = conn
+            .query_row("SELECT count(*) FROM history_facts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fact_count, 1);
+    }
+
+    #[test]
+    fn held_decline_loses_to_released_or_expired_hold() {
+        for winner in [State::Submitting, State::Refused] {
+            let mut conn = open();
+            let hold = row("sender", "original", State::Held);
+            assert!(insert_reservation(&conn, &hold).unwrap());
+            let op = row("owner", "decline", State::Admitted);
+            assert!(transition(
+                &conn,
+                &hold.principal,
+                &hold.request_id,
+                Transition {
+                    from: State::Held,
+                    to: winner,
+                    code: (winner == State::Refused).then_some("confirmation_expired"),
+                    now: 115,
+                    held_at: None,
+                }
+            )
+            .unwrap());
+            assert_eq!(
+                commit_held_decline(&mut conn, &hold, &op, 114, 115, |_| unreachable!()).unwrap(),
+                HeldDeclineCommit::Stale
+            );
+            assert_eq!(
+                commit_held_decline(&mut conn, &hold, &op, 115, 115, |_| unreachable!()).unwrap(),
+                HeldDeclineCommit::Expired
+            );
+            assert!(reservation(&conn, "owner", "decline").unwrap().is_none());
+            assert_eq!(
+                reservation(&conn, "sender", "original")
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                winner
+            );
+        }
+    }
+
+    #[test]
+    fn held_decline_racing_expiry_cannot_write_a_second_terminal_fact() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let filename = dir.path().join("race.sqlite");
+        let mut conn = Connection::open(&filename).unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute("CREATE TABLE history_facts(receipt_id TEXT UNIQUE)", [])
+            .unwrap();
+        let hold = row("sender", "original", State::Held);
+        let operation = row("owner", "decline", State::Admitted);
+        insert_reservation(&conn, &hold).unwrap();
+        let (started, wait_start) = mpsc::channel();
+        let (busy, wait_busy) = mpsc::channel();
+        let (settled, wait_settled) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let contender = scope.spawn(move || {
+                let expiry = Connection::open(&filename).unwrap();
+                expiry.busy_timeout(Duration::ZERO).unwrap();
+                let expire = || {
+                    transition(
+                        &expiry,
+                        "sender",
+                        "original",
+                        Transition {
+                            from: State::Held,
+                            to: State::Refused,
+                            code: Some("confirmation_expired"),
+                            now: 115,
+                            held_at: None,
+                        },
+                    )
+                };
+                wait_start.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(
+                    expire().unwrap_err().sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy)
+                );
+                busy.send(()).unwrap();
+                wait_settled.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(!expire().unwrap());
+            });
+            assert_eq!(
+                commit_held_decline(&mut conn, &hold, &operation, 114, 115, |tx| {
+                    started.send(()).unwrap();
+                    wait_busy.recv_timeout(Duration::from_secs(5)).unwrap();
+                    tx.execute("INSERT INTO history_facts VALUES (?1)", [&hold.receipt_id])?;
+                    Ok(())
+                })
+                .unwrap(),
+                HeldDeclineCommit::Committed
+            );
+            settled.send(()).unwrap();
+            contender.join().unwrap();
+        });
+        let original = reservation(&conn, "sender", "original").unwrap().unwrap();
+        assert_eq!(original.code.as_deref(), Some("declined"));
+        let facts: i64 = conn
+            .query_row("SELECT count(*) FROM history_facts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(facts, 1);
+    }
+
+    #[test]
+    fn held_decline_history_fences_the_exact_source_window() {
+        let conn = open();
+        conn.execute_batch(
+            "CREATE TABLE audit(
+                sequence INTEGER PRIMARY KEY, at INTEGER, receipt_id TEXT,
+                action TEXT, node TEXT, endpoint TEXT
+             );
+             INSERT INTO audit VALUES
+                (1,10,'one','held_intent_declined','here','worker@here'),
+                (2,10,'hidden','held_intent_declined','here','other@here'),
+                (3,11,'prior','command_commit','here','worker@here'),
+                (4,11,'two','held_intent_declined','here','worker@here'),
+                (5,15,'outside','held_intent_declined','here','worker@here');",
+        )
+        .unwrap();
+        let page = held_decline_page(&conn, "here", "worker@here", 10, 12, 0, None, 1).unwrap();
+        assert_eq!(page.facts[0].receipt_id, "one");
+        assert_eq!(page.through, 4);
+        assert!(page.has_more);
+        conn.execute(
+            "INSERT INTO audit VALUES (6,11,'later','held_intent_declined','here','worker@here')",
+            [],
+        )
+        .unwrap();
+        let next = held_decline_page(
+            &conn,
+            "here",
+            "worker@here",
+            10,
+            12,
+            page.facts[0].sequence,
+            Some(page.through),
+            1,
+        )
+        .unwrap();
+        assert_eq!(next.facts[0].receipt_id, "two");
+        assert!(!next.has_more);
     }
 
     #[test]

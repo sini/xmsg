@@ -977,6 +977,59 @@ impl State {
         Ok((record.clone(), at))
     }
 
+    pub(super) fn command_decline_record(
+        &self,
+        record_id: &str,
+        target: &Target,
+    ) -> Result<Record> {
+        let (record, at) = self.command_record_with_time(record_id)?;
+        if self.node_masked(&target.node) {
+            return Err(AuthorityError::Denied);
+        }
+        let scope = Scope::Session {
+            node: target.node.clone(),
+            endpoint: target.endpoint.clone(),
+        };
+        let explicit = |permissions: &[Permission], allowed: &[Scope]| {
+            permissions.contains(&Permission::DeclineHeld)
+                && allowed.iter().any(|entry| {
+                    !matches!(entry, Scope::Fleet)
+                        && scope_contained(&scope, std::slice::from_ref(entry))
+                })
+        };
+        let owner_class =
+            matches!(record.class, Class::Browser | Class::Native) && record.on_behalf_of.is_none();
+        let permitted = match &record.grants {
+            Grants::Owner => owner_class,
+            Grants::Granted {
+                preset,
+                permissions,
+                scope: allowed,
+                ..
+            } => {
+                (owner_class
+                    && *preset == Some(GrantPreset::Owner)
+                    && scope_contained(&scope, allowed))
+                    || explicit(permissions, allowed)
+            }
+            Grants::Machine {
+                permissions,
+                scope: allowed,
+                ..
+            } => explicit(permissions, allowed),
+            Grants::Delegated { grant } => {
+                grant.expires_at > at
+                    && grant.verbs.iter().any(|verb| verb == "decline_held")
+                    && grant.targets.contains(target)
+            }
+            Grants::Community => false,
+        };
+        if !permitted {
+            return Err(AuthorityError::Denied);
+        }
+        Ok(record)
+    }
+
     pub(super) fn audit_community_read(
         &self,
         record: &Record,
