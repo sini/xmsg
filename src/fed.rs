@@ -6765,6 +6765,72 @@ pub fn spawn_outbound_reply_poller(
 }
 
 pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: String) {
+    outbound_peer_pull_loop(
+        fed_state,
+        peer_name,
+        #[cfg(feature = "test-hooks")]
+        None,
+    )
+    .await;
+}
+
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod milestone_fixture {
+    use super::*;
+
+    pub fn install(
+        file: &std::path::Path,
+        recipient: &str,
+        origin: &str,
+        principal: &str,
+        service: &str,
+        hub: &str,
+    ) {
+        storage::recipient_install_candidate::milestone::seed(
+            file, recipient, origin, principal, service, hub,
+        );
+    }
+
+    pub async fn pull(fed: Arc<FedState>, hub: String, file: &std::path::Path) {
+        outbound_peer_pull_loop(fed, hub, Some(file)).await;
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn require_milestone_decision(
+    file: &std::path::Path,
+    fed: &FedState,
+    hub: &str,
+    msg: &FedInboxMessage,
+    target: &crate::http::ResolvedTarget,
+) -> Result<(), AppError> {
+    if let crate::http::ResolvedTarget::Svc(session) = target {
+        if msg.in_reply_to.is_none() && msg.attachments.is_empty() {
+            if let Some(principal) = msg.origin.service.as_deref() {
+                if storage::recipient_install_candidate::milestone::allows(
+                    file,
+                    &fed.node_name,
+                    &msg.origin.node,
+                    principal,
+                    &session.session_id,
+                    hub,
+                ) {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Err(AppError::OpDenied(
+        "fixture recipient authority unavailable".into(),
+    ))
+}
+
+async fn outbound_peer_pull_loop(
+    fed_state: Arc<FedState>,
+    peer_name: String,
+    #[cfg(feature = "test-hooks")] milestone_store: Option<&std::path::Path>,
+) {
     info!(peer = %peer_name, "starting outbound link pull loop");
     let mut backoff_millis = 100u64;
     let max_backoff_millis = 5000u64;
@@ -6841,6 +6907,28 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                     continue;
                 }
                 let target_ref = msg.to.as_deref().unwrap_or("");
+                #[cfg(feature = "test-hooks")]
+                let milestone_target = if let Some(file) = milestone_store {
+                    let Ok(target) = resolve_target_session_fed(&fed_state, target_ref).await
+                    else {
+                        break;
+                    };
+                    if require_milestone_decision(file, &fed_state, &peer_name, &msg, &target)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    Some(target)
+                } else {
+                    None
+                };
+                #[cfg(feature = "test-hooks")]
+                let authorization = if milestone_target.is_some() {
+                    Ok(())
+                } else {
+                    authorize_pulled_relay(&pull_peers, &peer_name, &msg)
+                };
+                #[cfg(not(feature = "test-hooks"))]
                 let authorization = authorize_pulled_relay(&pull_peers, &peer_name, &msg);
                 // A12: one render, from the origin the hub attests.
                 let ret_host = peer_name.clone();
@@ -6893,6 +6981,15 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                     continue;
                 }
 
+                #[cfg(feature = "test-hooks")]
+                let resolved = match milestone_target {
+                    Some(target) => Ok(target),
+                    None => match authorization {
+                        Ok(()) => resolve_target_session_fed(&fed_state, target_ref).await,
+                        Err(error) => Err(error),
+                    },
+                };
+                #[cfg(not(feature = "test-hooks"))]
                 let resolved = match authorization {
                     Ok(()) => resolve_target_session_fed(&fed_state, target_ref).await,
                     Err(error) => Err(error),
@@ -7031,6 +7128,16 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                             continue;
                         }
 
+                        #[cfg(feature = "test-hooks")]
+                        if let Some(file) = milestone_store {
+                            if require_milestone_decision(
+                                file, &fed_state, &peer_name, &msg, &target,
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
                         let deliver_res = crate::surface::deliver_with_in_reply_to(
                             &fed_state.local(),
                             &target,
