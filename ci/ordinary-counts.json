@@ -247,6 +247,7 @@
       {"tests": 1, "desc": "require user provenance for a Claude session title"},
       {"tests": 2, "desc": "Codex item_completed UserMessage turn_id/ordinal pairing and legacy fallback tests"},
       {"tests": 2, "desc": "macOS shared kqueue 200-root RLIMIT_NOFILE=256 and reused-fd cleanup tests", "platforms": ["darwin"]},
+      {"tests": 2, "desc": "codex wrapper exec target resolution and multi-exec/relative wrapper refusal tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
