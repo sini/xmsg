@@ -794,5 +794,6 @@
   "fixture_call_refuses_non_retryable_error",
   "fixture_call_retries_deadline_expired_on_stop_and_recovers_outcome_unknown_by_lookup",
   "remote_principal_tests::remote_lookup_only_returns_same_issuer_requests_with_no_existence_leak",
-  "runtime_process::tests::configure_rejection_surfaces_typed_error_with_operation_and_code"
+  "runtime_process::tests::configure_rejection_surfaces_typed_error_with_operation_and_code",
+  "unix::tests::accept_blocking_clears_inherited_nonblocking_flag_for_delayed_writes"
 ]
