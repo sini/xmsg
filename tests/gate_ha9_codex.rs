@@ -10487,3 +10487,113 @@ fn macos_starttime_refuses_an_unreaped_zombie() {
     assert!(status.success(), "{status}");
     assert_eq!(captured.unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
+
+#[tokio::test]
+async fn scratch_probe_first_send_after_restart_and_release() {
+    const ROOT: &str = "019a0000-0000-7000-8000-000000000497";
+    const REPLIER: &str = "019a0000-0000-7000-8000-000000000498";
+    let env = CodexTestEnv::new();
+    let dir = tempfile::Builder::new()
+        .prefix("restart-send-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let sessions = dir.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    let db_path = dir.path().join("db");
+    let agent = dir.path().join("a.sock");
+
+    let start = || {
+        Va41Child(
+            spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+                .args(["serve", "--db-path"])
+                .arg(&db_path)
+                .arg("--http-sock")
+                .arg(dir.path().join("h.sock"))
+                .arg("--agent-sock")
+                .arg(&agent)
+                .arg("--register-sock")
+                .arg(dir.path().join("r.sock"))
+                .arg("--sessions-dir")
+                .arg(&sessions)
+                .arg("--codex-home")
+                .arg(&env.codex_home)
+                .arg("--codex-exe")
+                .arg(std::env::current_exe().unwrap())
+                .env_clear()
+                .env("HOME", dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .current_dir(dir.path())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let ready = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while UnixStream::connect(&agent).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scratch daemon startup deadline");
+    };
+    for (index, root) in [ROOT, REPLIER].into_iter().enumerate() {
+        env.create_writer_lock(&env.codex_home, std::process::id(), root, 3 + index as u32);
+        env.write_root_rollout(&env.codex_home, root, "/workspace");
+    }
+    let mut daemon = start();
+    ready().await;
+    for root in [ROOT, REPLIER] {
+        parked_reply_agent(
+            &agent,
+            json!({
+                "action":"codex_hook", "event":"SessionStart",
+                "payload":{"session_id":root,"source":"startup"}
+            }),
+        )
+        .await;
+    }
+
+    let db = Connection::open(&db_path).unwrap();
+    db.execute("UPDATE instance_seen SET last_live=0 WHERE id=?1", [ROOT]).unwrap();
+
+    daemon.0.kill().unwrap();
+    daemon.0.wait().unwrap();
+    let mut restarted = start();
+    ready().await;
+
+    let send = json!({
+        "action":"send", "to":ROOT, "text":"synthetic first send after restart",
+        "codex_session":REPLIER, "codex_thread":REPLIER
+    });
+    let sent = parked_reply_agent(&agent, send.clone()).await;
+    assert_eq!(sent["outcome"], "queued", "first send after restart");
+    let id = sent["message_id"].as_str().unwrap();
+
+    let listener = va41_listener(&env);
+    let delivered = tokio::time::timeout(Duration::from_secs(8), va41_accept_turn_from(&listener, ROOT))
+        .await.expect("first send must be handed off without a new target call");
+    assert!(delivered["params"]["input"][0]["text"].as_str().unwrap().contains("synthetic first send"));
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if storage::get_codex_handoff_state(&db, id).unwrap().is_some_and(|row| row.0 == "accepted") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("same message ID must have an accepted handoff");
+
+    parked_reply_agent(&agent,
+        json!({"action":"codex_revoke","session_id":ROOT,"revoked":true})).await;
+    restarted.0.kill().unwrap();
+    restarted.0.wait().unwrap();
+    let _last = start();
+    ready().await;
+    let released = tokio::task::spawn_blocking(move || xmsg::mcp::call_agent_sock(&agent, &send))
+        .await.unwrap().unwrap_err();
+    assert!(released.starts_with("gone:"), "released root must remain gone after restart: {released}");
+    println!("first_send=queued handoff=same_id_accepted target_tool_calls=0 released_send=gone");
+}
