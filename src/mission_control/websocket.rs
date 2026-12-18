@@ -668,7 +668,7 @@ async fn session(
                                 match reply {
                                     Ok(reply) => {
                                         match send_checked(&mut socket, &writer, &[], None, reply.body.to_string(),
-                                            Some((&issuer, &record, reply.request.as_ref()))).await {
+                                            Some((&issuer, &record, reply.request.as_ref())), None).await {
                                             Ok(()) => {}
                                             Err(WriteFailure::Ended) => break,
                                             Err(WriteFailure::ScopeBeforeHandoff) => {
@@ -699,7 +699,7 @@ async fn session(
                     }
                 }
             }
-            Some(RemotePage { sub, node, sequence, page }) = remote_pages.recv() => {
+            Some(RemotePage { sub, node, sequence, page, actor }) = remote_pages.recv() => {
                 remote_nodes.remove(&node);
                 let Some(state) = live.get_mut(&sub) else { continue };
                 let LiveSource::Remote { pending, .. } = &mut state.source else { continue };
@@ -707,7 +707,7 @@ async fn session(
                     continue;
                 }
                 *pending = None;
-                match send_live_page(&mut socket, &writer, &sub, state, page).await {
+                match send_live_page(&mut socket, &writer, &sub, state, page, actor.as_ref().map(|actor| (&record, actor))).await {
                     Ok(LivePage::Ended) => { live.remove(&sub); }
                     Ok(_) => {}
                     Err(()) => return,
@@ -789,6 +789,7 @@ struct RemotePage {
     node: String,
     sequence: u64,
     page: super::live_view::Read,
+    actor: Option<super::executor_wire::RemoteActorConfig>,
 }
 
 struct LiveSubscription {
@@ -837,7 +838,7 @@ impl LiveSubscription {
             self.after,
         );
         tokio::spawn(async move {
-            let page = super::live_view::read_remote(
+            let (page, actor) = super::live_view::read_remote(
                 &issuer, &record, &node, &session, generation, after, cancelled,
             )
             .await;
@@ -847,6 +848,7 @@ impl LiveSubscription {
                     node,
                     sequence,
                     page,
+                    actor,
                 })
                 .await;
         });
@@ -881,7 +883,7 @@ async fn poll_local_live(
         })
         .await
         .unwrap_or_else(|_| super::live_view::Read::Failed("internal".into()));
-        match send_live_page(socket, writer, sub, state, page).await? {
+        match send_live_page(socket, writer, sub, state, page, None).await? {
             LivePage::More => {}
             LivePage::Current => return Ok(true),
             LivePage::Ended => return Ok(false),
@@ -896,6 +898,7 @@ async fn send_live_page(
     sub: &str,
     state: &mut LiveSubscription,
     page: super::live_view::Read,
+    actor: Option<(&Record, &super::executor_wire::RemoteActorConfig)>,
 ) -> Result<LivePage, ()> {
     use super::live_view::Read;
 
@@ -944,12 +947,14 @@ async fn send_live_page(
         ),
     };
     state.shown = Some(available);
-    match send(
+    match send_checked(
         socket,
         writer,
         &[state.node.as_str()],
         None,
         message.to_string(),
+        None,
+        actor,
     )
     .await
     {
@@ -1146,7 +1151,7 @@ async fn send(
             send_command_push(socket, writer, reply).await?;
         }
     }
-    send_checked(socket, writer, nodes, source, payload, None).await
+    send_checked(socket, writer, nodes, source, payload, None, None).await
 }
 
 async fn send_command_push(
@@ -1162,6 +1167,7 @@ async fn send_command_push(
         None,
         reply.body.to_string(),
         Some((&reader.issuer, &reader.record, reply.request.as_ref())),
+        None,
     )
     .await
     {
@@ -1181,6 +1187,7 @@ async fn send_checked(
         &Record,
         Option<&super::command_wire::StoredCommandRequest>,
     )>,
+    remote_actor: Option<(&Record, &super::executor_wire::RemoteActorConfig)>,
 ) -> Result<(), WriteFailure> {
     #[cfg(test)]
     if let Some((issuer, _, _)) = command {
@@ -1247,6 +1254,21 @@ async fn send_checked(
                                     .command_entitled_stored(state, &record.record_id, request)
                                     .is_ok(),
                                 None => state.command_record(&record.record_id).is_ok(),
+                            },
+                            handoff,
+                        )
+                        .map_err(|_| refused())?
+                } else if let Some((record, expected)) = remote_actor.filter(|_| index == 0) {
+                    let [node] = guarded else {
+                        return Err(refused());
+                    };
+                    writer
+                        .live
+                        .authorize_payload_by_state(
+                            [*node],
+                            |state| {
+                                super::live_view::actor(state, record, node).as_ref()
+                                    == Some(expected)
                             },
                             handoff,
                         )
