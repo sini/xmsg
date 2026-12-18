@@ -60,15 +60,12 @@ pub fn spawn_ready(cmd: &mut Command, endpoints: &[&Path]) -> ChildGuard {
             {
                 break
             }
-            Ok(_) => (),
+            Ok(_) => {}
             Err(e)
                 if matches!(
                     e.kind(),
                     ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             Err(e) => panic!("serve readiness datagram: {e}"),
         }
     }
