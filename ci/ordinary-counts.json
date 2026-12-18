@@ -254,6 +254,7 @@
       {"tests": 2, "desc": "codex wrapper exec target resolution and multi-exec/relative wrapper refusal tests"},
       {"tests": 1, "desc": "list and doctor distinguish inbound placeholders from unreachable peers"},
       {"tests": 2, "desc": "claim registry mutex scope and per-request snapshot revalidation"},
+      {"tests": 1, "desc": "accept_blocking clears inherited O_NONBLOCK for delayed writes"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
