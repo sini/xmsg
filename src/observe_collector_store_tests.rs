@@ -772,6 +772,50 @@ fn independent_string_ranges_sequence_and_snapshot_guards() {
     assert_eq!(store.cursor("node").unwrap(), Cursor::default());
 }
 #[test]
+fn removing_source_transcript_grant_purges_reply_identity_from_history() {
+    let (_dir, store, _) = fixture();
+    let base = Scope::new("node", "collector", None, false).unwrap();
+    let granted = base.clone().with_reply_transport_ids(true, true);
+    let removed = base.clone().with_reply_transport_ids(true, false);
+    assert_eq!(granted.fingerprint(), base.fingerprint());
+    assert!(!removed.reply_transport_ids);
+
+    let mut original = page(1);
+    original.scope = granted.fingerprint().into();
+    let reply = &mut original.events[0];
+    reply.kind = EventKind::ReplyRecorded;
+    reply.message_id = Some("parent".into());
+    reply.reply_id = Some(1);
+    reply.pushed_id = Some("pushed".into());
+    reply.to = Some("sender@node".into());
+    store
+        .ingest_page("node", &Cursor::default(), original.clone())
+        .unwrap();
+
+    // An old exporter omitting metadata is not a revocation.
+    let cursor = store.cursor("node").unwrap();
+    original.events[0].pushed_id = None;
+    original.gaps.push(ExportGap {
+        reason: Reason::CursorAhead,
+        unknown_loss: true,
+    });
+    store.ingest_page("node", &cursor, original).unwrap();
+    let nodes = std::collections::BTreeSet::from(["node".into()]);
+    let retained = store.history_events(&nodes, None, None, 10).unwrap();
+    assert_eq!(retained.items.len(), 1);
+    assert_eq!(retained.items[0].event.pushed_id.as_deref(), Some("pushed"));
+
+    let mut refresh = snapshot();
+    refresh.scope = removed.fingerprint().into();
+    store.ingest_snapshot("node", refresh).unwrap();
+    assert!(store
+        .history_events(&nodes, None, None, 10)
+        .unwrap()
+        .items
+        .is_empty());
+}
+
+#[test]
 fn repeated_reply_can_gain_optional_transport_id_without_refreshing_retention() {
     let (_dir, store, now) = fixture();
     let mut original = page(1);
