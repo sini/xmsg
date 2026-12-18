@@ -484,7 +484,7 @@ impl Commands {
 
     fn remote_decide(&self, node: &str) -> bool {
         self.remotes.iter().any(|remote| {
-            remote.node == node && remote.commands.iter().any(|verb| verb == "decide")
+            remote.node == node
         })
     }
 
@@ -2773,6 +2773,53 @@ pub(super) mod tests {
         off.commands.clear();
         let commands = Commands::configured(None).with_remotes(&[off]);
         assert!(!commands.decide_allowed(&owner.record, "fixture.node", None));
+    }
+
+    #[tokio::test]
+    async fn gate_r3c_probe_decide_unset_with_other_commands_is_off() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let mk = |commands: serde_json::Value| -> RemoteExecutorConfig {
+            serde_json::from_value(json!({
+                "node":"fixture.node","observe":true,"commands":commands,
+                "actor":{"iss":"https://poll.fixture","sub":"poller"}
+            })).unwrap()
+        };
+        let on = Commands::configured(None).with_remotes(&[mk(json!(["dispatch","stop","decide"]))]);
+        let off = Commands::configured(None).with_remotes(&[mk(json!(["dispatch","stop"]))]);
+        let control = on.decide_allowed(&owner.record, "fixture.node", None);
+        let unset = off.decide_allowed(&owner.record, "fixture.node", None);
+        println!("GATE Q7 control_with_decide={control} decide_unset={unset}");
+        assert!(control);
+        assert!(!unset);
+    }
+
+    #[tokio::test]
+    async fn gate_r3c_http_remote_decide_refuses_before_blocking() {
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut issuer, _) = super::super::tests::transport_fixture(&oidc, &dir).await;
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let remote: RemoteExecutorConfig = serde_json::from_value(json!({
+            "node":"fixture.node","observe":true,"commands":["decide"],
+            "actor":{"iss":"https://poll.fixture","sub":"poller"}
+        })).unwrap();
+        Arc::get_mut(&mut issuer).unwrap().commands = Commands::configured(None).with_remotes(&[remote]);
+        let at = now_ms();
+        let prepare = super::super::command_wire::decode(
+            &serde_json::to_vec(&json!({
+                "v":1,"type":"prepare","id":2,"verb":"decide","request_id":"0123456789abcdef0123456789abcdef",
+                "requested_at":at,
+                "target":{"node":"fixture.node","selector":{"kind":"execution","session_id":"session-1","generation":1}},
+                "params":{"approval_ref":"approval-1","decision":"approve","tool_label":"execute","expires_at":at/1000+30}
+            })).unwrap(),
+            16,
+            4096,
+            super::super::command_wire::Carrier::WebSocket,
+        ).unwrap();
+        assert_eq!(issuer.command(&owner.record, "http", prepare).err(), Some(Refusal::FORBIDDEN));
     }
 
     #[tokio::test]
