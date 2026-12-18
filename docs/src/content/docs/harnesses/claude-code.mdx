@@ -266,18 +266,41 @@ Claude Code and the hook does not break the binding.
 
 ## Deciding permission requests from Mission Control (prototype)
 
-**Planned, prototype only.** The prototype is in-process: nothing registers
-the hook or serves the Requests source, so no deployment exposes it yet. A
+**Planned, prototype only.** Enabled only when `xmsg` is built with the
+`mc-contracts` feature and `xmsg serve` is started with
+`--requests-grpc-listen <addr>` and `--requests-grpc-token <token>`. A
 hand-started Claude Code session's native `PermissionRequest` hook publishes
-the outstanding request through the generic Requests interface, so an
-authorized principal can approve or deny it once. The hook never approves on
-its own and never disables approvals.
+the outstanding request over the UID-checked local daemon socket (`agent.sock`)
+into the daemon's generic `Requests` source, so an authorized principal can
+approve or deny it once. `xmsg` never edits `~/.claude/settings.json`
+automatically, never auto-approves, and never disables approvals.
+
+Opt-in `~/.claude/settings.json` snippet (prototype only):
+
+```json
+{
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "xmsg hook claude-permission"
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
 - **Version gate.** Decisions are supported only on Claude Code 2.1.347. Any
   other version publishes nothing and Claude shows its normal terminal prompt.
 - **Terminal answers win.** If you answer in the terminal first, Claude sends
   the hook SIGTERM; the request is withdrawn and a late reply is ignored. A
-  timeout also withdraws it and prints nothing, so local policy applies.
+  timeout (`--timeout-secs`, default `55`) also withdraws it and prints
+  nothing, so local policy applies.
 - **One decision per invocation.** Each hook run is its own incarnation; a
   repeated decision returns the same receipt and a stale one is refused.
 - **Outcome stays unknown.** `PermissionRequest` carries a `prompt_id` but no

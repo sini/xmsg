@@ -54,6 +54,7 @@
       "session_reads::requests::tests::public_request_peer"
     ],
     "tests/gate_dtxj_command_production.rs": [
+      "claude_hook_daemon::claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm",
       "collector_read::peer_client::independent_peer_history"
     ]
   }

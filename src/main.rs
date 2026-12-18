@@ -136,6 +136,40 @@ enum Commands {
 
     /// Node-side public observer selection
     Observe(ObserveArgs),
+
+    /// Run a prototype native harness hook adapter
+    Hook(HookArgs),
+}
+
+#[derive(Parser, Debug)]
+pub struct HookArgs {
+    #[command(subcommand)]
+    pub command: HookCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HookCommand {
+    /// Claude Code PermissionRequest hook adapter (prototype)
+    ClaudePermission(ClaudePermissionArgs),
+}
+
+#[derive(Parser, Debug)]
+pub struct ClaudePermissionArgs {
+    /// Path to agent unix domain socket
+    #[arg(long, env = "XMSG_AGENT_SOCK")]
+    pub agent_sock: Option<PathBuf>,
+
+    /// Path to node SQLite database (used to locate the daemon's runtime directory)
+    #[arg(long, env = "XMSG_DB_PATH")]
+    pub db_path: Option<PathBuf>,
+
+    /// Override detected Claude Code version (defaults to `claude --version`)
+    #[arg(long, env = "XMSG_CLAUDE_VERSION")]
+    pub claude_version: Option<String>,
+
+    /// Maximum seconds to wait for a decision before falling back to the terminal prompt
+    #[arg(long, default_value_t = 55)]
+    pub timeout_secs: u64,
 }
 
 #[derive(Parser, Debug)]
@@ -461,6 +495,16 @@ pub struct ServeArgs {
     /// Path to SQLite database
     #[arg(long, env = "XMSG_DB_PATH")]
     pub db_path: Option<PathBuf>,
+
+    /// Opt in to the staged generic Requests/Controls/DecisionHistory gRPC listener (prototype)
+    #[cfg(feature = "mc-contracts")]
+    #[arg(long)]
+    pub requests_grpc_listen: Option<std::net::SocketAddr>,
+
+    /// Shared bearer/x-fixture token for the staged Requests gRPC listener
+    #[cfg(feature = "mc-contracts")]
+    #[arg(long, env = "XMSG_REQUESTS_GRPC_TOKEN")]
+    pub requests_grpc_token: Option<String>,
 
     /// Reply TTL in seconds (default 7 days: 604800)
     #[arg(long, env = "XMSG_REPLY_TTL", default_value_t = 604800)]
@@ -1134,9 +1178,154 @@ fn main_from_args(
                 None => println!("peers file {} loads", args.peers_file.display()),
             }
         }
+        Commands::Hook(HookArgs {
+            command: HookCommand::ClaudePermission(hook_args),
+        }) => run_claude_permission_hook(hook_args)?,
     }
 
     Ok(())
+}
+
+fn run_claude_permission_hook(
+    args: ClaudePermissionArgs,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "mc-contracts"))]
+    {
+        let _ = args;
+        return Ok(());
+    }
+    #[cfg(feature = "mc-contracts")]
+    {
+        use std::io::Read;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        let version = match args.claude_version {
+            Some(v) => v,
+            None => {
+                let Ok(out) = std::process::Command::new("claude")
+                    .arg("--version")
+                    .output()
+                else {
+                    return Ok(());
+                };
+                if !out.status.success() {
+                    return Ok(());
+                }
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let Some(parsed) =
+                    xmsg::session_reads::requests::claude_hook::parse_claude_version(&raw)
+                else {
+                    return Ok(());
+                };
+                parsed.to_owned()
+            }
+        };
+        let agent_sock = xmsg::install_paths::resolve_client_endpoint(
+            "agent",
+            args.agent_sock.as_deref(),
+            args.db_path.as_deref(),
+            false,
+        )?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async move {
+            let mut sig = xmsg::session_reads::requests::claude_hook::sigterm()?;
+            let db = rusqlite::Connection::open_in_memory()?;
+            let host = xmsg::session_reads::requests::claude_hook::Host {
+                source_id: "local".into(),
+                scope: "claude-hook".into(),
+                target: xmsg::session_reads::wire::DecisionTarget {
+                    selector: Some(
+                        xmsg::session_reads::wire::decision_target::Selector::Endpoint(
+                            xmsg::session_reads::wire::DecisionEndpoint {
+                                node: "local".into(),
+                                endpoint: "claude-hook".into(),
+                                state_epoch: "live".into(),
+                                incarnation: 1,
+                            },
+                        ),
+                    ),
+                },
+                db,
+                authorize: Box::new(|_| None),
+            };
+            let Some(pending) =
+                xmsg::session_reads::requests::claude_hook::begin(&version, &input, host).await?
+            else {
+                return Ok::<(), Box<dyn std::error::Error>>(());
+            };
+            let Ok(stream) = tokio::net::UnixStream::connect(&agent_sock).await else {
+                return Ok(());
+            };
+            let frame = xmsg::session_reads::requests::daemon::ClaudePermissionFrame {
+                action: xmsg::session_reads::requests::daemon::CLAUDE_PERMISSION_ACTION.into(),
+                request_id: hex::encode(&pending.request.request_id),
+                revision: hex::encode(&pending.request.revision),
+                witness_binding: hex::encode(pending.witness.binding),
+                relation: pending.witness.relation.into(),
+                review_action: pending.action.into(),
+                resource: pending.resource.into(),
+                resource_ref: hex::encode(&pending.resource_ref),
+                allowed: pending.allowed.iter().map(|&d| i32::from(d)).collect(),
+            };
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let payload = serde_json::to_string(&frame)?;
+            if writer.write_all(format!("{payload}\n").as_bytes()).await.is_err()
+                || writer.flush().await.is_err()
+            {
+                return Ok(());
+            }
+            let Ok(Ok(Some(ack))) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line()).await
+            else {
+                return Ok(());
+            };
+            let Ok(ack_json) = serde_json::from_str::<serde_json::Value>(&ack) else {
+                return Ok(());
+            };
+            if ack_json.get("status").and_then(|v| v.as_str()) != Some("pending") {
+                return Ok(());
+            }
+            let wait = std::time::Duration::from_secs(args.timeout_secs.max(1));
+            let outcome = tokio::select! {
+                biased;
+                res = lines.next_line() => {
+                    match res {
+                        Ok(Some(line)) => {
+                            let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
+                            match parsed.as_ref().and_then(|v| v.get("decision")).and_then(|v| v.as_str()) {
+                                Some("allow_once") => xmsg::session_reads::requests::claude_hook::Outcome::Decided(
+                                    xmsg::session_reads::wire::PermissionDecision::AllowOnce,
+                                ),
+                                Some("deny") => xmsg::session_reads::requests::claude_hook::Outcome::Decided(
+                                    xmsg::session_reads::wire::PermissionDecision::Deny,
+                                ),
+                                _ => xmsg::session_reads::requests::claude_hook::Outcome::Withdrawn,
+                            }
+                        }
+                        _ => xmsg::session_reads::requests::claude_hook::Outcome::Withdrawn,
+                    }
+                }
+                _ = sig.recv() => {
+                    let _ = writer.write_all(b"withdraw\n").await;
+                    let _ = writer.flush().await;
+                    xmsg::session_reads::requests::claude_hook::Outcome::Withdrawn
+                }
+                _ = tokio::time::sleep(wait) => {
+                    let _ = writer.write_all(b"withdraw\n").await;
+                    let _ = writer.flush().await;
+                    xmsg::session_reads::requests::claude_hook::Outcome::TimedOut
+                }
+            };
+            if let Some(stdout) = outcome.stdout() {
+                println!("{stdout}");
+            }
+            Ok(())
+        })
+    }
 }
 
 /// This node's name and pin, from the leaf (first) certificate of a PEM chain.
@@ -3155,14 +3344,51 @@ async fn run_serve(
             Some(listener)
         }
     };
+    #[cfg(feature = "mc-contracts")]
+    let daemon_requests = if let Some(addr) = args.requests_grpc_listen {
+        let token = args
+            .requests_grpc_token
+            .clone()
+            .filter(|t| !t.is_empty())
+            .ok_or(
+                "requests-grpc-listen requires --requests-grpc-token or XMSG_REQUESTS_GRPC_TOKEN",
+            )?;
+        let requests = std::sync::Arc::new(
+            xmsg::session_reads::requests::daemon::DaemonRequests::open_for_node(&state.node_name)?,
+        );
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let bound = listener.local_addr()?;
+        println!("requests-grpc-listen={bound}");
+        let serve_requests = requests.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(e) =
+                xmsg::session_reads::requests::daemon::serve(listener, serve_requests, token).await
+            {
+                tracing::error!("requests gRPC listener stopped: {e}");
+            }
+        }));
+        Some(requests)
+    } else {
+        None
+    };
+
     let agent_state = state.clone();
     // An embedded leaf exposes no socket: nothing local can register as, or send as, its principal.
     if let Some(agent_listener) = agent_listener {
         bg_tasks.push(tokio::spawn(async move {
-            if let Err(e) =
+            #[cfg(feature = "mc-contracts")]
+            let res = xmsg::agent::run_agent_server_with_listener_and_requests(
+                agent_listener,
+                agent_state,
+                my_uid,
+                daemon_requests,
+            )
+            .await;
+            #[cfg(not(feature = "mc-contracts"))]
+            let res =
                 xmsg::agent::run_agent_server_with_listener(agent_listener, agent_state, my_uid)
-                    .await
-            {
+                    .await;
+            if let Err(e) = res {
                 tracing::error!("agent server error: {e}");
             }
         }));
