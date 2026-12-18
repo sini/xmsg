@@ -68,6 +68,12 @@ pub enum AppError {
     #[error("inbox write timed out after 5s")]
     InboxTimeout,
 
+    #[error("inbox unavailable: {0}")]
+    InboxConnectUnavailable(String),
+
+    #[error("inbox connect timed out after 5s")]
+    InboxConnectTimeout,
+
     #[error("denied: {0}")]
     Denied(String),
 
@@ -134,8 +140,12 @@ impl AppError {
             AppError::PayloadTooLarge { .. } => {
                 (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
             }
-            AppError::InboxUnavailable(_) => (StatusCode::BAD_GATEWAY, "inbox_unavailable"),
-            AppError::InboxTimeout => (StatusCode::GATEWAY_TIMEOUT, "inbox_timeout"),
+            AppError::InboxUnavailable(_) | AppError::InboxConnectUnavailable(_) => {
+                (StatusCode::BAD_GATEWAY, "inbox_unavailable")
+            }
+            AppError::InboxTimeout | AppError::InboxConnectTimeout => {
+                (StatusCode::GATEWAY_TIMEOUT, "inbox_timeout")
+            }
             AppError::MessageCaptureDisabled => (StatusCode::FORBIDDEN, "capture_disabled"),
             AppError::Denied(_)
             | AppError::NotRecipient(_)
@@ -174,6 +184,7 @@ impl AppError {
                 format!("body {size} exceeds limit {limit}")
             }
             AppError::InboxTimeout => "inbox write timed out after 5s".to_string(),
+            AppError::InboxConnectTimeout => "inbox connect timed out after 5s".to_string(),
             AppError::BadRequest(d)
             | AppError::GoneDetail(d)
             | AppError::Integrity(d)
@@ -186,6 +197,7 @@ impl AppError {
             | AppError::ProcessAlreadyRegistered(d)
             | AppError::Conflict(d)
             | AppError::InboxUnavailable(d)
+            | AppError::InboxConnectUnavailable(d)
             | AppError::Denied(d)
             | AppError::NotRecipient(d)
             | AppError::OpDenied(d)

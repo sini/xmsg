@@ -213,7 +213,8 @@ async fn wait_for_leaf_service_ack(
     db: &Mutex<rusqlite::Connection>,
     hub: &str,
     message_id: &str,
-) {
+    still_configured: impl Fn() -> bool,
+) -> bool {
     let started = Arc::new(tokio::time::Instant::now());
     services
         .leaf_ack_waits
@@ -228,12 +229,15 @@ async fn wait_for_leaf_service_ack(
     let deadline = *started + LEAF_ACK_STALL;
     let mut warned = false;
     loop {
+        if !still_configured() {
+            return false;
+        }
         let acked = db
             .lock()
             .ok()
             .is_some_and(|conn| storage::is_svc_message_acked(&conn, message_id).unwrap_or(false));
         if acked {
-            return;
+            return true;
         }
         let now = tokio::time::Instant::now();
         if !warned && now >= deadline {
@@ -1053,6 +1057,9 @@ pub async fn run_leaf_inbox_task(
 
     loop {
         crate::fed::test_hold("leaf-pull").await;
+        if fed_state.current_peers().get(&peer_name).is_none() {
+            break;
+        }
         match crate::fed::get_federated_messages(
             &fed_state,
             &peer_name,
@@ -1101,32 +1108,19 @@ pub async fn run_leaf_inbox_task(
                 if let Err(e) = crate::fed::validate_pulled_message(&msg).and_then(|()| {
                     crate::fed::check_received_refs(&fed_state, &msg.id, &msg.attachments)
                 }) {
-                    if matches!(e, AppError::Internal(_)) {
-                        tracing::warn!(
-                            peer = %peer_name,
-                            "could not check pulled attachment refs: {e}; backing off without acking hub"
-                        );
-                        tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
-                        backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
-                        continue;
-                    }
-                    tracing::warn!(
-                        peer = %peer_name,
-                        "rejecting malformed message pulled from hub on leaf: {e}"
-                    );
-                    if !msg.id.is_empty()
-                        && msg.id.len() <= 128
-                        && !msg.id.contains('/')
-                        && !msg.id.contains(char::is_control)
-                        && !msg.id.contains(char::is_whitespace)
+                    if !crate::fed::handle_pulled_failure(
+                        &fed_state,
+                        &peer_name,
+                        &msg.id,
+                        &e,
+                        &mut backoff_millis,
+                    )
+                    .await
                     {
-                        let _ =
-                            crate::fed::ack_federated_inbox(&fed_state, &peer_name, &msg.id).await;
+                        break;
                     }
                     continue;
                 }
-
-                backoff_millis = 100;
 
                 let service_only = msg.v == Some(crate::fed::SERVICE_ONLY_WIRE_VERSION);
                 let leaf_name = crate::surface::leaf_service_name(&leaf_principal);
@@ -1173,21 +1167,16 @@ pub async fn run_leaf_inbox_task(
                         );
                     }
 
-                    let mut ack_backoff = 100u64;
-                    loop {
-                        match crate::fed::ack_federated_inbox(&fed_state, &peer_name, &msg.id).await
-                        {
-                            Ok(()) => break,
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to ack rejected message {} to hub {}: {e}, retrying",
-                                    msg.id,
-                                    peer_name
-                                );
-                                tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
-                                ack_backoff = (ack_backoff * 2).min(5000);
-                            }
-                        }
+                    if !crate::fed::finish_pulled_mailbox(
+                        &fed_state,
+                        &peer_name,
+                        &msg.id,
+                        crate::fed::PullDisposition::Ack,
+                        &mut backoff_millis,
+                    )
+                    .await
+                    {
+                        break;
                     }
                     continue;
                 }
@@ -1353,13 +1342,18 @@ pub async fn run_leaf_inbox_task(
 
                 let (already_acked, newly_queued) = match store_res {
                     Ok(res) => res,
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to store message {} locally: {e}; backing off without acking hub",
-                            msg.id
-                        );
-                        tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
-                        backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
+                    Err(error) => {
+                        if !crate::fed::handle_pulled_failure(
+                            &fed_state,
+                            &peer_name,
+                            &msg.id,
+                            &error,
+                            &mut backoff_millis,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                         continue;
                     }
                 };
@@ -1369,8 +1363,13 @@ pub async fn run_leaf_inbox_task(
                 }
 
                 if !already_acked {
-                    let ack =
-                        wait_for_leaf_service_ack(&fed_state.svc_store, &db, &peer_name, &msg.id);
+                    let ack = wait_for_leaf_service_ack(
+                        &fed_state.svc_store,
+                        &db,
+                        &peer_name,
+                        &msg.id,
+                        || fed_state.current_peers().get(&peer_name).is_some(),
+                    );
                     let legacy_controls = async {
                         loop {
                             if !control_worker.legacy() {
@@ -1389,23 +1388,25 @@ pub async fn run_leaf_inbox_task(
                             }
                         }
                     };
-                    tokio::select! {_ = ack=>{}, _ = legacy_controls=>{}}
+                    let acked = tokio::select! {
+                        acked = ack => acked,
+                        _ = legacy_controls => false,
+                    };
+                    if !acked {
+                        break;
+                    }
                 }
 
-                let mut ack_backoff = 100u64;
-                loop {
-                    match crate::fed::ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
-                        Ok(()) => break,
-                        Err(e) => {
-                            tracing::warn!(
-                                "Failed to ack message {} to hub {}: {e}, retrying",
-                                msg.id,
-                                peer_name
-                            );
-                            tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
-                            ack_backoff = (ack_backoff * 2).min(5000);
-                        }
-                    }
+                if !crate::fed::finish_pulled_mailbox(
+                    &fed_state,
+                    &peer_name,
+                    &msg.id,
+                    crate::fed::PullDisposition::Ack,
+                    &mut backoff_millis,
+                )
+                .await
+                {
+                    break;
                 }
             }
             Ok(None) => {
@@ -1579,7 +1580,7 @@ mod leaf_ack_tests {
             .with_ansi(false)
             .with_writer(move || Capture(output.clone()))
             .finish();
-        let wait = wait_for_leaf_service_ack(&services, &db, "test-hub", "head-id")
+        let wait = wait_for_leaf_service_ack(&services, &db, "test-hub", "head-id", || true)
             .with_subscriber(subscriber);
         tokio::pin!(wait);
         assert!(poll_once(wait.as_mut()).await.is_pending());

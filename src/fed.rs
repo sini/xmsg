@@ -4216,6 +4216,7 @@ pub fn build_fed_router(fed_state: Arc<FedState>) -> Router {
         .route(ROUTED_LIST_URI, get(fed_routed_list_handler))
         .route("/fed/v2/inbox", get(fed_get_inbox_handler))
         .route("/fed/v2/inbox/{id}/ack", post(fed_ack_inbox_handler))
+        .route("/fed/v2/inbox/{id}/settle", post(fed_settle_inbox_handler))
         .route("/fed/v2/handoff", post(crate::handoff::handoff_handler))
         .route("/fed/v2/handoff/ack", post(crate::handoff::ack_handler))
         .layer(DefaultBodyLimit::max(max_body_limit))
@@ -6240,15 +6241,33 @@ async fn fed_get_inbox_handler(
             else {
                 return Ok(None);
             };
-            let wire: Value = serde_json::from_str(&msg.envelope)
-                .map_err(|e| AppError::Internal(format!("stored mailbox envelope: {e}")))?;
-            let refs: Vec<AttachmentRef> = wire
-                .get("attachments")
-                .cloned()
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| AppError::Internal(format!("stored attachment refs: {e}")))?
-                .unwrap_or_default();
+            let parsed = serde_json::from_str::<Value>(&msg.envelope).and_then(|wire| {
+                let refs = wire
+                    .get("attachments")
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()?
+                    .unwrap_or_default();
+                Ok((wire, refs))
+            });
+            let (wire, refs): (Value, Vec<AttachmentRef>) = match parsed {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let tx = crate::observe_effects::transaction(&fed_state.db, &db)
+                        .map_err(|error| AppError::Internal(error.to_string()))?;
+                    storage::settle_peer_mailbox(
+                        &tx,
+                        &peer.name,
+                        &msg.id,
+                        storage::MailboxSettlement::Quarantine,
+                    )
+                    .map_err(|error| AppError::Internal(error.to_string()))?;
+                    tx.commit()
+                        .map_err(|error| AppError::Internal(error.to_string()))?;
+                    tracing::warn!(peer = %peer.name, message_id = %msg.id, "invalid stored mailbox item quarantined");
+                    continue;
+                }
+            };
             let in_reply_to = wire
                 .get("in_reply_to")
                 .and_then(Value::as_str)
@@ -6273,11 +6292,16 @@ async fn fed_get_inbox_handler(
                 is_strict && expires_at.is_some_and(|exp| exp <= storage::now_epoch_secs());
             let unsupported = is_strict && query.strict_service != Some(1);
             if expired || unsupported {
-                storage::delete_peer_mailbox_message(&db, &peer.name, &msg.id)
+                let tx = crate::observe_effects::transaction(&fed_state.db, &db)
+                    .map_err(|error| AppError::Internal(error.to_string()))?;
+                let disposition = if expired {
+                    storage::MailboxSettlement::Expired
+                } else {
+                    storage::MailboxSettlement::Denied
+                };
+                storage::settle_peer_mailbox(&tx, &peer.name, &msg.id, disposition)
                     .map_err(|e| AppError::Internal(e.to_string()))?;
-                let outcome = if expired { "expired" } else { "denied" };
-                let _ = storage::record_message_recipient(&db, &msg.id, &msg.target_ref, outcome);
-                let _ = storage::update_message_outcome(&db, &msg.id, outcome);
+                tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
                 let (code, detail) = if expired {
                     (
                         "expired",
@@ -6333,6 +6357,19 @@ async fn fed_get_inbox_handler(
         return Ok((StatusCode::OK, Json(None::<FedInboxItem>)).into_response());
     }
 
+    let wait_secs = if query.control != Some(true) {
+        let db = fed_state
+            .db
+            .lock()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let due = storage::mailbox_retry_at(&db, &peer.name)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        due.map_or(wait_secs, |at| {
+            wait_secs.min(at.saturating_sub(storage::now_epoch_secs()).max(0) as u64)
+        })
+    } else {
+        wait_secs
+    };
     let mut receiver = rx.unwrap();
     if query.control.is_some() {
         let answer = tokio::time::timeout(Duration::from_secs(wait_secs), async {
@@ -6349,8 +6386,11 @@ async fn fed_get_inbox_handler(
                 }
             }
         })
-        .await
-        .unwrap_or(Ok(None))?;
+        .await;
+        let answer = match answer {
+            Ok(answer) => answer?,
+            Err(_) => next_item()?,
+        };
         return Ok((StatusCode::OK, Json(answer)).into_response());
     }
 
@@ -6370,35 +6410,93 @@ async fn fed_get_inbox_handler(
     Ok((StatusCode::OK, Json(next_item()?)).into_response())
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PullDisposition {
+    Ack,
+    Defer,
+    Quarantine,
+    Unknown,
+}
+
 async fn fed_ack_inbox_handler(
     State(fed_state): State<Arc<FedState>>,
     Extension(peer): Extension<Arc<AuthenticatedPeer>>,
     AxumPath(id): AxumPath<String>,
 ) -> Result<Response, AppError> {
+    settle_inbox(&fed_state, &peer, &id, PullDisposition::Ack)
+}
+
+async fn fed_settle_inbox_handler(
+    State(fed_state): State<Arc<FedState>>,
+    Extension(peer): Extension<Arc<AuthenticatedPeer>>,
+    AxumPath(id): AxumPath<String>,
+    Json(disposition): Json<PullDisposition>,
+) -> Result<Response, AppError> {
+    settle_inbox(&fed_state, &peer, &id, disposition)
+}
+
+fn settle_inbox(
+    fed_state: &Arc<FedState>,
+    peer: &AuthenticatedPeer,
+    id: &str,
+    disposition: PullDisposition,
+) -> Result<Response, AppError> {
     let peer_cfg = fed_state
         .current_peers()
-        .get_authenticated_peer_config(&peer)?;
-
+        .get_authenticated_peer_config(peer)?;
     if !peer_cfg.leaf {
         return Err(AppError::OpDenied("peer is not a leaf".to_string()));
     }
-
-    let deleted = {
-        let db = fed_state
-            .db
-            .lock()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        storage::delete_peer_mailbox_message(&db, &peer.name, &id)
-            .map_err(|e| AppError::Internal(e.to_string()))?
+    let db = fed_state
+        .db
+        .lock()
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let tx = crate::observe_effects::transaction(&fed_state.db, &db)
+        .map_err(|error| AppError::Internal(error.to_string()))?;
+    let rejection = if matches!(disposition, PullDisposition::Quarantine) {
+        storage::mailbox_recipient(&tx, &peer.name, id)
+            .map_err(|error| AppError::Internal(error.to_string()))?
+    } else {
+        None
     };
-
-    if !deleted {
-        return Err(AppError::NotFound(format!(
-            "message '{id}' not found in mailbox for peer '{}'",
-            peer.name
-        )));
+    let status = match disposition {
+        PullDisposition::Defer => storage::defer_peer_mailbox(&tx, &peer.name, id, 5),
+        PullDisposition::Ack => {
+            storage::settle_peer_mailbox(&tx, &peer.name, id, storage::MailboxSettlement::Ack)
+        }
+        PullDisposition::Quarantine => storage::settle_peer_mailbox(
+            &tx,
+            &peer.name,
+            id,
+            storage::MailboxSettlement::Quarantine,
+        ),
+        PullDisposition::Unknown => {
+            storage::settle_peer_mailbox(&tx, &peer.name, id, storage::MailboxSettlement::Unknown)
+        }
     }
-
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+    tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
+    if !status {
+        return Err(AppError::NotFound("mailbox item".into()));
+    }
+    if let Some((target, origin)) = rejection {
+        let fed_state = fed_state.clone();
+        let name = peer.name.clone();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            notify_mailbox_rejection(
+                &fed_state,
+                &name,
+                &id,
+                &target,
+                &origin,
+                "denied",
+                "invalid mailbox delivery",
+            )
+            .await;
+        });
+    }
     Ok((StatusCode::OK, Json(serde_json::json!({ "status": "ok" }))).into_response())
 }
 
@@ -7704,6 +7802,15 @@ pub async fn ack_federated_inbox(
     peer_name: &str,
     message_id: &str,
 ) -> Result<(), AppError> {
+    settle_federated_inbox(fed_state, peer_name, message_id, PullDisposition::Ack).await
+}
+
+async fn settle_federated_inbox(
+    fed_state: &FedState,
+    peer_name: &str,
+    message_id: &str,
+    disposition: PullDisposition,
+) -> Result<(), AppError> {
     let current_peers = fed_state.current_peers();
     let peer = current_peers
         .get(peer_name)
@@ -7729,12 +7836,24 @@ pub async fn ack_federated_inbox(
             }
         });
 
-        let uri = format!("/fed/v2/inbox/{message_id}/ack");
+        let ack = matches!(disposition, PullDisposition::Ack);
+        let mut url =
+            reqwest::Url::parse("https://inbox.invalid/fed/v2/inbox").expect("static inbox path");
+        url.path_segments_mut()
+            .expect("static hierarchical URL")
+            .push(message_id)
+            .push(if ack { "ack" } else { "settle" });
+        let bytes = if ack {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&disposition).map_err(|e| AppError::Internal(e.to_string()))?
+        };
         let req = hyper::Request::builder()
             .method("POST")
-            .uri(uri)
+            .uri(url.path())
             .header("host", peer_name)
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(bytes::Bytes::from(bytes)))
             .map_err(|e| AppError::Internal(e.to_string()))?;
 
         let resp = sender
@@ -7755,8 +7874,13 @@ pub async fn ack_federated_inbox(
             })?
             .to_bytes();
 
-        if status.is_success() {
+        if status.is_success() || (ack && status == StatusCode::NOT_FOUND) {
+            // An old hub may have committed the ACK before losing its response.
             Ok(())
+        } else if status == StatusCode::FORBIDDEN {
+            Err(AppError::OpDenied(
+                "mailbox settlement refused by hub".into(),
+            ))
         } else {
             let err_resp: Result<WireErrorResponse, _> = serde_json::from_slice(&body_bytes);
             if let Ok(err) = err_resp {
@@ -7777,6 +7901,69 @@ pub async fn ack_federated_inbox(
     tokio::time::timeout(timeout_duration, ack_fut)
         .await
         .map_err(|_| AppError::PeerUnreachable("ack request timed out".to_string()))?
+}
+
+pub(crate) async fn finish_pulled_mailbox(
+    fed_state: &FedState,
+    peer_name: &str,
+    message_id: &str,
+    disposition: PullDisposition,
+    backoff: &mut u64,
+) -> bool {
+    match settle_federated_inbox(fed_state, peer_name, message_id, disposition).await {
+        Ok(()) => *backoff = 100,
+        Err(AppError::UnknownPeer(_)) => return false,
+        Err(error) => {
+            tracing::warn!(
+                peer = peer_name,
+                message_id,
+                code = error.code().1,
+                "mailbox settlement deferred to the next pull"
+            );
+            tokio::time::sleep(Duration::from_millis(*backoff)).await;
+            *backoff = (*backoff * 2).min(5000);
+        }
+    }
+    true
+}
+
+pub(crate) fn pulled_item_invalid(error: &AppError) -> bool {
+    matches!(
+        error,
+        AppError::BadRequest(_)
+            | AppError::Conflict(_)
+            | AppError::Integrity(_)
+            | AppError::PayloadTooLarge { .. }
+            | AppError::Denied(_)
+            | AppError::OpDenied(_)
+    )
+}
+
+pub(crate) async fn handle_pulled_failure(
+    fed_state: &FedState,
+    peer_name: &str,
+    id: &str,
+    error: &AppError,
+    backoff: &mut u64,
+) -> bool {
+    let disposition = if pulled_item_invalid(error) {
+        tracing::warn!(
+            peer = peer_name,
+            message_id = id,
+            code = error.code().1,
+            "invalid pulled mailbox item"
+        );
+        PullDisposition::Quarantine
+    } else {
+        tracing::warn!(
+            peer = peer_name,
+            message_id = id,
+            code = error.code().1,
+            "pulled mailbox item deferred before delivery"
+        );
+        PullDisposition::Defer
+    };
+    finish_pulled_mailbox(fed_state, peer_name, id, disposition, backoff).await
 }
 
 /// Test seam: waits while `$XMSG_TEST_HOLD_DIR/<point>` exists, to order concurrent paths.
@@ -8019,37 +8206,22 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 .await;
             }
             Ok(Some(FedInboxItem::Message(msg))) => {
-                if let Err(e) = validate_pulled_message(&msg) {
-                    tracing::warn!(
-                        peer = %peer_name,
-                        "rejecting malformed message pulled from hub: {e}"
-                    );
-                    if !msg.id.is_empty()
-                        && msg.id.len() <= 128
-                        && !msg.id.contains('/')
-                        && !msg.id.contains(char::is_control)
-                        && !msg.id.contains(char::is_whitespace)
+                if let Err(error) = validate_pulled_message(&msg)
+                    .and_then(|()| check_received_refs(&fed_state, &msg.id, &msg.attachments))
+                {
+                    if !handle_pulled_failure(
+                        &fed_state,
+                        &peer_name,
+                        &msg.id,
+                        &error,
+                        &mut backoff_millis,
+                    )
+                    .await
                     {
-                        let _ = ack_federated_inbox(&fed_state, &peer_name, &msg.id).await;
+                        break;
                     }
                     continue;
                 }
-
-                if let Err(error) = check_received_refs(&fed_state, &msg.id, &msg.attachments) {
-                    if matches!(error, AppError::Internal(_)) {
-                        tracing::warn!(
-                            peer = %peer_name,
-                            "could not check pulled attachment refs: {error}; backing off without acking hub"
-                        );
-                        tokio::time::sleep(Duration::from_millis(backoff_millis)).await;
-                        backoff_millis = (backoff_millis * 2).min(max_backoff_millis);
-                        continue;
-                    }
-                    tracing::warn!(peer=%peer_name,"refusing pulled attachment refs: {error}");
-                    let _ = ack_federated_inbox(&fed_state, &peer_name, &msg.id).await;
-                    continue;
-                }
-                backoff_millis = 100;
 
                 let target_ref = msg.to.as_deref().unwrap_or("");
                 let authorization = authorize_pulled_relay(&pull_peers, &peer_name, &msg);
@@ -8086,20 +8258,16 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                 };
 
                 if already_processed {
-                    let mut ack_backoff = 100u64;
-                    loop {
-                        match ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
-                            Ok(()) => break,
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to ack duplicate message {} to hub {}: {e}, retrying",
-                                    msg.id,
-                                    peer_name
-                                );
-                                tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
-                                ack_backoff = (ack_backoff * 2).min(5000);
-                            }
-                        }
+                    if !finish_pulled_mailbox(
+                        &fed_state,
+                        &peer_name,
+                        &msg.id,
+                        PullDisposition::Ack,
+                        &mut backoff_millis,
+                    )
+                    .await
+                    {
+                        break;
                     }
                     continue;
                 }
@@ -8165,10 +8333,14 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                             thread_id,
                             return_host: Some(ret_host.clone()),
                         };
-                        let raced_by_poller = if let Ok(db) = fed_state.db.lock() {
+                        let prepared = (|| -> Result<bool, AppError> {
+                            let db = fed_state
+                                .db
+                                .lock()
+                                .map_err(|e| AppError::Internal(e.to_string()))?;
                             let raced = msg.in_reply_to.is_some()
                                 && storage::get_reply_by_pushed_id(&db, &msg.id)
-                                    .unwrap_or(None)
+                                    .map_err(|e| AppError::Internal(e.to_string()))?
                                     .is_some_and(|r| {
                                         matches!(
                                             r.push_outcome.as_deref(),
@@ -8183,67 +8355,64 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                                     &msg.origin,
                                     msg.in_reply_to.as_deref(),
                                 );
-                                true
-                            } else {
-                                let tx =
-                                    match crate::observe_effects::transaction(&fed_state.db, &db) {
-                                        Ok(tx) => tx,
-                                        Err(error) => {
-                                            tracing::warn!(
-                                                "pulled item transaction failed: {error}"
-                                            );
-                                            continue;
-                                        }
-                                    };
-                                if let Err(error) = received_refs(
-                                    &fed_state,
-                                    &tx,
-                                    &msg.id,
-                                    &msg.attachments,
-                                    &peer_name,
-                                    "",
-                                    pre_record.created_at,
-                                ) {
-                                    tracing::warn!(peer=%peer_name,"refusing pulled attachment metadata: {error}");
-                                    continue;
-                                }
-                                let _ = storage::upsert_message(&tx, &pre_record);
-                                if let Some(ref irt) = msg.in_reply_to {
-                                    let _ = storage::insert_reply(
-                                        &tx,
-                                        irt,
-                                        &target.session().session_id,
-                                        &msg.body,
-                                        Some("accepted"),
-                                        Some(&msg.id),
-                                    );
-                                }
-                                if let Err(error) = tx.commit() {
-                                    tracing::warn!("pulled item transaction failed: {error}");
-                                    continue;
-                                }
-                                false
+                                return Ok(true);
                             }
-                        } else {
-                            false
+                            let tx = crate::observe_effects::transaction(&fed_state.db, &db)
+                                .map_err(|e| AppError::Internal(e.to_string()))?;
+                            received_refs(
+                                &fed_state,
+                                &tx,
+                                &msg.id,
+                                &msg.attachments,
+                                &peer_name,
+                                "",
+                                pre_record.created_at,
+                            )?;
+                            storage::upsert_message(&tx, &pre_record)
+                                .map_err(|e| AppError::Internal(e.to_string()))?;
+                            if let Some(ref irt) = msg.in_reply_to {
+                                storage::insert_reply(
+                                    &tx,
+                                    irt,
+                                    &target.session().session_id,
+                                    &msg.body,
+                                    Some("accepted"),
+                                    Some(&msg.id),
+                                )
+                                .map_err(|e| AppError::Internal(e.to_string()))?;
+                            }
+                            tx.commit().map_err(|e| AppError::Internal(e.to_string()))?;
+                            Ok(false)
+                        })();
+                        let raced_by_poller = match prepared {
+                            Ok(raced) => raced,
+                            Err(error) => {
+                                if !handle_pulled_failure(
+                                    &fed_state,
+                                    &peer_name,
+                                    &msg.id,
+                                    &error,
+                                    &mut backoff_millis,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
+                                continue;
+                            }
                         };
 
                         if raced_by_poller {
-                            let mut ack_backoff = 100u64;
-                            loop {
-                                match ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
-                                    Ok(()) => break,
-                                    Err(e) => {
-                                        tracing::warn!(
-                                            "Failed to ack duplicate message {} to hub {}: {e}, retrying",
-                                            msg.id,
-                                            peer_name
-                                        );
-                                        tokio::time::sleep(Duration::from_millis(ack_backoff))
-                                            .await;
-                                        ack_backoff = (ack_backoff * 2).min(5000);
-                                    }
-                                }
+                            if !finish_pulled_mailbox(
+                                &fed_state,
+                                &peer_name,
+                                &msg.id,
+                                PullDisposition::Ack,
+                                &mut backoff_millis,
+                            )
+                            .await
+                            {
+                                break;
                             }
                             continue;
                         }
@@ -8260,61 +8429,67 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                         )
                         .await;
 
-                        let outcome_str = match deliver_res {
-                            Ok((_sess_id, _harness, outcome)) => outcome,
-                            Err(e) => {
-                                if let Ok(db) = fed_state.db.lock() {
-                                    let _ = storage::record_message_recipient(
-                                        &db, &msg.id, target_ref, "system",
-                                    );
-                                }
-                                match &e {
-                                    AppError::Gone { .. } => "gone",
-                                    AppError::NotFound(_) | AppError::NotFoundDetail(_) => {
-                                        "not_found"
-                                    }
-                                    AppError::Ambiguous(_) => "ambiguous",
-                                    _ => "failed",
-                                }
+                        let (outcome, disposition) = match deliver_res {
+                            Ok((_, _, "delivery_unknown")) => {
+                                ("delivery_unknown", PullDisposition::Unknown)
                             }
+                            Ok((_, _, outcome)) => (outcome, PullDisposition::Ack),
+                            Err(
+                                AppError::InboxConnectUnavailable(_)
+                                | AppError::InboxConnectTimeout
+                                | AppError::ServiceUnavailable(_),
+                            ) => ("pending", PullDisposition::Defer),
+                            Err(error)
+                                if pulled_item_invalid(&error)
+                                    || matches!(
+                                        error,
+                                        AppError::Gone { .. }
+                                            | AppError::GoneDetail(_)
+                                            | AppError::NotFound(_)
+                                            | AppError::NotFoundDetail(_)
+                                    ) =>
+                            {
+                                ("quarantined", PullDisposition::Quarantine)
+                            }
+                            Err(_) => ("delivery_unknown", PullDisposition::Unknown),
                         };
-
-                        if let Ok(db) = fed_state.db.lock() {
-                            let observed = crate::observe_effects::Batch::registered(&db);
-                            let _ = storage::complete_message(
-                                &db,
-                                &msg.id,
-                                outcome_str,
-                                Some(&ret_host),
-                            );
-                            if let Some(ref irt) = msg.in_reply_to {
-                                let push_outcome = if matches!(outcome_str, "delivered" | "queued")
-                                {
-                                    "pushed"
-                                } else {
-                                    "push_failed"
+                        let recorded = (|| -> rusqlite::Result<()> {
+                            let db = fed_state
+                                .db
+                                .lock()
+                                .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                            let tx = crate::observe_effects::transaction(&fed_state.db, &db)?;
+                            storage::complete_message(&tx, &msg.id, outcome, Some(&ret_host))?;
+                            if msg.in_reply_to.is_some() {
+                                let push_outcome = match outcome {
+                                    "delivered" | "queued" => "pushed",
+                                    "pending" => "pending",
+                                    "delivery_unknown" => "delivery_unknown",
+                                    _ => "push_failed",
                                 };
-                                let _ =
-                                    storage::update_reply_push_outcome(&db, &msg.id, push_outcome);
+                                storage::update_reply_push_outcome(&tx, &msg.id, push_outcome)?;
+                            }
+                            tx.commit()
+                        })();
+                        let disposition = if recorded.is_ok() {
+                            if let Some(ref irt) = msg.in_reply_to {
                                 let _ = fed_state.notify_tx.send(irt.clone());
                             }
-                            observed.settled(&db);
-                        }
-
-                        let mut ack_backoff = 100u64;
-                        loop {
-                            match ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
-                                Ok(()) => break,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Failed to ack message {} to hub {}: {e}, retrying",
-                                        msg.id,
-                                        peer_name
-                                    );
-                                    tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
-                                    ack_backoff = (ack_backoff * 2).min(5000);
-                                }
-                            }
+                            disposition
+                        } else {
+                            tracing::warn!(message_id = %msg.id, "could not persist pulled delivery outcome");
+                            PullDisposition::Unknown
+                        };
+                        if !finish_pulled_mailbox(
+                            &fed_state,
+                            &peer_name,
+                            &msg.id,
+                            disposition,
+                            &mut backoff_millis,
+                        )
+                        .await
+                        {
+                            break;
                         }
                     }
                     Err(err) => {
@@ -8388,20 +8563,16 @@ pub async fn run_outbound_peer_pull_loop(fed_state: Arc<FedState>, peer_name: St
                             );
                         }
 
-                        let mut ack_backoff = 100u64;
-                        loop {
-                            match ack_federated_inbox(&fed_state, &peer_name, &msg.id).await {
-                                Ok(()) => break,
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "Failed to ack unresolvable message {} to hub {}: {e}, retrying",
-                                        msg.id,
-                                        peer_name
-                                    );
-                                    tokio::time::sleep(Duration::from_millis(ack_backoff)).await;
-                                    ack_backoff = (ack_backoff * 2).min(5000);
-                                }
-                            }
+                        if !finish_pulled_mailbox(
+                            &fed_state,
+                            &peer_name,
+                            &msg.id,
+                            PullDisposition::Ack,
+                            &mut backoff_millis,
+                        )
+                        .await
+                        {
+                            break;
                         }
                     }
                 }

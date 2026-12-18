@@ -312,9 +312,19 @@ pub(crate) const SCHEMA_N: &str = r#"
             body TEXT NOT NULL,
             envelope TEXT NOT NULL,
             origin TEXT NOT NULL,
-            admitted INTEGER NOT NULL DEFAULT 0
+            admitted INTEGER NOT NULL DEFAULT 0,
+            retry_at INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_peer_mailbox_peer_created ON peer_mailbox(peer, created_at);
+
+        CREATE TABLE IF NOT EXISTS peer_mailbox_settlements (
+            peer TEXT NOT NULL,
+            id TEXT NOT NULL,
+            disposition TEXT NOT NULL,
+            settled_at INTEGER NOT NULL,
+            PRIMARY KEY (peer, id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_peer_mailbox_settled_at ON peer_mailbox_settlements(settled_at);
 
         CREATE TABLE IF NOT EXISTS forwarded_messages (
             id TEXT PRIMARY KEY,
@@ -506,6 +516,17 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         if !has_admitted {
             conn.execute_batch(
                 "ALTER TABLE peer_mailbox ADD COLUMN admitted INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+
+        let has_mailbox_retry: bool = conn.query_row(
+            "SELECT COUNT(*)>0 FROM pragma_table_info('peer_mailbox') WHERE name='retry_at'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_mailbox_retry {
+            conn.execute_batch(
+                "ALTER TABLE peer_mailbox ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0",
             )?;
         }
 
@@ -2012,9 +2033,12 @@ pub fn insert_peer_mailbox_with_admission_budget(
     let origin_json = serde_json::to_string(&msg.origin)
         .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
     if conn
-        .query_row("SELECT 1 FROM peer_mailbox WHERE id=?1", [&msg.id], |_| {
-            Ok(())
-        })
+        .query_row(
+            "SELECT 1 FROM peer_mailbox WHERE id=?1
+             UNION ALL SELECT 1 FROM peer_mailbox_settlements WHERE id=?1 AND peer=?2 LIMIT 1",
+            params![msg.id, msg.peer],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some()
     {
@@ -2087,11 +2111,11 @@ pub fn get_next_peer_mailbox_message(
     let mut stmt = conn.prepare(
         "SELECT id, peer, target_ref, created_at, from_name, bytes, body, envelope, origin
          FROM peer_mailbox
-         WHERE peer = ?1
+         WHERE peer = ?1 AND retry_at <= ?2
          ORDER BY created_at ASC, rowid ASC
          LIMIT 1",
     )?;
-    let mut rows = stmt.query(params![peer])?;
+    let mut rows = stmt.query(params![peer, now_epoch_secs()])?;
     if let Some(row) = rows.next()? {
         let bytes_i64: i64 = row.get(5)?;
         let origin = origin_from_sql(row.get(8)?)?;
@@ -2119,6 +2143,90 @@ pub fn delete_peer_mailbox_message(conn: &Connection, peer: &str, id: &str) -> R
     Ok(count > 0)
 }
 
+pub(crate) fn mailbox_recipient(
+    conn: &Connection,
+    peer: &str,
+    id: &str,
+) -> Result<Option<(String, Origin)>> {
+    conn.query_row(
+        "SELECT target_ref, origin FROM peer_mailbox WHERE peer=?1 AND id=?2",
+        params![peer, id],
+        |row| Ok((row.get(0)?, origin_from_sql(row.get(1)?)?)),
+    )
+    .optional()
+}
+
+pub(crate) fn mailbox_retry_at(conn: &Connection, peer: &str) -> Result<Option<i64>> {
+    conn.query_row(
+        "SELECT MIN(retry_at) FROM peer_mailbox WHERE peer=?1 AND retry_at > ?2",
+        params![peer, now_epoch_secs()],
+        |row| row.get(0),
+    )
+}
+
+pub(crate) fn defer_peer_mailbox(
+    conn: &Connection,
+    peer: &str,
+    id: &str,
+    delay_secs: u64,
+) -> Result<bool> {
+    let retry_at = now_epoch_secs().saturating_add(delay_secs.clamp(1, 5) as i64);
+    Ok(conn.execute(
+        "UPDATE peer_mailbox SET retry_at=MAX(retry_at, ?3) WHERE peer=?1 AND id=?2",
+        params![peer, id, retry_at],
+    )? > 0)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MailboxSettlement {
+    Ack,
+    Quarantine,
+    Expired,
+    Denied,
+    Unknown,
+}
+
+impl MailboxSettlement {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ack => "acknowledged",
+            Self::Quarantine => "quarantined",
+            Self::Expired => "expired",
+            Self::Denied => "denied",
+            Self::Unknown => "delivery_unknown",
+        }
+    }
+}
+
+pub(crate) fn settle_peer_mailbox(
+    tx: &rusqlite::Transaction<'_>,
+    peer: &str,
+    id: &str,
+    disposition: MailboxSettlement,
+) -> Result<bool> {
+    if !delete_peer_mailbox_message(tx, peer, id)? {
+        return tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM peer_mailbox_settlements WHERE peer=?1 AND id=?2)",
+            params![peer, id],
+            |row| row.get(0),
+        );
+    }
+    let status = disposition.as_str();
+    tx.execute(
+        "INSERT INTO peer_mailbox_settlements (peer,id,disposition,settled_at) VALUES (?1,?2,?3,?4)",
+        params![peer, id, status, now_epoch_secs()],
+    )?;
+    if !matches!(disposition, MailboxSettlement::Ack) {
+        let before = crate::observe_effects::message_before(tx, id);
+        tx.execute(
+            "UPDATE messages SET outcome=?2 WHERE id=?1 AND outcome IN ('queued','pending')",
+            params![id, status],
+        )?;
+        crate::observe_effects::message_after(tx, id, before);
+    }
+    Ok(true)
+}
+
 pub fn count_peer_mailbox_messages(conn: &Connection, peer: &str) -> Result<usize> {
     let mut stmt = conn.prepare("SELECT COUNT(*) FROM peer_mailbox WHERE peer = ?1")?;
     let count: i64 = stmt.query_row(params![peer], |row| row.get(0))?;
@@ -2128,10 +2236,14 @@ pub fn count_peer_mailbox_messages(conn: &Connection, peer: &str) -> Result<usiz
 pub fn purge_peer_mailbox(conn: &Connection, ttl_secs: u64) -> Result<usize> {
     let now = now_epoch_secs();
     let cutoff = now.saturating_sub(i64::try_from(ttl_secs).unwrap_or(i64::MAX));
-    conn.execute(
-        "DELETE FROM peer_mailbox WHERE created_at < ?1",
-        params![cutoff],
-    )
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM peer_mailbox_settlements WHERE settled_at < ?1",
+        [cutoff],
+    )?;
+    let expired = tx.execute("DELETE FROM peer_mailbox WHERE created_at < ?1", [cutoff])?;
+    tx.commit()?;
+    Ok(expired)
 }
 
 pub fn is_svc_message_acked(conn: &Connection, id: &str) -> Result<bool> {

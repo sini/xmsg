@@ -230,18 +230,19 @@ pub(crate) async fn deliver_to_socket_checked<'a>(
     socket_path: &Path,
     prepare_line: impl FnOnce() -> Result<std::borrow::Cow<'a, str>, AppError>,
 ) -> Result<(), AppError> {
-    crate::registry::validate_messaging_socket_path(socket_path)
-        .map_err(|e| AppError::InboxUnavailable(format!("invalid messaging socket path: {e}")))?;
+    crate::registry::validate_messaging_socket_path(socket_path).map_err(|e| {
+        AppError::InboxConnectUnavailable(format!("invalid messaging socket path: {e}"))
+    })?;
 
     let connect_fut = UnixStream::connect(socket_path);
     let mut stream = match timeout(SOCKET_TIMEOUT, connect_fut).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            return Err(AppError::InboxUnavailable(format!(
+            return Err(AppError::InboxConnectUnavailable(format!(
                 "socket connect failed: {e}"
             )))
         }
-        Err(_) => return Err(AppError::InboxTimeout),
+        Err(_) => return Err(AppError::InboxConnectTimeout),
     };
 
     let line = prepare_line()?;
