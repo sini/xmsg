@@ -416,7 +416,19 @@ fn command(
     args: &[&str],
     deadline: Instant,
 ) -> Result<Vec<u8>, ErrorCode> {
-    if Instant::now() >= deadline {
+    command_until(config, socket, artifact, args, || {
+        Instant::now() >= deadline
+    })
+}
+
+fn command_until(
+    config: &MultiplexerConfig,
+    socket: &Path,
+    artifact: &ExecutableArtifact,
+    args: &[&str],
+    expired: impl Fn() -> bool,
+) -> Result<Vec<u8>, ErrorCode> {
+    if expired() {
         return Err(ErrorCode::DeadlineExpired);
     }
     artifact.unchanged()?;
@@ -440,7 +452,7 @@ fn command(
         let mut buffer = [0u8; 4096];
         let mut eof = false;
         loop {
-            if Instant::now() >= deadline {
+            if expired() {
                 return Err(ErrorCode::DeadlineExpired);
             }
             if !eof {
@@ -616,11 +628,9 @@ mod tests {
     fn bounded_command_stops_on_overflow_or_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fixture");
+        let overflow = format!("printf '%0{}d' 0", MAX_BYTES + 1);
         for (script, expected) in [
-            (
-                "while :; do printf '%01024d' 0; done",
-                ErrorCode::ResourceLimit,
-            ),
+            (overflow.as_str(), ErrorCode::ResourceLimit),
             ("while :; do :; done", ErrorCode::DeadlineExpired),
         ] {
             std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
@@ -637,16 +647,19 @@ mod tests {
                 session_prefix: "test".into(),
                 systemd_run: None,
             };
-            assert_eq!(
+            let result = if expected == ErrorCode::ResourceLimit {
+                // A slow spawn must not turn the byte-limit check into a second timeout test.
+                command_until(&config, &path, &artifact, &[], || false)
+            } else {
                 command(
                     &config,
                     &path,
                     &artifact,
                     &[],
-                    Instant::now() + COMMAND_BUDGET
-                ),
-                Err(expected)
-            );
+                    Instant::now() + COMMAND_BUDGET,
+                )
+            };
+            assert_eq!(result, Err(expected));
         }
     }
 
