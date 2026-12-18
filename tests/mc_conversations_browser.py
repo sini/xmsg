@@ -1567,7 +1567,7 @@ def cell_text_grant_change(browser, origin, fx):
         assert not reads(fx, before), reads(fx, before)
         # Positive arm: a new connection whose hello admits the grant reads the text again.
         conns = len(fx.conns)
-        ws_send_close(fx.conns[-1], 4401, "lease expired")
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
         wait_for(lambda: len(fx.conns) > conns, ms=15000, what="a reconnect")
         expect(send.locator(".mc-body")).to_have_text("Review the docs draft before the release notes.", timeout=15000)
     finally:

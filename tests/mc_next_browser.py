@@ -7207,7 +7207,70 @@ def cell_sub_attention_dropped_recovers(run: Run):
         context.close()
 
 
+def cell_close_classification(run):
+    """4400 -> reload required (context/draft kept, 0 retries); non-lease 4401 -> sign-in (0 retries); lease 4401 & 1006 -> reconnect + cursor resume."""
+    # 1. Malformed frame after admission -> 4400 reload required, 0 retries, context & draft kept
+    context, page = open_lead(run)
+    try:
+        type_draft(page, "Draft kept across 4400")
+        conns_before = len(run.fx.conns)
+        ws_send_text(run.fx.conns[-1], "{not-json")
+        expect(page.locator('[data-connection="Reload required"]')).to_be_visible(timeout=5000)
+        expect(page.locator('[data-reload-required="true"]')).to_be_visible(timeout=5000)
+        page.wait_for_timeout(1500)
+        assert len(run.fx.conns) == conns_before, f"4400 must not reconnect: {len(run.fx.conns)} != {conns_before}"
+        expect(page.locator("[data-draft]")).to_have_value("Draft kept across 4400")
+        expect(page.locator("[data-stream]")).to_be_visible()
+    finally:
+        context.close()
+
+    # 2. 4401 invalid credentials -> sign-in state, 0 retries
+    run.fx.reset()
+    context, page = open_lead(run)
+    try:
+        conns_before = len(run.fx.conns)
+        ws_send_close(run.fx.conns[-1], 4401, "invalid credentials")
+        expect(page.get_by_role("link", name="Sign in again")).to_be_visible(timeout=5000)
+        page.wait_for_timeout(1500)
+        assert len(run.fx.conns) == conns_before, f"non-lease 4401 must not reconnect: {len(run.fx.conns)} != {conns_before}"
+    finally:
+        context.close()
+
+    # 3. 4401 lease_expired -> reconnects with cursor resume
+    run.fx.reset()
+    context, page = open_lead(run)
+    try:
+        conns_before = len(run.fx.conns)
+        frames_before = len(run.fx.frames)
+        ws_send_close(run.fx.conns[-1], 4401, "lease_expired")
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: len(run.fx.conns) > conns_before, timeout=5), "lease 4401 reconnect"
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "subscribe" and f.get("sub") == "fleet" and f.get("cursor") for f in run.fx.frames[frames_before:]),
+                timeout=5,
+            ), "lease 4401 cursor resume"
+    finally:
+        context.close()
+
+    # 4. Network drop -> reconnects with cursor resume
+    run.fx.reset()
+    context, page = open_lead(run)
+    try:
+        conns_before = len(run.fx.conns)
+        frames_before = len(run.fx.frames)
+        run.fx.conns[-1].shutdown(2)
+        with run.fx.cond:
+            assert run.fx.cond.wait_for(lambda: len(run.fx.conns) > conns_before, timeout=5), "network drop reconnect"
+            assert run.fx.cond.wait_for(
+                lambda: any(f.get("type") == "subscribe" and f.get("sub") == "fleet" and f.get("cursor") for f in run.fx.frames[frames_before:]),
+                timeout=5,
+            ), "network drop cursor resume"
+    finally:
+        context.close()
+
+
 CELLS = {
+    "close-classification": cell_close_classification,
     "claude-session-titles": cell_claude_session_titles,
     **{f"legacy-{view}": (lambda run, view=view: cell_legacy_forms(run, view)) for view in LEGACY_VIEWS},
     "legacy-bookmark-login": cell_legacy_bookmark_login,
@@ -7388,13 +7451,19 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("close-classification", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",
                 "live-transient-refusal-recovers", "live-stalled-watchdog-and-session-switch", "live-forbidden-terminal-no-retry")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("close-4400-non-terminal", "close-classification", "client.ts",
+     '      if (code === 4400) {\n        this.halted = true;\n        this.stopped = "reload";\n        this.store.reconnecting = false;',
+     '      if (false && code === 4400) {\n        this.halted = true;\n        this.stopped = "reload";\n        this.store.reconnecting = false;'),
+    ("close-non-lease-4401-retries", "close-classification", "client.ts",
+     '        if (hadAdmission && reason === "lease_expired") {',
+     '        if (hadAdmission) {'),
     ("account-hides-reviewer-entry", "next-account", "app.tsx",
      'if (menu && target) target.replaceChildren', 'if (menu && target && !document.querySelector("[data-viewer]")) target.replaceChildren'),
     ("workspace-guesses-pane-from-backend", "workspace-pane-access", "workspace.tsx",
@@ -7472,8 +7541,8 @@ MUTANTS = [
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
      "      this.suspendReads();", "      this.suspendReads();\n      this.harness = null;"),
     ("mobile-clear-on-lease-rotation", "mobile-continuity", "client.ts",
-     '        if (hadAdmission && reason === "lease_expired") {\n          if (this.readmit()) return;',
-     '        if (hadAdmission && reason === "lease_expired") {\n          this.dropProtected("lease_expired");\n          if (this.readmit()) return;'),
+     '        if (hadAdmission && reason === "lease_expired") {\n          this.reconnectSoon();',
+     '        if (hadAdmission && reason === "lease_expired") {\n          this.dropProtected("lease_expired");\n          this.reconnectSoon();'),
     ("mobile-ignore-narrowed-scope", "mobile-scope-narrows", "client.ts",
      "    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, recipientCurrent, scopedRows);", ""),
     ("mobile-ignore-mask-proof", "mobile-mask-snapshot", "client.ts",

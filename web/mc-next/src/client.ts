@@ -200,8 +200,8 @@ export class Client {
   } | null = null;
   private resumeAfterOlder = false;
   private pendingHistoryRecovery: { before?: string; jump: boolean } | null = null;
-  /** Set when the client stopped: "auth" needs a new sign-in, "incompatible" a newer client. */
-  stopped: "auth" | "incompatible" | null = null;
+  /** Set when the client stopped: "auth" needs a new sign-in, "incompatible" a newer client, "reload" a page reload. */
+  stopped: "auth" | "incompatible" | "reload" | null = null;
   /** Bumped whenever protected content is cleared; a reply from an older epoch is dropped. */
   epoch = 0;
 
@@ -841,6 +841,7 @@ export class Client {
       if (this.ws !== ws) return;
       if (typeof ev.data !== "string") {
         this.store.defectMessage = "binary frame received";
+        onClose(4400, "binary frame");
         ws.close(4400, "binary frame");
         return;
       }
@@ -998,6 +999,7 @@ export class Client {
         this.emit(changed || immediate ? "data" : "status", immediate);
       } catch (err) {
         this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
+        onClose(4400, "decode error");
         ws.close(4400, "decode error");
       }
     });
@@ -1015,7 +1017,11 @@ export class Client {
         this.emit("data");
         return;
       }
-      if (code === 4409 || code === 4400) {
+      if (code === 4400) {
+        this.halted = true;
+        this.stopped = "reload";
+        this.store.reconnecting = false;
+      } else if (code === 4409) {
         this.dropProtected("incompatible");
         this.stopped = "incompatible";
         this.store.reconnecting = false;
@@ -1024,7 +1030,7 @@ export class Client {
         if (this.readmit()) return;
       } else if (code === 4401) {
         if (hadAdmission && reason === "lease_expired") {
-          if (this.readmit()) return;
+          this.reconnectSoon();
         } else {
           this.dropProtected("unauthenticated");
           this.stopped = "auth";
