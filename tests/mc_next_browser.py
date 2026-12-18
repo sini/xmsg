@@ -4653,6 +4653,51 @@ def cell_both_mixed_generation_transport_identity(run):
             REPLIES.pop(mid, None)
 
 
+def cell_cross_source_reply_transport_identity(run):
+    run.fx.reply_id_cap = True
+    run.fx.batch = True
+    pushed = "cross-source-pushed"
+    distinct = "cross-source-distinct"
+    parent = "cross-source-parent"
+    body = "Synthetic reply observed by two sources."
+    BODIES.update({pushed: body, distinct: body})
+    run.fx.exact_reply_texts.update({(parent, seq): body for seq in (1, 2, 3)})
+    items = [
+        {"kind": "exchange", "node": BOX, "event": event(
+            1, NOW, "message_recorded", BUILD, LEAD, pushed, "retained_at_capture")},
+        {"kind": "exchange", "node": BOX, "event": event(
+            2, NOW, "reply_recorded", BUILD, LEAD, parent, "retained_at_capture",
+            reply_id=1, pushed_id=pushed)},
+        {"kind": "exchange", "node": WS1, "event": event(
+            1, NOW, "reply_recorded", BUILD, LEAD, parent, "retained_at_capture",
+            reply_id=2, pushed_id=pushed)},
+        {"kind": "exchange", "node": BOX, "event": event(
+            3, NOW, "message_recorded", BUILD, LEAD, distinct, "retained_at_capture")},
+        {"kind": "exchange", "node": BOX, "event": event(
+            4, NOW, "reply_recorded", BUILD, LEAD, parent, "retained_at_capture",
+            reply_id=3, pushed_id=distinct)},
+    ]
+    try:
+        for entries in (items, [items[0], items[2], items[1], *items[3:]]):
+            run.fx.history_pages = {None: (entries, None)}
+            context, page = run.page(conv_hash(WS1, LEAD))
+            try:
+                messages = page.locator("[data-stream] [data-lane='xmsg']")
+                expected = {f"msg:{pushed}:", f"msg:{distinct}:"}
+                for source in ("All", "Messages"):
+                    if source == "Messages":
+                        click_session_option(page, page.get_by_role("button", name=source, exact=True))
+                    expect(messages.get_by_text(body, exact=True)).to_have_count(2)
+                    keys = messages.evaluate_all("rows => rows.map(row => row.getAttribute('data-item'))")
+                    assert set(keys) == expected, (source, keys)
+                assert run.fx.reply_id_connections
+            finally:
+                context.close()
+    finally:
+        for mid in (pushed, distinct):
+            BODIES.pop(mid, None)
+
+
 def cell_both_verified_transport_identity(run):
     exercise_both_transport_identity(run, True)
 
@@ -7163,6 +7208,7 @@ CELLS = {
     "selected-session-window": lambda run: cell_anchored_history_window(run, scoped=True),
     "empty-session-history": cell_empty_session_history,
     "selected-session-history": cell_selected_session_history,
+    "cross-source-reply-transport-identity": cell_cross_source_reply_transport_identity,
     "both-verified-transport-identity": cell_both_verified_transport_identity,
     "both-codex-user-transport-identity": cell_both_codex_user_transport_identity,
     "both-mixed-generation-transport-identity": cell_both_mixed_generation_transport_identity,
@@ -7301,7 +7347,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",
@@ -7359,6 +7405,8 @@ MUTANTS = [
     ("transcript-page-hardcoded-harness", "advertised-transcript-page", "model.ts",
      "    const page = transcriptPageTarget(d, c.node);",
      '    const page = ["codex", "claude", "agy"].includes(d.harness) ? transcriptPageTarget(d, c.node) : "page_unavailable";'),
+    ("cross-source-reply-as-ambiguous", "cross-source-reply-transport-identity", "app.tsx",
+     "if (!group || !parent) return row;", "if (!group || !parent || group.length > 1) return row;"),
     ("both-ignore-verified-transport", "both-verified-transport-identity", "app.tsx",
      'client.has("reply_transport_ids")', 'client.has("reply_transport_ids_disabled")'),
     ("older-page-drop-on-suspend", "older-page-reconnect-reissue", "client.ts",
