@@ -715,6 +715,7 @@ fn attention(
             decision: serde_json::from_str(&decision).map_err(storage)?,
             decider: serde_json::from_str(&decider).map_err(storage)?,
             decided_at,
+            delivery: None,
         })
     }).transpose()?;
     let pending_approval = if attention_state == AttentionState::AwaitingApproval {
@@ -1996,6 +1997,7 @@ impl Journal {
             params![id.session_id, integer(id.generation)?],
         )
         .map_err(journal::metadata_error)?;
+        crate::approval::settle_lost_approvals(&tx, &id.session_id, integer(id.generation)?, None)?;
         // The process is gone: no frame is written before `response_submitting`, and a
         // choice caught writing may or may not have been delivered.
         tx.execute(
