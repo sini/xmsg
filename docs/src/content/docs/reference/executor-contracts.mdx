@@ -1176,12 +1176,17 @@ When the template uses a starter turn, the executor waits for the starter’s
 `READY` answer and the idle composer before it materializes the brief.
 The managed starter names the admitted brief ID and parent address as the
 worker's assignment. It does not change approval requirements.
-The first materialization permits one terminal submission. The executor retries
-interrupted materialization calls with the same key and a bounded backoff.
+The first materialization permits one terminal submission. During the
+15-second delivery window the executor keeps the same claim open while it
+continues checking registration. A slow response can authorize one paste
+only for the same worker process and address. A disconnected exchange can
+be reconciled with the same key and bounded backoff.
+
 While the brief is pending, Status reports the worker as unready. A spent
-permit or an unconfirmed paste reports `brief_delivery_unknown` without
-another submission. An explicit refusal or exhausted materialization deadline
-reports `brief_delivery_failed`. Both outcomes leave the worker unready.
+permit, a claim still outstanding at expiry, a changed worker or an
+unconfirmed paste reports `brief_delivery_unknown`. No second paste occurs.
+An explicit refusal or a window that ends before a claim starts reports
+`brief_delivery_failed`. Both outcomes leave the worker unready.
 
 A handback-bound worker launches with `XMSG_REPLY_ONLY=true`. Its xmsg MCP offers
 `reply` and `replies`. The parent's tools and the tools for legacy launches
