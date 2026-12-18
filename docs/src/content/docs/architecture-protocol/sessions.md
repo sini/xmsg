@@ -36,4 +36,6 @@ After a lost response it looks up the original operation. Decision history
 identifies the classifier and delegation. Deferring leaves the local prompt
 alone. Observing a request never grants permission to answer it.
 
-This draft does not enable a listener or grant access.
+A disposable service exercises the generated client with synthetic hook and
+managed-execution adapters. Real native answers and fallback behavior still
+require separate verification. No production listener or grant is enabled.
