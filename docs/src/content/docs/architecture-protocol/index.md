@@ -21,13 +21,14 @@ Arrows show request paths. The labeled Teams API call is optional. Teams calls S
 
 ## Merged, not yet released
 
-- The checked-in generated contract (`proto/` definitions, generated Rust, TypeScript and Python bindings, and the drift check).
+- The checked-in generated contract (`proto/` definitions, checked-in Rust and TypeScript bindings, build-generated Python stubs, and the drift check).
 - Direct Launches between peers.
-- Mission Control Next, the new web interface.
+- New Mission Control Next workflows: Launch from a template, Restart, Workspace/pane views, Account, and legacy links (building on the Mission Control Next interface already serving).
 
 ## In testing
 
 - Two-node Teams handback (exercised in a test fixture only).
+- Generic executor same-ID refresh on reconnect in Mission Control Next.
 
 ## Planned
 
@@ -44,4 +45,4 @@ Arrows show request paths. The labeled Teams API call is optional. Teams calls S
 - [Optional Teams](/architecture-protocol/teams/)
 - [Mission Control as a client](/architecture-protocol/mission-control/)
 
-<small data-public-bundle="c108d75f5f213fce378be577a085d02647698aff6097cddfe0a591ecf4449aeb">Material revision <code>c108d75f5f21</code></small>
+<small data-public-bundle="c108d75f5f213fce378be577a085d02647698aff6097cddfe0a591ecf4449aeb">Target spec revision <code>c108d75f5f21</code> · Status source: <code>d5342d9f</code></small>
