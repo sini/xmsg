@@ -1961,19 +1961,12 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
         } else {
             String::new()
         };
-        let finish_starter = if starter {
-            let wait = if lost_receipt.is_none() {
-                format!(
-                    "while [ ! -f '{}' ]; do '{}' 0.02; done\n",
-                    root.join("finish-starter").display(),
-                    find("sleep").unwrap().display(),
-                )
-            } else {
-                String::new()
-            };
-            format!("{wait}printf '● READY\\n❯\\n? for shortcuts\\n'\n")
+        let ready_screen = "printf '● READY\\n❯\\n? for shortcuts\\n'";
+        // The handback fixture must finish processing the unrelated message before advertising readiness.
+        let finish_starter = if starter && lost_receipt.is_some() {
+            ready_screen
         } else {
-            String::new()
+            ""
         };
         let parent_address = format!("{PARENT}@{node}");
         let first_input = if starter {
@@ -2006,6 +1999,7 @@ set -- $line
 [ "$1" = xmsg ] && [ "$2" = message ] || exit 9
 if [ "$3" != "$assigned" ] || [ "$5" != "$parent" ]; then
   printf 'ignored unassigned peer message\n'
+  {ready_screen}
   continue
 fi
 printf 'received: %s\n' "$line"
@@ -2036,7 +2030,8 @@ IFS= read -r descendant_stat < /proc/$descendant/stat
 set -- ${{descendant_stat##*) }}
 printf '{{"pid":%s,"sessionId":"{DESCENDANT}","name":"public-fixture-child","cwd":"%s","kind":"interactive","status":"idle","startedAt":1000,"updatedAt":1000,"procStart":"%s","messagingSocketPath":"{}"}}\n' "$descendant" "$(pwd -P)" "${{20}}" > '{}/'$descendant.json
 '{}' mcp --agent-sock '{}' </dev/null
-{finish_starter}while IFS= read -r line; do
+{finish_starter}
+while IFS= read -r line; do
   {observe_input}
 {reply}
 done
@@ -2213,9 +2208,18 @@ done
             ])
             .0
         );
-        std::fs::write(root.join("finish-starter"), b"").unwrap();
     }
-    let ready = f.status_until("bus registration", |s| s["ready"] == true);
+    let ready = f.status_until("registered and brief submitted", |s| {
+        assert!(
+            !matches!(
+                s["brief_delivery"].as_str(),
+                Some("brief_delivery_unknown" | "brief_delivery_failed")
+            ),
+            "terminal brief delivery outcome: {}",
+            s["brief_delivery"]
+        );
+        s["ready"] == true
+    });
     assert_eq!(ready["address"], address);
     if starter {
         assert!(f
