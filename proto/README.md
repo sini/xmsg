@@ -202,7 +202,12 @@ allowed choice is eligible. Detail access and observation confer no decision
 rights. Deferral makes no command call. Local policy and the ordinary terminal
 fallback remain in force on timeout or disconnect.
 
-For one READ of one FILE, `workspace_relation` conveys a source-attested
+`PendingRequest.policy_facts` carries at most eight typed entries, one per
+kind, and at most 256 encoded bytes including tags and lengths. Release each
+fact only under current review policy. Reject duplicate or oversized sets.
+The example abstains on missing, unknown or withheld evidence.
+
+For one READ of one FILE, `PolicyFact.workspace_relation` conveys a source-attested
 fact about the resolved object relative to the registered session workspace.
 The source binds both identities and the relation to the request revision,
 rechecks them on Prepare and Commit, and invalidates stale preparations.
