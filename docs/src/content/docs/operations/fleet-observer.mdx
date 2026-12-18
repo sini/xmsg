@@ -294,6 +294,13 @@ configures its outbound hub connection and grants the end collector separately:
 }
 ```
 
+For a [Helm leaf sidecar](/operations/helm-and-kubernetes/#leaf-sidecar)
+(planned chart support), pass the leaf's `fleet.reverseObserveFor` result to
+`leaf.reverseObserve` and the non-dialable `fleet.peersRenderedFor` entries
+with exactly `allow = [ "observe" ]` to `leaf.observePeers`. Leave the dialled
+hubs in `leaf.hubs`. Replacing the ConfigMap after rendering bypasses the
+checksum that rolls the pod when observation policy changes.
+
 Both enable flags default to `false`, and routes default empty. Route fields are
 closed and reject duplicates and wildcards. A pinned identity uses exactly
 `sha256:` followed by 64 lowercase hexadecimal digits. Full URI authority is

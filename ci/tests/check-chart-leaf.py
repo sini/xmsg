@@ -4,6 +4,7 @@
 usage: check-chart-leaf.py <chart-dir> <values.yaml>
 """
 import ipaddress
+import json
 import posixpath
 import subprocess
 import sys
@@ -27,11 +28,15 @@ def under(p, d):
     return p is not None and posixpath.commonpath([p, d]) == d and p != d
 
 
-def render(chart, values, extra_sets=()):
+def render(chart, values, extra_sets=(), leaf=None):
     cmd = ["helm", "template", "t", chart, "-f", values]
     for s in extra_sets:
         cmd.extend(["--set", s])
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    overlay = None
+    if leaf is not None:
+        cmd.extend(["-f", "-"])
+        overlay = json.dumps({"leaf": leaf})
+    out = subprocess.run(cmd, input=overlay, check=True, capture_output=True, text=True).stdout
     return [d for d in yaml.safe_load_all(out) if d]
 
 
@@ -67,6 +72,57 @@ def check_naming(docs, label, expected_full, expected_sa):
         pod.get("serviceAccountName") == expected_sa,
         str(pod.get("serviceAccountName")),
     )
+
+
+def check_observation(chart, values, docs):
+    def peers(rendered):
+        cm = next(d for d in rendered if d["kind"] == "ConfigMap")
+        dep = next(d for d in rendered if d["kind"] == "Deployment")
+        return (cm["data"]["peers.json"],
+                dep["spec"]["template"]["metadata"]["annotations"]["checksum/peers"])
+
+    def encoded(obj):
+        return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+
+    hub = "spiffe://example.com/host/hub/user/alice"
+    collector = "spiffe://example.com/host/collector/user/alice"
+    ca = "/etc/xmsg/tls/ca.crt"
+    hubs = {"alice.hub": {"address": "hub.example.com:7788", "ca": ca,
+                          "identities": [hub], "allow": ["list"]}}
+    default, checksum = peers(docs)
+    check("default hub bytes unchanged", default == encoded({"peers": hubs}))
+    peer = {"address": "alice.collector.invalid:7788", "ca": ca, "identities": [collector],
+            "allow": ["observe"], "observe_labels": True, "targets": ["my-app@my-app.apps"]}
+    route = {"hub": hub, "leaf": "spiffe://example.com/ns/apps/sa/my-app", "collector": collector}
+    reverse = {"leaf_enabled": True, "routes": [route]}
+    observers = {"alice.collector": peer}
+    leaf = {"observePeers": observers, "reverseObserve": reverse}
+
+    def configured():
+        return peers(render(chart, values, leaf=leaf))
+
+    raw, start = configured()
+    check("fleet leaf peers and reverse routes match",
+          raw == encoded({"peers": {**hubs, **observers}, "reverse_observe": reverse}))
+    check("observation changes pod checksum", start != checksum)
+    peer["observe_labels"] = False
+    check("peer alone changes pod checksum", configured()[1] != start)
+    peer["observe_labels"] = True
+    route["leaf"] += "-other"
+    check("route alone changes pod checksum", configured()[1] != start)
+
+    for name, overlay, reason in [
+        ("hub collision", {"observePeers": {"alice.hub": peer}}, "cannot replace"),
+        ("broader grant", {"observePeers": {"observer": {**peer, "allow": ["observe", "send"]}}}, "allow"),
+        ("wildcard route", {"reverseObserve": {"leaf_enabled": True,
+                                               "routes": [{**route, "collector": "*"}]}}, "collector"),
+    ]:
+        try:
+            render(chart, values, leaf=overlay)
+        except subprocess.CalledProcessError as exc:
+            check("reject " + name, reason in exc.stderr, exc.stderr)
+        else:
+            check("reject " + name, False)
 
 
 def main():
@@ -149,6 +205,7 @@ def main():
           and not any(d["kind"] == "Service" for d in docs),
           f"listen={listen}")
 
+    check_observation(chart, values, docs)
     check_naming(docs, "default naming", "t-xmsg", "t-xmsg")
     check_naming(
         render(chart, values, ["fullnameOverride=custom-leaf"]),

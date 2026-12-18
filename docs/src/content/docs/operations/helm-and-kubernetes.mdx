@@ -246,6 +246,34 @@ mount and, if it sets no `securityContext`, the hardened one. `leaf.volumes` add
 pod volumes those containers mount. The app reaches the leaf at
 `/run/xmsg/register.sock` and `/run/xmsg/agent.sock`.
 
+**Planned leaf chart values for reverse observation.** To let a collector read
+through the existing hub connection, merge these fields into the example's
+`leaf` block. Keep `alice.hub` in `leaf.hubs`. Use the literal certificate
+identities for the three endpoints.
+
+```yaml
+leaf:
+  observePeers:
+    alice.collector:
+      address: alice.collector.invalid:7788
+      ca: /etc/xmsg/tls/ca.crt
+      identities: [spiffe://example.com/host/collector/user/alice]
+      allow: [observe]
+      targets: ["my-app@my-app.apps"]
+  reverseObserve:
+    leaf_enabled: true
+    routes:
+      - hub: spiffe://example.com/host/hub/user/alice
+        leaf: spiffe://example.com/ns/apps/sa/my-app
+        collector: spiffe://example.com/host/collector/user/alice
+```
+
+The collector name must differ from every hub name. The placeholder address
+matches the fleet's non-dialable collector entry. Only the hubs are dialled.
+The chart writes both inputs into the mounted `peers.json`. A change to either
+changes the pod template's `checksum/peers`, triggering a rollout on upgrade.
+Configure the [matching hub policy](/operations/fleet-observer/) too.
+
 What each invariant is for:
 
 | Invariant | Why |
