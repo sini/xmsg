@@ -1,10 +1,23 @@
 {{- if ne .Values.mode "collector" }}
-{{- $peers := .Values.peers }}
+{{- $file := dict "peers" .Values.peers }}
 {{- if eq .Values.mode "leaf" }}
-{{- $peers = dict }}
+{{- $peers := dict }}
 {{- range .Values.leaf.hubs }}
 {{- /* A leaf has no listener; `list` lets it answer a hub's list query from its mailbox. */}}
 {{- $_ := set $peers .name (dict "address" .address "ca" "/etc/xmsg/tls/ca.crt" "identities" (list .identity) "allow" (list "list")) }}
+{{- end }}
+{{- range $name, $peer := .Values.leaf.observePeers }}
+{{- if hasKey $peers $name }}
+{{- fail (printf "leaf.observePeers cannot replace hub %s" $name) }}
+{{- end }}
+{{- if not (deepEqual $peer.allow (list "observe")) }}
+{{- fail (printf "leaf.observePeers entry %s must allow only observe" $name) }}
+{{- end }}
+{{- $_ := set $peers $name $peer }}
+{{- end }}
+{{- $file = dict "peers" $peers }}
+{{- with .Values.leaf.reverseObserve }}
+{{- $_ := set $file "reverse_observe" . }}
 {{- end }}
 {{- end -}}
 apiVersion: v1
@@ -14,5 +27,5 @@ metadata:
   labels:
     {{- include "xmsg.labels" . | nindent 4 }}
 data:
-  peers.json: {{ dict "peers" $peers | toJson | quote }}
+  peers.json: {{ $file | toJson | quote }}
 {{- end }}

@@ -43,6 +43,14 @@ Only federation TCP 7788 has a ClusterIP Service. The HTTP API remains on
 `/bin/xmsg list --http-sock /run/xmsg/http.sock --node <canonical-name> --json`
 with a ten-second probe timeout, above the command's five-second request budget.
 
+## Leaf observation (planned)
+
+Keep dialled hubs in `leaf.hubs`. Set `leaf.observePeers` to a map of collector
+names to rendered CA peers with `allow: [observe]`. A collector cannot replace a
+hub. Pass the leaf's `fleet.reverseObserveFor` result as `leaf.reverseObserve`
+(default `null`). Both values feed the mounted `peers.json` and the Deployment's
+`checksum/peers`. See the [leaf example](https://xmsg.dev/operations/helm-and-kubernetes/#leaf-sidecar).
+
 ## Optional ingress policy
 
 NetworkPolicy is off by default. When enabled, it selects this release's xmsg pod

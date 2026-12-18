@@ -68,6 +68,10 @@ leaf:
   # Hubs this leaf dials: [{name, address, identity}]. Each is allowed `list` only, and
   # its CA is the TLS Secret's ca.crt.
   hubs: []
+  # Collector name to rendered CA peer, with allow: [observe]. Hub names are reserved.
+  observePeers: {}
+  # Optional fleet.reverseObserveFor result for this leaf (leaf_enabled and routes).
+  reverseObserve: null
   # Your application containers. Each gets XDG_RUNTIME_DIR=/run, the shared runtime
   # mount, and the hardened securityContext when it sets none.
   containers: []
