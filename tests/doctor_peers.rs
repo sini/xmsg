@@ -1153,3 +1153,92 @@ async fn invalid_suffix_boundaries_and_malformed_leaf_addresses_remain_unknown()
         assert_eq!(row["reachability"], "unknown");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbound_only_placeholders_are_informational_in_list_and_doctor() {
+    let own = Identity::new(NODE, 1, 2);
+    let configured = |name: &str, address: &str, rights: &[&str]| PeerConfig {
+        name: name.into(),
+        address: address.into(),
+        allow: rights.iter().map(|v| v.to_string()).collect(),
+        pin: Some(Identity::new(name, 1, 2).pin),
+        ..Default::default()
+    };
+    let mixed = configured(
+        "mixed.collector",
+        "mixed.collector.INVALID.:7788",
+        &["observe", "list"],
+    );
+    let pure = configured(
+        "pure.collector",
+        "pure.collector.invalid:7788",
+        &["observe"],
+    );
+    let fixture = Fixture::new(own, vec![mixed, pure]).await;
+    let list = |fixture: &Fixture, args: &[&str]| {
+        let output = spawn::command(env!("CARGO_BIN_EXE_xmsg"))
+            .args(["list", "--http-sock"])
+            .arg(fixture.root.path().join("run/http.sock"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let listing = list(&fixture, &["--tag", "sample"]);
+    for name in ["mixed.collector", "pure.collector"] {
+        assert!(
+            listing.contains(&format!("{name}\tinbound-only (not dialed)")),
+            "{listing}"
+        );
+    }
+    assert!(!listing.contains("coverage incomplete"), "{listing}");
+    for (selector, count) in [("pure.collector", 1), ("collector", 2)] {
+        let scoped: Value = serde_json::from_str(&list(
+            &fixture,
+            &["--node", selector, "--tag", "sample", "--json"],
+        ))
+        .unwrap();
+        assert_eq!(scoped["coverage"]["complete"], true, "{scoped}");
+        let nodes = scoped["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), count);
+        assert!(nodes.iter().all(|row| row["status"] == "inbound-only"));
+    }
+    let diag = fixture.diagnostics().await;
+    assert_eq!(diag["partial"], false);
+    assert_eq!(peer(&diag, "pure.collector")["reason"], "observe_only");
+    let mixed = peer(&diag, "mixed.collector");
+    assert_eq!(mixed["reason"], "inbound_only");
+    assert_eq!(mixed["reachability"], "unknown");
+    assert_eq!(mixed["leaf"], Value::Null);
+    let (_, report) = fixture.doctor().await;
+    assert!(report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["id"] == "peer.federation.mixed.collector"
+            && check["status"] == "info"
+            && check["message"] == "inbound-only (not dialed)"));
+
+    let bound = tokio::net::TcpSocket::new_v4().unwrap();
+    bound.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let failed = configured(
+        "down.example",
+        &bound.local_addr().unwrap().to_string(),
+        &["observe", "list"],
+    );
+    let offline = Fixture::new(Identity::new(NODE, 1, 2), vec![failed]).await;
+    let listing = list(&offline, &["--tag", "sample"]);
+    assert!(
+        listing.contains("down.example\tunreachable") && listing.contains("coverage incomplete"),
+        "{listing}"
+    );
+    assert_eq!(
+        peer(&offline.diagnostics().await, "down.example")["reachability"],
+        "unreachable"
+    );
+}

@@ -885,21 +885,17 @@ async fn federation(report: &mut Report, path: Option<&Path>, configured_names: 
             partial = true;
             continue;
         };
-        if row["reason"] == "outbound_only" {
+        let info = match row["reason"].as_str() {
+            Some("outbound_only") => Some("outbound-only leaf, reached via its hub"),
+            Some("observe_only") => Some("observe-only, not dialled"),
+            Some("inbound_only") => Some("inbound-only (not dialed)"),
+            _ => None,
+        };
+        if let Some(message) = info {
             report.add(
                 format!("peer.federation.{name}"),
                 Status::Info,
-                "outbound-only leaf, reached via its hub",
-                None,
-            );
-            shown += 1;
-            continue;
-        }
-        if row["reason"] == "observe_only" {
-            report.add(
-                format!("peer.federation.{name}"),
-                Status::Info,
-                "observe-only, not dialled",
+                message,
                 None,
             );
             shown += 1;

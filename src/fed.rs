@@ -131,6 +131,23 @@ impl PeerConfig {
     pub fn is_observe_only(&self) -> bool {
         self.allow.len() == 1 && self.allow[0] == "observe"
     }
+
+    pub(crate) fn has_placeholder_address(&self) -> bool {
+        let Ok(address) = self.address.parse::<axum::http::uri::Authority>() else {
+            return false;
+        };
+        let host = address.host().strip_suffix('.').unwrap_or(address.host());
+        !address.as_str().contains('@')
+            && (!address.as_str().contains(':') || address.port_u16().is_some())
+            && host
+                .rsplit('.')
+                .next()
+                .is_some_and(|label| label.eq_ignore_ascii_case("invalid"))
+    }
+
+    pub(crate) fn is_inbound_placeholder(&self) -> bool {
+        !self.leaf && self.has_placeholder_address()
+    }
 }
 
 /// Filter-entry prefixes from before XA2. An entry starting with one of these and `:` is
