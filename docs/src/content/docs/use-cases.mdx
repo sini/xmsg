@@ -276,6 +276,18 @@ with the shipped unqualified bridge it refuses rather than returning a forged
 identity or launching work. A same-UID process, parent label or bus message is not
 that grant. See [executor commands](/reference/executor-contracts/#optional-executor-commands).
 
+Planned for the next release, if `call` loses a dispatch reply it tries
+to recover the receipt automatically. If the outcome remains unknown,
+query the original ID as the same caller. For example, to check
+`dispatch-1` after the broker returns, run
+
+```sh
+printf '%s\n' '{"request":{"version":1,"request_id":"check-1","verb":"lookup","args":{"request_id":"dispatch-1"}}}' |
+  xmsg-executor call --config /srv/team/executor.json
+```
+
+A missing receipt can still arrive later. Do not send the dispatch again.
+
 The parent may be any harness or model qualified as a caller (with its executor
 adapter); a future first real pilot (a Claude parent with Codex and Antigravity
 teammates, with other parent harnesses planned until qualified) needs separately

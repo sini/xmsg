@@ -29,8 +29,12 @@ pub(crate) fn run(
         session_id: session,
         generation,
     };
-    let Some(pending) =
-        request::<_, Option<NativePending>>(&configuration.paths.approval_socket, &proof, &query)?
+    let Some(pending) = Recovery::new(Local, TOTAL, None).exchange::<_, Option<NativePending>>(
+        &configuration.paths.approval_socket,
+        Some(&proof),
+        &query,
+        Mode::Read,
+    )?
     else {
         println!("no pending native request");
         return Ok(());
@@ -61,7 +65,21 @@ pub(crate) fn run(
         &mut writer,
         &crate::runtime_process::unix_now,
     )?;
-    let reply: ControlReply = request(&configuration.paths.approval_socket, &proof, &call)?;
+    let reply: ControlReply = Recovery::new(Local, TOTAL, Some(confirmation_end(&call)?))
+        .exchange(
+            &configuration.paths.approval_socket,
+            Some(&proof),
+            &call,
+            Mode::Once,
+        )
+        .inspect_err(|code| {
+            if *code == ErrorCode::OutcomeUnknown {
+                eprintln!(
+                    "Native decision unconfirmed for request_id={:?}. Do not repeat it.",
+                    call.request.request_id
+                );
+            }
+        })?;
     if !matches!(
         reply.receipt.authorization,
         crate::protocol::Authorization::Allowed { .. }
@@ -72,29 +90,104 @@ pub(crate) fn run(
     Ok(())
 }
 
-const REQUEST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
-const REQUEST_MAX_ATTEMPTS: usize = 3;
+const ATTEMPT: Duration = Duration::from_secs(10);
+const TOTAL: Duration = Duration::from_millis(30_150);
+const READ_LIMIT: usize = 3;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Once,
+    Read,
+    Reconcile,
+}
+
+trait Driver {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn connect(
+        &mut self,
+        socket: &std::path::Path,
+        end: Instant,
+    ) -> Result<std::os::unix::net::UnixStream, wire::FailureReason> {
+        wire::connect(socket, end)
+    }
+
+    fn peer_uid(&self, stream: &std::os::unix::net::UnixStream) -> Result<u32, ErrorCode> {
+        Ok(crate::unix::peer(stream)?.uid)
+    }
+
+    fn delay(&self, backoff: &mut crate::content::RetryBackoff) -> Duration {
+        backoff.next_delay()
+    }
+
+    fn pause(&mut self, delay: Duration) -> bool {
+        // An interrupted wait ends the foreground call.
+        let ms = delay.as_nanos().div_ceil(1_000_000) as i32;
+        unsafe { libc::poll(std::ptr::null_mut(), 0, ms) == 0 }
+    }
+}
+
+struct Local;
+impl Driver for Local {}
+
+struct Recovery<D> {
+    driver: D,
+    end: Instant,
+    expiry: Option<Instant>,
+    backoff: crate::content::RetryBackoff,
+    retry: bool,
+    lost_write: bool,
+}
+
+impl<D: Driver> Recovery<D> {
+    fn new(driver: D, budget: Duration, expiry: Option<Instant>) -> Self {
+        let end = driver.now() + budget.min(TOTAL);
+        Self {
+            driver,
+            end: expiry.map_or(end, |at| at.min(end)),
+            expiry,
+            backoff: crate::content::RetryBackoff::new(
+                Duration::from_millis(50),
+                Duration::from_secs(1),
+            ),
+            retry: false,
+            lost_write: false,
+        }
+    }
+}
+
+fn confirmation_end(call: &ApprovalChannelDecisionCall) -> Result<Instant, ErrorCode> {
+    // Confirmation ages 0 through 30 inclusive are valid at the broker.
+    let end = call.confirmation.confirmed_at.saturating_add(31);
+    expires_at(call.request.deadline.unwrap_or(end).min(end))
+}
+
+fn expires_at(seconds: i64) -> Result<Instant, ErrorCode> {
+    let now = Instant::now();
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| ErrorCode::DeadlineExpired)?;
+    let left = Duration::from_secs(seconds.try_into().map_err(|_| ErrorCode::DeadlineExpired)?)
+        .checked_sub(unix)
+        .ok_or(ErrorCode::DeadlineExpired)?;
+    Ok(now + left.min(TOTAL))
+}
 
 pub(crate) fn request<B: serde::Serialize, R: serde::de::DeserializeOwned>(
     socket: &std::path::Path,
     proof: &[u8],
     body: &B,
 ) -> Result<R, ErrorCode> {
-    exchange(
-        socket,
-        Some(proof),
-        body,
-        false,
-        REQUEST_ATTEMPT_TIMEOUT,
-        wire::connect,
-    )
+    Recovery::new(Local, TOTAL, None).exchange(socket, Some(proof), body, Mode::Once)
 }
 
 pub(crate) fn lifecycle_request(
     socket: &std::path::Path,
     call: &crate::control::LifecycleCall,
 ) -> Result<ControlReply, ErrorCode> {
-    lifecycle_request_with_timeout(socket, call, REQUEST_ATTEMPT_TIMEOUT)
+    lifecycle_request_with_timeout(socket, call, TOTAL)
 }
 
 pub(crate) fn lifecycle_request_with_timeout(
@@ -102,26 +195,46 @@ pub(crate) fn lifecycle_request_with_timeout(
     call: &crate::control::LifecycleCall,
     timeout: Duration,
 ) -> Result<ControlReply, ErrorCode> {
-    lifecycle_request_via(socket, call, timeout, wire::connect)
+    let mut expiry = call.request.deadline;
+    if let Action::Approve(args) = &call.request.action {
+        expiry = Some(expiry.unwrap_or(i64::MAX).min(args.expires_at));
+    }
+    Recovery::new(Local, timeout, expiry.map(expires_at).transpose()?).lifecycle(socket, call)
 }
 
-fn lifecycle_request_via(
-    socket: &std::path::Path,
+fn recovery_lookup(
     call: &crate::control::LifecycleCall,
-    timeout: Duration,
-    connect: impl FnMut(
-        &std::path::Path,
-        Instant,
-    ) -> Result<std::os::unix::net::UnixStream, wire::FailureReason>,
-) -> Result<ControlReply, ErrorCode> {
-    exchange(
-        socket,
-        None,
-        call,
-        is_safe_read(&call.request.action),
-        timeout,
-        connect,
-    )
+) -> Result<crate::control::LifecycleCall, ErrorCode> {
+    use crate::protocol::{LookupArgs, SpawnLookup};
+    let original = &call.request;
+    let spawn = match (&original.target, &original.action) {
+        (Some(Target::Team { team_id }), Action::Dispatch(args)) => {
+            args.requested.initial_message.as_ref().and_then(|id| {
+                let binding = SpawnLookup {
+                    team_id: team_id.clone(),
+                    brief: args.brief.clone(),
+                    initial_message_id: id.clone(),
+                };
+                (binding.dispatch(&original.request_id) == *original).then_some(binding)
+            })
+        }
+        _ => None,
+    };
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|_| ErrorCode::OutcomeUnknown)?;
+    Ok(crate::control::LifecycleCall {
+        request: ControlRequest {
+            version: original.version,
+            request_id: format!("lookup-{}", hex::encode(nonce)),
+            deadline: original.deadline,
+            target: None,
+            action: Action::Lookup(LookupArgs {
+                request_id: original.request_id.clone(),
+                spawn,
+            }),
+        },
+        caller_context: call.caller_context.clone(),
+    })
 }
 
 pub(crate) fn is_safe_read(action: &crate::protocol::Action) -> bool {
@@ -131,6 +244,7 @@ pub(crate) fn is_safe_read(action: &crate::protocol::Action) -> bool {
             | crate::protocol::Action::Result(_)
             | crate::protocol::Action::List(_)
             | crate::protocol::Action::Events(_)
+            | crate::protocol::Action::Choice(_)
             | crate::protocol::Action::Lookup(_)
     )
 }
@@ -186,135 +300,145 @@ fn check_socket_policy_or_missing(socket: &std::path::Path, uid: u32) -> Result<
     }
 }
 
-fn exchange<B: serde::Serialize, R: serde::de::DeserializeOwned>(
-    socket: &std::path::Path,
-    proof: Option<&[u8]>,
-    body: &B,
-    safe_read: bool,
-    timeout: Duration,
-    mut connect: impl FnMut(
-        &std::path::Path,
-        Instant,
-    ) -> Result<std::os::unix::net::UnixStream, wire::FailureReason>,
-) -> Result<R, ErrorCode> {
-    let uid = xmsg::client::current_uid();
-    let socket = crate::unix::private_parent(socket, uid)?;
-    let encoded = serde_json::to_vec(body).map_err(|error| {
-        if proof.is_some() {
-            failure(error)
-        } else {
-            ErrorCode::MalformedFrame
+impl<D: Driver> Recovery<D> {
+    fn lifecycle(
+        &mut self,
+        socket: &std::path::Path,
+        call: &crate::control::LifecycleCall,
+    ) -> Result<ControlReply, ErrorCode> {
+        if is_safe_read(&call.request.action) {
+            return self.exchange(socket, None, call, Mode::Read);
         }
-    })?;
-    if encoded.len() + 1 > crate::framing::MAX_FRAME_BYTES {
-        return Err(ErrorCode::MalformedFrame);
-    }
-    let pre_send_connect_error = || -> ErrorCode {
-        if proof.is_some() {
-            ErrorCode::ApprovalChannelRequired
-        } else {
-            ErrorCode::SocketUnavailable
+        let result = self.exchange(socket, None, call, Mode::Once);
+        if !self.lost_write {
+            return result;
         }
-    };
-    let mut backoff =
-        crate::content::RetryBackoff::new(Duration::from_millis(50), Duration::from_secs(1));
-    for attempt in 0..REQUEST_MAX_ATTEMPTS {
-        let expires = Instant::now() + timeout;
-        match check_socket_policy_or_missing(&socket, uid) {
-            Ok(()) => {}
-            Err(ErrorCode::InvalidConfiguration) => return Err(ErrorCode::InvalidConfiguration),
-            Err(ErrorCode::SocketUnavailable) => {
-                #[cfg(test)]
-                tests::publish_on_miss(&socket);
-                if attempt + 1 < REQUEST_MAX_ATTEMPTS {
-                    std::thread::sleep(backoff.next_delay());
-                    continue;
-                }
-                return Err(pre_send_connect_error());
-            }
-            Err(code) => return Err(code),
-        }
-        let mut stream = match connect(&socket, expires) {
-            Ok(stream) => stream,
-            Err(_) => {
-                if attempt + 1 < REQUEST_MAX_ATTEMPTS {
-                    std::thread::sleep(backoff.next_delay());
-                    continue;
-                }
-                return Err(pre_send_connect_error());
-            }
-        };
-        if crate::unix::peer(&stream)?.uid != uid {
-            return Err(ErrorCode::PeerUid);
-        }
-        let mut bounded = match crate::supervisor::DeadlineIo::new(&mut stream, expires) {
-            Ok(bounded) => bounded,
-            Err(_) => {
-                if attempt + 1 < REQUEST_MAX_ATTEMPTS {
-                    std::thread::sleep(backoff.next_delay());
-                    continue;
-                }
-                return Err(pre_send_connect_error());
-            }
-        };
-        let write_result = (|| -> std::io::Result<()> {
-            if let Some(proof) = proof {
-                bounded.write_all(proof)?;
-                bounded.write_all(b"\n")?;
-            }
-            bounded.write_all(&encoded)?;
-            bounded.write_all(b"\n")
-        })();
-        if let Err(error) = write_result {
-            if safe_read && attempt + 1 < REQUEST_MAX_ATTEMPTS && is_transient_io(&error) {
-                std::thread::sleep(backoff.next_delay());
-                continue;
-            }
+        let lookup = recovery_lookup(call)?;
+        let recovered: ControlReply = self
+            .exchange(socket, None, &lookup, Mode::Reconcile)
+            .map_err(|_| ErrorCode::OutcomeUnknown)?;
+        if !recovered.replayed
+            || !recovered.historical
+            || recovered.request_id != call.request.request_id
+            || recovered.receipt.request_id != call.request.request_id
+        {
             return Err(ErrorCode::OutcomeUnknown);
         }
-        let mut reader = BufReader::new(bounded);
-        // No reply by the deadline is not a malformed one: the broker may still admit the request.
-        // Its outcome is unknown, and the same request_id replays the receipt.
-        match reader.fill_buf() {
-            Ok([]) => {
-                if safe_read && attempt + 1 < REQUEST_MAX_ATTEMPTS {
-                    std::thread::sleep(backoff.next_delay());
-                    continue;
-                }
-                return Err(ErrorCode::OutcomeUnknown);
-            }
-            Ok(_) => {}
-            Err(error) => {
-                if is_transient_io(&error) {
-                    if safe_read && attempt + 1 < REQUEST_MAX_ATTEMPTS {
-                        std::thread::sleep(backoff.next_delay());
-                        continue;
-                    }
-                    return Err(ErrorCode::OutcomeUnknown);
-                }
-                return Err(ErrorCode::MalformedFrame);
-            }
-        }
-        let bytes = match read_reply_line(&mut reader, crate::framing::MAX_FRAME_BYTES) {
-            Ok(bytes) => bytes,
-            Err(ErrorCode::OutcomeUnknown) if safe_read && attempt + 1 < REQUEST_MAX_ATTEMPTS => {
-                std::thread::sleep(backoff.next_delay());
-                continue;
-            }
-            Err(code) => return Err(code),
-        };
-        match serde_json::from_slice::<crate::unix::WireReply<R>>(&bytes).map_err(|_| {
+        Ok(recovered)
+    }
+
+    fn exchange<B: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &mut self,
+        socket: &std::path::Path,
+        proof: Option<&[u8]>,
+        body: &B,
+        mode: Mode,
+    ) -> Result<R, ErrorCode> {
+        let uid = xmsg::client::current_uid();
+        let socket = crate::unix::private_parent(socket, uid)?;
+        let encoded = serde_json::to_vec(body).map_err(|error| {
             if proof.is_some() {
-                ErrorCode::ApprovalChannelRequired
+                failure(error)
             } else {
                 ErrorCode::MalformedFrame
             }
-        })? {
-            crate::unix::WireReply::Ok { result } => return Ok(result),
-            crate::unix::WireReply::Error { code } => return Err(code),
+        })?;
+        if encoded.len() + 1 > crate::framing::MAX_FRAME_BYTES {
+            return Err(ErrorCode::MalformedFrame);
+        }
+        let mut written = 0;
+        loop {
+            let remaining = self.end.saturating_duration_since(self.driver.now());
+            let cancelled = self.retry && !remaining.is_zero() && {
+                let delay = self.driver.delay(&mut self.backoff).min(remaining);
+                !self.driver.pause(delay)
+            };
+            if cancelled || self.driver.now() >= self.end {
+                return Err(if written != 0 {
+                    ErrorCode::OutcomeUnknown
+                } else if self.expiry.is_some_and(|at| self.driver.now() >= at) {
+                    ErrorCode::DeadlineExpired
+                } else if proof.is_some() {
+                    ErrorCode::ApprovalChannelRequired
+                } else {
+                    ErrorCode::SocketUnavailable
+                });
+            }
+            self.retry = true;
+            let expires = self.end.min(self.driver.now() + ATTEMPT);
+            match check_socket_policy_or_missing(&socket, uid) {
+                Ok(()) => {}
+                Err(ErrorCode::SocketUnavailable) => {
+                    #[cfg(test)]
+                    tests::publish_on_miss(&socket);
+                    continue;
+                }
+                Err(code) => return Err(code),
+            }
+            if self.driver.now() >= expires {
+                continue;
+            }
+            let mut stream = match self.driver.connect(&socket, expires) {
+                Ok(stream) => stream,
+                Err(
+                    wire::FailureReason::Endpoint
+                    | wire::FailureReason::Deadline
+                    | wire::FailureReason::Busy
+                    | wire::FailureReason::DeadPeer,
+                ) => continue,
+                Err(wire::FailureReason::PeerUid) => return Err(ErrorCode::PeerUid),
+                Err(_) => return Err(ErrorCode::InvalidConfiguration),
+            };
+            if self.driver.peer_uid(&stream)? != uid {
+                return Err(ErrorCode::PeerUid);
+            }
+            let Ok(mut bounded) = crate::supervisor::DeadlineIo::new(&mut stream, expires) else {
+                continue;
+            };
+            if self.driver.now() >= expires {
+                continue;
+            }
+            written += 1;
+            match frame::<R>(&mut bounded, proof, &encoded) {
+                Ok(crate::unix::WireReply::Ok { result }) => return Ok(result),
+                Ok(crate::unix::WireReply::Error {
+                    code: ErrorCode::NotFound,
+                }) if mode == Mode::Reconcile && written < READ_LIMIT => continue,
+                Ok(crate::unix::WireReply::Error { code }) => return Err(code),
+                Err(ErrorCode::OutcomeUnknown) if mode != Mode::Once && written < READ_LIMIT => {
+                    continue
+                }
+                Err(code) => {
+                    self.lost_write = code == ErrorCode::OutcomeUnknown;
+                    return Err(code);
+                }
+            }
         }
     }
-    Err(ErrorCode::OutcomeUnknown)
+}
+
+fn frame<R: serde::de::DeserializeOwned>(
+    io: &mut (impl std::io::Read + Write),
+    proof: Option<&[u8]>,
+    encoded: &[u8],
+) -> Result<crate::unix::WireReply<R>, ErrorCode> {
+    let mut send = || -> std::io::Result<()> {
+        if let Some(proof) = proof {
+            io.write_all(proof)?;
+            io.write_all(b"\n")?;
+        }
+        io.write_all(encoded)?;
+        io.write_all(b"\n")
+    };
+    send().map_err(|_| ErrorCode::OutcomeUnknown)?;
+    let bytes = read_reply_line(&mut BufReader::new(io), crate::framing::MAX_FRAME_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(|_| {
+        if proof.is_some() {
+            ErrorCode::ApprovalChannelRequired
+        } else {
+            ErrorCode::MalformedFrame
+        }
+    })
 }
 
 pub(crate) fn confirm(
@@ -481,14 +605,8 @@ mod tests {
             drop(stream);
         });
         let started = Instant::now();
-        let result = exchange::<_, serde_json::Value>(
-            &socket,
-            None,
-            &serde_json::json!({}),
-            false,
-            Duration::from_secs(2),
-            wire::connect,
-        );
+        let result = Recovery::new(Local, Duration::from_secs(2), None)
+            .exchange::<_, serde_json::Value>(&socket, None, &serde_json::json!({}), Mode::Once);
         assert_eq!(result.unwrap_err(), ErrorCode::OutcomeUnknown);
         assert!(started.elapsed() < Duration::from_secs(3));
         held.join().unwrap();
@@ -712,14 +830,331 @@ mod tests {
         }
     }
 
-    #[test]
-    fn lifecycle_request_retries_safe_reads_with_backoff() {
-        let _watchdog = join_watchdog();
-        use std::os::unix::fs::PermissionsExt;
+    struct Script {
+        now: Instant,
+        streams: std::vec::IntoIter<std::os::unix::net::UnixStream>,
+        misses: usize,
+        dials: usize,
+        waits: Vec<Duration>,
+        cancel: bool,
+        foreign_uid: bool,
+        delay_connect: bool,
+    }
+
+    impl Script {
+        fn new(streams: Vec<std::os::unix::net::UnixStream>) -> Self {
+            Self {
+                now: Instant::now(),
+                streams: streams.into_iter(),
+                misses: 0,
+                dials: 0,
+                waits: vec![],
+                cancel: false,
+                foreign_uid: false,
+                delay_connect: false,
+            }
+        }
+    }
+
+    impl Driver for Script {
+        fn now(&self) -> Instant {
+            self.now
+        }
+        fn peer_uid(&self, stream: &std::os::unix::net::UnixStream) -> Result<u32, ErrorCode> {
+            let uid = Local.peer_uid(stream)?;
+            Ok(if self.foreign_uid { uid ^ 1 } else { uid })
+        }
+        fn delay(&self, backoff: &mut crate::content::RetryBackoff) -> Duration {
+            let cap = Duration::from_millis((50u64 << self.waits.len().min(5)).min(1000));
+            assert!((cap / 2..=cap).contains(&backoff.next_delay()));
+            cap / 2
+        }
+        fn pause(&mut self, delay: Duration) -> bool {
+            self.waits.push(delay);
+            self.now += delay;
+            !self.cancel
+        }
+        fn connect(
+            &mut self,
+            _: &std::path::Path,
+            end: Instant,
+        ) -> Result<std::os::unix::net::UnixStream, wire::FailureReason> {
+            assert!(self.now < end);
+            self.dials += 1;
+            if std::mem::take(&mut self.delay_connect) {
+                self.now = end;
+            }
+            if self.misses > 0 {
+                self.misses -= 1;
+                return Err(wire::FailureReason::Deadline);
+            }
+            self.streams.next().ok_or(wire::FailureReason::Endpoint)
+        }
+    }
+
+    fn scripted(
+        responses: Vec<Vec<u8>>,
+    ) -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Script,
+        Vec<std::os::unix::net::UnixStream>,
+    ) {
+        use std::os::unix::{fs::PermissionsExt, net::UnixStream};
         let root = tempfile::tempdir_in("/tmp").unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let socket = root.path().join("lifecycle.sock");
+        let socket = root.path().join("broker.sock");
         let listener = crate::unix::bind_private_socket(&socket).unwrap();
+        let (clients, servers) = responses
+            .into_iter()
+            .map(|response| {
+                let client = UnixStream::connect(&socket).unwrap();
+                let (mut server, _) = listener.accept().unwrap();
+                server.write_all(&response).unwrap();
+                crate::half_close::after_peer_close(&server);
+                (client, server)
+            })
+            .unzip();
+        (root, socket, Script::new(clients), servers)
+    }
+
+    fn dispatch() -> crate::control::LifecycleCall {
+        crate::control::LifecycleCall {
+            request: ControlRequest::dispatch("original".into(), "brief".into()),
+            caller_context: None,
+        }
+    }
+
+    fn received(mut stream: std::os::unix::net::UnixStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        stream.set_nonblocking(true).unwrap();
+        stream.read_to_end(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn recovery_preserves_spawn_binding_and_caller_context() {
+        let spawn = crate::protocol::SpawnLookup {
+            team_id: "team".into(),
+            brief: "brief".into(),
+            initial_message_id: "initial".into(),
+        };
+        let mut call = dispatch();
+        call.request = spawn.dispatch("original");
+        call.caller_context = Some(wire::CallerContext::Codex {
+            session_id: "00000000-0000-4000-8000-000000000001".into(),
+            thread_id: "00000000-0000-4000-8000-000000000002".into(),
+            turn_id: Some("turn".into()),
+        });
+        let lookup = recovery_lookup(&call).unwrap();
+        assert_eq!(lookup.caller_context, call.caller_context);
+        assert!(lookup.request.target.is_none());
+        assert!(
+            matches!(lookup.request.action, Action::Lookup(args) if args.request_id=="original" && args.spawn.as_ref()==Some(&spawn))
+        );
+    }
+
+    #[test]
+    fn recovery_rejects_wrong_receipts_and_denial() {
+        for fault in 0..4 {
+            let mut reply = fake_control_reply("original");
+            reply.historical = true;
+            reply.replayed = true;
+            match fault {
+                0 => reply.request_id = "foreign".into(),
+                1 => reply.receipt.request_id = "foreign".into(),
+                2 => reply.historical = false,
+                _ => {}
+            }
+            let response = if fault == 3 {
+                crate::unix::WireReply::Error {
+                    code: ErrorCode::GrantDenied,
+                }
+            } else {
+                crate::unix::WireReply::Ok { result: reply }
+            };
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            let (_dir, socket, driver, servers) = scripted(vec![vec![], bytes]);
+            let mut retry = Recovery::new(driver, TOTAL, None);
+            assert_eq!(
+                retry.lifecycle(&socket, &dispatch()).unwrap_err(),
+                ErrorCode::OutcomeUnknown
+            );
+            assert_eq!(retry.driver.dials, 2);
+            let mut frames = servers.into_iter().map(|s| {
+                serde_json::from_slice::<crate::control::LifecycleCall>(&received(s)).unwrap()
+            });
+            assert_eq!(frames.next().unwrap().request, dispatch().request);
+            assert!(
+                matches!(frames.next().unwrap().request.action,Action::Lookup(a) if a.request_id=="original")
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_exhaustion_keeps_the_write_boundary() {
+        let (_dir, socket, driver, servers) = scripted(vec![vec![], vec![], vec![]]);
+        let mut retry = Recovery::new(driver, TOTAL, None);
+        let mut read = dispatch();
+        read.request.action = Action::Lookup(crate::protocol::LookupArgs {
+            request_id: "prior".into(),
+            spawn: None,
+        });
+        assert_eq!(
+            retry.lifecycle(&socket, &read).unwrap_err(),
+            ErrorCode::OutcomeUnknown
+        );
+        assert_eq!(retry.driver.dials, 3);
+        assert_eq!(retry.driver.waits.len(), 2);
+        assert!(retry.driver.now() < retry.end);
+        for server in servers {
+            assert_eq!(
+                serde_json::from_slice::<crate::control::LifecycleCall>(&received(server))
+                    .unwrap()
+                    .request,
+                read.request
+            );
+        }
+
+        for sent in [false, true] {
+            let (_dir, socket, driver, servers) =
+                scripted(if sent { vec![vec![]] } else { vec![] });
+            let mut retry = Recovery::new(driver, TOTAL, None);
+            let error = retry.lifecycle(&socket, &dispatch()).unwrap_err();
+            assert_eq!(
+                error,
+                if sent {
+                    ErrorCode::OutcomeUnknown
+                } else {
+                    ErrorCode::SocketUnavailable
+                }
+            );
+            assert_eq!(retry.driver.now(), retry.end);
+            assert!(retry.driver.dials > 3);
+            assert!(retry
+                .driver
+                .waits
+                .iter()
+                .all(|d| !d.is_zero() && *d <= Duration::from_secs(1)));
+            for server in servers {
+                assert_eq!(
+                    serde_json::from_slice::<crate::control::LifecycleCall>(&received(server))
+                        .unwrap()
+                        .request,
+                    dispatch().request
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_cancellation_expiry_and_peer_refusal_stop_before_write() {
+        for fault in 0..4 {
+            let (_dir, socket, mut driver, servers) = scripted(vec![vec![]]);
+            let now = crate::runtime_process::unix_now().unwrap();
+            let mut pending = pending();
+            pending.expires_at = now + 60;
+            let call = confirm(
+                &pending,
+                &mut std::io::Cursor::new(b"confirm ask 1\n"),
+                &mut Vec::new(),
+                &|| Ok(now - 15),
+            )
+            .unwrap();
+            let expiry = confirmation_end(&call).unwrap();
+            assert!(expiry < driver.now() + Duration::from_secs(17));
+            driver.now = expiry - Duration::from_millis(10);
+            let expected = match fault {
+                0 => {
+                    driver.misses = 1;
+                    driver.cancel = true;
+                    ErrorCode::ApprovalChannelRequired
+                }
+                1 => {
+                    driver.misses = 1;
+                    ErrorCode::DeadlineExpired
+                }
+                2 => {
+                    driver.delay_connect = true;
+                    ErrorCode::DeadlineExpired
+                }
+                _ => {
+                    driver.foreign_uid = true;
+                    ErrorCode::PeerUid
+                }
+            };
+            let mut retry =
+                Recovery::new(driver, TOTAL, (fault == 1 || fault == 2).then_some(expiry));
+            assert_eq!(
+                retry
+                    .exchange::<_, ControlReply>(&socket, Some(b"proof"), &call, Mode::Once)
+                    .unwrap_err(),
+                expected
+            );
+            assert_eq!(retry.driver.dials, 1);
+            assert_eq!(retry.driver.waits.len(), usize::from(fault < 2));
+            assert!(retry.driver.now() <= retry.end);
+            drop(retry);
+            assert!(received(servers.into_iter().next().unwrap()).is_empty());
+        }
+    }
+
+    #[test]
+    fn recovery_expired_connect_leaves_all_reads_available() {
+        let (_dir, socket, mut driver, servers) = scripted(vec![
+            vec![],
+            vec![],
+            b"{\"status\":\"ok\",\"result\":null}\n".to_vec(),
+        ]);
+        driver.delay_connect = true;
+        driver.misses = 1;
+        let start = driver.now();
+        let mut retry = Recovery::new(driver, TOTAL, None);
+        let query = ApprovalChannelPendingQuery {
+            operation: ApprovalChannelQueryKind::Pending,
+            session_id: "s".into(),
+            generation: 1,
+        };
+        assert!(retry
+            .exchange::<_, Option<NativePending>>(&socket, Some(b"proof"), &query, Mode::Read)
+            .unwrap()
+            .is_none());
+        assert_eq!(retry.driver.dials, 4);
+        assert!(retry.driver.now() >= start + ATTEMPT && retry.driver.now() < retry.end);
+        for s in servers {
+            assert!(received(s).starts_with(b"proof\n"));
+        }
+    }
+    #[test]
+    fn partial_proof_request_never_reconnects() {
+        let (_dir, socket, _, _) = scripted(vec![]);
+        let (stream, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let size: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&size as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&size) as _,
+                )
+            },
+            0
+        );
+        let body = "a".repeat(crate::framing::MAX_FRAME_BYTES / 2);
+        let mut retry = Recovery::new(Script::new(vec![stream]), Duration::from_millis(500), None);
+        let result = retry.exchange::<_, ControlReply>(&socket, Some(b"proof"), &body, Mode::Once);
+        assert_eq!(result.unwrap_err(), ErrorCode::OutcomeUnknown);
+        assert_eq!(retry.driver.dials, 1);
+        assert!(retry.driver.waits.is_empty());
+        let bytes = received(server);
+        assert!(bytes.starts_with(b"proof\n\"a") && bytes.len() < body.len());
+    }
+    #[test]
+    fn lifecycle_request_retries_safe_reads_with_backoff() {
         let call = crate::control::LifecycleCall {
             request: ControlRequest {
                 version: 1,
@@ -735,44 +1170,26 @@ mod tests {
             },
             caller_context: None,
         };
-        // A failed dial consumes an attempt without reaching accept. Isolate the three wire exchanges.
-        listener.set_nonblocking(true).unwrap();
-        let (clients, servers): (Vec<_>, Vec<_>) = (0..3)
-            .map(|_| {
-                let client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-                let (server, _) = listener.accept().unwrap();
-                (client, server)
-            })
-            .unzip();
-        let expected = serde_json::to_vec(&call).unwrap();
-        let reply = std::thread::scope(|scope| {
-            scope.spawn(move || {
-                for (idx, mut stream) in servers.into_iter().enumerate() {
-                    let deadline = Instant::now() + Duration::from_secs(2);
-                    let mut io = crate::supervisor::DeadlineIo::new(&mut stream, deadline).unwrap();
-                    let request = crate::unix::line(
-                        &mut BufReader::new(&mut io),
-                        crate::framing::MAX_FRAME_BYTES,
-                    )
-                    .unwrap_or_else(|err| panic!("safe read attempt {}: {err:?}", idx + 1));
-                    assert_eq!(request, expected);
-                    if idx == 2 {
-                        let mut body = serde_json::to_vec(&crate::unix::WireReply::Ok {
-                            result: fake_control_reply("safe-read"),
-                        })
-                        .unwrap();
-                        body.push(b'\n');
-                        io.write_all(&body).unwrap();
-                    }
-                }
-            });
-            let mut clients = clients.into_iter();
-            lifecycle_request_via(&socket, &call, Duration::from_millis(500), move |_, _| {
-                Ok(clients.next().expect("unexpected fourth safe-read attempt"))
-            })
+        let mut bytes = serde_json::to_vec(&crate::unix::WireReply::Ok {
+            result: fake_control_reply("safe-read"),
         })
         .unwrap();
+        bytes.push(b'\n');
+        let (_dir, socket, mut driver, servers) = scripted(vec![vec![], vec![], bytes]);
+        driver.misses = 1;
+        let mut retry = Recovery::new(driver, Duration::from_millis(500), None);
+        let reply = retry
+            .lifecycle(&socket, &call)
+            .expect("mixed-loss recovery");
         assert_eq!(reply.request_id, "safe-read");
+        assert_eq!(retry.driver.dials, 4);
+        assert_eq!(retry.driver.waits, [25, 50, 100].map(Duration::from_millis));
+        assert!(retry.driver.now() < retry.end);
+        let mut expected = serde_json::to_vec(&call).unwrap();
+        expected.push(b'\n');
+        for server in servers {
+            assert_eq!(received(server), expected);
+        }
     }
 
     #[test]
@@ -967,13 +1384,13 @@ mod tests {
             request: ControlRequest::dispatch("policy-refusal".into(), "brief".into()),
             caller_context: None,
         };
-        let started = Instant::now();
-        let result = lifecycle_request_with_timeout(&socket, &call, Duration::from_millis(500));
-        assert_eq!(result.unwrap_err(), ErrorCode::InvalidConfiguration);
-        assert!(
-            started.elapsed() < Duration::from_millis(40),
-            "path-policy refusal should fail immediately without backoff"
+        let mut retry = Recovery::new(Script::new(vec![]), TOTAL, None);
+        assert_eq!(
+            retry.lifecycle(&socket, &call).unwrap_err(),
+            ErrorCode::InvalidConfiguration
         );
+        assert_eq!(retry.driver.dials, 0);
+        assert!(retry.driver.waits.is_empty());
     }
 
     #[test]
