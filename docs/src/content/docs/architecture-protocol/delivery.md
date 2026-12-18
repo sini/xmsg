@@ -15,4 +15,4 @@ Acceptance receipts may outlive message bodies. While a receipt is retained, `Lo
 
 ## Planned
 
-Native internode History (resuming from a checkpoint within retained coverage, with explicit gaps outside that coverage) and the production wire switch are planned.
+Native internode History (resuming from a checkpoint within retained coverage, with explicit gaps outside that coverage) and moving production traffic between nodes onto the published contract are planned.

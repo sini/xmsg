@@ -15,10 +15,10 @@ The checked-in generated contract publishes versioned Protobuf definitions under
 
 ### Bounded interoperability proof
 
-In an isolated two-daemon fixture, an independently generated Python client used native mTLS Messaging Submit and Lookup against the destination. The client discarded a successful receipt, then recovered the original commit via Lookup, including after reconnect. A separate collector-side History Watch resumed from a saved checkpoint. The fixture checked durable message identity and body without duplicate delivery.
+In the CI independent two-node proof (`proto/peer-test/check.sh`, run by Linux `checks.tests`), an independently generated Python client used native mTLS Messaging Submit and Lookup against the destination. The client discarded a successful receipt, then recovered the original commit via Lookup, including after reconnect. A separate collector-side History Watch resumed from a saved checkpoint. The fixture checked durable message identity and body without duplicate delivery.
 
 This demonstrates those exercised paths in the fixture. The client deliberately discarded a successful response, and the watch used the collector interface.
 
 ## Planned
 
-Native internode History, the production wire switch, relay routing and transport-loss coverage remain planned outside the current fixture proof.
+Native internode History, moving production traffic between nodes onto the published contract, relay routing and transport-loss coverage remain planned outside the current fixture proof.
