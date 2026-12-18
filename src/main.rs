@@ -1192,7 +1192,7 @@ fn run_claude_permission_hook(
     #[cfg(not(feature = "mc-contracts"))]
     {
         let _ = args;
-        return Ok(());
+        Ok(())
     }
     #[cfg(feature = "mc-contracts")]
     {
