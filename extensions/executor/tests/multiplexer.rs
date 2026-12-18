@@ -1755,15 +1755,34 @@ fn multiplexer_waits_for_composer_and_submits_starter_once() {
 
 #[test]
 fn initial_brief_retries_transport_loss_before_permit() {
-    exercise_multiplexer_brief(true, Some(false));
+    exercise_multiplexer_brief(true, Some(BriefFault::DisconnectBefore));
 }
 
 #[test]
 fn initial_brief_reports_unknown_after_lost_permit_receipt() {
-    exercise_multiplexer_brief(true, Some(true));
+    exercise_multiplexer_brief(true, Some(BriefFault::DisconnectAfter));
 }
 
-fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
+#[derive(Clone, Copy)]
+enum BriefFault {
+    DisconnectBefore,
+    DisconnectAfter,
+    Delay(u64),
+    Hold,
+}
+
+#[test]
+fn initial_brief_waits_for_the_original_receipt_without_blocking_supervision() {
+    for fault in [
+        BriefFault::Delay(50),
+        BriefFault::Delay(450),
+        BriefFault::Hold,
+    ] {
+        exercise_multiplexer_brief(true, Some(fault));
+    }
+}
+
+fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<BriefFault>) {
     if !cfg!(target_os = "linux") {
         return;
     }
@@ -1889,7 +1908,7 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
         assert_eq!(response["status"], "ok", "{response}");
         let node = response["node"].as_str().unwrap();
         address = format!("{SESSION}@{node}");
-        let register_socket = if let Some(committed) = lost_receipt {
+        let register_socket = if let Some(fault) = lost_receipt {
             let path = root.join("brief-fault.sock");
             let listener = UnixListener::bind(&path).unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -1920,21 +1939,40 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<bool>) {
                 let first = accept();
                 let original = line(&first);
                 assert_eq!(original["action"], "executor_initial_brief");
-                if committed {
+                if !matches!(fault, BriefFault::DisconnectBefore) {
                     std::fs::write(&permit, b"committed").unwrap();
                 }
-                drop(first);
-                let mut retry = accept();
-                assert_eq!(line(&retry), original, "retry changed the materialization");
-                let already_spent = permit.is_file();
-                std::fs::write(&permit, b"committed").unwrap();
+                let (mut response, submit) = match fault {
+                    BriefFault::Delay(ms) => {
+                        std::thread::sleep(Duration::from_millis(ms));
+                        (first, true)
+                    }
+                    BriefFault::Hold => {
+                        let until = Instant::now() + Duration::from_secs(25);
+                        while !permit.with_file_name("release-receipt").exists() {
+                            assert!(Instant::now() < until, "missing expiry signal");
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        drop(first);
+                        return listener;
+                    }
+                    BriefFault::DisconnectBefore | BriefFault::DisconnectAfter => {
+                        drop(first);
+                        let retry = accept();
+                        assert_eq!(line(&retry), original, "retry changed the materialization");
+                        let spent = permit.is_file();
+                        std::fs::write(&permit, b"committed").unwrap();
+                        (retry, !spent)
+                    }
+                };
                 let db = rusqlite::Connection::open(database).unwrap();
                 let id: String = db.query_row(
                     "SELECT message_id FROM executor_initial_briefs", [], |r| r.get(0),
                 ).unwrap();
-                writeln!(retry, "{}", json!({"status":"ok","node":node,"brief":{
-                    "message_id":id,"parent":original["request"]["parent"],"submit":!already_spent
+                writeln!(response, "{}", json!({"status":"ok","node":node,"brief":{
+                    "message_id":id,"parent":original["request"]["parent"],"submit":submit
                 }})).unwrap();
+                listener
             }));
             path
         } else {
@@ -2141,9 +2179,29 @@ done
         assert!(!f.screen(session).contains("attachable teammate"));
         assert!(f.tmux(&["send-keys", "-t", pane, "register", "Enter"]).0);
     }
-    if let Some(committed) = lost_receipt {
+    if let Some(fault) = lost_receipt {
         let marker = format!("received: xmsg message {}", initial_id.as_ref().unwrap());
-        if committed {
+        if matches!(fault, BriefFault::Hold) {
+            let until = Instant::now() + Duration::from_secs(10);
+            while !f.socket.with_file_name("fixture-permit").exists() {
+                assert!(Instant::now() < until, "claim never arrived");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(f.status(201)["address"], address);
+            drop(daemon.take());
+            let start = Instant::now();
+            let withdrawn = f.status_until("withdrawal during claim", |s| s["address"].is_null());
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "registration blocked by claim"
+            );
+            assert_eq!(withdrawn["brief_delivery"], "pending");
+            daemon = Some(start_daemon(&daemon_bin, f.socket.parent().unwrap()));
+            let restored =
+                f.status_until("re-registration during claim", |s| s["address"] == address);
+            assert_eq!(restored["brief_delivery"], "pending");
+        }
+        if matches!(fault, BriefFault::DisconnectAfter | BriefFault::Hold) {
             let status = f.status_until("brief delivery unknown", |s| {
                 s["brief_delivery"] == "brief_delivery_unknown"
             });
@@ -2164,8 +2222,21 @@ done
                 std::thread::sleep(Duration::from_millis(20));
             }
         }
-        fault_worker.take().unwrap().join().unwrap();
+        if matches!(fault, BriefFault::Hold) {
+            std::fs::write(f.socket.with_file_name("release-receipt"), b"").unwrap();
+        }
+        if matches!(fault, BriefFault::Delay(_)) {
+            let ready = f.status_until("single receipt", |s| s["ready"] == true);
+            assert_eq!(ready["brief_delivery"], "submitted");
+        }
+        let listener = fault_worker.take().unwrap().join().unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "duplicate claim"
+        );
         f.stop(json!({}));
+        drop(daemon.take());
         return;
     }
     if starter {

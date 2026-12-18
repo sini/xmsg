@@ -126,6 +126,12 @@ This path uses the launch already in progress and does not wake an idle worker
 through the ordinary message queue. The executor's `result` continues to give
 the runtime and artifact receipt.
 
+A worker can register before the first assignment arrives. For example,
+if the daemon takes half a second to acknowledge the brief, follow the
+original execution in Status. The executor keeps waiting for that claim
+while it monitors registration. An unknown delivery needs reconciliation
+before anyone attempts another assignment.
+
 ## Approvals and trust profiles
 
 SAFE profiles use the approval channel by default. Only a genuinely
