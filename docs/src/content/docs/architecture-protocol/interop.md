@@ -22,3 +22,12 @@ This demonstrates those exercised paths in the fixture. The client deliberately 
 ## Planned
 
 Native internode History, moving production traffic between nodes onto the published contract, relay routing and transport-loss coverage remain planned outside the current fixture proof.
+
+### Protected Controls over Link (planned, unreleased)
+
+The `Link` service gains two additive RPCs, `AttachControl` and `ForwardControl`, for a typed Controls exchange between two enrolled nodes through a relay. A `ControlCall` carries a versioned route (origin, destination, incarnation, call id, expiry and both key generations) beside one sealed payload: the verified actor, original request time and deadline, and either a Prepare `Command`, a Commit `Approval` or a Lookup `OperationKey`. The `ControlResult` seals the matching `CommandResult` and binds it to the request signature.
+
+- The route names stable endpoints plus per-attempt context. The carrier that delivers an attempt is checked against the expected hop at the transport and is never part of the route, the operation or the receipt, so the same operation gives the same receipt over any allowed carrier.
+- The relay forwards ciphertext. It cannot read, alter or re-attribute the actor, and it supplies no authority.
+- Keys are the existing endpoint enrollment keys. No new key and no TLS key is reused.
+- Both RPCs answer `UNIMPLEMENTED` in this release. Peers without them are unaffected, and mail forwarding is unchanged.
