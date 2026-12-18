@@ -459,7 +459,7 @@ mod tests {
 
         let fake_issuer = issuer.clone();
         let fake = std::thread::spawn(move || {
-            for fault in [false, true] {
+            for fault in [None, Some("ABORT, 'fixture release audit unavailable'"), Some("IGNORE")] {
                 let expires = Instant::now() + Duration::from_secs(4);
                 let mut peer = loop {
                     match listener.accept() {
@@ -481,11 +481,11 @@ mod tests {
                     serde_json::from_str::<serde_json::Value>(&input).unwrap(),
                     json!({"pane_view":{"session_id":"session-42","generation":4}})
                 );
-                if fault {
-                    fake_issuer.authority.locked().unwrap().conn.execute_batch(
-                    "CREATE TEMP TRIGGER fault BEFORE INSERT ON audit WHEN NEW.action='pane_view_complete'
-                     BEGIN SELECT RAISE(ABORT,'fixture release audit unavailable'); END;"
-                ).unwrap();
+                if let Some(fault) = fault {
+                    fake_issuer.authority.locked().unwrap().conn.execute_batch(&format!(
+                        "CREATE TEMP TRIGGER fault BEFORE INSERT ON audit WHEN NEW.action='pane_view_complete'
+                         BEGIN SELECT RAISE({fault}); END;"
+                    )).unwrap();
                 }
                 writeln!(
                     peer,
@@ -495,7 +495,7 @@ mod tests {
                 .unwrap();
             }
         });
-        for (id, fault) in [(2, false), (3, true)] {
+        for (id, fault) in [(2, false), (3, true), (4, true)] {
             *issuer.pane_budget.0.lock().unwrap() = Counts::default();
             ws.send(Message::Text(
                 json!({"v":1,"type":"pane_view","id":id,"node":node,
@@ -526,6 +526,7 @@ mod tests {
             if fault {
                 assert_eq!(view["type"], "error");
                 assert_eq!(view["code"], "not_found_or_denied");
+                clear_trigger();
             } else {
                 assert_eq!(
                     view,
@@ -535,7 +536,6 @@ mod tests {
             }
         }
         fake.join().unwrap();
-        clear_trigger();
         let state = issuer.authority.locked().unwrap();
         let database: String = state
             .conn
