@@ -147,3 +147,6 @@ pub mod ca_health;
 
 #[cfg(feature = "daemon")]
 pub(crate) mod usage;
+
+#[cfg(all(test, feature = "daemon"))]
+mod routed_recipient_candidate;
