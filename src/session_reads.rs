@@ -246,7 +246,9 @@ fn control_failure(reason: CommandFailure) -> CommandResult {
 
 fn command_execution(command: &Command) -> Result<&ExecutionRef, CommandFailure> {
     match command.action.as_ref().ok_or(CommandFailure::Unsupported)? {
-        wire::command::Action::DeclineHeldIntent(_) => Err(CommandFailure::Unsupported),
+        wire::command::Action::DeclineHeldIntent(_) | wire::command::Action::DecideRequest(_) => {
+            Err(CommandFailure::Unsupported)
+        }
         wire::command::Action::Stop(exec) | wire::command::Action::Interrupt(exec) => Ok(exec),
         wire::command::Action::DecidePermission(decide) => {
             if !matches!(

@@ -195,6 +195,7 @@ impl Issuer {
                     outcome: DecisionOutcome::Declined.into(),
                     settled_unix_ms: fact.settled_at,
                     display_actor: None,
+                    evidence: None,
                 }
             })
             .collect();

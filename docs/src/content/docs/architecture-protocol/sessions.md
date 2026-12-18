@@ -24,3 +24,17 @@ dispatch. An execution-only provider returns `UNSUPPORTED` for a held Send
 decline. The [original Send authority](https://github.com/sini/xmsg/blob/main/proto/README.md#planned-held-send-decline)
 resolves the held resource and verifies permission on each call. The
 session manager continues to handle execution-scoped actions.
+
+## Planned public Requests
+
+A generated client can use the proposed [Requests contract](https://github.com/sini/xmsg/blob/main/proto/README.md#planned-public-requests)
+to page pending requests newest first, then follow changes from a checkpoint.
+A request may remain visible after decision authority is withdrawn.
+
+For example, a delegated classifier that receives a supported file-read request
+can prepare and commit one allowed answer for that exact request revision.
+After a lost response it looks up the original operation. Decision history
+identifies the classifier and delegation. Deferring leaves the local prompt
+alone. Observing a request never grants permission to answer it.
+
+This draft does not enable a listener or grant access.

@@ -1,0 +1,89 @@
+syntax = "proto3";
+
+package xmsg.sessions.v1;
+
+import "xmsg/sessions/v1/control.proto";
+import "xmsg/sessions/v1/decision_history.proto";
+
+// One bounded snapshot page per call. Only the last page continues live.
+service Requests {
+  rpc Watch(RequestSelection) returns (stream RequestFrame);
+}
+
+message RequestSelection {
+  string source_id = 1;
+  string scope_id = 2;
+  // Omit for a new snapshot. Tokens are opaque, nonempty and not interchangeable.
+  oneof position {
+    bytes before = 3; // Older page of the same frozen snapshot.
+    bytes after = 4; // Strictly after the last applied Ready or change.
+  }
+  uint32 page_size = 5; // 0 selects the default of 50. Maximum 50.
+}
+
+enum RequestCapability {
+  REQUEST_CAPABILITY_UNSPECIFIED = 0;
+  REQUEST_CAPABILITY_OBSERVE_ONLY = 1;
+  REQUEST_CAPABILITY_DECIDE = 2;
+}
+
+message RequestScope {
+  enum Resource {
+    RESOURCE_UNSPECIFIED = 0;
+    RESOURCE_PROCESS = 1;
+    RESOURCE_FILE = 2;
+    RESOURCE_DIRECTORY = 3;
+    RESOURCE_NETWORK = 4;
+  }
+  Resource resource = 1;
+  bytes resource_ref = 2; // Source-scoped opaque reference, never raw arguments.
+  enum Extent {
+    EXTENT_UNSPECIFIED = 0;
+    EXTENT_SINGLE_REQUEST = 1;
+  }
+  Extent extent = 3;
+}
+
+message PendingRequest {
+  RequestRef request = 1;
+  ReviewAction action = 2;
+  RequestScope scope = 3;
+  RequestCapability capability = 4;
+  repeated PermissionDecision allowed = 5; // Empty unless DECIDE.
+  optional int64 expires_unix_ms = 6;
+}
+
+message RequestSnapshot {
+  repeated PendingRequest pending = 1; // Newest first, at most 50 rows and 64 KiB.
+  bytes next_before = 2; // Nonempty ends this stream. Otherwise wait for Ready.
+}
+
+message RequestReady {
+  bytes after = 1;
+}
+
+message RequestChange {
+  bytes after = 1; // Persist atomically with the applied change.
+  oneof change {
+    PendingRequest upsert = 2;
+    RequestRef removed = 3; // No longer pending.
+    RequestRef decision_withdrawn = 4; // Still visible. Clear allowed and prepared state.
+  }
+}
+
+enum RequestGap {
+  REQUEST_GAP_UNSPECIFIED = 0;
+  REQUEST_GAP_RETENTION = 1;
+  REQUEST_GAP_EPOCH_CHANGED = 2;
+  REQUEST_GAP_LAGGED = 3;
+  REQUEST_GAP_RESET_REQUIRED = 4;
+}
+
+message RequestFrame {
+  oneof frame {
+    RequestSnapshot snapshot = 1;
+    RequestReady ready = 2;
+    RequestChange change = 3;
+    RequestGap gap = 4; // Terminal. Never advance the checkpoint.
+  }
+}
