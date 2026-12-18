@@ -15,6 +15,7 @@
         pname = "xmsg-ca-health-source-faults";
         CARGO_PROFILE = "dev";
         cargoArtifacts = config.checks.tests.cargoArtifacts;
+        doNotPostBuildInstallCargoBinaries = true;
         doCheck = true;
         preCheck = "";
         nativeBuildInputs = (package.nativeBuildInputs or [ ]) ++ [ pkgs.python3 ];
