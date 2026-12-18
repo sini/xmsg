@@ -921,3 +921,159 @@ fn primary_mutex_contention_preserves_database_inventory() {
         "primary mutex contention dropped the database inventory"
     );
 }
+
+#[tokio::test]
+async fn declared_poll_activity_follows_the_live_registration() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{UnixListener, UnixStream};
+
+    async fn frame(socket: &mut BufReader<UnixStream>, input: Value) -> Value {
+        socket
+            .get_mut()
+            .write_all(format!("{input}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), socket.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    let fixture = PostAuthFixture::new();
+    let fed = &fixture.state;
+    let temp = tempfile::tempdir().unwrap();
+    let descriptors = temp.path().join("harnesses.json");
+    std::fs::write(
+        &descriptors,
+        r#"{"harnesses":{"example-poll":{"delivery_mode":"poll"}}}"#,
+    )
+    .unwrap();
+    let app = Arc::new(crate::http::AppState {
+        sessions_dirs: vec![],
+        agy_config: crate::agy::AgyConfig::default(),
+        agy_store: fed.agy_store.clone(),
+        pi_store: fed.pi_store.clone(),
+        pi_notify_tx: fed.pi_notify_tx.clone(),
+        svc_store: fed.svc_store.clone(),
+        svc_notify_tx: fed.svc_notify_tx.clone(),
+        node_name: fed.node_name.clone(),
+        max_body: fed.max_body,
+        max_attachment_bytes: fed.max_attachment_bytes,
+        request_counter: AtomicU64::new(0),
+        db: fed.db.clone(),
+        notify_tx: fed.notify_tx.clone(),
+        reply_ttl: fed.reply_ttl,
+        idempotency_ttl: fed.reply_ttl,
+        long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+        fed_state: Some(fed.clone()),
+    });
+    crate::harnesses::init_for_state(
+        &app,
+        crate::harnesses::HarnessRegistry::load_file(descriptors).unwrap(),
+    );
+    let (engine, _, _) = crate::activity::ActivityEngine::load_or_init(
+        &mut fed.db.lock().unwrap(),
+        true,
+        Default::default(),
+        &crate::activity::DbOwnerResolver {
+            sessions_dirs: vec![],
+        },
+        crate::storage::now_epoch_secs(),
+        tokio::time::Instant::now(),
+    )
+    .unwrap();
+    crate::activity::register_runtime(
+        &fed.db,
+        crate::activity::ActivityRuntime {
+            engine: Arc::new(Mutex::new(engine)),
+            tx: tokio::sync::mpsc::channel(1).0,
+        },
+    );
+
+    let path = temp.path().join("register.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let server = tokio::spawn(crate::agy::run_register_server_with_listener(
+        listener,
+        app,
+        unsafe { libc::geteuid() },
+        Default::default(),
+    ));
+    let mut socket = BufReader::new(UnixStream::connect(&path).await.unwrap());
+    assert_eq!(
+        frame(&mut socket, json!({"harness":"example-poll"})).await["status"],
+        "ok"
+    );
+    let register = json!({"action":"register","request_id":"register","session":"thread"});
+    let initial = frame(&mut socket, register.clone()).await;
+    assert_eq!(initial["status"], "ok", "{initial}");
+    let address = initial["address"].as_str().unwrap();
+    let report = |address: &str, state| json!({"action":"activity","request_id":"activity","session":"thread","address":address,"state":state});
+    let endpoint = |snapshot: Value, address: &str| {
+        snapshot["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == address)
+            .cloned()
+            .expect("declared endpoint in snapshot")
+    };
+
+    let (status, snapshot) = fixture.snapshot("?v=2").await;
+    assert_eq!(status, 200, "{snapshot}");
+    let initial_row = endpoint(snapshot, address);
+    assert_eq!(initial_row["harness"], "example-poll");
+    assert!(initial_row["activity"].is_null());
+
+    let working = frame(&mut socket, report(address, "working")).await;
+    assert_eq!(working["status"], "ok", "{working}");
+    let (_, snapshot) = fixture.snapshot("?v=2").await;
+    let active = endpoint(snapshot, address)["activity"].clone();
+    assert_eq!(active["state"], "working", "{active}");
+    assert!(active["fresh_at"].as_i64().is_some_and(|at| at > 0));
+
+    let idle = frame(&mut socket, report(address, "idle")).await;
+    assert_eq!(idle["status"], "ok", "{idle}");
+    let (_, snapshot) = fixture.snapshot("?v=2").await;
+    let idle = endpoint(snapshot, address)["activity"].clone();
+    assert_eq!(idle["state"], "idle", "{idle}");
+    assert_eq!(idle["incarnation"], active["incarnation"]);
+    assert_eq!(idle["state_epoch"], active["state_epoch"]);
+    assert!(idle["revision"].as_u64().unwrap() > active["revision"].as_u64().unwrap());
+
+    assert_eq!(
+        frame(
+            &mut socket,
+            json!({"action":"release","request_id":"release","session":"thread"})
+        )
+        .await["status"],
+        "ok"
+    );
+    assert_eq!(
+        frame(&mut socket, report(address, "working")).await["error"],
+        "denied"
+    );
+    let replacement = frame(&mut socket, register).await;
+    let next_address = replacement["address"].as_str().unwrap();
+    assert_ne!(address, next_address);
+    assert_eq!(
+        frame(&mut socket, report(address, "working")).await["error"],
+        "denied"
+    );
+
+    let mut other = BufReader::new(UnixStream::connect(&path).await.unwrap());
+    assert_eq!(
+        frame(&mut other, json!({"harness":"example-poll"})).await["status"],
+        "ok"
+    );
+    assert_eq!(
+        frame(&mut other, report(next_address, "working")).await["error"],
+        "denied"
+    );
+    let (_, snapshot) = fixture.snapshot("?v=2").await;
+    assert!(endpoint(snapshot, next_address)["activity"].is_null());
+
+    crate::activity::unregister_runtime(&fed.db);
+    server.abort();
+}
