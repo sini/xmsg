@@ -9640,3 +9640,8 @@ mod locator_readonly_tests {
 #[cfg(test)]
 #[path = "pairing/publish_tests.rs"]
 mod pairing_publish_tests;
+
+#[cfg(feature = "test-hooks")]
+#[path = "fed_recipient_fence_fixture.rs"]
+#[doc(hidden)]
+pub mod milestone_fixture;
