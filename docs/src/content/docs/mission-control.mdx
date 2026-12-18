@@ -1229,8 +1229,11 @@ expires or changes, refresh the session before preparing a new decision.
 also names what it does, such as `execute: curl +3` or `fetch: host withheld:
 inspect in the session`, and the review echoes the request's `approval_ref`
 and that [action](/reference/executor-contracts/#pending-approval-action).
-If the decision outcome is unknown, check the existing receipt or the
-session before acting again.
+If the executor loses the native connection during submission, the recorded
+decision may still appear in the receipt while delivery remains unknown.
+Check the receipt or session before acting again. Reconnecting to
+Mission Control does not resend that decision. A new approval requires a
+current request from the harness.
 
 ## Remote pane view
 
