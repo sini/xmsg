@@ -305,24 +305,36 @@ function displayKey(item: Exclude<Item, { kind: "section" }>): DisplayKey {
 /** Rows with text stay in the reading stream; each non-text run with at least one settled reason
  * folds into one line so transient pending reads never split a fold. */
 function coalesceTransportRows(rows: ReadingRow[], text: Map<string, RowText>): ReadingRow[] {
-  const replies = new Map<string, ReadingRow | null>();
+  const replies = new Map<string, ReadingRow[]>();
   for (const row of rows) {
-    if (row.reply_id !== undefined && row.pushed_id) {
-      replies.set(row.pushed_id, replies.has(row.pushed_id) ? null : row);
-    }
+    if (row.reply_id === undefined || !row.pushed_id) continue;
+    const group = replies.get(row.pushed_id);
+    if (group) group.push(row);
+    else replies.set(row.pushed_id, [row]);
   }
   const consumed = new Set<string>();
   const merged = rows.map((row) => {
     if (row.reply_id !== undefined || !row.message_id || !row.from || !row.to ||
         row.from === "other node" || row.to === "other node") return row;
-    const reply = replies.get(row.message_id);
-    if (!reply || reply.from !== row.from || reply.to !== row.to || consumed.has(reply.key)) return row;
-    consumed.add(reply.key);
-    const plainText = text.get(row.key);
-    const replyText = text.get(reply.key);
-    if (replyText && (plainText?.kind === "none" ||
-        (replyText.kind === "text" && plainText?.kind !== "text"))) text.set(row.key, replyText);
-    return { ...row, stages: mergeChannelMessageRows(row, reply).stages, parent: reply.message_id, projectedReply: true };
+    const group = replies.get(row.message_id);
+    const parent = group?.[0]?.message_id;
+    if (!group || !parent) return row;
+    const sources = new Set<string>();
+    for (const reply of group) {
+      if (reply.message_id !== parent || reply.from !== row.from || reply.to !== row.to ||
+          consumed.has(reply.key) || reply.stages.some((stage) => sources.has(stage.node))) return row;
+      for (const stage of reply.stages) sources.add(stage.node);
+    }
+    let combined = row;
+    for (const reply of group) {
+      consumed.add(reply.key);
+      const plainText = text.get(row.key);
+      const replyText = text.get(reply.key);
+      if (replyText && (plainText?.kind === "none" ||
+          (replyText.kind === "text" && plainText?.kind !== "text"))) text.set(row.key, replyText);
+      combined = { ...combined, stages: mergeChannelMessageRows(combined, reply).stages };
+    }
+    return { ...combined, parent, projectedReply: true };
   });
   return merged.filter((row) => !consumed.has(row.key));
 }
@@ -1319,7 +1331,7 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
   const filter = chosen ?? "both";
   const textOf = new Map(rows.map((r, i) => [r.key, texts[i]]));
   const { bound, history } = partition(rows, conv, client.bindings);
-  const mergeTransport = !exchange && filter === "both" && !rawTrace && filters.xmsgReply && filters.xmsgSend &&
+  const mergeTransport = !exchange && filter !== "transcript" && !rawTrace && filters.xmsgReply && filters.xmsgSend &&
     access.transcript && client.has("reply_transport_ids");
   const shownBound = mergeTransport ? coalesceTransportRows(bound, textOf) : bound;
   const shownHistory = mergeTransport ? coalesceTransportRows(history, textOf) : history;

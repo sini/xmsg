@@ -516,6 +516,11 @@ for the receiving configuration.
 
 ### Incoming messages and native transcripts
 
+All and Messages combine xmsg reply observations when the connection is
+authorized for transcript metadata and the parent, delivered reply ID and
+visible endpoints agree. The combined row retains its observing sources.
+Separate replies to the same parent remain separate, even with identical text.
+
 When the session view includes both sources, an incoming message may appear
 once as an xmsg message and again as a user row in the harness transcript.
 Mission Control keeps the source labels. Equal text, adjacent timestamps,
