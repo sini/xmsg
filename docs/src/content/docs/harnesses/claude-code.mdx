@@ -22,6 +22,12 @@ the attested Claude session before reading. A fresh read can open a replacement
 file with the same session ID. An existing page cursor resets if Claude replaces
 the file or rewrites bytes in its frozen window.
 
+Planned for long sessions, the reader verifies the newest complete root message
+within the last 1 MiB. Earlier file snapshots do not delay opening the latest
+page. Use the returned cursor to read older pages while new messages arrive.
+A tail containing only sidechain or metadata records cannot establish the root.
+See the [page and live limits](/reference/http-and-sockets/#planned-codex-and-claude-live-transcript-streams).
+
 Pages show user and assistant text, tool names and arguments, text tool results,
 and timestamps. The reader omits system and metadata rows, thinking blocks,
 attachments, paths outside visible text, and token usage fields. It caps each

@@ -2575,16 +2575,17 @@ async fn leaf_read(
             .map_err(|error| {
                 if query.audience == crate::observe_export::Audience::Public {
                     match error {
-                        ReadError::Changed | ReadError::InvalidCursor | ReadError::Unavailable => {
-                            Failure::Denied
-                        }
+                        ReadError::Changed
+                        | ReadError::InvalidCursor
+                        | ReadError::Unavailable
+                        | ReadError::NoTailIdentity => Failure::Denied,
                         ReadError::Busy => Failure::Busy,
                     }
                 } else {
                     match error {
                         ReadError::Changed | ReadError::InvalidCursor => Failure::StaleCursor,
                         ReadError::Busy => Failure::Busy,
-                        ReadError::Unavailable => Failure::Unreachable,
+                        ReadError::Unavailable | ReadError::NoTailIdentity => Failure::Unreachable,
                     }
                 }
             })

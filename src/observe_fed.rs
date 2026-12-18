@@ -703,6 +703,9 @@ impl HarnessStream {
         .await
         .map_err(|_| unavailable())?
         .map_err(|error| match error {
+            crate::transcript::ReadError::NoTailIdentity => {
+                AppError::ServiceUnavailable(error.to_string())
+            }
             crate::transcript::ReadError::Busy => {
                 AppError::RateLimited("harness stream busy".into())
             }
@@ -1050,9 +1053,10 @@ async fn harness_transcript_inner(
         if public_read {
             return match error {
                 ReadError::Busy => AppError::RateLimited("harness transcript busy".into()),
-                ReadError::InvalidCursor | ReadError::Changed | ReadError::Unavailable => {
-                    AppError::NotFound("not_found_or_denied".into())
-                }
+                ReadError::InvalidCursor
+                | ReadError::Changed
+                | ReadError::Unavailable
+                | ReadError::NoTailIdentity => AppError::NotFound("not_found_or_denied".into()),
             };
         }
         match error {
@@ -1060,6 +1064,7 @@ async fn harness_transcript_inner(
                 AppError::Conflict("harness transcript cursor must be reset".into())
             }
             ReadError::Busy => AppError::RateLimited("harness transcript busy".into()),
+            ReadError::NoTailIdentity => AppError::ServiceUnavailable(error.to_string()),
             ReadError::Unavailable => unavailable(),
         }
     })?;

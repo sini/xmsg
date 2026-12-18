@@ -2,12 +2,12 @@
 
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::transcript::{event, Pager, Record, Source, RECORD_BYTES};
+use crate::transcript::{event, Pager, Record, Source, WINDOW_BYTES};
 pub use crate::transcript::{Event, EventKind, Page, ReadError, Role, TextField};
 
 use crate::transcript_fs::{open_owned_directory, open_owned_file, PROJECT_PATH_BYTES};
@@ -31,9 +31,14 @@ impl PageBoundary {
 }
 
 /// Holds only bounded, short-lived cursor metadata.
-#[derive(Default)]
 pub struct Reader {
     pager: Pager<(PathBuf, String), Binding>,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Self::newest_first()
+    }
 }
 
 impl Reader {
@@ -168,18 +173,7 @@ fn open_verified(project_dir: &Path, session_id: &str) -> Result<(File, Binding)
     let name = format!("{session_id}.jsonl");
     let file = open_owned_file(&directory, name.as_ref())?;
     let meta = file.metadata().map_err(|_| ReadError::Unavailable)?;
-    let mut prefix = vec![0; (RECORD_BYTES as u64).min(meta.len()) as usize];
-    file.read_exact_at(&mut prefix, 0)
-        .map_err(|_| ReadError::Changed)?;
-    let identity = prefix
-        .split_inclusive(|byte| *byte == b'\n')
-        .take_while(|line| line.ends_with(b"\n"))
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .find(|row| message_role(row).is_some() && row["isSidechain"] != true)
-        .ok_or(ReadError::Unavailable)?;
-    if identity["sessionId"].as_str() != Some(session_id) {
-        return Err(ReadError::Unavailable);
-    }
+    verify_tail(&file, meta.len(), session_id)?;
 
     Ok((
         file,
@@ -188,6 +182,46 @@ fn open_verified(project_dir: &Path, session_id: &str) -> Result<(File, Binding)
             file: (meta.dev(), meta.ino()),
         },
     ))
+}
+
+fn verify_tail(file: &File, mut end: u64, session: &str) -> Result<(), ReadError> {
+    let floor = end.saturating_sub(WINDOW_BYTES);
+    let mut line = Vec::new();
+    let mut terminated = false;
+    while end > floor {
+        let start = end.saturating_sub(64 * 1024).max(floor);
+        let chunk = crate::transcript::read_window(file, start, end)?;
+        // Only byte zero is an implicit line boundary. A cut through a record isn't one.
+        for byte in chunk
+            .iter()
+            .rev()
+            .copied()
+            .chain((start == 0).then_some(b'\n'))
+        {
+            if byte != b'\n' {
+                if terminated {
+                    line.push(byte);
+                }
+                continue;
+            }
+            if terminated {
+                line.reverse();
+                if let Ok(row) = serde_json::from_slice::<Value>(&line) {
+                    if message_role(&row).is_some() && row["isSidechain"] != true {
+                        return if row["sessionId"].as_str() == Some(session) {
+                            Ok(())
+                        } else {
+                            Err(ReadError::Unavailable)
+                        };
+                    }
+                }
+                line.clear();
+            }
+            terminated = true;
+        }
+        end = start;
+    }
+    Err(ReadError::NoTailIdentity)
 }
 
 fn message_role(row: &Value) -> Option<Role> {
@@ -308,6 +342,130 @@ mod tests {
         for row in rows {
             writeln!(out, "{row}").unwrap();
         }
+    }
+
+    #[test]
+    fn large_transcript_pages_back_across_windows_and_an_append() {
+        use crate::transcript::BYTES_READ;
+        let (_dir, project) = fixture();
+        let file = root_file(&project);
+        let mut out = File::create(&file).unwrap();
+        let snapshot = json!({"type":"file-history-snapshot","data":"x".repeat(8192)}).to_string();
+        for _ in 0..3072 {
+            writeln!(out, "{snapshot}").unwrap();
+        }
+        for i in 0..150 {
+            writeln!(out, "{snapshot}").unwrap();
+            writeln!(out, "{}", row(ROOT, "user", json!(i.to_string()))).unwrap();
+        }
+        let size = out.metadata().unwrap().len();
+        assert!(size > 24 * WINDOW_BYTES);
+        let mut reader = Reader::default();
+        let mut cursor = None;
+        let mut expected = 150;
+        for turn in 0..8 {
+            BYTES_READ.set(0);
+            let page = reader
+                .read(&project, "scope", ROOT, cursor.as_deref())
+                .unwrap();
+            let bytes = BYTES_READ.get();
+            assert!(bytes > 0 && bytes < size / 6, "{bytes} of {size}");
+            if turn == 0 {
+                assert_eq!(bytes, 2 * WINDOW_BYTES + 2 * 65536 + 1);
+            }
+            assert!(page.newest_first);
+            if turn == 0 {
+                assert!(!page.events.is_empty());
+                writeln!(out, "{}", row(ROOT, "assistant", json!("new"))).unwrap();
+            }
+            for event in page.events.iter().rev() {
+                let EventKind::Message { content, .. } = &event.kind else {
+                    panic!()
+                };
+                expected -= 1;
+                assert_eq!(content.text, expected.to_string());
+            }
+            if expected == 0 {
+                return;
+            }
+            cursor = Some(page.next_cursor.unwrap());
+        }
+        panic!("missing {expected} messages");
+    }
+
+    #[test]
+    fn tail_requires_a_complete_matching_root_within_the_cap() {
+        let (_dir, project) = fixture();
+        let mut side = row(ROOT, "assistant", json!("x".repeat(8192)));
+        side["isSidechain"] = true.into();
+        let mut rows = vec![row(ROOT, "user", json!("outside window"))];
+        rows.extend(vec![side; 130]);
+        write(&project, &rows);
+        assert!(matches!(
+            read_live_span(&project, ROOT, None),
+            Err(ReadError::NoTailIdentity)
+        ));
+        assert_eq!(
+            Reader::default()
+                .read(&project, "scope", ROOT, None)
+                .unwrap_err(),
+            ReadError::NoTailIdentity
+        );
+        write(&project, &[row(ROOT, "user", json!("x".repeat(70000)))]);
+        let mut out = OpenOptions::new()
+            .append(true)
+            .open(root_file(&project))
+            .unwrap();
+        write!(out, "{}", row(OTHER, "user", json!("partial"))).unwrap();
+        assert!(open_verified(&project, ROOT).is_ok());
+        writeln!(out).unwrap();
+        assert!(matches!(
+            open_verified(&project, ROOT),
+            Err(ReadError::Unavailable)
+        ));
+        write(
+            &project,
+            &[json!({"type":"file-history-snapshot","data":"x".repeat(WINDOW_BYTES as usize)})],
+        );
+        crate::transcript::BYTES_READ.set(0);
+        assert!(matches!(
+            open_verified(&project, ROOT),
+            Err(ReadError::NoTailIdentity)
+        ));
+        assert_eq!(crate::transcript::BYTES_READ.get(), WINDOW_BYTES);
+    }
+
+    #[test]
+    fn long_snapshot_prefix_opens_for_page_and_follow() {
+        let (_dir, project) = fixture();
+        let mut rows = vec![json!({"type":"file-history-snapshot","data":"x".repeat(8000)}); 19];
+        rows.push(row(ROOT, "user", json!("hello")));
+        write(&project, &rows);
+        let page = Reader::newest_first()
+            .read(&project, "scope", ROOT, None)
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        let span = read_live_span(&project, ROOT, None).unwrap();
+        assert_eq!(span.rows.len(), 1);
+        writeln!(
+            OpenOptions::new()
+                .append(true)
+                .open(root_file(&project))
+                .unwrap(),
+            "{}",
+            row(ROOT, "assistant", json!("live"))
+        )
+        .unwrap();
+        let next =
+            read_live_span(&project, ROOT, Some((span.position as u64, &span.anchor))).unwrap();
+        assert_eq!(next.rows.len(), 1);
+        assert!(next.position > span.position);
+        assert!(live_current(
+            &project,
+            ROOT,
+            span.position as u64,
+            &span.anchor
+        ));
     }
 
     #[test]
@@ -444,7 +602,7 @@ mod tests {
         );
         let second = reader.read(&project, "scope", ROOT, Some(&cursor)).unwrap();
         assert!(second.next_cursor.is_none());
-        let mut events = first.events.into_iter().chain(second.events);
+        let mut events = second.events.into_iter().chain(first.events);
         for i in 0..91 {
             let EventKind::Message { content, .. } = events.next().unwrap().kind else {
                 panic!()

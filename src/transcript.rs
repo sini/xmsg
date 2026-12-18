@@ -22,6 +22,8 @@ const CURSOR_TTL: Duration = Duration::from_secs(60);
 pub enum ReadError {
     #[error("registered transcript unavailable")]
     Unavailable,
+    #[error("Claude transcript unavailable: no complete root message in the last 1 MiB")]
+    NoTailIdentity,
     #[error("transcript cursor invalid or expired")]
     InvalidCursor,
     #[error("transcript changed")]
@@ -184,7 +186,12 @@ struct Window {
     digest: [u8; 32],
 }
 
-fn read_window(file: &File, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn read_window(file: &File, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
     let metadata = file.metadata().map_err(|_| ReadError::Unavailable)?;
     if metadata.nlink() == 0 || metadata.len() < end {
         return Err(ReadError::Changed);
@@ -193,6 +200,8 @@ fn read_window(file: &File, start: u64, end: u64) -> Result<Vec<u8>, ReadError> 
         .checked_sub(start)
         .filter(|size| *size <= WINDOW_BYTES)
         .ok_or(ReadError::Changed)?;
+    #[cfg(test)]
+    BYTES_READ.set(BYTES_READ.get() + size);
     let mut bytes = vec![0; size as usize];
     file.read_exact_at(&mut bytes, start)
         .map_err(|_| ReadError::Changed)?;

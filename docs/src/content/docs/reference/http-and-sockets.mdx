@@ -895,6 +895,15 @@ transcript project from the archived reader. Its checkpoint also fences the owne
 a replaced transcript cannot replay against the old file's offsets. The preview negotiates
 `harness_live_claude` and uses archived pages when the node lacks the Claude route.
 
+Claude pages open newest first. Use the opaque before-cursor for older events.
+Appending a message leaves that reading position intact. Both archived and live
+reads verify the newest complete non-sidechain user or assistant record against
+the registered session ID. The reader scans backwards in 64 KiB chunks through
+at most the final 1 MiB per identity check. An unfinished last line is ignored.
+If that window contains no complete root message, the source reports
+`Claude transcript unavailable: no complete root message in the last 1 MiB`.
+A different root ID fails verification even if an older record matches.
+
 Mission Control offers a dedicated `harness_live` WebSocket on the existing
 session route for entitled owner browser sessions. Its connection is counted
 under the same principal budget. Controls stay on the ordinary connection.
