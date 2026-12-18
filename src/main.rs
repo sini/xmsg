@@ -3014,6 +3014,11 @@ async fn run_serve(
     }
 
     if let Some(federation) = &fed_state {
+        if let Ok(port)=std::env::var("PROOF_MAIL_PORT"){
+            let listener=tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
+            let f=federation.clone();
+            bg_tasks.push(tokio::spawn(async move {xmsg::fed::messaging::serve(listener,f).await.unwrap();}));
+        }
         bg_tasks.push(tokio::spawn(xmsg::fed::run_mail_recovery(
             federation.clone(),
         )));

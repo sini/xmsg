@@ -1381,7 +1381,29 @@ impl Issuer {
                 .await
                 .map_err(|_| Refusal::UNAVAILABLE)?;
         }
-        self.command(record, carrier, message)
+        let lookup=if let CommandRequest::Lookup{request_id,..}=&message{Some(request_id.clone())}else{None};
+        let mut reply=self.command(record,carrier,message)?;
+        if let (Some(request),Some(StoredCommandRequest::Send(original)))=(lookup,&reply.request) {
+            let id=executor_request_id(&record.principal,&request);
+            let actor=self.authority.locked()?.owner_send_actor(record)?.ok_or(Refusal::FORBIDDEN)?;
+            let (mut client,origin)=proof_client().await;
+            let target=proof_target(&original.target);
+            let expected=proof_actor(actor);
+            let expected_address=target.endpoint.clone();
+            let response=client.lookup(mail::LookupRequest{asserted_origin:origin.clone(),intent_id:id.clone(),
+                principal:Some(mail::lookup_request::Principal::Service("mission-control".into())),
+                actor:Some(expected.clone()),exact_target:Some(target.clone())}).await.map_err(|_|Refusal::UNAVAILABLE)?.into_inner();
+            if response.acceptance()!=mail::Acceptance::Committed || response.delivery()!=mail::Delivery::Delivered ||
+                response.commit_id.is_empty() || response.origin!=origin || response.intent_id!=id || response.exact_target!=Some(target) ||
+                response.actor.as_ref().map(|a|(&a.issuer,&a.subject))!=Some((&expected.issuer,&expected.subject)) || response.workload.as_deref()!=Some("mission-control") {
+                return Err(Refusal::UNAVAILABLE);
+            }
+            eprintln!("PROOF Destination.Lookup actor={} commit={}",record.principal,response.commit_id);
+            reply.body["outcome"]=json!("admitted");
+            reply.body.as_object_mut().unwrap().remove("code");
+            reply.body["message"]=json!({"id":id,"address":expected_address,"commit_id":response.commit_id});
+        }
+        Ok(reply)
     }
 
     /// Reads a pending choice's live form for an entitled record, checked before any executor
@@ -2421,13 +2443,10 @@ impl Issuer {
             let outcome = match (to, issuer.commands.send.as_ref()) {
                 (Err(code), _) => SendOutcome::Refused(code),
                 (Ok(_), None) => SendOutcome::Refused("unattested"),
-                (Ok((to, _)), Some(plane_a::SendConfig::HttpSocket(socket))) => {
-                    let socket = socket.clone();
-                    let (text, key) = (send.params.text.clone(), key.clone());
-                    tokio::task::spawn_blocking(move || plane_a::post(&socket, &to, &text, &key))
-                        .await
-                        .unwrap_or(SendOutcome::EffectUnknown)
+                (Ok((to,Some(author))),Some(plane_a::SendConfig::HttpSocket(_)))=>{
+                    proof_submit(&to,&key,&send.params.text,&row.principal,author).await
                 }
+                (Ok((_,None)),Some(plane_a::SendConfig::HttpSocket(_)))=>SendOutcome::Refused("denied"),
                 // Starting, failed or exited: nothing is called.
                 (Ok((to, author)), Some(plane_a::SendConfig::Leaf(_))) => {
                     match issuer.commands.leaf_router() {
@@ -8854,4 +8873,51 @@ pub(super) mod tests {
             assert!(reply.body.get("intent").is_none(), "{}", reply.body);
         }
     }
+}
+
+use crate::fed::messaging::wire as mail;
+fn proof_actor(a:crate::owner_attested_send::Actor)->mail::OidcActor{
+    mail::OidcActor{issuer:a.issuer,subject:a.subject,display_name:a.display_name}
+}
+fn proof_target(t:&super::command_wire::Target)->mail::ExactTarget{
+    mail::ExactTarget{node:t.node.clone(),endpoint:t.endpoint.clone(),state_epoch:t.state_epoch.clone(),incarnation:t.incarnation}
+}
+async fn proof_client()->(mail::messaging_client::MessagingClient<tonic::transport::Channel>,String) {
+    use rustls::pki_types::pem::PemObject;
+    let var=|s|std::env::var(s).unwrap();
+    let cert=rustls::pki_types::CertificateDer::from_pem_file(var("PROOF_CLIENT_CERT")).unwrap();
+    let identity=rustls::pki_types::PrivateKeyDer::from_pem_file(var("PROOF_CLIENT_KEY")).unwrap();
+    let origin=crate::node::node_name_from_cert(&cert).unwrap();
+    let connector=crate::fed::make_tls_connector(&cert,identity.secret_der(),&var("PROOF_DEST_PIN")).unwrap();
+    let mut config=(**connector.config()).clone();
+    config.alpn_protocols=vec![b"h2".to_vec()];
+    let tls=tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let channel=tonic::transport::Endpoint::from_static("http://proof.invalid").timeout(std::time::Duration::from_secs(5))
+        .connect_with_connector(tower::service_fn(move |_|{
+            let tls=tls.clone();
+            async move {
+                let tcp=tokio::net::TcpStream::connect(format!("127.0.0.1:{}",std::env::var("PROOF_MAIL_PORT").unwrap())).await?;
+                tls.connect("proof.invalid".try_into().unwrap(),tcp).await.map(hyper_util::rt::TokioIo::new)
+            }
+        })).await.unwrap();
+
+    (mail::messaging_client::MessagingClient::new(channel),origin)
+}
+
+async fn proof_submit(to:&str,key:&str,text:&str,principal:&str,author:crate::owner_attested_send::Author)->SendOutcome{
+    let (mut client,origin)=proof_client().await;
+    let now=crate::storage::now_epoch_secs();
+    let req=mail::SubmitRequest{
+        asserted_origin:origin,principal:Some(mail::submit_request::Principal::Service("mission-control".into())),
+        intent_id:key.into(),body:text.as_bytes().to_vec(),target:to.split_once('@').unwrap().0.into(),
+        thread_id:key.into(),created_at:now,
+        exact_target:Some(mail::ExactTarget{node:author.node,endpoint:author.endpoint,state_epoch:author.state_epoch,incarnation:author.incarnation}),
+        owner:Some(mail::OwnerAttestation{actor:Some(proof_actor(author.actor)),message_id:key.into(),body_sha256:Sha256::digest(text.as_bytes()).to_vec(),issued_at:now,expires_at:now+300}),
+        ..Default::default()
+    };
+    eprintln!("PROOF Messaging.Submit actor={principal} intent={key}");
+    let transport=client.submit(req).await;
+    if let Err(ref error)=transport {eprintln!("PROOF Submit status {:?}",error.code());}
+    drop(transport);
+    SendOutcome::EffectUnknown
 }

@@ -869,7 +869,7 @@ function sendText(s: SendState): string {
   switch (s.stage) {
     case "preparing": return "Sending: preparing; nothing is committed yet.";
     case "committing": return "Sending: committed, waiting for the receipt. Not settled.";
-    case "sent": return `Sent: receipt for message ${s.messageId ?? "(no id reported)"}.`;
+    case "sent": return `Sent: receipt for message ${s.messageId ?? "(no id reported)"}. Destination commit ${s.destinationCommit}`;
     case "refused": return s.code && SEND_NOT_SENT[s.code]
       ? `Not sent: ${SEND_NOT_SENT[s.code]}. The draft is kept.`
       : `Not sent: ${SEND_REFUSALS[s.code ?? ""] ?? "Mission Control refused this send; try again or send from a terminal"}. The draft is kept.`;

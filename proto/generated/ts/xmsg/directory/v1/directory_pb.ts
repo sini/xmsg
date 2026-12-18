@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/directory/v1/directory.proto.
  */
 export const file_xmsg_directory_v1_directory: GenFile = /*@__PURE__*/
-  fileDesc("CiF4bXNnL2RpcmVjdG9yeS92MS9kaXJlY3RvcnkucHJvdG8SEXhtc2cuZGlyZWN0b3J5LnYxIjAKCVNlbGVjdGlvbhIRCglzb3VyY2VfaWQYASABKAkSEAoIc2NvcGVfaWQYAiABKAkiSAoGUmVzdW1lEi8KCXNlbGVjdGlvbhgBIAEoCzIcLnhtc2cuZGlyZWN0b3J5LnYxLlNlbGVjdGlvbhINCgVhZnRlchgCIAEoDCKuAgoIQWN0aXZpdHkSMAoFc3RhdGUYASABKA4yIS54bXNnLmRpcmVjdG9yeS52MS5BY3Rpdml0eS5TdGF0ZRITCgtzdGF0ZV9lcG9jaBgCIAEoCRITCgtpbmNhcm5hdGlvbhgDIAEoBBIQCghyZXZpc2lvbhgEIAEoBBISCgpjaGFuZ2VkX2F0GAUgASgDEhAKCGZyZXNoX2F0GAYgASgDEhIKBWJsb2NrGAcgASgJSACIAQESEwoGcmVhc29uGAggASgJSAGIAQEiUAoFU3RhdGUSEQoNU1RBVEVfVU5LTk9XThAAEg4KClNUQVRFX0lETEUQARIRCg1TVEFURV9XT1JLSU5HEAISEQoNU1RBVEVfQkxPQ0tFRBADQggKBl9ibG9ja0IJCgdfcmVhc29uItsCCghFbmRwb2ludBIKCgJpZBgBIAEoCRIMCgRub2RlGAIgASgJEiUKBGtpbmQYAyABKA4yFy54bXNnLmRpcmVjdG9yeS52MS5LaW5kEg8KB2hhcm5lc3MYBCABKAkSNQoMcmVnaXN0cmF0aW9uGAUgASgOMh8ueG1zZy5kaXJlY3RvcnkudjEuUmVnaXN0cmF0aW9uEj8KD3RyYW5zY3JpcHRfcGFnZRgGIAEoDjIhLnhtc2cuZGlyZWN0b3J5LnYxLlRyYW5zY3JpcHRQYWdlSACIAQESLQoIYWN0aXZpdHkYByABKAsyGy54bXNnLmRpcmVjdG9yeS52MS5BY3Rpdml0eRIWCglzb3VyY2VfYXQYCCABKANIAYgBARISCgVsYWJlbBgJIAEoCUgCiAEBQhIKEF90cmFuc2NyaXB0X3BhZ2VCDAoKX3NvdXJjZV9hdEIICgZfbGFiZWwirwIKCUludmVudG9yeRIuCgllbmRwb2ludHMYASADKAsyGy54bXNnLmRpcmVjdG9yeS52MS5FbmRwb2ludBINCgVhZnRlchgCIAEoDBITCgtvYnNlcnZlZF9hdBgDIAEoAxI3Cghjb3ZlcmFnZRgEIAEoDjIlLnhtc2cuZGlyZWN0b3J5LnYxLkludmVudG9yeS5Db3ZlcmFnZRIZChFhY3Rpdml0eV9jb21wbGV0ZRgFIAEoCBIRCgl0cnVuY2F0ZWQYBiABKAgiZwoIQ292ZXJhZ2USFAoQQ09WRVJBR0VfVU5LTk9XThAAEhUKEUNPVkVSQUdFX0NPTVBMRVRFEAESFAoQQ09WRVJBR0VfUEFSVElBTBACEhgKFENPVkVSQUdFX1VOQVZBSUxBQkxFEAMi4QEKBlVwZGF0ZRIzCgtyZXBsYWNlbWVudBgBIAEoCzIcLnhtc2cuZGlyZWN0b3J5LnYxLkludmVudG9yeUgAEiwKA2dhcBgCIAEoDjIdLnhtc2cuZGlyZWN0b3J5LnYxLlVwZGF0ZS5HYXBIABIPCgVyZWFkeRgDIAEoDEgAIlkKA0dhcBITCg9HQVBfVU5TUEVDSUZJRUQQABIWChJHQVBfUkVTRVRfUkVRVUlSRUQQARIVChFHQVBfRVBPQ0hfQ0hBTkdFRBACEg4KCkdBUF9MQUdHRUQQA0IICgZyZXN1bHQqagoOVHJhbnNjcmlwdFBhZ2USHwobVFJBTlNDUklQVF9QQUdFX1VOU1BFQ0lGSUVEEAASHwobVFJBTlNDUklQVF9QQUdFX1VOQVZBSUxBQkxFEAESFgoSVFJBTlNDUklQVF9QQUdFX1YxEAIqUAoES2luZBIQCgxLSU5EX1VOS05PV04QABIRCg1LSU5EX0lOU1RBTkNFEAESEQoNS0lORF9TVUJBR0VOVBACEhAKDEtJTkRfU0VSVklDRRADKncKDFJlZ2lzdHJhdGlvbhIYChRSRUdJU1RSQVRJT05fVU5LTk9XThAAEhsKF1JFR0lTVFJBVElPTl9SRUdJU1RFUkVEEAESGQoVUkVHSVNUUkFUSU9OX1JFTEVBU0VEEAISFQoRUkVHSVNUUkFUSU9OX1NFRU4QAzKUAQoJRGlyZWN0b3J5EkYKCFNuYXBzaG90EhwueG1zZy5kaXJlY3RvcnkudjEuU2VsZWN0aW9uGhwueG1zZy5kaXJlY3RvcnkudjEuSW52ZW50b3J5Ej8KBVdhdGNoEhkueG1zZy5kaXJlY3RvcnkudjEuUmVzdW1lGhkueG1zZy5kaXJlY3RvcnkudjEuVXBkYXRlMAFiBnByb3RvMw");
+  fileDesc("CiF4bXNnL2RpcmVjdG9yeS92MS9kaXJlY3RvcnkucHJvdG8SEXhtc2cuZGlyZWN0b3J5LnYxIjAKCVNlbGVjdGlvbhIRCglzb3VyY2VfaWQYASABKAkSEAoIc2NvcGVfaWQYAiABKAkiSAoGUmVzdW1lEi8KCXNlbGVjdGlvbhgBIAEoCzIcLnhtc2cuZGlyZWN0b3J5LnYxLlNlbGVjdGlvbhINCgVhZnRlchgCIAEoDCKuAgoIQWN0aXZpdHkSMAoFc3RhdGUYASABKA4yIS54bXNnLmRpcmVjdG9yeS52MS5BY3Rpdml0eS5TdGF0ZRITCgtzdGF0ZV9lcG9jaBgCIAEoCRITCgtpbmNhcm5hdGlvbhgDIAEoBBIQCghyZXZpc2lvbhgEIAEoBBISCgpjaGFuZ2VkX2F0GAUgASgDEhAKCGZyZXNoX2F0GAYgASgDEhIKBWJsb2NrGAcgASgJSACIAQESEwoGcmVhc29uGAggASgJSAGIAQEiUAoFU3RhdGUSEQoNU1RBVEVfVU5LTk9XThAAEg4KClNUQVRFX0lETEUQARIRCg1TVEFURV9XT1JLSU5HEAISEQoNU1RBVEVfQkxPQ0tFRBADQggKBl9ibG9ja0IJCgdfcmVhc29uIosDCghFbmRwb2ludBIKCgJpZBgBIAEoCRIMCgRub2RlGAIgASgJEiUKBGtpbmQYAyABKA4yFy54bXNnLmRpcmVjdG9yeS52MS5LaW5kEg8KB2hhcm5lc3MYBCABKAkSNQoMcmVnaXN0cmF0aW9uGAUgASgOMh8ueG1zZy5kaXJlY3RvcnkudjEuUmVnaXN0cmF0aW9uEj8KD3RyYW5zY3JpcHRfcGFnZRgGIAEoDjIhLnhtc2cuZGlyZWN0b3J5LnYxLlRyYW5zY3JpcHRQYWdlSACIAQESLQoIYWN0aXZpdHkYByABKAsyGy54bXNnLmRpcmVjdG9yeS52MS5BY3Rpdml0eRIWCglzb3VyY2VfYXQYCCABKANIAYgBARISCgVsYWJlbBgJIAEoCUgCiAEBEhsKDmFjdGl2aXR5X3N0YWxlGAogASgISAOIAQFCEgoQX3RyYW5zY3JpcHRfcGFnZUIMCgpfc291cmNlX2F0QggKBl9sYWJlbEIRCg9fYWN0aXZpdHlfc3RhbGUiMQoJU291cmNlR2FwEg4KBnJlYXNvbhgBIAEoCRIUCgx1bmtub3duX2xvc3MYAiABKAgihgUKCUludmVudG9yeRIuCgllbmRwb2ludHMYASADKAsyGy54bXNnLmRpcmVjdG9yeS52MS5FbmRwb2ludBINCgVhZnRlchgCIAEoDBITCgtvYnNlcnZlZF9hdBgDIAEoAxI3Cghjb3ZlcmFnZRgEIAEoDjIlLnhtc2cuZGlyZWN0b3J5LnYxLkludmVudG9yeS5Db3ZlcmFnZRIZChFhY3Rpdml0eV9jb21wbGV0ZRgFIAEoCBIRCgl0cnVuY2F0ZWQYBiABKAgSHgoRbGFzdF9zb3VyY2VfYXRfbXMYByABKANIAIgBARIfChJsYXN0X3N1Y2Nlc3NfYXRfbXMYCCABKANIAYgBARIgChNsYXN0X2FjdGl2aXR5X2F0X21zGAkgASgDSAKIAQESFAoHdmlhX2h1YhgKIAEoCUgDiAEBEg4KBnN0YXR1cxgLIAEoCRIQCghkZWxpdmVyeRgMIAEoCRIfChJhY3Rpdml0eV9hdXRob3JpdHkYDSABKAlIBIgBARIxCgtzb3VyY2VfZ2FwcxgOIAMoCzIcLnhtc2cuZGlyZWN0b3J5LnYxLlNvdXJjZUdhcCJnCghDb3ZlcmFnZRIUChBDT1ZFUkFHRV9VTktOT1dOEAASFQoRQ09WRVJBR0VfQ09NUExFVEUQARIUChBDT1ZFUkFHRV9QQVJUSUFMEAISGAoUQ09WRVJBR0VfVU5BVkFJTEFCTEUQA0IUChJfbGFzdF9zb3VyY2VfYXRfbXNCFQoTX2xhc3Rfc3VjY2Vzc19hdF9tc0IWChRfbGFzdF9hY3Rpdml0eV9hdF9tc0IKCghfdmlhX2h1YkIVChNfYWN0aXZpdHlfYXV0aG9yaXR5IuEBCgZVcGRhdGUSMwoLcmVwbGFjZW1lbnQYASABKAsyHC54bXNnLmRpcmVjdG9yeS52MS5JbnZlbnRvcnlIABIsCgNnYXAYAiABKA4yHS54bXNnLmRpcmVjdG9yeS52MS5VcGRhdGUuR2FwSAASDwoFcmVhZHkYAyABKAxIACJZCgNHYXASEwoPR0FQX1VOU1BFQ0lGSUVEEAASFgoSR0FQX1JFU0VUX1JFUVVJUkVEEAESFQoRR0FQX0VQT0NIX0NIQU5HRUQQAhIOCgpHQVBfTEFHR0VEEANCCAoGcmVzdWx0KmoKDlRyYW5zY3JpcHRQYWdlEh8KG1RSQU5TQ1JJUFRfUEFHRV9VTlNQRUNJRklFRBAAEh8KG1RSQU5TQ1JJUFRfUEFHRV9VTkFWQUlMQUJMRRABEhYKElRSQU5TQ1JJUFRfUEFHRV9WMRACKlAKBEtpbmQSEAoMS0lORF9VTktOT1dOEAASEQoNS0lORF9JTlNUQU5DRRABEhEKDUtJTkRfU1VCQUdFTlQQAhIQCgxLSU5EX1NFUlZJQ0UQAyp3CgxSZWdpc3RyYXRpb24SGAoUUkVHSVNUUkFUSU9OX1VOS05PV04QABIbChdSRUdJU1RSQVRJT05fUkVHSVNURVJFRBABEhkKFVJFR0lTVFJBVElPTl9SRUxFQVNFRBACEhUKEVJFR0lTVFJBVElPTl9TRUVOEAMylAEKCURpcmVjdG9yeRJGCghTbmFwc2hvdBIcLnhtc2cuZGlyZWN0b3J5LnYxLlNlbGVjdGlvbhocLnhtc2cuZGlyZWN0b3J5LnYxLkludmVudG9yeRI/CgVXYXRjaBIZLnhtc2cuZGlyZWN0b3J5LnYxLlJlc3VtZRoZLnhtc2cuZGlyZWN0b3J5LnYxLlVwZGF0ZTABYgZwcm90bzM");
 
 /**
  * @generated from message xmsg.directory.v1.Selection
@@ -189,6 +189,11 @@ export type Endpoint = Message<"xmsg.directory.v1.Endpoint"> & {
    * @generated from field: optional string label = 9;
    */
   label?: string | undefined;
+
+  /**
+   * @generated from field: optional bool activity_stale = 10;
+   */
+  activityStale?: boolean | undefined;
 };
 
 /**
@@ -197,6 +202,28 @@ export type Endpoint = Message<"xmsg.directory.v1.Endpoint"> & {
  */
 export const EndpointSchema: GenMessage<Endpoint> = /*@__PURE__*/
   messageDesc(file_xmsg_directory_v1_directory, 3);
+
+/**
+ * @generated from message xmsg.directory.v1.SourceGap
+ */
+export type SourceGap = Message<"xmsg.directory.v1.SourceGap"> & {
+  /**
+   * @generated from field: string reason = 1;
+   */
+  reason: string;
+
+  /**
+   * @generated from field: bool unknown_loss = 2;
+   */
+  unknownLoss: boolean;
+};
+
+/**
+ * Describes the message xmsg.directory.v1.SourceGap.
+ * Use `create(SourceGapSchema)` to create a new message.
+ */
+export const SourceGapSchema: GenMessage<SourceGap> = /*@__PURE__*/
+  messageDesc(file_xmsg_directory_v1_directory, 4);
 
 /**
  * @generated from message xmsg.directory.v1.Inventory
@@ -231,6 +258,46 @@ export type Inventory = Message<"xmsg.directory.v1.Inventory"> & {
    * @generated from field: bool truncated = 6;
    */
   truncated: boolean;
+
+  /**
+   * @generated from field: optional int64 last_source_at_ms = 7;
+   */
+  lastSourceAtMs?: bigint | undefined;
+
+  /**
+   * @generated from field: optional int64 last_success_at_ms = 8;
+   */
+  lastSuccessAtMs?: bigint | undefined;
+
+  /**
+   * @generated from field: optional int64 last_activity_at_ms = 9;
+   */
+  lastActivityAtMs?: bigint | undefined;
+
+  /**
+   * @generated from field: optional string via_hub = 10;
+   */
+  viaHub?: string | undefined;
+
+  /**
+   * @generated from field: string status = 11;
+   */
+  status: string;
+
+  /**
+   * @generated from field: string delivery = 12;
+   */
+  delivery: string;
+
+  /**
+   * @generated from field: optional string activity_authority = 13;
+   */
+  activityAuthority?: string | undefined;
+
+  /**
+   * @generated from field: repeated xmsg.directory.v1.SourceGap source_gaps = 14;
+   */
+  sourceGaps: SourceGap[];
 };
 
 /**
@@ -238,7 +305,7 @@ export type Inventory = Message<"xmsg.directory.v1.Inventory"> & {
  * Use `create(InventorySchema)` to create a new message.
  */
 export const InventorySchema: GenMessage<Inventory> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 4);
+  messageDesc(file_xmsg_directory_v1_directory, 5);
 
 /**
  * @generated from enum xmsg.directory.v1.Inventory.Coverage
@@ -269,7 +336,7 @@ export enum Inventory_Coverage {
  * Describes the enum xmsg.directory.v1.Inventory.Coverage.
  */
 export const Inventory_CoverageSchema: GenEnum<Inventory_Coverage> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 4, 0);
+  enumDesc(file_xmsg_directory_v1_directory, 5, 0);
 
 /**
  * @generated from message xmsg.directory.v1.Update
@@ -304,7 +371,7 @@ export type Update = Message<"xmsg.directory.v1.Update"> & {
  * Use `create(UpdateSchema)` to create a new message.
  */
 export const UpdateSchema: GenMessage<Update> = /*@__PURE__*/
-  messageDesc(file_xmsg_directory_v1_directory, 5);
+  messageDesc(file_xmsg_directory_v1_directory, 6);
 
 /**
  * @generated from enum xmsg.directory.v1.Update.Gap
@@ -335,7 +402,7 @@ export enum Update_Gap {
  * Describes the enum xmsg.directory.v1.Update.Gap.
  */
 export const Update_GapSchema: GenEnum<Update_Gap> = /*@__PURE__*/
-  enumDesc(file_xmsg_directory_v1_directory, 5, 0);
+  enumDesc(file_xmsg_directory_v1_directory, 6, 0);
 
 /**
  * @generated from enum xmsg.directory.v1.TranscriptPage

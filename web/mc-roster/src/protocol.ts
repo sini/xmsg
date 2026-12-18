@@ -683,7 +683,7 @@ export type CommandReceipt = {
   lookup?: boolean;
   executor?: unknown;
   /** An admitted send's message, as the daemon recorded it. */
-  message?: { id: string; address: string };
+  message?: { id: string; address: string; commit_id?: string };
 };
 
 export interface LiveRow {
@@ -1776,7 +1776,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
       if (!commands) throw new DecodeError("unsolicited command receipt");
       asObject(o, "receipt", new Set(["v", "type", "re", "request_id", "receipt_id", "outcome", "transport_phase", "code", "at", "lookup", "executor", "message"]));
       const message = o.message === undefined ? undefined
-        : asObject(o.message, "receipt.message", new Set(["id", "address"]));
+        : asObject(o.message, "receipt.message", new Set(["id", "address","commit_id"]));
       return {
         v: 1,
         type: "receipt",
@@ -1791,7 +1791,7 @@ export function decodeServerMessage(raw: string, maxBytes = DEFAULT_MAX_SERVER_M
         lookup: o.lookup === undefined ? undefined : asBool(o.lookup, "receipt.lookup"),
         executor: o.executor,
         ...(message === undefined ? {} : {
-          message: { id: asString(message.id, "receipt.message.id"), address: asString(message.address, "receipt.message.address") },
+          message: { id: asString(message.id, "receipt.message.id"), address: asString(message.address, "receipt.message.address"), commit_id: message.commit_id===undefined ? undefined : asString(message.commit_id,"destination commit") },
         }),
       };
     }

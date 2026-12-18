@@ -95,6 +95,7 @@ export interface SendState {
   alias?: string;
   code?: string;
   messageId?: string;
+  destinationCommit?: string;
   /** Set once the composer has handled a confirmed send's draft. */
   cleared?: boolean;
 }
@@ -1385,7 +1386,7 @@ export class Client {
           !(state.stage === "preparing" && msg.outcome === "refused")) return true;
       const [, endpoint] = JSON.parse(state.conversation) as [string, string, number];
       if (msg.outcome === "admitted" && msg.message?.id && msg.message.address === endpoint) {
-        this.setSend({ ...state, stage: "sent", messageId: msg.message.id });
+        this.setSend({ ...state, stage: "sent", messageId: msg.message.id, destinationCommit: msg.message.commit_id });
       } else if (msg.outcome === "refused") {
         this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });
       } else if (msg.code === "outcome_unknown") {

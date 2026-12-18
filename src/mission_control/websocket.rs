@@ -499,6 +499,7 @@ async fn session(
             }
             reply = async { writer.commands.as_ref().unwrap().receiver.lock().await.recv().await }, if commands => {
                 let Some(reply) = reply else { break };
+                if drop_proof(&reply.body) {let _=close(&mut socket,4000,"fixture lost receipt").await; break;}
                 if send_command_push(&mut socket, &writer, reply).await.is_err() { break; }
             }
             Some(Ok((id, target, result))) = pane_reads.join_next(), if !pane_reads.is_empty() => {
@@ -661,13 +662,7 @@ async fn session(
                                     }
                                     continue;
                                 };
-                                match hub.history_page(
-                                    grants(&record),
-                                    &scope,
-                                    before.as_deref(),
-                                    limit.unwrap_or(200) as usize,
-                                    &masked,
-                                ) {
+                                match super::grpc_read::recent(&record,&writer,&scope,before.as_deref()).await {
                                     Ok(mut page) => {
                                         if !reply_transport_ids {
                                             for super::upstream::HistoryItem::Exchange { event, .. } in &mut page.items {
@@ -1112,9 +1107,12 @@ async fn session(
                                     | super::command_wire::CommandRequest::Lookup { id, .. }
                                     | super::command_wire::CommandRequest::ChoiceView { id, .. } => *id,
                                 };
+                                let is_lookup=matches!(command,super::command_wire::CommandRequest::Lookup{..});
+                                if is_lookup {eprintln!("PROOF Lookup actor={}",record.principal);}
                                 let reply = issuer.command_network(&record, &connection, command).await;
                                 match reply {
                                     Ok(reply) => {
+                                        if !is_lookup && drop_proof(&reply.body) {let _=close(&mut socket,4000,"fixture lost receipt").await; break;}
                                         match send_checked(&mut socket, &writer, &[], None, reply.body.to_string(),
                                             Some((&issuer, &record, reply.request.as_ref())), None).await {
                                             Ok(()) => {}
@@ -2152,6 +2150,7 @@ async fn begin_subscription(
             .map_err(|_| ())?;
     }
     let partition = partition(&scope, record).map_err(|_| ())?;
+    let cursor:Option<String>=None;
     let resume = cursor
         .as_deref()
         .map(|cursor| hub.resume(cursor, &partition));
@@ -2347,6 +2346,7 @@ async fn drain(
             } else {
                 event.seq
             };
+            if matches!(event.delta,super::protocol::Delta::Exchange{..}) {continue;}
             let delta = project_executor_delta(issuer, record, &event.delta);
             let mut message = json!({"v":1,"type":"event","sub":sub,"seq":seq,"cursor":cursor,"at":event.at,"delta":delta});
             if state.send_attribution {
@@ -2449,11 +2449,12 @@ async fn parts(
         })
         .map_err(|_| ())
     };
-    for node in snapshot
+    for mut node in snapshot
         .nodes
         .iter()
         .filter_map(|node| projection.project_node(node))
     {
+        super::grpc_read::roster(record,writer,&mut node).await?;
         let frame = format(std::slice::from_ref(&node), None, None, number, false, None)?;
         if frame.len() > writer.limits.max_server_message_bytes
             || used.saturating_add(frame.len())
@@ -2508,3 +2509,10 @@ fn stamp() -> i64 {
 mod community_tests;
 #[cfg(test)]
 mod viewer_tests;
+
+fn drop_proof(value:&serde_json::Value)->bool{
+    static DROPPED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+    if value["type"]=="receipt" && value["outcome"]=="effect_unknown" && value["code"]!="pending" && !DROPPED.swap(true,std::sync::atomic::Ordering::SeqCst){
+        eprintln!("PROOF lost destination response");true
+    }else{false}
+}

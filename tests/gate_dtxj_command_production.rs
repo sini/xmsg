@@ -209,6 +209,14 @@ async fn collector_ready(client: &reqwest::Client, address: SocketAddr) -> bool 
 }
 
 async fn start_collector(directory: &Path, config: &Path, state: &Path) -> (Collector, SocketAddr) {
+    start_on(directory, config, state, None).await
+}
+async fn start_on(
+    directory: &Path,
+    config: &Path,
+    state: &Path,
+    read_port: Option<u16>,
+) -> (Collector, SocketAddr) {
     let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
     drop(reservation);
@@ -217,6 +225,12 @@ async fn start_collector(directory: &Path, config: &Path, state: &Path) -> (Coll
     let runtime = directory.join("xdg-runtime");
     fs::create_dir_all(&runtime).unwrap();
     let mut command = spawn::command(BIN);
+    command.arg("observe-collector");
+    if let Some(port) = read_port {
+        command
+            .arg("--read-grpc-listen")
+            .arg(format!("127.0.0.1:{port}"));
+    }
     #[cfg(all(target_os = "linux", feature = "test-hooks", feature = "mdns"))]
     if directory.join("collector-hooks").is_dir() {
         command
@@ -226,7 +240,7 @@ async fn start_collector(directory: &Path, config: &Path, state: &Path) -> (Coll
     let mut collector = Collector(
         command
             .env("XDG_RUNTIME_DIR", &runtime)
-            .args(["observe-collector", "--config"])
+            .arg("--config")
             .arg(config)
             .arg("--state-dir")
             .arg(state)
@@ -681,6 +695,9 @@ impl Export {
     /// As `start`; with `client`, the export admits that existing collector identity
     /// (`client.pem`) instead of minting one, so one collector can observe several exports.
     async fn start_for(directory: &Path, client: Option<&Path>) -> Self {
+        Self::named(directory, client, None).await
+    }
+    async fn named(directory: &Path, client: Option<&Path>, alias: Option<&str>) -> Self {
         let server = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         fs::write(directory.join("node.pem"), server.cert.pem()).unwrap();
         fs::write(
@@ -708,7 +725,7 @@ impl Export {
         };
         let pin = xmsg::fed::spki_sha256_from_der(server.cert.der()).unwrap();
         let node = xmsg::node::node_name_from_pin(&pin).unwrap();
-        let node = node.as_str();
+        let node = alias.unwrap_or(node.as_str());
         let client_pin = xmsg::fed::spki_sha256_from_der(&client_der).unwrap();
         let client_node = xmsg::node::node_name_from_pin(&client_pin).unwrap();
         let peers = Arc::new(
@@ -1895,6 +1912,8 @@ async fn start_collector_in_process(
     std::env::set_var("SSL_CERT_FILE", directory.join("fixture.pem"));
     let address = SocketAddr::from(([127, 0, 0, 1], free_port()));
     let args = xmsg::observe_collector::Args {
+        #[cfg(feature = "read-grpc")]
+        read_grpc_listen: None,
         config: Some(config.to_owned()),
         state_dir: Some(state.to_owned()),
         action: None,
@@ -3141,3 +3160,7 @@ async fn l12_hub_list_does_not_wait_on_absent_leaves() {
         assert_eq!(absent["detail"], "not connected", "L12: {absent}");
     }
 }
+
+#[cfg(feature = "read-grpc")]
+#[path = "collector_read.rs"]
+mod collector_read;

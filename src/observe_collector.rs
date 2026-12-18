@@ -28,6 +28,10 @@ pub struct Args {
     /// Web listener; non-loopback addresses require configured server TLS
     #[arg(long, default_value = "127.0.0.1:9428")]
     pub listen: SocketAddr,
+    /// Optional loopback-only Mission Control gRPC reads.
+    #[cfg(feature = "read-grpc")]
+    #[arg(long)]
+    pub read_grpc_listen: Option<SocketAddr>,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1702,6 +1706,27 @@ pub async fn run_with(args: Args, leaf: Option<LeafStarter>) -> Result<(), Error
         .and_then(|issuer| issuer.send_leaf())
         .zip(leaf)
         .map(|((config, slot), starter)| start_leaf(config, slot, starter));
+    #[cfg(feature = "read-grpc")]
+    if let Some(address) = args.read_grpc_listen {
+        if !address.ip().is_loopback() {
+            return Err(Error::Configuration("gRPC reads require loopback".into()));
+        }
+        let listener = tokio::net::TcpListener::bind(address)
+            .await
+            .map_err(|_| Error::Listener)?;
+        let issuer = state
+            .issuer
+            .clone()
+            .ok_or_else(|| Error::Configuration("gRPC reads require Mission Control".into()))?;
+        let hub = state.read_hub.clone().ok_or(Error::Listener)?;
+        let store = state.store.clone();
+        store.enable_read_checkpoints()?;
+        issuer_tasks.spawn(async move {
+            crate::mission_control::grpc_read::serve(listener, issuer, hub, store)
+                .await
+                .map_err(|_| Error::Listener)
+        });
+    }
     let _tasks = background_tasks(client, state.clone());
     let result = tokio::select! {
         result = serve(listener, state, tls) => result,

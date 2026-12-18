@@ -1,7 +1,7 @@
 # History page and continuity
 
 [xmsg.history.v1](xmsg/history/v1/history.proto) is an experimental public gRPC contract.
-Only the fixture serves it. Existing Mission Control WebSocket clients and stored v1 bytes stay unchanged.
+The staged native collector and the standalone fixture serve this family. Existing Mission Control WebSocket clients and stored v1 bytes stay unchanged.
 
 ## Contract
 
@@ -125,6 +125,31 @@ The loopback control fixture uses synthetic time, identity and provider evidence
 It tests the wire boundary and state transitions only. No production command,
 admission, storage or WebSocket behavior changes.
 
+## Collector process integration
+
+Build with `read-grpc` and opt in with `observe-collector --read-grpc-listen`
+on loopback. Use an existing Mission Control bearer. Select the configured
+source by node name and use scope ID `node`, its original `public` alias or a
+narrower `session/<endpoint@node>`. These identifiers select data within the
+verified grant. The matching projection and current masks govern release.
+
+The collector seeks by storage key, epoch and exclusive sequence, inspecting up
+to 64 records and one lookahead per window. It can return a smaller page than
+requested, including a filtered empty page with a fresh continuation. History
+bodies contain projected event metadata without the source sequence. Directory
+uses the hub's node index and projects a full replacement. A transaction wakeup
+covers ingest and retention. Publication wakeups cover the in-memory projection.
+Readers also wake on revocation. Each stream queues four frames and can return
+LAGGED after a burst. Tokens are random 32-byte references with a 900-second
+lifetime and a collector-wide cap of 8,192. Record and source invalidation
+fence previously issued tokens.
+
+Run `proto/collector-test/check.sh` with Nix, Cargo and the locked dependencies.
+It launches the actual collector with synthetic local providers. A test-only
+interceptor attaches an admin-issued bearer from stdin to the original readers.
+The test kills the process, reopens persisted state, verifies grant parity
+against WebSocket and checks live withdrawal. No production identity is needed.
+
 ## Rust interoperability fixture
 
 Run `proto/rust-node/check.sh` from the repository root with Nix, Cargo and
@@ -153,8 +178,7 @@ the actual collector Store view and uses a separate SQLite token map. Its gap
 check assumes the fixture's contiguous unfiltered sequence. It does not model
 filtered production views, admission or token reclamation. Fixture ingestion
 uses controlled stdin commands. Its notifications run after each store update.
-History uses the collector's bounded retained view for catch-up. A production
-integration still needs notifications for every writer and indexed reads.
+History uses the collector's bounded retained view for catch-up. For the production collector path see the separate integration above.
 The Rust service is a test binary and adds no listener to the daemon.
 
 ## Direct Messaging.Submit
@@ -293,3 +317,62 @@ The node's URI (or pinned canonical name), certificate chain, lifetime, separate
 X25519 and Ed25519 public keys, key IDs and generation are inside the signed
 record. No delegation entries are accepted. Endpoints reject a missing or stale
 record rather than deriving mail keys from a hop credential.
+
+## Messaging actor and destination lookup
+
+The staged Messaging service authenticates a node through federation. A workload occupies the
+principal field. An OIDC user is the issuer and subject inside the workload's
+attestation, never an instance principal. For an owner send the approved
+Mission Control workload binds the message ID, SHA-256 body digest, validity
+interval and exact target. The target is the canonical node, qualified endpoint,
+state epoch and incarnation. A stale binding must never follow a successor.
+
+Lookup is read-only and must recheck the caller's current authority for the
+original origin, principal, user and target. Only COMMITTED carries a destination
+commit ID. An accepted job may be pending, queued, delivered, failed, unresolved
+or missing delivery evidence. REFUSED is an explicit rejection. UNKNOWN and
+GAP do not establish failure or authorize a new delivery. Display names are
+presentation fields. Only the configured Mission Control leaf may assert
+an approved issuer/subject pair on its mission-control service principal.
+This uses the same trust relationship as the owner-attested v1 route.
+No free-form label or instance ID proves a human identity. Both typed fields
+must be present together. The target uses the source's exact activity binding.
+The final check runs after connecting and before writing the provider line.
+
+Lookup needs the original origin, principal, intent ID and, for an owner send,
+the original issuer/subject pair and target. No message body or new Submit is
+needed. The destination binds a digest of the receipt holder in the acceptance
+transaction. It rechecks the current peer and Send policy before returning the
+commit ID. Reads after target replacement describe the old intent only. A
+missing historical binding yields GAP. A verified holder may still see the
+commit ID with DELIVERY_GAP after message expiry. A refused read never returns
+a commit ID. No second acceptance or provider invocation occurs on Lookup.
+
+## Latest history and backward windows
+
+Call History.Latest with one to eight distinct authorized sources, a limit of
+1–64 and an empty before token. The collector captures all source heads while
+holding the store lock. Results are newest first by collector receipt second,
+canonical source ID and source sequence, all descending. This is a stable
+collector order. It makes no causal ordering claim across nodes.
+
+Pass the returned opaque before token with the same selection for earlier rows.
+The token fixes the original high-water marks and the exclusive ordering boundary.
+No later append enters that window, even in the same receipt second. A filtered
+window may be empty and still offer a continuation. An empty before in the reply
+means no more retained rows. Newest-first rows carry the projected exchange
+metadata and the same stable event ID as Page and Watch.
+
+Use each returned watch_from checkpoint to subscribe after that source's captured
+head. Resume with the last committed event token on reconnect. The optional
+source_sequence is original event metadata for a full owner view, never a cursor.
+A changed source epoch, intervening retention loss, unavailable source, expired
+window or changed access must never look like an empty successful window.
+The collector returns a typed gap or a non-OK status. The retained_from value
+is in Unix seconds. Older windows expire with the original cut, at most 900
+seconds, and the collector retains at most 2,048 continuation records.
+
+Directory inventories also expose the projected roster's status, delivery,
+last source, success and activity times in milliseconds, activity authority,
+route via a hub, source gaps and endpoint activity staleness. Preserve missing
+values. In particular, a stale activity observation cannot imply current work.

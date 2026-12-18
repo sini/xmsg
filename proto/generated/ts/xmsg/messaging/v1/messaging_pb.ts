@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/messaging/v1/messaging.proto.
  */
 export const file_xmsg_messaging_v1_messaging: GenFile = /*@__PURE__*/
-  fileDesc("CiF4bXNnL21lc3NhZ2luZy92MS9tZXNzYWdpbmcucHJvdG8SEXhtc2cubWVzc2FnaW5nLnYxIqgCCg1TdWJtaXRSZXF1ZXN0EhcKD2Fzc2VydGVkX29yaWdpbhgBIAEoCRIRCglpbnRlbnRfaWQYAiABKAkSDAoEYm9keRgDIAEoDBIOCgZ0YXJnZXQYBCABKAkSEQoJdGhyZWFkX2lkGAUgASgJEhUKC2luc3RhbmNlX2lkGAYgASgJSAASEQoHc2VydmljZRgHIAEoCUgAEhMKCWFub255bW91cxgIIAEoCUgAEhIKBWxhYmVsGAkgASgJSAGIAQESEgoKY3JlYXRlZF9hdBgKIAEoAxIUCgxzZXJ2aWNlX29ubHkYCyABKAgSFwoKZXhwaXJlc19hdBgMIAEoA0gCiAEBQgsKCXByaW5jaXBhbEIICgZfbGFiZWxCDQoLX2V4cGlyZXNfYXQipwEKDUNvbW1pdFJlY2VpcHQSDgoGb3JpZ2luGAEgASgJEhEKCWludGVudF9pZBgCIAEoCRIRCgljb21taXRfaWQYAyABKAkSMQoKYWNjZXB0YW5jZRgEIAEoDjIdLnhtc2cubWVzc2FnaW5nLnYxLkFjY2VwdGFuY2USLQoIZGVsaXZlcnkYBSABKA4yGy54bXNnLm1lc3NhZ2luZy52MS5EZWxpdmVyeSpuCgpBY2NlcHRhbmNlEhoKFkFDQ0VQVEFOQ0VfVU5TUEVDSUZJRUQQABIYChRBQ0NFUFRBTkNFX0NPTU1JVFRFRBABEhIKDkFDQ0VQVEFOQ0VfR0FQEAISFgoSQUNDRVBUQU5DRV9VTktOT1dOEAMqpAEKCERlbGl2ZXJ5EhgKFERFTElWRVJZX1VOU1BFQ0lGSUVEEAASFAoQREVMSVZFUllfVU5LTk9XThABEhMKD0RFTElWRVJZX1FVRVVFRBACEhYKEkRFTElWRVJZX0RFTElWRVJFRBADEhMKD0RFTElWRVJZX0ZBSUxFRBAEEhAKDERFTElWRVJZX0dBUBAFEhQKEERFTElWRVJZX1BFTkRJTkcQBjJZCglNZXNzYWdpbmcSTAoGU3VibWl0EiAueG1zZy5tZXNzYWdpbmcudjEuU3VibWl0UmVxdWVzdBogLnhtc2cubWVzc2FnaW5nLnYxLkNvbW1pdFJlY2VpcHRiBnByb3RvMw");
+  fileDesc("CiF4bXNnL21lc3NhZ2luZy92MS9tZXNzYWdpbmcucHJvdG8SEXhtc2cubWVzc2FnaW5nLnYxIpIDCg1TdWJtaXRSZXF1ZXN0EhcKD2Fzc2VydGVkX29yaWdpbhgBIAEoCRIRCglpbnRlbnRfaWQYAiABKAkSDAoEYm9keRgDIAEoDBIOCgZ0YXJnZXQYBCABKAkSEQoJdGhyZWFkX2lkGAUgASgJEhUKC2luc3RhbmNlX2lkGAYgASgJSAASEQoHc2VydmljZRgHIAEoCUgAEhMKCWFub255bW91cxgIIAEoCUgAEhIKBWxhYmVsGAkgASgJSAGIAQESEgoKY3JlYXRlZF9hdBgKIAEoAxIUCgxzZXJ2aWNlX29ubHkYCyABKAgSFwoKZXhwaXJlc19hdBgMIAEoA0gCiAEBEjIKBW93bmVyGA0gASgLMiMueG1zZy5tZXNzYWdpbmcudjEuT3duZXJBdHRlc3RhdGlvbhI0CgxleGFjdF90YXJnZXQYDiABKAsyHi54bXNnLm1lc3NhZ2luZy52MS5FeGFjdFRhcmdldEILCglwcmluY2lwYWxCCAoGX2xhYmVsQg0KC19leHBpcmVzX2F0IlgKCU9pZGNBY3RvchIOCgZpc3N1ZXIYASABKAkSDwoHc3ViamVjdBgCIAEoCRIZCgxkaXNwbGF5X25hbWUYAyABKAlIAIgBAUIPCg1fZGlzcGxheV9uYW1lIlcKC0V4YWN0VGFyZ2V0EgwKBG5vZGUYASABKAkSEAoIZW5kcG9pbnQYAiABKAkSEwoLc3RhdGVfZXBvY2gYAyABKAkSEwoLaW5jYXJuYXRpb24YBCABKAQijwEKEE93bmVyQXR0ZXN0YXRpb24SKwoFYWN0b3IYASABKAsyHC54bXNnLm1lc3NhZ2luZy52MS5PaWRjQWN0b3ISEgoKbWVzc2FnZV9pZBgCIAEoCRITCgtib2R5X3NoYTI1NhgDIAEoDBIRCglpc3N1ZWRfYXQYBCABKAMSEgoKZXhwaXJlc19hdBgFIAEoAyLqAQoNTG9va3VwUmVxdWVzdBIXCg9hc3NlcnRlZF9vcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhUKC2luc3RhbmNlX2lkGAMgASgJSAASEQoHc2VydmljZRgEIAEoCUgAEhMKCWFub255bW91cxgFIAEoCUgAEisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0QgsKCXByaW5jaXBhbCKuAgoNQ29tbWl0UmVjZWlwdBIOCgZvcmlnaW4YASABKAkSEQoJaW50ZW50X2lkGAIgASgJEhEKCWNvbW1pdF9pZBgDIAEoCRIxCgphY2NlcHRhbmNlGAQgASgOMh0ueG1zZy5tZXNzYWdpbmcudjEuQWNjZXB0YW5jZRItCghkZWxpdmVyeRgFIAEoDjIbLnhtc2cubWVzc2FnaW5nLnYxLkRlbGl2ZXJ5EisKBWFjdG9yGAYgASgLMhwueG1zZy5tZXNzYWdpbmcudjEuT2lkY0FjdG9yEjQKDGV4YWN0X3RhcmdldBgHIAEoCzIeLnhtc2cubWVzc2FnaW5nLnYxLkV4YWN0VGFyZ2V0EhUKCHdvcmtsb2FkGAggASgJSACIAQFCCwoJX3dvcmtsb2FkKoYBCgpBY2NlcHRhbmNlEhoKFkFDQ0VQVEFOQ0VfVU5TUEVDSUZJRUQQABIYChRBQ0NFUFRBTkNFX0NPTU1JVFRFRBABEhIKDkFDQ0VQVEFOQ0VfR0FQEAISFgoSQUNDRVBUQU5DRV9VTktOT1dOEAMSFgoSQUNDRVBUQU5DRV9SRUZVU0VEEAQqpAEKCERlbGl2ZXJ5EhgKFERFTElWRVJZX1VOU1BFQ0lGSUVEEAASFAoQREVMSVZFUllfVU5LTk9XThABEhMKD0RFTElWRVJZX1FVRVVFRBACEhYKEkRFTElWRVJZX0RFTElWRVJFRBADEhMKD0RFTElWRVJZX0ZBSUxFRBAEEhAKDERFTElWRVJZX0dBUBAFEhQKEERFTElWRVJZX1BFTkRJTkcQBjKnAQoJTWVzc2FnaW5nEkwKBlN1Ym1pdBIgLnhtc2cubWVzc2FnaW5nLnYxLlN1Ym1pdFJlcXVlc3QaIC54bXNnLm1lc3NhZ2luZy52MS5Db21taXRSZWNlaXB0EkwKBkxvb2t1cBIgLnhtc2cubWVzc2FnaW5nLnYxLkxvb2t1cFJlcXVlc3QaIC54bXNnLm1lc3NhZ2luZy52MS5Db21taXRSZWNlaXB0YgZwcm90bzM");
 
 /**
  * The destination derives the origin node from the peer, never from the assertion.
@@ -85,6 +85,16 @@ export type SubmitRequest = Message<"xmsg.messaging.v1.SubmitRequest"> & {
    * @generated from field: optional int64 expires_at = 12;
    */
   expiresAt?: bigint | undefined;
+
+  /**
+   * @generated from field: xmsg.messaging.v1.OwnerAttestation owner = 13;
+   */
+  owner?: OwnerAttestation | undefined;
+
+  /**
+   * @generated from field: xmsg.messaging.v1.ExactTarget exact_target = 14;
+   */
+  exactTarget?: ExactTarget | undefined;
 };
 
 /**
@@ -93,6 +103,161 @@ export type SubmitRequest = Message<"xmsg.messaging.v1.SubmitRequest"> & {
  */
 export const SubmitRequestSchema: GenMessage<SubmitRequest> = /*@__PURE__*/
   messageDesc(file_xmsg_messaging_v1_messaging, 0);
+
+/**
+ * The authenticated MC workload attests this pair. Display names never grant access.
+ *
+ * @generated from message xmsg.messaging.v1.OidcActor
+ */
+export type OidcActor = Message<"xmsg.messaging.v1.OidcActor"> & {
+  /**
+   * @generated from field: string issuer = 1;
+   */
+  issuer: string;
+
+  /**
+   * @generated from field: string subject = 2;
+   */
+  subject: string;
+
+  /**
+   * @generated from field: optional string display_name = 3;
+   */
+  displayName?: string | undefined;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.OidcActor.
+ * Use `create(OidcActorSchema)` to create a new message.
+ */
+export const OidcActorSchema: GenMessage<OidcActor> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 1);
+
+/**
+ * @generated from message xmsg.messaging.v1.ExactTarget
+ */
+export type ExactTarget = Message<"xmsg.messaging.v1.ExactTarget"> & {
+  /**
+   * @generated from field: string node = 1;
+   */
+  node: string;
+
+  /**
+   * @generated from field: string endpoint = 2;
+   */
+  endpoint: string;
+
+  /**
+   * @generated from field: string state_epoch = 3;
+   */
+  stateEpoch: string;
+
+  /**
+   * @generated from field: uint64 incarnation = 4;
+   */
+  incarnation: bigint;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.ExactTarget.
+ * Use `create(ExactTargetSchema)` to create a new message.
+ */
+export const ExactTargetSchema: GenMessage<ExactTarget> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 2);
+
+/**
+ * @generated from message xmsg.messaging.v1.OwnerAttestation
+ */
+export type OwnerAttestation = Message<"xmsg.messaging.v1.OwnerAttestation"> & {
+  /**
+   * @generated from field: xmsg.messaging.v1.OidcActor actor = 1;
+   */
+  actor?: OidcActor | undefined;
+
+  /**
+   * @generated from field: string message_id = 2;
+   */
+  messageId: string;
+
+  /**
+   * @generated from field: bytes body_sha256 = 3;
+   */
+  bodySha256: Uint8Array;
+
+  /**
+   * @generated from field: int64 issued_at = 4;
+   */
+  issuedAt: bigint;
+
+  /**
+   * @generated from field: int64 expires_at = 5;
+   */
+  expiresAt: bigint;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.OwnerAttestation.
+ * Use `create(OwnerAttestationSchema)` to create a new message.
+ */
+export const OwnerAttestationSchema: GenMessage<OwnerAttestation> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 3);
+
+/**
+ * Read-only. The caller must still have authority for this identity and target.
+ *
+ * @generated from message xmsg.messaging.v1.LookupRequest
+ */
+export type LookupRequest = Message<"xmsg.messaging.v1.LookupRequest"> & {
+  /**
+   * @generated from field: string asserted_origin = 1;
+   */
+  assertedOrigin: string;
+
+  /**
+   * @generated from field: string intent_id = 2;
+   */
+  intentId: string;
+
+  /**
+   * @generated from oneof xmsg.messaging.v1.LookupRequest.principal
+   */
+  principal: {
+    /**
+     * @generated from field: string instance_id = 3;
+     */
+    value: string;
+    case: "instanceId";
+  } | {
+    /**
+     * @generated from field: string service = 4;
+     */
+    value: string;
+    case: "service";
+  } | {
+    /**
+     * @generated from field: string anonymous = 5;
+     */
+    value: string;
+    case: "anonymous";
+  } | { case: undefined; value?: undefined };
+
+  /**
+   * @generated from field: xmsg.messaging.v1.OidcActor actor = 6;
+   */
+  actor?: OidcActor | undefined;
+
+  /**
+   * @generated from field: xmsg.messaging.v1.ExactTarget exact_target = 7;
+   */
+  exactTarget?: ExactTarget | undefined;
+};
+
+/**
+ * Describes the message xmsg.messaging.v1.LookupRequest.
+ * Use `create(LookupRequestSchema)` to create a new message.
+ */
+export const LookupRequestSchema: GenMessage<LookupRequest> = /*@__PURE__*/
+  messageDesc(file_xmsg_messaging_v1_messaging, 4);
 
 /**
  * Only a committed acceptance has a commit_id. Delivery is a separate observation.
@@ -124,6 +289,21 @@ export type CommitReceipt = Message<"xmsg.messaging.v1.CommitReceipt"> & {
    * @generated from field: xmsg.messaging.v1.Delivery delivery = 5;
    */
   delivery: Delivery;
+
+  /**
+   * @generated from field: xmsg.messaging.v1.OidcActor actor = 6;
+   */
+  actor?: OidcActor | undefined;
+
+  /**
+   * @generated from field: xmsg.messaging.v1.ExactTarget exact_target = 7;
+   */
+  exactTarget?: ExactTarget | undefined;
+
+  /**
+   * @generated from field: optional string workload = 8;
+   */
+  workload?: string | undefined;
 };
 
 /**
@@ -131,7 +311,7 @@ export type CommitReceipt = Message<"xmsg.messaging.v1.CommitReceipt"> & {
  * Use `create(CommitReceiptSchema)` to create a new message.
  */
 export const CommitReceiptSchema: GenMessage<CommitReceipt> = /*@__PURE__*/
-  messageDesc(file_xmsg_messaging_v1_messaging, 1);
+  messageDesc(file_xmsg_messaging_v1_messaging, 5);
 
 /**
  * @generated from enum xmsg.messaging.v1.Acceptance
@@ -156,6 +336,11 @@ export enum Acceptance {
    * @generated from enum value: ACCEPTANCE_UNKNOWN = 3;
    */
   UNKNOWN = 3,
+
+  /**
+   * @generated from enum value: ACCEPTANCE_REFUSED = 4;
+   */
+  REFUSED = 4,
 }
 
 /**
@@ -220,6 +405,14 @@ export const Messaging: GenService<{
   submit: {
     methodKind: "unary";
     input: typeof SubmitRequestSchema;
+    output: typeof CommitReceiptSchema;
+  },
+  /**
+   * @generated from rpc xmsg.messaging.v1.Messaging.Lookup
+   */
+  lookup: {
+    methodKind: "unary";
+    input: typeof LookupRequestSchema;
     output: typeof CommitReceiptSchema;
   },
 }> = /*@__PURE__*/

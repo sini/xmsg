@@ -4603,11 +4603,17 @@ async fn fed_send_message(
         check_peer_source(&peer_cfg, &peer.remote_ip)?;
     }
     let owner_mark = recovery.as_ref().map_or(mark.is_some(), |r| r.owner_mark);
-    let intent = envelope
+    let verified_mark = mark.as_ref().and_then(|value| value.as_ref().ok());
+    let required = verified_mark.is_some_and(|m| m.required)
+        || recovery.as_ref().is_some_and(|j| j.owner_mark);
+    let mut intent = envelope
         .forwarded
         .is_none()
         .then(|| mail::Intent::new(&origin, &sender_node, &envelope, target_ref, owner_mark))
         .transpose()?;
+    if let (Some(intent), Some(m)) = (&mut intent, verified_mark) {
+        intent.bind_actor(&origin, m)?;
+    }
     if let Some(intent) = &intent {
         let db = fed_state.db.lock().map_err(mail::internal)?;
         if let Some(fence) = &fence {
@@ -4788,6 +4794,9 @@ async fn fed_send_message(
         .then(|| crate::owner_attested_send::delivery_label(mark))
     };
     let marked_at_admission = checked_owner_label().is_some();
+    if required && !marked_at_admission {
+        return Err(AppError::OpDenied("owner or exact target changed".into()));
+    }
 
     // Recheck under the writer lock after asynchronous resolution.
     let pre_record = MessageRecord {
@@ -4863,7 +4872,7 @@ async fn fed_send_message(
             envelope.created_at,
         )?;
         storage::upsert_message(&tx, &pre_record).map_err(|e| AppError::Internal(e.to_string()))?;
-        let marked = marked_at_admission && first_admission;
+        let marked = marked_at_admission && (first_admission || required);
         if mark.is_some() {
             crate::owner_attested_send::audit(&tx, &envelope.id, marked, storage::now_epoch_secs())
                 .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -4874,7 +4883,14 @@ async fn fed_send_message(
         }
         let commit = intent
             .as_ref()
-            .map(|i| i.record(&tx, &pre_record, target_filter_key(&target)))
+            .map(|i| {
+                i.record(
+                    &tx,
+                    &pre_record,
+                    target_filter_key(&target),
+                    !owner_mark || marked,
+                )
+            })
             .transpose()?;
         if let Some(id) = &commit {
             let verified = mark
@@ -4919,7 +4935,13 @@ async fn fed_send_message(
         origin,
         envelope.to.expires_at,
         envelope.forwarded.as_ref().map(|_| sender_node.as_str()),
-        || if marked { checked_owner_label() } else { None },
+        || {
+            let label = if marked { checked_owner_label() } else { None };
+            if required && label.is_none() {
+                return Err(AppError::OpDenied("owner handoff no longer valid".into()));
+            }
+            Ok(label)
+        },
     )
     .await;
 
