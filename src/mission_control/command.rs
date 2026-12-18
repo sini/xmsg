@@ -7338,6 +7338,106 @@ pub(super) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn gate_r2_scoped_approver_never_receives_binding() {
+        const EP_ID: &str = "0199cecf-0123-7000-8000-000000000123";
+        const EPOCH: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let address = format!("{EP_ID}@fixture.node");
+        let oidc = Fixture::new_at(crate::storage::now_epoch_secs()).await;
+        let fake = spawn_fake_approval_channel("fixture.node");
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = super::super::tests::config(&oidc.issuer());
+        cfg.executor = Some(executor_wire::ExecutorConfig {
+            lifecycle_socket: fake.door.approval_socket.with_file_name("lifecycle.sock"),
+            node: fake.door.node.clone(),
+            observe: true,
+            commands: vec!["decide".into()],
+            poll_ms: 5000,
+            approval_socket: Some(fake.door.approval_socket.clone()),
+            approval_credential_file: Some(fake.door.approval_credential_file.clone()),
+        });
+        cfg.grants = serde_json::from_value(json!([{
+            "name":"invited-approver","match":{"reviewer":"fixture-approver"},
+            "preset":"approver","scope":[{"kind":"node","node":"fixture.node"}],
+            "expires_at":crate::storage::now_epoch_secs()+300
+        }])).unwrap();
+        let issuer = super::super::tests::issuer_with_config(&oidc, &dir, false, cfg).await;
+        let hub = Arc::new(
+            super::super::upstream::ReadHub::new(&super::super::limits::ReadLimits::default())
+                .unwrap(),
+        );
+        issuer.commands.set_send_view(Arc::clone(&hub));
+        let (owner, _, _) = super::super::tests::transport_owner_records(&issuer, &oidc.issuer());
+        let owner = owner.record;
+        let exp = fake
+            .pending_expires_at
+            .load(std::sync::atomic::Ordering::SeqCst);
+
+        let make_node = |incarnation: u64| -> super::super::protocol::Node {
+            serde_json::from_value(json!({
+                "node":"fixture.node","status":"healthy","delivery":"live","history_hidden":false,
+                "endpoints":[{
+                    "descriptor":{"id":address,"node":"fixture.node","kind":"instance","harness":"claude",
+                        "state":"registered"},
+                    "activity":{"state":"idle","state_epoch":EPOCH,"incarnation":incarnation,
+                        "revision":1,"changed_at":1,"fresh_at":1},
+                    "activity_stale":false
+                }],
+                "endpoints_truncated":false,"exchanges":[],"source_gaps":[]
+            }))
+            .unwrap()
+        };
+        hub.apply_node(make_node(3), 1);
+
+        let now = crate::storage::now_epoch_secs();
+        let mut view: ExecutorView = serde_json::from_value(json!({
+            "node":"fixture.node","delivery":"live","observed_at":now*1000,
+            "available":{"state":"ok"},"truncated":false,"templates":[],
+            "sessions":[{
+                "session_id":"session-1","generation":1,"team_id":"t","harness":"claude",
+                "repo_identity":"r","base_revision":"a".repeat(40),"state":"awaiting_approval",
+                "ready":true,"address":null,"observed_at":now*1000,
+                "attention":{"state":"awaiting_approval","stop_reason":null,"not_supported":[],
+                    "refused_permissions":0,
+                    "pending_approval":{"tool_label":"execute","expires_at":exp,"approval_ref":"appr-u5-1"}},
+            }]
+        }))
+        .unwrap();
+        view.sessions[0].harness_address = Some(
+            serde_json::from_value(json!({
+                "state":"resolved","address":address,"state_epoch":EPOCH,"incarnation":3
+            }))
+            .unwrap(),
+        );
+        issuer.commands.observe_executor(&mut view);
+        let expected_binding = json!({"endpoint":address,"state_epoch":EPOCH,"incarnation":3});
+        assert!(view.sessions[0].binding.is_some());
+
+        let prepared = prepare(
+            &issuer,
+            &owner,
+            "ws",
+            decide_req(7501, now_ms(), "fixture.node", "approve", exp),
+        )
+        .unwrap();
+        assert!(client_commits_bound(
+            &prepared,
+            "appr-u5-1",
+            &expected_binding
+        ));
+
+        let invite = issuer.authority.mint_invite(&owner.record_id,"invited-approver",900,16).unwrap();
+        let reviewer = issuer.authority.redeem_invite(&invite).unwrap().record;
+        assert!(!matches!(reviewer.grants, Grants::Owner));
+        let reviewer_view = &mut view.clone();
+        super::super::transport::project_executor_view(&issuer, &reviewer, reviewer_view);
+        assert!(reviewer_view.sessions[0].binding.is_none());
+        let prepared = prepare(&issuer, &reviewer, "ws",
+            decide_req(7502, now_ms(), "fixture.node", "approve", exp)).unwrap();
+        assert!(!client_commits_bound(&prepared,"appr-u5-1",&expected_binding),
+            "scoped approver received owner-only conversation binding");
+    }
+
     /// The prepared `decide` presentation, exactly: the browser preview's test fixture
     /// (tests/mc_next_browser.py) answers from the same golden file, so the two cannot drift.
     #[tokio::test]
