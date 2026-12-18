@@ -44,6 +44,16 @@ message RequestScope {
   Extent extent = 3;
 }
 
+// Attested for one READ/FILE revision against the source's registered workspace.
+// Only INSIDE and OUTSIDE convey a relation. Never infer one from resource_ref.
+enum WorkspaceRelation {
+  WORKSPACE_RELATION_UNSPECIFIED = 0;
+  WORKSPACE_RELATION_INSIDE = 1;
+  WORKSPACE_RELATION_OUTSIDE = 2;
+  WORKSPACE_RELATION_WITHHELD = 3;
+  WORKSPACE_RELATION_UNAVAILABLE = 4;
+}
+
 message PendingRequest {
   RequestRef request = 1;
   ReviewAction action = 2;
@@ -51,13 +61,17 @@ message PendingRequest {
   RequestCapability capability = 4;
   repeated PermissionDecision allowed = 5; // Empty unless DECIDE.
   optional int64 expires_unix_ms = 6;
+  WorkspaceRelation workspace_relation = 7; // Subject to current review visibility.
 }
 
+// Recheck membership and visibility at release, including cached continuations.
 message RequestSnapshot {
   repeated PendingRequest pending = 1; // Newest first, at most 50 rows and 64 KiB.
   bytes next_before = 2; // Nonempty ends this stream. Otherwise wait for Ready.
 }
 
+// On resume, echo the final replayed change token, or the input after if none.
+// Checkpoint only after all preceding frames have been applied durably.
 message RequestReady {
   bytes after = 1;
 }

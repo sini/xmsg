@@ -127,6 +127,8 @@ def reject(fn, *args):
 
 if __name__ == "__main__":
     assert __debug__
+    from request_policy import exercise
+    exercise()
     pre6 = old_command_type(before=6)
     bound = c.Command(key=c.OperationKey(operation_id="client-1"), decide_request=c.DecideRequest(
         request=h.RequestRef(source_id="node", request_id=b"id", revision=b"revision",
