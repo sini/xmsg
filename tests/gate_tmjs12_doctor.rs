@@ -3,6 +3,9 @@
 //! under a continuously held `serve.lock` (M-S7b).
 
 mod agy_env;
+#[path = "support/serve_ready.rs"]
+mod serve_ready;
+use serve_ready::spawn_ready;
 #[path = "support/spawn.rs"]
 mod spawn;
 use agy_env::ScrubAgyEnv;
@@ -10,9 +13,8 @@ use agy_env::ScrubAgyEnv;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -21,14 +23,6 @@ use xmsg::install_paths::{FixtureHomeLookup, Platform, ResolveEnv, ResolveReques
 use xmsg::runtime_lock::{state_lock_attempts, StateLock};
 
 const BIN: &str = env!("CARGO_BIN_EXE_xmsg");
-
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileSnap {
@@ -94,20 +88,6 @@ fn snapshot_excluding_atime(root: &Path) -> BTreeMap<PathBuf, FileSnap> {
 fn make_private_dir(path: &Path) {
     fs::create_dir_all(path).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-fn wait_for_socket(path: &Path, child: &mut Child, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().unwrap() {
-            panic!("daemon exited early ({status})");
-        }
-        if UnixStream::connect(path).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("timed out waiting for {}", path.display());
 }
 
 // ===========================================================================
@@ -387,7 +367,7 @@ fn s7_doctor_never_touches_held_serve_lock_and_emits_unredacted_endpoints_withou
     drop(_held_lock);
 
     // 3. Healthy live daemon case (daemon itself holds serve.lock continuously):
-    let mut serve = ChildGuard(
+    let serve = spawn_ready(
         spawn::command(BIN)
             .scrub_agy_env()
             .env("HOME", tmp.path())
@@ -403,12 +383,9 @@ fn s7_doctor_never_touches_held_serve_lock_and_emits_unredacted_endpoints_withou
                 "--register-sock",
                 reg_sock.to_str().unwrap(),
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn live daemon for healthy doctor check"),
+            .stdout(Stdio::null()),
+        &[&http_sock],
     );
-    wait_for_socket(&http_sock, &mut serve.0, Duration::from_secs(10));
 
     let doc_live = spawn::command(BIN)
         .scrub_agy_env()
@@ -828,7 +805,7 @@ fn launchd_xpc_service_name_classifies_launch_agent_and_keeps_homebrew_distinct(
         let agent_sock = run.join("agent.sock");
         let reg_sock = run.join("register.sock");
 
-        let mut serve = ChildGuard(
+        let _serve = spawn_ready(
             spawn::command(BIN)
                 .scrub_agy_env()
                 .env_remove("INVOCATION_ID")
@@ -846,13 +823,19 @@ fn launchd_xpc_service_name_classifies_launch_agent_and_keeps_homebrew_distinct(
                     "--register-sock",
                     reg_sock.to_str().unwrap(),
                 ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("spawn daemon with XPC_SERVICE_NAME"),
+                .stdout(Stdio::null()),
+            &[&http_sock],
         );
-        wait_for_socket(&http_sock, &mut serve.0, Duration::from_secs(10));
 
+        let record = xmsg::runtime_lock::OwnerRecord::load(&state)
+            .unwrap()
+            .unwrap();
+        assert!(
+            record.pending.is_empty(),
+            "doctor started before owner publication: {:?}",
+            record.pending.keys()
+        );
+        assert!(record.endpoints.contains_key("http"));
         let out = spawn::command(BIN)
             .scrub_agy_env()
             .env("HOME", tmp.path())

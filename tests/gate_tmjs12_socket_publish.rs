@@ -4,6 +4,9 @@
 //! incumbent collision barriers, and 1-byte temp-name exhaustion (S8 / M-S8..M-S8g).
 
 mod agy_env;
+#[path = "support/serve_ready.rs"]
+mod serve_ready;
+use serve_ready::spawn_ready;
 #[path = "support/spawn.rs"]
 mod spawn;
 use agy_env::ScrubAgyEnv;
@@ -14,7 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
@@ -36,14 +39,6 @@ const BIN: &str = env!("CARGO_BIN_EXE_xmsg");
 /// Serialize tests that touch global test hooks (`socket_publish_hook`, `publish_control`).
 static HOOK_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 struct DirCleanup(Option<PathBuf>);
 impl Drop for DirCleanup {
     fn drop(&mut self) {
@@ -63,23 +58,6 @@ impl Drop for ResetPublishControl {
 fn make_private_dir(path: &Path) {
     fs::create_dir_all(path).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-fn wait_for_socket(path: &Path, child: &mut Child, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().unwrap() {
-            panic!(
-                "daemon exited early ({status}) before binding {}",
-                path.display()
-            );
-        }
-        if StdUnixStream::connect(path).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("timed out waiting for {}", path.display());
 }
 
 // ===========================================================================
@@ -209,7 +187,7 @@ async fn s8_proof_authorized_stale_cleanup_and_unproven_refusal() {
 
     // 1. Start a real daemon with manual bindings, SIGKILL it (leaving stale sockets behind
     //    with matching owner.json proof), and restart on the same state root -> SUCCEEDS!
-    let mut first = ChildGuard(
+    let mut first = spawn_ready(
         spawn::command(BIN)
             .scrub_agy_env()
             .env("HOME", tmp.path())
@@ -225,17 +203,15 @@ async fn s8_proof_authorized_stale_cleanup_and_unproven_refusal() {
                 "--register-sock",
                 reg_sock.to_str().unwrap(),
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn first daemon"),
+            .stdout(Stdio::null()),
+        &[&http_sock],
     );
-    wait_for_socket(&http_sock, &mut first.0, Duration::from_secs(10));
+
     let _ = first.0.kill();
     let _ = first.0.wait();
     assert!(http_sock.exists(), "SIGKILL leaves recorded stale socket");
 
-    let mut restarted = ChildGuard(
+    let restarted = spawn_ready(
         spawn::command(BIN)
             .scrub_agy_env()
             .env("HOME", tmp.path())
@@ -251,12 +227,9 @@ async fn s8_proof_authorized_stale_cleanup_and_unproven_refusal() {
                 "--register-sock",
                 reg_sock.to_str().unwrap(),
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("restart daemon after SIGKILL"),
+            .stdout(Stdio::null()),
+        &[&http_sock],
     );
-    wait_for_socket(&http_sock, &mut restarted.0, Duration::from_secs(10));
 
     // 2. While state1 owns those endpoints, a second state root naming the same endpoint REFUSES!
     let conflict = spawn::command(BIN)
@@ -418,7 +391,7 @@ fn s8_live_runtime_marker_removal_recovers_within_one_period() {
     let http_sock = resolved.http_sock.as_ref().unwrap().path.clone();
     let _cleanup = DirCleanup(Some(ns_dir.clone()));
 
-    let mut serve = ChildGuard(
+    let mut serve = spawn_ready(
         spawn::command(BIN)
             .scrub_agy_env()
             .env("HOME", tmp.path())
@@ -430,12 +403,9 @@ fn s8_live_runtime_marker_removal_recovers_within_one_period() {
                 "--reply-ttl",
                 "1",
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn live daemon with --reply-ttl 1"),
+            .stdout(Stdio::null()),
+        &[&http_sock],
     );
-    wait_for_socket(&http_sock, &mut serve.0, Duration::from_secs(10));
 
     let marker = ns_dir.join("identity.json");
     assert!(

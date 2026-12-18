@@ -3,6 +3,9 @@
 //! enforcement + sampled startup log (S9d).
 
 mod agy_env;
+#[path = "support/serve_ready.rs"]
+mod serve_ready;
+use serve_ready::{spawn_ready, ChildGuard};
 #[path = "support/spawn.rs"]
 mod spawn;
 use agy_env::ScrubAgyEnv;
@@ -15,7 +18,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
@@ -28,14 +31,6 @@ use xmsg::install_paths::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_xmsg");
 const EE1B6CA_DB: &str = include_str!("fixtures/ee1b6ca-db.sql");
-
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 struct DirCleanup(Option<PathBuf>);
 impl Drop for DirCleanup {
@@ -124,27 +119,6 @@ fn fixture_env<'a>(platform: Platform, lookup: &'a FixtureHomeLookup, euid: u32)
         euid,
         home_lookup: lookup,
     }
-}
-
-fn wait_for_socket(path: &Path, child: &mut Child, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait().unwrap() {
-            let mut stderr = String::new();
-            if let Some(mut s) = child.stderr.take() {
-                let _ = s.read_to_string(&mut stderr);
-            }
-            panic!(
-                "xmsg serve exited early ({status}) before binding {}: {stderr}",
-                path.display()
-            );
-        }
-        if UnixStream::connect(path).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
-    panic!("timed out waiting for socket {}", path.display());
 }
 
 /// Runs a command expected to fail/refuse quickly; kills it and returns `(false, ...)` if it
@@ -330,18 +304,15 @@ fn s1_all_entry_points_agree_on_resolved_defaults_and_precedence() {
     let expected_reg = expected_live.register_sock.as_ref().unwrap().path.clone();
     let _ns_cleanup = DirCleanup(expected_live.runtime_namespace.clone());
 
-    let mut live_daemon = ChildGuard(
+    let live_daemon = spawn_ready(
         spawn::command(BIN)
             .scrub_agy_env()
             .env("HOME", tmp.path())
             .env("XDG_RUNTIME_DIR", &clean_rt)
             .args(["serve", "--db-path", live_db.to_str().unwrap()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn daemon on default managed runtime dir"),
+            .stdout(Stdio::null()),
+        &[&expected_http],
     );
-    wait_for_socket(&expected_http, &mut live_daemon.0, Duration::from_secs(10));
 
     // `xmsg doctor --json` resolves the exact same managed endpoints as the daemon!
     let doc = spawn::command(BIN)
@@ -981,7 +952,7 @@ fn s1_legacy_guard_enforced_across_every_entrypoint() {
     );
     let _rt_cleanup = DirCleanup(doctor_http_sock.parent().map(Path::to_path_buf));
 
-    let mut clean_serve = ChildGuard(
+    let clean_serve = spawn_ready(
         spawn::command(BIN)
             .env_remove("XMSG_HTTP_SOCK")
             .env_remove("XMSG_AGENT_SOCK")
@@ -994,15 +965,8 @@ fn s1_legacy_guard_enforced_across_every_entrypoint() {
             .env("XDG_RUNTIME_DIR", &clean_rt)
             .env("XMSG_DB_PATH", &clean_db)
             .args(["serve"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn serve with XMSG_DB_PATH"),
-    );
-    wait_for_socket(
-        &doctor_http_sock,
-        &mut clean_serve.0,
-        Duration::from_secs(10),
+            .stdout(Stdio::null()),
+        &[&doctor_http_sock],
     );
 
     let bare_list_out = spawn::command(BIN)
@@ -1173,7 +1137,7 @@ fn s1_pod_vectors_and_passwd_less_pins_start_without_home() {
     let clean_xdg_rt = tmp.path().join("clean-xdg-rt");
     make_private_dir(&clean_xdg_rt);
 
-    let mut serve = ChildGuard(
+    let _serve = spawn_ready(
         spawn::command(BIN)
             .scrub_agy_env()
             .current_dir(&decoy_cwd)
@@ -1195,13 +1159,9 @@ fn s1_pod_vectors_and_passwd_less_pins_start_without_home() {
                 "--register-sock",
                 reg_sock.to_str().unwrap(),
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn pinned serve"),
+            .stdout(Stdio::null()),
+        &[&http_sock, &agent_sock],
     );
-    wait_for_socket(&http_sock, &mut serve.0, Duration::from_secs(10));
-    wait_for_socket(&agent_sock, &mut serve.0, Duration::from_secs(10));
 
     // Verify xmsg created both missing parents at 0700 owned by service UID, with no runtime_dir recorded.
     let db_parent_meta = fs::symlink_metadata(live_vol.join("state")).unwrap();
@@ -1370,7 +1330,7 @@ fn s1_preexisting_setgid_02700_dirs_accepted() {
     let clean_xdg_rt = tmp.path().join("clean-rt");
     make_private_dir(&clean_xdg_rt);
 
-    let mut serve = ChildGuard(
+    let _serve = spawn_ready(
         spawn::command(BIN)
             .scrub_agy_env()
             .env("HOME", tmp.path())
@@ -1386,12 +1346,9 @@ fn s1_preexisting_setgid_02700_dirs_accepted() {
                 "--register-sock",
                 reg_sock.to_str().unwrap(),
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn serve on 02700 dirs"),
+            .stdout(Stdio::null()),
+        &[&http_sock],
     );
-    wait_for_socket(&http_sock, &mut serve.0, Duration::from_secs(10));
 }
 
 // ===========================================================================
@@ -1476,7 +1433,7 @@ fn s1_leaf_registration_alias_and_precedence() {
     let v1_sock_a = v1_run.join("leaf-a.sock");
     let v1_sock_b = v1_run.join("reg-b.sock");
     let v1_agent = v1_run.join("agent.sock");
-    let mut serve_v1 = ChildGuard(
+    let serve_v1 = spawn_ready(
         spawn::command(BIN)
             .scrub_agy_env()
             .env("HOME", tmp.path())
@@ -1502,19 +1459,17 @@ fn s1_leaf_registration_alias_and_precedence() {
                 "--register-sock",
                 v1_sock_b.to_str().unwrap(),
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn leaf serve with both XMSG_LEAF_REGISTER_SOCK and --register-sock"),
+            .stdout(Stdio::null()),
+        &[&v1_sock_a],
     );
-    wait_for_socket(&v1_sock_a, &mut serve_v1.0, Duration::from_secs(10));
+
     assert!(
         !v1_sock_b.exists(),
         "V1: --register-sock B must NOT be bound when XMSG_LEAF_REGISTER_SOCK=A is set"
     );
     drop(serve_v1);
 
-    let mut serve = ChildGuard(
+    let _serve = spawn_ready(
         spawn::command(BIN)
             .scrub_agy_env()
             .env("HOME", tmp.path())
@@ -1539,13 +1494,10 @@ fn s1_leaf_registration_alias_and_precedence() {
                 "--agent-sock",
                 pinned_agent_sock.to_str().unwrap(),
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn leaf serve with XMSG_REGISTER_SOCK alias"),
+            .stdout(Stdio::null()),
+        &[&alias_reg_sock],
     );
 
-    wait_for_socket(&alias_reg_sock, &mut serve.0, Duration::from_secs(10));
     // Verify a real leaf registration frame is accepted on the aliased socket!
     let mut stream = UnixStream::connect(&alias_reg_sock)
         .expect("M-S1i: must connect to aliased leaf registration socket");
@@ -1672,8 +1624,7 @@ fn s1_systemd_adopted_http_listener_and_foreign_listener_control() {
                 "--register-sock",
                 pinned_run.join("register.sock").to_str().unwrap(),
             ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::null());
         unsafe {
             cmd.pre_exec(move || {
                 if libc::dup2(adopted_fd, 3) < 0 {
@@ -1686,13 +1637,7 @@ fn s1_systemd_adopted_http_listener_and_foreign_listener_control() {
                 Ok(())
             });
         }
-        let mut child = ChildGuard(cmd.spawn().expect("spawn systemd-activated xmsg serve"));
-        // Wait for agent.sock to prove startup completed past adoption + probe + bind.
-        wait_for_socket(
-            &pinned_run.join("agent.sock"),
-            &mut child.0,
-            Duration::from_secs(10),
-        );
+        let child = spawn_ready(&mut cmd, &[&pinned_run.join("agent.sock")]);
         // Verify HTTP `/healthz` is served over the adopted listener!
         let mut stream = UnixStream::connect(&legacy_http).unwrap();
         stream
@@ -2041,8 +1986,7 @@ fn s9d_daemon_sets_umask_077_and_logs_sampled_effective_umask() {
             "--register-sock",
             reg_sock.to_str().unwrap(),
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::piped());
     // Deliberately start the daemon with a permissive inherited umask (0022) and no LaunchAgent Umask.
     unsafe {
         cmd.pre_exec(|| {
@@ -2051,8 +1995,7 @@ fn s9d_daemon_sets_umask_077_and_logs_sampled_effective_umask() {
         });
     }
 
-    let mut child = ChildGuard(cmd.spawn().expect("spawn serve with permissive umask 0022"));
-    wait_for_socket(&http_sock, &mut child.0, Duration::from_secs(10));
+    let mut child = spawn_ready(&mut cmd, &[&http_sock]);
 
     // Read startup line from stdout (tracing writes to stdout).
     let mut stdout = child.0.stdout.take().unwrap();
