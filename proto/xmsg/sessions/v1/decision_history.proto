@@ -23,6 +23,22 @@ message DecisionTarget {
   }
 }
 
+// Immutable revision at one authority. Hook targets use the endpoint branch.
+// Managed targets require the real execution generation and turn.
+message RequestRef {
+  string source_id = 1;
+  DecisionTarget target = 2;
+  bytes request_id = 3;
+  bytes revision = 4;
+}
+
+// Source-verified, audience-scoped references. Never credentials or display names.
+message DecisionEvidence {
+  RequestRef request = 1;
+  bytes actor_ref = 2;
+  optional bytes delegation_ref = 3; // Required for delegated decisions.
+}
+
 message DecisionPageRequest {
   string source_id = 1;
   DecisionTarget filter = 2; // Omit for all currently visible targets.
@@ -56,6 +72,7 @@ message DecisionFact {
   DecisionOutcome outcome = 4;
   int64 settled_unix_ms = 5;
   optional string display_actor = 6; // Only when authorized. Never an identity proof.
+  DecisionEvidence evidence = 7; // Present for authorized request decision audits.
 }
 
 enum DecisionPageStatus {

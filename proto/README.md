@@ -132,6 +132,91 @@ The loopback control fixture uses synthetic time, identity and provider evidence
 It tests the wire boundary and state transitions only. No production command,
 admission, storage or WebSocket behavior changes.
 
+## Planned public Requests
+
+This is a schema draft. The generated bindings do not establish a running service,
+a grant or support in any adapter. A peer uses the public Sessions service with
+its own authenticated identity and scoped delegation. It needs no browser cookie,
+Mission Control route, terminal access or harness SDK. The source owns pending
+state and settlement. Classification policy belongs to the client.
+
+### Read a pending set and follow it
+
+Call [Requests.Watch](xmsg/sessions/v1/requests.proto) with the configured
+`source_id`, an authorized `scope_id` and no position. The scope selects a
+subset of current authority. It cannot expand it.
+
+1. Freeze a source watermark and enumerate outstanding revisions as of that cut,
+   newest first by stable source order. Each call returns one snapshot frame of
+   at most 50 rows and 64 KiB encoded, including the cursor. Zero page size means
+   50\. Reject a larger request. A nonempty `next_before` ends the call. Pass it
+   back as `before` to fetch the next older page. Use an indexed seek and a
+   bounded change log. Never materialize the whole set to serve a page.
+2. Stage the pages by exact reference. The last page, possibly empty, has no
+   continuation. Its stream emits Ready with the checkpoint at the original cut,
+   then all subsequent changes in source order. Install the set and checkpoint
+   together. Discard incomplete snapshots on loss of their fence. A page cursor
+   cannot resume live changes. An interrupted final page can be requested again
+   with its input cursor. A lost initial call restarts the snapshot.
+3. Apply each change and its `after` atomically. Reconnect with that token on a
+   fresh channel. Replay strictly after it, emit Ready at the replay watermark
+   (also when no changes occurred), then continue live. Reapplying the same
+   revision updates one row. Remove an old revision before publishing its
+   replacement. Removal ends the pending revision without implying an outcome.
+   Decision withdrawal leaves the authorized row visible as observe-only and
+   clears choices and any prepared approval. A later upsert can restore capability.
+4. Bind opaque tokens (1–4096 bytes) to direction, source, epoch, effective read
+   scope, authenticated actor and frozen selection. Never treat a token as a
+   credential. Recheck visibility before release. Denial clears protected state
+   without returning source metadata. A changed visibility fence invalidates
+   staged and cached data. Send a terminal gap for retention, epoch change,
+   bounded-buffer overflow or reset. Stop acting, discard stale state and
+   obtain a fresh snapshot. Never advance on a gap or infer no pending work
+   from a disconnect. Do not silently drop changes or resume across scopes.
+
+### Decide one exact revision
+
+A [RequestRef](xmsg/sessions/v1/decision_history.proto) consists of a canonical
+source, an exact target, a source-issued native request ID and an immutable
+revision. Use the registered endpoint with state epoch and positive incarnation
+for a hook. Use the exact execution with positive generation and actual turn
+for a turn-bound provider. Never synthesize a turn. IDs and revisions are
+nonempty opaque bytes, at most 128 each. A semantic change of action, target,
+resource, options or expiry requires a new revision.
+
+The typed action and single-request resource scope describe the source's
+attested projection. A resource reference is opaque and scoped to that source.
+A withheld or unknown projection, expired request, missing capability, unknown
+enum or unsupported choice is never actionable. Only DECIDE with an explicitly
+allowed choice is eligible. Detail access and observation confer no decision
+rights. Deferral makes no command call. Local policy and the ordinary terminal
+fallback remain in force on timeout or disconnect.
+
+Use [Controls](xmsg/sessions/v1/control.proto) with a fresh actor-scoped operation
+key and `decide_request` (tag 6). Older servers must refuse unknown actions.
+Never downgrade to tag 4 or a terminal command. Prepare validates the current
+actor, delegation, source, exact revision, scope, choice and expiry. Compare
+the echoed command and return the exact Approval to Commit. Revalidate at the
+effect boundary, including the original delegation. A decision permission
+withdrawal invalidates outstanding preparations even if later restored.
+
+Reserve one winner per revision across actors and operation keys. Bind the
+operation to the authenticated actor, delegation and immutable command.
+Conflicting reuse fails. An identical retry returns the existing outcome.
+After response loss use Lookup on the original key. Never repeat an ambiguous
+adapter effect. Only matching evidence confirms an answer. Persist the terminal
+outcome and its single immutable fact atomically. A local fallback winning the
+race cannot produce a successful remote answer.
+
+For an authorized auditor, [DecisionHistory.Page](xmsg/sessions/v1/decision_history.proto)
+returns the same request reference and source-verified opaque actor reference,
+plus the verified delegation reference for a delegated decision. Match source,
+target, revision, outcome and stable event ID. The outer target must equal the
+reference target. Neither a display label nor a missing field proves attribution.
+A classifier acts as itself. Never report a browser-owner click on its behalf.
+Do not return credentials or raw tool arguments. Existing held-Send facts have
+no request evidence.
+
 ## Planned held Send decline
 
 `Command.decline_held_intent` (action 5) goes to the original Send authority.

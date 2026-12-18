@@ -3,6 +3,7 @@ syntax = "proto3";
 package xmsg.sessions.v1;
 
 import "xmsg/sessions/v1/session.proto";
+import "xmsg/sessions/v1/decision_history.proto";
 
 // A prepared command never follows a session to a replacement execution.
 service Controls {
@@ -23,6 +24,7 @@ message Command {
     ExecutionRef interrupt = 3;
     DecidePermission decide_permission = 4;
     DeclineHeldIntent decline_held_intent = 5;
+    DecideRequest decide_request = 6;
   }
 }
 
@@ -128,4 +130,10 @@ message DeclineHeldIntent {
   string authority_id = 1; // Configured canonical authority, never a route.
   bytes hold_id = 2; // Authority-issued receipt identity, 1..64 bytes.
   bytes hold_revision = 3; // Opaque 32-byte revision issued with the hold.
+}
+
+// Only ALLOW_ONCE and DENY are decisions. The peer supplies no actor claims.
+message DecideRequest {
+  RequestRef request = 1;
+  PermissionDecision decision = 2;
 }
