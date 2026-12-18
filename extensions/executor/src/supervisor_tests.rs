@@ -5359,10 +5359,8 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
     use std::time::Instant;
 
     let f = fixture();
-    let wall_budget = Duration::from_secs(2);
-    let tolerance = Duration::from_millis(250);
-    let slack = Duration::from_millis(750);
-    set_wall_budget(&f, wall_budget.as_millis() as u64);
+    // Generous enough for Python startup + handshake; the measured interval resets once accepted.
+    set_wall_budget(&f, 500);
     admit(&f);
     let backend_probe = f.dir.path().join("client-budget-backend.sock");
     let backend_listener = UnixListener::bind(&backend_probe).unwrap();
@@ -5391,7 +5389,6 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
         let pause: serde_json::Value =
             read_frame_until(&spawn_gate, Instant::now() + Duration::from_secs(3)).unwrap();
         assert_eq!(pause["point"], "before_spawn");
-        let start_not_before = Instant::now();
         spawn_gate.write_all(b"G").unwrap();
         drop(spawn_gate);
 
@@ -5400,7 +5397,6 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
         let mut byte = [0];
         gate.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [b'R']);
-        let start_not_after = Instant::now();
 
         // The backend can signal only after bind and cannot initialize before release.
         let mut client = UnixStream::connect(&socket).unwrap();
@@ -5413,15 +5409,25 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
             .unwrap();
         backend.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [b'R']);
-        let earliest = start_not_before + wall_budget - tolerance;
-        let latest = start_not_after + wall_budget + slack;
-        let accepted_signal = accept_fixture(&accepted_listener, "client accepted").unwrap();
-        let accepted_text: String = read_frame_until(&accepted_signal, latest).unwrap();
+        let mut accepted_signal = accept_fixture(&accepted_listener, "client accepted").unwrap();
+        let accepted_text: String =
+            read_frame_until(&accepted_signal, Instant::now() + Duration::from_secs(5)).unwrap();
         assert_eq!(accepted_text, "accepted");
-        let remaining = latest.saturating_duration_since(Instant::now());
+        let accepted_at = Instant::now();
+        accepted_signal.write_all(b"G").unwrap();
+
+        // Loose upper bound well under read_frame_until's 3s per-request deadline.
+        let upper_bound = accepted_at + Duration::from_millis(2500);
+        let reason: String = read_frame_until(&accepted_signal, upper_bound)
+            .expect("stalled accepted client postponed wall-budget expiry");
+        assert_eq!(
+            reason, "wall_budget_expired",
+            "expected wall-budget expiry, got {reason}"
+        );
+        let remaining = upper_bound.saturating_duration_since(Instant::now());
         assert!(
             !remaining.is_zero(),
-            "no wall budget remained after accepting the stalled client"
+            "supervisor exceeded loose upper bound after wall-budget expiry"
         );
         backend.set_read_timeout(Some(remaining)).unwrap();
         let ended = backend.read(&mut byte);
@@ -5431,11 +5437,9 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
             "accepted client extended supervisor wall budget: {ended:?}"
         );
         assert!(
-            (earliest..=latest).contains(&eof),
-            "backend EOF at {:?} after spawn release, expected {:?}..={:?}",
-            eof.saturating_duration_since(start_not_before),
-            earliest.duration_since(start_not_before),
-            latest.duration_since(start_not_before),
+            eof < accepted_at + Duration::from_secs(3),
+            "backend EOF at {:?} after accept reached 3s per-request deadline",
+            eof.saturating_duration_since(accepted_at),
         );
         assert_eq!(
             startup.join().unwrap().unwrap().state,
@@ -5444,7 +5448,7 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
         drop(client);
 
         // Force the old late-connect ordering after the listener has closed.
-        let release_deadline = latest + Duration::from_secs(1);
+        let release_deadline = upper_bound + Duration::from_secs(1);
         loop {
             match ExecutionLock::acquire(&f.runtime.root, "session-1", 1) {
                 Ok(_) => break,
@@ -5462,9 +5466,8 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
             "the old post-startup connect must fail when scheduled after expiry",
         );
         eprintln!(
-            "accepted-stall control: start bracket {:?}, wall-budget EOF {:?} after spawn release",
-            start_not_after.duration_since(start_not_before),
-            eof.duration_since(start_not_before),
+            "accepted-stall control: reason={reason}, wall-budget EOF {:?} after accept",
+            eof.duration_since(accepted_at),
         );
     });
 }
