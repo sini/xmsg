@@ -4048,3 +4048,6 @@ mod queue_tests {
         assert_eq!(utc_rfc3339(1_791_801_000), "2026-10-12T10:30:00Z");
     }
 }
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod routed_custody;
