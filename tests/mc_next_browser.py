@@ -1563,8 +1563,17 @@ def cell_return_exact(run):
 
 
 def cell_return_exact_delayed(run):
+    exercise_return_exact_delayed(run)
+
+
+def cell_return_exact_reflow(run):
+    exercise_return_exact_delayed(run, reflow=True)
+
+
+def exercise_return_exact_delayed(run, *, reflow=False):
     """Deterministic control: a message above the viewport settles after restore; anchor stays pinned,
     and after a deliberate user scroll a second late message does not snap back to the old anchor."""
+    held_reads = {}
     context, page = open_lead(run)
     try:
         stream = page.locator("[data-stream]")
@@ -1587,7 +1596,11 @@ def cell_return_exact_delayed(run):
                 }
             };
         """)
-        run.fx.delay = {"m-1": 1.5, "m-0": 3.0}
+        if reflow:
+            held_reads = {mid: (threading.Event(), threading.Event()) for mid in ("m-0", "m-1")}
+            run.fx.body_gates = held_reads
+        else:
+            run.fx.delay = {"m-1": 1.5, "m-0": 3.0}
         _, again = run.page(context=context)
         expect(again.locator(f"[data-conversation='{conv_key(WS1, LEAD)}']")).to_be_visible()
         again.get_by_role("button", name="Jump to last read").click()
@@ -1599,8 +1612,32 @@ def cell_return_exact_delayed(run):
         saved = again.locator(f"[data-item='{place[0]}']")
         measure = "row => row.getBoundingClientRect().top - row.closest('[data-stream]').getBoundingClientRect().top"
         expect(saved).to_be_attached()
+        if reflow:
+            again.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         before_notice = saved.evaluate(measure)
         assert abs(before_notice - place[1]) <= 2, (place, before_notice)
+        if reflow:
+            # Late row reflow may redistribute height without resizing the list.
+            heights = saved.evaluate("""row => {
+                const list = row.closest('.mc-items');
+                const previous = row.previousElementSibling;
+                const later = list.querySelector("[data-item='msg:m-5:']");
+                const height = list.getBoundingClientRect().height;
+                const adjust = (element, delta) => {
+                    const padding = parseFloat(getComputedStyle(element).paddingBottom);
+                    element.style.paddingBottom = (padding + delta) + 'px';
+                };
+                adjust(previous, 4.609375);
+                adjust(later, -4.609375);
+                return [height, list.getBoundingClientRect().height];
+            }""")
+            assert abs(heights[1] - heights[0]) < 0.1, heights
+            again.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            after_reflow = saved.evaluate(measure)
+            print(f"REFLOW_ANCHOR {place[0]} before={before_notice:.6f} after={after_reflow:.6f} "
+                  f"list={heights[0]:.6f}→{heights[1]:.6f}", flush=True)
+            assert abs(after_reflow - before_notice) <= 2, (place, before_notice, after_reflow)
+            return
         growth = again.locator("[data-timeline-coverage]").evaluate("""el => {
             window.resizeWitness = new Set();
             const previous = el.getBoundingClientRect().height;
@@ -1645,6 +1682,8 @@ def cell_return_exact_delayed(run):
         assert final[0] == held[0] and abs(final[1] - held[1]) <= 2, f"notice moved reader: {held} -> {final}"
     finally:
         context.close()
+        for _, release in held_reads.values():
+            release.set()
 
 
 def cell_stuck_running_decays(run):
@@ -6947,6 +6986,7 @@ CELLS = {
     "replacement": cell_replacement,
     "return-exact": cell_return_exact,
     "return-exact-delayed": cell_return_exact_delayed,
+    "return-exact-reflow": cell_return_exact_reflow,
     "stuck-running-decays": cell_stuck_running_decays,
     "periodic-running-stays-green": cell_periodic_running_stays_green,
     "draft-tab-only": cell_draft_tab_only,
@@ -7045,7 +7085,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",
@@ -7257,8 +7297,10 @@ MUTANTS = [
      '    if (true) {\n      flush();\n      items.push({ kind: "msg", scope, row, text });'),
     ("ignore-notice-resize", "return-exact-delayed", "app.tsx",
      "      if (notices) this.resizeObserver.observe(notices);", ""),
+    ("ignore-pinned-row-reflow", "return-exact-reflow", "app.tsx",
+     '      if (!this.pinnedRows.has(row)) observer.observe(row, { box: "border-box" });', ""),
     ("snap-back-after-drag", "return-exact-delayed", "app.tsx",
-     "  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };",
+     "  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; this.syncPinnedRows(); };",
      "  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pendingSendPin = null; };"),
     ("lost-contact-hidden", "lost-contact", "app.tsx",
  "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),

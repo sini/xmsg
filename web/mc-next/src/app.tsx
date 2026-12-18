@@ -435,6 +435,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
   private box: HTMLElement | null = null;
   private observer: IntersectionObserver | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private pinnedRows = new Set<Element>();
   private jobs = new Map<Element, FetchJob[]>();
   private restoring = true;
   private pinAnchor = true;
@@ -445,7 +446,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
   private underfillPages = 0;
   private onSelection = () => this.recordSelection();
   private onScroll = () => this.recordAnchor();
-  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; };
+  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; this.syncPinnedRows(); };
 
   shouldComponentUpdate(next: ListProps, state: ReadingState): boolean {
     return next.sig !== this.props.sig || state.newEntry !== this.state.newEntry ||
@@ -499,6 +500,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
     }
     this.restore();
     this.observePending();
+    this.syncPinnedRows();
     this.fillViewport();
   }
 
@@ -566,6 +568,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
     if (arrival && anchor && arrival !== this.state.newEntry) this.setState({ newEntry: arrival, count: this.state.count + count, away: true });
     this.previousTop = this.box?.scrollTop ?? 0;
     this.observePending();
+    this.syncPinnedRows();
     this.fillViewport();
   }
 
@@ -640,6 +643,25 @@ export class MessageList extends Component<ListProps, ReadingState> {
     }
     if (placed && selected) this.restoring = false;
     requestAnimationFrame(() => { this.adjusting = false; });
+  }
+
+  private syncPinnedRows(): void {
+    const observer = this.resizeObserver;
+    if (!observer) return;
+    const anchor = this.pinAnchor && this.restoringAnchor
+      ? this.rowForKey(this.restoringAnchor.row)?.closest(".mc-items > li") ?? null
+      : null;
+    if (!anchor && !this.pinnedRows.size) return;
+    // Reflow above the anchor can move it even when the list's total height stays fixed.
+    const rows = new Set<Element>();
+    for (let row = anchor; row; row = row.previousElementSibling) rows.add(row);
+    for (const row of this.pinnedRows) {
+      if (!rows.has(row)) observer.unobserve(row);
+    }
+    for (const row of rows) {
+      if (!this.pinnedRows.has(row)) observer.observe(row, { box: "border-box" });
+    }
+    this.pinnedRows = rows;
   }
 
   private repinAnchor(noticeResized = false): void {
