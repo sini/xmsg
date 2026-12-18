@@ -2651,15 +2651,29 @@ os.execv({executor:?}, [{executor:?}, "terminal-exec", "--manifest", str(manifes
     );
 }
 
-fn read_line_with_poll(stream: std::os::unix::net::UnixStream, timeout: Duration) -> String {
-    use std::{
-        io::{BufRead, BufReader},
-        os::fd::AsRawFd,
-    };
+fn read_line_with_poll(mut stream: std::os::unix::net::UnixStream, timeout: Duration) -> String {
+    use std::{io::Read, os::fd::AsRawFd};
     let deadline = Instant::now() + timeout;
+    stream.set_nonblocking(true).unwrap();
+    let mut line = Vec::new();
+    let mut chunk = [0; 4096];
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(!remaining.is_zero(), "timed out waiting for socket reply");
+        match stream.read(&mut chunk) {
+            Ok(0) => panic!("socket closed before reply newline"),
+            Ok(n) => {
+                if let Some(end) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    line.extend_from_slice(&chunk[..=end]);
+                    return String::from_utf8(line).unwrap();
+                }
+                line.extend_from_slice(&chunk[..n]);
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("socket read: {e}"),
+        }
         let mut ready = libc::pollfd {
             fd: stream.as_raw_fd(),
             events: libc::POLLIN,
@@ -2674,15 +2688,20 @@ fn read_line_with_poll(stream: std::os::unix::net::UnixStream, timeout: Duration
                 std::io::ErrorKind::Interrupted,
                 "socket poll: {err}"
             );
-            continue;
         }
-        assert_eq!(rc, 1, "timed out waiting for socket reply");
-        break;
     }
-    stream.set_read_timeout(Some(timeout)).unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    line
+}
+
+#[test]
+fn pane_reply_reads_complete_line_after_peer_close() {
+    use std::os::unix::net::UnixStream;
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server.write_all(b"reply\ntrailing").unwrap();
+    drop(server);
+    assert_eq!(
+        read_line_with_poll(client, Duration::from_secs(2)),
+        "reply\n"
+    );
 }
 
 fn read_pane(f: &Fixture, generation: u64) -> Value {
