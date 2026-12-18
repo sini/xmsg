@@ -1,4 +1,6 @@
 """Generated-only classifier conformance. Stdio drives the synthetic adapters."""
+import sys
+
 import grpc
 
 from xmsg.sessions.v1 import control_pb2 as c
@@ -64,6 +66,18 @@ def denied(stream):
 
 
 assert __debug__
+if len(sys.argv) == 3 and sys.argv[1] == "claude-hook":
+    rows, _ = snapshot()
+    approval = prepare(rows[sys.argv[2].encode()], "native-hook")
+    submitted = commit(approval)
+    assert submitted.receipt.effect == c.EFFECT_UNKNOWN
+    assert ControlsStub(channel).Lookup(approval.command.key, **options) == submitted
+    assert commit(approval) == submitted
+    assert not facts().facts
+    assert not snapshot()[0]
+    channel.close()
+    sys.exit(0)
+
 first = next(watch(page_size=1)).snapshot
 assert len(first.pending) == 1 and first.next_before
 step("revoked")

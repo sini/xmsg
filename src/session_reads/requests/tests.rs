@@ -334,6 +334,17 @@ async fn exercise(managed: bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the generated Python client"]
 async fn public_request_peer() {
+    for (id, choice) in [
+        ("inside", PermissionDecision::AllowOnce),
+        ("outside", PermissionDecision::Deny),
+    ] {
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            generated_classifier_keeps_claude_hook_submission_unknown(id, choice),
+        )
+        .await
+        .unwrap();
+    }
     revoke_at_release().await;
     after_reservation(false, false).await;
     after_reservation(true, false).await;
@@ -579,4 +590,96 @@ async fn after_reservation(expire: bool, ambiguous: bool) {
         Some(command_result::Result::Receipt(receipt))
     );
     assert_eq!(native.0.lock().unwrap().calls, 1);
+}
+
+async fn generated_classifier_keeps_claude_hook_submission_unknown(
+    id: &str,
+    choice: PermissionDecision,
+) {
+    use super::claude_hook::ClaudeHook;
+    use tokio::sync::oneshot;
+
+    let request = reference(false, id);
+    let witness = Witness {
+        binding: [7; 32],
+        relation: if id == "inside" {
+            WorkspaceRelation::Inside
+        } else {
+            WorkspaceRelation::Outside
+        },
+    };
+    for version in ["2.1.347", "2.1.348"] {
+        let (send, receive) = oneshot::channel();
+        let hook = ClaudeHook::new(version, request.clone(), witness.clone(), send);
+        assert_eq!(hook.current(&request).is_some(), version == "2.1.347");
+        drop(receive);
+        assert!(hook.current(&request).is_none());
+        assert!(matches!(
+            hook.answer(&request, &witness, PermissionDecision::AllowOnce),
+            Answer::Stale
+        ));
+    }
+    let (send, receive) = oneshot::channel();
+    let adapter = Arc::new(ClaudeHook::new("2.1.347", request.clone(), witness, send));
+    let source = Source::new(
+        Connection::open_in_memory().unwrap(),
+        "node".into(),
+        "one".into(),
+        target(false),
+        |peer| (peer.0 == b"classifier").then(access),
+        adapter,
+    )
+    .unwrap();
+    publish(&source, &Fixture(Mutex::default()), false, id).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let token = hex::encode(opaque().unwrap());
+    let expected = token.clone();
+    let auth = move |mut req: Request<()>| {
+        if req
+            .metadata()
+            .get("x-fixture")
+            .and_then(|value| value.to_str().ok())
+            != Some(expected.as_str())
+        {
+            return Err(Status::unauthenticated("test peer"));
+        }
+        req.extensions_mut().insert(Peer(b"classifier".to_vec()));
+        Ok(req)
+    };
+    let task = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(RequestsServer::with_interceptor(
+                source.clone(),
+                auth.clone(),
+            ))
+            .add_service(ControlsServer::with_interceptor(
+                source.clone(),
+                auth.clone(),
+            ))
+            .add_service(DecisionHistoryServer::with_interceptor(source, auth))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let mut command = tokio::process::Command::new(
+        std::env::var_os("XMSG_READ_PYTHON").expect("use the generated bindings environment"),
+    );
+    #[cfg(target_os = "macos")]
+    crate::spawn::cloexec_inherited_fds(&mut command);
+    let mut child = command
+        .args(["proto/client/request_peer.py", "claude-hook", id])
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{address} {token}\n").as_bytes())
+        .await
+        .unwrap();
+    assert!(child.wait().await.unwrap().success());
+    assert_eq!(receive.await.unwrap(), choice);
+    task.abort();
+    let _ = task.await;
 }

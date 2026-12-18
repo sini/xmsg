@@ -362,6 +362,20 @@ export XMSG_READ_PYTHON="$(nix build --no-link --print-out-paths -f proto/defaul
 cargo test --locked --features mc-contracts --lib -- --ignored --exact session_reads::requests::tests::public_request_peer
 ```
 
+### Staged Claude permission hook
+
+The Claude adapter represents a single live `PermissionRequest` invocation.
+Its decision capability is scoped to Claude Code 2.1.347. The hook host
+withdraws the request when the invocation ends before submission. The adapter
+consumes the response channel once, and a successful submission remains
+`UNKNOWN` on Commit and Lookup. Claude Code 2.1.347 omits `tool_use_id` from
+`PermissionRequest`, so a later result cannot be uniquely correlated by
+`prompt_id` or input digest.
+
+The generated Python classifier fixture uses a disposable one-shot channel to
+verify this receipt and replay behavior. Native Claude hook registration is
+outside that fixture.
+
 ## Collector process integration
 
 Build with `read-grpc` and opt in with `observe-collector --read-grpc-listen`
