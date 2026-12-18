@@ -9,7 +9,7 @@ The [daemon protocol and Rust client reference](/reference/service-client/) docu
 
 ## Merged, not yet released
 
-The checked-in generated contract publishes versioned Protobuf definitions under `proto/`, generated Rust, TypeScript and Python bindings, and a contract drift check alongside behavioral tests. An SDK handles encoding and transport; it still has to implement the documented behavior for retries, refusal, expiry and recovery. A client written outside this repository can test that behavior against the same contract.
+The checked-in generated contract publishes versioned Protobuf definitions under `proto/`, checked-in Rust and TypeScript bindings, build-generated Python stubs, and a contract drift check alongside behavioral tests. An SDK handles encoding and transport; it still has to implement the documented behavior for retries, refusal, expiry and recovery. A client written outside this repository can test that behavior against the same contract.
 
 ## In testing
 
