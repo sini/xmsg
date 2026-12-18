@@ -4830,6 +4830,107 @@ mod tests {
         assert!(found.get("activity").is_none(), "{found}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn gate_r2_restart_cannot_restamp_old_boot_activity() {
+        const NONCE: &str = "0123456789abcdef0123456789abcdef";
+        const FORK_NONCE: &str = "fedcba9876543210fedcba9876543210";
+        const SESSION: &str = "0199cecf-5000-7000-8000-00000000c1c1";
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        let proc_root = dir.path().join("proc");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(proc_root.join("sys/kernel/random")).unwrap();
+        fs::write(proc_root.join("sys/kernel/random/boot_id"), "boot-1\n").unwrap();
+        let mut state = test_app_state();
+        state.sessions_dirs = vec![sessions.clone()];
+        state.agy_config.proc_root = proc_root.clone();
+        // The pane (5000) and a second live instance of the same session (7000, `~2`).
+        c1_proc_stat(&proc_root, 5000, "201");
+        c1_session_file(&sessions, 5000, SESSION, "201");
+        c1_proc_stat(&proc_root, 7000, "401");
+        c1_session_file(&sessions, 7000, SESSION, "401");
+        // Another live process that is not the pane.
+        c1_proc_stat(&proc_root, 6000, "301");
+        let claims = crate::claim::sync_claims(
+            &state.db,
+            &state.agy_config.proc_root,
+            &state.sessions_dirs,
+            &state.node_name,
+        )
+        .await
+        .unwrap();
+        let claim = |pid: u32| claims.iter().find(|(c, _)| c.pid == pid).unwrap().0.clone();
+        let (pane, fork) = (claim(5000), claim(7000));
+        assert_eq!(pane.address(), SESSION, "the pane holds the bare id");
+        assert_ne!(
+            fork.address(),
+            SESSION,
+            "the second instance is an `~N` address"
+        );
+        record_executor_launch(&state, Some(NONCE), &pane.address(), "claude", &pane.reg());
+        record_executor_launch(
+            &state,
+            Some(FORK_NONCE),
+            &fork.address(),
+            "claude",
+            &fork.reg(),
+        );
+        let epoch = {
+            let db = state.db.lock().unwrap();
+            crate::activity::store::ensure_meta(&db).unwrap().0
+        };
+        let set_row = |owner_pid: u32,
+                       owner_started_at: i64,
+                       owner_boot_id: Option<&str>,
+                       ended_at: Option<i64>| {
+            let db = state.db.lock().unwrap();
+            db.execute(
+                "INSERT OR REPLACE INTO session_activity(address,harness,incarnation,owner_pid,owner_started_at,owner_boot_id,state,open_correlations,changed_at,fresh_at,ended_at)
+                 VALUES(?1,'claude',?2,?3,?4,?5,'idle','[]',1,1,?6)",
+                rusqlite::params![
+                    SESSION,
+                    owner_started_at,
+                    owner_pid,
+                    owner_started_at,
+                    owner_boot_id,
+                    ended_at
+                ],
+            )
+            .unwrap();
+        };
+        let lookup = |nonce: &'static str, pid: u32| {
+            let state = &state;
+            async move { lookup_executor_launch(state, nonce, pid).await.unwrap() }
+        };
+        let address = format!("{SESSION}@{}", state.node_name);
+
+        // One live tag, the activity row owned by the pane on the current boot: attested.
+        set_row(5000, 201, Some("boot-1"), None);
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert_eq!(
+            found["activity"],
+            serde_json::json!({"state_epoch": epoch, "incarnation": 201}),
+            "{found}"
+        );
+        // Boot mismatch with identical live PID + start_time: address-only fallback, no activity.
+        set_row(5000, 201, Some("boot-0"), None);
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert!(found.get("activity").is_none(), "{found}");
+        let boot = crate::process_identity::launch_boot_id().expect("Linux boot id");
+        fs::write(proc_root.join("sys/kernel/random/boot_id"), format!("{boot}\n")).unwrap();
+        {
+            let mut db = state.db.lock().unwrap();
+            db.execute("UPDATE session_activity SET state='working' WHERE address=?1", [SESSION]).unwrap();
+            crate::activity::store::apply_restart_policy(&mut db, |_| true, 2).unwrap();
+        }
+        let found = lookup(NONCE, 5000).await;
+        assert_eq!(found["address"], address.as_str());
+        assert!(found.get("activity").is_none(), "restart restamped stale activity: {found}");
+    }
+
     fn count_session_tags(state: &AppState) -> i64 {
         let db = state.db.lock().unwrap();
         db.query_row("SELECT COUNT(*) FROM session_tag", [], |r| r.get(0))
