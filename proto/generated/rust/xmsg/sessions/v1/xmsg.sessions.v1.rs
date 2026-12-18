@@ -882,7 +882,21 @@ pub mod request_scope {
         }
     }
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+/// Each kind occurs at most once. Unknown cases are never decision evidence.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PolicyFact {
+    #[prost(oneof = "policy_fact::Fact", tags = "1")]
+    pub fact: ::core::option::Option<policy_fact::Fact>,
+}
+/// Nested message and enum types in `PolicyFact`.
+pub mod policy_fact {
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Fact {
+        #[prost(enumeration = "super::WorkspaceRelation", tag = "1")]
+        WorkspaceRelation(i32),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PendingRequest {
     #[prost(message, optional, tag = "1")]
     pub request: ::core::option::Option<RequestRef>,
@@ -897,9 +911,9 @@ pub struct PendingRequest {
     pub allowed: ::prost::alloc::vec::Vec<i32>,
     #[prost(int64, optional, tag = "6")]
     pub expires_unix_ms: ::core::option::Option<i64>,
-    /// Subject to current review visibility.
-    #[prost(enumeration = "WorkspaceRelation", tag = "7")]
-    pub workspace_relation: i32,
+    /// At most 8 entries and 256 encoded bytes including field tags and lengths.
+    #[prost(message, repeated, tag = "7")]
+    pub policy_facts: ::prost::alloc::vec::Vec<PolicyFact>,
 }
 /// Recheck membership and visibility at release, including cached continuations.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -918,7 +932,7 @@ pub struct RequestReady {
     #[prost(bytes = "vec", tag = "1")]
     pub after: ::prost::alloc::vec::Vec<u8>,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RequestChange {
     /// Persist atomically with the applied change.
     #[prost(bytes = "vec", tag = "1")]
@@ -928,7 +942,7 @@ pub struct RequestChange {
 }
 /// Nested message and enum types in `RequestChange`.
 pub mod request_change {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Change {
         #[prost(message, tag = "2")]
         Upsert(super::PendingRequest),

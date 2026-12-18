@@ -14,7 +14,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/sessions/v1/requests.proto.
  */
 export const file_xmsg_sessions_v1_requests: GenFile = /*@__PURE__*/
-  fileDesc("Ch94bXNnL3Nlc3Npb25zL3YxL3JlcXVlc3RzLnByb3RvEhB4bXNnLnNlc3Npb25zLnYxInkKEFJlcXVlc3RTZWxlY3Rpb24SEQoJc291cmNlX2lkGAEgASgJEhAKCHNjb3BlX2lkGAIgASgJEhAKBmJlZm9yZRgDIAEoDEgAEg8KBWFmdGVyGAQgASgMSAASEQoJcGFnZV9zaXplGAUgASgNQgoKCHBvc2l0aW9uItACCgxSZXF1ZXN0U2NvcGUSOQoIcmVzb3VyY2UYASABKA4yJy54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RTY29wZS5SZXNvdXJjZRIUCgxyZXNvdXJjZV9yZWYYAiABKAwSNQoGZXh0ZW50GAMgASgOMiUueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2NvcGUuRXh0ZW50InsKCFJlc291cmNlEhgKFFJFU09VUkNFX1VOU1BFQ0lGSUVEEAASFAoQUkVTT1VSQ0VfUFJPQ0VTUxABEhEKDVJFU09VUkNFX0ZJTEUQAhIWChJSRVNPVVJDRV9ESVJFQ1RPUlkQAxIUChBSRVNPVVJDRV9ORVRXT1JLEAQiOwoGRXh0ZW50EhYKEkVYVEVOVF9VTlNQRUNJRklFRBAAEhkKFUVYVEVOVF9TSU5HTEVfUkVRVUVTVBABIoEDCg5QZW5kaW5nUmVxdWVzdBItCgdyZXF1ZXN0GAEgASgLMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVmEi4KBmFjdGlvbhgCIAEoDjIeLnhtc2cuc2Vzc2lvbnMudjEuUmV2aWV3QWN0aW9uEi0KBXNjb3BlGAMgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2NvcGUSNwoKY2FwYWJpbGl0eRgEIAEoDjIjLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdENhcGFiaWxpdHkSNQoHYWxsb3dlZBgFIAMoDjIkLnhtc2cuc2Vzc2lvbnMudjEuUGVybWlzc2lvbkRlY2lzaW9uEhwKD2V4cGlyZXNfdW5peF9tcxgGIAEoA0gAiAEBEj8KEndvcmtzcGFjZV9yZWxhdGlvbhgHIAEoDjIjLnhtc2cuc2Vzc2lvbnMudjEuV29ya3NwYWNlUmVsYXRpb25CEgoQX2V4cGlyZXNfdW5peF9tcyJZCg9SZXF1ZXN0U25hcHNob3QSMQoHcGVuZGluZxgBIAMoCzIgLnhtc2cuc2Vzc2lvbnMudjEuUGVuZGluZ1JlcXVlc3QSEwoLbmV4dF9iZWZvcmUYAiABKAwiHQoMUmVxdWVzdFJlYWR5Eg0KBWFmdGVyGAEgASgMIskBCg1SZXF1ZXN0Q2hhbmdlEg0KBWFmdGVyGAEgASgMEjIKBnVwc2VydBgCIAEoCzIgLnhtc2cuc2Vzc2lvbnMudjEuUGVuZGluZ1JlcXVlc3RIABIvCgdyZW1vdmVkGAMgASgLMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVmSAASOgoSZGVjaXNpb25fd2l0aGRyYXduGAQgASgLMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVmSABCCAoGY2hhbmdlIt8BCgxSZXF1ZXN0RnJhbWUSNQoIc25hcHNob3QYASABKAsyIS54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RTbmFwc2hvdEgAEi8KBXJlYWR5GAIgASgLMh4ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0UmVhZHlIABIxCgZjaGFuZ2UYAyABKAsyHy54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RDaGFuZ2VIABIrCgNnYXAYBCABKA4yHC54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RHYXBIAEIHCgVmcmFtZSp7ChFSZXF1ZXN0Q2FwYWJpbGl0eRIiCh5SRVFVRVNUX0NBUEFCSUxJVFlfVU5TUEVDSUZJRUQQABIjCh9SRVFVRVNUX0NBUEFCSUxJVFlfT0JTRVJWRV9PTkxZEAESHQoZUkVRVUVTVF9DQVBBQklMSVRZX0RFQ0lERRACKrsBChFXb3Jrc3BhY2VSZWxhdGlvbhIiCh5XT1JLU1BBQ0VfUkVMQVRJT05fVU5TUEVDSUZJRUQQABIdChlXT1JLU1BBQ0VfUkVMQVRJT05fSU5TSURFEAESHgoaV09SS1NQQUNFX1JFTEFUSU9OX09VVFNJREUQAhIfChtXT1JLU1BBQ0VfUkVMQVRJT05fV0lUSEhFTEQQAxIiCh5XT1JLU1BBQ0VfUkVMQVRJT05fVU5BVkFJTEFCTEUQBCqbAQoKUmVxdWVzdEdhcBIbChdSRVFVRVNUX0dBUF9VTlNQRUNJRklFRBAAEhkKFVJFUVVFU1RfR0FQX1JFVEVOVElPThABEh0KGVJFUVVFU1RfR0FQX0VQT0NIX0NIQU5HRUQQAhIWChJSRVFVRVNUX0dBUF9MQUdHRUQQAxIeChpSRVFVRVNUX0dBUF9SRVNFVF9SRVFVSVJFRBAEMlkKCFJlcXVlc3RzEk0KBVdhdGNoEiIueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2VsZWN0aW9uGh4ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0RnJhbWUwAWIGcHJvdG8z", [file_xmsg_sessions_v1_control, file_xmsg_sessions_v1_decision_history]);
+  fileDesc("Ch94bXNnL3Nlc3Npb25zL3YxL3JlcXVlc3RzLnByb3RvEhB4bXNnLnNlc3Npb25zLnYxInkKEFJlcXVlc3RTZWxlY3Rpb24SEQoJc291cmNlX2lkGAEgASgJEhAKCHNjb3BlX2lkGAIgASgJEhAKBmJlZm9yZRgDIAEoDEgAEg8KBWFmdGVyGAQgASgMSAASEQoJcGFnZV9zaXplGAUgASgNQgoKCHBvc2l0aW9uItACCgxSZXF1ZXN0U2NvcGUSOQoIcmVzb3VyY2UYASABKA4yJy54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RTY29wZS5SZXNvdXJjZRIUCgxyZXNvdXJjZV9yZWYYAiABKAwSNQoGZXh0ZW50GAMgASgOMiUueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U2NvcGUuRXh0ZW50InsKCFJlc291cmNlEhgKFFJFU09VUkNFX1VOU1BFQ0lGSUVEEAASFAoQUkVTT1VSQ0VfUFJPQ0VTUxABEhEKDVJFU09VUkNFX0ZJTEUQAhIWChJSRVNPVVJDRV9ESVJFQ1RPUlkQAxIUChBSRVNPVVJDRV9ORVRXT1JLEAQiOwoGRXh0ZW50EhYKEkVYVEVOVF9VTlNQRUNJRklFRBAAEhkKFUVYVEVOVF9TSU5HTEVfUkVRVUVTVBABIlcKClBvbGljeUZhY3QSQQoSd29ya3NwYWNlX3JlbGF0aW9uGAEgASgOMiMueG1zZy5zZXNzaW9ucy52MS5Xb3Jrc3BhY2VSZWxhdGlvbkgAQgYKBGZhY3Qi9AIKDlBlbmRpbmdSZXF1ZXN0Ei0KB3JlcXVlc3QYASABKAsyHC54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RSZWYSLgoGYWN0aW9uGAIgASgOMh4ueG1zZy5zZXNzaW9ucy52MS5SZXZpZXdBY3Rpb24SLQoFc2NvcGUYAyABKAsyHi54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RTY29wZRI3CgpjYXBhYmlsaXR5GAQgASgOMiMueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0Q2FwYWJpbGl0eRI1CgdhbGxvd2VkGAUgAygOMiQueG1zZy5zZXNzaW9ucy52MS5QZXJtaXNzaW9uRGVjaXNpb24SHAoPZXhwaXJlc191bml4X21zGAYgASgDSACIAQESMgoMcG9saWN5X2ZhY3RzGAcgAygLMhwueG1zZy5zZXNzaW9ucy52MS5Qb2xpY3lGYWN0QhIKEF9leHBpcmVzX3VuaXhfbXMiWQoPUmVxdWVzdFNuYXBzaG90EjEKB3BlbmRpbmcYASADKAsyIC54bXNnLnNlc3Npb25zLnYxLlBlbmRpbmdSZXF1ZXN0EhMKC25leHRfYmVmb3JlGAIgASgMIh0KDFJlcXVlc3RSZWFkeRINCgVhZnRlchgBIAEoDCLJAQoNUmVxdWVzdENoYW5nZRINCgVhZnRlchgBIAEoDBIyCgZ1cHNlcnQYAiABKAsyIC54bXNnLnNlc3Npb25zLnYxLlBlbmRpbmdSZXF1ZXN0SAASLwoHcmVtb3ZlZBgDIAEoCzIcLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdFJlZkgAEjoKEmRlY2lzaW9uX3dpdGhkcmF3bhgEIAEoCzIcLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdFJlZkgAQggKBmNoYW5nZSLfAQoMUmVxdWVzdEZyYW1lEjUKCHNuYXBzaG90GAEgASgLMiEueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0U25hcHNob3RIABIvCgVyZWFkeRgCIAEoCzIeLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdFJlYWR5SAASMQoGY2hhbmdlGAMgASgLMh8ueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0Q2hhbmdlSAASKwoDZ2FwGAQgASgOMhwueG1zZy5zZXNzaW9ucy52MS5SZXF1ZXN0R2FwSABCBwoFZnJhbWUqewoRUmVxdWVzdENhcGFiaWxpdHkSIgoeUkVRVUVTVF9DQVBBQklMSVRZX1VOU1BFQ0lGSUVEEAASIwofUkVRVUVTVF9DQVBBQklMSVRZX09CU0VSVkVfT05MWRABEh0KGVJFUVVFU1RfQ0FQQUJJTElUWV9ERUNJREUQAiq7AQoRV29ya3NwYWNlUmVsYXRpb24SIgoeV09SS1NQQUNFX1JFTEFUSU9OX1VOU1BFQ0lGSUVEEAASHQoZV09SS1NQQUNFX1JFTEFUSU9OX0lOU0lERRABEh4KGldPUktTUEFDRV9SRUxBVElPTl9PVVRTSURFEAISHwobV09SS1NQQUNFX1JFTEFUSU9OX1dJVEhIRUxEEAMSIgoeV09SS1NQQUNFX1JFTEFUSU9OX1VOQVZBSUxBQkxFEAQqmwEKClJlcXVlc3RHYXASGwoXUkVRVUVTVF9HQVBfVU5TUEVDSUZJRUQQABIZChVSRVFVRVNUX0dBUF9SRVRFTlRJT04QARIdChlSRVFVRVNUX0dBUF9FUE9DSF9DSEFOR0VEEAISFgoSUkVRVUVTVF9HQVBfTEFHR0VEEAMSHgoaUkVRVUVTVF9HQVBfUkVTRVRfUkVRVUlSRUQQBDJZCghSZXF1ZXN0cxJNCgVXYXRjaBIiLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdFNlbGVjdGlvbhoeLnhtc2cuc2Vzc2lvbnMudjEuUmVxdWVzdEZyYW1lMAFiBnByb3RvMw", [file_xmsg_sessions_v1_control, file_xmsg_sessions_v1_decision_history]);
 
 /**
  * @generated from message xmsg.sessions.v1.RequestSelection
@@ -155,6 +155,31 @@ export const RequestScope_ExtentSchema: GenEnum<RequestScope_Extent> = /*@__PURE
   enumDesc(file_xmsg_sessions_v1_requests, 1, 1);
 
 /**
+ * Each kind occurs at most once. Unknown cases are never decision evidence.
+ *
+ * @generated from message xmsg.sessions.v1.PolicyFact
+ */
+export type PolicyFact = Message<"xmsg.sessions.v1.PolicyFact"> & {
+  /**
+   * @generated from oneof xmsg.sessions.v1.PolicyFact.fact
+   */
+  fact: {
+    /**
+     * @generated from field: xmsg.sessions.v1.WorkspaceRelation workspace_relation = 1;
+     */
+    value: WorkspaceRelation;
+    case: "workspaceRelation";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.PolicyFact.
+ * Use `create(PolicyFactSchema)` to create a new message.
+ */
+export const PolicyFactSchema: GenMessage<PolicyFact> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_requests, 2);
+
+/**
  * @generated from message xmsg.sessions.v1.PendingRequest
  */
 export type PendingRequest = Message<"xmsg.sessions.v1.PendingRequest"> & {
@@ -191,11 +216,11 @@ export type PendingRequest = Message<"xmsg.sessions.v1.PendingRequest"> & {
   expiresUnixMs?: bigint | undefined;
 
   /**
-   * Subject to current review visibility.
+   * At most 8 entries and 256 encoded bytes including field tags and lengths.
    *
-   * @generated from field: xmsg.sessions.v1.WorkspaceRelation workspace_relation = 7;
+   * @generated from field: repeated xmsg.sessions.v1.PolicyFact policy_facts = 7;
    */
-  workspaceRelation: WorkspaceRelation;
+  policyFacts: PolicyFact[];
 };
 
 /**
@@ -203,7 +228,7 @@ export type PendingRequest = Message<"xmsg.sessions.v1.PendingRequest"> & {
  * Use `create(PendingRequestSchema)` to create a new message.
  */
 export const PendingRequestSchema: GenMessage<PendingRequest> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_requests, 2);
+  messageDesc(file_xmsg_sessions_v1_requests, 3);
 
 /**
  * Recheck membership and visibility at release, including cached continuations.
@@ -231,7 +256,7 @@ export type RequestSnapshot = Message<"xmsg.sessions.v1.RequestSnapshot"> & {
  * Use `create(RequestSnapshotSchema)` to create a new message.
  */
 export const RequestSnapshotSchema: GenMessage<RequestSnapshot> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_requests, 3);
+  messageDesc(file_xmsg_sessions_v1_requests, 4);
 
 /**
  * On resume, echo the final replayed change token, or the input after if none.
@@ -251,7 +276,7 @@ export type RequestReady = Message<"xmsg.sessions.v1.RequestReady"> & {
  * Use `create(RequestReadySchema)` to create a new message.
  */
 export const RequestReadySchema: GenMessage<RequestReady> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_requests, 4);
+  messageDesc(file_xmsg_sessions_v1_requests, 5);
 
 /**
  * @generated from message xmsg.sessions.v1.RequestChange
@@ -297,7 +322,7 @@ export type RequestChange = Message<"xmsg.sessions.v1.RequestChange"> & {
  * Use `create(RequestChangeSchema)` to create a new message.
  */
 export const RequestChangeSchema: GenMessage<RequestChange> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_requests, 5);
+  messageDesc(file_xmsg_sessions_v1_requests, 6);
 
 /**
  * @generated from message xmsg.sessions.v1.RequestFrame
@@ -340,7 +365,7 @@ export type RequestFrame = Message<"xmsg.sessions.v1.RequestFrame"> & {
  * Use `create(RequestFrameSchema)` to create a new message.
  */
 export const RequestFrameSchema: GenMessage<RequestFrame> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_requests, 6);
+  messageDesc(file_xmsg_sessions_v1_requests, 7);
 
 /**
  * @generated from enum xmsg.sessions.v1.RequestCapability
