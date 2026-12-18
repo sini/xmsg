@@ -2146,10 +2146,13 @@ export class RosterRenderer {
       ? "No supported transcript is associated with this session."
       : descriptor.state !== "registered" ? "Waiting for a registered session."
       : node.status !== "healthy" ? "Node status is stale or unavailable."
+      : cb.hideProtectedText ? "Waiting for scope confirmation."
       : !cb.harness ? "Transcript access is not advertised for this connection." : undefined;
     const transcript = section("transcript", "Harness history",
       transcriptUnavailable ?? "Recorded transcript. Each page is requested from its node.");
-    if (cb.harness && !transcriptUnavailable) transcript.appendChild(renderHarnessTranscript(cb.harness));
+    if (cb.harness && !cb.hideProtectedText && !transcriptUnavailable) {
+      transcript.appendChild(renderHarnessTranscript(cb.harness));
+    }
     return sources;
   }
 

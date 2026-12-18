@@ -2406,15 +2406,34 @@ def cell_older_page_reconnect_reissue(browser, origin, fx):
 
         fx.hold_harness = True
         fx.held_harness = []
-        body.evaluate("el => { el.scrollTop = 12; el.dispatchEvent(new Event('scroll')); }")
+        anchor = body.locator("[data-harness-row='-20']")
+        old_anchor_top = body.evaluate("""el => {
+            el.scrollTop = 12;
+            el.dispatchEvent(new Event('scroll'));
+            return el.querySelector('[data-harness-row="-20"]').getBoundingClientRect().top - el.getBoundingClientRect().top;
+        }""")
         wait_for(lambda: len(fx.held_harness) == 1, ms=5000, what="held older harness_transcript")
         assert fx.held_harness[0][1].get("cursor") == "a" * 32, fx.held_harness
 
         before_harness_reconn = len(fx.frames)
         conns = len(fx.conns)
         fx.hold_harness = False
+        fx.hold_continuity = True
+        fx.held_continuity = None
         ws_send_close(fx.conns[-1], 4401, "lease_expired")
-        wait_for(lambda: len(fx.conns) > conns, ms=15000, what="reconnect after held harness")
+        wait_for(lambda: fx.held_continuity is not None, ms=15000, what="held continuity_ready before archive reissue")
+        # Before final continuity_ready confirmation: archive contents stay hidden and cursor is not reissued.
+        expect(body).to_have_count(0, timeout=5000)
+        assert not any(
+            m.get("type") == "harness_transcript" and m.get("cursor") == "a" * 32
+            for m in fx.frames[before_harness_reconn:]
+        ), f"archive cursor must not reissue before continuity_ready: {fx.frames[before_harness_reconn:]}"
+
+        conn_h, sub_h = fx.held_continuity
+        fx.hold_continuity = False
+        ws_send_text(conn_h, json.dumps({
+            "v": 1, "type": "continuity_ready", "sub": sub_h, "read_scope": full_scope,
+        }))
         wait_for(
             lambda: any(
                 m.get("type") == "harness_transcript"
@@ -2427,9 +2446,36 @@ def cell_older_page_reconnect_reissue(browser, origin, fx):
         )
         expect(body.locator("[data-harness-row]")).to_have_count(21, timeout=5000)
         expect(body).to_contain_text("Older archive turn", timeout=5000)
+        new_anchor_top = body.evaluate(
+            "el => el.querySelector('[data-harness-row=\"-20\"]').getBoundingClientRect().top - el.getBoundingClientRect().top"
+        )
+        assert abs(new_anchor_top - old_anchor_top) <= 2, (
+            f"scroll anchor must survive hidden interval without jumping to tail: old={old_anchor_top}, new={new_anchor_top}"
+        )
+
+        # 3. Loss of final scope: held content stays hidden and old cursor is never reissued.
+        before_loss = len(fx.frames)
+        fx.hold_continuity = True
+        fx.held_continuity = None
+        ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        wait_for(lambda: fx.held_continuity is not None, ms=15000, what="held continuity_ready before scope loss")
+        expect(body).to_have_count(0, timeout=5000)
+        conn_l, sub_l = fx.held_continuity
+        fx.hold_continuity = False
+        ws_send_text(conn_l, json.dumps({
+            "v": 1, "type": "continuity_ready", "sub": sub_l, "read_scope": None,
+        }))
+        page.wait_for_timeout(200)
+        expect(body).to_have_count(0, timeout=5000)
+        assert not any(
+            m.get("type") == "harness_transcript"
+            for m in fx.frames[before_loss:]
+        ), f"archive transcript must not reissue after scope loss: {fx.frames[before_loss:]}"
     finally:
         fx.read_scope = None
         fx.continuity_scope = None
+        fx.hold_continuity = False
+        fx.held_continuity = None
         fx.history_before = None
         fx.hold_history = False
         fx.held_history = []
@@ -2509,6 +2555,8 @@ REPO = Path(__file__).resolve().parent.parent
 MUTANTS = [
     ("reconnect-discard-older-pages", "reconnect: an in-flight older history or archive transcript page is reissued after same-scope reconnect", "main.ts",
      "      this.suspendHarnessView();", "      this.harnessView = null;"),
+    ("reconnect-render-unconfirmed-harness", "reconnect: an in-flight older history or archive transcript page is reissued after same-scope reconnect", "main.ts",
+     "      harness: target && !hideProtectedText ? {", "      harness: target ? {"),
     ("control-terminal-clean-close", "control recovery clean", "main.ts",
      "    this.scheduleBackoff();\n  }\n\n  private stopForReauth", "    if (code !== 1000) this.scheduleBackoff();\n  }\n\n  private stopForReauth"),
     ("control-no-liveness", "control recovery silent", "socket-retry.ts",

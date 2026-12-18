@@ -98,6 +98,7 @@ class MissionControlClient {
     pendingCursor?: string;
     retryPending?: boolean;
     retryCursor?: string;
+    savedScroll?: { row: number; top: number; scrollTop: number };
     page?: HarnessPage;
     error?: string;
     expanded: Set<number>;
@@ -266,6 +267,10 @@ class MissionControlClient {
     const oldRow = oldHarness?.querySelector<HTMLElement>("[data-harness-row]");
     const row = Number(oldRow?.dataset.harnessRow);
     const top = oldHarness && oldRow && harnessRowTop(oldHarness, row);
+    const hideProtectedText = this.continuityPending || this.textHalted;
+    if (hideProtectedText && this.harnessView && oldHarness && oldRow && typeof top === "number") {
+      this.harnessView.savedScroll = { row, top, scrollTop: oldHarness.scrollTop };
+    }
     this.renderer.render(this.store, Date.now(), {
       onSelectNode: (nodeName) => {
         this.pendingLaunch = null;
@@ -334,7 +339,7 @@ class MissionControlClient {
         this.renderNow();
       },
       paneNodes: this.paneNodes,
-      harness: target ? {
+      harness: target && !hideProtectedText ? {
         view: this.harnessView,
         toggle: () => {
           if (this.harnessView) {
@@ -409,9 +414,19 @@ class MissionControlClient {
     });
     const harness = this.liveRoot.querySelector<HTMLElement>("[data-harness-scroll]");
     if (harness && this.harnessView?.page?.newest_first) {
-      const moved = harnessRowTop(harness, row);
-      harness.scrollTop = typeof top === "number" && moved !== undefined
-        ? harness.scrollTop + moved - top : harness.scrollHeight;
+      if (typeof top === "number") {
+        const moved = harnessRowTop(harness, row);
+        harness.scrollTop = moved !== undefined
+          ? harness.scrollTop + moved - top : harness.scrollHeight;
+      } else if (this.harnessView.savedScroll) {
+        const saved = this.harnessView.savedScroll;
+        this.harnessView.savedScroll = undefined;
+        const moved = harnessRowTop(harness, saved.row);
+        harness.scrollTop = moved !== undefined
+          ? harness.scrollTop + moved - saved.top : saved.scrollTop;
+      } else {
+        harness.scrollTop = harness.scrollHeight;
+      }
       harness.dataset.harnessScrollTop = String(harness.scrollTop);
     }
     this.readText();
@@ -543,8 +558,9 @@ class MissionControlClient {
   private loadHarnessPage(cursor?: string): void {
     const view = this.harnessView;
     const target = this.harnessTarget();
-    if (!view || !target || view.pending !== undefined || view.key !== target.key || view.node !== target.node ||
-        view.session !== target.session || (cursor !== undefined && cursor !== view.page?.next_cursor)) return;
+    if (!view || !target || this.textHalted || this.continuityPending || view.pending !== undefined ||
+        view.key !== target.key || view.node !== target.node || view.session !== target.session ||
+        (cursor !== undefined && cursor !== view.page?.next_cursor)) return;
     view.pending = this.nextId++;
     view.pendingCursor = cursor;
     view.retryPending = false;
@@ -1924,6 +1940,7 @@ class MissionControlClient {
         }
         if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") {
           if (!this.continuityPending) {
+            this.textHalted = false;
             progress(this.store.tickIntervalMs, true);
             this.backoffAttempt = 0;
             this.readmit4401Active = false;
@@ -1936,6 +1953,7 @@ class MissionControlClient {
         if (msg.type === "snapshot" && msg.final && msg.sub === "fleet") {
           this.applyPendingRoute();
           if (!this.continuityPending) {
+            this.textHalted = false;
             this.confirmedReadScope = undefined;
             progress(this.store.tickIntervalMs, true);
             this.backoffAttempt = 0;
