@@ -215,6 +215,7 @@ class Fixture:
         self.conns = []
         self.closed_conns = []
         self.frames = []
+        self.frames_by_conn = {}
         self.executor_errors = {}
         self.drop_sub_acks = {}
         self.drop_sub_snapshots = {}
@@ -549,8 +550,6 @@ class Fixture:
                     ws_send_text(conn, json.dumps(frame))
             return
         if t == "hello":
-            if self.hold_hello:
-                return
             offered = msg.get("capabilities")
             caps = (["harness_live"] + (["harness_live_errors"] if "harness_live_errors" in offered else [])
                     if self.harness_live else []) if "harness_live" in offered else self.caps()
@@ -1036,6 +1035,7 @@ def make_handler(fx: Fixture):
                 conn.settimeout(60.0)
                 with fx.cond:
                     fx.conns.append(conn)
+                    fx.frames_by_conn[conn] = connection_frames = []
                     fx.cond.notify_all()
                 closing = False
                 try:
@@ -1054,8 +1054,11 @@ def make_handler(fx: Fixture):
                                 continue
                             with fx.cond:
                                 fx.frames.append(msg)
+                                connection_frames.append(msg)
+                                held = fx.hold_hello and msg["type"] == "hello"
                                 fx.cond.notify_all()
-                            fx.reply(conn, msg)
+                            if not held:
+                                fx.reply(conn, msg)
                 except OSError:
                     pass
                 finally:
@@ -5130,22 +5133,30 @@ def cell_mobile_continuity(run, width=390, height=844):
             new MutationObserver(check).observe(document.body, {childList:true, subtree:true});
         }""")
         for attempt, code in enumerate((1006, 4401, 4401), 2):
-            run.fx.hold_hello = True
-            start = len(run.fx.frames)
-            if code == 1006:
-                run.fx.conns[-1].shutdown(2)
-            else:
-                ws_send_close(run.fx.conns[-1], code, "lease_expired")
             with run.fx.cond:
-                assert run.fx.cond.wait_for(lambda: len(frames_of(run.fx, "hello")) >= attempt, timeout=8)
+                run.fx.hold_hello = True
+                previous = run.fx.conns[-1]
+            if code == 1006:
+                previous.shutdown(2)
+            else:
+                ws_send_close(previous, code, "lease_expired")
+            with run.fx.cond:
+                assert run.fx.cond.wait_for(
+                    lambda: len(run.fx.conns) >= attempt and run.fx.frames_by_conn[run.fx.conns[attempt - 1]],
+                    timeout=8,
+                ), f"no first frame on replacement {attempt} after {code}, connections={len(run.fx.conns)}"
+                replacement = run.fx.conns[attempt - 1]
             expect(region.get_by_text("Reconnecting. Showing retained entries.")).to_be_attached()
             expect(page.locator("[data-send]")).to_be_disabled()
             positions.append((f"{code} #{attempt - 1} offline", anchor.evaluate(measure)))
-            pending = [f for f in run.fx.frames[start:] if f["type"] == "hello"]
-            assert len(pending) == 1
-            assert run.fx.frames[start:] == pending
-            run.fx.hold_hello = False
-            run.fx.reply(run.fx.conns[-1], pending[0])
+            # The prior socket can still deliver queued subscriptions during the new handshake.
+            with run.fx.cond:
+                assert len(run.fx.conns) == attempt, f"unexpected reconnect during handshake {attempt}"
+                pending = run.fx.frames_by_conn[replacement]
+                kinds = [frame["type"] for frame in pending]
+                assert kinds == ["hello"], f"replacement {attempt} before admission: {kinds}"
+                run.fx.hold_hello = False
+                run.fx.reply(replacement, pending[0])
             expect(page.locator("[data-send]")).to_be_enabled()
             expect(anchor).to_be_attached()
             expect(tx).to_have_count(42)
@@ -7424,6 +7435,10 @@ MUTANTS = [
     ("mobile-keep-unproven-outgoing", "mobile-unproven-outgoing", "client.ts",
      "private hideUnprovenReads(): void {\n    this.sessionHistory = null;\n    this.clearSends();",
      "private hideUnprovenReads(): void {\n    this.sessionHistory = null;"),
+    ("mobile-premature-subscribe", "mobile-continuity", "client.ts",
+     '      this.emit("status");\n    });\n\n    ws.addEventListener("message",',
+     '      if (this.nextId > 2) this.send({v: 1, type: "subscribe", id: this.nextId++, sub: "early", scope: {kind: "fleet"}});\n'
+     '      this.emit("status");\n    });\n\n    ws.addEventListener("message",'),
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
      "      this.suspendReads();", "      this.suspendReads();\n      this.harness = null;"),
     ("mobile-clear-on-lease-rotation", "mobile-continuity", "client.ts",
@@ -7786,14 +7801,19 @@ def close_browser(browser, server):
     signal.alarm(0)
 
 
-def run_cells(p, args, assets, names, viewport, roster=REPO / "assets/mc-roster"):
+def arm_deadline(engine, phase):
+    signal.signal(signal.SIGALRM, lambda *_: fatal(f"{engine} {phase} exceeded 90s", 124))
     signal.alarm(90)
+
+
+def run_cells(p, args, assets, names, viewport, roster=REPO / "assets/mc-roster"):
+    arm_deadline(args.engine, "startup")
     fx, server, origin = serve(assets, roster)
     browser = launch(p, args.engine, args.chromium)
     failed = []
     try:
         for name in names:
-            signal.alarm(90)
+            arm_deadline(args.engine, f"cell {name}")
             fx.reset()
             fx.attest = name.startswith("flag-")
             try:
