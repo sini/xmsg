@@ -2333,6 +2333,11 @@ fn run_fixture_supervisor_until(
     expires: std::time::Instant,
 ) -> Result<(), SupervisorError> {
     use std::os::fd::FromRawFd;
+    let mut expires = if manifest.accept_probe.is_some() {
+        expires.max(std::time::Instant::now() + Duration::from_secs(10))
+    } else {
+        expires
+    };
     let _lock = unsafe { File::from_raw_fd(manifest.lock_fd) };
     let mut startup = unsafe { UnixStream::from_raw_fd(manifest.startup_fd) };
     private_directory(manifest.socket.parent().ok_or(SupervisorError::Directory)?)?;
@@ -2458,14 +2463,35 @@ fn run_fixture_supervisor_until(
             continue;
         }
         #[cfg(test)]
-        if let Some(probe) = &manifest.accept_probe {
+        let mut accept_signal = if let Some(probe) = &manifest.accept_probe {
             let mut signal = UnixStream::connect(probe)?;
             frame_until(&mut signal, &"accepted", expires)?;
-        }
-        let request_deadline = expires.min(std::time::Instant::now() + Duration::from_secs(3));
+            let mut go = [0u8; 1];
+            DeadlineIo::new(&mut signal, expires)?.read_exact(&mut go)?;
+            expires = std::time::Instant::now() + Duration::from_millis(manifest.max_wall_ms);
+            Some(signal)
+        } else {
+            None
+        };
+        let per_request_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let request_deadline = expires.min(per_request_deadline);
         let request: SupervisorRequest = match read_frame_until(&stream, request_deadline) {
             Ok(r) => r,
-            Err(_) => continue,
+            Err(_) => {
+                #[cfg(test)]
+                if let Some(mut signal) = accept_signal.take() {
+                    let now = std::time::Instant::now();
+                    let reason = if now >= per_request_deadline {
+                        "request_deadline_expired"
+                    } else if now >= expires {
+                        "wall_budget_expired"
+                    } else {
+                        "read_error"
+                    };
+                    let _ = frame_until(&mut signal, &reason, now + Duration::from_secs(1));
+                }
+                continue;
+            }
         };
         hello.running = backend_live(&mut backend, output_fd)?;
         let expected = match &request {
