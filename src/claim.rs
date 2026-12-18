@@ -1156,6 +1156,11 @@ fn claim_commit_lock(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static AFTER_CLAIM_OBSERVATION: std::sync::Arc<dyn Fn() + Send + Sync>;
+}
+
 async fn claim_scan<T>(
     db: &Arc<Mutex<Connection>>,
     proc_root: &Path,
@@ -1198,7 +1203,10 @@ async fn claim_scan<T>(
         }
     }
     let dirs = sessions_dirs.to_dirs();
-    for _ in 0..2 {
+    for retry_delay_ms in [0, 5, 10, 20, 40] {
+        if retry_delay_ms != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(retry_delay_ms)).await;
+        }
         let (claims, subagents) = {
             let conn = db.lock().map_err(claim_db_error)?;
             (
@@ -1206,6 +1214,8 @@ async fn claim_scan<T>(
                 storage::list_all_subagents(&conn).map_err(claim_db_error)?,
             )
         };
+        #[cfg(test)]
+        let after_observation = AFTER_CLAIM_OBSERVATION.try_with(Arc::clone).ok();
         let dirs = dirs.clone();
         let proc_root = proc_root.to_owned();
         let Some((claims, subagents, observations, ready, entries, witnesses)) =
@@ -1222,6 +1232,10 @@ async fn claim_scan<T>(
                     .filter(|sub| !is_subagent_in_turn(&proc_root, sub))
                     .cloned()
                     .collect::<Vec<_>>();
+                #[cfg(test)]
+                if let Some(after_observation) = after_observation {
+                    after_observation();
+                }
                 witnesses_current(&witnesses).then_some((
                     claims,
                     subagents,
@@ -1234,14 +1248,17 @@ async fn claim_scan<T>(
             .await
             .map_err(claim_db_error)?
         else {
+            tracing::debug!("claim registry changed before reconciliation");
             continue;
         };
         let Some(conn) = claim_commit_lock(db)? else {
+            tracing::debug!("claim reconciliation lost the primary database acquisition");
             continue;
         };
         if active_claims(&conn)? != claims
             || storage::list_all_subagents(&conn).map_err(claim_db_error)? != subagents
         {
+            tracing::debug!("claim or subagent binding changed before reconciliation");
             continue;
         }
         let complete = !observations.partial && observations.backend != ProbeBackend::Transient;
@@ -1588,24 +1605,23 @@ mod lock_scope_tests {
         let sessions = fixture.path().join("sessions");
         std::fs::create_dir(&proc_root).unwrap();
         std::fs::create_dir(&sessions).unwrap();
-        let entry = sessions.join("fixture.json");
         let old = "11111111-1111-4111-8111-111111111111";
         let new = "22222222-2222-4222-8222-222222222222";
-        let replace = |id: &str| {
+        fn replace(sessions: &Path, id: &str) {
             let next = sessions.join("next");
             std::fs::write(
                 &next,
                 serde_json::json!({
                     "pid": 34, "sessionId": id, "cwd": "/", "status": "idle",
                     "kind": "interactive", "startedAt": 1, "updatedAt": 1,
-                    "procStart": "1", "messagingSocketPath": fixture.path().join("claim.sock")
+                    "procStart": "1", "messagingSocketPath": sessions.join("claim.sock")
                 })
                 .to_string(),
             )
             .unwrap();
-            std::fs::rename(next, &entry).unwrap();
-        };
-        replace(old);
+            std::fs::rename(next, sessions.join("fixture.json")).unwrap();
+        }
+        replace(&sessions, old);
         let registry = MeteredRegistry {
             db: &db,
             entries: 8,
@@ -1625,7 +1641,7 @@ mod lock_scope_tests {
             assert_eq!(scan().await, old);
             assert_eq!(scan().await, old);
             assert_eq!(registry.calls.get(), 1);
-            replace(new);
+            replace(&sessions, new);
             assert_eq!(scan().await, new);
             assert_eq!(registry.calls.get(), 2);
             assert_eq!(registry.denied.get(), 0);
@@ -1634,5 +1650,29 @@ mod lock_scope_tests {
             assert_eq!(get_active_claims_for_id(&conn, new).unwrap().len(), 1);
         })
         .await;
+
+        let third = "33333333-3333-4333-8333-333333333333";
+        let observations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&observations);
+        let before_commit = Arc::new(move || {
+            let seen = count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(id) = [old, third].get(seen) {
+                replace(&sessions, id);
+            }
+        });
+        AFTER_CLAIM_OBSERVATION
+            .scope(before_commit, async {
+                let pairs = sync_claims(&db, &proc_root, &registry, "fixture")
+                    .await
+                    .unwrap();
+                assert_eq!(pairs.len(), 1);
+                assert_eq!(pairs[0].0.address(), third);
+                let conn = db.lock().unwrap();
+                assert!(get_active_claims_for_id(&conn, old).unwrap().is_empty());
+                assert!(get_active_claims_for_id(&conn, new).unwrap().is_empty());
+                assert_eq!(get_active_claims_for_id(&conn, third).unwrap().len(), 1);
+            })
+            .await;
+        assert_eq!(observations.load(std::sync::atomic::Ordering::Relaxed), 3);
     }
 }
