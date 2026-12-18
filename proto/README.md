@@ -339,7 +339,11 @@ The adapter must attest the exact native request and compare the object and
 workspace again while answering it. Without this witness the row is read-only.
 
 Use a dedicated SQLite database for that target. The source claims the
-revision before the adapter call. A crash after claim leaves UNKNOWN. Only
+revision before the adapter call. If the final authority or preparation
+check fails before invocation, it records a refusal for that operation and
+releases its reservation. Other eligible actors can still answer the same
+pending revision. A crash after claim or an uncertain native effect leaves
+UNKNOWN and retains the reservation. Only
 a witnessed answer commits a terminal fact with its receipt. The staged
 history projection returns this actor's own decisions. Durable receipt
 pruning, recovery of unresolved claims and a production transport binding

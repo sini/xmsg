@@ -60,7 +60,7 @@ impl Source {
                 return Err(invalid());
             }
             if state.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM request_ops WHERE revision=?1 AND effect IS NOT NULL)",
+                "SELECT EXISTS(SELECT 1 FROM request_ops WHERE revision=?1 AND effect IS NOT NULL AND released=0)",
                 [key.encode_to_vec()], |r| r.get::<_,bool>(0),
             ).map_err(unavailable)? {
                 return Err(Status::already_exists("request already claimed"));
