@@ -1718,8 +1718,8 @@ mod attachment_tests {
         });
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let first = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break Some(socket),
+            match crate::io_poll::accept_blocking(&listener) {
+                Ok(socket) => break Some(socket),
                 Err(error)
                     if error.kind() == io::ErrorKind::WouldBlock
                         && std::time::Instant::now() < deadline =>
@@ -2034,8 +2034,8 @@ mod restart_tests {
             listener.set_nonblocking(true).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             let mut first = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
+                match crate::io_poll::accept_blocking(&listener) {
+                    Ok(stream) => break stream,
                     Err(error)
                         if error.kind() == io::ErrorKind::WouldBlock
                             && std::time::Instant::now() < deadline =>
@@ -2060,8 +2060,8 @@ mod restart_tests {
             drop(first);
             let deadline = std::time::Instant::now() + Duration::from_millis(900);
             loop {
-                match replacement.accept() {
-                    Ok((mut stream, _)) => {
+                match crate::io_poll::accept_blocking(&replacement) {
+                    Ok(mut stream) => {
                         let retried = read_request(&stream);
                         writeln!(
                             stream,

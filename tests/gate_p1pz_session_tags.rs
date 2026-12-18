@@ -2057,8 +2057,8 @@ fn compat_912ca97a_oracles() {
         let spy_handle = std::thread::spawn(move || {
             let mut conns = Vec::new();
             while !stop_spy_bg.load(Ordering::Relaxed) {
-                match spy_listener.accept() {
-                    Ok((mut client, _)) => {
+                match xmsg::io_poll::accept_blocking(&spy_listener) {
+                    Ok(mut client) => {
                         let upstream_sock = real_agent_sock.clone();
                         let ok_c = Arc::clone(&ok_count_bg);
                         let act_c = Arc::clone(&active_conns_bg);
