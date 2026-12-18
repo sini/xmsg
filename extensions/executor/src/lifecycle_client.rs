@@ -14,9 +14,9 @@ fn decode(bytes: &[u8]) -> Result<LifecycleCall, ErrorCode> {
 pub(crate) fn unknown_outcome_guidance(call: &LifecycleCall) -> String {
     if crate::approval_operator::is_safe_read(&call.request.action) {
         format!(
-            "no reply in time for safe read request_id={:?}: the outcome is unknown; \
-             retry the read or use Lookup with request_id {:?}",
-            call.request.request_id, call.request.request_id
+            "safe read request_id={:?} unavailable after transport loss; \
+             retry the read",
+            call.request.request_id
         )
     } else {
         format!(
@@ -149,9 +149,18 @@ mod tests {
         let result = std::thread::scope(|scope| {
             scope.spawn(|| {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let _ = std::io::Read::read(&mut stream, &mut buf);
-                drop(stream);
+                let mut io = crate::supervisor::DeadlineIo::new(
+                    &mut stream,
+                    std::time::Instant::now() + std::time::Duration::from_secs(3),
+                )
+                .unwrap();
+                crate::unix::line(
+                    &mut std::io::BufReader::new(&mut io),
+                    crate::framing::MAX_FRAME_BYTES,
+                )
+                .unwrap();
+                io.write_all(b"{\"status\":\"error\",\"code\":\"outcome_unknown\"}\n")
+                    .unwrap();
             });
             run_call(&socket, &call, &mut stderr)
         });
