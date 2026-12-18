@@ -331,6 +331,11 @@ fn run_session(
         getrandom::fill(&mut bytes).map_err(|_| ErrorCode::Storage)?;
         let nonce = hex::encode(bytes);
         // Injected directly after launch_environment.apply so pass_env keeps refusing XMSG_EXECUTOR_*.
+        command.env("XMSG_AGENT_SOCK", &bus.agent_socket);
+        command.env("XMSG_REGISTER_SOCK", &bus.register_socket);
+        if let Some(list_socket) = &bus.list_socket {
+            command.env("XMSG_HTTP_SOCK", list_socket);
+        }
         command.env("XMSG_EXECUTOR_LAUNCH", &nonce);
         let descriptor = serde_json::json!({
             "name": "xmsg-session",

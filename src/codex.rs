@@ -106,27 +106,130 @@ impl Default for CodexConfig {
     }
 }
 
-impl CodexConfig {
-    pub fn from_paths(exe_paths: &[PathBuf], home_paths: &[PathBuf]) -> Result<Self, AppError> {
-        let mut trusted_codex_exes = Vec::with_capacity(exe_paths.len());
-        for p in exe_paths {
-            let canon = std::fs::canonicalize(p).map_err(|e| {
+/// Resolve each configured `--codex-exe` path to its canonical regular file and, when it is a
+/// `#!` wrapper script (e.g. a NixOS `makeWrapper` script), also resolve the absolute `exec`
+/// target it invokes.
+pub fn resolve_codex_exe_paths(exe_paths: &[PathBuf]) -> Result<Vec<PathBuf>, AppError> {
+    let mut trusted_codex_exes = Vec::with_capacity(exe_paths.len());
+    for p in exe_paths {
+        let mut current = std::fs::canonicalize(p).map_err(|e| {
+            AppError::BadRequest(format!(
+                "--codex-exe {}: cannot canonicalize: {e}",
+                p.display()
+            ))
+        })?;
+        for depth in 0..=4 {
+            let meta = std::fs::metadata(&current).map_err(|e| {
                 AppError::BadRequest(format!(
-                    "--codex-exe {}: cannot canonicalize: {e}",
-                    p.display()
+                    "--codex-exe {}: cannot stat: {e}",
+                    current.display()
                 ))
-            })?;
-            let meta = std::fs::metadata(&canon).map_err(|e| {
-                AppError::BadRequest(format!("--codex-exe {}: cannot stat: {e}", canon.display()))
             })?;
             if !meta.is_file() {
                 return Err(AppError::BadRequest(format!(
                     "--codex-exe {}: not a regular file",
-                    canon.display()
+                    current.display()
                 )));
             }
-            trusted_codex_exes.push(canon);
+            if !trusted_codex_exes.contains(&current) {
+                trusted_codex_exes.push(current.clone());
+            }
+            if depth == 4 {
+                break;
+            }
+            let Some(next) = resolve_wrapper_exec_target(&current) else {
+                break;
+            };
+            let next_canon = std::fs::canonicalize(&next).map_err(|e| {
+                AppError::BadRequest(format!(
+                    "--codex-exe {} (wrapper target {}): cannot canonicalize: {e}",
+                    current.display(),
+                    next.display()
+                ))
+            })?;
+            if next_canon == current {
+                break;
+            }
+            current = next_canon;
         }
+    }
+    Ok(trusted_codex_exes)
+}
+
+fn resolve_wrapper_exec_target(path: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64 * 1024];
+    let n = file.read(&mut buf).ok()?;
+    let head = &buf[..n];
+    if !head.starts_with(b"#!") {
+        return None;
+    }
+    let text = std::str::from_utf8(head).ok()?;
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("exec ")
+            .or_else(|| trimmed.strip_prefix("exec\t"))
+        else {
+            continue;
+        };
+        if let Some(target) = extract_exec_abs_path(rest) {
+            return Some(PathBuf::from(target));
+        }
+    }
+    None
+}
+
+fn extract_exec_abs_path(mut rest: &str) -> Option<&str> {
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        if let Some(after) = rest.strip_prefix("-a") {
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                // skip the argv0 token after `-a`
+                let (_, tail) = split_shell_token(after)?;
+                rest = tail;
+                continue;
+            }
+        }
+        if rest.starts_with("-c") || rest.starts_with("-l") {
+            let (tok, tail) = split_shell_token(rest)?;
+            if tok == "-c" || tok == "-l" {
+                rest = tail;
+                continue;
+            }
+        }
+        let (tok, _) = split_shell_token(rest)?;
+        if tok.starts_with('/') && !tok.contains('$') {
+            return Some(tok);
+        }
+        return None;
+    }
+}
+
+fn split_shell_token(input: &str) -> Option<(&str, &str)> {
+    let s = input.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(inner) = s.strip_prefix('"') {
+        let end = inner.find('"')?;
+        return Some((&inner[..end], &inner[end + 1..]));
+    }
+    if let Some(inner) = s.strip_prefix('\'') {
+        let end = inner.find('\'')?;
+        return Some((&inner[..end], &inner[end + 1..]));
+    }
+    let end = s.find(char::is_whitespace).unwrap_or(s.len());
+    Some((&s[..end], &s[end..]))
+}
+
+impl CodexConfig {
+    pub fn from_paths(exe_paths: &[PathBuf], home_paths: &[PathBuf]) -> Result<Self, AppError> {
+        let trusted_codex_exes = resolve_codex_exe_paths(exe_paths)?;
 
         let mut codex_homes = Vec::new();
         if home_paths.is_empty() {
@@ -5127,5 +5230,65 @@ mod readonly_attribution_tests {
         watch_b
             .drain_events()
             .expect("root B reusing A's fd number must never inherit A's pending flags");
+    }
+
+    #[test]
+    fn resolve_codex_exe_paths_resolves_wrapper_exec_target_and_denies_other_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let libexec = dir.path().join("store/libexec/codex/bin/codex");
+        let other = dir.path().join("other/bin/codex");
+        let wrapper = dir.path().join("store/bin/codex");
+        std::fs::create_dir_all(libexec.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        std::fs::write(&libexec, b"elf-libexec").unwrap();
+        std::fs::write(&other, b"elf-other").unwrap();
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec -a \"$0\" \"{}\" \"$@\"\n",
+                libexec.display()
+            ),
+        )
+        .unwrap();
+
+        let resolved = resolve_codex_exe_paths(std::slice::from_ref(&wrapper)).unwrap();
+        let libexec_canon = libexec.canonicalize().unwrap();
+        let other_canon = other.canonicalize().unwrap();
+        assert!(
+            resolved.contains(&libexec_canon),
+            "resolved={resolved:?} must include libexec target {libexec_canon:?}"
+        );
+        assert!(!resolved.contains(&other_canon));
+
+        let mut cfg = CodexConfig {
+            trusted_codex_exes: resolved,
+            codex_exe_strict: true,
+            ..Default::default()
+        };
+        let proc_dir = dir.path().join("proc");
+        cfg.proc_root = proc_dir.clone();
+        let trusted_pid_dir = proc_dir.join("1001");
+        let untrusted_pid_dir = proc_dir.join("1002");
+        std::fs::create_dir_all(&trusted_pid_dir).unwrap();
+        std::fs::create_dir_all(&untrusted_pid_dir).unwrap();
+        std::fs::write(
+            trusted_pid_dir.join("stat"),
+            "1001 (codex) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1 42 0 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            untrusted_pid_dir.join("stat"),
+            "1002 (codex) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1 43 0 0\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&libexec_canon, trusted_pid_dir.join("exe")).unwrap();
+        std::os::unix::fs::symlink(&other_canon, untrusted_pid_dir.join("exe")).unwrap();
+
+        assert_eq!(
+            is_trusted_codex_owner_step(&cfg, 1001, "42"),
+            Some(libexec_canon)
+        );
+        assert_eq!(is_trusted_codex_owner_step(&cfg, 1002, "43"), None);
     }
 }

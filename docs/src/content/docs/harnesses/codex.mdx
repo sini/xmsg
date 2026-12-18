@@ -28,7 +28,10 @@ xmsg serve \
   canonical path (for example, `codex`), while still re-checking `starttime` and `exe` after
   canonicalization. Running Codex sessions and app-server daemons therefore stay admissible when a
   package or Nix store upgrade updates `--codex-exe` to a new store path, and `xmsg doctor` notes
-  the path difference as an `info` line (`harness.codex_exe`). Pass `--codex-exe-strict`
+  the path difference as an `info` line (`harness.codex_exe`). When `--codex-exe` points to a
+  `#!` wrapper script (such as a NixOS `makeWrapper` script), xmsg also resolves its exact `exec`
+  target at startup so `--codex-exe-strict` matches the launched binary without widening trust to
+  other `codex` binaries. Pass `--codex-exe-strict`
   (`XMSG_CODEX_EXE_STRICT=true`) to require an exact canonical path match instead.
 - **Writer-lock & rollout verification:** xmsg admits a Codex root session `P` when two
   conditions are true:

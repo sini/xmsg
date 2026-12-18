@@ -1005,6 +1005,33 @@ pub(crate) struct Launch<'a> {
     pub(crate) startup_marker: &'a mut crate::runtime_process::StartupMarker,
 }
 
+fn inject_bus_env(
+    environment: &mut Vec<(OsString, OsString)>,
+    cfg_bus: Option<&crate::content::BusConfig>,
+    nonce: &str,
+) {
+    environment.retain(|(name, _)| {
+        name != "XMSG_AGENT_SOCK" && name != "XMSG_REGISTER_SOCK" && name != "XMSG_HTTP_SOCK"
+    });
+    if let Some(cfg_bus) = cfg_bus {
+        environment.push((
+            "XMSG_AGENT_SOCK".into(),
+            cfg_bus.agent_socket.as_os_str().to_os_string(),
+        ));
+        environment.push((
+            "XMSG_REGISTER_SOCK".into(),
+            cfg_bus.register_socket.as_os_str().to_os_string(),
+        ));
+        if let Some(list_socket) = &cfg_bus.list_socket {
+            environment.push((
+                "XMSG_HTTP_SOCK".into(),
+                list_socket.as_os_str().to_os_string(),
+            ));
+        }
+    }
+    environment.push(("XMSG_EXECUTOR_LAUNCH".into(), nonce.into()));
+}
+
 /// Launches the pane, reports ready, then supervises it until it exits or is stopped.
 pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
     let Launch {
@@ -1112,7 +1139,7 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
         .map(str::to_owned)
         .collect();
     if let Some(bus) = &terminal_bus {
-        environment.push(("XMSG_EXECUTOR_LAUNCH".into(), bus.nonce.clone().into()));
+        inject_bus_env(&mut environment, configuration.bus.as_ref(), &bus.nonce);
     }
     let mut arguments = terminal.arguments.clone();
     let beads_settings =
@@ -2478,5 +2505,44 @@ mod tests {
             "end_group did not escalate to SIGKILL after persistent EPERM: {escalated:?}"
         );
         assert_eq!(escalated.last().copied(), Some(0));
+    }
+
+    #[test]
+    fn inject_bus_env_sets_configured_bus_sockets_and_launch_nonce() {
+        let mut env = vec![
+            ("HOME".into(), "/home/owner".into()),
+            (
+                "XMSG_AGENT_SOCK".into(),
+                "/run/user/1000/xmsg/agent.sock".into(),
+            ),
+            (
+                "XMSG_REGISTER_SOCK".into(),
+                "/run/user/1000/xmsg/register.sock".into(),
+            ),
+            (
+                "XMSG_HTTP_SOCK".into(),
+                "/run/user/1000/xmsg/http.sock".into(),
+            ),
+        ];
+        let cfg_bus = crate::content::BusConfig {
+            node: "pilot.cortex".into(),
+            register_socket: PathBuf::from("/pilot/bus/register.sock"),
+            agent_socket: PathBuf::from("/pilot/bus/agent.sock"),
+            auto_input: false,
+            xmsg_executable: None,
+            list_socket: Some(PathBuf::from("/pilot/bus/http.sock")),
+        };
+        inject_bus_env(&mut env, Some(&cfg_bus), "0123456789abcdef0123456789abcdef");
+        let map: std::collections::BTreeMap<_, _> = env
+            .into_iter()
+            .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
+            .collect();
+        assert_eq!(map["XMSG_AGENT_SOCK"], "/pilot/bus/agent.sock");
+        assert_eq!(map["XMSG_REGISTER_SOCK"], "/pilot/bus/register.sock");
+        assert_eq!(map["XMSG_HTTP_SOCK"], "/pilot/bus/http.sock");
+        assert_eq!(
+            map["XMSG_EXECUTOR_LAUNCH"],
+            "0123456789abcdef0123456789abcdef"
+        );
     }
 }

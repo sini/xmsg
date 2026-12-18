@@ -3045,8 +3045,9 @@ async fn run_serve(
             }
             expanded
         };
+        let trusted_codex_exes = xmsg::codex::resolve_codex_exe_paths(&args.codex_exes)?;
         let codex_config = xmsg::codex::CodexConfig {
-            trusted_codex_exes: args.codex_exes,
+            trusted_codex_exes,
             codex_exe_strict: args.codex_exe_strict,
             codex_homes,
             proc_root: agy_config.proc_root.clone(),
