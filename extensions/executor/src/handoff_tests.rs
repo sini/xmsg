@@ -2060,3 +2060,99 @@ fn f1_real_scratch_daemon_listing_verifies_pass_mismatch_and_two_holders() {
     assert_eq!(two.failed_check.as_deref(), Some("tag_holders"));
     assert_eq!(two.list_total, Some(2));
 }
+
+#[test]
+fn lost_dispatch_reply_recovers_only_by_lookup_under_the_original_principal() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+    let (_fixture, config, service) = setup_service(None, None);
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = root.path().join("broker.sock");
+    let listener = crate::unix::bind_private_socket(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut request = ControlRequest::dispatch("lost".into(), "brief".into());
+    request.target = Some(Target::Team {
+        team_id: config.control.defaults[0].team_id.clone(),
+    });
+    let call = LifecycleCall {
+        request,
+        caller_context: None,
+    };
+    let end = Instant::now() + Duration::from_secs(5);
+    let recovered = thread::scope(|scope| {
+        let client = scope.spawn(|| {
+            crate::approval_operator::lifecycle_request_with_timeout(
+                &socket,
+                &call,
+                Duration::from_secs(5),
+            )
+        });
+        let mut admitted = None;
+        for index in 0..3 {
+            let mut stream = loop {
+                assert!(Instant::now() < end, "missing frame {index}");
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(2))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            let mut io = crate::supervisor::DeadlineIo::new(&mut stream, end).unwrap();
+            let bytes = crate::unix::line(
+                &mut BufReader::new(&mut io),
+                crate::framing::MAX_FRAME_BYTES,
+            )
+            .unwrap();
+            let frame: LifecycleCall = serde_json::from_slice(&bytes).unwrap();
+            if index == 0 {
+                assert_eq!(frame.request, call.request);
+                admitted = send_verify(&service, frame.request).unwrap().dispatch;
+                continue;
+            }
+            assert!(frame.request.target.is_none());
+            let Action::Lookup(args) = &frame.request.action else {
+                panic!("mutation replay")
+            };
+            assert_eq!(args.request_id, "lost");
+            let reply = if index == 1 {
+                let err = service
+                    .journal
+                    .lock()
+                    .unwrap()
+                    .lookup_attested("other", args)
+                    .unwrap_err();
+                assert_eq!(err, ErrorCode::NotFound);
+                crate::unix::WireReply::Error { code: err }
+            } else {
+                crate::unix::WireReply::Ok {
+                    result: send_verify(&service, frame.request).unwrap(),
+                }
+            };
+            serde_json::to_writer(&mut io, &reply).unwrap();
+            io.write_all(b"\n").unwrap();
+        }
+        let recovered = client.join().unwrap().unwrap();
+        assert_eq!(
+            recovered.dispatch.as_ref().unwrap().session_id,
+            admitted.unwrap().session_id
+        );
+        recovered
+    });
+    assert!(recovered.replayed && recovered.historical);
+    assert_eq!(recovered.receipt.request_id, "lost");
+    let count: i64 = service
+        .journal
+        .lock()
+        .unwrap()
+        .db
+        .query_row(
+            "SELECT count(*) FROM admissions WHERE request_id='lost'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}

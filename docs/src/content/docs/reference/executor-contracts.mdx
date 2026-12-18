@@ -44,14 +44,27 @@ represented native session/root; it is not identity or qualification. Unknown
 fields, caller-provided principals, role proofs and qualification record IDs are
 refused. See the [non-activating example](/use-cases/#inspect-the-optional-executor-boundary).
 
-`call` waits two seconds for the broker's reply. If the request was sent and no
-reply arrives in time, `call` fails with `outcome_unknown`: the broker may still
-admit the request (a `serve` that is still starting answers late), or may not.
-This is the client's own code; `deadline_expired` from the broker means the
-request was not admitted. Reconcile an `outcome_unknown` by sending the same
-request again with the same `request_id`. The reply is then the original receipt,
-marked `replayed`, if the first was admitted, and the request is never admitted
-twice. `call` says so on stderr.
+Planned for the next release, `call` uses one 30.15 s recovery budget
+with at most 10 s per attempt. An earlier request deadline or approval
+expiry shortens the wait. Transient connection failures before writing
+back off with jitter from a 50 ms base up to 1 s. They consume time
+without spending a read attempt. Invalid socket policy or peer identity
+stops the call immediately.
+
+A safe read (`status`, `result`, `list`, `events`, `choice` or `lookup`)
+can make up to three written attempts. The approval prompt's pending
+query follows the same rule. Once any part of an action has been written,
+the client never automatically sends that action again. If the lifecycle
+reply is lost, `call` uses the remaining time for up to three `lookup`
+reads under the same principal, using the original request ID. A matching
+historical receipt may still show a pending effect.
+
+Use a fresh ID for each intent. If recovery ends with `outcome_unknown`,
+[look up that ID](/use-cases/#inspect-the-optional-executor-boundary)
+again. A missing receipt can precede admission. Never resubmit an
+unconfirmed mutation. For an exhausted safe read, retry the read.
+`approval` decisions and `owner-disable` have no equivalent lifecycle
+lookup. If their replies are lost, verify the decision or policy separately.
 
 If the broker cannot acquire the journal for lifecycle admission within
 its 500 ms contention budget, it returns `journal_busy`. The call has
