@@ -311,7 +311,7 @@ jobs:
       - *daemon_readiness
 
       - name: Warm dev-profile test artifacts
-        if: matrix.plane == 'ordinary'
+        if: matrix.plane == 'ordinary' || matrix.plane == 'ca-health'
         run: |
           sys=$(nix eval --impure --raw --expr builtins.currentSystem)
           nix build "./ci#checks.$sys.tests.cargoArtifacts" -L --no-link --print-out-paths | tee -a /tmp/attic-paths
