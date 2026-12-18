@@ -75,31 +75,8 @@
               export XMSG_EXECUTOR_REQUIRE_TMUX=1
               "$XMSG_EXECUTOR_FIXTURE_DAEMON" --version
               "$XMSG_EXECUTOR_FIXTURE_PYTHON" --version
-              run_captured() {
-                local append=false
-                if [[ "$1" == "--append" ]]; then
-                  append=true
-                  shift
-                fi
-                local capture_base="$1"
-                shift
-                local capture_status=0
-                local tmp_out tmp_err
-                tmp_out=$(mktemp)
-                tmp_err=$(mktemp)
-                "$@" > "$tmp_out" 2> "$tmp_err" || capture_status=$?
-                cat "$tmp_out"
-                cat "$tmp_err" >&2
-                if $append; then
-                  cat "$tmp_out" >> "$capture_base.log"
-                  cat "$tmp_err" >> "$capture_base.stderr.log"
-                else
-                  mv "$tmp_out" "$capture_base.log"
-                  mv "$tmp_err" "$capture_base.stderr.log"
-                fi
-                rm -f "$tmp_out" "$tmp_err"
-                return "$capture_status"
-              }
+              source extensions/executor/scripts/capture.sh
+              python3 extensions/executor/scripts/test_capture.py
               if [ "$(ulimit -n)" -lt 4096 ] 2>/dev/null; then ulimit -n 4096 2>/dev/null || true; fi
               run_captured executor-list cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked -- --list
               run_captured executor-tests cargoWithProfile test --manifest-path extensions/executor/Cargo.toml --locked --lib --bins --test contracts --test control_unavailable --test demo_program -- --test-threads=4
