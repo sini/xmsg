@@ -429,11 +429,15 @@ fn unknown_node_in_view(state: &AppState, n: &str) -> AppError {
     ))
 }
 
+fn listed_peer(peer: &crate::fed::PeerConfig) -> bool {
+    !peer.is_observe_only() || peer.is_inbound_placeholder()
+}
+
 /// Peers in `peers` whose canonical name or entry key has host part `host` (sorted).
 fn peer_keys_for_host(peers: &crate::fed::PeersMap, host: &str) -> Vec<String> {
     let mut matched = std::collections::BTreeSet::new();
     for (key, cfg) in peers.iter() {
-        if cfg.is_observe_only() {
+        if !listed_peer(cfg) {
             continue;
         }
         let canon = peers.canonical_name(key).unwrap_or(key.as_str());
@@ -443,9 +447,9 @@ fn peer_keys_for_host(peers: &crate::fed::PeersMap, host: &str) -> Vec<String> {
     }
     for name in peers.admitted_names() {
         if host_part(&name) == Some(host)
-            && !peers
+            && peers
                 .get_peer_config(&name)
-                .is_some_and(|cfg| cfg.is_observe_only())
+                .is_none_or(|cfg| listed_peer(&cfg))
         {
             matched.insert(name);
         }
@@ -520,7 +524,7 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
             let key = current.key_for(n).unwrap_or(n);
             let peers = if current
                 .get_peer_config(key)
-                .is_some_and(|cfg| cfg.is_observe_only())
+                .is_some_and(|cfg| !listed_peer(&cfg))
             {
                 Vec::new()
             } else {
@@ -556,7 +560,7 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
                 true,
                 fs.current_peers()
                     .iter()
-                    .filter(|(_, cfg)| !cfg.is_observe_only())
+                    .filter(|(_, cfg)| listed_peer(cfg))
                     .map(|(k, _)| k.clone())
                     .collect(),
             )
@@ -596,7 +600,18 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
             max_bytes: None,
         });
         let mut asked = tokio::task::JoinSet::new();
+        let mut answers = Vec::new();
+        let current = fs.current_peers();
         for key in peers {
+            if let Some(peer) = current.get(&key).filter(|p| p.is_inbound_placeholder()) {
+                let status = crate::fed::NodeStatus {
+                    node: peer.name.clone(),
+                    status: "inbound-only".into(),
+                    detail: Some("not dialed".into()),
+                };
+                answers.push((key, Vec::new(), status, false));
+                continue;
+            }
             let (fs, filter) = (fs.clone(), filter.clone());
             asked.spawn(async move {
                 let (entries, status, tag_capable) =
@@ -612,7 +627,6 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
                 (member, entries, status, tag_capable)
             });
         }
-        let mut answers = Vec::new();
         while let Some(res) = asked.join_next().await {
             answers.push(res.map_err(|e| AppError::Internal(e.to_string()))?);
         }
@@ -632,10 +646,10 @@ pub async fn list(state: &AppState, query: &ListQuery) -> Result<ListResult, App
                 }
             }
             peer_truncated |= crate::fed::is_truncated(&status);
-            if status.status != "ok" {
-                unanswered.push(status.node.clone());
-            } else if !tag_capable {
-                tag_incapable.push(status.node.clone());
+            match status.status.as_str() {
+                "ok" if !tag_capable => tag_incapable.push(status.node.clone()),
+                "ok" | "inbound-only" => {}
+                _ => unanswered.push(status.node.clone()),
             }
             nodes.push(status);
         }
