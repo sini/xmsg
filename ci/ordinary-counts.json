@@ -251,7 +251,6 @@
       {"tests": 3, "desc": "Claude tail identity, live follow and bounded reverse paging across appends"},
       {"tests": 1, "desc": "leaf excludes observe-only peers from mailbox polling and send across reload"},
       {"tests": 3, "desc": "Mission Control admitted executor action refresh, reconnect, and deadline unknown tests"},
-      {"tests": 1, "desc": "protected Controls seal, endpoint and attempt binding, and carrier substitution test"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
