@@ -577,6 +577,23 @@ async fn scope_change_masks_before_busy_ingest() {
 
 #[tokio::test]
 async fn connection_saturation_refuses_without_an_accept_waiter() {
+    if std::env::var_os("XMSG_TEST_SATURATION_CHILD").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .env("XMSG_TEST_SATURATION_CHILD", "1")
+            .arg("--exact")
+            .arg("observe_collector::tests::connection_saturation_refuses_without_an_accept_waiter")
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
     let mut fixture = Fixture::new().await;
     let slots = connection_slots();
     assert_eq!(
@@ -2710,6 +2727,23 @@ async fn run_blocked_writes_end_by_audited_cutoff(
 
 #[tokio::test]
 async fn mission_control_upgrade_validates_carriers_and_version() {
+    if std::env::var_os("XMSG_TEST_UPGRADE_SATURATION_CHILD").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .env("XMSG_TEST_UPGRADE_SATURATION_CHILD", "1")
+            .arg("--exact")
+            .arg("observe_collector::tests::mission_control_upgrade_validates_carriers_and_version")
+            .arg("--nocapture")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error as WsError, Message};
 
