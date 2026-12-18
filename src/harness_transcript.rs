@@ -785,6 +785,7 @@ pub(crate) fn read_page(
         } else {
             Readers {
                 peers: Some(peers),
+                claude: crate::claude_transcript::Reader::legacy_forward(),
                 ..Readers::default()
             }
         };

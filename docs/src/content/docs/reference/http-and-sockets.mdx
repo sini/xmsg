@@ -895,7 +895,7 @@ transcript project from the archived reader. Its checkpoint also fences the owne
 a replaced transcript cannot replay against the old file's offsets. The preview negotiates
 `harness_live_claude` and uses archived pages when the node lacks the Claude route.
 
-Claude pages open newest first. Use the opaque before-cursor for older events.
+Mission Control Next opens Claude pages newest first. Use the opaque before-cursor for older events.
 Appending a message leaves that reading position intact. Both archived and live
 reads verify the newest complete non-sidechain user or assistant record against
 the registered session ID. The reader scans backwards in 64 KiB chunks through
@@ -1076,6 +1076,11 @@ A matching response includes `"newest_first": true`. Each page is ordered chrono
 mode, `next_cursor` points to earlier entries in the original range, even
 if the file grows. File readers seek within bounded windows and agy reads
 bounded ranges of its indexed steps. Expired cursors require a fresh open.
+
+For older clients only, omitting `tail_v1` or setting it to `false` selects a
+transitional forward reader slated for retirement with Classic. Claude still
+verifies identity from the tail and pages forward within the last 1 MiB.
+Each forward cursor is single-use. Reusing it on an owner read returns HTTP 409.
 
 Mission Control operators request `harness_transcript` over their existing
 WebSocket with `node`, `session` and an optional collector-issued `cursor`.

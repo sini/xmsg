@@ -41,6 +41,12 @@ impl Default for Reader {
 }
 
 impl Reader {
+    pub(crate) fn legacy_forward() -> Self {
+        Self {
+            pager: Pager::default(),
+        }
+    }
+
     pub(crate) fn newest_first() -> Self {
         Self {
             pager: Pager::newest_first(),
@@ -409,6 +415,22 @@ mod tests {
                 .all(|(distance, _)| *distance <= 3 * WINDOW_BYTES));
             traces.push(reads);
         };
+        let mut legacy = Reader::legacy_forward();
+        let mut forward = |cursor: Option<&str>| {
+            legacy.page((Path::new("project"), ROOT), "scope", cursor, 0, None, open)
+        };
+        let first = forward(None).unwrap();
+        assert!(!first.newest_first && first.earlier_window_omitted);
+        record(3 * WINDOW_BYTES);
+        let single_use = first.next_cursor.unwrap();
+        assert!(!forward(Some(&single_use)).unwrap().events.is_empty());
+        record(3 * WINDOW_BYTES);
+        assert_eq!(
+            forward(Some(&single_use)).unwrap_err(),
+            ReadError::InvalidCursor
+        );
+        assert!(data.lock().unwrap().reads.is_empty());
+
         let span = live_span(ROOT, None, open).unwrap();
         record(2 * WINDOW_BYTES);
         let checkpoint = (span.position as u64, span.anchor.as_str());
