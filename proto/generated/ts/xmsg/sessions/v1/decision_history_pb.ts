@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/sessions/v1/decision_history.proto.
  */
 export const file_xmsg_sessions_v1_decision_history: GenFile = /*@__PURE__*/
-  fileDesc("Cid4bXNnL3Nlc3Npb25zL3YxL2RlY2lzaW9uX2hpc3RvcnkucHJvdG8SEHhtc2cuc2Vzc2lvbnMudjEiXAoQRGVjaXNpb25FbmRwb2ludBIMCgRub2RlGAEgASgJEhAKCGVuZHBvaW50GAIgASgJEhMKC3N0YXRlX2Vwb2NoGAMgASgJEhMKC2luY2FybmF0aW9uGAQgASgEIokBCg5EZWNpc2lvblRhcmdldBIzCglleGVjdXRpb24YASABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZkgAEjYKCGVuZHBvaW50GAIgASgLMiIueG1zZy5zZXNzaW9ucy52MS5EZWNpc2lvbkVuZHBvaW50SABCCgoIc2VsZWN0b3Ii1wEKE0RlY2lzaW9uUGFnZVJlcXVlc3QSEQoJc291cmNlX2lkGAEgASgJEjAKBmZpbHRlchgCIAEoCzIgLnhtc2cuc2Vzc2lvbnMudjEuRGVjaXNpb25UYXJnZXQSEQoJcGFnZV9zaXplGAMgASgNEg4KBmN1cnNvchgEIAEoDBIZCgxmcm9tX3VuaXhfbXMYBSABKANIAIgBARIaCg11bnRpbF91bml4X21zGAYgASgDSAGIAQFCDwoNX2Zyb21fdW5peF9tc0IQCg5fdW50aWxfdW5peF9tcyL7AQoMRGVjaXNpb25GYWN0EhAKCGV2ZW50X2lkGAEgASgMEjAKBnRhcmdldBgCIAEoCzIgLnhtc2cuc2Vzc2lvbnMudjEuRGVjaXNpb25UYXJnZXQSLAoEa2luZBgDIAEoDjIeLnhtc2cuc2Vzc2lvbnMudjEuRGVjaXNpb25LaW5kEjIKB291dGNvbWUYBCABKA4yIS54bXNnLnNlc3Npb25zLnYxLkRlY2lzaW9uT3V0Y29tZRIXCg9zZXR0bGVkX3VuaXhfbXMYBSABKAMSGgoNZGlzcGxheV9hY3RvchgGIAEoCUgAiAEBQhAKDl9kaXNwbGF5X2FjdG9yItkBCgxEZWNpc2lvblBhZ2USEQoJc291cmNlX2lkGAEgASgJEjQKBnN0YXR1cxgCIAEoDjIkLnhtc2cuc2Vzc2lvbnMudjEuRGVjaXNpb25QYWdlU3RhdHVzEi0KBWZhY3RzGAMgAygLMh4ueG1zZy5zZXNzaW9ucy52MS5EZWNpc2lvbkZhY3QSEwoLbmV4dF9jdXJzb3IYBCABKAwSIgoVcmV0YWluZWRfZnJvbV91bml4X21zGAUgASgDSACIAQFCGAoWX3JldGFpbmVkX2Zyb21fdW5peF9tcyqCAQoMRGVjaXNpb25LaW5kEh0KGURFQ0lTSU9OX0tJTkRfVU5TUEVDSUZJRUQQABIcChhERUNJU0lPTl9LSU5EX1BFUk1JU1NJT04QARIYChRERUNJU0lPTl9LSU5EX0NIT0lDRRACEhsKF0RFQ0lTSU9OX0tJTkRfSEVMRF9TRU5EEAMq7gEKD0RlY2lzaW9uT3V0Y29tZRIgChxERUNJU0lPTl9PVVRDT01FX1VOU1BFQ0lGSUVEEAASIQodREVDSVNJT05fT1VUQ09NRV9BTExPV0VEX09OQ0UQARIbChdERUNJU0lPTl9PVVRDT01FX0RFTklFRBACEh0KGURFQ0lTSU9OX09VVENPTUVfU0VMRUNURUQQAxIdChlERUNJU0lPTl9PVVRDT01FX0RFQ0xJTkVEEAQSHAoYREVDSVNJT05fT1VUQ09NRV9FWFBJUkVEEAUSHQoZREVDSVNJT05fT1VUQ09NRV9SRUxFQVNFRBAGKtICChJEZWNpc2lvblBhZ2VTdGF0dXMSJAogREVDSVNJT05fUEFHRV9TVEFUVVNfVU5TUEVDSUZJRUQQABIhCh1ERUNJU0lPTl9QQUdFX1NUQVRVU19DT01QTEVURRABEh0KGURFQ0lTSU9OX1BBR0VfU1RBVFVTX01PUkUQAhIcChhERUNJU0lPTl9QQUdFX1NUQVRVU19HQVAQAxInCiNERUNJU0lPTl9QQUdFX1NUQVRVU19SRVNFVF9SRVFVSVJFRBAEEiQKIERFQ0lTSU9OX1BBR0VfU1RBVFVTX1VOQVZBSUxBQkxFEAUSHwobREVDSVNJT05fUEFHRV9TVEFUVVNfREVOSUVEEAYSJAogREVDSVNJT05fUEFHRV9TVEFUVVNfVU5TVVBQT1JURUQQBxIgChxERUNJU0lPTl9QQUdFX1NUQVRVU19JTlZBTElEEAgyYAoPRGVjaXNpb25IaXN0b3J5Ek0KBFBhZ2USJS54bXNnLnNlc3Npb25zLnYxLkRlY2lzaW9uUGFnZVJlcXVlc3QaHi54bXNnLnNlc3Npb25zLnYxLkRlY2lzaW9uUGFnZWIGcHJvdG8z", [file_xmsg_sessions_v1_session]);
+  fileDesc("Cid4bXNnL3Nlc3Npb25zL3YxL2RlY2lzaW9uX2hpc3RvcnkucHJvdG8SEHhtc2cuc2Vzc2lvbnMudjEiXAoQRGVjaXNpb25FbmRwb2ludBIMCgRub2RlGAEgASgJEhAKCGVuZHBvaW50GAIgASgJEhMKC3N0YXRlX2Vwb2NoGAMgASgJEhMKC2luY2FybmF0aW9uGAQgASgEIokBCg5EZWNpc2lvblRhcmdldBIzCglleGVjdXRpb24YASABKAsyHi54bXNnLnNlc3Npb25zLnYxLkV4ZWN1dGlvblJlZkgAEjYKCGVuZHBvaW50GAIgASgLMiIueG1zZy5zZXNzaW9ucy52MS5EZWNpc2lvbkVuZHBvaW50SABCCgoIc2VsZWN0b3IidwoKUmVxdWVzdFJlZhIRCglzb3VyY2VfaWQYASABKAkSMAoGdGFyZ2V0GAIgASgLMiAueG1zZy5zZXNzaW9ucy52MS5EZWNpc2lvblRhcmdldBISCgpyZXF1ZXN0X2lkGAMgASgMEhAKCHJldmlzaW9uGAQgASgMIoQBChBEZWNpc2lvbkV2aWRlbmNlEi0KB3JlcXVlc3QYASABKAsyHC54bXNnLnNlc3Npb25zLnYxLlJlcXVlc3RSZWYSEQoJYWN0b3JfcmVmGAIgASgMEhsKDmRlbGVnYXRpb25fcmVmGAMgASgMSACIAQFCEQoPX2RlbGVnYXRpb25fcmVmItcBChNEZWNpc2lvblBhZ2VSZXF1ZXN0EhEKCXNvdXJjZV9pZBgBIAEoCRIwCgZmaWx0ZXIYAiABKAsyIC54bXNnLnNlc3Npb25zLnYxLkRlY2lzaW9uVGFyZ2V0EhEKCXBhZ2Vfc2l6ZRgDIAEoDRIOCgZjdXJzb3IYBCABKAwSGQoMZnJvbV91bml4X21zGAUgASgDSACIAQESGgoNdW50aWxfdW5peF9tcxgGIAEoA0gBiAEBQg8KDV9mcm9tX3VuaXhfbXNCEAoOX3VudGlsX3VuaXhfbXMisQIKDERlY2lzaW9uRmFjdBIQCghldmVudF9pZBgBIAEoDBIwCgZ0YXJnZXQYAiABKAsyIC54bXNnLnNlc3Npb25zLnYxLkRlY2lzaW9uVGFyZ2V0EiwKBGtpbmQYAyABKA4yHi54bXNnLnNlc3Npb25zLnYxLkRlY2lzaW9uS2luZBIyCgdvdXRjb21lGAQgASgOMiEueG1zZy5zZXNzaW9ucy52MS5EZWNpc2lvbk91dGNvbWUSFwoPc2V0dGxlZF91bml4X21zGAUgASgDEhoKDWRpc3BsYXlfYWN0b3IYBiABKAlIAIgBARI0CghldmlkZW5jZRgHIAEoCzIiLnhtc2cuc2Vzc2lvbnMudjEuRGVjaXNpb25FdmlkZW5jZUIQCg5fZGlzcGxheV9hY3RvciLZAQoMRGVjaXNpb25QYWdlEhEKCXNvdXJjZV9pZBgBIAEoCRI0CgZzdGF0dXMYAiABKA4yJC54bXNnLnNlc3Npb25zLnYxLkRlY2lzaW9uUGFnZVN0YXR1cxItCgVmYWN0cxgDIAMoCzIeLnhtc2cuc2Vzc2lvbnMudjEuRGVjaXNpb25GYWN0EhMKC25leHRfY3Vyc29yGAQgASgMEiIKFXJldGFpbmVkX2Zyb21fdW5peF9tcxgFIAEoA0gAiAEBQhgKFl9yZXRhaW5lZF9mcm9tX3VuaXhfbXMqggEKDERlY2lzaW9uS2luZBIdChlERUNJU0lPTl9LSU5EX1VOU1BFQ0lGSUVEEAASHAoYREVDSVNJT05fS0lORF9QRVJNSVNTSU9OEAESGAoUREVDSVNJT05fS0lORF9DSE9JQ0UQAhIbChdERUNJU0lPTl9LSU5EX0hFTERfU0VORBADKu4BCg9EZWNpc2lvbk91dGNvbWUSIAocREVDSVNJT05fT1VUQ09NRV9VTlNQRUNJRklFRBAAEiEKHURFQ0lTSU9OX09VVENPTUVfQUxMT1dFRF9PTkNFEAESGwoXREVDSVNJT05fT1VUQ09NRV9ERU5JRUQQAhIdChlERUNJU0lPTl9PVVRDT01FX1NFTEVDVEVEEAMSHQoZREVDSVNJT05fT1VUQ09NRV9ERUNMSU5FRBAEEhwKGERFQ0lTSU9OX09VVENPTUVfRVhQSVJFRBAFEh0KGURFQ0lTSU9OX09VVENPTUVfUkVMRUFTRUQQBirSAgoSRGVjaXNpb25QYWdlU3RhdHVzEiQKIERFQ0lTSU9OX1BBR0VfU1RBVFVTX1VOU1BFQ0lGSUVEEAASIQodREVDSVNJT05fUEFHRV9TVEFUVVNfQ09NUExFVEUQARIdChlERUNJU0lPTl9QQUdFX1NUQVRVU19NT1JFEAISHAoYREVDSVNJT05fUEFHRV9TVEFUVVNfR0FQEAMSJwojREVDSVNJT05fUEFHRV9TVEFUVVNfUkVTRVRfUkVRVUlSRUQQBBIkCiBERUNJU0lPTl9QQUdFX1NUQVRVU19VTkFWQUlMQUJMRRAFEh8KG0RFQ0lTSU9OX1BBR0VfU1RBVFVTX0RFTklFRBAGEiQKIERFQ0lTSU9OX1BBR0VfU1RBVFVTX1VOU1VQUE9SVEVEEAcSIAocREVDSVNJT05fUEFHRV9TVEFUVVNfSU5WQUxJRBAIMmAKD0RlY2lzaW9uSGlzdG9yeRJNCgRQYWdlEiUueG1zZy5zZXNzaW9ucy52MS5EZWNpc2lvblBhZ2VSZXF1ZXN0Gh4ueG1zZy5zZXNzaW9ucy52MS5EZWNpc2lvblBhZ2ViBnByb3RvMw", [file_xmsg_sessions_v1_session]);
 
 /**
  * @generated from message xmsg.sessions.v1.DecisionEndpoint
@@ -76,6 +76,72 @@ export const DecisionTargetSchema: GenMessage<DecisionTarget> = /*@__PURE__*/
   messageDesc(file_xmsg_sessions_v1_decision_history, 1);
 
 /**
+ * Immutable revision at one authority. Hook targets use the endpoint branch.
+ * Managed targets require the real execution generation and turn.
+ *
+ * @generated from message xmsg.sessions.v1.RequestRef
+ */
+export type RequestRef = Message<"xmsg.sessions.v1.RequestRef"> & {
+  /**
+   * @generated from field: string source_id = 1;
+   */
+  sourceId: string;
+
+  /**
+   * @generated from field: xmsg.sessions.v1.DecisionTarget target = 2;
+   */
+  target?: DecisionTarget | undefined;
+
+  /**
+   * @generated from field: bytes request_id = 3;
+   */
+  requestId: Uint8Array;
+
+  /**
+   * @generated from field: bytes revision = 4;
+   */
+  revision: Uint8Array;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.RequestRef.
+ * Use `create(RequestRefSchema)` to create a new message.
+ */
+export const RequestRefSchema: GenMessage<RequestRef> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_decision_history, 2);
+
+/**
+ * Source-verified, audience-scoped references. Never credentials or display names.
+ *
+ * @generated from message xmsg.sessions.v1.DecisionEvidence
+ */
+export type DecisionEvidence = Message<"xmsg.sessions.v1.DecisionEvidence"> & {
+  /**
+   * @generated from field: xmsg.sessions.v1.RequestRef request = 1;
+   */
+  request?: RequestRef | undefined;
+
+  /**
+   * @generated from field: bytes actor_ref = 2;
+   */
+  actorRef: Uint8Array;
+
+  /**
+   * Required for delegated decisions.
+   *
+   * @generated from field: optional bytes delegation_ref = 3;
+   */
+  delegationRef?: Uint8Array | undefined;
+};
+
+/**
+ * Describes the message xmsg.sessions.v1.DecisionEvidence.
+ * Use `create(DecisionEvidenceSchema)` to create a new message.
+ */
+export const DecisionEvidenceSchema: GenMessage<DecisionEvidence> = /*@__PURE__*/
+  messageDesc(file_xmsg_sessions_v1_decision_history, 3);
+
+/**
  * @generated from message xmsg.sessions.v1.DecisionPageRequest
  */
 export type DecisionPageRequest = Message<"xmsg.sessions.v1.DecisionPageRequest"> & {
@@ -125,7 +191,7 @@ export type DecisionPageRequest = Message<"xmsg.sessions.v1.DecisionPageRequest"
  * Use `create(DecisionPageRequestSchema)` to create a new message.
  */
 export const DecisionPageRequestSchema: GenMessage<DecisionPageRequest> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_decision_history, 2);
+  messageDesc(file_xmsg_sessions_v1_decision_history, 4);
 
 /**
  * @generated from message xmsg.sessions.v1.DecisionFact
@@ -164,6 +230,13 @@ export type DecisionFact = Message<"xmsg.sessions.v1.DecisionFact"> & {
    * @generated from field: optional string display_actor = 6;
    */
   displayActor?: string | undefined;
+
+  /**
+   * Present for authorized request decision audits.
+   *
+   * @generated from field: xmsg.sessions.v1.DecisionEvidence evidence = 7;
+   */
+  evidence?: DecisionEvidence | undefined;
 };
 
 /**
@@ -171,7 +244,7 @@ export type DecisionFact = Message<"xmsg.sessions.v1.DecisionFact"> & {
  * Use `create(DecisionFactSchema)` to create a new message.
  */
 export const DecisionFactSchema: GenMessage<DecisionFact> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_decision_history, 3);
+  messageDesc(file_xmsg_sessions_v1_decision_history, 5);
 
 /**
  * @generated from message xmsg.sessions.v1.DecisionPage
@@ -212,7 +285,7 @@ export type DecisionPage = Message<"xmsg.sessions.v1.DecisionPage"> & {
  * Use `create(DecisionPageSchema)` to create a new message.
  */
 export const DecisionPageSchema: GenMessage<DecisionPage> = /*@__PURE__*/
-  messageDesc(file_xmsg_sessions_v1_decision_history, 4);
+  messageDesc(file_xmsg_sessions_v1_decision_history, 6);
 
 /**
  * @generated from enum xmsg.sessions.v1.DecisionKind
