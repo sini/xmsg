@@ -13,10 +13,15 @@ def classify(encoded, send):
             or row.scope.extent != r.RequestScope.EXTENT_SINGLE_REQUEST
             or row.capability != r.REQUEST_CAPABILITY_DECIDE):
         return
+    facts = row.policy_facts
+    if len(facts) > 8 or r.PendingRequest(policy_facts=facts).ByteSize() > 256:
+        return
+    if len(facts) != 1 or facts[0].WhichOneof("fact") != "workspace_relation":
+        return
     choice = {
         r.WORKSPACE_RELATION_INSIDE: c.PERMISSION_DECISION_ALLOW_ONCE,
         r.WORKSPACE_RELATION_OUTSIDE: c.PERMISSION_DECISION_DENY,
-    }.get(row.workspace_relation)
+    }.get(facts[0].workspace_relation)
     if choice is not None and choice in row.allowed:
         send(c.DecideRequest(request=row.request, decision=choice))
 
@@ -40,7 +45,7 @@ def exercise():
                                      resource_ref=bytes([index + 11]), extent=r.RequestScope.EXTENT_SINGLE_REQUEST),
                 capability=r.REQUEST_CAPABILITY_DECIDE,
                 allowed=[c.PERMISSION_DECISION_ALLOW_ONCE, c.PERMISSION_DECISION_DENY],
-                workspace_relation=relation)
+                policy_facts=[r.PolicyFact(workspace_relation=relation)])
             prior = len(emitted)
             classify(row.SerializeToString(), emitted.append)
             if index < 2:
@@ -48,7 +53,16 @@ def exercise():
             else:
                 assert len(emitted) == prior
         assert [cmd.decision for cmd in emitted] == [c.PERMISSION_DECISION_ALLOW_ONCE, c.PERMISSION_DECISION_DENY]
-        row.workspace_relation = r.WORKSPACE_RELATION_INSIDE
+        inside = r.PolicyFact(workspace_relation=r.WORKSPACE_RELATION_INSIDE)
+        future = r.PolicyFact.FromString(b"\x10\x01")
+        oversized = r.PolicyFact.FromString(inside.SerializeToString() + b"\x12\x80\x02" + bytes(256))
+        for invalid in ([], [future], [inside, inside], [inside, future], [inside] * 9, [oversized]):
+            row.ClearField("policy_facts")
+            row.policy_facts.extend(invalid)
+            classify(row.SerializeToString(), emitted.append)
+            assert len(emitted) == 2
+        row.ClearField("policy_facts")
+        row.policy_facts.append(inside)
         row.capability = r.REQUEST_CAPABILITY_OBSERVE_ONLY
         classify(row.SerializeToString(), emitted.append)
         assert len(emitted) == 2
