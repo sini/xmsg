@@ -1,6 +1,5 @@
 //! Node-local projection of an attested Claude Code root session.
 
-use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -80,9 +79,27 @@ impl Reader {
         min_byte: u64,
         boundary: Option<&PageBoundary>,
     ) -> Result<Page, ReadError> {
+        self.page(
+            (project_dir, session_id),
+            scope,
+            cursor,
+            min_byte,
+            boundary,
+            || open_verified(project_dir, session_id),
+        )
+    }
+
+    fn page(
+        &mut self,
+        (project_dir, session_id): (&Path, &str),
+        scope: &str,
+        cursor: Option<&str>,
+        min_byte: u64,
+        boundary: Option<&PageBoundary>,
+        verified: impl Fn() -> Result<(Source, Binding), ReadError>,
+    ) -> Result<Page, ReadError> {
         let open = || {
-            let (file, binding) = open_verified(project_dir, session_id)?;
-            let source = Source::File(file);
+            let (source, binding) = verified()?;
             if let Some(fence) = boundary {
                 if live_anchor(&source, binding, fence.position)? != fence.anchor {
                     return Err(ReadError::Changed);
@@ -117,8 +134,16 @@ fn live_anchor(source: &Source, binding: Binding, position: u64) -> Result<Strin
 }
 
 pub(crate) fn live_current(project: &Path, session: &str, position: u64, expected: &str) -> bool {
-    open_verified(project, session)
-        .and_then(|(file, binding)| live_anchor(&Source::File(file), binding, position))
+    anchor_current(|| open_verified(project, session), position, expected)
+}
+
+fn anchor_current(
+    open: impl FnOnce() -> Result<(Source, Binding), ReadError>,
+    position: u64,
+    expected: &str,
+) -> bool {
+    open()
+        .and_then(|(source, binding)| live_anchor(&source, binding, position))
         .is_ok_and(|anchor| anchor == expected)
 }
 
@@ -127,8 +152,15 @@ pub(crate) fn read_live_span(
     session: &str,
     after: Option<(u64, &str)>,
 ) -> Result<crate::observe::harness_live::InputSpan, ReadError> {
-    let (file, binding) = open_verified(project_dir, session)?;
-    let source = Source::File(file);
+    live_span(session, after, || open_verified(project_dir, session))
+}
+
+fn live_span(
+    session: &str,
+    after: Option<(u64, &str)>,
+    open: impl Fn() -> Result<(Source, Binding), ReadError>,
+) -> Result<crate::observe::harness_live::InputSpan, ReadError> {
+    let (source, binding) = open()?;
     if let Some((position, expected)) = after {
         if live_anchor(&source, binding, position)? != expected {
             return Err(ReadError::Changed);
@@ -142,7 +174,7 @@ pub(crate) fn read_live_span(
         },
     )?;
     let anchor = live_anchor(&source, binding, position)?;
-    if !live_current(project_dir, session, position, &anchor) {
+    if !anchor_current(open, position, &anchor) {
         return Err(ReadError::Changed);
     }
     Ok(crate::observe::harness_live::InputSpan {
@@ -159,10 +191,10 @@ pub(crate) fn current_byte_len(project_dir: &Path, session_id: &str) -> Option<u
         return None;
     }
     let (file, _) = open_verified(project_dir, session_id).ok()?;
-    file.metadata().ok().map(|m| m.len())
+    file.end().ok()
 }
 
-fn open_verified(project_dir: &Path, session_id: &str) -> Result<(File, Binding), ReadError> {
+fn open_verified(project_dir: &Path, session_id: &str) -> Result<(Source, Binding), ReadError> {
     if project_dir.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
         || !crate::claim::is_uuid_shaped(session_id)
     {
@@ -173,10 +205,11 @@ fn open_verified(project_dir: &Path, session_id: &str) -> Result<(File, Binding)
     let name = format!("{session_id}.jsonl");
     let file = open_owned_file(&directory, name.as_ref())?;
     let meta = file.metadata().map_err(|_| ReadError::Unavailable)?;
-    verify_tail(&file, meta.len(), session_id)?;
+    let source = Source::File(file);
+    verify_tail(&source, session_id)?;
 
     Ok((
-        file,
+        source,
         Binding {
             directory: (dir.dev(), dir.ino()),
             file: (meta.dev(), meta.ino()),
@@ -184,13 +217,14 @@ fn open_verified(project_dir: &Path, session_id: &str) -> Result<(File, Binding)
     ))
 }
 
-fn verify_tail(file: &File, mut end: u64, session: &str) -> Result<(), ReadError> {
+fn verify_tail(source: &Source, session: &str) -> Result<(), ReadError> {
+    let mut end = source.end()?;
     let floor = end.saturating_sub(WINDOW_BYTES);
     let mut line = Vec::new();
     let mut terminated = false;
     while end > floor {
         let start = end.saturating_sub(64 * 1024).max(floor);
-        let chunk = crate::transcript::read_window(file, start, end)?;
+        let chunk = source.read(start, end)?;
         // Only byte zero is an implicit line boundary. A cut through a record isn't one.
         for byte in chunk
             .iter()
@@ -309,7 +343,7 @@ fn tool_output(value: &Value) -> Option<TextField> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, OpenOptions};
+    use std::fs::{self, File, OpenOptions};
     use std::io::Write;
     use std::os::unix::fs::symlink;
 
@@ -344,39 +378,81 @@ mod tests {
         }
     }
 
-    #[test]
-    fn large_transcript_pages_back_across_windows_and_an_append() {
-        use crate::transcript::BYTES_READ;
-        let (_dir, project) = fixture();
-        let file = root_file(&project);
-        let mut out = File::create(&file).unwrap();
+    use crate::transcript::MeteredTail;
+
+    fn page_costs(prefix: u64) -> Vec<Vec<(u64, u64)>> {
+        let mut tail = vec![b'\n'];
         let snapshot = json!({"type":"file-history-snapshot","data":"x".repeat(8192)}).to_string();
-        for _ in 0..3072 {
-            writeln!(out, "{snapshot}").unwrap();
-        }
         for i in 0..150 {
-            writeln!(out, "{snapshot}").unwrap();
-            writeln!(out, "{}", row(ROOT, "user", json!(i.to_string()))).unwrap();
+            writeln!(tail, "{snapshot}").unwrap();
+            writeln!(tail, "{}", row(ROOT, "user", json!(i.to_string()))).unwrap();
         }
-        let size = out.metadata().unwrap().len();
-        assert!(size > 24 * WINDOW_BYTES);
+        let data = MeteredTail::shared(prefix, tail);
+        let open = || {
+            let source = Source::Virtual(data.clone());
+            verify_tail(&source, ROOT)?;
+            Ok((
+                source,
+                Binding {
+                    directory: (1, 2),
+                    file: (1, 3),
+                },
+            ))
+        };
+        let mut traces = Vec::new();
+        let mut record = |limit| {
+            let reads = std::mem::take(&mut data.lock().unwrap().reads);
+            let bytes = reads.iter().map(|(_, len)| len).sum::<u64>();
+            assert!(bytes > 0 && bytes <= limit, "{reads:?}");
+            assert!(reads
+                .iter()
+                .all(|(distance, _)| *distance <= 3 * WINDOW_BYTES));
+            traces.push(reads);
+        };
+        let span = live_span(ROOT, None, open).unwrap();
+        record(2 * WINDOW_BYTES);
+        let checkpoint = (span.position as u64, span.anchor.as_str());
         let mut reader = Reader::default();
         let mut cursor = None;
         let mut expected = 150;
+        let mut rolled = false;
         for turn in 0..8 {
-            BYTES_READ.set(0);
             let page = reader
-                .read(&project, "scope", ROOT, cursor.as_deref())
+                .page(
+                    (Path::new("project"), ROOT),
+                    "scope",
+                    cursor.as_deref(),
+                    0,
+                    None,
+                    open,
+                )
                 .unwrap();
-            let bytes = BYTES_READ.get();
-            assert!(bytes > 0 && bytes < size / 6, "{bytes} of {size}");
-            if turn == 0 {
-                assert_eq!(bytes, 2 * WINDOW_BYTES + 2 * 65536 + 1);
+            let windows = data
+                .lock()
+                .unwrap()
+                .reads
+                .iter()
+                .filter(|(_, len)| *len == WINDOW_BYTES)
+                .count();
+            if turn <= 1 {
+                assert_eq!(windows, 2);
             }
+            rolled |= windows == 3;
+            record(4 * WINDOW_BYTES);
             assert!(page.newest_first);
             if turn == 0 {
                 assert!(!page.events.is_empty());
-                writeln!(out, "{}", row(ROOT, "assistant", json!("new"))).unwrap();
+                writeln!(
+                    data.lock().unwrap().tail,
+                    "{}",
+                    row(ROOT, "assistant", json!("new"))
+                )
+                .unwrap();
+                assert!(anchor_current(open, checkpoint.0, checkpoint.1));
+                record(128 * 1024);
+                let next = live_span(ROOT, Some(checkpoint), open).unwrap();
+                assert_eq!(next.rows.len(), 1);
+                record(WINDOW_BYTES);
             }
             for event in page.events.iter().rev() {
                 let EventKind::Message { content, .. } = &event.kind else {
@@ -386,11 +462,21 @@ mod tests {
                 assert_eq!(content.text, expected.to_string());
             }
             if expected == 0 {
-                return;
+                break;
             }
             cursor = Some(page.next_cursor.unwrap());
         }
-        panic!("missing {expected} messages");
+        assert!(rolled);
+        assert_eq!(expected, 0);
+        traces
+    }
+
+    #[test]
+    fn page_and_follow_read_identical_ranges_relative_to_eof_at_any_size() {
+        assert_eq!(
+            page_costs(WINDOW_BYTES),
+            page_costs(i64::MAX as u64 - 4 * WINDOW_BYTES)
+        );
     }
 
     #[test]
@@ -398,9 +484,26 @@ mod tests {
         let (_dir, project) = fixture();
         let mut side = row(ROOT, "assistant", json!("x".repeat(8192)));
         side["isSidechain"] = true.into();
-        let mut rows = vec![row(ROOT, "user", json!("outside window"))];
-        rows.extend(vec![side; 130]);
-        write(&project, &rows);
+        let mut tail = Vec::new();
+        writeln!(tail, "{}", row(ROOT, "user", json!("outside window"))).unwrap();
+        for _ in 0..130 {
+            writeln!(tail, "{side}").unwrap();
+        }
+        let data = MeteredTail::shared(0, tail);
+        assert_eq!(
+            verify_tail(&Source::Virtual(data.clone()), ROOT),
+            Err(ReadError::NoTailIdentity)
+        );
+        assert_eq!(
+            data.lock()
+                .unwrap()
+                .reads
+                .iter()
+                .map(|(_, len)| len)
+                .sum::<u64>(),
+            WINDOW_BYTES
+        );
+        write(&project, &[side]);
         assert!(matches!(
             read_live_span(&project, ROOT, None),
             Err(ReadError::NoTailIdentity)
@@ -423,16 +526,11 @@ mod tests {
             open_verified(&project, ROOT),
             Err(ReadError::Unavailable)
         ));
-        write(
-            &project,
-            &[json!({"type":"file-history-snapshot","data":"x".repeat(WINDOW_BYTES as usize)})],
-        );
-        crate::transcript::BYTES_READ.set(0);
-        assert!(matches!(
-            open_verified(&project, ROOT),
+        let empty = MeteredTail::shared(2 * WINDOW_BYTES, Vec::new());
+        assert_eq!(
+            verify_tail(&Source::Virtual(empty), ROOT),
             Err(ReadError::NoTailIdentity)
-        ));
-        assert_eq!(crate::transcript::BYTES_READ.get(), WINDOW_BYTES);
+        );
     }
 
     #[test]

@@ -130,7 +130,12 @@ pub(crate) enum Record {
 
 pub(crate) enum Source {
     File(File),
-    Snapshot { bytes: Vec<u8>, earlier: bool },
+    #[cfg(test)]
+    Virtual(std::sync::Arc<std::sync::Mutex<MeteredTail>>),
+    Snapshot {
+        bytes: Vec<u8>,
+        earlier: bool,
+    },
 }
 
 impl Source {
@@ -161,6 +166,8 @@ impl Source {
 
     pub(crate) fn end(&self) -> Result<u64, ReadError> {
         match self {
+            #[cfg(test)]
+            Self::Virtual(tail) => Ok(tail.lock().unwrap().end()),
             Self::File(file) => Ok(file.metadata().map_err(|_| ReadError::Unavailable)?.len()),
             Self::Snapshot { bytes, .. } => Ok(bytes.len() as u64),
         }
@@ -168,6 +175,8 @@ impl Source {
 
     pub(crate) fn read(&self, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
         match self {
+            #[cfg(test)]
+            Self::Virtual(tail) => tail.lock().unwrap().read(start, end),
             Self::File(file) => read_window(file, start, end),
             Self::Snapshot { bytes, .. } => bytes
                 .get(start as usize..end as usize)
@@ -187,11 +196,43 @@ struct Window {
 }
 
 #[cfg(test)]
-thread_local! {
-    pub(crate) static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+pub(crate) struct MeteredTail {
+    pub prefix: u64,
+    pub tail: Vec<u8>,
+    pub reads: Vec<(u64, u64)>,
 }
 
-pub(crate) fn read_window(file: &File, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
+#[cfg(test)]
+impl MeteredTail {
+    pub(crate) fn shared(prefix: u64, tail: Vec<u8>) -> std::sync::Arc<std::sync::Mutex<Self>> {
+        std::sync::Arc::new(std::sync::Mutex::new(Self {
+            prefix,
+            tail,
+            reads: Vec::new(),
+        }))
+    }
+
+    fn end(&self) -> u64 {
+        self.prefix + self.tail.len() as u64
+    }
+
+    fn read(&mut self, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
+        let len = end.checked_sub(start).ok_or(ReadError::Changed)?;
+        assert!(len <= WINDOW_BYTES && end <= self.end());
+        self.reads.push((self.end() - start, len));
+        let mut bytes = vec![b' '; len as usize];
+        if end > self.prefix {
+            let offset = self.prefix.saturating_sub(start) as usize;
+            bytes[offset..].copy_from_slice(
+                &self.tail
+                    [start.saturating_sub(self.prefix) as usize..(end - self.prefix) as usize],
+            );
+        }
+        Ok(bytes)
+    }
+}
+
+fn read_window(file: &File, start: u64, end: u64) -> Result<Vec<u8>, ReadError> {
     let metadata = file.metadata().map_err(|_| ReadError::Unavailable)?;
     if metadata.nlink() == 0 || metadata.len() < end {
         return Err(ReadError::Changed);
@@ -200,8 +241,6 @@ pub(crate) fn read_window(file: &File, start: u64, end: u64) -> Result<Vec<u8>, 
         .checked_sub(start)
         .filter(|size| *size <= WINDOW_BYTES)
         .ok_or(ReadError::Changed)?;
-    #[cfg(test)]
-    BYTES_READ.set(BYTES_READ.get() + size);
     let mut bytes = vec![0; size as usize];
     file.read_exact_at(&mut bytes, start)
         .map_err(|_| ReadError::Changed)?;
@@ -449,14 +488,14 @@ impl<K: Clone + Eq, B: Clone + Eq> Pager<K, B> {
                 position,
                 first_page,
                 min_start,
-                matches!(source, Source::File(_)),
+                !matches!(source, Source::Snapshot { .. }),
                 snapshots,
                 project,
             )?
         } else {
             project_page(window, &bytes, position, project)?
         };
-        if matches!(source, Source::File(_)) {
+        if !matches!(source, Source::Snapshot { .. }) {
             window.read(&source)?;
         }
         verify(&binding)?;
@@ -764,11 +803,8 @@ mod tail_tests {
 
     #[test]
     fn huge_transcript_bootstrap_reads_a_bounded_tail() {
-        let fixture = tempfile::NamedTempFile::new().unwrap();
-        let file = fixture.as_file();
-        let end = 16 * 1024 * 1024 * 1024;
-        file.write_all_at(b"\n1\n2\n", end - 5).unwrap();
-        let source = Source::File(file.try_clone().unwrap());
+        let end = u64::MAX - WINDOW_BYTES;
+        let source = Source::Virtual(MeteredTail::shared(end - 5, b"\n1\n2\n".to_vec()));
         let (window, bytes) = Window::open_range(&source, 0, None).unwrap();
         assert_eq!(window.end, end);
         assert_eq!(window.start, end - WINDOW_BYTES);
@@ -793,12 +829,12 @@ mod tail_tests {
 
     #[test]
     fn newest_first_recovers_the_record_crossing_a_byte_window() {
-        let fixture = tempfile::NamedTempFile::new().unwrap();
-        let file = fixture.as_file();
+        let mut tail = Vec::new();
         for index in 0..30 {
-            let line = format!("{index:50000}\n");
-            file.write_all_at(line.as_bytes(), index * 50001).unwrap();
+            use std::io::Write;
+            writeln!(tail, "{index:50000}").unwrap();
         }
+        let data = MeteredTail::shared(0, tail);
         let mut pager = Pager::newest_first();
         let mut read = |cursor: Option<&str>| {
             pager
@@ -808,7 +844,7 @@ mod tail_tests {
                     cursor,
                     0,
                     None,
-                    |_| Ok((Source::File(file.try_clone().unwrap()), ())),
+                    |_| Ok((Source::Virtual(data.clone()), ())),
                     |_| Ok(()),
                     |line| {
                         decode_record(line, |row| {
