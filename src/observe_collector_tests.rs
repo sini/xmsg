@@ -998,10 +998,19 @@ async fn failed_snapshot_case(refuse_ingest: bool) {
         exporter.set_response("503 Service Unavailable", "", b"");
         None
     };
-    let task = tokio::spawn(poll_source(
+    let (retry, mut scheduled) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(poll_source_with_clock(
         Arc::new(Client::new(&config).unwrap()),
         state.clone(),
         0,
+        tokio::time::Instant::now,
+        move |deadline| {
+            let retry = retry.clone();
+            async move {
+                retry.send(deadline).await.unwrap();
+                std::future::pending::<()>().await;
+            }
+        },
     ));
     if refuse_ingest {
         // A poller waits for the slot rather than losing the poll (a fleet's pollers wake
@@ -1014,6 +1023,8 @@ async fn failed_snapshot_case(refuse_ingest: bool) {
         eventually(|| exporter.requests.load(Ordering::SeqCst) == 1).await;
         exporter.set_response("200 OK", "", &snapshot);
     }
+    tokio::time::timeout(Duration::from_secs(4), scheduled.recv())
+        .await.expect("forced control never reached retry scheduling").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(4);
     while exporter.requests.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < deadline {
         tokio::task::yield_now().await;
