@@ -595,6 +595,90 @@ def run_cmd(cmd):
     return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
 
 
+MEASURED_CASE_COSTS_S = {
+    "q2-1-skip-exporter-check": 39.88,
+    "q2-4-route-pairing-to-fed": 17.87,
+    "q2-5c-shared-in-out-budget": 30.1,
+    "q2-7a-skip-publication-after-commit": 16.5,
+    "q2-7e-remove-marks-whole-device": 27.55,
+    "q2-7i-eval-expiry-at-earlier-check": 18.77,
+    "q2-11-same-uid-only-check": 22.19,
+    "q2-13c-receive-path-peers-file-only": 17.92,
+    "q2-14-ignore-bare-deferred-keys": 14.82,
+    "q2-15c2-serve-on-startup-cancel-fail": 16.63,
+    "q2-16b-use-legacy-store-rows": 45.56,
+    "q2-7a-block-skip-publication-after-commit": 16.2,
+    "r5-legacy-attachment-passes-wildcard-principal": 17.87,
+    "n18-manual-grant-second-dial-name": 14.83,
+    "n28-pinned-entries-skips-manual": 22.46,
+    "q2-7g-remove-returns-ok-but-drops-mark": 21.07,
+    "q2-2-remove-frame-limit": 50.14,
+    "q2-4b-skip-alpn-check": 17.86,
+    "q2-5d-refund-outbound-on-fail": 41.77,
+    "q2-7b-omit-revocation-mark": 15.96,
+    "q2-7f-presence-only-marks": 19.2,
+    "q2-8-trust-in-memory-intent": 39.99,
+    "q2-12-leave-mdns-window-open": 18.84,
+    "q2-13d-doctor-installed-rev-only": 16.84,
+    "q2-15-reserve-in-intent-or-activation": 39.56,
+    "q2-15d-exclude-expired-grants": 16.42,
+    "q2-16c-check-pin-only-skip-ca": 42.61,
+    "r1-install-clones-new-token": 16.45,
+    "n11-observe-fed-ignores-authorize-err": 19.42,
+    "n19-insert-mark-after-commit": 18.07,
+    "n30-pending-block-manual-only": 18.19,
+    "q2-7g-block-returns-ok-but-drops-mark": 20.1,
+    "q2-3a-full-handshake-no-intent": 20.67,
+    "q2-5a-skip-intent-conflict": 20.93,
+    "q2-5e-drop-ceremony-slot-guard": 143.21,
+    "q2-7c-drop-rev-guard": 37.73,
+    "q2-7g-drop-mark-on-commit-error": 19.92,
+    "q2-9-map-contact-to-owner-device": 13.73,
+    "q2-13a-omit-key-alg-doctor": 44.81,
+    "q2-13e-include-peer-id-in-refusals": 44.09,
+    "q2-15b-release-blocked-grant-slot": 16.24,
+    "q2-15e-count-reservations-by-expires-at": 37.77,
+    "q2-16d-read-legacy-outside-mutex": 40.27,
+    "r2-policy-rebuild-omits-own-device-id": 17.97,
+    "n12-handoff-ignores-authorize-err": 17.77,
+    "n20-ambiguous-commit-never-returns-ok": 18.49,
+    "n19-remove-insert-mark-after-commit": 16.0,
+    "q2-3b-initiator-admits-inbound": 20.22,
+    "q2-5b-off-by-one-intent-cap": 32.34,
+    "q2-6-extend-monotonic-deadline": 24.27,
+    "q2-7d-startup-files-only": 55.4,
+    "q2-7h-reuse-earlier-mark-check": 18.97,
+    "q2-10-compare-both-receipts-local-e": 46.9,
+    "q2-13b-drop-coexistence-warn": 22.39,
+    "q2-13f-count-unexpired-only-in-doctor": 18.64,
+    "q2-15c-omit-startup-cancel": 21.59,
+    "q2-16-check-expiry-on-unblock": 20.01,
+    "q2-17-accept-non-ed25519-spki": 49.13,
+    "r4-block-drop-mark-on-read-error": 18.01,
+    "n16-expired-grant-admitted": 23.49,
+    "n24-install-skips-register-token": 16.84,
+    "n20-remove-ambiguous-commit-never-returns-ok": 24.35,
+}
+
+
+def shard_cases(cases, shard_idx: int, shard_total: int):
+    """Partition cases across shards by measured cost (LPT), preserving case order."""
+    indexed = list(enumerate(cases))
+    def case_name(item):
+        return item if isinstance(item, str) else item[0]
+
+    totals = [0.0] * shard_total
+    bins = [[] for _ in range(shard_total)]
+    for idx, item in sorted(
+        indexed,
+        key=lambda pair: (-MEASURED_CASE_COSTS_S.get(case_name(pair[1]), 25.0), case_name(pair[1])),
+    ):
+        target = min(range(shard_total), key=lambda s: (totals[s], s))
+        bins[target].append((idx, item))
+        totals[target] += MEASURED_CASE_COSTS_S.get(case_name(item), 25.0)
+    return [item for _, item in sorted(bins[shard_idx], key=lambda pair: pair[0])]
+
+
 def parse_shard(spec: str) -> tuple[int, int]:
     parts = spec.split("/", 1)
     if len(parts) != 2:
@@ -627,7 +711,7 @@ def main() -> int:
     if args.shard:
         shard_idx, shard_total = parse_shard(args.shard)
         shard_info = (shard_idx, shard_total)
-        selected = [c for i, c in enumerate(selected) if i % shard_total == shard_idx]
+        selected = shard_cases(selected, shard_idx, shard_total)
 
     completed_cases = []
     for name, rel_path, old, new, cmd, skip_syntax in selected:

@@ -126,7 +126,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5]
     env:
       CARGO_BUILD_JOBS: 4
     steps:
@@ -139,10 +139,10 @@ jobs:
           cargo fetch --locked
           cargo test --locked --lib --no-run
           cargo test --locked --features test-hooks --test pairing_ceremony --no-run
-      - name: Run PR 4 pairing mutant shard ${{ matrix.shard }}/4
+      - name: Run PR 4 pairing mutant shard ${{ matrix.shard }}/6
         run: |
           python3 scripts/pairing-pr4-mutants.py \
-            --shard "${{ matrix.shard }}/4" \
+            --shard "${{ matrix.shard }}/6" \
             --manifest-out pairing-mutants-completion.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -182,7 +182,7 @@ jobs:
         run: |
           python3 scripts/pairing-mutants-completion.py --self-test
           python3 scripts/pairing-mutants-completion.py \
-            --shards 4 \
+            --shards 6 \
             pairing-mutants-results/pairing-mutants-*/pairing-mutants-completion.json
 
   mission-control-command-mutants:

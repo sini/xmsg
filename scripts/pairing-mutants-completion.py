@@ -7,18 +7,18 @@ from pathlib import Path
 import runpy
 
 
-def expected_cases() -> list[str]:
+def expected_cases() -> tuple[list[str], object]:
     runner = runpy.run_path(str(Path(__file__).with_name("pairing-pr4-mutants.py")))
     expected = [case[0] for case in runner["CASES"] if not case[5]]
     if len(expected) != 62 or len(set(expected)) != 62:
         raise ValueError(
             f"canonical pairing mutant manifest must contain 62 unique active cases, got {len(expected)}"
         )
-    return expected
+    return expected, runner["shard_cases"]
 
 
 def check(manifests: list[dict], expected_shards: int) -> None:
-    expected = expected_cases()
+    expected, shard_cases = expected_cases()
     if len(manifests) != expected_shards:
         raise ValueError(
             f"completion requires exactly {expected_shards} shard manifests, got {len(manifests)}"
@@ -36,7 +36,7 @@ def check(manifests: list[dict], expected_shards: int) -> None:
 
         cases = manifest.get("cases", [])
         names = [row["name"] for row in cases]
-        want = [name for idx, name in enumerate(expected) if idx % expected_shards == shard]
+        want = shard_cases(expected, shard, expected_shards)
         if names != want:
             raise ValueError(
                 f"shard {shard} inventory mismatch: got {len(names)} cases, expected {len(want)}"
@@ -55,24 +55,36 @@ def check(manifests: list[dict], expected_shards: int) -> None:
 
 
 def self_test() -> None:
-    expected = expected_cases()
+    expected, shard_cases = expected_cases()
+    for shards in (4, 6):
+        full = [
+            {
+                "shard": s,
+                "shards": shards,
+                "cases": [
+                    {"name": name, "red": True, "green": True}
+                    for name in shard_cases(expected, s, shards)
+                ],
+            }
+            for s in range(shards)
+        ]
+        check(full, shards)
+
     full = [
         {
             "shard": s,
-            "shards": 4,
+            "shards": 6,
             "cases": [
                 {"name": name, "red": True, "green": True}
-                for idx, name in enumerate(expected)
-                if idx % 4 == s
+                for name in shard_cases(expected, s, 6)
             ],
         }
-        for s in range(4)
+        for s in range(6)
     ]
-    check(full, 4)
 
     # Red control 1: one shard skipped
     try:
-        check(full[:3], 4)
+        check(full[:5], 6)
         raise AssertionError("skipped shard must fail completion")
     except ValueError:
         pass
@@ -81,7 +93,7 @@ def self_test() -> None:
     truncated = [dict(m) for m in full]
     truncated[2] = {**truncated[2], "cases": truncated[2]["cases"][:-1]}
     try:
-        check(truncated, 4)
+        check(truncated, 6)
         raise AssertionError("truncated shard must fail completion")
     except ValueError:
         pass
@@ -92,7 +104,7 @@ def self_test() -> None:
     bad_cases[0] = {**bad_cases[0], "red": False}
     no_red[0] = {**no_red[0], "cases": bad_cases}
     try:
-        check(no_red, 4)
+        check(no_red, 6)
         raise AssertionError("non-RED mutant must fail completion")
     except ValueError:
         pass
