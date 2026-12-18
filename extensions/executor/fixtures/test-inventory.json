@@ -438,6 +438,7 @@
   "multiplexer::tests::end_group_does_not_treat_eperm_as_gone_and_waits_for_esrch",
   "multiplexer::tests::inject_bus_env_sets_configured_bus_sockets_and_launch_nonce",
   "multiplexer::tests::only_tmux_has_an_adapter",
+  "multiplexer::tests::persistent_lookup_failure_maps_persistent_errors_and_skips_transient",
   "multiplexer::tests::persist_does_not_retry_storage_errors",
   "multiplexer::tests::session_names_are_deterministic_and_refuse_separators",
   "multiplexer::tests::terminal_starter_clears_onboarding_once_the_agy_composer_appears",

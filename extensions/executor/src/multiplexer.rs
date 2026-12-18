@@ -720,6 +720,7 @@ struct TerminalBus {
     brief_backoff: crate::content::RetryBackoff,
     next_check: Instant,
     address: Option<String>,
+    recorded_registration: Option<crate::protocol::RegistrationReport>,
 }
 
 impl TerminalBus {
@@ -755,6 +756,7 @@ impl TerminalBus {
             ),
             next_check: Instant::now(),
             address: None,
+            recorded_registration: None,
         })
     }
 
@@ -802,15 +804,44 @@ impl TerminalBus {
         } else {
             attach.pid
         };
-        let address = self
-            .runtime
-            .block_on(xmsg::client::lookup_executor_launch(
-                &self.options,
-                &self.nonce,
-                worker_pid,
-            ))
-            .ok()
-            .flatten();
+        let address = match self.runtime.block_on(xmsg::client::lookup_executor_launch(
+            &self.options,
+            &self.nonce,
+            worker_pid,
+        )) {
+            Ok(address) => {
+                if self.recorded_registration.is_some() {
+                    let deadline = Instant::now() + JOURNAL_ROUND;
+                    if busy
+                        .later(retry_metadata(journal, deadline, |journal| {
+                            journal.set_bus_registration_failure(identity, None)
+                        }))?
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                    self.recorded_registration = None;
+                }
+                address
+            }
+            Err(error) => {
+                if let Some(report) = persistent_lookup_failure(&error) {
+                    if self.recorded_registration.as_ref() != Some(&report) {
+                        let deadline = Instant::now() + JOURNAL_ROUND;
+                        if busy
+                            .later(retry_metadata(journal, deadline, |journal| {
+                                journal.set_bus_registration_failure(identity, Some(&report))
+                            }))?
+                            .is_none()
+                        {
+                            return Ok(());
+                        }
+                        self.recorded_registration = Some(report);
+                    }
+                }
+                None
+            }
+        };
         if self.address != address {
             let deadline = Instant::now() + JOURNAL_ROUND;
             if busy
@@ -1003,6 +1034,32 @@ pub(crate) struct Launch<'a> {
     pub(crate) expires: Instant,
     pub(crate) ready_by: Instant,
     pub(crate) startup_marker: &'a mut crate::runtime_process::StartupMarker,
+}
+
+fn persistent_lookup_failure(
+    error: &xmsg::client::ClientError,
+) -> Option<crate::protocol::RegistrationReport> {
+    use crate::protocol::{RegistrationReport, RegistrationState};
+    use xmsg::client::ClientError;
+    match error {
+        ClientError::Peer => Some(RegistrationReport {
+            state: RegistrationState::Unavailable,
+            code: "untrusted_socket".into(),
+        }),
+        ClientError::Configuration => Some(RegistrationReport {
+            state: RegistrationState::Unavailable,
+            code: "invalid_configuration".into(),
+        }),
+        ClientError::Protocol => Some(RegistrationReport {
+            state: RegistrationState::Unavailable,
+            code: "protocol".into(),
+        }),
+        ClientError::Refused { code } => Some(RegistrationReport {
+            state: RegistrationState::Refused,
+            code: code.clone(),
+        }),
+        ClientError::Io(_) | ClientError::Timeout | ClientError::Disconnected => None,
+    }
 }
 
 fn inject_bus_env(
@@ -2543,6 +2600,48 @@ mod tests {
         assert_eq!(
             map["XMSG_EXECUTOR_LAUNCH"],
             "0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn persistent_lookup_failure_maps_persistent_errors_and_skips_transient() {
+        use crate::protocol::{RegistrationReport, RegistrationState};
+        use xmsg::client::ClientError;
+        assert_eq!(
+            persistent_lookup_failure(&ClientError::Protocol),
+            Some(RegistrationReport {
+                state: RegistrationState::Unavailable,
+                code: "protocol".into(),
+            })
+        );
+        assert_eq!(
+            persistent_lookup_failure(&ClientError::Peer),
+            Some(RegistrationReport {
+                state: RegistrationState::Unavailable,
+                code: "untrusted_socket".into(),
+            })
+        );
+        assert_eq!(
+            persistent_lookup_failure(&ClientError::Configuration),
+            Some(RegistrationReport {
+                state: RegistrationState::Unavailable,
+                code: "invalid_configuration".into(),
+            })
+        );
+        assert_eq!(
+            persistent_lookup_failure(&ClientError::Refused {
+                code: "bad_request".into()
+            }),
+            Some(RegistrationReport {
+                state: RegistrationState::Refused,
+                code: "bad_request".into(),
+            })
+        );
+        assert_eq!(persistent_lookup_failure(&ClientError::Timeout), None);
+        assert_eq!(persistent_lookup_failure(&ClientError::Disconnected), None);
+        assert_eq!(
+            persistent_lookup_failure(&ClientError::Io(std::io::Error::other("transient"))),
+            None
         );
     }
 }
