@@ -6177,7 +6177,14 @@ fn serve_until_replacement_prompt(h: &mut ReplaceHarness, phase: &str) -> UnixSt
             Err(e)
                 if e.kind() == std::io::ErrorKind::TimedOut
                     && std::time::Instant::now() < deadline => {}
-            Err(e) => panic!("{e}"),
+            Err(e) => {
+                let j=h.service.journal.lock().unwrap();
+                let rows:(i64,String,i64)=j.db.query_row("SELECT a.id, n.state, n.rpc_id IS NULL FROM native_operations n JOIN admissions a ON a.id=n.admission_id WHERE a.request_id='fixture-next-turn'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+                let note=std::fs::read_to_string(h.configuration.paths.journal.with_extension("probe")).unwrap_or_default();
+                let trace=std::fs::read_to_string(h._f.dir.path().join("native-wire.jsonl")).unwrap_or_default();
+                panic!("{e}; {note}; op_state_rpc_null={rows:?}; prompts={}", trace.matches("session/prompt").count());
+            }
+
         }
     }
 }

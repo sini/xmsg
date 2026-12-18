@@ -588,6 +588,9 @@ impl<'a, T: AsRawFd> DeadlineIo<'a, T> {
     pub(crate) fn set_deadline(&mut self, expires: std::time::Instant) {
         self.expires = expires;
     }
+    pub(crate) fn deadline(&self) -> std::time::Instant {
+        self.expires
+    }
     pub(crate) fn limit_to(&mut self, expires: std::time::Instant) {
         self.expires = self.expires.min(expires);
     }
@@ -1448,7 +1451,8 @@ pub(crate) fn reconcile_on_start_with_bus(
     bus: Option<&crate::content::BusConfig>,
 ) -> Result<Vec<ExecutionObservation>, SupervisorError> {
     let pending: Vec<(String, i64)> = {
-        let journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        let mut journal = service.journal.lock().map_err(|_| ErrorCode::Storage)?;
+        journal.settle_unwritten(None)?;
         let mut query = journal
             .db
             .prepare("SELECT session_id,generation FROM executions WHERE state IN('reserved','spawn_intent','running') ORDER BY admission_id")

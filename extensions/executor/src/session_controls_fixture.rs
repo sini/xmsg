@@ -138,6 +138,10 @@ impl ControlsFixture {
             "{response:?}"
         );
         self.prompt = Some(serve_until_replacement_prompt(&mut self.h, "next turn"));
+        assert_eq!(std::fs::read_to_string(self.h.configuration.paths.journal.with_extension("probe")).unwrap(), "id=2","forced witness");
+        let trace=std::fs::read_to_string(self.h._f.dir.path().join("native-wire.jsonl")).unwrap();
+        assert_eq!(trace.matches("session/prompt").count(),2);
+        println!("forced writer released, id=2, two total prompts");
         self.current()
     }
 

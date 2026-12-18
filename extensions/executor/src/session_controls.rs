@@ -248,7 +248,7 @@ fn projection(
             Some("submitting" | "submitted" | "unknown") => ObservedEffect::Unknown {
                 reason: "interrupt quiescence unproved".into(),
             },
-            Some("refused" | "not_supported") => {
+            Some("refused" | "not_supported" | "not_written") => {
                 return Ok(CommandResult::Receipt {
                     command: prepared.command.clone(),
                     effect: Effect::Refused,

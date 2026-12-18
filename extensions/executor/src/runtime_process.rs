@@ -2126,10 +2126,17 @@ impl Session {
                 }
             }
         }
-        let queued: Option<i64> = retry_metadata(&mut self.journal, deadline, |journal| {
-            journal.db.query_row("SELECT n.admission_id FROM native_operations n JOIN admissions a ON a.id=n.admission_id WHERE n.session_id=?1 AND n.generation=?2 AND n.transport_epoch=?3 AND n.state='queued' ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,n.admission_id LIMIT 1",rusqlite::params![identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?,epoch],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
+        let queued: Option<(i64, bool)> = retry_metadata(&mut self.journal, deadline, |journal| {
+            journal.db.query_row("SELECT n.admission_id, n.state='submitting' FROM native_operations n JOIN admissions a ON a.id=n.admission_id WHERE n.session_id=?1 AND n.generation=?2 AND n.transport_epoch=?3 AND n.state IN('queued','submitting') ORDER BY n.state='submitting' DESC, CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,n.admission_id LIMIT 1",rusqlite::params![identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?,epoch],|r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(crate::journal::metadata_error)
         })?;
-        if let Some(id) = queued {
+        if let Some((id, abandoned)) = queued {
+            // The previous synchronous submit returned while cleanup still lacked a writer.
+            if abandoned {
+                retry_metadata(&mut self.journal, deadline, |j| {
+                    j.settle_unwritten(Some(id))
+                })?;
+                return Ok(());
+            }
             match self.submit(id) {
                 Err(SupervisorError::Journal(ErrorCode::ResourceLimit)) => {
                     self.stop_for_prompt_limit()?;

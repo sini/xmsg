@@ -40,15 +40,18 @@ impl Operation {
         }
     }
 }
+#[derive(Clone)]
 struct Pending {
     id: RequestId,
     operation: Operation,
 }
+#[derive(Clone)]
 struct Permission {
     id: RequestId,
     options: Vec<PermissionOption>,
     event: Event,
 }
+#[derive(Clone)]
 struct Choice {
     id: RequestId,
     form: form::Form,
@@ -56,6 +59,7 @@ struct Choice {
 }
 
 /// A single-session mapping state machine; it never reads, writes, spawns or grants authority.
+#[derive(Clone)]
 pub struct Driver {
     adapter: Adapter,
     initialized: bool,
