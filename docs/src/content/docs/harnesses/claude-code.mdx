@@ -267,13 +267,15 @@ Claude Code and the hook does not break the binding.
 ## Deciding permission requests from Mission Control (prototype)
 
 **Planned, prototype only.** Enabled only when `xmsg` is built with the
-`mc-contracts` feature and `xmsg serve` is started with
-`--requests-grpc-listen <addr>` and `--requests-grpc-token <token>`. A
-hand-started Claude Code session's native `PermissionRequest` hook publishes
-the outstanding request over the UID-checked local daemon socket (`agent.sock`)
-into the daemon's generic `Requests` source, so an authorized principal can
-approve or deny it once. `xmsg` never edits `~/.claude/settings.json`
-automatically, never auto-approves, and never disables approvals.
+`mc-contracts` feature and `xmsg serve` is started with a loopback-only
+`--requests-grpc-listen <loopback-addr>` (non-loopback addresses are refused)
+and `--requests-grpc-token <token>` (`authorization: Bearer <token>`, bound to
+the node owner's identity at startup). A hand-started Claude Code session's
+native `PermissionRequest` hook publishes the outstanding request over the
+UID-checked local daemon socket (`agent.sock`) into the daemon's generic
+`Requests` source, so an authorized principal can approve or deny it once. `xmsg`
+never edits `~/.claude/settings.json` automatically, never auto-approves, and
+never disables approvals.
 
 Opt-in `~/.claude/settings.json` snippet (prototype only):
 
