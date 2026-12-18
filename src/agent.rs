@@ -6300,6 +6300,8 @@ mod tests {
             listener,
             state.clone(),
             my_uid,
+            #[cfg(feature = "mc-contracts")]
+            None,
             Some({
                 let peer_dir = peer_dir.clone();
                 Arc::new(move || fs::remove_dir_all(&peer_dir).unwrap())
