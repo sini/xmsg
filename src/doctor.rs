@@ -1044,26 +1044,98 @@ async fn inspect(args: &DoctorArgs) -> Report {
         writable: false,
         enforce_legacy_guard: false,
     };
-    let resolved_preview = xmsg::install_paths::resolve_install(&resolve_req, &resolve_env).ok();
-
-    let http = resolved_preview
-        .as_ref()
-        .and_then(|r| r.http_sock.as_ref().map(|e| e.path.clone()))
-        .or_else(|| args.http_sock.clone());
-    let agent = resolved_preview
-        .as_ref()
-        .and_then(|r| r.agent_sock.as_ref().map(|e| e.path.clone()))
-        .or_else(|| args.agent_sock.clone());
-    let register = resolved_preview
-        .as_ref()
-        .and_then(|r| {
-            r.register_sock
-                .as_ref()
-                .or(r.leaf_register_sock.as_ref())
-                .map(|e| e.path.clone())
+    let db = match xmsg::install_paths::select_database_path(args.db_path.as_deref(), &resolve_env)
+    {
+        Ok(path) => path,
+        Err(error) => {
+            report.add("database.path", Status::Fail, error.to_string(), None);
+            return report;
+        }
+    };
+    let enrollment_path = xmsg::install_paths::select_diagnostic_enrollment_path(
+        args.enroll_state.as_deref(),
+        &resolve_env,
+    );
+    if let Err(error) = &enrollment_path {
+        report.add("enrollment.path", Status::Fail, error.to_string(), None);
+        if args.enroll_state.is_some() {
+            return report;
+        }
+    }
+    use xmsg::install_paths::{
+        admit_ordinary_path, expand_explicit_path, validate_socket_path, InstallError,
+    };
+    let endpoints = xmsg::install_paths::resolve_install(&resolve_req, &resolve_env)
+        .map(|resolved| {
+            (
+                resolved.http_sock.map(|endpoint| endpoint.path),
+                resolved.agent_sock.map(|endpoint| endpoint.path),
+                resolved
+                    .register_sock
+                    .or(resolved.leaf_register_sock)
+                    .map(|endpoint| endpoint.path),
+            )
         })
-        .or_else(|| args.register_sock.clone());
-    let db = super::resolve_db_path(args.db_path.clone());
+        .or_else(|error| {
+            if !matches!(error, InstallError::MissingStateRoot { .. }) {
+                return Err(error);
+            }
+            let fallback = |explicit: Option<&Path>| {
+                explicit
+                    .map(|raw| {
+                        let selected = expand_explicit_path(raw, &resolve_env)?;
+                        validate_socket_path(&selected)?;
+                        if fs::symlink_metadata(&selected)
+                            .is_ok_and(|meta| meta.file_type().is_symlink())
+                        {
+                            return Err(InstallError::SymlinkNotAllowed { path: selected });
+                        }
+                        Ok(selected)
+                    })
+                    .transpose()
+            };
+            Ok((
+                if args.leaf {
+                    None
+                } else {
+                    fallback(args.http_sock.as_deref())?
+                },
+                fallback(args.agent_sock.as_deref())?,
+                fallback(if args.leaf {
+                    args.leaf_register_sock
+                        .as_deref()
+                        .or(args.register_sock.as_deref())
+                } else {
+                    args.register_sock.as_deref()
+                })?,
+            ))
+        });
+    let (http, agent, register) = match endpoints {
+        Ok(endpoints) => endpoints,
+        Err(error) => {
+            report.add("runtime.path", Status::Fail, error.to_string(), None);
+            return report;
+        }
+    };
+    let sidecar = suffix(&db, ".observe.sqlite");
+    let direct = [
+        Some(sidecar.as_path()),
+        args.peers_file.as_deref(),
+        args.fed_cert.as_deref(),
+        args.enroll_ca_dir.as_deref(),
+    ];
+    for candidate in direct.into_iter().flatten() {
+        if let Err(error) = admit_ordinary_path(candidate, &resolve_env) {
+            report.add("diagnostic.path", Status::Fail, error.to_string(), None);
+            return report;
+        }
+    }
+    for store in [&db, &sidecar] {
+        if let Err(error) = xmsg::install_paths::admit_ordinary_sqlite(store, &resolve_env) {
+            report.add("diagnostic.path", Status::Fail, error.to_string(), None);
+            return report;
+        }
+    }
     report.path("database", &db);
     let mut http_good = false;
     if let Some(path) = &http {
@@ -1118,7 +1190,6 @@ async fn inspect(args: &DoctorArgs) -> Report {
             Some("Pass --http-sock PATH."),
         );
     }
-    let sidecar = suffix(&db, ".observe.sqlite");
     report.path("observation_sidecar", &sidecar);
     observe(&mut report, &sidecar);
     let configured_peers = if let Some(path) = &args.peers_file {
@@ -1142,16 +1213,13 @@ async fn inspect(args: &DoctorArgs) -> Report {
     )
     .await;
     database(&mut report, &db, enrollment_enabled);
-    let default = xmsg::enroll_client::default_state_directory();
-    let enrolled = args
-        .enroll_state
-        .as_ref()
-        .or_else(|| fs::symlink_metadata(&default).ok().map(|_| &default));
-    if let Some(path) = enrolled {
-        report.path("enrollment", path);
-        enrollment(&mut report, path).await;
-    } else {
-        report.not_checked.push("enrollment_metadata");
+    match enrollment_path {
+        Ok(path) if args.enroll_state.is_some() || fs::symlink_metadata(&path).is_ok() => {
+            report.path("enrollment", &path);
+            enrollment(&mut report, &path).await;
+        }
+        Ok(_) => report.not_checked.push("enrollment_metadata"),
+        Err(_) => report.not_checked.push("enrollment_metadata"),
     }
 
     let manager_roots = xmsg::doctor_install::ManagerScanRoots::from_env(&resolve_env);

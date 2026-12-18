@@ -423,6 +423,9 @@ pub(crate) async fn run(
     args: Args,
     load_config: impl FnOnce(&Path) -> Result<AuthorityConfig, AdminError>,
 ) -> Result<(), AdminError> {
+    for target in [&args.state_dir, &args.state_dir.join(SOCKET)] {
+        crate::install_paths::admit_process_path(target).map_err(|_| AdminError::Configuration)?;
+    }
     let operation = args.action.try_into()?;
     let (reply, offline) = execute(&args.state_dir, operation, || {
         let config = args.config.as_deref().ok_or(AuthorityError::Invalid)?;

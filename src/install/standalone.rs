@@ -925,9 +925,11 @@ pub(super) fn run(
         .collect::<Vec<_>>();
     paths_valid(&home, &paths, uid)?;
     let coordinator = home.join(COORDINATOR);
+    crate::install_paths::admit_process_path(&coordinator).map_err(|_| Error::Unsafe)?;
     private_dir(&home, &coordinator, uid, false)?;
     let sets = coordinator.join("sets");
     let area = set_area(&home, adapter, &paths)?;
+    crate::install_paths::admit_process_path(&area).map_err(|_| Error::Unsafe)?;
     prevent_overlap(&home, &sets, &area, &paths, uid)?;
     let pending = load::<Intent>(&home, &area, INTENT, uid)?.is_some();
     let report = |status, operations: &[Operation]| {

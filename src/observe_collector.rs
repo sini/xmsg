@@ -1090,6 +1090,23 @@ pub async fn run(args: Args) -> Result<(), Error> {
         })
         .collect();
     let directory = args.state_dir.ok_or(Error::Configuration)?;
+    let lookup = crate::install_paths::SystemHomeLookup;
+    let resolve_env = crate::install_paths::ResolveEnv::from_process(&lookup);
+    crate::install_paths::admit_ordinary_path(&directory, &resolve_env)
+        .map_err(|_| Error::Configuration)?;
+    crate::install_paths::admit_ordinary_sqlite(&directory.join("collector.sqlite"), &resolve_env)
+        .map_err(|_| Error::Configuration)?;
+    if config.mission_control.is_some() {
+        for member in ["authority.lock", "admin.sock"] {
+            crate::install_paths::admit_ordinary_path(&directory.join(member), &resolve_env)
+                .map_err(|_| Error::Configuration)?;
+        }
+        crate::install_paths::admit_ordinary_sqlite(
+            &directory.join("authority.sqlite"),
+            &resolve_env,
+        )
+        .map_err(|_| Error::Configuration)?;
+    }
     let mut issuer_tasks = tokio::task::JoinSet::new();
     let issuer = if let Some(settings) = config.mission_control.take() {
         use crate::mission_control::{admin, authority::Authority, Issuer};

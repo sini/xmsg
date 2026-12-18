@@ -154,6 +154,7 @@ pub(super) fn load_ownership(
         coordinator(request).join("sets"),
         area(request, key),
     ] {
+        crate::install_paths::admit_process_path(&root).map_err(|_| Error::Unsafe)?;
         match dir(&root) {
             Ok(directory) => {
                 let meta = directory.metadata().map_err(|_| Error::Io)?;
@@ -307,6 +308,8 @@ impl Drop for Lock {
 }
 pub(super) fn lock(request: &Request) -> Result<Lock, Error> {
     let root = coordinator(request);
+    crate::install_paths::admit_process_path(&root.join("adapter.lock"))
+        .map_err(|_| Error::Unsafe)?;
     ensure(&root, request.uid, true)?;
     let parent = dir(&root).map_err(|_| Error::Unsafe)?;
     let name = cstring(std::ffi::OsStr::new("adapter.lock"))?;
@@ -580,6 +583,11 @@ thread_local! {pub(super) static AFTER_PUBLICATION:std::cell::RefCell<Publicatio
 thread_local! {pub(super) static BEFORE_PUBLICATION:std::cell::RefCell<Option<Box<dyn FnMut()>>>=const{std::cell::RefCell::new(None)};}
 
 pub(super) fn apply(mut plan: Plan) -> Result<Report, Error> {
+    let reference_root = plan.request.state_root.join("install/claude");
+    crate::install_paths::admit_process_path(
+        &reference_root.join(format!("{}.json", plan.ownership.set_id)),
+    )
+    .map_err(|_| Error::Unsafe)?;
     let observed = super::claude_observe::inspect(&plan.request)?;
     if observed.writers == "observed" {
         return Err(Error::WriterObserved);

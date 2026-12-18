@@ -344,7 +344,7 @@ pub fn default_state_directory_checked(
 ) -> std::result::Result<PathBuf, crate::install_paths::InstallError> {
     let lookup = crate::install_paths::SystemHomeLookup;
     let env = crate::install_paths::ResolveEnv::from_process(&lookup);
-    Ok(crate::install_paths::default_state_root(&env)?.join("enroll"))
+    crate::install_paths::select_enrollment_path(None, &env)
 }
 #[cfg(test)]
 mod tests {

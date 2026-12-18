@@ -537,6 +537,7 @@ fn open_journal(
     now: i64,
     config: &Config,
 ) -> JournalResult<(Connection, u64)> {
+    crate::install_paths::admit_process_sqlite(path)?;
     if node.is_empty() || node.len() > 128 || serde_json::to_string(node)?.len() > 256 {
         return Err("invalid_node".into());
     }
@@ -932,6 +933,7 @@ fn controls_ready(shared: &Shared) -> bool {
 }
 
 fn read_page(path: &Path, shared: &Shared, query: Query) -> JournalResult<Page> {
+    crate::install_paths::admit_process_sqlite(path)?;
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.busy_timeout(Duration::from_millis(50))?;
     let tx = conn.unchecked_transaction()?;

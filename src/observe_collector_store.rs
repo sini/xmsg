@@ -629,6 +629,8 @@ impl Store {
                 return Err(StoreError::Invalid);
             }
         }
+        crate::install_paths::admit_process_sqlite(&state_dir.join("collector.sqlite"))
+            .map_err(|_| StoreError::UnsafePath)?;
         crate::agent::ensure_secure_socket_dir(state_dir, unsafe { libc::geteuid() })
             .map_err(|_| StoreError::UnsafePath)?;
         let m = fs::symlink_metadata(state_dir).map_err(|_| StoreError::UnsafePath)?;

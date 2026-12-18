@@ -33,6 +33,7 @@ pub(crate) fn collect(state: &std::sync::Arc<FedState>) -> (Vec<SnapshotRecord>,
             .map(std::path::PathBuf::from)
     });
     let connection = database.and_then(|database| {
+        crate::install_paths::admit_process_sqlite(&database).ok()?;
         let connection = rusqlite::Connection::open_with_flags(
             database,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,

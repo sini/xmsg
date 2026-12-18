@@ -1,11 +1,12 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::ffi::{CStr, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs::{self, DirBuilder};
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 
@@ -131,6 +132,8 @@ pub enum InstallError {
     LegacyListenerActive { path: PathBuf },
     #[error("inconclusive metadata at {path}: {detail}")]
     InconclusiveMetadata { path: PathBuf, detail: String },
+    #[error("ordinary access to sealed history is unavailable at {path}")]
+    ReservedHistory { path: PathBuf },
     #[error("filesystem error at {path}: {source}")]
     Io {
         path: PathBuf,
@@ -251,13 +254,167 @@ pub fn resolve_optional_home(env: &ResolveEnv<'_>) -> Option<PathBuf> {
 /// Expands a literal `~` or `~/` prefix using the authoritative account home rule.
 /// Literal non-tilde paths never resolve the account home.
 pub fn expand_explicit_path(raw: &Path, env: &ResolveEnv<'_>) -> Result<PathBuf, InstallError> {
-    if raw == Path::new("~") {
-        return resolve_account_home(env);
+    let selected = if raw == Path::new("~") {
+        resolve_account_home(env)?
+    } else if let Ok(stripped) = raw.strip_prefix("~/") {
+        resolve_account_home(env)?.join(stripped)
+    } else {
+        raw.to_path_buf()
+    };
+    admit_ordinary_path(&selected, env)?;
+    Ok(selected)
+}
+
+/// Checks a path without opening its contents or creating any member.
+pub fn admit_ordinary_path(path: &Path, env: &ResolveEnv<'_>) -> Result<(), InstallError> {
+    let io_at = |path: &Path, source| InstallError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let absolute = std::path::absolute(path).map_err(|error| io_at(path, error))?;
+    let (canonical, directory) = canonical_ordinary_target(&absolute)?;
+    if let Some(home) = env
+        .home_lookup
+        .account_home(env.euid)
+        .filter(|home| home.is_absolute())
+    {
+        let home = canonical_ordinary_target(&home)?.0;
+        let reserved = home.join(".local/share/xmsg/sealed-history");
+        let canonical_reserved = canonical_ordinary_target(&reserved)?.0;
+        let below = |candidate: &Path, base: &Path| {
+            candidate.starts_with(base)
+                || (env.platform == Platform::MacOs
+                    && candidate.components().count() >= base.components().count()
+                    && candidate.components().zip(base.components()).all(|(a, b)| {
+                        a.as_os_str()
+                            .as_bytes()
+                            .eq_ignore_ascii_case(b.as_os_str().as_bytes())
+                    }))
+        };
+        if below(&absolute, &reserved)
+            || below(&canonical, &reserved)
+            || below(&canonical, &canonical_reserved)
+        {
+            return Err(InstallError::ReservedHistory {
+                path: path.to_path_buf(),
+            });
+        }
     }
-    if let Ok(stripped) = raw.strip_prefix("~/") {
-        return Ok(resolve_account_home(env)?.join(stripped));
+
+    let mut dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open("/")
+        .map_err(|error| io_at(Path::new("/"), error))?;
+    let check_marker = |dir: &fs::File| {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let result = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c".xmsg-history".as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result == 0 {
+            return Err(InstallError::ReservedHistory {
+                path: path.to_path_buf(),
+            });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::NotFound {
+            return Err(io_at(path, error));
+        }
+        Ok(())
+    };
+    check_marker(&dir)?;
+    for component in directory.components() {
+        let Component::Normal(name) = component else {
+            continue;
+        };
+        let name = CString::new(name.as_bytes())
+            .map_err(|error| io_at(path, io::Error::new(io::ErrorKind::InvalidInput, error)))?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io_at(path, io::Error::last_os_error()));
+        }
+        dir = unsafe { fs::File::from_raw_fd(fd) };
+        check_marker(&dir)?;
     }
-    Ok(raw.to_path_buf())
+    let current = fs::symlink_metadata(&directory).map_err(|error| io_at(&directory, error))?;
+    let checked = dir.metadata().map_err(|error| io_at(&directory, error))?;
+    if (current.dev(), current.ino()) != (checked.dev(), checked.ino()) {
+        return Err(InstallError::InconclusiveMetadata {
+            path: directory,
+            detail: "directory identity changed during path admission".into(),
+        });
+    }
+    Ok(())
+}
+
+pub fn admit_ordinary_sqlite(store: &Path, env: &ResolveEnv<'_>) -> Result<(), InstallError> {
+    admit_ordinary_path(store, env)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut member = store.as_os_str().to_owned();
+        member.push(suffix);
+        admit_ordinary_path(Path::new(&member), env)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn admit_process_sqlite(store: &Path) -> Result<(), InstallError> {
+    let lookup = SystemHomeLookup;
+    admit_ordinary_sqlite(store, &ResolveEnv::from_process(&lookup))
+}
+
+pub(crate) fn admit_process_path(target: &Path) -> Result<(), InstallError> {
+    let lookup = SystemHomeLookup;
+    admit_ordinary_path(target, &ResolveEnv::from_process(&lookup))
+}
+
+fn canonical_ordinary_target(path: &Path) -> Result<(PathBuf, PathBuf), InstallError> {
+    let mut prefix = path;
+    let mut suffix = Vec::new();
+    let io_at = |source| InstallError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    loop {
+        match fs::symlink_metadata(prefix) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = prefix.file_name() else {
+                    return Err(io_at(error));
+                };
+                suffix.push(name);
+                prefix = prefix
+                    .parent()
+                    .ok_or_else(|| io_at(io::Error::from(io::ErrorKind::NotFound)))?;
+            }
+            Err(error) => return Err(io_at(error)),
+        }
+    }
+    let existing = fs::canonicalize(prefix).map_err(io_at)?;
+    let metadata = fs::metadata(&existing).map_err(io_at)?;
+    let directory = if metadata.is_dir() {
+        existing.clone()
+    } else if suffix.is_empty() {
+        existing
+            .parent()
+            .expect("canonical file has a parent")
+            .to_path_buf()
+    } else {
+        return Err(InstallError::NotADirectory { path: existing });
+    };
+    let mut target = existing;
+    target.extend(suffix.into_iter().rev());
+    Ok((target, directory))
 }
 
 pub fn validated_xdg(
@@ -677,14 +834,17 @@ impl ResolvedInstall {
 }
 
 pub fn default_state_root(env: &ResolveEnv<'_>) -> Result<PathBuf, InstallError> {
-    if let Some(xdg) = validated_xdg("XDG_STATE_HOME", env.xdg_state_home.as_deref())? {
-        return Ok(xdg.join("xmsg"));
-    }
-    let home = resolve_account_home(env)?;
-    Ok(match env.platform {
-        Platform::MacOs => home.join("Library/Application Support/xmsg/state"),
-        Platform::Linux => home.join(".local/state/xmsg"),
-    })
+    let root = if let Some(xdg) = validated_xdg("XDG_STATE_HOME", env.xdg_state_home.as_deref())? {
+        xdg.join("xmsg")
+    } else {
+        let home = resolve_account_home(env)?;
+        match env.platform {
+            Platform::MacOs => home.join("Library/Application Support/xmsg/state"),
+            Platform::Linux => home.join(".local/state/xmsg"),
+        }
+    };
+    admit_ordinary_path(&root, env)?;
+    Ok(root)
 }
 
 pub fn default_config_root(env: &ResolveEnv<'_>) -> Result<PathBuf, InstallError> {
@@ -735,6 +895,110 @@ pub struct PlannedInstallRoots {
     pub resolved_if_present: Option<ResolvedInstall>,
 }
 
+struct InstallPathSelection {
+    db_path: PathBuf,
+    state_root: PathBuf,
+    db_explicit: bool,
+    enroll_state_dir: PathBuf,
+    enroll_explicit: bool,
+    peers_file: Option<PathBuf>,
+    peers_explicit: bool,
+}
+
+pub fn select_database_path(
+    explicit: Option<&Path>,
+    env: &ResolveEnv<'_>,
+) -> Result<PathBuf, InstallError> {
+    match explicit {
+        Some(path) => expand_explicit_path(path, env),
+        None => {
+            let path = default_state_root(env)?.join("xmsg.db");
+            admit_ordinary_path(&path, env)?;
+            Ok(path)
+        }
+    }
+}
+
+pub fn select_enrollment_path(
+    explicit: Option<&Path>,
+    env: &ResolveEnv<'_>,
+) -> Result<PathBuf, InstallError> {
+    match explicit {
+        Some(path) => expand_explicit_path(path, env),
+        None => {
+            let path = default_state_root(env)?.join("enroll");
+            admit_ordinary_path(&path, env)?;
+            Ok(path)
+        }
+    }
+}
+
+pub fn select_diagnostic_enrollment_path(
+    explicit: Option<&Path>,
+    env: &ResolveEnv<'_>,
+) -> Result<PathBuf, InstallError> {
+    let Some(raw) = explicit else {
+        return select_enrollment_path(None, env);
+    };
+    let expanded = expand_explicit_path(raw, env)?;
+    if expanded != raw {
+        let identity = |path: &Path| match fs::metadata(path) {
+            Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(InstallError::Io {
+                path: path.to_path_buf(),
+                source,
+            }),
+        };
+        if let (Some(raw_identity), Some(expanded_identity)) =
+            (identity(raw)?, identity(&expanded)?)
+        {
+            if raw_identity != expanded_identity {
+                return Err(InstallError::InconclusiveMetadata {
+                    path: raw.to_path_buf(),
+                    detail: "raw and expanded enrollment paths refer to different objects".into(),
+                });
+            }
+        }
+    }
+    admit_ordinary_path(raw, env)?;
+    Ok(raw.to_path_buf())
+}
+
+fn select_install_paths(
+    req: &ResolveRequest,
+    env: &ResolveEnv<'_>,
+) -> Result<InstallPathSelection, InstallError> {
+    let db_path = select_database_path(req.db_path.as_deref(), env)?;
+    let state_root = db_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| InstallError::MissingParent {
+            parent: PathBuf::new(),
+            target: db_path.clone(),
+        })?
+        .to_path_buf();
+    let enroll_state_dir = match req.enroll_state.as_deref() {
+        Some(path) => select_enrollment_path(Some(path), env)?,
+        None => state_root.join("enroll"),
+    };
+    admit_ordinary_path(&enroll_state_dir, env)?;
+    let peers_file = req
+        .peers_file
+        .as_deref()
+        .map(|path| expand_explicit_path(path, env))
+        .transpose()?;
+    Ok(InstallPathSelection {
+        db_path,
+        state_root,
+        db_explicit: req.db_path.is_some(),
+        enroll_state_dir,
+        enroll_explicit: req.enroll_state.is_some(),
+        peers_file,
+        peers_explicit: req.peers_file.is_some(),
+    })
+}
+
 /// Pure planning seam for read-only install previews (e.g. `xmsg install claude` without `--apply`).
 ///
 /// Uses the exact same CLI > `XMSG_*` > absolute `XDG_*` > platform default precedence, account
@@ -745,33 +1009,15 @@ pub fn plan_install_roots(
     req: &ResolveRequest,
     env: &ResolveEnv<'_>,
 ) -> Result<PlannedInstallRoots, InstallError> {
-    let (db_path, state_root, db_explicit) = match &req.db_path {
-        Some(raw) => {
-            let expanded = expand_explicit_path(raw, env)?;
-            let parent = expanded
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .ok_or_else(|| InstallError::MissingParent {
-                    parent: PathBuf::new(),
-                    target: expanded.clone(),
-                })?
-                .to_path_buf();
-            (expanded, parent, true)
-        }
-        None => {
-            let sr = default_state_root(env)?;
-            (sr.join("xmsg.db"), sr, false)
-        }
-    };
-
-    let (enroll_state_dir, enroll_explicit) = match &req.enroll_state {
-        Some(raw) => (expand_explicit_path(raw, env)?, true),
-        None => (state_root.join("enroll"), false),
-    };
-    let (peers_file, peers_explicit) = match &req.peers_file {
-        Some(raw) => (Some(expand_explicit_path(raw, env)?), true),
-        None => (None, false),
-    };
+    let InstallPathSelection {
+        db_path,
+        state_root,
+        db_explicit,
+        enroll_state_dir,
+        enroll_explicit,
+        peers_file,
+        peers_explicit,
+    } = select_install_paths(req, env)?;
 
     let config_root = default_config_root(env).ok();
     let logs_dir = default_logs_dir(env, &state_root).ok();
@@ -885,6 +1131,7 @@ pub fn plan_install_roots(
                         .expect("planned namespace derived when unpinned")
                         .join(default_leaf),
                 };
+                admit_ordinary_path(&path, env)?;
                 if let Ok(meta) = fs::symlink_metadata(&path) {
                     if meta.file_type().is_symlink() {
                         return Err(InstallError::SymlinkNotAllowed { path });
@@ -934,35 +1181,15 @@ pub fn resolve_install(
     req: &ResolveRequest,
     env: &ResolveEnv<'_>,
 ) -> Result<ResolvedInstall, InstallError> {
-    // 1. Resolve DB path and durable state root.
-    let (db_path, state_root, db_explicit) = match &req.db_path {
-        Some(raw) => {
-            let expanded = expand_explicit_path(raw, env)?;
-            let parent = expanded
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .ok_or_else(|| InstallError::MissingParent {
-                    parent: PathBuf::new(),
-                    target: expanded.clone(),
-                })?
-                .to_path_buf();
-            (expanded, parent, true)
-        }
-        None => {
-            let sr = default_state_root(env)?;
-            (sr.join("xmsg.db"), sr, false)
-        }
-    };
-
-    // 2. Resolve enrollment state dir and optional explicit peers file.
-    let (enroll_state_dir, enroll_explicit) = match &req.enroll_state {
-        Some(raw) => (expand_explicit_path(raw, env)?, true),
-        None => (state_root.join("enroll"), false),
-    };
-    let (peers_file, peers_explicit) = match &req.peers_file {
-        Some(raw) => (Some(expand_explicit_path(raw, env)?), true),
-        None => (None, false),
-    };
+    let InstallPathSelection {
+        db_path,
+        state_root,
+        db_explicit,
+        enroll_state_dir,
+        enroll_explicit,
+        peers_file,
+        peers_explicit,
+    } = select_install_paths(req, env)?;
 
     // Optional roots (config / logs): do not force account home if everything required is pinned.
     let config_root = default_config_root(env).ok();
@@ -1064,6 +1291,7 @@ pub fn resolve_install(
                 false,
             ),
         };
+        admit_ordinary_path(&path, env)?;
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if meta.file_type().is_symlink() {
                 return Err(InstallError::SymlinkNotAllowed { path });
@@ -1562,6 +1790,72 @@ mod tests {
             euid: unsafe { libc::geteuid() },
             home_lookup: lookup,
         }
+    }
+
+    #[test]
+    fn ordinary_admission_is_read_only_with_absent_reservation_and_marker() {
+        let tmp = tempdir().unwrap();
+        let lookup = FixtureHomeLookup(Some(tmp.path().to_path_buf()));
+        let env = make_env(&lookup, Platform::Linux, None);
+        let history = tmp.path().join(".local/share/xmsg/sealed-history");
+        assert!(matches!(
+            admit_ordinary_path(&history.join("set/primary.history"), &env),
+            Err(InstallError::ReservedHistory { .. })
+        ));
+        let ordinary = tmp.path().join("ordinary");
+        fs::create_dir(&ordinary).unwrap();
+        assert!(admit_ordinary_path(&ordinary.join("missing/state.db"), &env).is_ok());
+        fs::write(ordinary.join(".xmsg-history"), b"synthetic marker").unwrap();
+        assert!(matches!(
+            admit_ordinary_path(&ordinary.join("missing/state.db"), &env),
+            Err(InstallError::ReservedHistory { .. })
+        ));
+        assert!(!history.exists());
+        assert_eq!(fs::read_dir(&ordinary).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn ordinary_selection_keeps_explicit_db_and_distinct_enrollment_defaults() {
+        let tmp = tempdir().unwrap();
+        let lookup = FixtureHomeLookup(Some(tmp.path().to_path_buf()));
+        let mut env = make_env(&lookup, Platform::Linux, None);
+        let xdg = tmp.path().join("xdg");
+        env.xdg_state_home = Some(xdg.clone().into_os_string());
+        let db = tmp.path().join("custom/state.db");
+        let req = ResolveRequest {
+            db_path: Some(db.clone()),
+            ..Default::default()
+        };
+        let selected = select_install_paths(&req, &env).unwrap();
+        assert_eq!(selected.db_path, db);
+        assert_eq!(selected.enroll_state_dir, tmp.path().join("custom/enroll"));
+        assert_eq!(
+            select_database_path(None, &env).unwrap(),
+            xdg.join("xmsg/xmsg.db")
+        );
+        assert_eq!(
+            select_enrollment_path(None, &env).unwrap(),
+            xdg.join("xmsg/enroll")
+        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn ordinary_diagnostic_selection_reports_typed_error_without_creation() {
+        let tmp = tempdir().unwrap();
+        let lookup = FixtureHomeLookup(None);
+        let env = make_env(&lookup, Platform::Linux, None);
+        assert!(matches!(
+            select_database_path(None, &env),
+            Err(InstallError::AccountHomeUnavailable { .. })
+        ));
+        assert!(matches!(
+            select_enrollment_path(None, &env),
+            Err(InstallError::AccountHomeUnavailable { .. })
+        ));
+        let db = tmp.path().join("missing/db.sqlite");
+        assert_eq!(select_database_path(Some(&db), &env).unwrap(), db);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
     #[test]

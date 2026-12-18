@@ -470,6 +470,10 @@ impl Authority {
         state_dir: &Path,
         config: impl FnOnce() -> Result<AuthorityConfig>,
     ) -> Result<Arc<Self>> {
+        crate::install_paths::admit_process_path(&state_dir.join("authority.lock"))
+            .map_err(|_| AuthorityError::Storage)?;
+        crate::install_paths::admit_process_sqlite(&state_dir.join("authority.sqlite"))
+            .map_err(|_| AuthorityError::Storage)?;
         let lock = authority_lock(state_dir)?;
         let mut config = config()?;
         config.validate()?;

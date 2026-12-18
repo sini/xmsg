@@ -289,6 +289,12 @@ fn open_metadata(path: &Path, immutable: bool) -> rusqlite::Result<Connection> {
             Some(error.to_string()),
         )
     })?;
+    crate::install_paths::admit_process_sqlite(&path).map_err(|error| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(error.to_string()),
+        )
+    })?;
     let uri = metadata_uri(&path, immutable);
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI

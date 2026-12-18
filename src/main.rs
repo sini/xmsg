@@ -494,21 +494,6 @@ pub struct McpArgs {
     pub reply_only: bool,
 }
 
-fn resolve_db_path(path: Option<PathBuf>) -> PathBuf {
-    resolve_db_path_checked(path).unwrap_or_else(|_| PathBuf::new())
-}
-
-fn resolve_db_path_checked(
-    path: Option<PathBuf>,
-) -> Result<PathBuf, xmsg::install_paths::InstallError> {
-    let lookup = xmsg::install_paths::SystemHomeLookup;
-    let env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
-    match path {
-        Some(p) => xmsg::install_paths::expand_explicit_path(&p, &env),
-        None => Ok(xmsg::install_paths::default_state_root(&env)?.join("xmsg.db")),
-    }
-}
-
 async fn enrollment_operator(
     socket: PathBuf,
     action: &EnrollCaAction,
@@ -724,6 +709,12 @@ fn main_from_args(
             let directory = args
                 .ca_dir
                 .ok_or("--enroll-ca-dir is required for init/list/bind/unbind")?;
+            let lookup = xmsg::install_paths::SystemHomeLookup;
+            let resolve_env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
+            xmsg::install_paths::admit_ordinary_path(&directory, &resolve_env)?;
+            for member in ["root.key", "root.crt"] {
+                xmsg::install_paths::admit_ordinary_path(&directory.join(member), &resolve_env)?;
+            }
             if matches!(args.action, EnrollCaAction::Init) {
                 let pem = xmsg::enroll_ca::initialize_ca_dir(&directory, now)?;
                 use rustls::pki_types::pem::PemObject;
@@ -738,8 +729,6 @@ fn main_from_args(
                 if !directory.join("root.key").exists() {
                     return Err("run enroll-ca init first".into());
                 }
-                let lookup = xmsg::install_paths::SystemHomeLookup;
-                let resolve_env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
                 let my_uid = xmsg::agent::current_uid();
                 let resolved = xmsg::install_paths::resolve_install(
                     &xmsg::install_paths::ResolveRequest {
@@ -756,6 +745,7 @@ fn main_from_args(
                     xmsg::install_paths::ensure_default_private_dir(&resolved.state_root, my_uid)?;
                 }
                 let db_file = resolved.db_path;
+                xmsg::install_paths::admit_ordinary_sqlite(&db_file, &resolve_env)?;
                 let connection = rusqlite::Connection::open(&db_file)?;
                 storage::init_db(&connection)?;
                 let ca = xmsg::enroll_ca::EnrollCa::open(
@@ -1461,6 +1451,22 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
     // Sample actual effective kernel umask before spawning concurrent work (A3 / M-S9d).
     let effective_umask = xmsg::install_paths::sample_effective_umask();
 
+    use xmsg::install_paths::{
+        admit_ordinary_path, select_database_path, select_diagnostic_enrollment_path,
+    };
+    let lookup = xmsg::install_paths::SystemHomeLookup;
+    let resolve_env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
+    let selected_db = select_database_path(args.db_path.as_deref(), &resolve_env)?;
+    xmsg::install_paths::admit_ordinary_sqlite(&selected_db, &resolve_env)?;
+    let mut observe_name = selected_db.as_os_str().to_owned();
+    observe_name.push(".observe.sqlite");
+    xmsg::install_paths::admit_ordinary_sqlite(std::path::Path::new(&observe_name), &resolve_env)?;
+    if let Some(directory) = &args.enroll_state {
+        select_diagnostic_enrollment_path(Some(directory), &resolve_env)?;
+        for member in ["fed.crt", "fed.key", "peers.json", "enroll.json"] {
+            admit_ordinary_path(&directory.join(member), &resolve_env)?;
+        }
+    }
     if let Some(directory) = &args.enroll_state {
         if args.fed_cert.is_some() || args.fed_key.is_some() {
             return Err("--enroll-state conflicts with explicit --fed-cert/--fed-key".into());
@@ -1481,7 +1487,22 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             "--enroll-listen, --enroll-ca-dir and --enroll-policy must be supplied together".into(),
         );
     }
+    for candidate in [
+        args.fed_cert.as_deref(),
+        args.fed_key.as_deref(),
+        args.peers_file.as_deref(),
+        args.enroll_policy.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        admit_ordinary_path(candidate, &resolve_env)?;
+    }
     if let Some(directory) = &args.enroll_ca_dir {
+        admit_ordinary_path(directory, &resolve_env)?;
+        for member in ["root.key", "root.crt"] {
+            admit_ordinary_path(&directory.join(member), &resolve_env)?;
+        }
         use xmsg::enroll::Clock;
         xmsg::enroll_ca::initialize_ca_dir(directory, xmsg::enroll::WallClock.now())?;
     }
@@ -1531,8 +1552,6 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
     }
     let my_uid = xmsg::agent::current_uid();
     let sessions_dirs = resolve_sessions_dirs(args.sessions_dirs);
-    let lookup = xmsg::install_paths::SystemHomeLookup;
-    let resolve_env = xmsg::install_paths::ResolveEnv::from_process(&lookup);
     let resolved = xmsg::install_paths::resolve_install(
         &xmsg::install_paths::ResolveRequest {
             leaf: args.leaf,
@@ -1561,6 +1580,10 @@ async fn run_serve(mut args: ServeArgs) -> Result<(), Box<dyn std::error::Error>
             .unwrap_or_else(|| std::ffi::OsStr::new("xmsg.db")),
     );
 
+    xmsg::install_paths::admit_ordinary_sqlite(&db_path, &resolve_env)?;
+    for member in ["serve.lock", "owner.json"] {
+        admit_ordinary_path(&canon_state_root.join(member), &resolve_env)?;
+    }
     // Acquire exclusive per-state lock BEFORE opening the database or touching sockets.
     let state_lock = Arc::new(xmsg::runtime_lock::StateLock::try_acquire(
         &canon_state_root,
