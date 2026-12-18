@@ -23,7 +23,7 @@ Arrows show request paths. The labeled Teams API call is optional. Teams calls S
 
 - The checked-in generated contract (`proto/` definitions, generated Rust, TypeScript and Python bindings, and the drift check).
 - Direct Launches between peers.
-- The Next ports (Mission Control Next).
+- Mission Control Next, the new web interface.
 
 ## In testing
 
@@ -32,21 +32,16 @@ Arrows show request paths. The labeled Teams API call is optional. Teams calls S
 ## Planned
 
 - Native internode History.
+- Moving production traffic between nodes onto the published contract.
+- Retiring the Classic Mission Control interface.
 
-- The production wire switch.
-
-- Classic retirement.
+## Pages
 
 - [Protocol, interoperability and SDKs](/architecture-protocol/interop/)
-
 - [Sessions and providers](/architecture-protocol/sessions/)
-
 - [Delivery, receipts and replay](/architecture-protocol/delivery/)
-
 - [Trust and federation](/architecture-protocol/trust/)
-
 - [Optional Teams](/architecture-protocol/teams/)
-
 - [Mission Control as a client](/architecture-protocol/mission-control/)
 
 <small data-public-bundle="c108d75f5f213fce378be577a085d02647698aff6097cddfe0a591ecf4449aeb">Material revision <code>c108d75f5f21</code></small>

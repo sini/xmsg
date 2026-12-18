@@ -13,4 +13,4 @@ The checked-in contract separates user identity from the client or workload iden
 
 ## Planned
 
-The production wire switch, an end-to-end encrypted relay path where the relay cannot read protected payloads (with the destination deciding acceptance and the source deciding disclosure), and collector observations retaining source, freshness, and incomplete-coverage uncertainty are planned.
+Moving production traffic between nodes onto the published contract, an end-to-end encrypted relay path where the relay cannot read protected payloads (with the destination deciding acceptance and the source deciding disclosure), and collector observations retaining source, freshness, and incomplete-coverage uncertainty are planned.

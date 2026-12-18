@@ -15,4 +15,4 @@ A provider can offer a transcript or activity feed without offering terminal inp
 
 ## Planned
 
-The production wire switch for managed session providers and Classic retirement remain planned.
+Moving production traffic between nodes onto the published contract for managed session providers and retiring the Classic Mission Control interface remain planned.
