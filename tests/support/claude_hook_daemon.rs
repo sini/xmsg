@@ -84,7 +84,9 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
     let http_sock = tmp.path().join("http.sock");
     let token = "tok-claude-hook-stage2";
 
-    let mut daemon = Command::new(env!("CARGO_BIN_EXE_xmsg"))
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_xmsg"));
+    daemon
+        .env_clear()
         .args([
             "serve",
             "--db-path",
@@ -101,9 +103,8 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
         .env("HOME", tmp.path())
         .env("XDG_RUNTIME_DIR", tmp.path())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::inherit());
+    let mut daemon = daemon.spawn().unwrap();
 
     struct KillOnDrop(std::process::Child);
     impl Drop for KillOnDrop {
