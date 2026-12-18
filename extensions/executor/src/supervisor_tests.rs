@@ -423,16 +423,77 @@ enum AcpScenario {
     Fairness,
     PrelaunchFailure,
     Reconnect,
+    WriterProbe,
     UnsupportedRequest,
 }
 #[test]
 fn unsupported_native_request_gets_bounded_failure_without_human_or_terminal_execution() {
     real_acp_fixture(AcpScenario::UnsupportedRequest);
 }
+#[test]
+fn diagnostic_running_supervisor_with_explicit_journal_writer() {
+    real_acp_fixture(AcpScenario::WriterProbe);
+}
+fn acp_lease_state(root: &Path, identity: &ExecutionIdentity) -> String {
+    let lease = root
+        .join(component(&identity.session_id, identity.generation))
+        .join("execution.lock");
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lease)
+    {
+        Ok(file) => file,
+        Err(error) => return format!("open:{:?}", error.kind()),
+    };
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        assert_eq!(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) }, 0);
+        "free".into()
+    } else {
+        format!("held:{:?}", std::io::Error::last_os_error().kind())
+    }
+}
+fn acp_failure_snapshot(
+    service: &ControlService,
+    trace: &Path,
+    runtime: &Path,
+    identity: &ExecutionIdentity,
+    elapsed: std::time::Duration,
+) -> serde_json::Value {
+    let journal = service.journal.lock().unwrap();
+    let rows = |sql: &str| -> serde_json::Value {
+        let result = (|| -> rusqlite::Result<Vec<String>> {
+            let mut statement = journal.db.prepare(sql)?;
+            let values = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(values)
+        })();
+        match result {
+            Ok(values) => serde_json::json!(values),
+            Err(error) => serde_json::json!({"error":error.to_string()}),
+        }
+    };
+    let raw = fs::read(trace).unwrap_or_default();
+    let methods: Vec<_> = String::from_utf8_lossy(&raw)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|frame| serde_json::json!({"id":frame["id"],"method":frame["method"]}))
+        .collect();
+    serde_json::json!({"elapsed_ms":elapsed.as_millis(),"unix_now":crate::runtime_process::unix_now().ok(),
+        "lease":acp_lease_state(runtime,identity),"trace_bytes":raw.len(),"trace_methods":methods,
+        "executions":rows("SELECT session_id||':'||generation||':'||state||':'||cursor FROM executions ORDER BY admission_id"),
+        "sessions":rows("SELECT id||':'||generation||':'||state||':'||coalesce(active_turn,'-') FROM sessions ORDER BY id"),
+        "native_operations":rows("SELECT admission_id||':'||state||':'||coalesce(rpc_id,'-') FROM native_operations ORDER BY admission_id"),
+        "bindings":rows("SELECT session_id||':'||generation||':'||json_extract(binding,'$.expires_at') FROM native_bindings ORDER BY session_id")})
+}
 fn real_acp_fixture(scenario: AcpScenario) {
     let fairness = matches!(scenario, AcpScenario::Fairness);
     let prelaunch_failure = matches!(scenario, AcpScenario::PrelaunchFailure);
-    let reconnect = matches!(scenario, AcpScenario::Reconnect);
+    let reconnect = matches!(scenario, AcpScenario::Reconnect | AcpScenario::WriterProbe);
+    let writer_probe = matches!(scenario, AcpScenario::WriterProbe);
+    let scenario_started = std::time::Instant::now();
     let unsupported = matches!(scenario, AcpScenario::UnsupportedRequest);
     use crate::runtime_config::{
         PinnedExecutable, ProgramConfig, RuntimeConfig, ServicePaths, WorkspaceConfig,
@@ -831,10 +892,92 @@ fn real_acp_fixture(scenario: AcpScenario) {
         assert_eq!(started.identity.session_id, "session-4");
     }
     assert_eq!(started.state, ExecutionState::Running);
-    let mut prompt = accept_fixture(&barrier, "real ACP prompt effect").unwrap();
+    assert_eq!(
+        acp_lease_state(&runtime.root, &started.identity),
+        "held:WouldBlock",
+        "intended supervisor execution lease did not survive native exec"
+    );
+    let prompt_result = accept_fixture(&barrier, "real ACP prompt effect");
+    assert!(
+        prompt_result.is_ok(),
+        "first prompt failed: {:?}; snapshot={}",
+        prompt_result.as_ref().err(),
+        acp_failure_snapshot(
+            &service,
+            &trace,
+            &runtime.root,
+            &started.identity,
+            scenario_started.elapsed()
+        )
+    );
+    let mut prompt = prompt_result.unwrap();
     let mut reached = [0];
     prompt.read_exact(&mut reached).unwrap();
     assert_eq!(reached, [b'P']);
+    if writer_probe {
+        let before = acp_failure_snapshot(
+            &service,
+            &trace,
+            &runtime.root,
+            &started.identity,
+            scenario_started.elapsed(),
+        );
+        let writer = rusqlite::Connection::open(&configuration.paths.journal).unwrap();
+        writer
+            .busy_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let reader = rusqlite::Connection::open_with_flags(
+            &configuration.paths.journal,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let busy = reader.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get::<_, i64>(0));
+        let first = attach_existing(&runtime.root, &started.identity);
+        let first_lease = acp_lease_state(&runtime.root, &started.identity);
+        let second = attach_existing(&runtime.root, &started.identity);
+        let second_lease = acp_lease_state(&runtime.root, &started.identity);
+        writer.execute_batch("ROLLBACK").unwrap();
+        let request = ControlRequest {
+            version: 1,
+            request_id: "writer-probe-reconnect".into(),
+            target: Some(Target::Execution {
+                session_id: started.identity.session_id.clone(),
+                generation: 1,
+            }),
+            action: Action::Resume(crate::protocol::ResumeArgs {
+                kind: crate::protocol::ResumeKind::Reconnect,
+            }),
+            deadline: None,
+        };
+        let admission = service.lifecycle(peer(), request.clone(), now);
+        let processed =
+            crate::resume::process_one(&service, &configuration, &crate::runtime_process::unix_now);
+        let report = service
+            .lifecycle(peer(), request, now)
+            .ok()
+            .and_then(|reply| reply.reconnect);
+        println!(
+            "journal-writer-diagnostic={}",
+            serde_json::json!({"before":before,"busy_read":format!("{:?}",busy),
+            "first_attach":format!("{:?}",first),"first_lease":first_lease,"second_attach":format!("{:?}",second),"second_lease":second_lease,
+            "admission":format!("{:?}",admission.as_ref().map(|_|())),"processed":format!("{:?}",processed),"report":report,
+            "after":acp_failure_snapshot(&service,&trace,&runtime.root,&started.identity,scenario_started.elapsed())})
+        );
+        let _ = prompt.write_all(b"R");
+        let _ = service.admin(
+            peer(),
+            OWNER,
+            crate::control::AdminCommand::DisableRuntime {
+                request_id: "disable-writer-probe".into(),
+                expected_revision: 1,
+            },
+            now,
+        );
+        let _ = controller.reconcile(&service, &started.identity.session_id, 1, now);
+        return;
+    }
     if reconnect {
         let before = fs::read_to_string(&trace).unwrap();
         let request = ControlRequest {
@@ -873,7 +1016,15 @@ fn real_acp_fixture(scenario: AcpScenario) {
         let report = replay.reconnect.unwrap();
         assert_eq!(
             report.state,
-            crate::protocol::ReconnectState::SameOwnedExecution
+            crate::protocol::ReconnectState::SameOwnedExecution,
+            "reconnect report={report:?}; snapshot={}",
+            acp_failure_snapshot(
+                &service,
+                &trace,
+                &runtime.root,
+                &started.identity,
+                scenario_started.elapsed()
+            )
         );
         assert_eq!(report.generation, 1);
         assert_eq!(
