@@ -14,13 +14,44 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
 
     const PROBE_INPUT: &str = r#"{"session_id":"s-live","prompt_id":"p-live","hook_event_name":"PermissionRequest","tool_name":"Read","tool_input":{"file_path":"/work/a.txt"},"cwd":"/work"}"#;
 
-    fn authed<T>(msg: T, token: &str) -> tonic::Request<T> {
+    fn authed_with_principal<T>(
+        msg: T,
+        token: &str,
+        forged_principal: Option<&str>,
+    ) -> tonic::Request<T> {
         let mut req = tonic::Request::new(msg);
         req.metadata_mut()
-            .insert("x-fixture", token.parse().unwrap());
-        req.metadata_mut()
-            .insert("x-principal", "owner@local".parse().unwrap());
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        if let Some(p) = forged_principal {
+            req.metadata_mut().insert("x-principal", p.parse().unwrap());
+        }
         req
+    }
+
+    fn authed<T>(msg: T, token: &str) -> tonic::Request<T> {
+        authed_with_principal(msg, token, None)
+    }
+
+    async fn lookup(
+        channel: &tonic::transport::Channel,
+        token: &str,
+        key: OperationKey,
+        forged_principal: Option<&str>,
+    ) -> CommandResult {
+        let mut client = tonic::client::Grpc::new(channel.clone());
+        client.ready().await.unwrap();
+        let path: tonic::codegen::http::uri::PathAndQuery =
+            "/xmsg.sessions.v1.Controls/Lookup".parse().unwrap();
+        let codec = tonic_prost::ProstCodec::<OperationKey, CommandResult>::default();
+        client
+            .unary(
+                authed_with_principal(key, token, forged_principal),
+                path,
+                codec,
+            )
+            .await
+            .unwrap()
+            .into_inner()
     }
 
     async fn watch_stream(
@@ -84,6 +115,37 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
     let http_sock = tmp.path().join("http.sock");
     let token = "tok-claude-hook-stage2";
 
+    // 0. Non-loopback --requests-grpc-listen must be refused.
+    let mut non_loopback = Command::new(env!("CARGO_BIN_EXE_xmsg"));
+    let non_loopback_out = non_loopback
+        .env_clear()
+        .args([
+            "serve",
+            "--db-path",
+            tmp.path().join("non-loopback.db").to_str().unwrap(),
+            "--agent-sock",
+            tmp.path().join("nl-agent.sock").to_str().unwrap(),
+            "--http-sock",
+            tmp.path().join("nl-http.sock").to_str().unwrap(),
+            "--requests-grpc-listen",
+            "0.0.0.0:0",
+            "--requests-grpc-token",
+            token,
+        ])
+        .env("HOME", tmp.path())
+        .env("XDG_RUNTIME_DIR", tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        !non_loopback_out.status.success(),
+        "non-loopback requests-grpc-listen unexpectedly succeeded"
+    );
+    let nl_err = String::from_utf8_lossy(&non_loopback_out.stderr);
+    assert!(
+        nl_err.contains("loopback"),
+        "expected loopback refusal, got: {nl_err}"
+    );
+
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_xmsg"));
     daemon
         .env_clear()
@@ -146,6 +208,24 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
         .connect()
         .await
         .unwrap();
+
+    // 0b. x-fixture header alone must be rejected in non-test daemon binary.
+    {
+        let mut client = tonic::client::Grpc::new(channel.clone());
+        client.ready().await.unwrap();
+        let path: tonic::codegen::http::uri::PathAndQuery =
+            "/xmsg.sessions.v1.Requests/Watch".parse().unwrap();
+        let codec = tonic_prost::ProstCodec::<RequestSelection, RequestFrame>::default();
+        let mut req = tonic::Request::new(RequestSelection {
+            source_id: xmsg::node::local_node_name(),
+            scope_id: "claude-hook".into(),
+            ..Default::default()
+        });
+        req.metadata_mut()
+            .insert("x-fixture", token.parse().unwrap());
+        let err = client.server_streaming(req, path, codec).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
 
     // 1. Version gate fallback: 2.1.348 publishes nothing and prints nothing.
     let mut bad_ver = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmsg"))
@@ -252,10 +332,13 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
     );
     let req_ref = pending.request.clone().unwrap();
 
-    let prep = prepare(
-        &channel,
-        token,
-        ControlCommand {
+    let prep = {
+        let mut client = tonic::client::Grpc::new(channel.clone());
+        client.ready().await.unwrap();
+        let path: tonic::codegen::http::uri::PathAndQuery =
+            "/xmsg.sessions.v1.Controls/Prepare".parse().unwrap();
+        let codec = tonic_prost::ProstCodec::<ControlCommand, CommandResult>::default();
+        let cmd = ControlCommand {
             key: Some(OperationKey {
                 operation_id: "op-allow-1".into(),
             }),
@@ -263,9 +346,17 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
                 request: Some(req_ref.clone()),
                 decision: PermissionDecision::AllowOnce.into(),
             })),
-        },
-    )
-    .await;
+        };
+        client
+            .unary(
+                authed_with_principal(cmd, token, Some("attacker@evil")),
+                path,
+                codec,
+            )
+            .await
+            .unwrap()
+            .into_inner()
+    };
     let Some(command_result::Result::Prepared(approval)) = prep.result else {
         panic!("expected prepared: {prep:?}");
     };
@@ -274,6 +365,22 @@ async fn claude_hook_daemon_publishes_decides_once_and_withdraws_on_sigterm() {
         panic!("expected receipt: {committed:?}");
     };
     assert_eq!(receipt.effect(), Effect::Unknown);
+
+    // Lookup under a different forged x-principal still finds the same receipt because
+    // the principal is bound at startup from daemon identity, never from wire headers.
+    let looked_up = lookup(
+        &channel,
+        token,
+        OperationKey {
+            operation_id: "op-allow-1".into(),
+        },
+        Some("other-attacker@evil"),
+    )
+    .await;
+    assert_eq!(
+        looked_up.result,
+        Some(command_result::Result::Receipt(receipt))
+    );
 
     let hook_out = tokio::time::timeout(Duration::from_secs(5), hook.wait_with_output())
         .await

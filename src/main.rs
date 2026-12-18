@@ -3356,7 +3356,7 @@ async fn run_serve(
         let requests = std::sync::Arc::new(
             xmsg::session_reads::requests::daemon::DaemonRequests::open_for_node(&state.node_name)?,
         );
-        let listener = tokio::net::TcpListener::bind(addr).await?;
+        let listener = xmsg::session_reads::requests::daemon::bind_loopback(addr).await?;
         let bound = listener.local_addr()?;
         println!("requests-grpc-listen={bound}");
         let serve_requests = requests.clone();
