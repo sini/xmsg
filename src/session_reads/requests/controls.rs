@@ -14,10 +14,30 @@ pub(super) fn init(
       actor BLOB NOT NULL, op TEXT NOT NULL, delegation BLOB NOT NULL, fence BLOB NOT NULL,
       revision BLOB NOT NULL, nonce BLOB NOT NULL, approval BLOB NOT NULL, effect INTEGER,
       PRIMARY KEY(actor,op));
-    CREATE UNIQUE INDEX IF NOT EXISTS request_winner ON request_ops(revision) WHERE effect IS NOT NULL;
+
     CREATE TABLE IF NOT EXISTS request_facts(seq INTEGER PRIMARY KEY, actor BLOB NOT NULL,
       settled INTEGER NOT NULL, fact BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS request_history ON request_facts(actor,seq);").map_err(unavailable)?;
+    let tx = db.unchecked_transaction().map_err(unavailable)?;
+    if !tx
+        .prepare("SELECT * FROM request_ops LIMIT 0")
+        .map_err(unavailable)?
+        .column_names()
+        .contains(&"released")
+    {
+        // Existing uncertain claims remain exclusive across the schema upgrade.
+        tx.execute_batch(
+            "ALTER TABLE request_ops ADD COLUMN released INTEGER NOT NULL DEFAULT 0;
+             DROP INDEX IF EXISTS request_winner;",
+        )
+        .map_err(unavailable)?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS request_winner ON request_ops(revision)
+        WHERE effect IS NOT NULL AND released=0;",
+    )
+    .map_err(unavailable)?;
+    tx.commit().map_err(unavailable)?;
     let target = target.encode_to_vec();
     db.execute(
         "INSERT OR IGNORE INTO request_source VALUES(1,?1,?2,?3)",
@@ -140,7 +160,7 @@ impl Source {
                     Effect::try_from(effect).map_err(unavailable)?,
                 ));
             }
-            if prior.expires_unix_ms <= now() as u64 {
+            if prior.expires_unix_ms <= (self.0.clock)() as u64 {
                 return Ok(refused(Failure::Expired));
             }
             original.clone()
@@ -171,7 +191,7 @@ impl Source {
             return Ok(refused(Failure::Denied));
         }
         let expiry = row.pending.expires_unix_ms.unwrap_or(i64::MAX);
-        if expiry <= now() {
+        if expiry <= (self.0.clock)() {
             return Ok(refused(Failure::Expired));
         }
         if saved.as_ref().is_some_and(|s| s.nonce != row.nonce)
@@ -183,12 +203,12 @@ impl Source {
             let approval = Approval {
                 command: Some(command.clone()),
                 intent: opaque()?,
-                expires_unix_ms: expiry.min(now() + 30_000) as u64,
+                expires_unix_ms: expiry.min((self.0.clock)() + 30_000) as u64,
             };
             state
                 .db
                 .execute(
-                    "INSERT INTO request_ops VALUES(?1,?2,?3,?4,?5,?6,?7,NULL)",
+                    "INSERT INTO request_ops(actor,op,delegation,fence,revision,nonce,approval) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                     params![
                         actor.0,
                         op,
@@ -219,13 +239,20 @@ impl Source {
         if won != 1 {
             return Ok(refused(Failure::Conflict));
         }
-        let answer = if self.access(actor).ok().as_ref() != Some(access)
-            || approval.expires_unix_ms <= now() as u64
+        if self.access(actor).ok().as_ref() != Some(access)
+            || approval.expires_unix_ms <= (self.0.clock)() as u64
         {
-            Answer::Stale
-        } else {
-            self.0.adapter.answer(request, witness, decide.decision())
-        };
+            // This refusal belongs to the operation. The native request is still pending.
+            state
+                .db
+                .execute(
+                    "UPDATE request_ops SET effect=?1,released=1 WHERE actor=?2 AND op=?3",
+                    params![Effect::Refused as i32, actor.0, op],
+                )
+                .map_err(unavailable)?;
+            return Ok(receipt(command, Effect::Refused));
+        }
+        let answer = self.0.adapter.answer(request, witness, decide.decision());
         let effect = match answer {
             Answer::Applied => Effect::Confirmed,
             Answer::Stale => Effect::Refused,
@@ -243,7 +270,7 @@ impl Source {
                     DecisionOutcome::Denied
                 }
                 .into(),
-                settled_unix_ms: now(),
+                settled_unix_ms: (self.0.clock)(),
                 display_actor: None,
                 evidence: Some(DecisionEvidence {
                     request: Some(request.clone()),
@@ -310,14 +337,14 @@ impl rpc::decision_history_server::DecisionHistory for Source {
         let a = actor.clone();
         let rights = access.clone();
         let result = self
-            .run(move |_, state| {
+            .run(move |source, state| {
                 const MONTH: i64 = 30 * 86_400_000;
                 if !(1..=50).contains(&query.page_size) || query.cursor.len() > 4096 {
                     return Ok(page(PageStatus::Invalid));
                 }
                 let cursor = std::mem::take(&mut query.cursor);
                 let (before, from, until) = if cursor.is_empty() {
-                    let end = now() + 1;
+                    let end = (source.0.clock)() + 1;
                     match (query.from_unix_ms, query.until_unix_ms) {
                         (None, None) => (i64::MAX, end - MONTH, end),
                         (Some(start), Some(stop))
