@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status};
 
+pub mod claude_hook;
 mod controls;
 mod feed;
 #[cfg(test)]
