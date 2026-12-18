@@ -103,6 +103,7 @@ fn claude_frame(session: &str, event: &str, bg: BackgroundPresence) -> ActivityF
         owner: Some(owner1()),
         native_seq: None,
         event_id: None,
+        prompt_id: None,
         correlation: None,
         block: None,
         background: bg,
@@ -394,6 +395,7 @@ fn ae7_ae16_ae18_monotonic_aging_clock_step_and_codex_interrupt() {
         owner: Some(owner1()),
         native_seq: None,
         event_id: None,
+        prompt_id: None,
         correlation: None,
         block: None,
         background: BackgroundPresence::Absent,
@@ -509,6 +511,7 @@ fn ae9_ae10_ae11_ae14_ae15_ae23_harness_proofs_and_reaffirmation() {
         owner: Some(owner1()),
         native_seq: Some(1),
         event_id: None,
+        prompt_id: None,
         correlation: None,
         block: None,
         background: BackgroundPresence::Absent,
@@ -592,6 +595,7 @@ fn ae9_ae10_ae11_ae14_ae15_ae23_harness_proofs_and_reaffirmation() {
         owner: Some(owner1()),
         native_seq: Some(1),
         event_id: None,
+        prompt_id: None,
         correlation: None,
         block: None,
         background: BackgroundPresence::Absent,
@@ -944,7 +948,7 @@ fn ao2_ao4_ao5_ao7_bounded_hook_allowlist_scope_and_v2() {
     }
 
     let graphic_limit = "!".repeat(128);
-    for key in ["event_id", "uuid", "tool_use_id"] {
+    for key in ["event_id", "uuid", "tool_use_id", "prompt_id"] {
         for (name, value, accepted) in [
             ("oversized", "x".repeat(129), false),
             ("space", "id with space".into(), false),
@@ -965,10 +969,10 @@ fn ao2_ao4_ao5_ao7_bounded_hook_allowlist_scope_and_v2() {
                 Some(owner1()),
             )
             .unwrap();
-            let observed = if key == "tool_use_id" {
-                frame.correlation.as_deref()
-            } else {
-                frame.event_id.as_deref()
+            let observed = match key {
+                "tool_use_id" => frame.correlation.as_deref(),
+                "prompt_id" => frame.prompt_id.as_deref(),
+                _ => frame.event_id.as_deref(),
             };
             assert_eq!(
                 observed,
