@@ -86,6 +86,8 @@ HISTORY = [
     (WS1, event(1, NOW - 600, "message_recorded", ORCH, BUILD, "m-fed", "retained_at_capture", thread_id="t-fed", outcome="accepted")),
     (BOX, event(2, NOW - 598, "arrival", ORCH, BUILD, "m-fed", "retained_at_capture", thread_id="t-fed", outcome="delivered")),
     (BOX, event(3, NOW - 420, "reply_recorded", BUILD, ORCH, "m-fed", "retained_at_capture", thread_id="t-fed", reply_id=1, outcome="pushed")),
+    # A reply carries no text to show; a follow-up message keeps the thread two-sided in bubbles.
+    (BOX, event(6, NOW - 400, "message_recorded", BUILD, ORCH, "m-fed-ack", "retained_at_capture", thread_id="t-fed", outcome="delivered")),
     (WS1, event(4, NOW - 300, "message_recorded", ORCH, REVIEW, "m-docs", "not_recorded", thread_id="t-docs", outcome="delivered")),
     (LAP, event(5, NOW - 2500, "message_recorded", TRAVEL, ORCH, "m-travel", "not_recorded", outcome="queued")),
 ]
@@ -381,8 +383,10 @@ def cell_empty_states(browser, origin, fx):
         agent_button(page, "release-notes-d4").click()
         expect(page.locator(".mc-timeline [data-empty-state='none']")).to_contain_text("No messages yet")
         page.locator("[data-thread='t:t-docs']").click()
-        expect(page.locator(".mc-timeline")).to_contain_text("Metadata only")
+        # One metadata-only message is one compact line, not a bubble.
+        expect(page.locator(".mc-timeline [data-textless-run] summary")).to_have_text(re.compile(r"^1 message without text · .* · why\?$"))
         expect(page.locator("[data-metadata-only]")).to_have_count(1)
+        expect(page.locator(".mc-timeline .mc-bubble")).to_have_count(0)
         agent_button(page, "travel-notes-f9").click()
         expect(page.locator("[data-empty-state='stale']")).to_contain_text("stale since")
         page.goto(f"{origin}/#/conversations/agent/{VAULT}/secret%40{VAULT}", wait_until="domcontentloaded")
@@ -598,7 +602,8 @@ def cell_send_owner(browser, origin, fx):
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "xmsg-design-2a").click()
-        replies_before = page.locator(".mc-bubble .mc-kind").count()
+        textless = page.locator("[data-textless-run] [data-message]")
+        textless_before = textless.count()
         composer = page.locator("form[data-composer='send']")
         expect(composer).to_contain_text("Message to this conversation")
         page.get_by_label("Message to this conversation").fill("Status of the conversations preview?")
@@ -609,7 +614,10 @@ def cell_send_owner(browser, origin, fx):
         expect(status).to_have_attribute("data-send-state", "admitted", timeout=4000)
         expect(status).to_have_attribute("data-message-id", "m-mc")
         expect(status).to_have_attribute("data-send-state", "replied", timeout=4000)
-        expect(page.locator(".mc-bubble .mc-kind")).to_have_count(replies_before + 1)
+        # The sent message and its reply carry no text: they join the compact line, with a short sender label.
+        expect(textless).to_have_count(textless_before + 2)
+        expect(page.locator(".mc-timeline")).not_to_contain_text("unknown sender")
+        expect(textless.filter(has_text="unknown")).to_have_count(2)
         sent = [f for f in fx.frames[before:] if f.get("type") in ("prepare", "commit")]
         assert [f["type"] for f in sent] == ["prepare", "commit"], sent
         assert sent[0]["verb"] == "send" and sent[0]["target"]["endpoint"] == ORCH, sent[0]
@@ -672,11 +680,75 @@ def cell_send_not_offered(browser, origin, fx):
         context.close()
 
 
+def textless_runs(page):
+    return page.locator(".mc-timeline [data-textless-run]").evaluate_all(
+        "ls => ls.map(l => [Number(l.dataset.textlessRun), l.querySelectorAll('[data-message]').length])")
+
+
+def cell_textless_collapse(browser, origin, fx):
+    """Consecutive messages without text are one compact line with their count; a text message splits the run."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        # History: m-travel (metadata only), m-fed (text), its reply (no text), m-fed-ack (text), m-docs (metadata only).
+        expect(page.locator(".mc-timeline [data-textless-run]")).to_have_count(3)
+        assert textless_runs(page) == [[1, 1], [1, 1], [1, 1]], textless_runs(page)
+        for i in range(3):
+            fx.push(WS1, event(30 + i, NOW - 200 + i, "message_recorded", ORCH, REVIEW, f"m-meta{i}", "not_recorded",
+                               thread_id="t-docs", outcome="delivered"))
+        expect(page.locator(".mc-timeline [data-textless-run]").last).to_have_attribute("data-textless-run", "4")
+        expect(page.locator(".mc-timeline [data-textless-run]").last.locator("summary")).to_have_text(
+            re.compile(r"^4 messages without text · \d\d:\d\d UTC–\d\d:\d\d UTC · why\?$"))
+        bubbles = page.locator(".mc-timeline .mc-bubble").count()
+        fx.push(WS1, event(40, NOW - 100, "message_recorded", ORCH, REVIEW, "m-text", "retained_at_capture",
+                           thread_id="t-docs", outcome="delivered"))
+        fx.push(WS1, event(41, NOW - 90, "message_recorded", ORCH, REVIEW, "m-meta9", "not_recorded",
+                           thread_id="t-docs", outcome="delivered"))
+        expect(page.locator(".mc-timeline .mc-bubble")).to_have_count(bubbles + 1)
+        expect(page.locator(".mc-timeline [data-textless-run]")).to_have_count(4)
+        assert textless_runs(page) == [[1, 1], [1, 1], [4, 4], [1, 1]], textless_runs(page)
+        # The text message sits between the two runs.
+        order = page.locator(".mc-timeline .mc-bubbles > li").evaluate_all(
+            "ls => ls.map(l => l.dataset.textlessRun ? 'run' : l.dataset.message)")
+        assert order[-3:] == ["run", order[-2], "run"] and order[-2] and order[-2] != "run", order
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
+def cell_textless_why_keyboard(browser, origin, fx):
+    """The reason is one keypress away, and stays open and focused across the once-a-second redraw."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        run = page.locator(".mc-timeline [data-textless-run]").first
+        summary = run.locator("summary")
+        expect(summary).to_be_visible()
+        expect(run.get_by_text("Text not recorded, by capture policy or consent.")).to_be_hidden()
+        page.locator(".mc-convo-rail [data-rail-key]").first.focus()
+        for _ in range(200):
+            page.keyboard.press("Tab")
+            if summary.evaluate("s => document.activeElement === s"):
+                break
+        else:
+            raise AssertionError("Tab never reaches the why? line")
+        page.keyboard.press("Enter")
+        expect(run.get_by_text("Text not recorded, by capture policy or consent.")).to_be_visible()
+        expect(run.locator("[data-message]")).to_contain_text("travel-notes-f9")
+        page.wait_for_timeout(3200)
+        expect(page.locator(".mc-timeline [data-textless-run]").first.get_by_text(
+            "Text not recorded, by capture policy or consent.")).to_be_visible()
+        assert page.locator(".mc-timeline [data-textless-run] summary").first.evaluate(
+            "s => document.activeElement === s"), "focus left the why? line after a redraw"
+    finally:
+        context.close()
+
+
 CELLS = [
     ("names render instead of UUIDs", cell_names),
     ("detail follows the selection (no mixed node)", cell_selection),
     ("three status signals are distinct and consistent", cell_signals),
     ("each empty state has its explanation", cell_empty_states),
+    ("messages without text: one compact line per run, split by a text message", cell_textless_collapse),
+    ("messages without text: the reason is keyboard-reachable and survives a redraw", cell_textless_why_keyboard),
     ("disabled actions show a reason", cell_actions),
     ("reduced motion disables animation", cell_motion),
     ("messages are in order and the history cutoff agrees with them", cell_chronology),

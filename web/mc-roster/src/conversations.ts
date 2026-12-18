@@ -206,6 +206,8 @@ export class ConversationsView {
   private drawerOpenFor: string | null = null;
   /** Unsent composer text per conversation, kept across the once-a-second re-render. */
   private readonly drafts = new Map<string, string>();
+  /** Runs of messages without text whose "why?" the viewer opened, by the run's first row, kept across re-renders. */
+  private readonly openTextless = new Set<string>();
 
   render(store: RosterStore, cb: ConversationCallbacks): HTMLElement {
     const agents = listAgents(store);
@@ -498,28 +500,87 @@ export class ConversationsView {
         : "No messages yet. New exchanges appear here as they happen.")));
       return box;
     }
-    if (rows.every((r) => r.available === "not_recorded")) {
-      box.appendChild(emptyState("none",
-        "Metadata only: these messages' text was not recorded, by capture policy or consent. Who, when and delivery are shown."));
-    }
     const ordered = [...rows].sort((a, b) => a.first_at - b.first_at || a.key.localeCompare(b.key));
     const lanes = new Map<string, "a" | "b">();
     if (agent) lanes.set(agent.id, "b");
     // The full timeline reads as one chronological column; a selection reads in two lanes.
     const ol = el("ol", cb.selection ? "mc-bubbles" : "mc-bubbles mc-bubbles-single");
+    // Consecutive messages with no text to show fold into one compact line.
+    let run: ChannelMessageRow[] = [];
+    const flush = () => {
+      if (run.length) ol.appendChild(this.renderTextless(store, run, allRows, byId, cb));
+      run = [];
+    };
     for (const row of ordered) {
       const from = row.from ?? "?";
       if (!lanes.has(from)) lanes.set(from, lanes.size === 0 || [...lanes.values()].includes("b") ? "a" : "b");
+      if (this.noTextReason(store, row, cb)) {
+        run.push(row);
+        continue;
+      }
+      flush();
       ol.appendChild(this.renderBubble(store, row, allRows, byId, lanes.get(from)!, cb));
     }
+    flush();
     box.appendChild(ol);
     return box;
+  }
+
+  /** Why a row has no text to show, or undefined when its bubble shows text, a loading state or a "Show text" button. */
+  private noTextReason(store: RosterStore, row: ChannelMessageRow, cb: ConversationCallbacks): string | undefined {
+    if (row.available === "not_recorded") return "Text not recorded, by capture policy or consent.";
+    const node = nodeOf(store, row.from) ?? row.stages[0]?.node;
+    if (node && row.message_id && store.messageBodies.has(transcriptKey(node, row.message_id))) return undefined;
+    if (!cb.viewer && cb.onLoadMessageBody && store.capabilities.includes("message_body") && node && row.message_id &&
+        row.reply_id === undefined) return undefined;
+    return "Text retained at its node; not shown here.";
+  }
+
+  private renderTextless(
+    store: RosterStore, run: ChannelMessageRow[], allRows: ChannelMessageRow[], byId: Map<string, Agent>,
+    cb: ConversationCallbacks,
+  ): HTMLElement {
+    const runKey = run[0].key;
+    const li = el("li", "mc-textless");
+    li.dataset.textlessRun = String(run.length);
+    if (run.some((r) => r.available === "not_recorded")) li.dataset.metadataOnly = "";
+    const details = el("details");
+    details.open = this.openTextless.has(runKey);
+    details.addEventListener("toggle", () => {
+      if (details.open) this.openTextless.add(runKey);
+      else this.openTextless.delete(runKey);
+    });
+    const first = formatWhen(run[0].first_at * 1000, cb.serverNow);
+    const last = formatWhen(run[run.length - 1].first_at * 1000, cb.serverNow);
+    const summary = el("summary", undefined,
+      `${run.length} message${run.length === 1 ? "" : "s"} without text · ${first === last ? first : `${first}–${last}`} · why?`);
+    // The renderer keeps focus on a control with a rail key across its once-a-second redraw.
+    summary.dataset.railKey = JSON.stringify(["textless", runKey]);
+    details.appendChild(summary);
+    for (const reason of new Set(run.map((r) => this.noTextReason(store, r, cb)!))) {
+      details.appendChild(el("p", "mc-body-meta", reason));
+    }
+    const ul = el("ul", "mc-plain-list");
+    for (const row of run) {
+      const item = el("li");
+      item.dataset.message = row.key;
+      item.appendChild(this.participant(store, row.from, byId, cb));
+      item.appendChild(el("span", "mc-arrow", " → "));
+      item.appendChild(this.participant(store, row.to, byId, cb));
+      const d = deliveryOf(row, allRows);
+      item.appendChild(el("span", "mc-muted",
+        ` · ${formatWhen(row.first_at * 1000, cb.serverNow)} · ${d.state}${row.reply_id !== undefined ? " · reply" : ""}`));
+      ul.appendChild(item);
+    }
+    details.appendChild(ul);
+    li.appendChild(details);
+    return li;
   }
 
   private participant(store: RosterStore, id: string | undefined, byId: Map<string, Agent>, cb: ConversationCallbacks): HTMLElement {
     const a = id ? byId.get(id) : undefined;
     if (!a) {
-      const span = el("span", "mc-who mc-who-outside", id ? this.outsideName(id) : "unknown sender");
+      const span = el("span", "mc-who mc-who-outside", id ? this.outsideName(id) : "unknown");
       span.title = "Not a session your grant shows";
       return span;
     }
@@ -567,30 +628,23 @@ export class ConversationsView {
     }
 
     if (row.reply_id !== undefined) li.appendChild(el("span", "mc-kind", "reply"));
-    if (row.available === "not_recorded") {
-      const m = el("p", "mc-body mc-body-meta", "Metadata only: text not recorded");
-      m.dataset.metadataOnly = "";
-      li.appendChild(m);
-    } else {
-      const node = fromNode ?? row.stages[0]?.node;
-      const st = node && row.message_id ? store.messageBodies.get(transcriptKey(node, row.message_id)) : undefined;
-      if (st?.body) {
-        li.appendChild(el("p", "mc-body", st.body.text));
-      } else if (st?.loading) {
-        li.appendChild(el("p", "mc-body mc-body-meta", "Loading text…"));
-      } else if (st && !st.loading) {
-        li.appendChild(el("p", "mc-body mc-body-meta", st.error ? `Text unavailable (${st.error})` : "Text purged or unavailable"));
-      } else if (!cb.viewer && cb.onLoadMessageBody && store.capabilities.includes("message_body") && node && row.message_id &&
-                 row.reply_id === undefined) {
-        const btn = el("button", "mc-btn mc-btn-small", "Show text");
-        btn.type = "button";
-        btn.title = `Fetch the text from ${node}. The request is audited; Mission Control does not store it.`;
-        const messageId = row.message_id;
-        btn.addEventListener("click", () => cb.onLoadMessageBody?.(node, messageId));
-        li.appendChild(btn);
-      } else {
-        li.appendChild(el("p", "mc-body mc-body-meta", "Text retained at its node; not shown here"));
-      }
+    // Rows without text never reach a bubble: renderTimeline folds them (noTextReason).
+    const node = fromNode ?? row.stages[0]?.node;
+    const st = node && row.message_id ? store.messageBodies.get(transcriptKey(node, row.message_id)) : undefined;
+    if (st?.body) {
+      li.appendChild(el("p", "mc-body", st.body.text));
+    } else if (st?.loading) {
+      li.appendChild(el("p", "mc-body mc-body-meta", "Loading text…"));
+    } else if (st && !st.loading) {
+      li.appendChild(el("p", "mc-body mc-body-meta", st.error ? `Text unavailable (${st.error})` : "Text purged or unavailable"));
+    } else if (!cb.viewer && cb.onLoadMessageBody && store.capabilities.includes("message_body") && node && row.message_id &&
+               row.reply_id === undefined) {
+      const btn = el("button", "mc-btn mc-btn-small", "Show text");
+      btn.type = "button";
+      btn.title = `Fetch the text from ${node}. The request is audited; Mission Control does not store it.`;
+      const messageId = row.message_id;
+      btn.addEventListener("click", () => cb.onLoadMessageBody?.(node, messageId));
+      li.appendChild(btn);
     }
 
     const d = deliveryOf(row, allRows);
