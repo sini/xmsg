@@ -263,6 +263,13 @@ export class Client {
   }
   receiveWorkspace?: (msg: ServerMessage) => boolean;
   receiveWorkspacePane?: (msg: ServerMessage) => boolean;
+  private readonly paneNodes = new Set<string>();
+
+  canWatchPane(node: string): boolean {
+    const source = this.store.nodes.get(node);
+    return !this.viewer && this.has("pane_view") && this.paneNodes.has(node) &&
+      source?.status === "healthy" && !source.history_hidden;
+  }
 
   focusWorkspaceNode(node: string | null): void {
     this.store.selectedNode = node;
@@ -272,7 +279,8 @@ export class Client {
   workspaceFrame(frame: { type: "pane_view"; node: string; session_id: string; generation: number }
     | { type: "subscribe"; sub: string; scope: { kind: "live_view"; node: string; session_id: string; generation: number } }
     | { type: "unsubscribe"; sub: string }): number | undefined {
-    if (this.viewer || !this.store.wsOpen) return;
+    if (this.viewer || !this.store.wsOpen ||
+        (frame.type === "pane_view" && (document.hidden || !this.canWatchPane(frame.node)))) return;
     const id = this.nextId++;
     this.send({ ...frame, v: 1, id });
     return id;
@@ -740,6 +748,7 @@ export class Client {
    * executor views and decision states went with clearAllForReauth.
    */
   private forgetExecutors(): void {
+    this.paneNodes.clear();
     for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
     this.executorRetry.clear();
     this.attRejections.clear();
@@ -758,6 +767,7 @@ export class Client {
    * them go. Reads continue on this connection.
    */
   private resetScope(): void {
+    this.paneNodes.clear();
     this.receiveLaunch = undefined;
     this.sessionHistory = null;
     this.pendingHistoryRecovery = null;
@@ -901,6 +911,9 @@ export class Client {
         if (this.receiveLaunch?.(msg) || this.receiveWorkspace?.(msg) || this.receiveWorkspacePane?.(msg)) { this.emit("data"); return; }
         if (this.receiveChoice(msg) || this.receiveExecutor(msg)) return;
         if (msg.type === "hello") {
+          this.paneNodes.clear();
+          if (msg.pane_view_node) this.paneNodes.add(msg.pane_view_node);
+          for (const node of msg.pane_view_nodes ?? []) this.paneNodes.add(node);
           if (this.harnessLivePrincipal !== msg.actor.principal || !msg.capabilities.includes("harness_live_lane")) {
             this.closeHarnessLive();
           }
@@ -1034,6 +1047,7 @@ export class Client {
    * receipt is unknown, never assumed; one still preparing was never committed and is dropped.
    */
   private closeExecutors(): void {
+    this.paneNodes.clear();
     for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
     for (const [key, ui] of this.choices) {
       if (ui.stage === "committing" || ui.stage === "checking") {

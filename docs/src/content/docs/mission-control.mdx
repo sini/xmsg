@@ -591,10 +591,12 @@ timeline. Adapter activity is displayed separately where the executor offers
 live details. If an execution has no tmux pane, the conversation and transcript
 are the available reading surfaces.
 
-**Watch pane** requests a bounded read-only tmux snapshot. Pane access has a
-separate grant. Next fetches a fresh snapshot for the exact execution after
-reconnect. Adapter activity also opens a fresh subscription on reconnect and
-deduplicates rows within that subscription. The current server does not resume
+**Watch pane** appears when the connection advertises pane access for that
+source under your current grant. It requests a bounded read-only snapshot.
+Next pauses pane reads while the tab is hidden and fetches a fresh snapshot
+when you return. After reconnect, Next checks the new connection's permissions
+before offering Watch or reading the pane. Adapter activity also opens a fresh
+subscription on reconnect and deduplicates rows within that subscription. The current server does not resume
 a live subscription from a browser cursor. Workspace cannot send terminal input.
 
 ### Account in Next

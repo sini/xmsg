@@ -254,6 +254,8 @@ class Fixture:
         self.account_gets = []
         self.workspace_live = False
         self.workspace_pane = False
+        self.workspace_pane_node = None
+        self.workspace_pane_nodes = []
         self.workspace_pane_held = []
         self.restart_allowed = {"p_1"}
         self.restart_prepares = {}
@@ -531,7 +533,8 @@ class Fixture:
                 "rows": [{"cursor": 1, "kind": "turn", "text": "Adapter started a turn"}]}))
             return
         if t == "pane_view":
-            if not self.workspace_pane:
+            if not self.workspace_pane or (msg["node"] != self.workspace_pane_node
+                                           and msg["node"] not in self.workspace_pane_nodes):
                 ws_send_text(conn, json.dumps({"v": 1, "type": "error", "re": msg["id"],
                     "code": "not_found_or_denied", "fatal": False}))
             else:
@@ -570,10 +573,16 @@ class Fixture:
                 self.continuity_sockets.add(conn)
             if self.workspace_live and "live_view" in offered:
                 caps.append("live_view")
+            pane_advertisement = {}
             if self.workspace_pane and "pane_view" in offered:
                 caps.append("pane_view")
+                if self.workspace_pane_node:
+                    pane_advertisement["pane_view_node"] = self.workspace_pane_node
+                if self.workspace_pane_nodes:
+                    pane_advertisement["pane_view_nodes"] = self.workspace_pane_nodes
             ws_send_text(conn, json.dumps({
                 "v": 1, "type": "hello", "re": msg["id"], "protocol": 1, "capabilities": caps,
+                **pane_advertisement,
                 "connection": "c_1", "actor": {"principal": self.principal, "display": self.actor_display, "class": "browser",
                     **({"send_scope": self.send_scope} if "send_attribution" in caps else {}),
                     **({"send_alias": "Ada"} if self.send_attribution else {}),
@@ -6530,6 +6539,7 @@ def cell_next_workspace(run):
     run.fx.exec[BOX]["sessions"] = [row]
     run.fx.workspace_live = True
     run.fx.workspace_pane = True
+    run.fx.workspace_pane_node = BOX
     run.fx.workspace_pane_held = None
     page = run.browser.new_page(viewport=run.viewport)
     path = f"{run.origin}/next/#live/{BOX}/build-session/7"
@@ -6575,8 +6585,11 @@ def cell_next_workspace(run):
         expect(workspace.locator("pre")).to_have_count(0)
         assert page.url == path
 
+        run.fx.workspace_pane = False
+        with page.expect_event("websocket"):
+            ws_send_close(run.fx.conns[-1], 1001, "pane grant changed")
         page.evaluate("hash => location.hash = hash", f"#/workspace/session/{BOX}/build-session/8")
-        expect(workspace.get_by_text("This execution has no tmux pane.", exact=False)).to_be_visible()
+        expect(workspace.get_by_text("Pane unavailable for this execution or sign-in.", exact=False)).to_be_visible()
         page.evaluate("hash => location.hash = hash", f"#/workspace/agent/{BOX}/{quote(BUILD, safe='')}")
         workspace.get_by_role("link", name="Open conversation and transcript").click()
         timeline = page.locator("[data-conversation]")
@@ -6585,18 +6598,120 @@ def cell_next_workspace(run):
     finally:
         page.close()
 
-    row["backend"] = "tmux"
-    run.fx.workspace_pane = False
-    run.fx.principal = "p_limited"
-    page = run.browser.new_page(viewport=run.viewport)
+def cell_workspace_pane_access(run):
+    fx = run.fx
+    row = exec_row("build-session", 7, BUILD, binding=bound(BUILD))
+    fx.exec[BOX]["sessions"] = [row]
+    fx.workspace_pane = True
+    fx.workspace_pane_held = None
+    fx.workspace_pane_nodes = [WS1]
+    context, page = run.page("#live/" + BOX + "/build-session/7")
     try:
-        page.goto(f"{run.origin}/next/#live/{BOX}/build-session/8")
         workspace = page.locator("[data-next-workspace]")
-        workspace.get_by_role("button", name="Watch pane").click()
-        expect(workspace.get_by_text("Pane unavailable for this execution or sign-in.")).to_be_visible()
+        watch = workspace.get_by_role("button", name="Watch pane")
+        unavailable = workspace.get_by_text("Pane unavailable for this execution or sign-in.", exact=False)
+        expect(workspace).to_contain_text("Generation 7")
+        expect(watch).to_have_count(0)
+        expect(unavailable).to_be_visible()
+        assert not frames_of(fx, "pane_view")
+
+        # A new hello can authorize a different source without browser adapter knowledge.
+        row["backend"] = "headless"
+        fx.workspace_pane_nodes = [BOX]
+        with page.expect_event("websocket"):
+            ws_send_close(fx.conns[-1], 1001, "pane grant changed")
+        watch.click()
+        expect(workspace.locator("pre")).to_contain_text("Build finished")
+        assert len(frames_of(fx, "pane_view")) == 1
+
+        # The same record can reconnect without the previous connection's advertisement.
+        row["backend"] = "tmux"
+        fx.workspace_pane = False
+        with page.expect_event("websocket"):
+            ws_send_close(fx.conns[-1], 1001, "pane grant removed")
+        expect(workspace).to_contain_text("Generation 7")
+        expect(watch).to_have_count(0)
+        expect(unavailable).to_be_visible()
         expect(workspace.locator("pre")).to_have_count(0)
+        assert len(frames_of(fx, "pane_view")) == 1
     finally:
-        page.close()
+        context.close()
+
+    fx.principal = "p_limited"
+    context, page = run.page("#live/" + BOX + "/build-session/7")
+    try:
+        workspace = page.locator("[data-next-workspace]")
+        expect(workspace).to_contain_text("Generation 7")
+        expect(workspace.get_by_role("button", name="Watch pane")).to_have_count(0)
+        expect(workspace.get_by_text("Pane unavailable for this execution or sign-in.", exact=False)).to_be_visible()
+        assert len(frames_of(fx, "pane_view")) == 1
+    finally:
+        context.close()
+
+
+def cell_workspace_pane_visibility(run):
+    fx = run.fx
+    fx.exec[BOX]["sessions"] = [exec_row("build-session", 7, BUILD, binding=bound(BUILD))]
+    fx.workspace_pane = True
+    fx.workspace_pane_nodes = [BOX]
+    fx.workspace_pane_held = []
+    context = run.browser.new_context(viewport=run.viewport)
+    context.add_init_script("""(() => {
+        let hidden = false;
+        Object.defineProperty(document, 'hidden', { get: () => hidden });
+        Object.defineProperty(document, 'visibilityState', { get: () => hidden ? 'hidden' : 'visible' });
+        window.setPaneTabHidden = value => {
+            hidden = value;
+            document.dispatchEvent(new Event('visibilitychange'));
+        };
+        const send = WebSocket.prototype.send;
+        window.paneRequests = 0;
+        WebSocket.prototype.send = function (frame) {
+            if (JSON.parse(frame).type === 'pane_view') window.paneRequests++;
+            return send.call(this, frame);
+        };
+    })()""")
+    page = context.new_page()
+    page.clock.install()
+
+    def hide(hidden):
+        page.evaluate("hidden => window.setPaneTabHidden(hidden)", hidden)
+
+    def held_pane():
+        with fx.cond:
+            assert fx.cond.wait_for(lambda: bool(fx.workspace_pane_held), timeout=8)
+            return fx.workspace_pane_held.pop(0)
+
+    try:
+        page.goto(f"{run.origin}/next/#live/{BOX}/build-session/7")
+        workspace = page.locator("[data-next-workspace]")
+        expect(workspace).to_contain_text("Generation 7")
+        hide(True)
+        workspace.get_by_role("button", name="Watch pane").click()
+        page.clock.run_for(6000)
+        assert page.evaluate("window.paneRequests") == 0, "hidden tab issued pane reads"
+
+        hide(False)
+        conn, first = held_pane()
+        hide(True)
+        first["text"] = "Obsolete pane reply while hidden"
+        ws_send_text(conn, json.dumps(first))
+        page.clock.run_for(9000)
+        assert page.evaluate("window.paneRequests") == 1, "hidden tab retried a pane read"
+        expect(workspace.get_by_text(first["text"], exact=True)).to_have_count(0)
+
+        hide(False)
+        conn, fresh = held_pane()
+        fresh["text"] = "Fresh pane reply when visible"
+        ws_send_text(conn, json.dumps(fresh))
+        expect(workspace.locator("pre")).to_have_text(fresh["text"])
+        hide(True)
+        page.clock.run_for(6000)
+        assert page.evaluate("window.paneRequests") == 2, "hidden tab ran a scheduled pane poll"
+        assert {(frame["node"], frame["session_id"], frame["generation"])
+                for frame in frames_of(fx, "pane_view")} == {(BOX, "build-session", 7)}
+    finally:
+        context.close()
 
 
 
@@ -7016,6 +7131,8 @@ CELLS = {
     "lazy-workspace-cold-link": cell_lazy_workspace_cold_link,
     "next-account": cell_next_account,
     "next-workspace": cell_next_workspace,
+    "workspace-pane-access": cell_workspace_pane_access,
+    "workspace-pane-visibility": cell_workspace_pane_visibility,
     "next-restart": cell_next_restart,
     "next-launch": cell_next_launch,
     "live-transient-refusal-recovers": cell_live_transient_refusal_recovers,
@@ -7184,7 +7301,7 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",
@@ -7193,6 +7310,8 @@ WEBKIT_CELLS = ("claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login",
 MUTANTS = [
     ("account-hides-reviewer-entry", "next-account", "app.tsx",
      'if (menu && target) target.replaceChildren', 'if (menu && target && !document.querySelector("[data-viewer]")) target.replaceChildren'),
+    ("workspace-guesses-pane-from-backend", "workspace-pane-access", "workspace.tsx",
+     "const canPane = !!row && client.canWatchPane(node);", 'const canPane = row?.backend === "tmux";'),
     ("workspace-follows-successor", "next-workspace", "workspace.tsx",
      'r.session_id === selection.session && r.generation === selection.generation',
      'r.session_id === selection.session'),

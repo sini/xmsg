@@ -35,7 +35,7 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
     }, [client, node, selection?.kind]);
     const ready = !!row && client.store.wsOpen && !client.store.reconnecting;
     const liveReady = ready && client.has("live_view");
-    const canPane = row?.backend === "tmux";
+    const canPane = !!row && client.canWatchPane(node);
     useEffect(() => {
       setLive({ rows: [] });
       if (!liveReady || !row) return;
@@ -80,8 +80,15 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
       let pending: number | undefined;
       let next: ReturnType<typeof setTimeout> | undefined;
       let deadline: ReturnType<typeof setTimeout> | undefined;
+      let refused = false;
+      const pause = () => {
+        clearTimeout(next);
+        clearTimeout(deadline);
+        pending = undefined;
+      };
       const retry = () => { next = setTimeout(refresh, 5000); };
       const refresh = () => {
+        if (document.hidden || refused) return;
         pending = client.workspaceFrame({ type: "pane_view", ...target });
         if (pending === undefined) return;
         deadline = setTimeout(() => {
@@ -90,28 +97,35 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
           retry();
         }, 8000);
       };
+      const syncVisibility = () => {
+        pause();
+        refresh();
+      };
       const receive = (msg: ServerMessage) => {
         if (pending === undefined || (msg.type !== "pane_view" && msg.type !== "error") || msg.re !== pending) return false;
         clearTimeout(deadline);
         pending = undefined;
+        if (document.hidden || !client.canWatchPane(node)) return true;
         if (msg.type === "pane_view" && msg.node === target.node && msg.session_id === target.session_id &&
             msg.generation === target.generation) {
           setPane({ text: msg.text, truncated: msg.truncated });
           retry();
         } else {
+          refused = true;
           setPane("Pane unavailable for this execution or sign-in.");
         }
         return true;
       };
       client.receiveWorkspacePane = receive;
+      document.addEventListener("visibilitychange", syncVisibility);
       refresh();
       return () => {
         if (client.receiveWorkspacePane === receive) client.receiveWorkspacePane = undefined;
-        clearTimeout(next);
-        clearTimeout(deadline);
+        document.removeEventListener("visibilitychange", syncVisibility);
+        pause();
       };
     }, [client, client.epoch, paneReady, node, row?.session_id, row?.generation, watch, canPane]);
-    const snapshot = paneReady && watch && typeof pane === "object" ? pane : undefined;
+    const snapshot = paneReady && canPane && watch && typeof pane === "object" ? pane : undefined;
     return <section class="mc-route-scroll" data-next-workspace>
       <h2>Workspace</h2>
       {row ? <h3>{candidate?.name ?? row.session_id} · Generation {row.generation}</h3> : null}
@@ -128,7 +142,7 @@ export function createWorkspace(h: typeof createElement, Fragment: typeof fragme
         <h3>Read-only terminal pane</h3>
         {canPane ? <button class="mc-btn" type="button" aria-expanded={watch} disabled={!paneReady}
           onClick={() => setWatch(!watch)}>{watch ? "Close pane" : "Watch pane"}</button>
-          : <p>This execution has no tmux pane. Use the conversation and transcript when available.</p>}
+          : <p>Pane unavailable for this execution or sign-in. Use the conversation and transcript when available.</p>}
         {snapshot ? <div style={{ overflow: "auto" }} ref={el => { el?.replaceChildren(renderPaneSnapshot(snapshot)); }} />
           : watch && canPane ? <p role="status">{live.fenced ? "Pane unavailable for this execution." : !ready ? "Reconnecting…" : typeof pane === "string" ? pane : "Loading pane…"}</p> : null}
       </>}
