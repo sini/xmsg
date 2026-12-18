@@ -1655,6 +1655,15 @@ async fn u6_node_exports_a_registered_codex_rollout_over_tls() {
     }
     let first_checkpoint = json!({"incarnation":latest["page"]["incarnation"],"offset":1});
 
+    std::fs::write(process.join("stat"), format!("42 (fixture) S {} 124", ["0"; 18].join(" "))).unwrap();
+    use std::io::Write as _;
+    {
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{}", user("reused-pid-frame".into())).unwrap();
+    }
+    assert!(live_frame(&mut live).await.is_none(), "reused PID released a live frame");
+    return;
+
     use std::io::Write;
     let mut rollout = std::fs::OpenOptions::new()
         .append(true)

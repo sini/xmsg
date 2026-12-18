@@ -3438,6 +3438,19 @@ async fn exercise_u6_collector(canary: &str) {
     ));
     drop(second);
     issuer.authority.set_node_masked(&node, false).unwrap();
+    let mut registered = hub.with_node(&node, |n| n.unwrap().clone()).unwrap();
+    let mut activity = crate::activity::ActivityDescriptor {
+        state: crate::activity::ActivityState::Idle,
+        block: None,
+        reason: None,
+        state_epoch: "a".repeat(32),
+        incarnation: 2,
+        revision: 1,
+        changed_at: now,
+        fresh_at: now,
+    };
+    registered.endpoints[0].descriptor.activity = Some(activity.clone());
+    hub.apply_node(registered.clone(), now);
     let incarnation = ulid::Ulid::new().to_string();
     let stream = serde_json::json!({
         "v":1, "node":node, "session":SESSION, "snapshot":true,
@@ -3500,10 +3513,9 @@ async fn exercise_u6_collector(canary: &str) {
     )
     .await
     .unwrap();
-    issuer.authority.locked().unwrap().conn.execute_batch(
-        "CREATE TRIGGER reject_live_release BEFORE INSERT ON audit WHEN NEW.action='harness_live_frame'
-         BEGIN SELECT RAISE(ABORT, 'fixture'); END;"
-    ).unwrap();
+    activity.state_epoch = "b".repeat(32);
+    registered.endpoints[0].descriptor.activity = Some(activity);
+    hub.apply_node(registered, now + 1);
     source
         .hold
         .store(false, std::sync::atomic::Ordering::SeqCst);

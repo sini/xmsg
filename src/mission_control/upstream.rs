@@ -183,6 +183,10 @@ struct ReadState {
 }
 
 impl ReadHub {
+    #[cfg(test)]
+    pub(super) fn apply_node(&self,node: super::protocol::Node, at:i64){
+        self.state.lock().unwrap().hub.apply(node,Vec::new(),Vec::new(),at,Instant::now()).unwrap();
+    }
     pub(crate) fn new(
         limits: &super::limits::ReadLimits,
     ) -> Result<Self, ring::error::Unspecified> {
