@@ -1919,8 +1919,8 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<BriefFault>) {
                 let accept = || {
                     let deadline = Instant::now() + Duration::from_secs(15);
                     loop {
-                        match listener.accept() {
-                            Ok((s, _)) => return s,
+                        match xmsg_executor::unix::accept_blocking(&listener) {
+                            Ok(s) => return s,
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
                                 && Instant::now() < deadline =>
                             {

@@ -222,7 +222,7 @@ fn lineage_process() {
     };
     let mut caller = process(caller_role, &root, false, false);
     assert_eq!(read_byte(&mut caller.control, deadline).unwrap(), b'R');
-    let (mut original, _) = listener.accept().unwrap();
+    let mut original = crate::io_poll::accept_blocking(&listener).unwrap();
     assert_eq!(read_byte(&mut original, deadline).unwrap(), b'R');
     let query_deadline = Instant::now() + AUTHORITY_BUDGET;
     let query = wire::connect(&root.join("query.sock"), query_deadline).unwrap();
@@ -574,7 +574,7 @@ fn orphan_process() {
         "call preceded kernel reparenting barrier"
     );
     assert_eq!(read_byte(&mut grandchild_channel, deadline).unwrap(), b'R');
-    let (mut original, _) = listener.accept().unwrap();
+    let mut original = crate::io_poll::accept_blocking(&listener).unwrap();
     assert_eq!(read_byte(&mut original, deadline).unwrap(), b'R');
     let reply = orphan_query(&root, &original);
     send_byte(&mut original, b'D', deadline).unwrap();

@@ -332,3 +332,61 @@ impl ControlService {
         reply(&mut stream, result)
     }
 }
+
+/// Accepts a connection from `listener` and clears `O_NONBLOCK` on the accepted stream.
+/// On macOS/BSD, accepted sockets inherit `O_NONBLOCK` from a nonblocking listener.
+pub fn accept_blocking(listener: &UnixListener) -> std::io::Result<UnixStream> {
+    let (stream, _) = listener.accept()?;
+    #[cfg(test)]
+    if FORCE_ACCEPTED_NONBLOCKING.with(std::cell::Cell::get) {
+        stream.set_nonblocking(true)?;
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_ACCEPTED_NONBLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_blocking_clears_inherited_nonblocking_flag_for_delayed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("accept-blocking.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let client = std::thread::spawn(move || {
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            stream.write_all(b"hello\n").unwrap();
+        });
+
+        let stream = FORCE_ACCEPTED_NONBLOCKING.with(|flag| {
+            flag.set(true);
+            let result = loop {
+                match accept_blocking(&listener) {
+                    Ok(stream) => break stream,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(err) => panic!("unexpected accept error: {err}"),
+                }
+            };
+            flag.set(false);
+            result
+        });
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        assert_eq!(line, "hello\n");
+        client.join().unwrap();
+    }
+}
