@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const ACTIVITY_STALE_WORKING_SECS: u64 = 30 * 60;
-pub const ACTIVITY_STALE_BLOCKED_SECS: u64 = 24 * 60 * 60;
+pub const ACTIVITY_STALE_BLOCKED_SECS: u64 = 60;
 pub const ACTIVITY_FRESH_PERSIST_INTERVAL_SECS: i64 = 10;
 pub const ACTIVITY_MAX_ENDPOINTS: usize = 1024;
 pub const ACTIVITY_ENDED_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
@@ -265,6 +265,8 @@ pub struct ActivityFrame {
     pub event_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub block: Option<BlockKind>,
     pub background: BackgroundPresence,

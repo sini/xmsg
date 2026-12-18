@@ -106,7 +106,7 @@ export function needOf(agent: Agent, blocker: Blocker | null, viewer: boolean): 
     case "background": return { need: "background", text: "Waiting on background work" };
     case "idle": return { need: "idle", text: agent.status.label === "idle" ? "Idle" : "Idle, scheduled wake" };
     case "offline": return agent.status.label === "ended" ? { need: "ended", text: "Ended" } : { need: "lost", text: "Lost contact" };
-    default: return { need: "unknown", text: "No activity reported" };
+    default: return { need: "unknown", text: agent.status.label === "unverified" && agent.status.detail ? agent.status.detail : "No activity reported" };
   }
 }
 

@@ -1468,10 +1468,17 @@ in
               ];
             in
             {
-              PreToolUse = map (prefix: {
-                matcher = "^${prefix}__(send|reply|inbox|list|replies)$";
-                hooks = claudeHook;
-              }) cfg.harnesses.claude.permissionPrefixes;
+              PreToolUse =
+                map (prefix: {
+                  matcher = "^${prefix}__(send|reply|inbox|list|replies)$";
+                  hooks = claudeHook;
+                }) cfg.harnesses.claude.permissionPrefixes
+                ++ lib.optionals cfg.activity.enable [
+                  {
+                    matcher = "*";
+                    hooks = actHook;
+                  }
+                ];
               PostToolUse = [
                 {
                   matcher = "^(Agent|SendMessage)$";
@@ -1485,7 +1492,10 @@ in
                 }
               ];
               SubagentStart = [ { hooks = claudeHook; } ];
-              SubagentStop = [ { hooks = claudeHook; } ];
+              SubagentStop = [
+                { hooks = claudeHook; }
+              ]
+              ++ lib.optionals cfg.activity.enable [ { hooks = actHook; } ];
             }
             // lib.optionalAttrs cfg.activity.enable {
               UserPromptSubmit = [ { hooks = actHook; } ];
@@ -1494,6 +1504,18 @@ in
               SessionStart = [ { hooks = actHook; } ];
               SessionEnd = [ { hooks = actHook; } ];
               PermissionRequest = [ { hooks = actHook; } ];
+              PermissionDenied = [
+                {
+                  matcher = "*";
+                  hooks = actHook;
+                }
+              ];
+              PostToolUseFailure = [
+                {
+                  matcher = "*";
+                  hooks = actHook;
+                }
+              ];
               Notification = [ { hooks = actHook; } ];
             };
         };

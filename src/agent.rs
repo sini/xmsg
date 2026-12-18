@@ -4089,6 +4089,7 @@ pub fn codex_activity_frame(
         native_seq: None,
         event_id: None,
         correlation: None,
+        prompt_id: None,
         block: (event == "permission_request").then_some(crate::activity::BlockKind::Permission),
         background,
         wake: crate::activity::WakePresence::Absent,

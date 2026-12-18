@@ -2485,6 +2485,10 @@ async fn run_serve(
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut bucket_tokens: u32 = xmsg::activity::ACTIVITY_RATE_LIMIT_PER_SEC;
             let mut bucket_last = tokio::time::Instant::now();
+            let mut tail_offset = 0usize;
+            let mut tail_scans = tokio::task::JoinSet::<
+                Vec<(xmsg::activity::store::StoredActivityRow, Vec<String>)>,
+            >::new();
             loop {
                 tokio::select! {
                     maybe = act_rx.recv() => {
@@ -2572,7 +2576,52 @@ async fn run_serve(
                             }
                         }
                     }
+                    Some(Ok(resolved)) = tail_scans.join_next(), if !tail_scans.is_empty() => {
+                        let now_s = storage::now_epoch_secs();
+                        let now_m = tokio::time::Instant::now();
+                        let mut transitions = Vec::new();
+                        if let (Ok(mut conn), Ok(mut eng)) = (act_db.lock(), act_engine.lock()) {
+                            for (checked, ids) in resolved {
+                                match eng.apply_claude_tail_resolution(&mut conn, &checked, &ids, now_s, now_m) {
+                                    Ok(Some(tr)) => transitions.push(tr),
+                                    Ok(None) => {}
+                                    Err(e) => tracing::warn!("activity tail transition failed: {e}"),
+                                }
+                            }
+                        }
+                        if !transitions.is_empty() {
+                            act_obs.publish(transitions.into_iter().map(|tr| xmsg::observe::Observation {
+                                kind: "activity_changed".to_owned(),
+                                from: Some(tr.address),
+                                body_availability: "not_recorded".to_owned(),
+                                activity: Some(tr.descriptor),
+                                ..Default::default()
+                            }).collect());
+                        }
+                    }
                     _ = interval.tick() => {
+                        if tail_scans.is_empty() {
+                            let pending = act_engine.lock().ok().map(|engine| {
+                                let mut rows: Vec<_> = engine.rows.values().filter(|row| {
+                                    row.harness == xmsg::activity::ActivityHarness::Claude
+                                        && row.state == xmsg::activity::ActivityState::Blocked
+                                        && !row.open_correlations.is_empty()
+                                }).collect();
+                                rows.sort_unstable_by(|a, b| a.address.cmp(&b.address));
+                                if rows.is_empty() {
+                                    return Vec::new();
+                                }
+                                let start = tail_offset % rows.len();
+                                let count = rows.len().min(4);
+                                tail_offset = (start + count) % rows.len();
+                                rows.into_iter().cycle().skip(start).take(count).cloned().collect::<Vec<_>>()
+                            }).unwrap_or_default();
+                            if !pending.is_empty() {
+                                let db = act_db.clone();
+                                let resolver = xmsg::activity::DbOwnerResolver { sessions_dirs: resolver.sessions_dirs.clone() };
+                                tail_scans.spawn_blocking(move || resolver.claude_tail_resolutions(&db, &pending));
+                            }
+                        }
                         let now_s = storage::now_epoch_secs();
                         let now_m = tokio::time::Instant::now();
                         let mut transitions = Vec::new();

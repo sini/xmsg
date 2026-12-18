@@ -138,6 +138,10 @@ fn frame_digest(frame: &ActivityFrame) -> String {
     });
     hasher.update(b"\0");
     hasher.update(frame.correlation.as_deref().unwrap_or("").as_bytes());
+    if let Some(prompt_id) = &frame.prompt_id {
+        hasher.update(b"\0");
+        hasher.update(prompt_id.as_bytes());
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -150,6 +154,7 @@ pub struct ActivityEngine {
     pub rows: HashMap<String, StoredActivityRow>,
     pub fresh_mono: HashMap<String, Instant>,
     pub last_fresh_persist: HashMap<String, i64>,
+    claude_prompt: HashMap<String, String>,
 }
 
 impl ActivityEngine {
@@ -163,6 +168,7 @@ impl ActivityEngine {
             rows: HashMap::new(),
             fresh_mono: HashMap::new(),
             last_fresh_persist: HashMap::new(),
+            claude_prompt: HashMap::new(),
         }
     }
 
@@ -206,6 +212,7 @@ impl ActivityEngine {
                 rows,
                 fresh_mono,
                 last_fresh_persist,
+                claude_prompt: HashMap::new(),
             },
             transitions,
             had_rows,
@@ -428,6 +435,7 @@ impl ActivityEngine {
         let is_new_row = !self.rows.contains_key(&address);
         let reincarnated = row.incarnation != incarnation;
         if reincarnated {
+            self.claude_prompt.remove(&address);
             row.incarnation = incarnation;
             row.open_correlations.clear();
             row.last_native_seq = None;
@@ -447,6 +455,21 @@ impl ActivityEngine {
 
         let prev_tuple = (row.state, row.block, row.reason);
         let reduced = self.reduce_frame(&mut row, frame, has_pending_wake, now_secs);
+        if frame.harness == ActivityHarness::Claude {
+            if frame.event == "permission_request" {
+                if let Some(id) = frame
+                    .prompt_id
+                    .as_ref()
+                    .filter(|_| row.open_correlations.len() == 1)
+                {
+                    self.claude_prompt.insert(address.clone(), id.clone());
+                } else {
+                    self.claude_prompt.remove(&address);
+                }
+            } else if !matches!(reduced, None | Some((ActivityState::Blocked, _, _))) {
+                self.claude_prompt.remove(&address);
+            }
+        }
         let Some((new_state, new_block, new_reason)) = reduced else {
             // Unmapped/no-op event that didn't change state; update digest/seq if needed.
             self.rows.insert(address, row);
@@ -571,30 +594,12 @@ impl ActivityEngine {
             ActivityHarness::Claude => match frame.event.as_str() {
                 "user_prompt_submit" => {
                     row.stop_failed = false;
-                    if !self.proofs.correlated_mode {
-                        row.open_correlations.clear();
-                    }
-                    if !row.open_correlations.is_empty() {
-                        return Some((
-                            ActivityState::Blocked,
-                            row.block.or(Some(BlockKind::Permission)),
-                            None,
-                        ));
-                    }
+                    row.open_correlations.clear();
                     Some((ActivityState::Working, None, None))
                 }
                 "stop" => {
                     row.stop_failed = false;
-                    if !self.proofs.correlated_mode {
-                        row.open_correlations.clear();
-                    }
-                    if !row.open_correlations.is_empty() {
-                        return Some((
-                            ActivityState::Blocked,
-                            row.block.or(Some(BlockKind::Permission)),
-                            None,
-                        ));
-                    }
+                    row.open_correlations.clear();
                     match frame.background {
                         BackgroundPresence::Absent => Some((
                             ActivityState::Unknown,
@@ -669,8 +674,22 @@ impl ActivityEngine {
                         None,
                     ))
                 }
-                "post_tool_use" => {
-                    if !self.proofs.correlated_mode {
+                "pre_tool_use"
+                    if row.state == ActivityState::Blocked
+                        && row.block == Some(BlockKind::Permission)
+                        && row.open_correlations.len() == 1
+                        && frame.prompt_id.is_some()
+                        && frame.prompt_id.as_ref() == self.claude_prompt.get(&row.address)
+                        && frame
+                            .correlation
+                            .as_ref()
+                            .is_some_and(|id| !row.open_correlations.contains(id)) =>
+                {
+                    row.open_correlations.clear();
+                    Some((ActivityState::Working, None, None))
+                }
+                "post_tool_use" | "permission_resolution" => {
+                    if frame.event == "post_tool_use" && !self.proofs.correlated_mode {
                         return None;
                     }
                     let Some(ref cid) = frame.correlation else {
@@ -958,6 +977,7 @@ impl ActivityEngine {
                 ActivityState::Unknown => None,
             };
             if let Some((st, blk, rsn)) = next {
+                self.claude_prompt.remove(&addr);
                 row.state = st;
                 row.block = blk;
                 row.reason = rsn;
@@ -971,5 +991,37 @@ impl ActivityEngine {
         }
         let _ = ensure_meta(conn)?;
         Ok(transitions)
+    }
+
+    pub fn apply_claude_tail_resolution(
+        &mut self,
+        conn: &mut Connection,
+        checked: &StoredActivityRow,
+        resolved: &[String],
+        now_secs: i64,
+        now_mono: Instant,
+    ) -> rusqlite::Result<Option<ActivityTransition>> {
+        if self.rows.get(&checked.address) != Some(checked)
+            || checked.harness != ActivityHarness::Claude
+            || checked.state != ActivityState::Blocked
+        {
+            return Ok(None);
+        }
+        let mut row = checked.clone();
+        row.open_correlations.retain(|id| !resolved.contains(id));
+        if row.open_correlations == checked.open_correlations {
+            return Ok(None);
+        }
+        if !row.open_correlations.is_empty() {
+            self.rows.insert(row.address.clone(), row);
+            return Ok(None);
+        }
+        self.claude_prompt.remove(&row.address);
+        row.state = ActivityState::Unknown;
+        row.block = None;
+        row.reason = Some(ActivityReason::Unreported);
+        row.changed_at = now_secs;
+        row.fresh_at = now_secs;
+        self.commit_transition(conn, row, now_mono)
     }
 }

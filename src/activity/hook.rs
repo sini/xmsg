@@ -128,6 +128,9 @@ fn opaque_id(v: &Value, key: &str) -> Option<String> {
 fn normalize_claude(v: &Value, correlated: bool) -> Option<ActivityFrame> {
     let raw_event = non_empty_str(v, "hook_event_name")?;
     let session = non_empty_str(v, "session_id")?.to_owned();
+    if non_empty_str(v, "agent_id").is_some() && raw_event != "SubagentStop" {
+        return None;
+    }
     let event_id = opaque_id(v, "event_id").or_else(|| opaque_id(v, "uuid"));
 
     let mut block = None;
@@ -197,12 +200,17 @@ fn normalize_claude(v: &Value, correlated: bool) -> Option<ActivityFrame> {
             correlation = opaque_id(v, "tool_use_id");
             "permission_request"
         }
-        "PostToolUse" => {
-            if !correlated {
+        "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" | "SubagentStop"
+        | "PreToolUse" => {
+            if !correlated && raw_event == "PostToolUse" {
                 return None;
             }
-            correlation = opaque_id(v, "tool_use_id");
-            "post_tool_use"
+            correlation = Some(opaque_id(v, "tool_use_id")?);
+            match raw_event {
+                "PreToolUse" => "pre_tool_use",
+                "PostToolUse" => "post_tool_use",
+                _ => "permission_resolution",
+            }
         }
         "Notification" => {
             let ntype = non_empty_str(v, "notification_type").unwrap_or("");
@@ -225,6 +233,7 @@ fn normalize_claude(v: &Value, correlated: bool) -> Option<ActivityFrame> {
         native_seq: None,
         event_id,
         correlation,
+        prompt_id: opaque_id(v, "prompt_id"),
         block,
         background,
         wake,
@@ -260,6 +269,7 @@ fn normalize_codex(v: &Value) -> Option<ActivityFrame> {
         owner: None,
         native_seq: None,
         event_id,
+        prompt_id: None,
         correlation: None,
         block,
         background: BackgroundPresence::Absent,
@@ -303,6 +313,7 @@ fn normalize_agy(v: &Value) -> Option<ActivityFrame> {
         owner: None,
         native_seq: None,
         event_id,
+        prompt_id: None,
         correlation: None,
         block: None,
         background,

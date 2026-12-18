@@ -1932,13 +1932,31 @@ in
       };
 
     # P1 (programs.xmsg.server.sockets.dir unset): every pin surface equals the render before the
-    # option existed, recorded from that revision in fixtures/sockets-dir-unset-*.json.
+    # option existed, plus the activity-resolution hooks added since those fixtures.
     test-sockets-dir-unset = {
       expr = pinCells ({ unset, ... }: unset);
-      expected = {
-        x86_64-linux = lib.importJSON ./fixtures/sockets-dir-unset-linux.json;
-        aarch64-darwin = lib.importJSON ./fixtures/sockets-dir-unset-darwin.json;
-      };
+      expected =
+        lib.mapAttrs
+          (
+            _: fixture:
+            let
+              inherit (fixture) claudeHooks;
+              resolution = map (group: group // { matcher = "*"; }) claudeHooks.PermissionRequest;
+            in
+            fixture
+            // {
+              claudeHooks = claudeHooks // {
+                PreToolUse = claudeHooks.PreToolUse ++ resolution;
+                SubagentStop = claudeHooks.SubagentStop ++ claudeHooks.PermissionRequest;
+                PermissionDenied = resolution;
+                PostToolUseFailure = resolution;
+              };
+            }
+          )
+          {
+            x86_64-linux = lib.importJSON ./fixtures/sockets-dir-unset-linux.json;
+            aarch64-darwin = lib.importJSON ./fixtures/sockets-dir-unset-darwin.json;
+          };
     };
     # P1, M-P1-serve: the daemon binds the three pins.
     test-sockets-dir-serve = pinCell (

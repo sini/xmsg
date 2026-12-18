@@ -200,6 +200,64 @@ pub(crate) fn current_byte_len(project_dir: &Path, session_id: &str) -> Option<u
     file.end().ok()
 }
 
+pub(crate) fn permission_results(
+    project_dir: &Path,
+    session_id: &str,
+    pending: &[String],
+    since: i64,
+) -> Result<Vec<String>, ReadError> {
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let (file, binding) = open_verified(project_dir, session_id)?;
+    let end = file.metadata().map_err(|_| ReadError::Unavailable)?.len();
+    let start = end.saturating_sub(TAIL_BYTES);
+    let mut tail = vec![0; (end - start) as usize];
+    file.read_exact_at(&mut tail, start)
+        .map_err(|_| ReadError::Changed)?;
+    let mut found = Vec::new();
+    for line in tail
+        .split_inclusive(|byte| *byte == b'\n')
+        .skip(usize::from(start != 0))
+    {
+        if !line.ends_with(b"\n") {
+            break;
+        }
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        if row["sessionId"].as_str() != Some(session_id)
+            || row["isSidechain"] == true
+            || row["isMeta"] == true
+            || row["isCompactSummary"] == true
+            || !matches!(message_role(&row), Some(Role::User))
+            || !row["timestamp"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|time| time.timestamp() >= since)
+        {
+            continue;
+        }
+        if let Some(parts) = row["message"]["content"].as_array() {
+            for part in parts {
+                if part["type"] != "tool_result" {
+                    continue;
+                }
+                if let Some(id) = part["tool_use_id"]
+                    .as_str()
+                    .filter(|id| pending.iter().any(|known| known == id))
+                {
+                    if !found.iter().any(|known| known == id) {
+                        found.push(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    if open_verified(project_dir, session_id)?.1 != binding {
+        return Err(ReadError::Changed);
+    }
+    Ok(found)
+}
+
 fn open_verified(project_dir: &Path, session_id: &str) -> Result<(Source, Binding), ReadError> {
     if project_dir.as_os_str().as_bytes().len() > PROJECT_PATH_BYTES
         || !crate::claim::is_uuid_shaped(session_id)

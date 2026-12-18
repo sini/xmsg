@@ -307,8 +307,101 @@ mod tests {
         assert!(derive(&node, &condition).is_empty());
 
         node.endpoints[0].activity = Some(ingest(
-            br#"{"hook_event_name":"PermissionRequest","session_id":"claude","tool_name":"Bash","tool_use_id":"never-cleared"}"#,
+            br#"{"hook_event_name":"PermissionRequest","session_id":"claude","tool_name":"Bash","tool_use_id":"denied"}"#,
             108,
+        ).unwrap());
+        node.endpoints[0].activity = Some(ingest(
+            br#"{"hook_event_name":"PermissionDenied","session_id":"claude","tool_use_id":"denied"}"#,
+            109,
+        ).unwrap());
+        assert!(derive(&node, &condition).is_empty());
+
+        node.endpoints[0].activity = Some(ingest(
+            br#"{"hook_event_name":"PermissionRequest","session_id":"claude","tool_name":"Bash","tool_use_id":"resolved-in-terminal","prompt_id":"turn-1"}"#,
+            110,
+        ).unwrap());
+        assert!(ingest(
+            br#"{"hook_event_name":"PreToolUse","session_id":"claude","tool_use_id":"unrelated","prompt_id":"turn-2"}"#,
+            111,
+        ).is_none());
+        assert!(ingest(
+            br#"{"hook_event_name":"SubagentStop","session_id":"claude","agent_id":"unrelated-child"}"#,
+            111,
+        ).is_none());
+        let checked = reducer.rows["claude"].clone();
+        let project = tempfile::tempdir().unwrap();
+        let directory = project.path().canonicalize().unwrap();
+        let session = "00000000-0000-4000-8000-000000000001";
+        let row = serde_json::json!({
+            "type":"user","sessionId":session,"timestamp":"1970-01-01T00:01:51Z",
+            "message":{"role":"user","content":[
+                {"type":"text","text":"resolved-in-terminal"},
+                {"type":"tool_result","tool_use_id":"unrelated"}
+            ]}
+        });
+        let path = directory.join(format!("{session}.jsonl"));
+        std::fs::write(&path, format!("{row}\n")).unwrap();
+        let scan = || {
+            crate::claude_transcript::permission_results(
+                &directory,
+                session,
+                &checked.open_correlations,
+                checked.changed_at,
+            )
+            .unwrap()
+        };
+        assert!(scan().is_empty());
+        let mut result = row.clone();
+        result["message"]["content"][1]["tool_use_id"] = "resolved-in-terminal".into();
+        result["isSidechain"] = true.into();
+        std::fs::write(&path, format!("{row}\n{result}\n")).unwrap();
+        assert!(scan().is_empty());
+        result["isSidechain"] = false.into();
+        std::fs::write(&path, format!("{row}\n{result}\n")).unwrap();
+        let found = scan();
+        assert_eq!(found, ["resolved-in-terminal"]);
+        node.endpoints[0].activity = Some(
+            reducer
+                .apply_claude_tail_resolution(&mut db, &checked, &found, 111, clock)
+                .unwrap()
+                .unwrap()
+                .descriptor,
+        );
+        assert!(derive(&node, &condition).is_empty());
+
+        let mut ingest = |payload: &[u8], seconds| {
+            normalize_hook_payload(ActivityHarness::Claude, payload, true, Some(OWNER))
+                .and_then(|frame| {
+                    reducer
+                        .ingest(&mut db, &frame, &VerifiedClaude, seconds, clock)
+                        .unwrap()
+                })
+                .map(|transition| transition.descriptor)
+        };
+        ingest(
+            br#"{"hook_event_name":"PermissionRequest","session_id":"claude","tool_name":"Bash","tool_use_id":"waiting","prompt_id":"turn-1"}"#,
+            112,
+        ).unwrap();
+        node.endpoints[0].activity = Some(ingest(
+            br#"{"hook_event_name":"PreToolUse","session_id":"claude","tool_use_id":"later","prompt_id":"turn-1"}"#,
+            113,
+        ).unwrap());
+        assert!(derive(&node, &condition).is_empty());
+        ingest(
+            br#"{"hook_event_name":"PermissionRequest","session_id":"claude","tool_name":"Bash","tool_use_id":"cancelled"}"#,
+            114,
+        ).unwrap();
+        node.endpoints[0].activity = Some(
+            ingest(
+                br#"{"hook_event_name":"Stop","session_id":"claude","background_tasks":[]}"#,
+                115,
+            )
+            .unwrap(),
+        );
+        assert!(derive(&node, &condition).is_empty());
+        node.endpoints[0].activity = Some(ingest(
+            br#"{"hook_event_name":"PermissionRequest","session_id":"claude","tool_name":"Bash","tool_use_id":"never-cleared"}"#,
+            116,
         ).unwrap());
         let limit = crate::activity::model::ACTIVITY_STALE_BLOCKED_SECS;
         let age = |reducer: &mut ActivityEngine, db: &mut rusqlite::Connection, seconds| {
@@ -316,7 +409,7 @@ mod tests {
                 .tick_aging(
                     db,
                     &VerifiedClaude,
-                    108 + seconds as i64,
+                    116 + seconds as i64,
                     clock + std::time::Duration::from_secs(seconds),
                 )
                 .unwrap()
@@ -325,6 +418,10 @@ mod tests {
         assert_eq!(derive(&node, &condition).len(), 1);
         node.endpoints[0].activity =
             Some(age(&mut reducer, &mut db, limit).pop().unwrap().descriptor);
+        assert_eq!(
+            node.endpoints[0].activity.as_ref().unwrap().reason,
+            Some(crate::activity::ActivityReason::Aged)
+        );
         assert!(derive(&node, &condition).is_empty());
 
         node.history_hidden = true;

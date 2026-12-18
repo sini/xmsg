@@ -74,6 +74,10 @@ export function endpointStatus(entry: EndpointEntry, node: NodeView, nodeStale: 
   if (act.state === "idle") {
     return { status: "idle", label: act.reason === "scheduled_wake" ? "idle, scheduled wake" : "idle", verifiedAt };
   }
+  if (act.reason === "aged") {
+    const since = formatWhen(act.changed_at * 1000, (nowSecs ?? act.changed_at) * 1000);
+    return { status: "unknown", label: "unverified", verifiedAt, detail: `Unverified since ${since}` };
+  }
   return { status: "unknown", label: "unknown", verifiedAt, detail: act.reason ? plainReason(act.reason) : undefined };
 }
 
@@ -130,6 +134,7 @@ export function formatWhen(ms: number, serverNowMs: number): string {
 
 /** "stale since 14:02 UTC (5m ago)" or "running, verified 3s ago". */
 export function describeStatus(reading: StatusReading, serverNowMs: number): string {
+  if (reading.label === "unverified" && reading.detail) return reading.detail;
   if (reading.verifiedAt === undefined) return reading.detail ? `${reading.label} (${reading.detail})` : reading.label;
   const age = formatAgeMs(serverNowMs - reading.verifiedAt);
   if (reading.status === "offline") return `${reading.label} since ${formatWhen(reading.verifiedAt, serverNowMs)} (${age} ago)`;

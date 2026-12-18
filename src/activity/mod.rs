@@ -27,6 +27,54 @@ pub struct DbOwnerResolver {
 }
 
 impl DbOwnerResolver {
+    pub fn claude_tail_resolutions(
+        &self,
+        db: &Arc<Mutex<Connection>>,
+        pending: &[store::StoredActivityRow],
+    ) -> Vec<(store::StoredActivityRow, Vec<String>)> {
+        let Some(config) = crate::harness_transcript::config_for_db(db) else {
+            return Vec::new();
+        };
+        let entries = crate::registry::read_session_entries(&self.sessions_dirs);
+        let root = std::path::Path::new(crate::process::LIVE_PROC_ROOT);
+        pending
+            .iter()
+            .filter_map(|row| {
+                let owner = row.owner?;
+                let mut matching = entries
+                    .iter()
+                    .filter(|entry| entry.session_id == row.address);
+                let entry = matching.next()?;
+                if matching.next().is_some()
+                    || owner.pid != entry.pid
+                    || !crate::process::claude_start_token_matches(
+                        root,
+                        &owner.started_at.to_string(),
+                        &entry.proc_start,
+                    )
+                    || !crate::registry::is_pid_live_in(root, owner.pid, &entry.proc_start)
+                {
+                    return None;
+                }
+                let cwd = crate::process::cwd(root, owner.pid).ok()?;
+                if cwd != std::path::Path::new(&entry.cwd) {
+                    return None;
+                }
+                let project = config.claude_project(&cwd)?;
+                let found = crate::claude_transcript::permission_results(
+                    &project,
+                    &row.address,
+                    &row.open_correlations,
+                    row.changed_at,
+                )
+                .ok()?;
+                (!found.is_empty()
+                    && crate::registry::is_pid_live_in(root, owner.pid, &entry.proc_start))
+                .then(|| (row.clone(), found))
+            })
+            .collect()
+    }
+
     fn resolve_codex(
         conn: &Connection,
         frame: &ActivityFrame,
