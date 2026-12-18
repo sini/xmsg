@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension};
 
+#[cfg(feature = "mc-contracts")]
+pub mod requests;
+
+#[allow(clippy::large_enum_variant)] // Generated prost oneofs retain their wire shape.
 pub mod wire {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
