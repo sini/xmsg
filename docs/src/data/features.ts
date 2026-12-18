@@ -614,6 +614,15 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-11-23',
 		note: 'The grant store and one-grant authorization exist; nothing creates a grant until the pairing ceremony lands.',
 	},
+	'fleet-observer.grpc-reads': {
+		id: 'fleet-observer.grpc-reads',
+		title: 'Opt-in collector History and Directory reads',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/observe_collector.rs', anchor: 'pub read_grpc_listen:' },
+			{ path: 'src/mission_control/grpc_read.rs', anchor: 'impl History for Reads' },
+		],
+	},
 	'xmsg.direct-mail-receipt': {
 		id: 'xmsg.direct-mail-receipt',
 		title: 'Direct federation acceptance and replay',

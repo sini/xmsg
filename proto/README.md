@@ -1,7 +1,7 @@
 # History page and continuity
 
 [xmsg.history.v1](xmsg/history/v1/history.proto) is an experimental public gRPC contract.
-Only the fixture serves it. Existing Mission Control WebSocket clients and stored v1 bytes stay unchanged.
+The staged native collector and the standalone fixture serve this family. Existing Mission Control WebSocket clients and stored v1 bytes stay unchanged.
 
 ## Contract
 
@@ -125,6 +125,31 @@ The loopback control fixture uses synthetic time, identity and provider evidence
 It tests the wire boundary and state transitions only. No production command,
 admission, storage or WebSocket behavior changes.
 
+## Collector process integration
+
+Build with `read-grpc` and opt in with `observe-collector --read-grpc-listen`
+on loopback. Use an existing Mission Control bearer. Select the configured
+source by node name and use scope ID `node`, its original `public` alias or a
+narrower `session/<endpoint@node>`. These identifiers select data within the
+verified grant. The matching projection and current masks govern release.
+
+The collector seeks by storage key, epoch and exclusive sequence, inspecting up
+to 64 records and one lookahead per window. It can return a smaller page than
+requested, including a filtered empty page with a fresh continuation. History
+bodies contain projected event metadata without the source sequence. Directory
+uses the hub's node index and projects a full replacement. A transaction wakeup
+covers ingest and retention. Publication wakeups cover the in-memory projection.
+Readers also wake on revocation. Each stream queues four frames and can return
+LAGGED after a burst. Tokens are random 32-byte references with a 900-second
+lifetime and a collector-wide cap of 8,192. Record and source invalidation
+fence previously issued tokens.
+
+Run `proto/collector-test/check.sh` with Nix, Cargo and the locked dependencies.
+It launches the actual collector with synthetic local providers. A test-only
+interceptor attaches an admin-issued bearer from stdin to the original readers.
+The test kills the process, reopens persisted state, verifies grant parity
+against WebSocket and checks live withdrawal. No production identity is needed.
+
 ## Rust interoperability fixture
 
 Run `proto/rust-node/check.sh` from the repository root with Nix, Cargo and
@@ -153,8 +178,7 @@ the actual collector Store view and uses a separate SQLite token map. Its gap
 check assumes the fixture's contiguous unfiltered sequence. It does not model
 filtered production views, admission or token reclamation. Fixture ingestion
 uses controlled stdin commands. Its notifications run after each store update.
-History uses the collector's bounded retained view for catch-up. A production
-integration still needs notifications for every writer and indexed reads.
+History uses the collector's bounded retained view for catch-up. For the production collector path see the separate integration above.
 The Rust service is a test binary and adds no listener to the daemon.
 
 ## Direct Messaging.Submit

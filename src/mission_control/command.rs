@@ -2421,12 +2421,8 @@ impl Issuer {
             let outcome = match (to, issuer.commands.send.as_ref()) {
                 (Err(code), _) => SendOutcome::Refused(code),
                 (Ok(_), None) => SendOutcome::Refused("unattested"),
-                (Ok((to, _)), Some(plane_a::SendConfig::HttpSocket(socket))) => {
-                    let socket = socket.clone();
-                    let (text, key) = (send.params.text.clone(), key.clone());
-                    tokio::task::spawn_blocking(move || plane_a::post(&socket, &to, &text, &key))
-                        .await
-                        .unwrap_or(SendOutcome::EffectUnknown)
+                (Ok((to,_)),Some(plane_a::SendConfig::HttpSocket(_)))=>{
+                    proof_submit(&to,&key,&send.params.text,&row.principal).await
                 }
                 // Starting, failed or exited: nothing is called.
                 (Ok((to, author)), Some(plane_a::SendConfig::Leaf(_))) => {
@@ -8853,5 +8849,39 @@ pub(super) mod tests {
         if let Ok(reply) = refused {
             assert!(reply.body.get("intent").is_none(), "{}", reply.body);
         }
+    }
+}
+
+async fn proof_submit(to:&str, key:&str, text:&str, principal:&str)->SendOutcome {
+    use crate::fed::messaging::wire::{messaging_client::MessagingClient,SubmitRequest,submit_request::Principal,Acceptance,Delivery};
+    use rustls::pki_types::pem::PemObject;
+    let var=|s|std::env::var(s).unwrap();
+    let cert=rustls::pki_types::CertificateDer::from_pem_file(var("PROOF_CLIENT_CERT")).unwrap();
+    let identity=rustls::pki_types::PrivateKeyDer::from_pem_file(var("PROOF_CLIENT_KEY")).unwrap();
+    let origin=crate::node::node_name_from_cert(&cert).unwrap();
+    let connector=crate::fed::make_tls_connector(&cert,identity.secret_der(),&var("PROOF_DEST_PIN")).unwrap();
+    let mut config=(**connector.config()).clone();
+    config.alpn_protocols=vec![b"h2".to_vec()];
+    let tls=tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let channel=tonic::transport::Endpoint::from_static("http://proof.invalid").timeout(std::time::Duration::from_secs(5))
+        .connect_with_connector(tower::service_fn(move |_|{
+            let tls=tls.clone();
+            async move {
+                let tcp=tokio::net::TcpStream::connect(format!("127.0.0.1:{}",std::env::var("PROOF_MAIL_PORT").unwrap())).await?;
+                tls.connect("proof.invalid".try_into().unwrap(),tcp).await.map(hyper_util::rt::TokioIo::new)
+            }
+        })).await.unwrap();
+    let request=SubmitRequest{asserted_origin:origin.clone(),principal:Some(Principal::InstanceId(principal.into())),intent_id:key.into(),body:text.as_bytes().to_vec(),
+        target:to.split_once('@').unwrap().0.into(),thread_id:key.into(),created_at:crate::storage::now_epoch_secs(),..Default::default()};
+    eprintln!("PROOF Messaging.Submit actor={principal} intent={key}");
+    match MessagingClient::new(channel).submit(request).await {
+        Ok(reply)=>{
+            let receipt=reply.into_inner();
+            eprintln!("PROOF CommitReceipt actor={principal} intent={} commit={} delivery={:?}",receipt.intent_id,receipt.commit_id,receipt.delivery());
+            if receipt.acceptance()==Acceptance::Committed && receipt.origin==origin && receipt.intent_id==key && receipt.delivery()==Delivery::Delivered {
+                SendOutcome::Admitted{id:key.into(),address:to.into()}
+            }else{SendOutcome::EffectUnknown}
+        }
+        Err(e)=>{eprintln!("PROOF messaging error {:?}",e.code());SendOutcome::EffectUnknown}
     }
 }
