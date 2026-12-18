@@ -206,13 +206,22 @@ pub(crate) fn permission_results(
     pending: &[String],
     since: i64,
 ) -> Result<Vec<String>, ReadError> {
+    permission_results_from(session_id, pending, since, || {
+        open_verified(project_dir, session_id)
+    })
+}
+
+fn permission_results_from(
+    session_id: &str,
+    pending: &[String],
+    since: i64,
+    open: impl Fn() -> Result<(Source, Binding), ReadError>,
+) -> Result<Vec<String>, ReadError> {
     const TAIL_BYTES: u64 = 64 * 1024;
-    let (file, binding) = open_verified(project_dir, session_id)?;
-    let end = file.metadata().map_err(|_| ReadError::Unavailable)?.len();
+    let (source, binding) = open()?;
+    let end = source.end()?;
     let start = end.saturating_sub(TAIL_BYTES);
-    let mut tail = vec![0; (end - start) as usize];
-    file.read_exact_at(&mut tail, start)
-        .map_err(|_| ReadError::Changed)?;
+    let tail = source.read(start, end)?;
     let mut found = Vec::new();
     for line in tail
         .split_inclusive(|byte| *byte == b'\n')
@@ -252,7 +261,7 @@ pub(crate) fn permission_results(
             }
         }
     }
-    if open_verified(project_dir, session_id)?.1 != binding {
+    if open()?.1 != binding {
         return Err(ReadError::Changed);
     }
     Ok(found)
@@ -443,6 +452,36 @@ mod tests {
     }
 
     use crate::transcript::MeteredTail;
+
+    #[test]
+    fn permission_result_reads_have_the_same_tail_trace_at_virtual_lengths() {
+        let result = json!({
+            "type":"user","sessionId":ROOT,"timestamp":"2026-12-05T00:00:00Z",
+            "message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"tool-1","content":"unused"}
+            ]}
+        });
+        let scan = |prefix| {
+            let data = MeteredTail::shared(prefix, format!("\n{result}\n").into_bytes());
+            let found = permission_results_from(ROOT, &["tool-1".into()], 0, || {
+                let source = Source::Virtual(data.clone());
+                verify_tail(&source, ROOT)?;
+                Ok((
+                    source,
+                    Binding {
+                        directory: (1, 2),
+                        file: (1, 3),
+                    },
+                ))
+            })
+            .unwrap();
+            assert_eq!(found, ["tool-1"]);
+            let reads = std::mem::take(&mut data.lock().unwrap().reads);
+            assert_eq!(reads, vec![(64 * 1024, 64 * 1024); 3]);
+            reads
+        };
+        assert_eq!(scan(2 * WINDOW_BYTES), scan(1_000_000_000_000_000));
+    }
 
     fn page_costs(prefix: u64) -> Vec<Vec<(u64, u64)>> {
         let mut tail = vec![b'\n'];
