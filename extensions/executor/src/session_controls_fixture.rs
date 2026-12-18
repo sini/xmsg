@@ -52,6 +52,18 @@ struct ControlsFixture {
 }
 
 impl ControlsFixture {
+    fn trace(&self, phase: &str) {
+        let path = self.h._f.dir.path();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let journal=self.h.service.journal.lock().unwrap();
+        let state: (String,Option<String>,String) = journal.db.query_row("SELECT s.state,s.active_turn,e.state FROM sessions s JOIN executions e USING(generation) WHERE s.id='session-1' LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let ops:String=journal.db.query_row("SELECT coalesce(group_concat(admission_id||':'||state||':'||(rpc_id IS NULL)||':'||CASE WHEN state='refused' THEN command ELSE '-' END), '-') FROM native_operations",[],|r|r.get(0)).unwrap();
+        let trace=std::fs::read_to_string(path.join("native-wire.jsonl")).unwrap_or_default();
+        let exited=std::fs::read_to_string(path.join("native-wire.runtime-result")).unwrap_or_default();
+        let mut log=std::fs::OpenOptions::new().create(true).append(true).open("/home/sini/Documents/repos/sini/.scratch/platform-final/order-observation.log").unwrap();
+        writeln!(log,"{now} {phase} age={} state={state:?} ops={ops} prompts={} result={exited}",now-(self.h.now as u128)*1000,trace.matches("session/prompt").count()).unwrap();
+    }
+
     fn new() -> Self {
         let mut h = replace_harness_with(false, |config| {
             for verb in [Verb::Interrupt, Verb::Stop, Verb::Status] {
@@ -100,6 +112,7 @@ impl ControlsFixture {
     }
 
     fn next_turn(&mut self) -> ExecutionRef {
+        self.trace("release-initial");
         let mut previous = self.prompt.take().unwrap();
         previous.write_all(b"R").unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
@@ -108,6 +121,15 @@ impl ControlsFixture {
             self.pass();
             std::thread::yield_now();
         }
+        self.trace("old-ended");
+        let gate = self.h.configuration.paths.journal.with_extension("wait-refresh");
+        std::fs::write(&gate, b"go").unwrap();
+        let bound = Instant::now() + Duration::from_secs(5);
+        while !gate.with_extension("refreshed").exists() {
+            assert!(Instant::now() < bound);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.trace("fixture-refs-loaded-before-send");
         let current = self.current();
         let response = self
             .h
@@ -137,7 +159,28 @@ impl ControlsFixture {
             ),
             "{response:?}"
         );
-        self.prompt = Some(serve_until_replacement_prompt(&mut self.h, "next turn"));
+        self.trace("send-admitted");
+        let start=Instant::now();
+        let mut sample=0;
+        loop {
+            self.pass();
+            if start.elapsed().as_millis()>=sample {
+                self.trace("waiting");
+                sample+=500;
+            }
+            match accept_fixture_within(&self.h.barrier, "next turn", Duration::from_millis(20)) {
+                Ok(mut prompt)=>{
+                    let mut reached=[0];
+                    prompt.read_exact(&mut reached).unwrap();
+                    assert_eq!(reached,[b'P']);
+                    self.prompt=Some(prompt);
+                    self.trace("next-received");
+                    break;
+                }
+                Err(e) if e.kind()==std::io::ErrorKind::TimedOut && start.elapsed()<self.h.configuration.startup_timeout()=>{}
+                Err(e)=>{self.trace("failed");panic!("{e}")}
+            }
+        }
         self.current()
     }
 

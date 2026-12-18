@@ -2077,6 +2077,18 @@ impl Session {
     fn schedule(&mut self, deadline: Instant) -> Result<(), SupervisorError> {
         #[cfg(test)]
         self.refresh_fixture_callers(deadline)?;
+        #[cfg(test)]
+        if self.refresh_caller_fixtures {
+            let gate = std::path::Path::new(self.journal.db.path().unwrap()).with_extension("wait-refresh");
+            if std::fs::remove_file(&gate).is_ok() {
+                std::fs::write(gate.with_extension("refreshed"), b"ok").unwrap();
+                let bound = Instant::now() + Duration::from_secs(5);
+                while !self.journal.db.query_row("SELECT EXISTS(SELECT 1 FROM admissions WHERE request_id='fixture-next-turn')",[],|r|r.get::<_,bool>(0)).unwrap() {
+                    assert!(Instant::now() < bound);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
         let identity = self.binding.identity.clone();
         let epoch = self.binding.transport_epoch.clone();
         let running: bool = retry_metadata(&mut self.journal, deadline, |journal| {
@@ -2114,6 +2126,9 @@ impl Session {
             journal.db.query_row("SELECT a.id FROM admissions a LEFT JOIN native_operations n ON n.admission_id=a.id WHERE n.admission_id IS NULL AND (a.session_id=?1 OR json_extract(a.target,'$.session_id')=?1) AND ((a.verb IN('\"dispatch\"','\"replace\"') AND EXISTS(SELECT 1 FROM executions e WHERE e.admission_id=a.id AND e.session_id=?1 AND e.generation=?2)) OR a.verb IN('\"send\"','\"steer\"','\"interrupt\"')) ORDER BY CASE a.verb WHEN '\"interrupt\"' THEN 0 WHEN '\"steer\"' THEN 1 ELSE 2 END,a.id LIMIT 1",rusqlite::params![&identity.session_id,i64::try_from(identity.generation).map_err(|_|ErrorCode::Storage)?],|r|r.get(0)).optional().map_err(crate::journal::metadata_error)
         })?;
         if let Some(id) = next {
+            // A fixture admission can commit after the pass began and before selection.
+            #[cfg(test)]
+            self.refresh_fixture_callers(deadline)?;
             if let Err(SupervisorError::Journal(err)) =
                 retry_metadata(&mut self.journal, deadline, |j| {
                     j.queue_native(id, &unix_now)
