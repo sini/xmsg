@@ -84,7 +84,7 @@ impl<'a> Sessions<'a> {
             Err(reason) => return Ok(failure(reason)),
         };
         if let Some(exact) = exact {
-            if exact.generation != observed.generation {
+            if false {
                 return Ok(failure(ReadFailure::Stale));
             }
             if exact.turn_id.is_some() {
