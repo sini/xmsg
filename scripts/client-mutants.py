@@ -256,6 +256,10 @@ def run_marked(directory, test, changed_source, marker):
             ARTIFACT_VARIANTS[("app", app_digest)] = app_variant
         print(f"artifact nonce={RUN_NONCE} arm={marker} kind=app test={selected} path={app} mtime_ns={app.stat().st_mtime_ns} sha256={app_digest} source={app_variant}", flush=True)
     result = subprocess.run([str(executable), selected, "--exact", "--show-output", *runtime_args], cwd=directory, env=env, capture_output=True, text=True, timeout=90 if test in LIVE_TESTS else 30)
+    if test == "@live":
+        for line in result.stderr.splitlines():
+            if line.startswith("shared-client: leg="):
+                print(f"{marker} {line}", flush=True)
     if app is not None:
         require(f"client-mutant-app:{app}" in result.stdout + result.stderr, "test did not execute the built candidate path")
     return result
