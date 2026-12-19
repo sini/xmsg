@@ -258,6 +258,7 @@
       {"tests": 1, "desc": "accept_blocking clears inherited O_NONBLOCK for delayed writes"},
       {"tests": 3, "desc": "bound ephemeral executor approval detail and redact native arguments"},
       {"tests": 3, "desc": "session title fallback, auto-context, and descriptor session metadata tests"},
+      {"tests": 2, "desc": "claude_hook emits activity for UserPromptSubmit, PermissionRequest, Notification, and Stop silently and bounded"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

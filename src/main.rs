@@ -1197,7 +1197,9 @@ fn run_register_claude(args: RegisterClaudeArgs) {
     };
     match xmsg::agent::run_claude_hook_with_socket(&input, hook_socket) {
         Ok(out) => {
-            println!("{out}");
+            if !out.is_empty() {
+                println!("{out}");
+            }
         }
         Err((code, e)) => {
             eprintln!("xmsg register claude error: {e}");

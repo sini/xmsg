@@ -2350,6 +2350,24 @@ def cell_session_card_classic(browser, origin, fx):
         expect(btn.locator("[data-session-context]")).to_contain_text("xmsg-design · feat/cards")
         expect(btn.locator("[data-session-context]")).to_contain_text("PR #873")
         expect(btn.locator("[data-session-meta]")).to_contain_text("claude · claude-sonnet-4-6 (high) · herdr")
+        expect(btn.locator(".mc-rail-note")).to_have_count(0)
+
+        fallback_id = f"00000000-0000-4000-8000-000000000002@{WS1}"
+        fx.seq += 1
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "event", "sub": "fleet", "seq": fx.seq, "cursor": f"c{fx.seq}", "at": NOW_MS,
+            "delta": {
+                "kind": "endpoint_upserted",
+                "node": WS1,
+                "descriptor": {
+                    "id": fallback_id, "node": WS1, "kind": "instance", "harness": "claude", "state": "registered",
+                },
+                "activity": {"state": "idle", "state_epoch": "e" * 32, "incarnation": 1, "revision": 1, "changed_at": NOW, "fresh_at": NOW},
+            },
+        }))
+        fb_btn = page.locator(".mc-rail-item", has_text="claude · 00000000")
+        expect(fb_btn).to_be_visible(timeout=5000)
+        expect(fb_btn.locator(".mc-rail-note")).to_have_text("label unavailable from this node")
     finally:
         context.close()
 

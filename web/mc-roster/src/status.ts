@@ -44,7 +44,7 @@ export function endpointIsLive(entry: EndpointEntry, node: NodeView, nodeStale: 
 export const STALE_WORKING_SECS = 30 * 60;
 
 export function endpointStatus(entry: EndpointEntry, node: NodeView, nodeStale: boolean, nowSecs?: number): StatusReading {
-  const act = entry.activity;
+  const act = entry.activity ?? entry.descriptor.activity;
   const verifiedAt = act ? act.fresh_at * 1000 : undefined;
   if (entry.descriptor.state === "released") return { status: "offline", label: "ended", verifiedAt, detail: "session ended" };
   if (nodeStale) {
@@ -65,7 +65,7 @@ export function endpointStatus(entry: EndpointEntry, node: NodeView, nodeStale: 
   }
   if (act.state === "working") {
     if (nowSecs !== undefined && nowSecs - act.fresh_at >= STALE_WORKING_SECS) {
-      return { status: "unknown", label: "unknown", verifiedAt, detail: "activity report aged out" };
+      return { status: "unknown", label: "activity stale", verifiedAt, detail: "activity report aged out" };
     }
     return act.reason === "background"
       ? { status: "background", label: STATUS_TEXT.background, verifiedAt }
