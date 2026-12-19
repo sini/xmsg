@@ -1733,7 +1733,9 @@ impl Client {
                 request = request.header(crate::observe_export::REPLY_ID_HEADER, "1");
             }
             if direct_snapshot {
-                request = request.header(crate::observe_export::TRANSCRIPT_PAGE_HEADER, "1");
+                request = request
+                    .header(crate::observe_export::TRANSCRIPT_PAGE_HEADER, "1")
+                    .header(crate::observe_export::SESSION_METADATA_HEADER, "1");
             }
             let request = request
                 .body(Full::new(Bytes::from(body.unwrap_or_default())))

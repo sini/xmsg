@@ -3,6 +3,7 @@ import type { useEffect as effect, useState as state } from "preact/hooks";
 import { resolveAddressName, type ChannelRow } from "../../mc-roster/src/projection.ts";
 import type { ExecutorSessionRow } from "../../mc-roster/src/protocol.ts";
 import { describeStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
+import { sessionCardLines } from "../../mc-roster/src/conversations.ts";
 import { type Conversation, attestedGeneration, choiceRequestKey, decisionKey, exactConversationHash, requestsHref } from "./model.ts";
 import { createLifecycleReview } from "./lifecycle-review.tsx";
 import { restartReason } from "../../mc-roster/src/commands.ts";
@@ -63,11 +64,13 @@ export function createNode(h: typeof makeElement, Fragment: typeof fragment, use
         <ul>{endpointRows.map((c) => {
           const href = exactConversationHash(c);
           const context = c.entry.descriptor.context;
+          const card = sessionCardLines(c.entry.descriptor, store.nowServerMs(now));
           const task = !delayed && !c.entry.activity_stale && !context?.stale && context?.generation === c.generation
             ? context.task : undefined;
           return <li key={c.key} class="mc-node-session">
             <div>{href ? <a href={href}>{c.name}</a> : c.name}
-              <small>{c.harness} · {c.id.slice(0, 8)}</small></div>
+              {card.repoBranch || card.pr ? <small data-session-context>{" · "}{card.repoBranch}{card.pr ? ` PR #${card.pr}` : ""}</small> : null}
+              <small data-session-meta>{" · "}{card.details || `${c.harness} · ${c.id.slice(0, 8)}`}</small></div>
             <div>{task ? <div>{task}</div> : null}<small>{describeStatus(c.status, now)}</small></div>
             {href ? <button type="button" class="mc-btn" aria-label={`Details for ${c.name}`}
               aria-pressed={c === current} onClick={() => { select(href); inspect(true); }}>Details</button> : null}

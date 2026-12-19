@@ -9,7 +9,7 @@ import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exa
 import { DecodeError, decodeDescriptor, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
 import { formatPendingAction } from "../web/mc-roster/src/status.ts";
 import { sourceForSinkCheck } from "../web/mc-roster/sink-check.mjs";
-import { ConversationsView, listAgents, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
+import { ConversationsView, endpointTitle, listAgents, sessionCardLines, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
 
 import { listConversations, pickerGroups, rowText } from "../web/mc-next/src/model.ts";
 
@@ -102,6 +102,44 @@ test("WR-3 WS-valid S->C vectors decode and apply cleanly", () => {
   const ve4Msg = decodeServerMessage(JSON.stringify(ve4));
   store.applyMessage(ve4Msg, 256, 1000);
   assert.equal(store.attention.size, 0, "V-E4+sub attention_cleared must clear item");
+});
+
+test("mixed-version EndpointDescriptor decodes with and without session metadata", () => {
+  const snap = JSON.parse(loadVec("V-P1"));
+  snap.sub = "fleet";
+  const baseMsg = decodeServerMessage(JSON.stringify(snap));
+  assert.equal(baseMsg.type, "snapshot");
+  const withMeta = structuredClone(snap);
+  withMeta.nodes[0].endpoints[0].descriptor.summary_title = "Auto Summary";
+  withMeta.nodes[0].endpoints[0].descriptor.model = "claude-sonnet-4-6";
+  withMeta.nodes[0].endpoints[0].descriptor.effort = "high";
+  withMeta.nodes[0].endpoints[0].descriptor.terminal = "herdr";
+  withMeta.nodes[0].endpoints[0].descriptor.started_at = 1795000000;
+  withMeta.nodes[0].endpoints[0].descriptor.last_active_at = 1795000050;
+  const metaMsg = decodeServerMessage(JSON.stringify(withMeta));
+  assert.equal(metaMsg.nodes[0].endpoints[0].descriptor.model, "claude-sonnet-4-6");
+  assert.equal(metaMsg.nodes[0].endpoints[0].descriptor.terminal, "herdr");
+
+  const base = { id: "00000000-cccc-4111-8111-111111111111@node", node: "node", kind: "instance", harness: "claude", state: "registered" };
+  assert.equal(endpointTitle({ ...base, label: "Explicit", summary_title: "Summary" }), "Explicit");
+  assert.equal(endpointTitle({ ...base, summary_title: "Summary", context: { repo: "id:my-repo", updated_at: 1, generation: 1, stale: false } }), "Summary");
+  assert.equal(endpointTitle({ ...base, context: { repo: "id:my-repo", worktree: "wt-1", updated_at: 1, generation: 1, stale: false } }), "wt-1");
+  assert.equal(endpointTitle({ ...base, context: { repo: "id:my-repo", updated_at: 1, generation: 1, stale: false } }), "my-repo");
+  assert.equal(endpointTitle(base), "claude · 00000000");
+
+  const card = sessionCardLines({
+    ...base,
+    summary_title: "Card Title",
+    model: "claude-sonnet-4-6",
+    effort: "high",
+    terminal: "herdr",
+    last_active_at: 1000,
+    context: { repo: "id:xmsg-design", branch: "feat/cards", pr: "873", updated_at: 1000, generation: 1, stale: false },
+  }, 1030_000);
+  assert.equal(card.title, "Card Title");
+  assert.equal(card.repoBranch, "xmsg-design · feat/cards");
+  assert.equal(card.pr, "873");
+  assert.equal(card.details, "claude · claude-sonnet-4-6 (high) · herdr · 30s ago");
 });
 
 test("WR-3 WS-invalid S->C vectors and synthetic cells throw DecodeError (-> 4400)", () => {

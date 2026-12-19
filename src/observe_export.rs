@@ -18,12 +18,15 @@ pub enum Error {
 }
 
 pub(crate) const REPLY_ID_HEADER: &str = "x-xmsg-observe-reply-id";
+pub(crate) const SESSION_METADATA_HEADER: &str = "x-xmsg-observe-session-metadata";
 
 #[derive(Clone, Debug)]
 pub struct Scope {
     pub(crate) reply_transport_ids: bool,
     pub(crate) reply_transport_ids_requested: bool,
     pub(crate) transcript_page: Option<crate::harness_transcript::PageProviders>,
+    pub(crate) observe_transcript: bool,
+    pub(crate) session_metadata: bool,
     pub(crate) recipient_receipts: bool,
     node: String,
     targets: Option<BTreeSet<String>>,
@@ -71,6 +74,8 @@ impl Scope {
             reply_transport_ids: false,
             reply_transport_ids_requested: false,
             transcript_page: None,
+            observe_transcript: false,
+            session_metadata: false,
             node: node.into(),
             targets,
             effective_labels,
@@ -98,6 +103,7 @@ impl Scope {
     pub(crate) fn with_reply_transport_ids(mut self, requested: bool, granted: bool) -> Self {
         self.reply_transport_ids_requested = requested;
         self.reply_transport_ids = requested && granted;
+        self.observe_transcript = granted;
         if requested && !granted {
             // Preserve the legacy fingerprint for metadata omissions without an explicit denial.
             let mut hash = Sha256::new();
@@ -105,6 +111,12 @@ impl Scope {
             hash.update(self.fingerprint.as_bytes());
             self.fingerprint = hex::encode(hash.finalize());
         }
+        self
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_session_metadata(mut self, enabled: bool) -> Self {
+        self.session_metadata = enabled;
         self
     }
 
@@ -744,6 +756,12 @@ pub struct SnapshotRecord {
     pub state: RegistrationState,
     pub source_at: Option<i64>,
     pub label: Option<String>,
+    pub summary_title: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub terminal: Option<String>,
+    pub started_at: Option<i64>,
+    pub last_active_at: Option<i64>,
     pub context: Option<crate::session_context::SessionContext>,
     pub activity: Option<crate::activity::ActivityDescriptor>,
 }
@@ -770,6 +788,18 @@ pub struct EndpointDescriptor {
     pub source_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<crate::session_context::SessionContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1329,6 +1359,17 @@ fn bounded_label(value: &str) -> String {
     }
     value[..end].to_owned()
 }
+fn bounded_meta(value: &str, max_bytes: usize) -> Option<String> {
+    let clean: String = value.trim().chars().filter(|c| !c.is_control()).collect();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut end = clean.len().min(max_bytes);
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(clean[..end].to_owned())
+}
 pub fn project_snapshot(
     scope: &Scope,
     candidates: Vec<SnapshotRecord>,
@@ -1373,6 +1414,36 @@ pub fn project_snapshot_with_activity(
         } else {
             None
         };
+        let summary_title =
+            if scope.session_metadata && scope.observe_transcript && scope.effective_labels {
+                candidate.summary_title.as_deref().map(bounded_label)
+            } else {
+                None
+            };
+        let (model, effort, terminal, started_at, last_active_at) = if scope.session_metadata {
+            (
+                candidate
+                    .model
+                    .as_deref()
+                    .and_then(|s| bounded_meta(s, 128)),
+                candidate
+                    .effort
+                    .as_deref()
+                    .and_then(|s| bounded_meta(s, 32)),
+                candidate
+                    .terminal
+                    .as_deref()
+                    .and_then(|s| bounded_meta(s, 64)),
+                candidate
+                    .started_at
+                    .filter(|value| valid_time(*value) && *value <= observed_at),
+                candidate
+                    .last_active_at
+                    .filter(|value| valid_time(*value) && *value <= observed_at),
+            )
+        } else {
+            (None, None, None, None, None)
+        };
         let source_at = candidate
             .source_at
             .filter(|value| valid_time(*value) && *value <= observed_at);
@@ -1394,6 +1465,12 @@ pub fn project_snapshot_with_activity(
             }),
             source_at,
             label,
+            summary_title,
+            model,
+            effort,
+            terminal,
+            started_at,
+            last_active_at,
             context: candidate.context,
             activity: if snapshot_activity.status == crate::activity::ActivityStatus::Enabled {
                 candidate
@@ -1419,6 +1496,15 @@ pub fn project_snapshot_with_activity(
                 previous.state = RegistrationState::Registered;
                 previous.transcript_page = descriptor.transcript_page;
                 previous.label = descriptor.label.clone().or(previous.label.take());
+                previous.summary_title = descriptor
+                    .summary_title
+                    .clone()
+                    .or(previous.summary_title.take());
+                previous.model = descriptor.model.clone().or(previous.model.take());
+                previous.effort = descriptor.effort.clone().or(previous.effort.take());
+                previous.terminal = descriptor.terminal.clone().or(previous.terminal.take());
+                previous.started_at = descriptor.started_at.or(previous.started_at);
+                previous.last_active_at = descriptor.last_active_at.or(previous.last_active_at);
             } else if identity_conflict || (previous.state != descriptor.state && !superseded) {
                 previous.kind = EndpointKind::Unknown;
                 previous.harness = Harness::Unknown;
@@ -1427,6 +1513,12 @@ pub fn project_snapshot_with_activity(
                     .transcript_page
                     .map(|_| TranscriptPageCapability::Unavailable);
                 previous.label = None;
+                previous.summary_title = None;
+                previous.model = None;
+                previous.effort = None;
+                previous.terminal = None;
+                previous.started_at = None;
+                previous.last_active_at = None;
                 partial = true;
             } else if previous.label.is_none() {
                 previous.label = descriptor.label.clone();
@@ -1539,6 +1631,12 @@ mod tests {
             state: RegistrationState::Registered,
             source_at: Some(NOW),
             label: Some("private label".into()),
+            summary_title: None,
+            model: None,
+            effort: None,
+            terminal: None,
+            started_at: None,
+            last_active_at: None,
             context: None,
             activity: None,
         }
@@ -2449,5 +2547,71 @@ mod tests {
         a.id = "/private/path-canary".into();
         let w = serde_json::to_string(&project_snapshot(&s, vec![a], NOW, false).unwrap()).unwrap();
         assert!(!w.contains("canary"));
+    }
+
+    #[test]
+    fn mixed_version_endpoint_descriptor_decodes_with_and_without_session_metadata() {
+        let legacy_json = serde_json::json!({
+            "id": "00000000-cccc-4111-8111-111111111111@node",
+            "node": "node",
+            "kind": "instance",
+            "harness": "claude",
+            "state": "registered"
+        });
+        let legacy: EndpointDescriptor = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.summary_title.is_none());
+        assert!(legacy.model.is_none());
+        assert!(legacy.terminal.is_none());
+
+        let mut rec = SnapshotRecord {
+            id: "00000000-cccc-4111-8111-111111111111".into(),
+            kind: EndpointKind::Instance,
+            harness: Harness::Claude,
+            state: RegistrationState::Registered,
+            source_at: Some(NOW - 5),
+            label: Some("User Title".into()),
+            summary_title: Some("Generated Summary".into()),
+            model: Some("claude-sonnet-4-6".into()),
+            effort: Some("high".into()),
+            terminal: Some("herdr".into()),
+            started_at: Some(NOW - 60),
+            last_active_at: Some(NOW - 2),
+            context: None,
+            activity: None,
+        };
+        let older_scope = Scope::new("node", "peer", None, true).unwrap();
+        let older_snap = project_snapshot(&older_scope, vec![rec.clone()], NOW, false).unwrap();
+        let older_val = serde_json::to_value(&older_snap.endpoints[0]).unwrap();
+        assert!(older_val.get("model").is_none());
+        assert!(older_val.get("summary_title").is_none());
+
+        let no_transcript_scope = Scope::new("node", "peer", None, true)
+            .unwrap()
+            .with_session_metadata(true);
+        let no_tr_snap =
+            project_snapshot(&no_transcript_scope, vec![rec.clone()], NOW, false).unwrap();
+        assert_eq!(no_tr_snap.endpoints[0].label.as_deref(), Some("User Title"));
+        assert!(no_tr_snap.endpoints[0].summary_title.is_none());
+        assert_eq!(
+            no_tr_snap.endpoints[0].model.as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+
+        let full_scope = Scope::new("node", "peer", None, true)
+            .unwrap()
+            .with_reply_transport_ids(true, true)
+            .with_session_metadata(true);
+        let full_snap = project_snapshot(&full_scope, vec![rec.clone()], NOW, false).unwrap();
+        assert_eq!(
+            full_snap.endpoints[0].summary_title.as_deref(),
+            Some("Generated Summary")
+        );
+        assert_eq!(full_snap.endpoints[0].terminal.as_deref(), Some("herdr"));
+        assert_eq!(full_snap.endpoints[0].started_at, Some(NOW - 60));
+        assert_eq!(full_snap.endpoints[0].last_active_at, Some(NOW - 2));
+        let roundtrip: EndpointDescriptor =
+            serde_json::from_value(serde_json::to_value(&full_snap.endpoints[0]).unwrap()).unwrap();
+        assert_eq!(roundtrip.effort.as_deref(), Some("high"));
+        rec.source_at = None;
     }
 }

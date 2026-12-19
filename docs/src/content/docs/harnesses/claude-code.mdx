@@ -7,10 +7,12 @@ import Status from '../../../components/Status.astro';
 
 Claude Code connects to `xmsg` in three ways:
 
-- automatic session discovery (`~/.claude/sessions`);
+- automatic session discovery (`~/.claude/sessions`) and title metadata (`sessions-index.json`
+  `customTitle` and transcript-gated `summary`, without reading `.jsonl` transcript bodies);
 - the `xmsg mcp` server, which gives the session the xmsg tools;
 - `xmsg register claude --hook`, which gives delegated [subagents](/glossary/#subagent) their
-  sub-addresses.
+  sub-addresses and reports git `repo` / `branch` / `worktree` context, model, and launching
+  terminal (`herdr`, `tmux`, `zellij`, `kitty`) without overwriting manual `task` or `pr` fields.
 
 ## Transcript drilldown
 
