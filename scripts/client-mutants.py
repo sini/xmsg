@@ -154,7 +154,7 @@ def report_build(output, *, marker, started, target_dir, result):
             artifacts.append(item)
     dependencies = [item for item in artifacts if not item.get("package_id", "").startswith("path+file:")]
     print("client-build-timing " + json.dumps({
-        "arm": marker, "seconds": round(time.monotonic() - started, 3),
+        "arm": marker, "phase": "build", "seconds": round(time.monotonic() - started, 3),
         "target_dir": str(target_dir), "result": result,
         "fresh_dependencies": len({item["package_id"] for item in dependencies if item.get("fresh")}),
         "rebuilt_dependencies": sorted({item["package_id"] for item in dependencies if item.get("fresh") is False}),
@@ -188,13 +188,14 @@ def run_marked(directory, test, changed_source, marker):
         argv += ["--no-default-features", "--features", "client", "--test", "shared_client"]
         target, selected, runtime_args = "shared_client", test, []
     # Compilation has a separate budget; a build timeout is never a rejecting test.
+    build_timeout = int(os.environ.get("XMSG_CLIENT_BUILD_TIMEOUT", "3600"))
     started = time.monotonic()
     print(f"client-build-start arm={marker} target={env['CARGO_TARGET_DIR']} profile={profile}", flush=True)
     try:
-        build = subprocess.run([*argv, "--no-run", "--message-format=json"], cwd=directory, env=env, capture_output=True, text=True, timeout=1500)
+        build = subprocess.run([*argv, "--no-run", "--message-format=json"], cwd=directory, env=env, capture_output=True, text=True, timeout=build_timeout)
     except subprocess.TimeoutExpired as error:
         report_build(error.stdout, marker=marker, started=started, target_dir=env["CARGO_TARGET_DIR"], result="build-timeout-not-a-kill")
-        raise
+        raise RuntimeError(f"phase=build timed out after {build_timeout}s for {marker} (build-timeout-not-a-kill)") from error
     report_build(build.stdout, marker=marker, started=started, target_dir=env["CARGO_TARGET_DIR"], result=build.returncode)
     if build.returncode:
         return build
@@ -255,7 +256,11 @@ def run_marked(directory, test, changed_source, marker):
                 raise RuntimeError("daemon executable hash reused across daemon source variants")
             ARTIFACT_VARIANTS[("app", app_digest)] = app_variant
         print(f"artifact nonce={RUN_NONCE} arm={marker} kind=app test={selected} path={app} mtime_ns={app.stat().st_mtime_ns} sha256={app_digest} source={app_variant}", flush=True)
-    result = subprocess.run([str(executable), selected, "--exact", "--show-output", *runtime_args], cwd=directory, env=env, capture_output=True, text=True, timeout=90 if test in LIVE_TESTS else 30)
+    test_timeout = 90 if test in LIVE_TESTS else 30
+    try:
+        result = subprocess.run([str(executable), selected, "--exact", "--show-output", *runtime_args], cwd=directory, env=env, capture_output=True, text=True, timeout=test_timeout)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"phase=test timed out after {test_timeout}s for {marker}") from error
     if test == "@live":
         for line in result.stderr.splitlines():
             if line.startswith("shared-client: leg="):
