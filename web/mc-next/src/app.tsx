@@ -516,8 +516,6 @@ export class MessageList extends Component<ListProps, ReadingState> {
       this.saved = { ...place, draft: "" };
       place.anchor = place.selection = null;
       this.setState({ last: true });
-    } else if (!this.props.exchange) {
-      this.pinAnchor = false;
     }
     if (this.props.exchange) {
       const target = this.rowForKey(this.props.exchange);
@@ -596,7 +594,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
         this.props.items.some((item) => item.kind === "tx")) this.followKey = null;
       this.scrollToAnchor(null);
     }
-    if (anchor && !this.pinAnchor && !this.restoring) this.props.place.anchor = this.anchorNow();
+    if (anchor && (!this.pinAnchor || !this.props.place.anchor) && !this.restoring) this.props.place.anchor = this.anchorNow();
     if (arrival && anchor && arrival !== this.state.newEntry) this.setState({ newEntry: arrival, count: this.state.count + count, away: true });
     this.previousTop = this.box?.scrollTop ?? 0;
     this.observePending();
