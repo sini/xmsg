@@ -1603,6 +1603,7 @@ def exercise_return_exact_delayed(run, *, reflow=False):
         target = page.locator("[data-item='msg:m-1:']")
         target.evaluate("el => el.scrollIntoView({ block: 'start' })")
         expect(target.locator("[data-text]")).to_be_visible(timeout=8000)
+        target.evaluate("el => { el.scrollIntoView({ block: 'start' }); el.closest('[data-stream]').scrollTop += 12; }")
         wait_quiet(page, 600)
         probe = """el => { const top = el.getBoundingClientRect().top;
             const r = [...el.querySelectorAll('[data-item]')].find(x => x.getBoundingClientRect().bottom > top);
@@ -5990,6 +5991,7 @@ def cell_older_page_reconnect_reissue(run):
         expect(tx).to_have_count(42)
         anchor = region.locator('[data-harness-row="-20"]')
         anchor.evaluate("el => el.scrollIntoView({block:'start'})")
+        page.wait_for_function("() => Object.keys(localStorage).some(k => k.startsWith('mc.next.pos:') && JSON.parse(localStorage[k]).anchor)")
         measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
         before_pos = anchor.evaluate(measure)
 
