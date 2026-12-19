@@ -99,7 +99,7 @@ Mission Control opens on **Conversations**. The other views (**Fleet**, **Channe
 **Requests**) stay one click away, and IDs, nodes and transport detail live there.
 
 - **Rail.** Each session card shows three lines plus its activity badge:
-  1. **Title** (`customTitle` or user-set label → transcript-gated `summary` → folder/repo → short ID), plus its activity badge (`running`, `idle`, `needs you`, etc.). Auto-generated `summary` titles are shown only to viewers who hold the transcript grant for that session.
+  1. **Title** (`customTitle` or user-set label → transcript-gated `summary` → folder/repo → short ID), plus its activity badge (`running`, `awaiting background work`, `idle`, `needs permission` / `needs input`, `activity stale`, `unverified`, or `unknown`). Auto-generated `summary` titles are shown only to viewers who hold the transcript grant for that session. Claude sessions report activity from `UserPromptSubmit`, `PermissionRequest`, `PermissionDenied`, `Notification`, `PostToolUseFailure`, `Stop`, and `StopFailure` hooks; stale working reports are labelled `activity stale` rather than `unknown`.
   2. **Repo · branch** (plus a `PR #…` badge when set).
   3. **Harness · model · terminal · last-active age**.
   Below the agents, **Conversations** lists threads by their participants' names. The filter matches titles, harnesses, hosts, repos, branches, models, and terminals.

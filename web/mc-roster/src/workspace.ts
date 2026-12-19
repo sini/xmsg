@@ -4,7 +4,7 @@
  * Conversations, and reuses its timeline and composer; it adds no data, no verb and no permission.
  */
 import {
-  el, keepContainer, listAgents, showUnavailable, splitUnavailable, statusDot, unavailableToggle,
+  el, endpointHasFallbackShortId, keepContainer, listAgents, showUnavailable, splitUnavailable, statusDot, unavailableToggle,
   type Agent, type ConversationCallbacks, type ConversationsView,
 } from "./conversations.ts";
 import { formatAgeMs } from "./projection.ts";
@@ -569,7 +569,7 @@ export class WorkspaceView {
     const title = el("div", "mc-ws-title");
     title.dataset.keep = "ws-title";
     title.append(statusDot(agent.status), el("h2", undefined, agent.name),
-      el("span", "mc-muted", `${agent.harness} on ${agent.host}${agent.label ? "" : " · label unavailable from this node"}`));
+      el("span", "mc-muted", `${agent.harness} on ${agent.host}${endpointHasFallbackShortId(agent.entry.descriptor) ? " · label unavailable from this node" : ""}`));
     head.appendChild(title);
     const line = el("p", "mc-ws-state");
     line.dataset.keep = "ws-state";
