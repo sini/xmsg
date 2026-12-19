@@ -130,7 +130,7 @@ pub mod control_input {
     }
 }
 /// The destination signs the request signature as well as the response envelope.
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ControlOutput {
     #[prost(enumeration = "ControlPhase", tag = "1")]
     pub phase: i32,
