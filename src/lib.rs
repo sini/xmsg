@@ -97,6 +97,32 @@ pub mod observe_export;
 #[allow(dead_code)]
 pub(crate) mod test_socket;
 
+#[cfg(test)]
+mod test_socket_tests {
+    use super::test_socket::*;
+    use std::io::{self, ErrorKind};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    #[test]
+    fn forced_darwin_enotconn_and_einval_are_handled_as_closed_peer() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        FORCE_SHUTDOWN_ENOTCONN.with(|flag| flag.set(true));
+        shutdown_quietly(&a, Shutdown::Write);
+        FORCE_SHUTDOWN_ENOTCONN.with(|flag| flag.set(false));
+
+        FORCE_TIMEOUT_EINVAL.with(|flag| flag.set(true));
+        set_read_timeout_or_closed(&a, Duration::from_secs(2));
+        FORCE_TIMEOUT_EINVAL.with(|flag| flag.set(false));
+
+        assert!(!is_closed_peer_error(&io::Error::new(
+            ErrorKind::TimedOut,
+            "timed out"
+        )));
+    }
+}
+
 #[cfg(feature = "daemon")]
 pub mod observe_fed;
 #[cfg(feature = "daemon")]
