@@ -3,8 +3,8 @@ use super::*;
 use crate::auth::{self, CallBinding, TrustedPrincipal};
 use crate::control::WallClock;
 use crate::journal::session_controls::{
-    Approval, Command as ControlsCommand, CommandAction, CommandResult, Effect, ExecutionRef,
-    Failure,
+    Approval, ApprovalExt, Command as ControlsCommand, CommandAction, CommandResult, Effect,
+    ExecutionRef, Failure,
 };
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -476,4 +476,208 @@ fn typed_commit_rechecks_the_existing_grant_and_exact_turn() {
     assert_eq!(f.commit(stop), CommandResult::Failure(Failure::Denied));
     assert_eq!(f.count_admissions("stop-revoked-after-prepare"), 0);
     assert!(f.effects.is_empty());
+}
+
+#[test]
+fn session_control_socket_requires_protected_path_and_enforces_remote_stop_oracles() {
+    use xmsg::client::remote_caller::RemoteCaller;
+    use xmsg::client::session_controls::{
+        SessionControlFrame, SessionControlOp, SessionControlReply,
+    };
+
+    fn send_socket_frame(
+        service: &crate::control::ControlService,
+        frame: &SessionControlFrame,
+    ) -> SessionControlReply {
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut bytes = serde_json::to_vec(frame).unwrap();
+        bytes.push(b'\n');
+        client.write_all(&bytes).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        service.handle_lifecycle_connection(server).unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(client)
+            .read_line(&mut line)
+            .unwrap();
+        serde_json::from_str(line.trim_end()).unwrap()
+    }
+
+    let mut f = ControlsFixture::new();
+    let mut target = f.current();
+    target.turn_id = None;
+    let remote = RemoteCaller {
+        principal: "remote:source/https://issuer.test#owner-1".into(),
+        peer: "source".into(),
+        requested_at: f.h.service.clock.now_ms(),
+    };
+
+    // Guard 1 negative test: forged RemoteCaller on a service without owner_trust/bridge is refused.
+    let forged_frame = SessionControlFrame {
+        session_control: SessionControlOp::Prepare(ControlsCommand {
+            operation_id: "forged-no-owner-trust".into(),
+            action: CommandAction::Stop(target.clone()),
+        }),
+        caller_context: None,
+        remote: Some(remote.clone()),
+    };
+    let denied_reply = send_socket_frame(&f.h.service, &forged_frame);
+    assert_eq!(
+        denied_reply,
+        SessionControlReply::Error {
+            code: "attestation_unavailable".into()
+        }
+    );
+
+    // Enable daemon protected path (owner_trust + OwnerUid) and grant remote:source/https://issuer.test#owner-1 Stop.
+    f.h.service.attestor = Box::new(auth::OwnerUid);
+    f.h.service.owner_trust = true;
+    {
+        let mut configuration = f.h.configuration.control.clone();
+        let expected_revision = configuration.revision;
+        configuration.revision += 1;
+        for verb in [Verb::Stop, Verb::Status] {
+            configuration.grants.push(Grant {
+                principal: remote.principal.clone(),
+                verb,
+                target: GrantTarget::NodeSessions {},
+            });
+        }
+        let mut rt = f.h.configuration.clone();
+        rt.owner_trust = true;
+        rt.control = configuration.clone();
+        let policy = crate::runtime_policy::RuntimePolicy::reviewed(rt).unwrap();
+        let mut journal = f.h.service.journal.lock().unwrap();
+        journal.runtime_policy = Some(std::sync::Arc::new(policy));
+        journal
+            .admin(
+                crate::control::AdminCommand::ReplacePolicy {
+                    request_id: "grant-remote-stop".into(),
+                    expected_revision,
+                    configuration,
+                },
+                f.clock.now(),
+            )
+            .unwrap();
+    }
+
+    // Prepare + Commit Stop for exact generation reaches authorize_control with verified origin.
+    let stop_cmd = ControlsCommand {
+        operation_id: "remote-stop-1".into(),
+        action: CommandAction::Stop(target.clone()),
+    };
+    let prep = match send_socket_frame(
+        &f.h.service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Prepare(stop_cmd.clone()),
+            caller_context: None,
+            remote: Some(remote.clone()),
+        },
+    ) {
+        SessionControlReply::Ok {
+            result: CommandResult::Prepared(approval),
+        } => approval,
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+
+    let commit_res = send_socket_frame(
+        &f.h.service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Commit(prep.clone()),
+            caller_context: None,
+            remote: Some(remote.clone()),
+        },
+    );
+    let expected_receipt = CommandResult::Receipt {
+        command: stop_cmd.clone(),
+        effect: Effect::Admitted,
+    };
+    assert_eq!(
+        commit_res,
+        SessionControlReply::Ok {
+            result: expected_receipt.clone()
+        }
+    );
+    assert_eq!(f.count_admissions("remote-stop-1"), 1);
+
+    // Duplicate Commit with the same key returns the identical receipt with one effect.
+    let dup_res = send_socket_frame(
+        &f.h.service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Commit(prep),
+            caller_context: None,
+            remote: Some(remote.clone()),
+        },
+    );
+    assert_eq!(
+        dup_res,
+        SessionControlReply::Ok {
+            result: expected_receipt.clone()
+        }
+    );
+    assert_eq!(f.count_admissions("remote-stop-1"), 1);
+
+    // Lookup returns the same receipt.
+    let lookup_res = send_socket_frame(
+        &f.h.service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Lookup {
+                operation_id: "remote-stop-1".into(),
+            },
+            caller_context: None,
+            remote: Some(remote.clone()),
+        },
+    );
+    assert_eq!(
+        lookup_res,
+        SessionControlReply::Ok {
+            result: expected_receipt
+        }
+    );
+
+    // Missing origin grant is refused.
+    let ungranted = RemoteCaller {
+        principal: "remote:ungranted/https://issuer.test#owner-1".into(),
+        peer: "ungranted".into(),
+        requested_at: 1_000_000,
+    };
+    let ungranted_res = send_socket_frame(
+        &f.h.service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Prepare(ControlsCommand {
+                operation_id: "remote-stop-denied".into(),
+                action: CommandAction::Stop(target.clone()),
+            }),
+            caller_context: None,
+            remote: Some(ungranted),
+        },
+    );
+    assert_eq!(
+        ungranted_res,
+        SessionControlReply::Ok {
+            result: CommandResult::Failure(Failure::Denied)
+        }
+    );
+    assert_eq!(f.count_admissions("remote-stop-denied"), 0);
+
+    // Stale generation is refused and successor is untouched.
+    let mut stale_target = target.clone();
+    stale_target.generation = target.generation + 99;
+    let stale_res = send_socket_frame(
+        &f.h.service,
+        &SessionControlFrame {
+            session_control: SessionControlOp::Prepare(ControlsCommand {
+                operation_id: "remote-stop-stale".into(),
+                action: CommandAction::Stop(stale_target),
+            }),
+            caller_context: None,
+            remote: Some(remote),
+        },
+    );
+    assert_eq!(
+        stale_res,
+        SessionControlReply::Ok {
+            result: CommandResult::Failure(Failure::Stale)
+        }
+    );
+    assert_eq!(f.count_admissions("remote-stop-stale"), 0);
 }

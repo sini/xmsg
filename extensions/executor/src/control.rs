@@ -432,12 +432,12 @@ pub struct ControlService {
     pub(crate) uid: u32,
     pub(crate) pane_source: Option<crate::pane_view::Source>,
     credentials: ProvisionedCredentials,
-    attestor: Box<dyn HostAttestor>,
+    pub(crate) attestor: Box<dyn HostAttestor>,
     next_call: AtomicU64,
     bridge: Option<DaemonAttributionConfig>,
-    owner_trust: bool,
+    pub(crate) owner_trust: bool,
     runtime_epoch: String,
-    clock: Box<dyn WallClock>,
+    pub(crate) clock: Box<dyn WallClock>,
     #[cfg(test)]
     after_attestation: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -929,6 +929,70 @@ impl ControlService {
         match result {
             Ok(result) => result,
             Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+    pub(crate) fn session_control_from_frame(
+        &self,
+        stream: &std::os::unix::net::UnixStream,
+        frame: xmsg::client::session_controls::SessionControlFrame,
+    ) -> Result<xmsg::client::session_controls::CommandResult, ErrorCode> {
+        use xmsg::client::session_controls::SessionControlOp;
+
+        if let Some(remote) = &frame.remote {
+            if frame.caller_context.is_some() || !remote.valid() {
+                return Err(ErrorCode::MalformedFrame);
+            }
+            if !self.owner_trust {
+                return Err(ErrorCode::AttestationUnavailable);
+            }
+        }
+        let bridge = self.bridge.clone();
+        if bridge.is_none() && !self.owner_trust {
+            return Err(ErrorCode::AttestationUnavailable);
+        }
+        let peer = crate::unix::peer(stream)?;
+        let input = crate::journal::session_controls::frame_digest(&frame)?;
+        let binding = auth::CallBinding {
+            peer,
+            call_nonce: self.call_nonce()?,
+            input_digest: input,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let principal = match (bridge, !self.owner_trust) {
+            (Some(bridge), true) => {
+                let duplicate = xmsg::client::caller_attribution::with_fd_inheritance_gate(|| {
+                    stream.try_clone()
+                })
+                .map_err(|_| ErrorCode::Storage)?;
+                let attestor = auth::daemon::ScopedDaemonAttestor::new(
+                    bridge,
+                    duplicate.into(),
+                    self.runtime_epoch.clone(),
+                    frame.caller_context,
+                    deadline,
+                )?;
+                auth::principal(&attestor, &binding, self.uid)?
+            }
+            _ => auth::principal(self.attestor.as_ref(), &binding, self.uid)?,
+        };
+        let principal = match frame.remote {
+            Some(remote) => auth::TrustedPrincipal::remote(principal, remote)?,
+            None => principal,
+        };
+        let mut journal = self.lock_journal_with_backoff(deadline)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(ErrorCode::DeadlineExpired);
+        }
+        match frame.session_control {
+            SessionControlOp::Prepare(command) => {
+                journal.prepare_session_control(&principal, command, self.clock.as_ref())
+            }
+            SessionControlOp::Commit(approval) => {
+                journal.commit_session_control(&principal, approval, self.clock.as_ref())
+            }
+            SessionControlOp::Lookup { operation_id } => {
+                journal.lookup_session_control(&principal, &operation_id)
+            }
         }
     }
     fn attest_lifecycle_principal(

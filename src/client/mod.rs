@@ -5,6 +5,7 @@ pub mod exact_execution;
 mod health;
 mod origin;
 pub mod remote_caller;
+pub mod session_controls;
 pub(crate) mod wire;
 
 pub use origin::Origin;
