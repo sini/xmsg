@@ -490,6 +490,8 @@ impl ReadHub {
         let proj = Projection {
             reply_transport_ids: true,
             endpoint_pages: false,
+            endpoint_session_metadata: false,
+            transcript_grant: false,
             viewer: false,
             scope: if session.is_some() {
                 &Scope::Fleet
@@ -789,6 +791,8 @@ impl ReadHub {
         let proj = Projection {
             reply_transport_ids: false,
             endpoint_pages: false,
+            endpoint_session_metadata: false,
+            transcript_grant: false,
             viewer: false,
             scope: &scope,
             grants,
@@ -866,6 +870,12 @@ impl ReadHub {
                         state: RegistrationState::Registered,
                         source_at: Some(1),
                         label: Some("synthetic label ".repeat(5)),
+                        summary_title: None,
+                        model: None,
+                        effort: None,
+                        terminal: None,
+                        started_at: None,
+                        last_active_at: None,
                         context: None,
                         activity: None,
                     },
@@ -1361,6 +1371,8 @@ mod tests {
         let projection = Projection {
             reply_transport_ids: false,
             endpoint_pages: false,
+            endpoint_session_metadata: false,
+            transcript_grant: false,
             viewer: false,
             scope: &Scope::Fleet,
             grants: &[Scope::Fleet],
