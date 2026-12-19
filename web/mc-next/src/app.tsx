@@ -453,6 +453,8 @@ export class MessageList extends Component<ListProps, ReadingState> {
   private pinAnchor = true;
   private restoringAnchor: { row: string; offset: number } | null = null;
   private adjusting = false;
+  private adjustingTop: number | null = null;
+  private adjustingFrame = 0;
   private unmounted = false;
   private underfillFrame = 0;
   private underfillPages = 0;
@@ -481,8 +483,10 @@ export class MessageList extends Component<ListProps, ReadingState> {
           this.scrollToAnchor(null);
         } else {
           this.pendingSendPin = null;
-          if (!this.props.place.anchor && !this.state.away && !this.restoring) this.scrollToAnchor(null);
-          else this.repinAnchor(entries.some((entry) => entry.target === notices || entry.target === this.box));
+          if (!this.props.place.anchor && !this.state.away && !this.restoring) {
+            if (this.box && this.box.scrollTop < this.previousTop) this.recordAnchor();
+            else this.scrollToAnchor(null);
+          } else this.repinAnchor(entries.some((entry) => entry.target === notices || entry.target === this.box));
         }
       });
       this.resizeObserver.observe(items);
@@ -518,6 +522,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
 
   componentWillUnmount(): void {
     this.unmounted = true;
+    cancelAnimationFrame(this.adjustingFrame);
     cancelAnimationFrame(this.underfillFrame);
     this.observer?.disconnect();
     this.resizeObserver?.disconnect();
@@ -528,7 +533,9 @@ export class MessageList extends Component<ListProps, ReadingState> {
 
   getSnapshotBeforeUpdate(): { row: string; offset: number; fallbacks: string[] } | null {
     if (this.restoring) return this.props.place.anchor ? { ...this.props.place.anchor, fallbacks: [] } : null;
-    const anchor = this.anchorNow();
+    const anchor = this.box && this.box.scrollTop === this.previousTop && this.props.place.anchor
+      ? this.props.place.anchor
+      : this.anchorNow();
     if (!anchor || !this.box) return null;
     const all = [...this.box.querySelectorAll<HTMLElement>("[data-item]")].map((e) => e.dataset.item!).filter(Boolean);
     const idx = all.indexOf(anchor.row);
@@ -627,7 +634,13 @@ export class MessageList extends Component<ListProps, ReadingState> {
     const delta = el.getBoundingClientRect().top - box.getBoundingClientRect().top - anchor.offset;
     // Round the correction symmetrically so WebKit cannot lose a pixel to truncation on every reconnect.
     const pixels = Math.sign(delta) * Math.round(Math.abs(delta));
-    if (pixels) box.scrollTop += pixels;
+    if (pixels) {
+      this.adjusting = true;
+      cancelAnimationFrame(this.adjustingFrame);
+      box.scrollTop += pixels;
+      this.adjustingTop = box.scrollTop;
+      this.adjustingFrame = requestAnimationFrame(() => { this.adjusting = false; this.adjustingTop = null; });
+    }
     if (el.hasAttribute("data-pending")) return false;
     const view = box.getBoundingClientRect();
     return ![...box.querySelectorAll("[data-pending]")].some((p) => {
@@ -640,7 +653,9 @@ export class MessageList extends Component<ListProps, ReadingState> {
   private restore(): void {
     const place = this.props.place;
     this.adjusting = true;
+    cancelAnimationFrame(this.adjustingFrame);
     const placed = this.scrollToAnchor(place.anchor);
+    this.adjustingTop = this.box?.scrollTop ?? null;
     const sel = place.selection;
     let selected = sel === null;
     if (sel && this.box) {
@@ -654,7 +669,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
       }
     }
     if (placed && selected) this.restoring = false;
-    requestAnimationFrame(() => { this.adjusting = false; });
+    this.adjustingFrame = requestAnimationFrame(() => { this.adjusting = false; this.adjustingTop = null; });
   }
 
   private syncPinnedRows(): void {
@@ -679,8 +694,10 @@ export class MessageList extends Component<ListProps, ReadingState> {
   private repinAnchor(noticeResized = false): void {
     if ((!this.pinAnchor && !noticeResized) || !this.props.place.anchor) return;
     this.adjusting = true;
+    cancelAnimationFrame(this.adjustingFrame);
     this.scrollToAnchor(this.pinAnchor ? this.restoringAnchor ?? this.props.place.anchor : this.props.place.anchor);
-    requestAnimationFrame(() => { this.adjusting = false; });
+    this.adjustingTop = this.box?.scrollTop ?? null;
+    this.adjustingFrame = requestAnimationFrame(() => { this.adjusting = false; this.adjustingTop = null; });
   }
 
   private fillViewport(): void {
@@ -696,7 +713,7 @@ export class MessageList extends Component<ListProps, ReadingState> {
   }
 
   private recordAnchor(): void {
-    if (this.restoring || this.adjusting) return;
+    if (this.restoring || (this.adjusting && this.box?.scrollTop === this.adjustingTop)) return;
     const top = this.box?.scrollTop ?? 0;
     const up = top < this.previousTop;
     this.previousTop = top;

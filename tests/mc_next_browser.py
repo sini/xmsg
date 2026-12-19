@@ -1603,6 +1603,7 @@ def exercise_return_exact_delayed(run, *, reflow=False):
         target = page.locator("[data-item='msg:m-1:']")
         target.evaluate("el => el.scrollIntoView({ block: 'start' })")
         expect(target.locator("[data-text]")).to_be_visible(timeout=8000)
+        target.evaluate("el => { el.scrollIntoView({ block: 'start' }); el.closest('[data-stream]').scrollTop += 12; }")
         wait_quiet(page, 600)
         probe = """el => { const top = el.getBoundingClientRect().top;
             const r = [...el.querySelectorAll('[data-item]')].find(x => x.getBoundingClientRect().bottom > top);
@@ -1691,18 +1692,24 @@ def exercise_return_exact_delayed(run, *, reflow=False):
         wait_quiet(again, 300)
         moved = again.locator("[data-stream]").evaluate(probe)
         assert moved != place, f"scroll did not move anchor: {place}"
-        expect(again.locator("[data-item='msg:m-0:'] [data-text]")).to_have_text(send_text(0), timeout=6000)
-        held = again.locator("[data-stream]").evaluate(probe)
-        assert held[0] == moved[0] and abs(held[1] - moved[1]) <= 2, f"snapped back after drag: {moved} -> {held}"
-        # Once the items settle, a notice alone must preserve the reader's new position.
-        again.locator("[data-stream-notices]").evaluate("""el => {
-            const detail = document.createElement("div");
-            detail.style.height = "80px";
-            el.append(detail);
+        # Force a notice resize in the same turn that m-0's arrival triggers scrollToAnchor,
+        # so an unguarded async scroll event would overwrite the anchor with the shifted DOM.
+        again.evaluate("""() => {
+            const target = document.querySelector("[data-item='msg:m-0:']");
+            const notices = document.querySelector("[data-stream-notices]");
+            const mo = new MutationObserver(() => {
+                if (!target.querySelector("[data-text]")) return;
+                mo.disconnect();
+                const detail = document.createElement("div");
+                detail.style.height = "80px";
+                notices.append(detail);
+            });
+            mo.observe(target, { childList: true, subtree: true });
         }""")
+        expect(again.locator("[data-item='msg:m-0:'] [data-text]")).to_have_text(send_text(0), timeout=6000)
         again.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
         final = again.locator("[data-stream]").evaluate(probe)
-        assert final[0] == held[0] and abs(final[1] - held[1]) <= 2, f"notice moved reader: {held} -> {final}"
+        assert final[0] == moved[0] and abs(final[1] - moved[1]) <= 2, f"notice/late row moved reader: {moved} -> {final}"
     finally:
         context.close()
         for _, release in held_reads.values():
@@ -5990,6 +5997,7 @@ def cell_older_page_reconnect_reissue(run):
         expect(tx).to_have_count(42)
         anchor = region.locator('[data-harness-row="-20"]')
         anchor.evaluate("el => el.scrollIntoView({block:'start'})")
+        page.wait_for_function("() => Object.keys(localStorage).some(k => k.startsWith('mc.next.pos:') && JSON.parse(localStorage[k]).anchor)")
         measure = "el => el.getBoundingClientRect().top - el.closest('[data-stream]').getBoundingClientRect().top"
         before_pos = anchor.evaluate(measure)
 
@@ -7657,6 +7665,15 @@ MUTANTS = [
     ("snap-back-after-drag", "return-exact-delayed", "app.tsx",
      "  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pinAnchor = false; this.pendingSendPin = null; this.syncPinnedRows(); };",
      "  private onReaderInput = () => { this.adjusting = false; this.restoring = false; this.pendingSendPin = null; };"),
+    ("unguarded-scroll-to-anchor", "return-exact-delayed", "app.tsx",
+     "    if (pixels) {\n"
+     "      this.adjusting = true;\n"
+     "      cancelAnimationFrame(this.adjustingFrame);\n"
+     "      box.scrollTop += pixels;\n"
+     "      this.adjustingTop = box.scrollTop;\n"
+     "      this.adjustingFrame = requestAnimationFrame(() => { this.adjusting = false; this.adjustingTop = null; });\n"
+     "    }",
+     "    if (pixels) box.scrollTop += pixels;"),
     ("lost-contact-hidden", "lost-contact", "app.tsx",
  "  const stale = nodeIsStale(store, nv);", "  const stale = false;"),
     ("stale-running-stays-green", "stuck-running-decays", "../../mc-roster/src/status.ts",
