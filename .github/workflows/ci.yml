@@ -359,26 +359,13 @@ jobs:
         run: python3 scripts/client-compat-completion-tests.py
       - name: Assert CI check coverage
         run: |
-          expected=$(nix eval ./ci#checks.x86_64-linux --apply builtins.attrNames --json | jq -S .)
-          read -r -a fast <<< "$FAST_CHECKS"
-          read -r -a pkg <<< "$PACKAGE_CHECKS"
-          read -r -a compat <<< "$COMPAT_CHECKS"
-          read -r -a test_checks <<< "$TEST_CHECKS"
-          read -r -a shared_client <<< "$SHARED_CLIENT_CHECKS"
-          covered=$(printf '%s\n' "${fast[@]}" "${pkg[@]}" "${compat[@]}" "${test_checks[@]}" "${shared_client[@]}" | jq -R . | jq -s 'sort')
-          if [ "$expected" != "$covered" ]; then
-            echo "CI check coverage mismatch!" >&2
-            echo "Flake checks: $expected" >&2
-            echo "Workflow checks: $covered" >&2
-            diff -u <(echo "$expected") <(echo "$covered") >&2 || true
-            exit 1
-          fi
-          echo "All $(echo "$expected" | jq length) checks covered."
+          python3 ci/checks/check-coverage-tests.py
+          python3 ci/checks/check-coverage.py --workflow .github/workflows/ci.yml
       - name: ci devShell
         run: nix eval --raw "./ci#devShells.x86_64-linux.default.drvPath"
       - name: Fast checks
         run: |
-          read -r -a fast <<< "$FAST_CHECKS"
+          mapfile -t fast < <(python3 ci/checks/check-coverage.py --workflow .github/workflows/ci.yml --print-group FAST_CHECKS)
           refs=()
           for c in "${fast[@]}"; do
             refs+=("./ci#checks.x86_64-linux.$c")
@@ -441,7 +428,7 @@ jobs:
       - name: Package and harness checks
         run: |
           nix build -L --no-link --print-out-paths .#packages.x86_64-linux.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
-          read -r -a pkg <<< "$PACKAGE_CHECKS"
+          mapfile -t pkg < <(python3 ci/checks/check-coverage.py --workflow .github/workflows/ci.yml --print-group PACKAGE_CHECKS)
           refs=()
           for c in "${pkg[@]}"; do
             refs+=("./ci#checks.x86_64-linux.$c")
@@ -495,7 +482,7 @@ jobs:
         run: nix build -L --no-link --print-out-paths ./ci#checks.x86_64-linux.shared-client.cargoArtifacts | tee -a "$RUNNER_TEMP/xmsg-attic-paths"
       - name: Shared-client baseline and mutants
         run: |
-          read -r -a shared_client <<< "$SHARED_CLIENT_CHECKS"
+          mapfile -t shared_client < <(python3 ci/checks/check-coverage.py --workflow .github/workflows/ci.yml --print-group SHARED_CLIENT_CHECKS)
           refs=()
           for c in "${shared_client[@]}"; do
             refs+=("./ci#checks.x86_64-linux.$c")
