@@ -38,6 +38,9 @@ pub mod runtime_config;
 mod runtime_policy;
 #[allow(dead_code)]
 mod runtime_process;
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_socket;
 
 pub mod auth;
 #[allow(dead_code)]

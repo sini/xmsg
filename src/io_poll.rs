@@ -95,11 +95,7 @@ mod tests {
             }
         });
         // Darwin returns EINVAL from setsockopt once the peer has closed; the buffered read below still succeeds.
-        match stream.set_read_timeout(Some(Duration::from_secs(2))) {
-            Ok(()) => {}
-            Err(err) if err.kind() == io::ErrorKind::InvalidInput => {}
-            Err(err) => panic!("set_read_timeout failed: {err}"),
-        }
+        crate::test_socket::set_read_timeout_or_closed(&stream, Duration::from_secs(2));
         let mut line = String::new();
         BufReader::new(stream).read_line(&mut line).unwrap();
         assert_eq!(line, "hello\n");

@@ -4919,7 +4919,7 @@ pub(super) mod tests {
                 let mut stream = reader.into_inner();
                 stream.write_all(reply.as_bytes()).await.unwrap();
                 stream.write_all(b"\n").await.unwrap();
-                stream.shutdown().await.unwrap();
+                crate::test_socket::shutdown_async_quietly(&mut stream).await;
             }
         });
         let approved = prepare(
@@ -5005,7 +5005,7 @@ pub(super) mod tests {
                 .await
                 .unwrap();
             stream.write_all(b"\n").await.unwrap();
-            stream.shutdown().await.unwrap();
+            crate::test_socket::shutdown_async_quietly(&mut stream).await;
         }
         drop(listener);
         std::fs::remove_file(&socket).unwrap();
@@ -5030,7 +5030,7 @@ pub(super) mod tests {
             .await
             .unwrap();
         stream.write_all(b"\n").await.unwrap();
-        stream.shutdown().await.unwrap();
+        crate::test_socket::shutdown_async_quietly(&mut stream).await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
             let settled = lookup(&issuer, &native.record, "http", &req_id).unwrap();
@@ -5091,7 +5091,7 @@ pub(super) mod tests {
                 .await
                 .unwrap();
             stream.write_all(b"\n").await.unwrap();
-            stream.shutdown().await.unwrap();
+            crate::test_socket::shutdown_async_quietly(&mut stream).await;
         }
         // Wait for deadline expiry -> "unknown", then simulate restart by resetting to not_attempted
         // and calling recover_commands(), and verify re-arming + eventual explicit Lookup settlement.
@@ -5144,7 +5144,7 @@ pub(super) mod tests {
                 .await
                 .unwrap();
             stream.write_all(b"\n").await.unwrap();
-            stream.shutdown().await.unwrap();
+            crate::test_socket::shutdown_async_quietly(&mut stream).await;
         });
         issuer.recover_commands().unwrap();
         issuer.resume_admitted_refreshes();

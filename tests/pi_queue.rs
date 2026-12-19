@@ -1,3 +1,6 @@
+#[path = "support/socket_teardown.rs"]
+#[allow(dead_code)]
+mod socket_teardown;
 use rusqlite::Connection;
 use xmsg::storage::{
     self, ack_pi_message, get_next_pending_pi_message, insert_pi_message, now_epoch_secs,
@@ -61,7 +64,7 @@ async fn context_is_bound_to_the_pi_registration() {
         )
     };
     assert_eq!(project().unwrap().fields.task.as_deref(), Some("report"));
-    client_writer.shutdown().await.unwrap();
+    socket_teardown::shutdown_async_quietly(&mut client_writer).await;
     server.await.unwrap().unwrap();
     assert!(project().is_none());
 }

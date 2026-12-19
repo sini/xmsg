@@ -2427,11 +2427,13 @@ mod tests {
                 let fixture = scope.spawn(|| {
                     let (mut stream, _) = listener.accept().unwrap();
                     // Darwin returns EINVAL from setsockopt once the refused peer has closed.
-                    match stream.set_read_timeout(Some(Duration::from_secs(2))) {
-                        Ok(()) => {}
-                        Err(error)
-                            if !allow_write && error.kind() == io::ErrorKind::InvalidInput => {}
-                        Err(error) => panic!("set_read_timeout failed: {error}"),
+                    if allow_write {
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    } else {
+                        crate::test_socket::set_read_timeout_or_closed(
+                            &stream,
+                            Duration::from_secs(2),
+                        );
                     }
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut proof = String::new();

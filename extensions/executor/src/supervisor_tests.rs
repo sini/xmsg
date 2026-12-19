@@ -5322,11 +5322,10 @@ fn broker_death_during_initialize_cannot_bypass_supervisor_wall_budget() {
     );
 
     let deadline = observed_start + wall_budget + slack;
-    stream
-        .set_read_timeout(Some(
-            deadline.saturating_duration_since(std::time::Instant::now()),
-        ))
-        .unwrap();
+    crate::test_socket::set_read_timeout_or_closed(
+        &stream,
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    );
     let ended = stream.read(&mut byte);
     assert!(
         matches!(ended, Ok(0)),
@@ -5422,7 +5421,7 @@ fn stalled_accepted_client_cannot_postpone_execution_wall_budget() {
             !remaining.is_zero(),
             "no wall budget remained after accepting the stalled client"
         );
-        backend.set_read_timeout(Some(remaining)).unwrap();
+        crate::test_socket::set_read_timeout_or_closed(&backend, remaining);
         let ended = backend.read(&mut byte);
         let eof = Instant::now();
         assert!(

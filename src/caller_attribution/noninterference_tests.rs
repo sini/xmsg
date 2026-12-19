@@ -21,7 +21,7 @@ fn strict_original_metadata_retains_nondefault_timeouts_flags_and_bytes() {
     let write = original.write_timeout().unwrap();
     let flags = unsafe { libc::fcntl(original.as_raw_fd(), libc::F_GETFL) };
     peer.write_all(b"private-original-canary").unwrap();
-    peer.shutdown(std::net::Shutdown::Write).unwrap();
+    crate::test_socket::shutdown_quietly(&peer, std::net::Shutdown::Write);
     let witness = crate::process::strict_peer_cred_from_fd(
         original.as_fd(),
         Path::new(crate::process::LIVE_PROC_ROOT),

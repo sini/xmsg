@@ -92,6 +92,11 @@ pub mod observe_effects;
 mod observe_event_stream;
 #[cfg(feature = "daemon")]
 pub mod observe_export;
+#[cfg(test)]
+#[path = "../tests/support/socket_teardown.rs"]
+#[allow(dead_code)]
+pub(crate) mod test_socket;
+
 #[cfg(feature = "daemon")]
 pub mod observe_fed;
 #[cfg(feature = "daemon")]

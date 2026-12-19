@@ -1,3 +1,6 @@
+#[path = "support/socket_teardown.rs"]
+#[allow(dead_code)]
+mod socket_teardown;
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
@@ -69,7 +72,7 @@ async fn registration_health_preserves_pending_frames_and_detects_shutdown() {
                     .await
                     .unwrap();
                 if close {
-                    stream.get_mut().shutdown().await.unwrap();
+                    socket_teardown::shutdown_async_quietly(stream.get_mut()).await;
                 }
                 ready_tx.send(()).unwrap();
                 release_rx.await.unwrap();
@@ -150,7 +153,7 @@ async fn registration_health_detects_idle_eof_and_half_close() {
             request(&mut stream, registration()).await;
             close_rx.await.unwrap();
             if half_close {
-                stream.get_mut().shutdown().await.unwrap();
+                socket_teardown::shutdown_async_quietly(stream.get_mut()).await;
                 closed_tx.send(Some(stream)).unwrap();
             } else {
                 drop(stream);
@@ -193,7 +196,7 @@ async fn registration_health_distinguishes_refusal_from_disconnect_after_request
                     "send"
                 );
                 if close {
-                    registration.get_mut().shutdown().await.unwrap();
+                    socket_teardown::shutdown_async_quietly(registration.get_mut()).await;
                 }
                 let response = if accepted {
                     json!({"status":"ok","message_id":"accepted","address":"target@fixture","outcome":"pending"})
@@ -384,7 +387,7 @@ async fn registration_health_rechecks_after_an_agent_timeout() {
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();
             if close {
-                registration.get_mut().shutdown().await.unwrap();
+                socket_teardown::shutdown_async_quietly(registration.get_mut()).await;
             }
             release_rx.await.unwrap();
             (registration, stream)
