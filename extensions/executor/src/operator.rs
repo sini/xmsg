@@ -266,12 +266,6 @@ pub(crate) fn open_service(configuration: &RuntimeConfig) -> Result<ControlServi
 
 /// Claims the sockets before opening the journal, so a refused second serve cannot migrate,
 /// reconcile or adopt control in the running serve's journal.
-pub(crate) fn start(
-    configuration: &RuntimeConfig,
-) -> Result<([Listener; 3], ControlService), ErrorCode> {
-    start_with_stop(configuration, &AtomicBool::new(false), Duration::ZERO)
-}
-
 fn open_service_with_retry<T, F>(
     stop: &AtomicBool,
     budget: Duration,
