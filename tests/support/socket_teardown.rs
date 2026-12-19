@@ -5,8 +5,8 @@ use std::time::Duration;
 
 #[cfg(test)]
 std::thread_local! {
-    static FORCE_SHUTDOWN_ENOTCONN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static FORCE_TIMEOUT_EINVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static FORCE_SHUTDOWN_ENOTCONN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub static FORCE_TIMEOUT_EINVAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub fn is_closed_peer_error(err: &io::Error) -> bool {
@@ -74,26 +74,4 @@ pub async fn shutdown_async_quietly<S: tokio::io::AsyncWrite + Unpin>(stream: &m
         return;
     }
     check_shutdown_result(stream.shutdown().await);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn forced_darwin_enotconn_and_einval_are_handled_as_closed_peer() {
-        let (a, _b) = UnixStream::pair().unwrap();
-        FORCE_SHUTDOWN_ENOTCONN.with(|flag| flag.set(true));
-        shutdown_quietly(&a, Shutdown::Write);
-        FORCE_SHUTDOWN_ENOTCONN.with(|flag| flag.set(false));
-
-        FORCE_TIMEOUT_EINVAL.with(|flag| flag.set(true));
-        set_read_timeout_or_closed(&a, Duration::from_secs(2));
-        FORCE_TIMEOUT_EINVAL.with(|flag| flag.set(false));
-
-        assert!(!is_closed_peer_error(&io::Error::new(
-            ErrorKind::TimedOut,
-            "timed out"
-        )));
-    }
 }
