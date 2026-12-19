@@ -10,7 +10,9 @@ On Linux and macOS, `xmsg` connects to the OpenAI Codex CLI (`codex`) with four 
 - writer-lock lease attestation, which proves which session is calling;
 - runtime JSON-RPC `_meta` caller attribution;
 - a restricted live push relay, for sessions that run on the Codex app-server daemon;
-- hook-driven handoff, for embedded (`--no-daemon`) sessions.
+- hook-driven handoff, for embedded (`--no-daemon`) sessions, plus automatic `repo` / `branch` /
+  `worktree` context, model, effort, and launching terminal (`herdr`, `tmux`, `zellij`, `kitty`)
+  metadata on `SessionStart`, `UserPromptSubmit`, and `Stop` (preserving manual `task` or `pr`).
 
 ## Attestation and admission (`--codex-exe`, `--codex-exe-strict`, `--codex-home`)
 
