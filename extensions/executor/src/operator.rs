@@ -269,12 +269,49 @@ pub(crate) fn open_service(configuration: &RuntimeConfig) -> Result<ControlServi
 pub(crate) fn start(
     configuration: &RuntimeConfig,
 ) -> Result<([Listener; 3], ControlService), ErrorCode> {
+    start_with_stop(configuration, &AtomicBool::new(false), Duration::ZERO)
+}
+
+fn open_service_with_retry<T, F>(
+    stop: &AtomicBool,
+    budget: Duration,
+    mut open: F,
+) -> Result<T, ErrorCode>
+where
+    F: FnMut() -> Result<T, ErrorCode>,
+{
+    let deadline = std::time::Instant::now() + budget;
+    let mut backoff = Duration::from_millis(10);
+    loop {
+        match open() {
+            Ok(service) => return Ok(service),
+            Err(ErrorCode::JournalBusy)
+                if !stop.load(Ordering::Acquire) && std::time::Instant::now() < deadline =>
+            {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let sleep = backoff.min(remaining);
+                if !sleep.is_zero() {
+                    std::thread::sleep(sleep);
+                }
+                backoff = (backoff * 2).min(Duration::from_millis(100));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn start_with_stop(
+    configuration: &RuntimeConfig,
+    stop: &AtomicBool,
+    journal_busy_budget: Duration,
+) -> Result<([Listener; 3], ControlService), ErrorCode> {
     let listeners = [
         Listener::bind(&configuration.paths.lifecycle_socket)?,
         Listener::bind(&configuration.paths.owner_socket)?,
         Listener::bind(&configuration.paths.approval_socket)?,
     ];
-    let service = open_service(configuration)?;
+    let service =
+        open_service_with_retry(stop, journal_busy_budget, || open_service(configuration))?;
     Ok((listeners, service))
 }
 
@@ -298,7 +335,7 @@ pub(crate) fn serve_until(
     configuration: RuntimeConfig,
     stop: &'static AtomicBool,
 ) -> Result<(), ErrorCode> {
-    let (listeners, service) = start(&configuration)?;
+    let (listeners, service) = start_with_stop(&configuration, stop, Duration::from_secs(15))?;
     // Settle launches a previous serve left in flight before any new one starts.
     crate::supervisor::reconcile_on_start_with_bus(
         &configuration.paths.runtime_root,
@@ -1357,6 +1394,29 @@ mod tests {
                 refused
             )));
         }
+    }
+    #[test]
+    fn serve_retries_transient_journal_busy_before_exiting() {
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0usize;
+        let refused = open_service_with_retry(&stop, Duration::ZERO, || {
+            attempts += 1;
+            Err::<(), ErrorCode>(ErrorCode::JournalBusy)
+        });
+        assert_eq!(refused, Err(ErrorCode::JournalBusy));
+        assert_eq!(attempts, 1);
+
+        let mut attempts = 0usize;
+        let recovered = open_service_with_retry(&stop, Duration::from_secs(2), || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(ErrorCode::JournalBusy)
+            } else {
+                Ok("opened")
+            }
+        });
+        assert_eq!(recovered, Ok("opened"));
+        assert_eq!(attempts, 3);
     }
     #[test]
     fn prelaunch_failure_is_diagnostic_and_cannot_claim_submission() {

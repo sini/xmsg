@@ -3780,6 +3780,7 @@ fn teams_mcp_drives_the_owner_lifecycle_socket() {
             .unwrap(),
         0
     );
+    drop(journal);
     f.configuration.bus = Some(teams_fixture_bus(&root, "team-reg.sock", "team-agent.sock"));
     f.config = write_config(&root, &f.configuration);
     f.restart_serve();
