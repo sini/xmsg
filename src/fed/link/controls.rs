@@ -7,8 +7,12 @@ use super::{
     canonical, check_peer_source, denied, now_ms, open, seal, unavailable, Active,
     AuthenticatedPeer, EnvelopeKind, FedState, Keys, Protected,
 };
+use crate::client::remote_caller::{RemoteCaller, REMOTE_PRINCIPAL_PREFIX};
+use crate::client::session_controls as sc;
 use crate::session_reads::wire::{
-    command_result::Result as Outcome, Command, CommandFailure, CommandResult, Effect, OperationKey,
+    command, command_result::Result as Outcome, Approval as WireApproval, Command, CommandFailure,
+    CommandReceipt, CommandResult, Effect as WireEffect, ExecutionRef as WireExecutionRef,
+    OperationKey, SessionRef as WireSessionRef,
 };
 use prost::Message;
 use tonic::Status;
@@ -179,7 +183,7 @@ fn match_result(input: &ControlInput, result: &CommandResult) -> Result<(), Stat
         {
             &a.command
         }
-        Outcome::Receipt(r) if r.effect() != Effect::Unspecified => &r.command,
+        Outcome::Receipt(r) if r.effect() != WireEffect::Unspecified => &r.command,
         _ => return Err(denied()),
     };
     let actual = returned.as_ref().ok_or_else(denied)?;
@@ -333,11 +337,85 @@ impl<'a> Opened<'a> {
         })
     }
 
+    pub fn route(&self) -> &ControlRoute {
+        self.route
+    }
     pub fn origin(&self) -> &str {
         &self.route.origin
     }
     pub fn input(&self) -> &ControlInput {
         &self.input
+    }
+
+    pub fn remote_caller(&self) -> Result<RemoteCaller, Status> {
+        let actor = self.input.actor.as_ref().ok_or_else(denied)?;
+        if actor.deadline_unix_ms <= now_ms() {
+            return Err(denied());
+        }
+        let origin = self.route.origin.clone();
+        let remote = RemoteCaller {
+            principal: format!(
+                "{REMOTE_PRINCIPAL_PREFIX}{origin}/{}#{}",
+                actor.issuer, actor.subject
+            ),
+            peer: origin,
+            requested_at: actor.requested_at_unix_ms,
+        };
+        if !remote.valid() {
+            return Err(denied());
+        }
+        Ok(remote)
+    }
+
+    pub fn target_session(&self) -> Option<&str> {
+        let cmd = match self.input.operation.as_ref()? {
+            Operation::Prepare(cmd) => cmd,
+            Operation::Commit(approval) => approval.command.as_ref()?,
+            Operation::Lookup(_) | Operation::Probe(_) => return None,
+        };
+        match cmd.action.as_ref()? {
+            command::Action::Stop(r) | command::Action::Interrupt(r) => {
+                r.session.as_ref().map(|s| s.session_id.as_str())
+            }
+            command::Action::DecidePermission(d) => d
+                .execution
+                .as_ref()
+                .and_then(|r| r.session.as_ref())
+                .map(|s| s.session_id.as_str()),
+            command::Action::DecideRequest(_) | command::Action::DeclineHeldIntent(_) => None,
+        }
+    }
+
+    pub fn session_control_op(
+        &self,
+    ) -> Result<Result<sc::SessionControlOp, CommandResult>, Status> {
+        let op = match self.input.operation.as_ref().ok_or_else(denied)? {
+            Operation::Prepare(cmd) => match wire_command_to_sc(cmd)? {
+                Ok(cmd) => sc::SessionControlOp::Prepare(cmd),
+                Err(failure) => return Ok(Err(failure)),
+            },
+            Operation::Commit(approval) => {
+                let cmd = approval.command.as_ref().ok_or_else(denied)?;
+                match wire_command_to_sc(cmd)? {
+                    Ok(cmd) => sc::SessionControlOp::Commit(sc::Approval {
+                        command: cmd,
+                        intent: approval.intent.clone(),
+                        expires_unix_ms: approval.expires_unix_ms,
+                    }),
+                    Err(failure) => return Ok(Err(failure)),
+                }
+            }
+            Operation::Lookup(key) => {
+                if key.operation_id.is_empty() {
+                    return Err(denied());
+                }
+                sc::SessionControlOp::Lookup {
+                    operation_id: key.operation_id.clone(),
+                }
+            }
+            Operation::Probe(_) => return Err(denied()),
+        };
+        Ok(Ok(op))
     }
 
     pub fn respond(
@@ -384,7 +462,7 @@ impl<'a> Opened<'a> {
             capabilities: Some(ControlCapabilities {
                 challenge: probe.challenge.clone(),
                 version: 1,
-                supported_actions: Vec::new(),
+                supported_actions: vec!["stop".to_owned()],
                 expires_unix_ms: probe.expires_unix_ms,
             }),
         };
@@ -568,4 +646,111 @@ pub async fn probe(
     keys: &Keys,
 ) -> Result<ControlCapabilities, Status> {
     probe_with_ops(state, hub, keys).await.map(|(caps, _)| caps)
+}
+
+fn wire_command_to_sc(cmd: &Command) -> Result<Result<sc::Command, CommandResult>, Status> {
+    let key = cmd
+        .key
+        .as_ref()
+        .filter(|k| !k.operation_id.is_empty())
+        .ok_or_else(denied)?;
+    let action = match cmd.action.as_ref().ok_or_else(denied)? {
+        command::Action::Stop(exec_ref) => {
+            if exec_ref.generation == 0 || exec_ref.turn_id.is_some() {
+                return Ok(Err(CommandResult {
+                    review_detail: None,
+                    result: Some(Outcome::Failure(CommandFailure::Invalid.into())),
+                }));
+            }
+            let session = exec_ref.session.as_ref().ok_or_else(denied)?;
+            if session.node.is_empty() || session.session_id.is_empty() {
+                return Ok(Err(CommandResult {
+                    review_detail: None,
+                    result: Some(Outcome::Failure(CommandFailure::Invalid.into())),
+                }));
+            }
+            sc::CommandAction::Stop(sc::ExecutionRef {
+                node: session.node.clone(),
+                session_id: session.session_id.clone(),
+                generation: exec_ref.generation,
+                turn_id: None,
+            })
+        }
+        command::Action::Interrupt(_)
+        | command::Action::DecidePermission(_)
+        | command::Action::DeclineHeldIntent(_)
+        | command::Action::DecideRequest(_) => {
+            return Ok(Err(CommandResult {
+                review_detail: None,
+                result: Some(Outcome::Failure(CommandFailure::Unsupported.into())),
+            }));
+        }
+    };
+    Ok(Ok(sc::Command {
+        operation_id: key.operation_id.clone(),
+        action,
+    }))
+}
+
+fn sc_command_to_wire(cmd: sc::Command) -> Command {
+    let action = match cmd.action {
+        sc::CommandAction::Stop(r) => command::Action::Stop(WireExecutionRef {
+            session: Some(WireSessionRef {
+                node: r.node,
+                session_id: r.session_id,
+            }),
+            generation: r.generation,
+            turn_id: r.turn_id,
+        }),
+        sc::CommandAction::Interrupt(r) => command::Action::Interrupt(WireExecutionRef {
+            session: Some(WireSessionRef {
+                node: r.node,
+                session_id: r.session_id,
+            }),
+            generation: r.generation,
+            turn_id: r.turn_id,
+        }),
+    };
+    Command {
+        key: Some(OperationKey {
+            operation_id: cmd.operation_id,
+        }),
+        action: Some(action),
+    }
+}
+
+pub(crate) fn command_result_from_client(res: sc::CommandResult) -> CommandResult {
+    let outcome = match res {
+        sc::CommandResult::Prepared(approval) => Outcome::Prepared(WireApproval {
+            command: Some(sc_command_to_wire(approval.command)),
+            intent: approval.intent,
+            expires_unix_ms: approval.expires_unix_ms,
+        }),
+        sc::CommandResult::Receipt { command, effect } => Outcome::Receipt(CommandReceipt {
+            command: Some(sc_command_to_wire(command)),
+            effect: match effect {
+                sc::Effect::Unknown => WireEffect::Unknown,
+                sc::Effect::Admitted => WireEffect::Admitted,
+                sc::Effect::Confirmed => WireEffect::Confirmed,
+                sc::Effect::Refused => WireEffect::Refused,
+            }
+            .into(),
+        }),
+        sc::CommandResult::Failure(failure) => Outcome::Failure(
+            match failure {
+                sc::Failure::NotFound => CommandFailure::NotFound,
+                sc::Failure::Conflict => CommandFailure::Conflict,
+                sc::Failure::Stale => CommandFailure::Stale,
+                sc::Failure::Expired => CommandFailure::Expired,
+                sc::Failure::Denied => CommandFailure::Denied,
+                sc::Failure::Unsupported => CommandFailure::Unsupported,
+                sc::Failure::Invalid => CommandFailure::Invalid,
+            }
+            .into(),
+        ),
+    };
+    CommandResult {
+        review_detail: None,
+        result: Some(outcome),
+    }
 }

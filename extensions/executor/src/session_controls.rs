@@ -3,7 +3,6 @@ use super::*;
 use crate::auth::TrustedPrincipal;
 use crate::control::WallClock;
 use crate::protocol::{EmptyArgs, CONTROL_VERSION};
-use serde::{Deserialize, Serialize};
 
 pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS session_control_approvals(
     principal TEXT NOT NULL,
@@ -15,67 +14,17 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS session_control_appr
 
 const APPROVAL_SECONDS: i64 = 30;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ExecutionRef {
-    pub node: String,
-    pub session_id: String,
-    pub generation: u64,
-    pub turn_id: Option<String>,
+#[allow(unused_imports)]
+pub(crate) use xmsg::client::session_controls::{
+    Approval, Command, CommandAction, CommandResult, Effect, ExecutionRef, Failure,
+    SessionControlFrame, SessionControlOp,
+};
+
+pub(crate) trait CommandExt {
+    fn request(&self, node: &str, deadline: Option<i64>) -> Result<ControlRequest, ErrorCode>;
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CommandAction {
-    Stop(ExecutionRef),
-    Interrupt(ExecutionRef),
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Command {
-    pub operation_id: String,
-    pub action: CommandAction,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Approval {
-    pub command: Command,
-    pub intent: Vec<u8>,
-    pub expires_unix_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Failure {
-    NotFound,
-    Conflict,
-    Stale,
-    Expired,
-    Denied,
-    Unsupported,
-    Invalid,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Effect {
-    Unknown,
-    Admitted,
-    Confirmed,
-    Refused,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum CommandResult {
-    Prepared(Approval),
-    Receipt { command: Command, effect: Effect },
-    Failure(Failure),
-}
-
-impl Command {
+impl CommandExt for Command {
     fn request(&self, node: &str, deadline: Option<i64>) -> Result<ControlRequest, ErrorCode> {
         let (reference, action, target) = match &self.action {
             CommandAction::Stop(reference) => {
@@ -293,8 +242,16 @@ fn control_digest(
     }
 }
 
-impl Approval {
-    pub(crate) fn admission_digest(
+pub(crate) trait ApprovalExt {
+    fn admission_digest(
+        &self,
+        node: &str,
+        remote: Option<&crate::control::RemoteCaller>,
+    ) -> Result<String, ErrorCode>;
+}
+
+impl ApprovalExt for Approval {
+    fn admission_digest(
         &self,
         node: &str,
         remote: Option<&crate::control::RemoteCaller>,
@@ -305,6 +262,28 @@ impl Approval {
                 .request(node, Some((self.expires_unix_ms / 1000) as i64))?,
             remote,
         )
+    }
+}
+
+pub(crate) fn frame_digest(frame: &SessionControlFrame) -> Result<String, ErrorCode> {
+    match &frame.session_control {
+        SessionControlOp::Commit(approval) => {
+            let node = match &approval.command.action {
+                CommandAction::Stop(reference) | CommandAction::Interrupt(reference) => {
+                    &reference.node
+                }
+            };
+            approval.admission_digest(node, frame.remote.as_ref())
+        }
+        SessionControlOp::Prepare(_) | SessionControlOp::Lookup { .. } => {
+            let bytes = serde_json::to_vec(&(
+                "executor-session-control-v1",
+                &frame.session_control,
+                &frame.remote,
+            ))
+            .map_err(storage)?;
+            Ok(hex::encode(Sha256::digest(bytes)))
+        }
     }
 }
 

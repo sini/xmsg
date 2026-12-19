@@ -32,6 +32,14 @@ pub(super) async fn fleet() -> Fleet {
 }
 
 pub(super) async fn fleet_with_controls(hub_controls: bool, dest_controls: bool) -> Fleet {
+    fleet_with_controls_executor(hub_controls, dest_controls, None).await
+}
+
+pub(super) async fn fleet_with_controls_executor(
+    hub_controls: bool,
+    dest_controls: bool,
+    control_socket: Option<std::path::PathBuf>,
+) -> Fleet {
     let leaf_id = generate_self_signed_ed25519("source").unwrap();
     let hub_id = generate_self_signed_ed25519("hub").unwrap();
     let dest_id = generate_self_signed_ed25519("dest").unwrap();
@@ -87,7 +95,7 @@ pub(super) async fn fleet_with_controls(hub_controls: bool, dest_controls: bool)
     src.fixture_replace_initial_peers(Arc::new(policy));
     keys.rotate(src, expiry).unwrap();
     receiver.rotate(dst, expiry).unwrap();
-    tokio::spawn(link::serve_with_controls(
+    tokio::spawn(link::serve_with_controls_executor(
         dest_listener,
         dest.state.fed_state.clone().unwrap(),
         Role::Destination {
@@ -95,6 +103,7 @@ pub(super) async fn fleet_with_controls(hub_controls: bool, dest_controls: bool)
             keys: receiver.clone(),
         },
         dest_controls,
+        control_socket,
     ));
     tokio::spawn(link::serve_with_controls(
         hub_listener,
@@ -607,9 +616,10 @@ async fn capable_peer_negotiates_without_effect_and_bounded_ops() {
         .await
         .unwrap();
     assert_eq!(caps.version, 1);
-    assert!(
-        caps.supported_actions.is_empty(),
-        "PR2 must advertise only implemented actions"
+    assert_eq!(
+        caps.supported_actions,
+        vec!["stop".to_owned()],
+        "PR3 must advertise only implemented actions"
     );
     assert_eq!(
         ops,
@@ -772,4 +782,255 @@ async fn expired_probe_challenge_or_route_is_refused_without_effect() {
 
     assert_eq!(counts(&f.dest), (0, 0));
     assert_eq!(counts(&f.hub), (0, 0));
+}
+
+#[tokio::test]
+async fn routed_stop_over_protected_link_forwards_verified_origin_and_refuses_unqualified_route() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use xmsg::client::session_controls::{
+        Approval as ScApproval, CommandAction as ScCommandAction, CommandResult as ScCommandResult,
+        Effect as ScEffect, SessionControlFrame, SessionControlOp, SessionControlReply,
+    };
+
+    let socket_dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket_path = socket_dir.path().join("executor-control.sock");
+    let listener = UnixListener::bind(&socket_path).unwrap();
+    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<SessionControlFrame>::new()));
+    let recorded_bg = recorded.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let frame: SessionControlFrame = serde_json::from_str(line.trim_end()).unwrap();
+            recorded_bg.lock().unwrap().push(frame.clone());
+            let result = match frame.session_control {
+                SessionControlOp::Prepare(cmd) => ScCommandResult::Prepared(ScApproval {
+                    command: cmd,
+                    intent: vec![1, 2, 3],
+                    expires_unix_ms: 9_999_999_999_000,
+                }),
+                SessionControlOp::Commit(approval) => ScCommandResult::Receipt {
+                    command: approval.command,
+                    effect: ScEffect::Confirmed,
+                },
+                SessionControlOp::Lookup { operation_id } => ScCommandResult::Receipt {
+                    command: xmsg::client::session_controls::Command {
+                        operation_id,
+                        action: ScCommandAction::Stop(
+                            xmsg::client::session_controls::ExecutionRef {
+                                node: "dest".into(),
+                                session_id: "sess-1".into(),
+                                generation: 1,
+                                turn_id: None,
+                            },
+                        ),
+                    },
+                    effect: ScEffect::Confirmed,
+                },
+            };
+            let reply = serde_json::to_string(&SessionControlReply::Ok { result }).unwrap();
+            let mut writer = stream;
+            let _ = writer.write_all(reply.as_bytes());
+            let _ = writer.write_all(b"\n");
+        }
+    });
+
+    let f = fleet_with_controls_executor(true, true, Some(socket_path)).await;
+    let src = f.source.state.fed_state.as_ref().unwrap();
+    let dst = f.dest.state.fed_state.as_ref().unwrap();
+    let origin_name = xmsg::node::node_name_from_pin(&f.leaf_id.2).unwrap();
+    let now = storage::now_epoch_secs() * 1000;
+    let command = xmsg::session_reads::wire::Command {
+        key: Some(xmsg::session_reads::wire::OperationKey {
+            operation_id: "op-stop-1".into(),
+        }),
+        action: Some(xmsg::session_reads::wire::command::Action::Stop(
+            xmsg::session_reads::wire::ExecutionRef {
+                session: Some(xmsg::session_reads::wire::SessionRef {
+                    node: "dest".into(),
+                    session_id: "sess-1".into(),
+                }),
+                generation: 2,
+                turn_id: None,
+            },
+        )),
+    };
+    let actor = link::wire::ControlOrigin {
+        issuer: "https://issuer.test".into(),
+        subject: "owner-1".into(),
+        presenter: "mc-web".into(),
+        delegation_ref: None,
+        requested_at_unix_ms: now,
+        deadline_unix_ms: now + 5000,
+    };
+
+    let mut hub_client =
+        LinkClient::new(channel(f.hub_addr, &f.leaf_id, &f.hub.pin).await.unwrap());
+    let hub_peer = xmsg::fed::AuthenticatedPeer {
+        name: "hub".into(),
+        pin: f.hub.pin.clone(),
+        uri: None,
+        user: String::new(),
+        certificate_has_uri: false,
+        leaf_authority: xmsg::fed::LeafAuthority {
+            mode: xmsg::fed::AdmissionMode::Pin,
+            pin: f.hub.pin.clone(),
+            uris: Vec::new(),
+            not_after: now / 1000 + 3600,
+        },
+        remote_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+    };
+    let send_control = |op| {
+        link::controls::Attempt::new(
+            src,
+            &f.keys,
+            "hub",
+            link::wire::ControlInput {
+                actor: Some(actor.clone()),
+                operation: Some(op),
+            },
+        )
+        .unwrap()
+    };
+
+    // 1. Prepare Stop -> Commit Stop -> Lookup over Link.AttachControl.
+    let prepare_attempt = send_control(link::wire::control_input::Operation::Prepare(
+        command.clone(),
+    ));
+    let prepare_reply = hub_client
+        .attach_control(tokio_stream::once(prepare_attempt.call().clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap()
+        .unwrap();
+    let prepared = prepare_attempt
+        .verify(src, &f.keys, &hub_peer, &prepare_reply)
+        .unwrap();
+    let approval = match prepared.result {
+        Some(xmsg::session_reads::wire::command_result::Result::Prepared(a)) => a,
+        other => panic!("expected Prepared, got {other:?}"),
+    };
+
+    let commit_attempt = send_control(link::wire::control_input::Operation::Commit(approval));
+    let commit_reply = hub_client
+        .attach_control(tokio_stream::once(commit_attempt.call().clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap()
+        .unwrap();
+    let committed = commit_attempt
+        .verify(src, &f.keys, &hub_peer, &commit_reply)
+        .unwrap();
+    assert!(matches!(
+        committed.result,
+        Some(xmsg::session_reads::wire::command_result::Result::Receipt(
+            _
+        ))
+    ));
+
+    let lookup_attempt = send_control(link::wire::control_input::Operation::Lookup(
+        xmsg::session_reads::wire::OperationKey {
+            operation_id: "op-stop-1".into(),
+        },
+    ));
+    let lookup_reply = hub_client
+        .attach_control(tokio_stream::once(lookup_attempt.call().clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap()
+        .unwrap();
+    let looked_up = lookup_attempt
+        .verify(src, &f.keys, &hub_peer, &lookup_reply)
+        .unwrap();
+    assert!(matches!(
+        looked_up.result,
+        Some(xmsg::session_reads::wire::command_result::Result::Receipt(
+            _
+        ))
+    ));
+
+    let frames = recorded.lock().unwrap().clone();
+    assert_eq!(frames.len(), 3);
+    for frame in &frames {
+        let remote = frame.remote.as_ref().unwrap();
+        assert_eq!(remote.peer, origin_name);
+        assert_eq!(
+            remote.principal,
+            format!("remote:{origin_name}/https://issuer.test#owner-1")
+        );
+        assert_eq!(remote.requested_at, now);
+    }
+
+    // 2. Unsupported action (Interrupt) returns Failure::Unsupported without hitting executor.
+    let interrupt_attempt = send_control(link::wire::control_input::Operation::Prepare(
+        xmsg::session_reads::wire::Command {
+            key: Some(xmsg::session_reads::wire::OperationKey {
+                operation_id: "op-interrupt".into(),
+            }),
+            action: Some(xmsg::session_reads::wire::command::Action::Interrupt(
+                xmsg::session_reads::wire::ExecutionRef {
+                    session: Some(xmsg::session_reads::wire::SessionRef {
+                        node: "dest".into(),
+                        session_id: "sess-1".into(),
+                    }),
+                    generation: 2,
+                    turn_id: Some("turn-1".into()),
+                },
+            )),
+        },
+    ));
+    let interrupt_reply = hub_client
+        .attach_control(tokio_stream::once(interrupt_attempt.call().clone()))
+        .await
+        .unwrap()
+        .into_inner()
+        .message()
+        .await
+        .unwrap()
+        .unwrap();
+    let interrupt_res = interrupt_attempt
+        .verify(src, &f.keys, &hub_peer, &interrupt_reply)
+        .unwrap();
+    assert_eq!(
+        interrupt_res.result,
+        Some(xmsg::session_reads::wire::command_result::Result::Failure(
+            xmsg::session_reads::wire::CommandFailure::Unsupported.into()
+        ))
+    );
+    assert_eq!(recorded.lock().unwrap().len(), 3);
+
+    // 3. Missing origin network evidence (from: Some) refuses on the relayed hop.
+    let hub_cfg = dst.current_peers().get_peer_config("hub").unwrap();
+    let mut origin_cfg = entry("source", &f.leaf_id, f.source.fed_addr, &["send"]);
+    origin_cfg.from = Some(vec!["127.0.0.1/32".into()]);
+    let dst_peers = PeersMap::new(HashMap::from([
+        ("hub".into(), hub_cfg),
+        ("source".into(), origin_cfg),
+    ]));
+    dst.fixture_replace_initial_peers(Arc::new(dst_peers));
+
+    let denied_attempt = send_control(link::wire::control_input::Operation::Prepare(command));
+    let err = hub_client
+        .attach_control(tokio_stream::once(denied_attempt.call().clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    assert_eq!(recorded.lock().unwrap().len(), 3);
 }
