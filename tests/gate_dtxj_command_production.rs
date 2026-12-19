@@ -700,6 +700,12 @@ fn descriptor(node: &str, id: &str, harness: Harness) -> EndpointDescriptor {
         state: RegistrationState::Registered,
         source_at: Some(xmsg::storage::now_epoch_secs()),
         label: Some(format!("{id} label")),
+        summary_title: None,
+        model: None,
+        effort: None,
+        terminal: None,
+        started_at: None,
+        last_active_at: None,
         context: None,
         activity: Some(activity(INCARNATION)),
     }

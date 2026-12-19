@@ -80,9 +80,48 @@ function shortId(id: string): string {
   return id.split("@")[0].slice(0, 8);
 }
 
+export function stripRepoId(repo: string | undefined): string | undefined {
+  if (!repo) return undefined;
+  return repo.startsWith("id:") ? repo.slice(3) : repo;
+}
+
 export function endpointTitle(descriptor: EndpointDescriptor): string {
-  return descriptor.label?.trim() || (descriptor.kind === "service"
-    ? descriptor.id : `${descriptor.harness} · ${shortId(descriptor.id)}`);
+  const explicit = descriptor.label?.trim();
+  if (explicit) return explicit;
+  const summary = descriptor.summary_title?.trim();
+  if (summary) return summary;
+  const folder = descriptor.context?.worktree?.trim() || stripRepoId(descriptor.context?.repo?.trim());
+  if (folder) return folder;
+  return descriptor.kind === "service"
+    ? descriptor.id : `${descriptor.harness} · ${shortId(descriptor.id)}`;
+}
+
+export function endpointHasFallbackShortId(descriptor: EndpointDescriptor): boolean {
+  if (descriptor.kind === "service") return false;
+  if (descriptor.label?.trim()) return false;
+  if (descriptor.summary_title?.trim()) return false;
+  if (descriptor.context?.worktree?.trim() || stripRepoId(descriptor.context?.repo?.trim())) return false;
+  return true;
+}
+
+export interface SessionCardLines {
+  title: string;
+  repoBranch: string;
+  pr?: string;
+  details: string;
+}
+
+export function sessionCardLines(d: EndpointDescriptor, nowServerMs: number): SessionCardLines {
+  const repo = stripRepoId(d.context?.repo?.trim());
+  const branch = d.context?.branch?.trim();
+  const repoBranch = [repo, branch].filter(Boolean).join(" · ");
+  const pr = d.context?.pr?.trim() || undefined;
+  const modelEffort = d.model ? (d.effort ? `${d.model} (${d.effort})` : d.model) : undefined;
+  const lastActive = d.last_active_at !== undefined
+    ? `${formatAgeMs(Math.max(0, nowServerMs - d.last_active_at * 1000))} ago`
+    : undefined;
+  const details = [d.harness, modelEffort, d.terminal, lastActive].filter(Boolean).join(" · ");
+  return { title: endpointTitle(d), repoBranch, pr, details };
 }
 
 /** Agents the viewer's grant shows, needs-a-human first. Hidden and masked nodes contribute nothing. */
@@ -94,7 +133,9 @@ export function listAgents(store: RosterStore): Agent[] {
     for (const entry of node.endpoints) {
       const d = entry.descriptor;
       if (d.kind === "service") continue;
-      const label = d.label?.trim() ? d.label.trim() : null;
+      const label = d.label?.trim() || d.summary_title?.trim()
+        ? (d.label?.trim() || d.summary_title?.trim()!)
+        : null;
       agents.push({
         node: node.node, id: d.id, label, harness: d.harness, host: hostGroup(node.node).label, entry,
         name: endpointTitle(d),
@@ -331,7 +372,9 @@ export class ConversationsView {
     if (agent) {
       rows = allRows.filter((r) => r.from === agent.id || r.to === agent.id);
       heading = agent.name;
-      sub = `${agent.harness} on ${agent.host}`;
+      const card = sessionCardLines(agent.entry.descriptor, cb.serverNow);
+      sub = [card.repoBranch, card.pr ? `PR #${card.pr}` : undefined, card.details || `${agent.harness} on ${agent.host}`]
+        .filter(Boolean).join(" · ");
       main.dataset.timelineFor = JSON.stringify(["agent", agent.node, agent.id]);
     } else if (thread) {
       rows = thread.rows;
@@ -526,7 +569,12 @@ export class ConversationsView {
     rail.appendChild(all);
 
     rail.appendChild(el("h3", "mc-rail-head", "Agents"));
-    const matches = (a: Agent) => !q || `${a.name} ${a.harness} ${a.host}`.toLowerCase().includes(q);
+    const matches = (a: Agent) => {
+      if (!q) return true;
+      const d = a.entry.descriptor;
+      return `${a.name} ${a.harness} ${a.host} ${d.context?.repo ?? ""} ${d.context?.branch ?? ""} ${d.model ?? ""} ${d.terminal ?? ""}`
+        .toLowerCase().includes(q);
+    };
     const split = splitUnavailable(store, agents, selected);
     const shown = split.shown.filter(matches);
     const hidden = split.hidden.filter(matches);
@@ -540,11 +588,24 @@ export class ConversationsView {
       b.dataset.railKey = JSON.stringify(["agent", a.node, a.id]);
       b.setAttribute("aria-current", String(sel?.kind === "agent" && sel.node === a.node && sel.id === a.id));
       b.setAttribute("aria-label", `${a.name}, ${a.status.label}, ${a.harness} on ${a.host}`);
+      const card = sessionCardLines(a.entry.descriptor, cb.serverNow);
       const top = el("span", "mc-rail-top");
-      top.append(statusDot(a.status), el("span", "mc-rail-name", a.name));
-      const second = el("span", "mc-rail-sub", `${a.harness} · ${a.host} · ${a.status.label}`);
-      b.append(top, second);
-      if (!a.label) b.appendChild(el("span", "mc-rail-sub mc-rail-note", "label unavailable from this node"));
+      top.append(statusDot(a.status), el("span", "mc-rail-name", a.name), el("span", "mc-rail-badge", a.status.label));
+      b.append(top);
+      if (card.repoBranch || card.pr) {
+        const line2 = el("span", "mc-rail-sub");
+        line2.dataset.sessionContext = "";
+        line2.textContent = card.repoBranch;
+        if (card.pr) {
+          if (card.repoBranch) line2.append(" ");
+          line2.appendChild(el("span", "mc-pr-badge", `PR #${card.pr}`));
+        }
+        b.append(line2);
+      }
+      const line3 = el("span", "mc-rail-sub", card.details || `${a.harness} · ${a.host} · ${a.status.label}`);
+      line3.dataset.sessionMeta = "";
+      b.append(line3);
+      if (endpointHasFallbackShortId(a.entry.descriptor)) b.appendChild(el("span", "mc-rail-sub mc-rail-note", "label unavailable from this node"));
       b.addEventListener("click", () => cb.onSelectAgent(a.node, a.id));
       li.appendChild(b);
       return li;

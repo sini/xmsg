@@ -14,7 +14,20 @@ pub enum EnvironmentKind {
     Zellij,
     Tmux,
     Herdr,
+    Kitty,
     None,
+}
+
+impl EnvironmentKind {
+    pub fn terminal_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Herdr => Some("herdr"),
+            Self::Tmux => Some("tmux"),
+            Self::Zellij => Some("zellij"),
+            Self::Kitty => Some("kitty"),
+            Self::None => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -46,9 +59,10 @@ impl Environment {
 
 pub fn own_environment() -> Environment {
     for (key, kind) in [
+        ("HERDR_PANE_ID", EnvironmentKind::Herdr),
         ("ZELLIJ_SESSION_NAME", EnvironmentKind::Zellij),
         ("TMUX_PANE", EnvironmentKind::Tmux),
-        ("HERDR_PANE_ID", EnvironmentKind::Herdr),
+        ("KITTY_WINDOW_ID", EnvironmentKind::Kitty),
     ] {
         if let Ok(reference) = std::env::var(key) {
             return Environment {

@@ -1932,6 +1932,40 @@ async fn handle_agent_frame_in_request(
             crate::session_context::clear(&state.db, &session)?;
             Ok(serde_json::json!({ "status": "ok" }))
         }
+        AgentFrame::SessionMeta {
+            session_id,
+            codex_session,
+            model,
+            effort,
+            terminal,
+            started_at,
+            last_active_at,
+            context,
+            ..
+        } => {
+            let session = context_owner(
+                state,
+                caller_trace,
+                session_id.as_deref(),
+                codex_session.as_deref(),
+                None,
+                None,
+            )?;
+            if let Some(fields) = context {
+                let _ = crate::session_context::merge_auto_context(&state.db, &session, fields);
+            }
+            let meta = crate::session_context::SessionMetadata {
+                model,
+                effort,
+                terminal,
+                started_at,
+                last_active_at,
+            };
+            if let Ok(db) = state.db.lock() {
+                let _ = crate::session_context::record_metadata(&db, &session.session_id, &meta);
+            }
+            Ok(serde_json::json!({ "status": "ok" }))
+        }
         AgentFrame::McpStart { .. }
         | AgentFrame::CodexHook { .. }
         | AgentFrame::ExecutorLaunchLookup { .. } => Err(AppError::BadRequest(
@@ -3742,7 +3776,8 @@ pub fn run_claude_hook_with_socket(
             send_lifecycle_frame(&frame);
             Ok("{}".to_string())
         }
-        "Stop" | "StopFailure" | "UserPromptSubmit" => {
+        "Stop" | "StopFailure" | "UserPromptSubmit" | "PermissionRequest" | "PermissionDenied"
+        | "PostToolUseFailure" | "Notification" => {
             if event_name == "Stop"
                 && obj
                     .get("agent_id")
@@ -3765,10 +3800,179 @@ pub fn run_claude_hook_with_socket(
                     );
                 }
             }
-            Ok("{}".to_string())
+            if matches!(event_name, "Stop" | "StopFailure" | "UserPromptSubmit") {
+                if let Ok(Some(sock)) = resolve_sock() {
+                    send_hook_session_meta(&sock, obj, false);
+                }
+                Ok("{}".to_string())
+            } else {
+                Ok(String::new())
+            }
         }
         _ => Err((1, "unsupported hook_event_name".to_string())),
     }
+}
+
+pub fn detect_git_context(cwd: &Path) -> Option<crate::session_context::ContextFields> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .args([
+            "rev-parse",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ])
+        .output()
+        .ok();
+    let mut fields = crate::session_context::ContextFields::default();
+    if let Some(out) = out.filter(|o| o.status.success()) {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        let toplevel = lines.next().map(Path::new);
+        let git_dir = lines.next().map(Path::new);
+        let common_dir = lines.next().map(Path::new);
+        if let Some(slug) = toplevel
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| format!("id:{s}"))
+            .filter(|s| crate::session_context::repo_slug(s))
+        {
+            fields.repo = Some(slug);
+        }
+        let branch_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .or_else(|| {
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(cwd)
+                    .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+            });
+        if let Some(br_out) = branch_out {
+            let br = String::from_utf8_lossy(&br_out.stdout).trim().to_string();
+            if !br.is_empty() && br != "HEAD" {
+                fields.branch = Some(br);
+            }
+        }
+        if let (Some(gd), Some(cd), Some(tl)) = (git_dir, common_dir, toplevel) {
+            let resolve = |p: &Path| {
+                let joined = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    cwd.join(p)
+                };
+                std::fs::canonicalize(&joined).unwrap_or(joined)
+            };
+            if resolve(gd) != resolve(cd) {
+                if let Some(wt) = tl.file_name().and_then(|n| n.to_str()) {
+                    fields.worktree = Some(wt.to_string());
+                }
+            }
+        }
+    } else if let Some((tl, br)) = cwd.ancestors().find_map(|dir| {
+        let head = std::fs::read_to_string(dir.join(".git").join("HEAD")).ok()?;
+        let br = head
+            .trim()
+            .strip_prefix("ref: refs/heads/")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Some((dir, br))
+    }) {
+        if let Some(slug) = tl
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| format!("id:{s}"))
+            .filter(|s| crate::session_context::repo_slug(s))
+        {
+            fields.repo = Some(slug);
+        }
+        fields.branch = br;
+    } else if let Some(slug) = cwd
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| format!("id:{s}"))
+        .filter(|s| crate::session_context::repo_slug(s))
+    {
+        fields.repo = Some(slug);
+    }
+    if fields.validate().is_ok() && fields != crate::session_context::ContextFields::default() {
+        Some(fields)
+    } else {
+        None
+    }
+}
+
+fn send_hook_session_meta(
+    sock: &Path,
+    obj: &serde_json::Map<String, serde_json::Value>,
+    is_codex: bool,
+) {
+    let cwd = obj
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(Path::new);
+    let context = cwd.and_then(detect_git_context);
+    let model = obj
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let effort = obj
+        .get("effort")
+        .or_else(|| obj.get("reasoning_effort"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let terminal = crate::locator::own_environment()
+        .kind
+        .terminal_label()
+        .map(str::to_string);
+    let now = crate::storage::now_epoch_secs();
+    let sid = obj
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut frame = serde_json::json!({
+        "action": "session_meta",
+        "schema_version": surface::MCP_SCHEMA_VERSION,
+        "last_active_at": now,
+    });
+    if let Some(id) = sid {
+        frame[if is_codex {
+            "codex_session"
+        } else {
+            "session_id"
+        }] = serde_json::Value::String(id);
+    }
+    if let Some(m) = model {
+        frame["model"] = serde_json::Value::String(m);
+    }
+    if let Some(e) = effort {
+        frame["effort"] = serde_json::Value::String(e);
+    }
+    if let Some(t) = terminal {
+        frame["terminal"] = serde_json::Value::String(t);
+    }
+    if let Some(ctx) = context {
+        if let Ok(v) = serde_json::to_value(ctx) {
+            frame["context"] = v;
+        }
+    }
+    let _ = crate::mcp::call_agent_sock(sock, &frame);
 }
 
 pub fn run_claude_hook_exit(
@@ -5164,6 +5368,19 @@ fn run_codex_hook_with_launch<W: std::io::Write>(
     ) {
         clear_client_unavailable_note(Some(&sock_path), session_id);
     }
+    if matches!(
+        event,
+        "SessionStart"
+            | "session-start"
+            | "UserPromptSubmit"
+            | "user-prompt-submit"
+            | "Stop"
+            | "stop"
+    ) {
+        if let Some(obj) = payload_val.as_object() {
+            send_hook_session_meta(&sock_path, obj, true);
+        }
+    }
 
     let stdout_str = resp_val
         .get("stdout")
@@ -6318,5 +6535,216 @@ mod tests {
             "executor-attached codex hook must not emit unavailable note, got: {:?}",
             String::from_utf8_lossy(&executor_out)
         );
+    }
+
+    #[test]
+    fn detect_git_context_and_merge_auto_context_preserves_manual_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("my-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        match std::process::Command::new("git")
+            .args(["init", "-b", "feat/cards"])
+            .current_dir(&repo)
+            .status()
+        {
+            Ok(status) => assert!(status.success()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(repo.join(".git")).unwrap();
+                std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/cards\n").unwrap();
+            }
+            Err(err) => panic!("git init failed: {err}"),
+        }
+        let ctx = detect_git_context(&repo).unwrap();
+        assert_eq!(ctx.repo.as_deref(), Some("id:my-repo"));
+        assert_eq!(ctx.branch.as_deref(), Some("feat/cards"));
+        assert!(ctx.worktree.is_none());
+
+        let db = std::sync::Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        {
+            let conn = db.lock().unwrap();
+            crate::storage::init_db(&conn).unwrap();
+        }
+        let session = crate::registry::Session {
+            session_id: "00000000-cccc-4111-8111-111111111111".into(),
+            name: None,
+            pid: 1,
+            cwd: repo.to_string_lossy().into_owned(),
+            status: "busy".into(),
+            kind: "interactive".into(),
+            entrypoint: None,
+            version: None,
+            started_at: 1,
+            updated_at: 1,
+            harness: "claude".into(),
+            registered: Some(true),
+        };
+        crate::session_context::update(
+            &db,
+            &session,
+            crate::session_context::ContextFields {
+                task: Some("xmsg-clsb".into()),
+                pr: Some("873".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::session_context::merge_auto_context(&db, &session, ctx).unwrap();
+        let projected = {
+            let conn = db.lock().unwrap();
+            crate::session_context::project(
+                &conn,
+                &session.session_id,
+                "claude",
+                crate::session_context::Surface::Observe,
+            )
+            .unwrap()
+        };
+        assert_eq!(projected.fields.repo.as_deref(), Some("id:my-repo"));
+        assert_eq!(projected.fields.branch.as_deref(), Some("feat/cards"));
+        assert_eq!(projected.fields.task.as_deref(), Some("xmsg-clsb"));
+        assert_eq!(projected.fields.pr.as_deref(), Some("873"));
+    }
+
+    #[test]
+    fn claude_hook_emits_activity_for_working_blocked_permission_and_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_srv = done.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            while !done_srv.load(std::sync::atomic::Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let _ = reader.read_line(&mut line);
+                        let _ = stream.write_all(b"{\"ok\":true}\n");
+                        let _ = stream.flush();
+                        let _ = tx.send(line);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let sid = "00000000-dddd-4111-8111-111111111111";
+        let repo = dir.path().join("hook-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for payload in [
+            serde_json::json!({
+                "session_id": sid,
+                "hook_event_name": "UserPromptSubmit",
+                "cwd": repo.to_string_lossy(),
+            }),
+            serde_json::json!({
+                "session_id": sid,
+                "hook_event_name": "PermissionRequest",
+                "tool_name": "Bash",
+                "tool_use_id": "toolu_01",
+            }),
+            serde_json::json!({
+                "session_id": sid,
+                "hook_event_name": "Stop",
+                "cwd": repo.to_string_lossy(),
+            }),
+        ] {
+            let out = run_claude_hook_with_socket(
+                &payload.to_string(),
+                ClaudeHookSocket::Explicit(&sock),
+            )
+            .unwrap();
+            if payload["hook_event_name"] == "PermissionRequest" {
+                assert!(
+                    out.is_empty(),
+                    "PermissionRequest activity hook must emit nothing to stdout, got: {out:?}"
+                );
+            } else {
+                assert_eq!(out, "{}");
+            }
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        server.join().unwrap();
+
+        let frames: Vec<serde_json::Value> = rx
+            .try_iter()
+            .filter_map(|line| serde_json::from_str(&line).ok())
+            .filter(|v: &serde_json::Value| {
+                v.get("action").and_then(|a| a.as_str()) == Some("activity")
+            })
+            .collect();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0]["event"], "user_prompt_submit");
+        assert_eq!(frames[1]["event"], "permission_request");
+        assert_eq!(frames[2]["event"], "stop");
+    }
+
+    #[test]
+    fn claude_hook_permission_and_notification_are_silent_and_bounded_when_daemon_down_or_slow() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_sock = dir.path().join("missing.sock");
+        for (event_name, extra) in [
+            (
+                "PermissionRequest",
+                serde_json::json!({"tool_name": "Bash", "tool_use_id": "toolu_02"}),
+            ),
+            (
+                "Notification",
+                serde_json::json!({"notification_type": "permission_prompt"}),
+            ),
+        ] {
+            let mut payload = extra;
+            payload["session_id"] = serde_json::json!("00000000-eeee-4111-8111-111111111111");
+            payload["hook_event_name"] = serde_json::json!(event_name);
+            let t0 = std::time::Instant::now();
+            let out = run_claude_hook_with_socket(
+                &payload.to_string(),
+                ClaudeHookSocket::Explicit(&missing_sock),
+            )
+            .unwrap();
+            assert!(
+                out.is_empty(),
+                "{event_name} must write nothing to stdout when daemon is down"
+            );
+            assert!(t0.elapsed() < std::time::Duration::from_millis(250));
+        }
+
+        let slow_sock = dir.path().join("slow.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&slow_sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+        });
+        let payload = serde_json::json!({
+            "session_id": "00000000-eeee-4111-8111-111111111111",
+            "hook_event_name": "PermissionRequest",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_03",
+        });
+        let t0 = std::time::Instant::now();
+        let out = run_claude_hook_with_socket(
+            &payload.to_string(),
+            ClaudeHookSocket::Explicit(&slow_sock),
+        )
+        .unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            out.is_empty(),
+            "PermissionRequest must write nothing to stdout when daemon is slow"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(900),
+            "PermissionRequest activity hook must be bounded, took {elapsed:?}"
+        );
+        srv.join().unwrap();
     }
 }

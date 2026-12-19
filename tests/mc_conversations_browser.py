@@ -2311,7 +2311,69 @@ def cell_unavailable_host(browser, origin, fx):
         context.close()
 
 
+def cell_session_card_classic(browser, origin, fx):
+    """Classic rail renders 3-line session card with title, repo·branch, PR, harness·model·terminal·age, and activity badge."""
+    context, page = open_page(browser, origin, fx)
+    try:
+        ep = {
+            "descriptor": {
+                "id": f"00000000-0000-4000-8000-000000000001@{WS1}",
+                "node": WS1,
+                "kind": "instance",
+                "harness": "claude",
+                "state": "registered",
+                "summary_title": "Classic Card Title",
+                "model": "claude-sonnet-4-6",
+                "effort": "high",
+                "terminal": "herdr",
+                "last_active_at": NOW - 30,
+                "context": {
+                    "repo": "id:xmsg-design", "branch": "feat/cards", "pr": "873",
+                    "updated_at": NOW, "generation": 1, "stale": False,
+                },
+            },
+            "activity": {"state": "working", "state_epoch": "e" * 32, "incarnation": 1, "revision": 1, "changed_at": NOW, "fresh_at": NOW},
+        }
+        fx.seq += 1
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "event", "sub": "fleet", "seq": fx.seq, "cursor": f"c{fx.seq}", "at": NOW_MS,
+            "delta": {
+                "kind": "endpoint_upserted",
+                "node": WS1,
+                "descriptor": ep["descriptor"],
+                "activity": ep["activity"],
+            },
+        }))
+        btn = page.locator(".mc-rail-item", has_text="Classic Card Title")
+        expect(btn).to_be_visible(timeout=5000)
+        expect(btn.locator(".mc-rail-badge")).to_have_text("running")
+        expect(btn.locator("[data-session-context]")).to_contain_text("xmsg-design · feat/cards")
+        expect(btn.locator("[data-session-context]")).to_contain_text("PR #873")
+        expect(btn.locator("[data-session-meta]")).to_contain_text("claude · claude-sonnet-4-6 (high) · herdr")
+        expect(btn.locator(".mc-rail-note")).to_have_count(0)
+
+        fallback_id = f"00000000-0000-4000-8000-000000000002@{WS1}"
+        fx.seq += 1
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "event", "sub": "fleet", "seq": fx.seq, "cursor": f"c{fx.seq}", "at": NOW_MS,
+            "delta": {
+                "kind": "endpoint_upserted",
+                "node": WS1,
+                "descriptor": {
+                    "id": fallback_id, "node": WS1, "kind": "instance", "harness": "claude", "state": "registered",
+                },
+                "activity": {"state": "idle", "state_epoch": "e" * 32, "incarnation": 1, "revision": 1, "changed_at": NOW, "fresh_at": NOW},
+            },
+        }))
+        fb_btn = page.locator(".mc-rail-item", has_text="claude · 00000000")
+        expect(fb_btn).to_be_visible(timeout=5000)
+        expect(fb_btn.locator(".mc-rail-note")).to_have_text("label unavailable from this node")
+    finally:
+        context.close()
+
+
 CELLS = [
+    ("card: classic 3-line session card renders title, repo·branch, PR and metadata", cell_session_card_classic),
     ("names render instead of UUIDs", cell_names),
     ("detail follows the selection (no mixed node)", cell_selection),
     ("three status signals are distinct and consistent", cell_signals),
