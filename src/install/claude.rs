@@ -113,6 +113,26 @@ fn desired(request: &Request) -> Result<(Value, DesiredHooks), Error> {
     groups.push((
         ManagedField::UserPromptSubmit,
         String::new(),
+        json!({"hooks":[hook.clone()]}),
+    ));
+    groups.push((
+        ManagedField::PermissionRequest,
+        String::new(),
+        json!({"hooks":[hook.clone()]}),
+    ));
+    groups.push((
+        ManagedField::PermissionDenied,
+        String::new(),
+        json!({"hooks":[hook.clone()]}),
+    ));
+    groups.push((
+        ManagedField::PostToolUseFailure,
+        String::new(),
+        json!({"hooks":[hook.clone()]}),
+    ));
+    groups.push((
+        ManagedField::Notification,
+        String::new(),
         json!({"hooks":[hook]}),
     ));
     Ok((mcp, groups))
@@ -126,6 +146,10 @@ fn event(field: ManagedField) -> &'static str {
         ManagedField::Stop => "Stop",
         ManagedField::StopFailure => "StopFailure",
         ManagedField::UserPromptSubmit => "UserPromptSubmit",
+        ManagedField::PermissionRequest => "PermissionRequest",
+        ManagedField::PermissionDenied => "PermissionDenied",
+        ManagedField::PostToolUseFailure => "PostToolUseFailure",
+        ManagedField::Notification => "Notification",
         _ => unreachable!(),
     }
 }
@@ -238,6 +262,10 @@ fn groups(
                         | ManagedField::Stop
                         | ManagedField::StopFailure
                         | ManagedField::UserPromptSubmit
+                        | ManagedField::PermissionRequest
+                        | ManagedField::PermissionDenied
+                        | ManagedField::PostToolUseFailure
+                        | ManagedField::Notification
                 )
             })
             .map(|e| (e.field, e.selector.clone(), e.value.clone()))

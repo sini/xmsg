@@ -96,6 +96,14 @@ export function endpointTitle(descriptor: EndpointDescriptor): string {
     ? descriptor.id : `${descriptor.harness} · ${shortId(descriptor.id)}`;
 }
 
+export function endpointHasFallbackShortId(descriptor: EndpointDescriptor): boolean {
+  if (descriptor.kind === "service") return false;
+  if (descriptor.label?.trim()) return false;
+  if (descriptor.summary_title?.trim()) return false;
+  if (descriptor.context?.worktree?.trim() || stripRepoId(descriptor.context?.repo?.trim())) return false;
+  return true;
+}
+
 export interface SessionCardLines {
   title: string;
   repoBranch: string;
@@ -597,7 +605,7 @@ export class ConversationsView {
       const line3 = el("span", "mc-rail-sub", card.details || `${a.harness} · ${a.host} · ${a.status.label}`);
       line3.dataset.sessionMeta = "";
       b.append(line3);
-      if (!a.label) b.appendChild(el("span", "mc-rail-sub mc-rail-note", "label unavailable from this node"));
+      if (endpointHasFallbackShortId(a.entry.descriptor)) b.appendChild(el("span", "mc-rail-sub mc-rail-note", "label unavailable from this node"));
       b.addEventListener("click", () => cb.onSelectAgent(a.node, a.id));
       li.appendChild(b);
       return li;
