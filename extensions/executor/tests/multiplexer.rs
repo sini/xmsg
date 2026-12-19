@@ -4428,12 +4428,26 @@ fn call_with_runner(
     verb: &str,
     target: Value,
     args: Value,
+    run: impl FnMut(&Value) -> std::process::Output,
+) -> Value {
+    call_with_runner_budget(id, verb, target, args, Duration::from_secs(15), run)
+}
+
+fn call_with_runner_budget(
+    id: &str,
+    verb: &str,
+    target: Value,
+    args: Value,
+    budget: Duration,
     mut run: impl FnMut(&Value) -> std::process::Output,
 ) -> Value {
     let mut current_verb = verb.to_owned();
     let mut current_request =
         json!({"request":{"version":1,"request_id":id,"verb":verb,"target":target,"args":args}});
-    for attempt in 1..=10u64 {
+    let deadline = Instant::now() + budget;
+    let mut attempt = 0u64;
+    loop {
+        attempt += 1;
         let output = run(&current_request);
         if output.status.success() {
             return serde_json::from_slice(&output.stdout).unwrap();
@@ -4453,9 +4467,70 @@ fn call_with_runner(
         } else {
             panic!("{current_verb}: {output:?}");
         }
-        std::thread::sleep(Duration::from_millis((20 * attempt).min(100)));
+        let now = Instant::now();
+        if now >= deadline {
+            panic!("{verb}: no reply within {budget:?} ({attempt} attempts)");
+        }
+        std::thread::sleep(Duration::from_millis((20 * attempt).min(100)).min(deadline - now));
     }
-    panic!("{verb}: no reply after 10 attempts")
+}
+
+#[test]
+fn retry_call_with_budget_stops_at_deadline_and_recovers_after_ten_transient_errors() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Output;
+
+    let mut attempts = 0usize;
+    let started = Instant::now();
+    let reply = call_with_runner_budget(
+        "budget-1",
+        "status",
+        json!({}),
+        json!({}),
+        Duration::from_secs(3),
+        |_| {
+            attempts += 1;
+            if attempts <= 12 {
+                Output {
+                    status: std::process::ExitStatus::from_raw(1 << 8),
+                    stdout: Vec::new(),
+                    stderr: b"journal_busy\n".to_vec(),
+                }
+            } else {
+                Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: br#"{"status":"ok"}"#.to_vec(),
+                    stderr: Vec::new(),
+                }
+            }
+        },
+    );
+    assert_eq!(attempts, 13);
+    assert_eq!(reply["status"], "ok");
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "expected backoff sleep, elapsed={:?}",
+        started.elapsed()
+    );
+
+    let timed_out = std::panic::catch_unwind(|| {
+        call_with_runner_budget(
+            "budget-2",
+            "status",
+            json!({}),
+            json!({}),
+            Duration::from_millis(80),
+            |_| Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: b"journal_busy\n".to_vec(),
+            },
+        )
+    });
+    assert!(
+        timed_out.is_err(),
+        "persistent transient error must stop at budget"
+    );
 }
 
 #[test]
