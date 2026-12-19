@@ -1119,6 +1119,10 @@ pub async fn run_leaf_inbox_task(
         {
             return;
         }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if std::env::var_os("XMSG_TEST_HOLD_DIR").is_some() {
+            tracing::info!(peer = %peer_name, "leaf inbox pull started");
+        }
         match crate::fed::get_federated_messages(
             &fed_state,
             &peer_name,
@@ -1164,6 +1168,10 @@ pub async fn run_leaf_inbox_task(
                 .await;
             }
             Ok(Some(crate::fed::FedInboxItem::Message(msg))) => {
+                #[cfg(any(test, feature = "test-hooks"))]
+                if std::env::var_os("XMSG_TEST_HOLD_DIR").is_some() {
+                    tracing::info!(peer = %peer_name, message_id = %msg.id, "fed inbox response received");
+                }
                 if let Err(e) = crate::fed::validate_pulled_message(&msg).and_then(|()| {
                     crate::fed::check_received_refs(&fed_state, &msg.id, &msg.attachments)
                 }) {
@@ -1313,6 +1321,10 @@ pub async fn run_leaf_inbox_task(
                 };
 
                 // F2 (no silent loss or spin): propagate storage errors, do not ack hub, back off and repoll
+                #[cfg(any(test, feature = "test-hooks"))]
+                if std::env::var_os("XMSG_TEST_HOLD_DIR").is_some() {
+                    tracing::info!(peer = %peer_name, message_id = %msg.id, "leaf inbox store attempt");
+                }
                 let store_res = (|| -> Result<(bool, bool), AppError> {
                     let cap = storage::svc_queue_cap_for_db(&db);
                     let conn = db.lock().map_err(|e| AppError::Internal(e.to_string()))?;

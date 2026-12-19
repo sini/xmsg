@@ -1036,6 +1036,7 @@ async fn leaf_pull_takes_over_reply_from_orphaned_poller_record() {
     let locked_until = tokio::time::Instant::now() + Duration::from_secs(7);
     let busy = "database is locked";
     let old_busy = held.leaf.output.line_count_containing(busy);
+    let released_at = tokio::time::Instant::now();
     held.release("leaf-pull");
     tokio::time::timeout(WAIT, async {
         while held.leaf.output.line_count_containing(busy) == old_busy {
@@ -1045,8 +1046,11 @@ async fn leaf_pull_takes_over_reply_from_orphaned_poller_record() {
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "pull must encounter the held leaf lock\nleaf:\n{}",
-            held.leaf.output.snapshot()
+            "pull must encounter the held leaf lock (waited {:?}, lock_remaining {:?})\nleaf:\n{}\nhub:\n{}",
+            released_at.elapsed(),
+            locked_until.saturating_duration_since(tokio::time::Instant::now()),
+            held.leaf.output.snapshot(),
+            held.hub.output.snapshot(),
         )
     });
     tokio::time::sleep_until(locked_until).await;
