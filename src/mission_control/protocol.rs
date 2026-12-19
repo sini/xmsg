@@ -264,6 +264,8 @@ fn allows_endpoint(scope: &Scope, node: &str, id: &str) -> bool {
 pub(super) struct Projection<'a> {
     pub(super) reply_transport_ids: bool,
     pub(super) endpoint_pages: bool,
+    pub(super) endpoint_session_metadata: bool,
+    pub(super) transcript_grant: bool,
     pub viewer: bool,
     pub scope: &'a Scope,
     pub grants: &'a [Scope],
@@ -487,6 +489,12 @@ impl Projection<'_> {
                     state: source.state,
                     source_at: None,
                     label: None,
+                    summary_title: None,
+                    model: None,
+                    effort: None,
+                    terminal: None,
+                    started_at: None,
+                    last_active_at: None,
                     context: None,
                     activity: None,
                 },
@@ -506,6 +514,16 @@ impl Projection<'_> {
         let mut endpoint = endpoint.clone();
         if !self.endpoint_pages {
             endpoint.descriptor.transcript_page = None;
+        }
+        if !self.endpoint_session_metadata {
+            endpoint.descriptor.summary_title = None;
+            endpoint.descriptor.model = None;
+            endpoint.descriptor.effort = None;
+            endpoint.descriptor.terminal = None;
+            endpoint.descriptor.started_at = None;
+            endpoint.descriptor.last_active_at = None;
+        } else if !self.transcript_grant {
+            endpoint.descriptor.summary_title = None;
         }
         if !self.activity {
             endpoint.activity = None;
@@ -743,6 +761,8 @@ mod tests {
             let projection = Projection {
                 reply_transport_ids: false,
                 endpoint_pages: false,
+                endpoint_session_metadata: false,
+                transcript_grant: false,
                 viewer: principal.class == Class::Viewer,
                 scope,
                 grants: grants(principal),
@@ -785,6 +805,8 @@ mod tests {
         let projection = Projection {
             reply_transport_ids: false,
             endpoint_pages: false,
+            endpoint_session_metadata: false,
+            transcript_grant: false,
             viewer: false,
             scope: &a,
             grants: grants(&operator),
@@ -858,6 +880,8 @@ mod tests {
             let projection = Projection {
                 reply_transport_ids: false,
                 endpoint_pages: false,
+                endpoint_session_metadata: false,
+                transcript_grant: false,
                 viewer: false,
                 scope: &session,
                 grants,

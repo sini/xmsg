@@ -69,29 +69,157 @@ fn label(value: &str) -> String {
     value.chars().take(256).collect()
 }
 
-/// Explicit Claude names tied to the live claim by pid and process start.
+#[derive(Default)]
+struct ClaudeSessionMeta {
+    user_label: Option<String>,
+    summary_title: Option<String>,
+    terminal: Option<String>,
+    started_at: Option<i64>,
+    last_active_at: Option<i64>,
+}
+
+fn encode_claude_project_dir(cwd: &str) -> String {
+    cwd.encode_utf16()
+        .map(|unit| match char::from_u32(unit.into()) {
+            Some(c) if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect()
+}
+
+fn read_claude_index_titles(
+    project_dir: &std::path::Path,
+) -> std::collections::HashMap<String, (Option<String>, Option<String>)> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let mut out = std::collections::HashMap::new();
+    let index_path = project_dir.join("sessions-index.json");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&index_path)
+    else {
+        return out;
+    };
+    let Ok(meta) = file.metadata() else {
+        return out;
+    };
+    if !meta.is_file() || meta.uid() != crate::agent::current_uid() || meta.len() > 512 * 1024 {
+        return out;
+    }
+    let mut buf = Vec::new();
+    if file.take(512 * 1024).read_to_end(&mut buf).is_err() {
+        return out;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+        return out;
+    };
+    let entries = val
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array());
+    let Some(entries) = entries else {
+        return out;
+    };
+    for item in entries {
+        let Some(sid) = item.get("sessionId").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let custom = item
+            .get("customTitle")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let summary = item
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if custom.is_some() || summary.is_some() {
+            out.insert(sid.to_string(), (custom, summary));
+        }
+    }
+    out
+}
+
+/// Claude names and metadata tied to the live claim by pid and process start.
 fn claude_labels(
     connection: &rusqlite::Connection,
     sessions_dirs: &[std::path::PathBuf],
-) -> (std::collections::HashMap<String, String>, bool) {
+) -> (std::collections::HashMap<String, ClaudeSessionMeta>, bool) {
     let mut labels = std::collections::HashMap::new();
     let (entries, partial) = crate::registry::read_session_entries_for_inventory(sessions_dirs);
+    type IndexTitleMap = std::collections::HashMap<String, (Option<String>, Option<String>)>;
+    let mut index_cache: std::collections::HashMap<std::path::PathBuf, IndexTitleMap> =
+        std::collections::HashMap::new();
     for entry in entries {
-        if entry.name_source.as_deref() != Some("user") {
-            continue;
-        }
-        let Some(name) = entry.name.as_deref() else {
-            continue;
-        };
         if !crate::registry::validate_session_file_entry(&entry) {
             continue;
         }
         let claims = crate::claim::get_active_claims_for_id(connection, &entry.session_id)
             .unwrap_or_default();
-        for claim in claims {
-            if claim.pid == entry.pid && claim.proc_start == entry.proc_start {
-                labels.insert(claim.address(), name.to_string());
+        let matching: Vec<_> = claims
+            .into_iter()
+            .filter(|claim| claim.pid == entry.pid && claim.proc_start == entry.proc_start)
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let user_file_name = if entry.name_source.as_deref() == Some("user") {
+            entry.name.as_deref()
+        } else {
+            None
+        }
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+        let mut custom_title = None;
+        let mut summary_title = None;
+        if !entry.cwd.is_empty() {
+            let encoded = encode_claude_project_dir(&entry.cwd);
+            for dir in sessions_dirs {
+                if let Some(root) = dir.parent() {
+                    let project_dir = root.join("projects").join(&encoded);
+                    let titles = index_cache
+                        .entry(project_dir.clone())
+                        .or_insert_with(|| read_claude_index_titles(&project_dir));
+                    if let Some((custom, summary)) = titles.get(&entry.session_id) {
+                        if custom_title.is_none() {
+                            custom_title = custom.clone();
+                        }
+                        if summary_title.is_none() {
+                            summary_title = summary.clone();
+                        }
+                    }
+                }
             }
+        }
+        let terminal = entry
+            .env
+            .as_ref()
+            .and_then(|e| e.kind.terminal_label())
+            .map(str::to_string);
+        let to_secs = |raw: u64| -> Option<i64> {
+            let v = i64::try_from(raw).ok().filter(|&n| n > 0)?;
+            // Claude session files use milliseconds; normalize to epoch seconds when > 1e12.
+            Some(if v > 1_000_000_000_000 { v / 1000 } else { v })
+        };
+        let started_at = to_secs(entry.started_at);
+        let last_active_at = to_secs(entry.updated_at);
+        for claim in matching {
+            labels.insert(
+                claim.address(),
+                ClaudeSessionMeta {
+                    user_label: custom_title.clone().or_else(|| user_file_name.clone()),
+                    summary_title: summary_title.clone(),
+                    terminal: terminal.clone(),
+                    started_at,
+                    last_active_at,
+                },
+            );
         }
     }
     (labels, partial)
@@ -189,8 +317,11 @@ pub(crate) fn scan_at(
         Some(connection)
     });
     let mut unverified_codex = std::collections::HashSet::new();
+    let mut session_meta_map = std::collections::HashMap::new();
     if let Some(connection) = connection.as_ref() {
         let (claude_labels, labels_partial) = claude_labels(connection, &state.sessions_dirs);
+        session_meta_map =
+            crate::session_context::load_all_metadata(connection).unwrap_or_default();
         partial |= labels_partial;
         partial |= crate::claim::has_uncertain_claims(connection).unwrap_or(true);
         for (sql, kind, registration) in [
@@ -220,11 +351,33 @@ pub(crate) fn scan_at(
                     let context = project(connection, &id, &source, Surface::Observe);
                     let activity = crate::activity::runtime_snapshot_state(&state.db, &id);
                     let stored: Option<String> = row.get(3)?;
-                    let label = stored.or_else(|| {
-                        (source == "claude")
-                            .then(|| claude_labels.get(&id).map(|name| label(name)))
-                            .flatten()
+                    let claude_meta = (source == "claude")
+                        .then(|| claude_labels.get(&id))
+                        .flatten();
+                    let resolved_label = stored.or_else(|| {
+                        claude_meta
+                            .and_then(|m| m.user_label.as_deref())
+                            .map(label)
                     });
+                    let summary_title = claude_meta
+                        .and_then(|m| m.summary_title.as_deref())
+                        .map(label);
+                    let db_meta = session_meta_map.get(&id);
+                    let source_at = row.get(2)?;
+                    let started_at = db_meta
+                        .and_then(|m| m.started_at)
+                        .or_else(|| claude_meta.and_then(|m| m.started_at))
+                        .or(source_at);
+                    let last_active_at = db_meta
+                        .and_then(|m| m.last_active_at)
+                        .or_else(|| activity.as_ref().map(|a| a.changed_at))
+                        .or_else(|| claude_meta.and_then(|m| m.last_active_at))
+                        .or(source_at);
+                    let terminal = db_meta
+                        .and_then(|m| m.terminal.clone())
+                        .or_else(|| claude_meta.and_then(|m| m.terminal.clone()));
+                    let model = db_meta.and_then(|m| m.model.clone());
+                    let effort = db_meta.and_then(|m| m.effort.clone());
                     let generation = row.get::<_, Option<i64>>(4)?
                         .and_then(|generation| u64::try_from(generation).ok());
                     let registration = if let Some(generation) = generation {
@@ -252,8 +405,14 @@ pub(crate) fn scan_at(
                         kind,
                         harness: harness(&harnesses, &source),
                         state: registration,
-                        source_at: row.get(2)?,
-                        label,
+                        source_at,
+                        label: resolved_label,
+                        summary_title,
+                        model,
+                        effort,
+                        terminal,
+                        started_at,
+                        last_active_at,
                         context,
                         activity,
                     });
@@ -291,6 +450,12 @@ pub(crate) fn scan_at(
             state: RegistrationState::Registered,
             source_at,
             label: stored.as_deref().filter(|s| !s.is_empty()).map(label),
+            summary_title: None,
+            model: None,
+            effort: None,
+            terminal: None,
+            started_at: source_at,
+            last_active_at: activity.as_ref().map(|a| a.changed_at).or(source_at),
             context,
             activity,
         });
@@ -304,6 +469,12 @@ pub(crate) fn scan_at(
                 state: RegistrationState::Registered,
                 source_at: Some(value.registered_at),
                 label: Some(label(&value.name)),
+                summary_title: None,
+                model: None,
+                effort: None,
+                terminal: None,
+                started_at: Some(value.registered_at),
+                last_active_at: None,
                 context: None,
                 activity: None,
             });
@@ -313,6 +484,8 @@ pub(crate) fn scan_at(
     }
     if let Ok(store) = state.agy_store.try_read() {
         for value in store.values().take(SOURCE_ROWS) {
+            let act = crate::activity::runtime_snapshot_state(&state.db, &value.conversation_id);
+            let db_meta = session_meta_map.get(&value.conversation_id);
             records.push(SnapshotRecord {
                 id: value.conversation_id.clone(),
                 kind: EndpointKind::Instance,
@@ -320,13 +493,19 @@ pub(crate) fn scan_at(
                 state: RegistrationState::Registered,
                 source_at: Some(value.registered_at),
                 label: value.label.as_deref().map(label),
+                summary_title: None,
+                model: db_meta.and_then(|m| m.model.clone()),
+                effort: db_meta.and_then(|m| m.effort.clone()),
+                terminal: db_meta.and_then(|m| m.terminal.clone()),
+                started_at: Some(value.registered_at),
+                last_active_at: act
+                    .as_ref()
+                    .map(|a| a.changed_at)
+                    .or(Some(value.registered_at)),
                 context: connection
                     .as_ref()
                     .and_then(|db| project(db, &value.conversation_id, "agy", Surface::Observe)),
-                activity: crate::activity::runtime_snapshot_state(
-                    &state.db,
-                    &value.conversation_id,
-                ),
+                activity: act,
             });
         }
     } else {
@@ -334,6 +513,7 @@ pub(crate) fn scan_at(
     }
     if let Ok(store) = state.pi_store.try_read() {
         for value in store.values().take(SOURCE_ROWS) {
+            let act = crate::activity::runtime_snapshot_state(&state.db, &value.session_id);
             records.push(SnapshotRecord {
                 id: value.session_id.clone(),
                 kind: EndpointKind::Instance,
@@ -341,10 +521,19 @@ pub(crate) fn scan_at(
                 state: RegistrationState::Registered,
                 source_at: Some(value.registered_at),
                 label: value.name.as_deref().map(label),
+                summary_title: None,
+                model: None,
+                effort: None,
+                terminal: None,
+                started_at: Some(value.registered_at),
+                last_active_at: act
+                    .as_ref()
+                    .map(|a| a.changed_at)
+                    .or(Some(value.registered_at)),
                 context: connection
                     .as_ref()
                     .and_then(|db| project(db, &value.session_id, "pi", Surface::Observe)),
-                activity: crate::activity::runtime_snapshot_state(&state.db, &value.session_id),
+                activity: act,
             });
         }
     } else {

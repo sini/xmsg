@@ -103,7 +103,9 @@ impl Edge {
                 descriptor: EndpointDescriptor {
                     id:e.id, node:e.node, kind, state,
                     harness:serde_json::from_value(json!(e.harness)).map_err(|_| ())?,
-                    source_at:e.source_at, label:e.label, context, activity:None, transcript_page,
+                    source_at:e.source_at, label:e.label,
+                    summary_title:None, model:None, effort:None, terminal:None, started_at:None, last_active_at:None,
+                    context, activity:None, transcript_page,
                 },
                 activity, activity_stale:e.activity_stale,
             })
@@ -138,6 +140,8 @@ impl Edge {
             activity: false,
             viewer: false,
             endpoint_pages: false,
+            endpoint_session_metadata: false,
+            transcript_grant: false,
             reply_transport_ids: true,
         };
         let sources = match scope {

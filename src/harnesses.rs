@@ -269,6 +269,7 @@ impl HarnessDescriptor {
             crate::locator::EnvironmentKind::Zellij => "ZELLIJ_SESSION_NAME",
             crate::locator::EnvironmentKind::Tmux => "TMUX_PANE",
             crate::locator::EnvironmentKind::Herdr => "HERDR_PANE_ID",
+            crate::locator::EnvironmentKind::Kitty => "KITTY_WINDOW_ID",
             crate::locator::EnvironmentKind::None => return true,
         };
         allowed.iter().any(|entry| entry == key)
