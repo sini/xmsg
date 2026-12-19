@@ -1352,3 +1352,155 @@ async fn check_poll_activity_watch(
     let mut fresh_page = connect(None).await;
     assert_eq!(page_state(&read(&mut fresh_page, page).await), "unknown");
 }
+
+#[tokio::test]
+async fn claude_index_titles_and_summary_grant_gating_without_transcript_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let sessions = temp.path().join("sessions");
+    let cwd = temp.path().join("repo-dir");
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let encoded: String = cwd
+        .to_str()
+        .unwrap()
+        .encode_utf16()
+        .map(|u| match char::from_u32(u.into()) {
+            Some(c) if c.is_ascii_alphanumeric() => c,
+            _ => '-',
+        })
+        .collect();
+    let project_dir = temp.path().join("projects").join(encoded);
+    std::fs::create_dir_all(&project_dir).unwrap();
+    // Plant a .jsonl transcript file with invalid UTF-8 / sentinel; observe_snapshot must never read it.
+    std::fs::write(
+        project_dir.join(format!("{LIVE_CLAUDE}.jsonl")),
+        b"\xff\xfeSECRET_BODY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project_dir.join("sessions-index.json"),
+        json!({
+            "version": 1,
+            "entries": [{
+                "sessionId": LIVE_CLAUDE,
+                "customTitle": "Initial Custom Title",
+                "summary": "Auto Summary From Conversation"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        sessions.join("4242.json"),
+        json!({
+            "pid": 4242, "sessionId": LIVE_CLAUDE,
+            "cwd": cwd.to_str().unwrap(),
+            "status": "busy", "kind": "interactive",
+            "startedAt": 1700000000000u64, "updatedAt": 1700000050000u64,
+            "procStart": "fixture-start",
+            "env": { "kind": "herdr", "ref": "pane-1" },
+            "messagingSocketPath": temp.path().join("msg").join("4242.sock")
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(temp.path().join("observe.sqlite")).unwrap();
+    let fixture = PostAuthFixture::with_options(db, vec![sessions], true);
+    {
+        let db = fixture.state.db.lock().unwrap();
+        let now = crate::storage::now_epoch_secs();
+        db.execute(
+            "INSERT INTO instance_claims VALUES (?1,4242,'fixture-start',1,0,?2)",
+            rusqlite::params![LIVE_CLAUDE, now],
+        )
+        .unwrap();
+        crate::session_context::record_metadata(
+            &db,
+            LIVE_CLAUDE,
+            &crate::session_context::SessionMetadata {
+                model: Some("claude-sonnet-4-6".into()),
+                effort: Some("medium".into()),
+                terminal: None,
+                started_at: None,
+                last_active_at: None,
+            },
+        )
+        .unwrap();
+    }
+    let scope_no_tr = crate::observe_export::Scope::new("post-auth.node", "peer", None, true)
+        .unwrap()
+        .with_session_metadata(true);
+    let (records, _) = crate::observe_snapshot::collect(&fixture.state);
+    let snap_no_tr = crate::observe_export::project_snapshot(
+        &scope_no_tr,
+        records.clone(),
+        crate::storage::now_epoch_secs(),
+        false,
+    )
+    .unwrap();
+    let ep_no_tr = snap_no_tr
+        .endpoints
+        .iter()
+        .find(|e| e.id == format!("{LIVE_CLAUDE}@post-auth.node"))
+        .unwrap();
+    assert_eq!(ep_no_tr.label.as_deref(), Some("Initial Custom Title"));
+    assert!(
+        ep_no_tr.summary_title.is_none(),
+        "observer without transcript grant must never receive summary_title"
+    );
+    assert_eq!(ep_no_tr.terminal.as_deref(), Some("herdr"));
+    assert_eq!(ep_no_tr.model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(ep_no_tr.effort.as_deref(), Some("medium"));
+    assert_eq!(ep_no_tr.started_at, Some(1700000000));
+
+    let scope_with_tr = crate::observe_export::Scope::new("post-auth.node", "peer", None, true)
+        .unwrap()
+        .with_reply_transport_ids(true, true)
+        .with_session_metadata(true);
+    let snap_with_tr = crate::observe_export::project_snapshot(
+        &scope_with_tr,
+        records,
+        crate::storage::now_epoch_secs(),
+        false,
+    )
+    .unwrap();
+    let ep_with_tr = snap_with_tr
+        .endpoints
+        .iter()
+        .find(|e| e.id == format!("{LIVE_CLAUDE}@post-auth.node"))
+        .unwrap();
+    assert_eq!(
+        ep_with_tr.summary_title.as_deref(),
+        Some("Auto Summary From Conversation")
+    );
+
+    // Title change propagates within one refresh.
+    std::fs::write(
+        project_dir.join("sessions-index.json"),
+        json!({
+            "version": 1,
+            "entries": [{
+                "sessionId": LIVE_CLAUDE,
+                "customTitle": "Renamed Title",
+                "summary": "Updated Summary"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (records2, _) = crate::observe_snapshot::collect(&fixture.state);
+    let snap2 = crate::observe_export::project_snapshot(
+        &scope_with_tr,
+        records2,
+        crate::storage::now_epoch_secs(),
+        false,
+    )
+    .unwrap();
+    let ep2 = snap2
+        .endpoints
+        .iter()
+        .find(|e| e.id == format!("{LIVE_CLAUDE}@post-auth.node"))
+        .unwrap();
+    assert_eq!(ep2.label.as_deref(), Some("Renamed Title"));
+    assert_eq!(ep2.summary_title.as_deref(), Some("Updated Summary"));
+}
