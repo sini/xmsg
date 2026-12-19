@@ -13,6 +13,18 @@ fn main() {
             .compile_protos(&schemas, &["proto"])
             .expect("generate staged collector services");
     }
+    #[cfg(feature = "mail-grpc")]
+    {
+        let schema = "proto/xmsg/messaging/v1/messaging.proto";
+        println!("cargo:rerun-if-changed={schema}");
+        let link = "proto/xmsg/federation/v1/link.proto";
+        println!("cargo:rerun-if-changed={link}");
+        println!("cargo:rerun-if-changed=proto/xmsg/sessions/v1");
+        tonic_prost_build::configure()
+            .extern_path(".xmsg.sessions.v1", "crate::session_reads::wire")
+            .compile_protos(&[schema, link], &["proto"])
+            .expect("generate the staged messaging service with protoc");
+    }
     #[cfg(feature = "mc-contracts")]
     {
         let schemas = [
@@ -29,17 +41,5 @@ fn main() {
             .extern_path(".xmsg.sessions.v1", "crate::session_reads::wire")
             .compile_protos(&schemas, &["proto"])
             .expect("generate staged Sessions server traits");
-    }
-    #[cfg(feature = "mail-grpc")]
-    {
-        let schema = "proto/xmsg/messaging/v1/messaging.proto";
-        println!("cargo:rerun-if-changed={schema}");
-        let link = "proto/xmsg/federation/v1/link.proto";
-        println!("cargo:rerun-if-changed={link}");
-        println!("cargo:rerun-if-changed=proto/xmsg/sessions/v1");
-        tonic_prost_build::configure()
-            .extern_path(".xmsg.sessions.v1", "crate::session_reads::wire")
-            .compile_protos(&[schema, link], &["proto"])
-            .expect("generate the staged messaging service with protoc");
     }
 }
