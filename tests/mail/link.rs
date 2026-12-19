@@ -469,6 +469,7 @@ async fn protected_controls_bind_endpoints_and_attempts_independently_of_carrier
             command: Some(command.clone()),
             effect: Effect::Admitted.into(),
         })),
+        review_detail: None,
     };
     let input = |operation| ControlInput {
         actor: Some(actor.clone()),
@@ -559,6 +560,7 @@ async fn protected_controls_bind_endpoints_and_attempts_independently_of_carrier
             Operation::Prepare(command),
             CommandResult {
                 result: Some(Outcome::Prepared(approval)),
+                review_detail: None,
             },
         ),
         (Operation::Lookup(key), receipt.clone()),
