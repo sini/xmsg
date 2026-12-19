@@ -91,6 +91,8 @@ impl Access {
             viewer: self.record.grants.is_coarse_projection(self.record.class),
             activity: true,
             endpoint_pages: true,
+            endpoint_session_metadata: false,
+            transcript_grant: self.record.grants.has_permission(Permission::Transcript),
             reply_transport_ids: self.record.grants.has_permission(Permission::ObserveFull)
                 && self.record.grants.has_permission(Permission::Transcript),
         }
