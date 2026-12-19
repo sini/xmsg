@@ -2044,6 +2044,13 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
     {
         scope.transcript_page = Some(crate::harness_transcript::page_providers(&state.fed.db));
     }
+    if request
+        .headers()
+        .get(crate::observe_export::SESSION_METADATA_HEADER)
+        .is_some_and(|value| value == "1")
+    {
+        scope.session_metadata = true;
+    }
     let reservation = state.slots.clone().try_acquire_owned();
     #[cfg(any(test, feature = "test-hooks"))]
     state.controls.read_decision(reservation.is_ok());

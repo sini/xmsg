@@ -7257,7 +7257,44 @@ def cell_sub_attention_dropped_recovers(run: Run):
         context.close()
 
 
+def cell_session_card_metadata(run):
+    """3-line session card in Next picker, conversation header, and node view."""
+    nodes = run.fx.nodes
+
+    def card_nodes():
+        rows = nodes()
+        for node in rows:
+            for entry in node["endpoints"]:
+                if entry["descriptor"]["id"] == LEAD:
+                    entry["descriptor"].pop("label", None)
+                    entry["descriptor"]["summary_title"] = "Session Card Title"
+                    entry["descriptor"]["model"] = "claude-sonnet-4-6"
+                    entry["descriptor"]["effort"] = "high"
+                    entry["descriptor"]["terminal"] = "herdr"
+                    entry["descriptor"]["last_active_at"] = NOW - 30
+                    entry["descriptor"]["context"] = {
+                        "repo": "id:xmsg-design", "branch": "feat/cards", "pr": "873",
+                        "updated_at": NOW, "generation": 1, "stale": False,
+                    }
+        return rows
+
+    run.fx.nodes = card_nodes
+    context, page = open_lead(run)
+    try:
+        row = page.locator(f".mc-session[data-session='{conv_key(WS1, LEAD)}']")
+        expect(row.locator(".mc-session-name")).to_have_text("Session Card Title", timeout=5000)
+        expect(row.locator("[data-session-context]")).to_contain_text("xmsg-design · feat/cards")
+        expect(row.locator("[data-session-context]")).to_contain_text("PR #873")
+        expect(row.locator("[data-session-meta]")).to_contain_text("claude · claude-sonnet-4-6 (high) · herdr")
+        expect(page.locator(".mc-conv-head h2")).to_have_text("Session Card Title")
+        expect(page.locator(".mc-session-origin")).to_contain_text("xmsg-design · feat/cards")
+    finally:
+        run.fx.nodes = nodes
+        context.close()
+
+
 CELLS = {
+    "session-card-metadata": cell_session_card_metadata,
     "claude-session-titles": cell_claude_session_titles,
     **{f"legacy-{view}": (lambda run, view=view: cell_legacy_forms(run, view)) for view in LEGACY_VIEWS},
     "legacy-bookmark-login": cell_legacy_bookmark_login,
@@ -7440,13 +7477,16 @@ CELLS = {
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
 }
-WEBKIT_CELLS = ("flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",
                 "live-transient-refusal-recovers", "live-stalled-watchdog-and-session-switch", "live-forbidden-terminal-no-retry")
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
+    ("session-card-ignores-summary-title", "session-card-metadata", "../../mc-roster/src/conversations.ts",
+     '  const summary = descriptor.summary_title?.trim();\n  if (summary) return summary;',
+     '  const summary = undefined;'),
     ("account-hides-reviewer-entry", "next-account", "app.tsx",
      'if (menu && target) target.replaceChildren', 'if (menu && target && !document.querySelector("[data-viewer]")) target.replaceChildren'),
     ("workspace-guesses-pane-from-backend", "workspace-pane-access", "workspace.tsx",

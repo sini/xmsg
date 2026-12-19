@@ -36,6 +36,15 @@ pub const SCHEMA: &str = "
         added_at INTEGER NOT NULL,
         PRIMARY KEY (id, harness, reg, tag)
     );
+    CREATE TABLE IF NOT EXISTS session_metadata (
+        address TEXT NOT NULL PRIMARY KEY,
+        model TEXT,
+        effort TEXT,
+        terminal TEXT,
+        started_at INTEGER,
+        last_active_at INTEGER,
+        updated_at INTEGER NOT NULL
+    );
     INSERT OR IGNORE INTO session_context_policy VALUES (1, 1, 0);
 ";
 
@@ -173,7 +182,7 @@ impl ContextFields {
         ]
     }
 
-    pub(super) fn validate(&self) -> Result<(), AppError> {
+    pub fn validate(&self) -> Result<(), AppError> {
         for (field, value, cap) in self.all() {
             let Some(value) = value else { continue };
             if value.trim().is_empty()
@@ -285,6 +294,118 @@ pub fn end(db: &Connection, id: &str, harness: &str) -> rusqlite::Result<()> {
         "DELETE FROM session_tag WHERE harness=?2 AND id=?1",
         [id, harness],
     )?;
+    db.execute(
+        "DELETE FROM session_metadata WHERE address=?1 OR substr(address, 1, length(?1)+1)=?1 || '/'",
+        [id],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionMetadata {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub terminal: Option<String>,
+    pub started_at: Option<i64>,
+    pub last_active_at: Option<i64>,
+}
+
+pub fn record_metadata(
+    db: &Connection,
+    address: &str,
+    meta: &SessionMetadata,
+) -> rusqlite::Result<()> {
+    let now = storage::now_epoch_secs();
+    db.execute(
+        "INSERT INTO session_metadata (address, model, effort, terminal, started_at, last_active_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(address) DO UPDATE SET
+            model = COALESCE(excluded.model, session_metadata.model),
+            effort = COALESCE(excluded.effort, session_metadata.effort),
+            terminal = COALESCE(excluded.terminal, session_metadata.terminal),
+            started_at = COALESCE(session_metadata.started_at, excluded.started_at),
+            last_active_at = CASE
+                WHEN excluded.last_active_at IS NOT NULL THEN MAX(COALESCE(session_metadata.last_active_at, 0), excluded.last_active_at)
+                ELSE session_metadata.last_active_at
+            END,
+            updated_at = excluded.updated_at",
+        params![
+            address,
+            meta.model,
+            meta.effort,
+            meta.terminal,
+            meta.started_at,
+            meta.last_active_at,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn load_all_metadata(
+    db: &Connection,
+) -> rusqlite::Result<std::collections::HashMap<String, SessionMetadata>> {
+    let mut stmt = db.prepare(
+        "SELECT address, model, effort, terminal, started_at, last_active_at FROM session_metadata LIMIT 500",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            SessionMetadata {
+                model: row.get(1)?,
+                effort: row.get(2)?,
+                terminal: row.get(3)?,
+                started_at: row.get(4)?,
+                last_active_at: row.get(5)?,
+            },
+        ))
+    })?;
+    let mut out = std::collections::HashMap::new();
+    for row in rows {
+        let (addr, meta) = row?;
+        out.insert(addr, meta);
+    }
+    Ok(out)
+}
+
+pub fn merge_auto_context(
+    db: &Arc<Mutex<Connection>>,
+    session: &Session,
+    auto: ContextFields,
+) -> Result<(), AppError> {
+    let guard = db
+        .lock()
+        .map_err(|_| AppError::Internal("db poisoned".into()))?;
+    let existing: Option<(i64, String)> = guard
+        .query_row(
+            "SELECT updated_at, fields FROM session_context WHERE id=?1 AND harness=?2",
+            params![session.session_id, session.harness],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db_error)?;
+    let now = storage::now_epoch_secs();
+    let prev = existing
+        .as_ref()
+        .and_then(|(_, raw)| serde_json::from_str::<ContextFields>(raw).ok())
+        .unwrap_or_default();
+    let merged = ContextFields {
+        repo: auto.repo.or_else(|| prev.repo.clone()),
+        branch: auto.branch.or_else(|| prev.branch.clone()),
+        worktree: auto.worktree.or_else(|| prev.worktree.clone()),
+        task: prev.task.clone(),
+        pr: prev.pr.clone(),
+    };
+    if merged == ContextFields::default() {
+        return Ok(());
+    }
+    if existing
+        .as_ref()
+        .is_some_and(|(updated_at, _)| merged == prev && now.saturating_sub(*updated_at) < TTL / 2)
+    {
+        return Ok(());
+    }
+    let _ = write(&guard, &session.session_id, &session.harness, merged, now);
     Ok(())
 }
 

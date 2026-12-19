@@ -13,6 +13,7 @@ import type { HarnessEvent, HarnessLiveDisplay } from "../../mc-roster/src/proto
 import { suppressInjectedHarnessDuplicates } from "../../mc-roster/src/harness-pages.ts";
 import { type ChannelMessageRow, type ResolvedAddressName, selectReceiptBody, formatAgeMs, resolveAddressName, mergeChannelMessageRows, MAX_CHANNEL_ROWS, channelDisplayKey, compareDisplay, type DisplayKey } from "../../mc-roster/src/projection.ts";
 import { type StatusReading, describeStatus, endpointStatus, formatWhen, nodeIsStale } from "../../mc-roster/src/status.ts";
+import { sessionCardLines } from "../../mc-roster/src/conversations.ts";
 import { hostGroup } from "../../mc-roster/src/tree.ts";
 import { type Client, type FetchJob, type SendState, decisionBusy, sendBusy } from "./client.ts";
 import {
@@ -153,6 +154,7 @@ function SessionRow({ client, c, waiting, atAddress, selected, inactive, serverN
   client: Client; c: Conversation; waiting: Set<string>; atAddress: Set<string>; selected: string | null; inactive: boolean; serverNowMs: number;
 }) {
   const tip = dotTooltip(c.status, serverNowMs);
+  const card = sessionCardLines(c.entry.descriptor, serverNowMs);
   return (
     <li>
       <a href={formatHash(c)} class="mc-session" data-session={c.key} data-inactive-session={inactive ? "" : undefined}
@@ -162,8 +164,17 @@ function SessionRow({ client, c, waiting, atAddress, selected, inactive, serverN
         <span class="mc-session-name" title={c.name}>{c.name}</span>
         {waiting.has(c.key)
           ? <span class="mc-needs" data-needs-you>{client.viewer ? "waiting" : "needs you"}</span>
-          : atAddress.has(c.key) ? <span class="mc-at-address" data-at-address>request at this address</span> : null}
-        <span class="mc-session-sub">{c.harness}{inactive ? " · " + c.host : ""}{inactive ? ` · ${c.status.label}` : ""}</span>
+          : atAddress.has(c.key) ? <span class="mc-at-address" data-at-address>request at this address</span>
+          : <span class="mc-session-badge" data-activity-badge>{c.status.label}</span>}
+        {card.repoBranch || card.pr ? (
+          <span class="mc-session-sub" data-session-context>
+            {card.repoBranch}
+            {card.pr ? <>{card.repoBranch ? " " : ""}<span class="mc-pr-badge">PR #{card.pr}</span></> : null}
+          </span>
+        ) : null}
+        <span class="mc-session-sub" data-session-meta>
+          {card.details || c.harness}{inactive ? " · " + c.host : ""}{inactive ? ` · ${c.status.label}` : ""}
+        </span>
       </a>
     </li>
   );
@@ -1681,7 +1692,12 @@ function ConversationView({ client, conv, all, chosen, onChoose, filters, onTogg
         <div class="mc-session-row">
         <div class="mc-session-identity">
           <h2 title={conv.name}>{conv.name}</h2>
-          <span class="mc-session-origin" title={`${conv.harness} on ${conv.host}`}>{conv.harness} · {conv.host}</span>
+          {(() => {
+            const card = sessionCardLines(conv.entry.descriptor, store.nowServerMs(Date.now()));
+            const origin = [card.repoBranch, card.pr ? `PR #${card.pr}` : undefined, card.details || `${conv.harness} · ${conv.host}`]
+              .filter(Boolean).join(" · ");
+            return <span class="mc-session-origin" title={origin}>{origin}</span>;
+          })()}
           <SessionStatus client={client} node={conv.node} id={conv.id} />
         </div>
         <button type="button" class="mc-btn mc-activity" aria-expanded={detailsOpen && summary}
