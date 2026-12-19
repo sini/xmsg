@@ -52,7 +52,6 @@ class MissionControlClient {
   private uiTickTimer: number | null = null;
   private pointerDown = false;
   private openedThisAttempt = false;
-  private readmit4401Active = false;
   private readmit4403Active = false;
   private command: CommandState | null = null;
   private pendingLaunch: {
@@ -1078,7 +1077,7 @@ class MissionControlClient {
   }
 
   private manualReconnect(): void {
-    if (this.store.stoppedAuth || this.store.stoppedIncompatible) return;
+    if (this.store.stoppedAuth || this.store.stoppedIncompatible || this.store.stoppedReload) return;
     this.backoffAttempt = 0;
     this.store.resetForManualReconnect();
     if (this.reconnectTimer !== null) {
@@ -1487,7 +1486,7 @@ class MissionControlClient {
   }
 
   private connect(): void {
-    if (this.store.stoppedAuth || this.store.stoppedIncompatible) return;
+    if (this.store.stoppedAuth || this.store.stoppedIncompatible || this.store.stoppedReload) return;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -1569,8 +1568,8 @@ class MissionControlClient {
       if (typeof ev.data !== "string") {
         // Binary frames violate text-only contract -> close 1003/4400.
         this.store.defectMessage = "binary frame received";
+        onClose(4400, "binary frame");
         ws.close(4400, "binary frame");
-        this.renderNow();
         return;
       }
       try {
@@ -1837,7 +1836,6 @@ class MissionControlClient {
             }
             progress(this.store.tickIntervalMs, true);
             this.backoffAttempt = 0;
-            this.readmit4401Active = false;
             this.readmit4403Active = false;
             this.reconcileSends();
             this.reconcileRequestControls();
@@ -1850,7 +1848,6 @@ class MissionControlClient {
           if (!this.continuityPending) {
             progress(this.store.tickIntervalMs, true);
             this.backoffAttempt = 0;
-            this.readmit4401Active = false;
             this.readmit4403Active = false;
             this.reconcileSends();
             this.reconcileRequestControls();
@@ -1864,7 +1861,6 @@ class MissionControlClient {
             this.backoffAttempt = 0;
             this.reconcileSends();
             this.reconcileRequestControls();
-            this.readmit4401Active = false;
             this.readmit4403Active = false;
             if (!this.viewer && !this.store.historyLoaded && !this.store.historyLoading) {
               this.requestHistoryPage();
@@ -1888,8 +1884,8 @@ class MissionControlClient {
         }
       } catch (err) {
         this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
+        onClose(4400, "decode error");
         ws.close(4400, "decode error");
-        this.renderNow();
       }
     });
 
@@ -1962,14 +1958,11 @@ class MissionControlClient {
   }
 
   private handleOpenClose(code: number, reason = ""): void {
-    // Routine lease_expired retains proven grant-scoped state until readmission's hello/continuity_ready;
-    // other 4401 closes and 4403 drop immediately before readmission.
-    if (code === 4401) {
-      if (reason === "lease_expired" && this.sendPrincipal !== undefined && this.confirmedReadScope !== undefined) {
-        this.suspendGrantScopedReads();
-      } else {
-        this.dropGrantScoped(true, this.sendPrincipal !== undefined);
-      }
+    if (code === 4400) {
+      this.store.stoppedReload = true;
+      this.store.reconnecting = false;
+      this.renderNow();
+      return;
     }
     if (code === 4409) {
       this.store.stoppedIncompatible = true;
@@ -1977,18 +1970,23 @@ class MissionControlClient {
       this.renderNow();
       return;
     }
+    // Routine lease_expired retains proven grant-scoped state until readmission's hello/continuity_ready
+    // and reconnects with capped backoff + jitter; non-lease 4401 (invalid/expired credentials) is final.
     if (code === 4401) {
-      if (this.readmit4401Active) {
-        this.stopForReauth();
+      if (reason === "lease_expired" && this.sendPrincipal !== undefined && this.confirmedReadScope !== undefined) {
+        this.suspendGrantScopedReads();
+      } else {
+        this.dropGrantScoped(true, this.sendPrincipal !== undefined);
+      }
+      if (reason === "lease_expired") {
+        this.scheduleBackoff();
         return;
       }
-      this.readmit4401Active = true;
-      this.store.reconnecting = true;
-      this.renderNow();
-      this.connect();
+      this.stopForReauth();
       return;
     }
     if (code === 4403) {
+      this.dropGrantScoped(true, this.sendPrincipal !== undefined);
       this.confirmedReadScope = undefined;
       this.helloReadScope = undefined;
       this.continuityPending = false;
