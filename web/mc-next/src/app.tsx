@@ -516,6 +516,8 @@ export class MessageList extends Component<ListProps, ReadingState> {
       this.saved = { ...place, draft: "" };
       place.anchor = place.selection = null;
       this.setState({ last: true });
+    } else if (!this.props.exchange) {
+      this.pinAnchor = false;
     }
     if (this.props.exchange) {
       const target = this.rowForKey(this.props.exchange);
