@@ -7,9 +7,9 @@ import { fileURLToPath } from "node:url";
 
 import { CLIENT_DEFAULTS, MAX_CHANNEL_ROWS, RosterStore, shouldResetBackoff, exactReplyKey, transcriptKey, bodyTextKey, selectReceiptBody } from "../web/mc-roster/src/projection.ts";
 import { DecodeError, decodeDescriptor, decodeServerMessage, parseStrictJson } from "../web/mc-roster/src/protocol.ts";
-import { formatPendingAction } from "../web/mc-roster/src/status.ts";
+import { endpointStatus, formatPendingAction, STALE_WORKING_SECS } from "../web/mc-roster/src/status.ts";
 import { sourceForSinkCheck } from "../web/mc-roster/sink-check.mjs";
-import { ConversationsView, endpointTitle, listAgents, sessionCardLines, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
+import { ConversationsView, endpointHasFallbackShortId, endpointTitle, listAgents, sessionCardLines, splitUnavailable, textFailure } from "../web/mc-roster/src/conversations.ts";
 
 import { listConversations, pickerGroups, rowText } from "../web/mc-next/src/model.ts";
 
@@ -2024,4 +2024,21 @@ test("a delayed watch cannot overwrite a replacement checkpoint or the older pag
   store.clearChannel();
   assert.equal(apply(2, "late", true), false);
   assert.equal(store.watchToken, undefined);
+});
+
+test("endpointStatus uses descriptor.activity fallback, labels stale working activity stale, and fallback note tracks short-id only", () => {
+  const node = {
+    node: "n1", status: "healthy", delivery: "live", history_hidden: false,
+    endpoints: [], exchanges: [], source_gaps: [],
+  };
+  const baseDesc = {
+    id: "00000000-0000-4000-8000-000000000099@n1", node: "n1", kind: "instance",
+    harness: "claude", state: "registered",
+    activity: { state: "working", state_epoch: "e".repeat(32), incarnation: 1, revision: 1, changed_at: 1000, fresh_at: 1000 },
+  };
+  assert.equal(endpointStatus({ descriptor: baseDesc }, node, false, 1005).label, "running");
+  assert.equal(endpointStatus({ descriptor: baseDesc }, node, false, 1000 + STALE_WORKING_SECS).label, "activity stale");
+  assert.equal(endpointHasFallbackShortId(baseDesc), true);
+  assert.equal(endpointHasFallbackShortId({ ...baseDesc, summary_title: "Summary" }), false);
+  assert.equal(endpointHasFallbackShortId({ ...baseDesc, context: { repo: "id:xmsg", updated_at: 1000, generation: 1, stale: false } }), false);
 });

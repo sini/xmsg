@@ -67,6 +67,14 @@ pub enum ManagedField {
     StopFailure,
     #[serde(rename = "hooks.UserPromptSubmit")]
     UserPromptSubmit,
+    #[serde(rename = "hooks.PermissionRequest")]
+    PermissionRequest,
+    #[serde(rename = "hooks.PermissionDenied")]
+    PermissionDenied,
+    #[serde(rename = "hooks.PostToolUseFailure")]
+    PostToolUseFailure,
+    #[serde(rename = "hooks.Notification")]
+    Notification,
     #[serde(rename = "skills.xmsg")]
     Skill,
     #[serde(rename = "ownership")]
