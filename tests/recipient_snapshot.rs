@@ -1,3 +1,6 @@
+#[path = "support/socket_teardown.rs"]
+#[allow(dead_code)]
+mod socket_teardown;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use serde_json::{json, Value};
@@ -39,7 +42,7 @@ async fn queued_payload_is_read_after_sender_closes_before_receive_setup() {
     // test can inherit the sender; hold such a copy always and close the write side itself.
     let inherited = sender.try_clone().unwrap();
     sender.write_all(b"closed-peer queued canary").unwrap();
-    sender.shutdown(std::net::Shutdown::Write).unwrap();
+    socket_teardown::shutdown_quietly(&sender, std::net::Shutdown::Write);
     drop(sender);
     assert_eq!(
         delivery_body(receiver).await.unwrap(),

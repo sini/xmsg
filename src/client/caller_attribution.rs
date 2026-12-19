@@ -1141,7 +1141,7 @@ mod tests {
 
     fn extra_fd_frame(client: &UnixStream, descriptors: &[RawFd], bytes: &[u8]) {
         fixture_rights_record(client, descriptors, bytes);
-        client.shutdown(std::net::Shutdown::Write).unwrap();
+        crate::test_socket::shutdown_quietly(client, std::net::Shutdown::Write);
     }
 
     fn fixture_rights_record(client: &UnixStream, descriptors: &[RawFd], bytes: &[u8]) {

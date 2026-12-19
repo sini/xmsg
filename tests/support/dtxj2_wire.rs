@@ -1,3 +1,6 @@
+#[path = "socket_teardown.rs"]
+#[allow(dead_code)]
+mod socket_teardown;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -74,7 +77,7 @@ pub async fn receive_raw(body: impl FnOnce(&str) -> String) -> Result<ExportPage
         )
         .await
         .unwrap();
-        tls.shutdown().await.unwrap();
+        socket_teardown::shutdown_async_quietly(&mut tls).await;
     });
     let config_file = directory.path().join("config.json");
     std::fs::write(&config_file, json!({"client_cert":"client.pem","client_key":"client.key",

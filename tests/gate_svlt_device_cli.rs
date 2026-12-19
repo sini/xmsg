@@ -1,6 +1,9 @@
 #![cfg(feature = "daemon")]
 
 mod notify_ready;
+#[path = "support/socket_teardown.rs"]
+#[allow(dead_code)]
+mod socket_teardown;
 #[path = "support/spawn.rs"]
 mod spawn;
 
@@ -202,7 +205,7 @@ impl Idp {
                         let body = value.to_string();
                         let reply = format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
                         socket.write_all(reply.as_bytes()).await.unwrap();
-                        socket.shutdown().await.unwrap();
+                        socket_teardown::shutdown_async_quietly(&mut socket).await;
                     }).await.expect("synthetic IdP connection exceeded its bound");
                 }));
             }

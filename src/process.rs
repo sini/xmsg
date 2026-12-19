@@ -2229,7 +2229,7 @@ mod strict_peer {
         #[test]
         fn strict_peer_write_half_close_is_not_full_hup() {
             let (sender, original) = std::os::unix::net::UnixStream::pair().unwrap();
-            sender.shutdown(std::net::Shutdown::Write).unwrap();
+            crate::test_socket::shutdown_quietly(&sender, std::net::Shutdown::Write);
             assert!(
                 strict_peer_cred_from_fd(original.as_fd(), Path::new(super::super::LIVE_PROC_ROOT))
                     .is_ok(),
@@ -2237,7 +2237,7 @@ mod strict_peer {
             );
             #[cfg(target_os = "linux")]
             {
-                sender.shutdown(std::net::Shutdown::Both).unwrap();
+                crate::test_socket::shutdown_quietly(&sender, std::net::Shutdown::Both);
                 assert_eq!(
                     strict_peer_cred_from_fd(
                         original.as_fd(),

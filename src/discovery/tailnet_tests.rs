@@ -522,7 +522,7 @@ async fn check_closed_read_kinds() {
             let pending = tokio::time::timeout(Duration::from_millis(25), client.read_u8()).await;
             assert!(pending.is_err(), "read completed while the peer was open");
             assert!(!read_reports_closed(Err(io::ErrorKind::TimedOut.into())));
-            server.shutdown().await.unwrap();
+            crate::test_socket::shutdown_async_quietly(&mut server).await;
         } else {
             // Use TCP so zero linger produces an abortive close on both kernels.
             server.set_zero_linger().unwrap();

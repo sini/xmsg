@@ -122,7 +122,7 @@ mod tests {
         }
         // A concurrent child may inherit the writer (macOS sets CLOEXEC late); the held copy forces that case.
         let _inherited = writer.try_clone().unwrap();
-        writer.shutdown(std::net::Shutdown::Write).unwrap();
+        crate::test_socket::shutdown_quietly(&writer, std::net::Shutdown::Write);
         assert!(!peek_eof(reader.as_raw_fd()).unwrap());
         let mut frame = [0; 6];
         reader.read_exact(&mut frame).unwrap();
@@ -146,7 +146,7 @@ mod tests {
             // test can inherit the peer; hold such a copy always and close the connection itself.
             let inherited = writer.try_clone().unwrap();
             writer.write_all(frame).unwrap();
-            writer.shutdown(std::net::Shutdown::Both).unwrap();
+            crate::test_socket::shutdown_quietly(&writer, std::net::Shutdown::Both);
             drop(writer);
             assert!(
                 matches!(guard.check(), Err(ClientError::Disconnected)),
