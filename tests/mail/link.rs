@@ -21,12 +21,17 @@ pub(super) struct Fleet {
     pub(super) hub: TestNode,
     pub(super) leaf_id: Credentials,
     pub(super) hub_id: Credentials,
+    pub(super) hub_addr: SocketAddr,
     pub(super) dest_addr: SocketAddr,
     pub(super) keys: Keys,
     pub(super) receiver: Keys,
 }
 
 pub(super) async fn fleet() -> Fleet {
+    fleet_with_controls(false, false).await
+}
+
+pub(super) async fn fleet_with_controls(hub_controls: bool, dest_controls: bool) -> Fleet {
     let leaf_id = generate_self_signed_ed25519("source").unwrap();
     let hub_id = generate_self_signed_ed25519("hub").unwrap();
     let dest_id = generate_self_signed_ed25519("dest").unwrap();
@@ -82,20 +87,22 @@ pub(super) async fn fleet() -> Fleet {
     src.fixture_replace_initial_peers(Arc::new(policy));
     keys.rotate(src, expiry).unwrap();
     receiver.rotate(dst, expiry).unwrap();
-    tokio::spawn(link::serve(
+    tokio::spawn(link::serve_with_controls(
         dest_listener,
         dest.state.fed_state.clone().unwrap(),
         Role::Destination {
             hub: xmsg::node::node_name_from_pin(&hub_id.2).unwrap(),
             keys: receiver.clone(),
         },
+        dest_controls,
     ));
-    tokio::spawn(link::serve(
+    tokio::spawn(link::serve_with_controls(
         hub_listener,
         hub.state.fed_state.clone().unwrap(),
         Role::Hub {
             destination: "dest".into(),
         },
+        hub_controls,
     ));
     keys.synchronize(src, "hub").await.unwrap();
     Fleet {
@@ -104,6 +111,7 @@ pub(super) async fn fleet() -> Fleet {
         hub,
         leaf_id,
         hub_id,
+        hub_addr,
         dest_addr,
         keys,
         receiver,
@@ -587,6 +595,181 @@ async fn protected_controls_bind_endpoints_and_attempts_independently_of_carrier
             .code(),
         tonic::Code::Unimplemented
     );
+    assert_eq!(counts(&f.dest), (0, 0));
+    assert_eq!(counts(&f.hub), (0, 0));
+}
+
+#[tokio::test]
+async fn capable_peer_negotiates_without_effect_and_bounded_ops() {
+    let f = fleet_with_controls(true, true).await;
+    let src = f.source.state.fed_state.as_ref().unwrap();
+    let (caps, ops) = link::controls::probe_with_ops(src, "hub", &f.keys)
+        .await
+        .unwrap();
+    assert_eq!(caps.version, 1);
+    assert!(
+        caps.supported_actions.is_empty(),
+        "PR2 must advertise only implemented actions"
+    );
+    assert_eq!(
+        ops,
+        link::controls::ProbeOps {
+            seals: 1,
+            opens: 1,
+            key_exchanges: 0,
+            journal_writes: 0,
+        }
+    );
+    assert_eq!(counts(&f.dest), (0, 0));
+    assert_eq!(counts(&f.hub), (0, 0));
+
+    // Execution RPCs remain UNIMPLEMENTED until PR3.
+    let now = storage::now_epoch_secs() * 1000;
+    let command = xmsg::session_reads::wire::Command {
+        key: Some(xmsg::session_reads::wire::OperationKey {
+            operation_id: "probe-stop".into(),
+        }),
+        action: Some(xmsg::session_reads::wire::command::Action::Stop(
+            xmsg::session_reads::wire::ExecutionRef {
+                session: Some(xmsg::session_reads::wire::SessionRef {
+                    node: "dest".into(),
+                    session_id: "session".into(),
+                }),
+                generation: 1,
+                turn_id: None,
+            },
+        )),
+    };
+    let attempt = link::controls::Attempt::new(
+        src,
+        &f.keys,
+        "hub",
+        link::wire::ControlInput {
+            actor: Some(link::wire::ControlOrigin {
+                issuer: "https://issuer.example".into(),
+                subject: "operator".into(),
+                presenter: "source".into(),
+                delegation_ref: None,
+                requested_at_unix_ms: now,
+                deadline_unix_ms: now + 30_000,
+            }),
+            operation: Some(link::wire::control_input::Operation::Prepare(command)),
+        },
+    )
+    .unwrap();
+    let mut hub_client =
+        LinkClient::new(channel(f.hub_addr, &f.leaf_id, &f.hub.pin).await.unwrap());
+    let err = hub_client
+        .attach_control(tokio_stream::once(attempt.call().clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unimplemented);
+    assert_eq!(counts(&f.dest), (0, 0));
+    assert_eq!(counts(&f.hub), (0, 0));
+}
+
+#[tokio::test]
+async fn old_peer_stub_returns_unimplemented_and_fails_closed() {
+    for (hub_controls, dest_controls) in [(false, false), (true, false), (false, true)] {
+        let f = fleet_with_controls(hub_controls, dest_controls).await;
+        let src = f.source.state.fed_state.as_ref().unwrap();
+        let err = link::controls::probe(src, "hub", &f.keys)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(counts(&f.dest), (0, 0));
+        assert_eq!(counts(&f.hub), (0, 0));
+    }
+}
+
+#[tokio::test]
+async fn expired_probe_challenge_or_route_is_refused_without_effect() {
+    let f = fleet_with_controls(true, true).await;
+    let src = f.source.state.fed_state.as_ref().unwrap();
+    let now = storage::now_epoch_secs() * 1000;
+
+    // Expired challenge under a valid route.
+    let expired_probe = link::controls::ProbeAttempt::with_probe(
+        src,
+        &f.keys,
+        "hub",
+        link::wire::ControlProbe {
+            challenge: vec![7; 16],
+            min_version: 1,
+            max_version: 1,
+            expires_unix_ms: now - 1000,
+        },
+        None,
+    )
+    .unwrap();
+    let mut hub_client =
+        LinkClient::new(channel(f.hub_addr, &f.leaf_id, &f.hub.pin).await.unwrap());
+    let err = hub_client
+        .attach_control(tokio_stream::once(expired_probe.call().clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    let mut bad_route = expired_probe.call().route.as_ref().unwrap().clone();
+    bad_route.call_id = 2;
+    bad_route.expires_unix_ms = now - 1000;
+
+    // Expired route.
+    let expired_route = link::controls::ProbeAttempt::with_probe(
+        src,
+        &f.keys,
+        "hub",
+        link::wire::ControlProbe {
+            challenge: vec![8; 16],
+            min_version: 1,
+            max_version: 1,
+            expires_unix_ms: now + 5000,
+        },
+        Some(bad_route),
+    )
+    .unwrap();
+    let err = hub_client
+        .attach_control(tokio_stream::once(expired_route.call().clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+    // Mismatched challenge on response verification fails closed.
+    let valid_probe = link::controls::ProbeAttempt::new(src, &f.keys, "hub").unwrap();
+    let dst = f.dest.state.fed_state.as_ref().unwrap();
+    let b = xmsg::fed::AuthenticatedPeer {
+        name: xmsg::node::node_name_from_pin(&f.hub_id.2).unwrap(),
+        pin: f.hub_id.2.clone(),
+        uri: None,
+        user: String::new(),
+        certificate_has_uri: false,
+        leaf_authority: xmsg::fed::LeafAuthority {
+            mode: xmsg::fed::AdmissionMode::Pin,
+            pin: f.hub_id.2.clone(),
+            uris: Vec::new(),
+            not_after: now / 1000 + 3600,
+        },
+        remote_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+    };
+    let opened =
+        link::controls::Opened::receive(dst, &f.receiver, &b.name, &b, valid_probe.call()).unwrap();
+    let forged_caps = opened
+        .respond_probe(
+            dst,
+            &f.receiver,
+            &link::wire::ControlProbe {
+                challenge: vec![9; 16],
+                min_version: 1,
+                max_version: 1,
+                expires_unix_ms: now + 5000,
+            },
+        )
+        .unwrap();
+    let err = valid_probe
+        .verify_with_ops(src, &f.keys, None, &forged_caps)
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
     assert_eq!(counts(&f.dest), (0, 0));
     assert_eq!(counts(&f.hub), (0, 0));
 }

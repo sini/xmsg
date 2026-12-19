@@ -28,6 +28,14 @@ def typed_payloads():
         response = link.ControlOutput(phase=phase, key=key, result=result)
         assert link.ControlOutput.FromString(response.SerializeToString()) == response
 
+    probe = link.ControlProbe(challenge=b"\x01" * 16, min_version=1, max_version=1, expires_unix_ms=9000)
+    probe_req = link.ControlInput(probe=probe)
+    decoded_probe = link.ControlInput.FromString(probe_req.SerializeToString())
+    assert decoded_probe.WhichOneof("operation") == "probe" and not decoded_probe.HasField("actor")
+    caps = link.ControlCapabilities(challenge=probe.challenge, version=1, supported_actions=[], expires_unix_ms=9000)
+    probe_resp = link.ControlOutput(phase=link.CONTROL_PHASE_PROBE, capabilities=caps)
+    assert link.ControlOutput.FromString(probe_resp.SerializeToString()) == probe_resp
+
 
 def old_peer():
     # Fixed pre-extension mail bytes guard the old method path and field numbers.

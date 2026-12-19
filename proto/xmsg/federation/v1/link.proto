@@ -92,12 +92,20 @@ message ControlOrigin {
   int64 deadline_unix_ms = 6;
 }
 
+message ControlProbe {
+  bytes challenge = 1;
+  uint32 min_version = 2;
+  uint32 max_version = 3;
+  int64 expires_unix_ms = 4;
+}
+
 message ControlInput {
   ControlOrigin actor = 1;
   oneof operation {
     xmsg.sessions.v1.Command prepare = 2;
     xmsg.sessions.v1.Approval commit = 3;
     xmsg.sessions.v1.OperationKey lookup = 4;
+    ControlProbe probe = 5;
   }
 }
 
@@ -106,6 +114,14 @@ enum ControlPhase {
   CONTROL_PHASE_PREPARE = 1;
   CONTROL_PHASE_COMMIT = 2;
   CONTROL_PHASE_LOOKUP = 3;
+  CONTROL_PHASE_PROBE = 4;
+}
+
+message ControlCapabilities {
+  bytes challenge = 1;
+  uint32 version = 2;
+  repeated string supported_actions = 3;
+  int64 expires_unix_ms = 4;
 }
 
 // The destination signs the request signature as well as the response envelope.
@@ -113,4 +129,5 @@ message ControlOutput {
   ControlPhase phase = 1;
   xmsg.sessions.v1.OperationKey key = 2;
   xmsg.sessions.v1.CommandResult result = 3;
+  ControlCapabilities capabilities = 4;
 }

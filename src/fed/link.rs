@@ -159,6 +159,7 @@ struct Service {
     state: Arc<FedState>,
     role: Role,
     slots: tokio::sync::Semaphore,
+    controls_enabled: bool,
 }
 
 fn authorize(state: &FedState, peer: &AuthenticatedPeer, op: Operation) -> Result<String, Status> {
@@ -228,16 +229,87 @@ impl Link for Service {
 
     async fn attach_control(
         &self,
-        _: Request<tonic::Streaming<wire::ControlCall>>,
+        req: Request<tonic::Streaming<wire::ControlCall>>,
     ) -> Result<Reply<Self::AttachControlStream>, Status> {
-        Err(Status::unimplemented("protected controls unavailable"))
+        if !self.controls_enabled {
+            return Err(Status::unimplemented("protected controls unavailable"));
+        }
+        let _permit = self
+            .slots
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("link busy"))?;
+        let Role::Hub { destination } = &self.role else {
+            return Err(denied());
+        };
+        let peer = messaging::peer(&self.state, &req)?;
+        let origin = authorize(&self.state, &peer, Operation::Forward)?;
+        let mut stream = req.into_inner();
+        let answer = timeout(ATTEMPT, async {
+            let call = stream.message().await?.ok_or_else(denied)?;
+            if stream.message().await?.is_some() {
+                return Err(denied());
+            }
+            let (route, _) = controls::validate_call(&call)?;
+            let peers = self.state.current_peers();
+            let cfg = peers.get_peer_config(destination).ok_or_else(denied)?;
+            if route.origin != origin
+                || peers.canonical_name(&cfg.name) != Some(&route.destination)
+                || !cfg.allow.iter().any(|op| op == "send")
+                || cfg.targets.is_some()
+            {
+                return Err(denied());
+            }
+            let mut client = dial(&self.state, destination).await?;
+            authorize(&self.state, &peer, Operation::Forward)?;
+            let result = client.forward_control(call).await?.into_inner();
+            Ok(result)
+        })
+        .await
+        .map_err(|_| unavailable())??;
+        Ok(Reply::new(tokio_stream::once(Ok(answer))))
     }
 
     async fn forward_control(
         &self,
-        _: Request<wire::ControlCall>,
+        req: Request<wire::ControlCall>,
     ) -> Result<Reply<wire::ControlResult>, Status> {
-        Err(Status::unimplemented("protected controls unavailable"))
+        if !self.controls_enabled {
+            return Err(Status::unimplemented("protected controls unavailable"));
+        }
+        let _permit = self
+            .slots
+            .try_acquire()
+            .map_err(|_| Status::resource_exhausted("link busy"))?;
+        let Role::Destination { hub, keys } = &self.role else {
+            return Err(denied());
+        };
+        let hop = messaging::peer(&self.state, &req)?;
+        if authorize(&self.state, &hop, Operation::Relayed)? != *hub {
+            return Err(denied());
+        }
+        let (route, _) = controls::validate_call(req.get_ref())?;
+        let active = keys.active(
+            &self.state,
+            Some(route.destination_generation),
+            Some(route.source_generation),
+        )?;
+        let _ = enrolled(&self.state, &active.remote)?;
+        let opened = controls::Opened::receive(&self.state, keys, hub, &hop, req.get_ref())?;
+        let probe = match opened.input().operation.as_ref() {
+            Some(wire::control_input::Operation::Probe(probe)) => probe.clone(),
+            Some(
+                wire::control_input::Operation::Prepare(_)
+                | wire::control_input::Operation::Commit(_)
+                | wire::control_input::Operation::Lookup(_),
+            ) => {
+                return Err(Status::unimplemented(
+                    "protected controls execution unavailable",
+                ))
+            }
+            None => return Err(denied()),
+        };
+        let result = opened.respond_probe(&self.state, keys, &probe)?;
+        Ok(Reply::new(result))
     }
 
     async fn exchange_keys(
@@ -356,12 +428,22 @@ pub async fn serve(
     state: Arc<FedState>,
     role: Role,
 ) -> Result<(), tonic::transport::Error> {
+    serve_with_controls(listener, state, role, false).await
+}
+
+pub async fn serve_with_controls(
+    listener: tokio::net::TcpListener,
+    state: Arc<FedState>,
+    role: Role,
+    controls_enabled: bool,
+) -> Result<(), tonic::transport::Error> {
     let incoming = messaging::incoming(listener, state.clone());
     let max = state.max_body.saturating_add(8192);
     let service = Service {
         state,
         role,
         slots: tokio::sync::Semaphore::new(16),
+        controls_enabled,
     };
     Server::builder()
         .add_service(LinkServer::new(service).max_decoding_message_size(max))

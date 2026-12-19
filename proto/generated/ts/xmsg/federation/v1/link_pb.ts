@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/federation/v1/link.proto.
  */
 export const file_xmsg_federation_v1_link: GenFile = /*@__PURE__*/
-  fileDesc("Ch14bXNnL2ZlZGVyYXRpb24vdjEvbGluay5wcm90bxISeG1zZy5mZWRlcmF0aW9uLnYxItQBCgdSb3V0aW5nEg4KBm9yaWdpbhgBIAEoCRITCgtkZXN0aW5hdGlvbhgCIAEoCRITCgtpbmNhcm5hdGlvbhgDIAEoDBIPCgdjYWxsX2lkGAQgASgEEioKBm1ldGhvZBgFIAEoDjIaLnhtc2cuZmVkZXJhdGlvbi52MS5NZXRob2QSFwoPZXhwaXJlc191bml4X21zGAYgASgDEhkKEXNvdXJjZV9nZW5lcmF0aW9uGAcgASgEEh4KFmRlc3RpbmF0aW9uX2dlbmVyYXRpb24YCCABKAQiTAoJUHJvdGVjdGVkEhgKEGVuY2Fwc3VsYXRlZF9rZXkYASABKAwSEgoKY2lwaGVydGV4dBgCIAEoDBIRCglzaWduYXR1cmUYAyABKAwiZgoITWFpbENhbGwSKgoFcm91dGUYASABKAsyGy54bXNnLmZlZGVyYXRpb24udjEuUm91dGluZxIuCgdyZXF1ZXN0GAIgASgLMh0ueG1zZy5mZWRlcmF0aW9uLnYxLlByb3RlY3RlZCJoCgpNYWlsUmVzdWx0EioKBXJvdXRlGAEgASgLMhsueG1zZy5mZWRlcmF0aW9uLnYxLlJvdXRpbmcSLgoHcmVjZWlwdBgCIAEoCzIdLnhtc2cuZmVkZXJhdGlvbi52MS5Qcm90ZWN0ZWQidAoOS2V5UHVibGljYXRpb24SDgoGb3JpZ2luGAEgASgJEhMKC2Rlc3RpbmF0aW9uGAIgASgJEhcKD3Jldm9rZWRfdGhyb3VnaBgDIAEoBBINCgVub25jZRgEIAEoDBIVCg1zaWduZWRfcmVjb3JkGAUgASgMIr4BCgxDb250cm9sUm91dGUSDgoGb3JpZ2luGAEgASgJEhMKC2Rlc3RpbmF0aW9uGAIgASgJEhMKC2luY2FybmF0aW9uGAMgASgMEg8KB2NhbGxfaWQYBCABKAQSDwoHdmVyc2lvbhgFIAEoDRIXCg9leHBpcmVzX3VuaXhfbXMYBiABKAMSGQoRc291cmNlX2dlbmVyYXRpb24YByABKAQSHgoWZGVzdGluYXRpb25fZ2VuZXJhdGlvbhgIIAEoBCJuCgtDb250cm9sQ2FsbBIvCgVyb3V0ZRgBIAEoCzIgLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUm91dGUSLgoHcmVxdWVzdBgCIAEoCzIdLnhtc2cuZmVkZXJhdGlvbi52MS5Qcm90ZWN0ZWQicQoNQ29udHJvbFJlc3VsdBIvCgVyb3V0ZRgBIAEoCzIgLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUm91dGUSLwoIcmVzcG9uc2UYAiABKAsyHS54bXNnLmZlZGVyYXRpb24udjEuUHJvdGVjdGVkIqsBCg1Db250cm9sT3JpZ2luEg4KBmlzc3VlchgBIAEoCRIPCgdzdWJqZWN0GAIgASgJEhEKCXByZXNlbnRlchgDIAEoCRIbCg5kZWxlZ2F0aW9uX3JlZhgEIAEoCUgAiAEBEhwKFHJlcXVlc3RlZF9hdF91bml4X21zGAUgASgDEhgKEGRlYWRsaW5lX3VuaXhfbXMYBiABKANCEQoPX2RlbGVnYXRpb25fcmVmItsBCgxDb250cm9sSW5wdXQSMAoFYWN0b3IYASABKAsyIS54bXNnLmZlZGVyYXRpb24udjEuQ29udHJvbE9yaWdpbhIsCgdwcmVwYXJlGAIgASgLMhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kSAASLAoGY29tbWl0GAMgASgLMhoueG1zZy5zZXNzaW9ucy52MS5BcHByb3ZhbEgAEjAKBmxvb2t1cBgEIAEoCzIeLnhtc2cuc2Vzc2lvbnMudjEuT3BlcmF0aW9uS2V5SABCCwoJb3BlcmF0aW9uIp4BCg1Db250cm9sT3V0cHV0Ei8KBXBoYXNlGAEgASgOMiAueG1zZy5mZWRlcmF0aW9uLnYxLkNvbnRyb2xQaGFzZRIrCgNrZXkYAiABKAsyHi54bXNnLnNlc3Npb25zLnYxLk9wZXJhdGlvbktleRIvCgZyZXN1bHQYAyABKAsyHy54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZXN1bHQqSQoGTWV0aG9kEhYKEk1FVEhPRF9VTlNQRUNJRklFRBAAEhEKDU1FVEhPRF9TVUJNSVQQARIUChBNRVRIT0RfUkVDT05DSUxFEAIqfAoMQ29udHJvbFBoYXNlEh0KGUNPTlRST0xfUEhBU0VfVU5TUEVDSUZJRUQQABIZChVDT05UUk9MX1BIQVNFX1BSRVBBUkUQARIYChRDT05UUk9MX1BIQVNFX0NPTU1JVBACEhgKFENPTlRST0xfUEhBU0VfTE9PS1VQEAMyogMKBExpbmsSSgoGQXR0YWNoEhwueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxDYWxsGh4ueG1zZy5mZWRlcmF0aW9uLnYxLk1haWxSZXN1bHQoATABEkcKB0ZvcndhcmQSHC54bXNnLmZlZGVyYXRpb24udjEuTWFpbENhbGwaHi54bXNnLmZlZGVyYXRpb24udjEuTWFpbFJlc3VsdBJWCgxFeGNoYW5nZUtleXMSIi54bXNnLmZlZGVyYXRpb24udjEuS2V5UHVibGljYXRpb24aIi54bXNnLmZlZGVyYXRpb24udjEuS2V5UHVibGljYXRpb24SVwoNQXR0YWNoQ29udHJvbBIfLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sQ2FsbBohLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUmVzdWx0KAEwARJUCg5Gb3J3YXJkQ29udHJvbBIfLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sQ2FsbBohLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUmVzdWx0YgZwcm90bzM", [file_xmsg_sessions_v1_control]);
+  fileDesc("Ch14bXNnL2ZlZGVyYXRpb24vdjEvbGluay5wcm90bxISeG1zZy5mZWRlcmF0aW9uLnYxItQBCgdSb3V0aW5nEg4KBm9yaWdpbhgBIAEoCRITCgtkZXN0aW5hdGlvbhgCIAEoCRITCgtpbmNhcm5hdGlvbhgDIAEoDBIPCgdjYWxsX2lkGAQgASgEEioKBm1ldGhvZBgFIAEoDjIaLnhtc2cuZmVkZXJhdGlvbi52MS5NZXRob2QSFwoPZXhwaXJlc191bml4X21zGAYgASgDEhkKEXNvdXJjZV9nZW5lcmF0aW9uGAcgASgEEh4KFmRlc3RpbmF0aW9uX2dlbmVyYXRpb24YCCABKAQiTAoJUHJvdGVjdGVkEhgKEGVuY2Fwc3VsYXRlZF9rZXkYASABKAwSEgoKY2lwaGVydGV4dBgCIAEoDBIRCglzaWduYXR1cmUYAyABKAwiZgoITWFpbENhbGwSKgoFcm91dGUYASABKAsyGy54bXNnLmZlZGVyYXRpb24udjEuUm91dGluZxIuCgdyZXF1ZXN0GAIgASgLMh0ueG1zZy5mZWRlcmF0aW9uLnYxLlByb3RlY3RlZCJoCgpNYWlsUmVzdWx0EioKBXJvdXRlGAEgASgLMhsueG1zZy5mZWRlcmF0aW9uLnYxLlJvdXRpbmcSLgoHcmVjZWlwdBgCIAEoCzIdLnhtc2cuZmVkZXJhdGlvbi52MS5Qcm90ZWN0ZWQidAoOS2V5UHVibGljYXRpb24SDgoGb3JpZ2luGAEgASgJEhMKC2Rlc3RpbmF0aW9uGAIgASgJEhcKD3Jldm9rZWRfdGhyb3VnaBgDIAEoBBINCgVub25jZRgEIAEoDBIVCg1zaWduZWRfcmVjb3JkGAUgASgMIr4BCgxDb250cm9sUm91dGUSDgoGb3JpZ2luGAEgASgJEhMKC2Rlc3RpbmF0aW9uGAIgASgJEhMKC2luY2FybmF0aW9uGAMgASgMEg8KB2NhbGxfaWQYBCABKAQSDwoHdmVyc2lvbhgFIAEoDRIXCg9leHBpcmVzX3VuaXhfbXMYBiABKAMSGQoRc291cmNlX2dlbmVyYXRpb24YByABKAQSHgoWZGVzdGluYXRpb25fZ2VuZXJhdGlvbhgIIAEoBCJuCgtDb250cm9sQ2FsbBIvCgVyb3V0ZRgBIAEoCzIgLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUm91dGUSLgoHcmVxdWVzdBgCIAEoCzIdLnhtc2cuZmVkZXJhdGlvbi52MS5Qcm90ZWN0ZWQicQoNQ29udHJvbFJlc3VsdBIvCgVyb3V0ZRgBIAEoCzIgLnhtc2cuZmVkZXJhdGlvbi52MS5Db250cm9sUm91dGUSLwoIcmVzcG9uc2UYAiABKAsyHS54bXNnLmZlZGVyYXRpb24udjEuUHJvdGVjdGVkIqsBCg1Db250cm9sT3JpZ2luEg4KBmlzc3VlchgBIAEoCRIPCgdzdWJqZWN0GAIgASgJEhEKCXByZXNlbnRlchgDIAEoCRIbCg5kZWxlZ2F0aW9uX3JlZhgEIAEoCUgAiAEBEhwKFHJlcXVlc3RlZF9hdF91bml4X21zGAUgASgDEhgKEGRlYWRsaW5lX3VuaXhfbXMYBiABKANCEQoPX2RlbGVnYXRpb25fcmVmImQKDENvbnRyb2xQcm9iZRIRCgljaGFsbGVuZ2UYASABKAwSEwoLbWluX3ZlcnNpb24YAiABKA0SEwoLbWF4X3ZlcnNpb24YAyABKA0SFwoPZXhwaXJlc191bml4X21zGAQgASgDIo4CCgxDb250cm9sSW5wdXQSMAoFYWN0b3IYASABKAsyIS54bXNnLmZlZGVyYXRpb24udjEuQ29udHJvbE9yaWdpbhIsCgdwcmVwYXJlGAIgASgLMhkueG1zZy5zZXNzaW9ucy52MS5Db21tYW5kSAASLAoGY29tbWl0GAMgASgLMhoueG1zZy5zZXNzaW9ucy52MS5BcHByb3ZhbEgAEjAKBmxvb2t1cBgEIAEoCzIeLnhtc2cuc2Vzc2lvbnMudjEuT3BlcmF0aW9uS2V5SAASMQoFcHJvYmUYBSABKAsyIC54bXNnLmZlZGVyYXRpb24udjEuQ29udHJvbFByb2JlSABCCwoJb3BlcmF0aW9uIm0KE0NvbnRyb2xDYXBhYmlsaXRpZXMSEQoJY2hhbGxlbmdlGAEgASgMEg8KB3ZlcnNpb24YAiABKA0SGQoRc3VwcG9ydGVkX2FjdGlvbnMYAyADKAkSFwoPZXhwaXJlc191bml4X21zGAQgASgDIt0BCg1Db250cm9sT3V0cHV0Ei8KBXBoYXNlGAEgASgOMiAueG1zZy5mZWRlcmF0aW9uLnYxLkNvbnRyb2xQaGFzZRIrCgNrZXkYAiABKAsyHi54bXNnLnNlc3Npb25zLnYxLk9wZXJhdGlvbktleRIvCgZyZXN1bHQYAyABKAsyHy54bXNnLnNlc3Npb25zLnYxLkNvbW1hbmRSZXN1bHQSPQoMY2FwYWJpbGl0aWVzGAQgASgLMicueG1zZy5mZWRlcmF0aW9uLnYxLkNvbnRyb2xDYXBhYmlsaXRpZXMqSQoGTWV0aG9kEhYKEk1FVEhPRF9VTlNQRUNJRklFRBAAEhEKDU1FVEhPRF9TVUJNSVQQARIUChBNRVRIT0RfUkVDT05DSUxFEAIqlQEKDENvbnRyb2xQaGFzZRIdChlDT05UUk9MX1BIQVNFX1VOU1BFQ0lGSUVEEAASGQoVQ09OVFJPTF9QSEFTRV9QUkVQQVJFEAESGAoUQ09OVFJPTF9QSEFTRV9DT01NSVQQAhIYChRDT05UUk9MX1BIQVNFX0xPT0tVUBADEhcKE0NPTlRST0xfUEhBU0VfUFJPQkUQBDKiAwoETGluaxJKCgZBdHRhY2gSHC54bXNnLmZlZGVyYXRpb24udjEuTWFpbENhbGwaHi54bXNnLmZlZGVyYXRpb24udjEuTWFpbFJlc3VsdCgBMAESRwoHRm9yd2FyZBIcLnhtc2cuZmVkZXJhdGlvbi52MS5NYWlsQ2FsbBoeLnhtc2cuZmVkZXJhdGlvbi52MS5NYWlsUmVzdWx0ElYKDEV4Y2hhbmdlS2V5cxIiLnhtc2cuZmVkZXJhdGlvbi52MS5LZXlQdWJsaWNhdGlvbhoiLnhtc2cuZmVkZXJhdGlvbi52MS5LZXlQdWJsaWNhdGlvbhJXCg1BdHRhY2hDb250cm9sEh8ueG1zZy5mZWRlcmF0aW9uLnYxLkNvbnRyb2xDYWxsGiEueG1zZy5mZWRlcmF0aW9uLnYxLkNvbnRyb2xSZXN1bHQoATABElQKDkZvcndhcmRDb250cm9sEh8ueG1zZy5mZWRlcmF0aW9uLnYxLkNvbnRyb2xDYWxsGiEueG1zZy5mZWRlcmF0aW9uLnYxLkNvbnRyb2xSZXN1bHRiBnByb3RvMw", [file_xmsg_sessions_v1_control]);
 
 /**
  * @generated from message xmsg.federation.v1.Routing
@@ -325,6 +325,38 @@ export const ControlOriginSchema: GenMessage<ControlOrigin> = /*@__PURE__*/
   messageDesc(file_xmsg_federation_v1_link, 8);
 
 /**
+ * @generated from message xmsg.federation.v1.ControlProbe
+ */
+export type ControlProbe = Message<"xmsg.federation.v1.ControlProbe"> & {
+  /**
+   * @generated from field: bytes challenge = 1;
+   */
+  challenge: Uint8Array;
+
+  /**
+   * @generated from field: uint32 min_version = 2;
+   */
+  minVersion: number;
+
+  /**
+   * @generated from field: uint32 max_version = 3;
+   */
+  maxVersion: number;
+
+  /**
+   * @generated from field: int64 expires_unix_ms = 4;
+   */
+  expiresUnixMs: bigint;
+};
+
+/**
+ * Describes the message xmsg.federation.v1.ControlProbe.
+ * Use `create(ControlProbeSchema)` to create a new message.
+ */
+export const ControlProbeSchema: GenMessage<ControlProbe> = /*@__PURE__*/
+  messageDesc(file_xmsg_federation_v1_link, 9);
+
+/**
  * @generated from message xmsg.federation.v1.ControlInput
  */
 export type ControlInput = Message<"xmsg.federation.v1.ControlInput"> & {
@@ -354,6 +386,12 @@ export type ControlInput = Message<"xmsg.federation.v1.ControlInput"> & {
      */
     value: OperationKey;
     case: "lookup";
+  } | {
+    /**
+     * @generated from field: xmsg.federation.v1.ControlProbe probe = 5;
+     */
+    value: ControlProbe;
+    case: "probe";
   } | { case: undefined; value?: undefined };
 };
 
@@ -362,7 +400,39 @@ export type ControlInput = Message<"xmsg.federation.v1.ControlInput"> & {
  * Use `create(ControlInputSchema)` to create a new message.
  */
 export const ControlInputSchema: GenMessage<ControlInput> = /*@__PURE__*/
-  messageDesc(file_xmsg_federation_v1_link, 9);
+  messageDesc(file_xmsg_federation_v1_link, 10);
+
+/**
+ * @generated from message xmsg.federation.v1.ControlCapabilities
+ */
+export type ControlCapabilities = Message<"xmsg.federation.v1.ControlCapabilities"> & {
+  /**
+   * @generated from field: bytes challenge = 1;
+   */
+  challenge: Uint8Array;
+
+  /**
+   * @generated from field: uint32 version = 2;
+   */
+  version: number;
+
+  /**
+   * @generated from field: repeated string supported_actions = 3;
+   */
+  supportedActions: string[];
+
+  /**
+   * @generated from field: int64 expires_unix_ms = 4;
+   */
+  expiresUnixMs: bigint;
+};
+
+/**
+ * Describes the message xmsg.federation.v1.ControlCapabilities.
+ * Use `create(ControlCapabilitiesSchema)` to create a new message.
+ */
+export const ControlCapabilitiesSchema: GenMessage<ControlCapabilities> = /*@__PURE__*/
+  messageDesc(file_xmsg_federation_v1_link, 11);
 
 /**
  * The destination signs the request signature as well as the response envelope.
@@ -384,6 +454,11 @@ export type ControlOutput = Message<"xmsg.federation.v1.ControlOutput"> & {
    * @generated from field: xmsg.sessions.v1.CommandResult result = 3;
    */
   result?: CommandResult | undefined;
+
+  /**
+   * @generated from field: xmsg.federation.v1.ControlCapabilities capabilities = 4;
+   */
+  capabilities?: ControlCapabilities | undefined;
 };
 
 /**
@@ -391,7 +466,7 @@ export type ControlOutput = Message<"xmsg.federation.v1.ControlOutput"> & {
  * Use `create(ControlOutputSchema)` to create a new message.
  */
 export const ControlOutputSchema: GenMessage<ControlOutput> = /*@__PURE__*/
-  messageDesc(file_xmsg_federation_v1_link, 10);
+  messageDesc(file_xmsg_federation_v1_link, 12);
 
 /**
  * @generated from enum xmsg.federation.v1.Method
@@ -442,6 +517,11 @@ export enum ControlPhase {
    * @generated from enum value: CONTROL_PHASE_LOOKUP = 3;
    */
   LOOKUP = 3,
+
+  /**
+   * @generated from enum value: CONTROL_PHASE_PROBE = 4;
+   */
+  PROBE = 4,
 }
 
 /**

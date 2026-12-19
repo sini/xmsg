@@ -111,10 +111,21 @@ pub struct ControlOrigin {
     pub deadline_unix_ms: i64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlProbe {
+    #[prost(bytes = "vec", tag = "1")]
+    pub challenge: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub min_version: u32,
+    #[prost(uint32, tag = "3")]
+    pub max_version: u32,
+    #[prost(int64, tag = "4")]
+    pub expires_unix_ms: i64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ControlInput {
     #[prost(message, optional, tag = "1")]
     pub actor: ::core::option::Option<ControlOrigin>,
-    #[prost(oneof = "control_input::Operation", tags = "2, 3, 4")]
+    #[prost(oneof = "control_input::Operation", tags = "2, 3, 4, 5")]
     pub operation: ::core::option::Option<control_input::Operation>,
 }
 /// Nested message and enum types in `ControlInput`.
@@ -127,7 +138,20 @@ pub mod control_input {
         Commit(super::super::super::sessions::v1::Approval),
         #[prost(message, tag = "4")]
         Lookup(super::super::super::sessions::v1::OperationKey),
+        #[prost(message, tag = "5")]
+        Probe(super::ControlProbe),
     }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ControlCapabilities {
+    #[prost(bytes = "vec", tag = "1")]
+    pub challenge: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    pub version: u32,
+    #[prost(string, repeated, tag = "3")]
+    pub supported_actions: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(int64, tag = "4")]
+    pub expires_unix_ms: i64,
 }
 /// The destination signs the request signature as well as the response envelope.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -138,6 +162,8 @@ pub struct ControlOutput {
     pub key: ::core::option::Option<super::super::sessions::v1::OperationKey>,
     #[prost(message, optional, tag = "3")]
     pub result: ::core::option::Option<super::super::sessions::v1::CommandResult>,
+    #[prost(message, optional, tag = "4")]
+    pub capabilities: ::core::option::Option<ControlCapabilities>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -175,6 +201,7 @@ pub enum ControlPhase {
     Prepare = 1,
     Commit = 2,
     Lookup = 3,
+    Probe = 4,
 }
 impl ControlPhase {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -187,6 +214,7 @@ impl ControlPhase {
             Self::Prepare => "CONTROL_PHASE_PREPARE",
             Self::Commit => "CONTROL_PHASE_COMMIT",
             Self::Lookup => "CONTROL_PHASE_LOOKUP",
+            Self::Probe => "CONTROL_PHASE_PROBE",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -196,6 +224,7 @@ impl ControlPhase {
             "CONTROL_PHASE_PREPARE" => Some(Self::Prepare),
             "CONTROL_PHASE_COMMIT" => Some(Self::Commit),
             "CONTROL_PHASE_LOOKUP" => Some(Self::Lookup),
+            "CONTROL_PHASE_PROBE" => Some(Self::Probe),
             _ => None,
         }
     }
