@@ -160,6 +160,7 @@ struct Service {
     role: Role,
     slots: tokio::sync::Semaphore,
     controls_enabled: bool,
+    control_socket: Option<std::path::PathBuf>,
 }
 
 fn authorize(state: &FedState, peer: &AuthenticatedPeer, op: Operation) -> Result<String, Status> {
@@ -293,23 +294,90 @@ impl Link for Service {
             Some(route.destination_generation),
             Some(route.source_generation),
         )?;
-        let _ = enrolled(&self.state, &active.remote)?;
+        let origin_peer = enrolled(&self.state, &active.remote)?;
         let opened = controls::Opened::receive(&self.state, keys, hub, &hop, req.get_ref())?;
-        let probe = match opened.input().operation.as_ref() {
-            Some(wire::control_input::Operation::Probe(probe)) => probe.clone(),
-            Some(
-                wire::control_input::Operation::Prepare(_)
-                | wire::control_input::Operation::Commit(_)
-                | wire::control_input::Operation::Lookup(_),
-            ) => {
-                return Err(Status::unimplemented(
-                    "protected controls execution unavailable",
-                ))
-            }
-            None => return Err(denied()),
+        if let Some(wire::control_input::Operation::Probe(probe)) =
+            opened.input().operation.as_ref()
+        {
+            let probe = probe.clone();
+            return Ok(Reply::new(opened.respond_probe(
+                &self.state,
+                keys,
+                &probe,
+            )?));
+        }
+        let Some(socket) = self.control_socket.clone() else {
+            return Err(Status::unimplemented(
+                "protected controls execution unavailable",
+            ));
         };
-        let result = opened.respond_probe(&self.state, keys, &probe)?;
-        Ok(Reply::new(result))
+        {
+            let peers = self.state.current_peers();
+            let origin_cfg = peers
+                .get_authenticated_peer_config(&origin_peer)
+                .map_err(|_| denied())?;
+            if let Some(targets) = &origin_cfg.targets {
+                if let Some(session_id) = opened.target_session() {
+                    if !targets.iter().any(|t| t == session_id) {
+                        return Err(denied());
+                    }
+                }
+            }
+        }
+        let remote = opened.remote_caller()?;
+        tracing::debug!(
+            carrier = %hop.name,
+            call_id = opened.route().call_id,
+            "link forwarded session control"
+        );
+        let op = match opened.session_control_op()? {
+            Ok(op) => op,
+            Err(failure_result) => {
+                return Ok(Reply::new(opened.respond(
+                    &self.state,
+                    keys,
+                    failure_result,
+                )?));
+            }
+        };
+        let frame = crate::client::session_controls::SessionControlFrame {
+            session_control: op,
+            caller_context: None,
+            remote: Some(remote),
+        };
+        let mut payload = serde_json::to_vec(&frame).map_err(|_| denied())?;
+        payload.push(b'\n');
+        let line = tokio::task::spawn_blocking(move || {
+            crate::mission_control::executor_wire::exchange_line(
+                &socket,
+                &payload,
+                64 * 1024,
+                ATTEMPT,
+                || true,
+                || {},
+            )
+        })
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|err| match err {
+            crate::mission_control::executor_wire::ExchangeError::Unreachable
+            | crate::mission_control::executor_wire::ExchangeError::Unattested => unavailable(),
+            _ => denied(),
+        })?;
+        let reply: crate::client::session_controls::SessionControlReply =
+            serde_json::from_slice(&line).map_err(|_| denied())?;
+        let result = match reply {
+            crate::client::session_controls::SessionControlReply::Ok { result } => {
+                controls::command_result_from_client(result)
+            }
+            crate::client::session_controls::SessionControlReply::Error { .. } => {
+                return Err(denied());
+            }
+        };
+        // Recheck origin enrollment before releasing any result (especially Commit/Lookup).
+        let _ = enrolled(&self.state, &active.remote)?;
+        let response = opened.respond(&self.state, keys, result)?;
+        Ok(Reply::new(response))
     }
 
     async fn exchange_keys(
@@ -437,6 +505,16 @@ pub async fn serve_with_controls(
     role: Role,
     controls_enabled: bool,
 ) -> Result<(), tonic::transport::Error> {
+    serve_with_controls_executor(listener, state, role, controls_enabled, None).await
+}
+
+pub async fn serve_with_controls_executor(
+    listener: tokio::net::TcpListener,
+    state: Arc<FedState>,
+    role: Role,
+    controls_enabled: bool,
+    control_socket: Option<std::path::PathBuf>,
+) -> Result<(), tonic::transport::Error> {
     let incoming = messaging::incoming(listener, state.clone());
     let max = state.max_body.saturating_add(8192);
     let service = Service {
@@ -444,6 +522,7 @@ pub async fn serve_with_controls(
         role,
         slots: tokio::sync::Semaphore::new(16),
         controls_enabled,
+        control_socket: controls_enabled.then_some(control_socket).flatten(),
     };
     Server::builder()
         .add_service(LinkServer::new(service).max_decoding_message_size(max))

@@ -24,6 +24,7 @@
       "direct::link_tests::overlap_then_revocation_survives_reopen",
       "direct::link_tests::protected_controls_bind_endpoints_and_attempts_independently_of_carrier",
       "direct::link_tests::relay_cannot_substitute_origin_or_receipt",
+      "direct::link_tests::routed_stop_over_protected_link_forwards_verified_origin_and_refuses_unqualified_route",
       "direct::link_tests::repeated_stream_loss_stops_and_only_looks_up",
       "direct::link_tests::rotate_with_inflight_submit_uses_new_generation_for_lookup",
       "direct::link_tests::stale_or_changed_publication_cannot_replace_an_installed_generation",

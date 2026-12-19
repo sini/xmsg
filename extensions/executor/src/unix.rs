@@ -263,6 +263,16 @@ impl ControlService {
                 Err(code) => reply::<ControlReply>(&mut stream, Err(code)),
             };
         }
+        if let Ok(frame) =
+            serde_json::from_slice::<xmsg::client::session_controls::SessionControlFrame>(&body)
+        {
+            let result = if self.bridge_configured() || self.owner_trust_enabled() {
+                self.session_control_from_frame(&stream, frame)
+            } else {
+                Err(ErrorCode::AttestationUnavailable)
+            };
+            return reply(&mut stream, result);
+        }
         let result = (|| {
             if self.bridge_configured() || self.owner_trust_enabled() {
                 let frame: crate::control::LifecycleFrame =
@@ -345,6 +355,16 @@ impl ControlService {
                             .transpose()
                     }),
             );
+        }
+        if let Ok(frame) =
+            serde_json::from_slice::<xmsg::client::session_controls::SessionControlFrame>(&body)
+        {
+            let result = if self.bridge_configured() || self.owner_trust_enabled() {
+                self.session_control_from_frame(&stream, frame)
+            } else {
+                Err(ErrorCode::AttestationUnavailable)
+            };
+            return reply(&mut stream, result);
         }
         let result = (|| {
             let call: crate::approval::ApprovalChannelDecisionCall =
