@@ -1114,6 +1114,7 @@ mod tests {
         let start = driver.now();
         let mut retry = Recovery::new(driver, TOTAL, None);
         let query = ApprovalChannelPendingQuery {
+            review_ref: None,
             operation: ApprovalChannelQueryKind::Pending,
             session_id: "s".into(),
             generation: 1,
