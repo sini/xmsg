@@ -3658,8 +3658,15 @@ def cell_scoped_send_reply(run):
         expect(inbound).to_have_count(1)
 
         fx.extra_history = [sent, reply]
+        conns_before = len(fx.conns)
+        subs_before = len(frames_of(fx, "subscribe"))
         with page.expect_event("websocket", timeout=8000):
             ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        with fx.cond:
+            assert fx.cond.wait_for(
+                lambda: len(fx.conns) > conns_before and len(frames_of(fx, "subscribe")) > subs_before,
+                timeout=8,
+            )
         expect(send).to_be_enabled()
         fx.push(sent, replayed=True)
         fx.push(reply, replayed=True)
@@ -3674,8 +3681,15 @@ def cell_scoped_send_reply(run):
         assert any(reply_read in frame["items"] for frame in frames_of(fx, "text_batch"))
         fx.read_scope = {**fx.read_scope, "reply": []}
         withheld = len(fx.frames)
+        conns_before = len(fx.conns)
+        subs_before = len(frames_of(fx, "subscribe"))
         with page.expect_event("websocket", timeout=8000):
             ws_send_close(fx.conns[-1], 4401, "lease_expired")
+        with fx.cond:
+            assert fx.cond.wait_for(
+                lambda: len(fx.conns) > conns_before and len(frames_of(fx, "subscribe")) > subs_before,
+                timeout=8,
+            )
         expect(send).to_be_enabled()
         expect(outbound).to_contain_text(text)
         click_session_option(page, page.locator("[data-filter='xmsgMeta']"))
