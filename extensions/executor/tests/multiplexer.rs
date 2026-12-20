@@ -1769,6 +1769,12 @@ enum BriefFault {
     DisconnectAfter,
     Delay(u64),
     Hold,
+    Denied,
+}
+
+#[test]
+fn denied_materialization_carries_code_and_detail_into_status() {
+    exercise_multiplexer_brief(true, Some(BriefFault::Denied));
 }
 
 #[test]
@@ -1939,10 +1945,24 @@ fn exercise_multiplexer_brief(starter: bool, lost_receipt: Option<BriefFault>) {
                 let first = accept();
                 let original = line(&first);
                 assert_eq!(original["action"], "executor_initial_brief");
-                if !matches!(fault, BriefFault::DisconnectBefore) {
+                if !matches!(fault, BriefFault::DisconnectBefore | BriefFault::Denied) {
                     std::fs::write(&permit, b"committed").unwrap();
                 }
                 let (mut response, submit) = match fault {
+                    BriefFault::Denied => {
+                        let mut first = first;
+                        writeln!(
+                            first,
+                            "{}",
+                            json!({
+                                "status": "error",
+                                "error": "denied",
+                                "detail": "no trusted team executor executable configured\n\tcontrol"
+                            })
+                        )
+                        .unwrap();
+                        return listener;
+                    }
                     BriefFault::Delay(ms) => {
                         std::thread::sleep(Duration::from_millis(ms));
                         (first, true)
@@ -2196,7 +2216,26 @@ done
                 f.status_until("re-registration during claim", |s| s["address"] == address);
             assert_eq!(restored["brief_delivery"], "pending");
         }
-        if matches!(fault, BriefFault::DisconnectAfter | BriefFault::Hold) {
+        if matches!(fault, BriefFault::Denied) {
+            let status = f.status_until("brief delivery failed", |s| {
+                s["brief_delivery"] == "brief_delivery_failed"
+            });
+            assert_eq!(status["ready"], false, "{status}");
+            assert_eq!(
+                status["brief_delivery_failure"], "no_trusted_team_executor",
+                "{status}"
+            );
+            let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+            let recorded: String = journal
+                .query_row(
+                    "SELECT failure FROM terminal_brief_delivery_failures WHERE session_id='session-1' AND generation=1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(recorded, "\"no_trusted_team_executor\"", "{recorded}");
+            assert!(!f.screen(session).contains(&marker));
+        } else if matches!(fault, BriefFault::DisconnectAfter | BriefFault::Hold) {
             let status = f.status_until("brief delivery unknown", |s| {
                 s["brief_delivery"] == "brief_delivery_unknown"
             });
