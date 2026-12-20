@@ -2042,7 +2042,7 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
         merged
     };
 
-    let call_mcp_sidecar = |mcp_bin: &str, tool_name: &str, arguments: Value| -> Value {
+    let call_mcp_sidecar_raw = |mcp_bin: &str, tool_name: &str, arguments: Value| -> Value {
         let mut child = spawn::command(mcp_bin)
             .args([
                 "mcp",
@@ -2109,13 +2109,16 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
                     String::from_utf8_lossy(&out.stderr)
                 )
             });
-        let result = &resp_line["result"];
+        resp_line["result"].clone()
+    };
+    let call_mcp_sidecar = |mcp_bin: &str, tool_name: &str, arguments: Value| -> Value {
+        let result = call_mcp_sidecar_raw(mcp_bin, tool_name, arguments.clone());
         assert_eq!(
             result["isError"],
             json!(false),
-            "XC1: {mcp_bin} mcp failed on tool '{tool_name}' with args {arguments}: {resp_line}"
+            "XC1: {mcp_bin} mcp failed on tool '{tool_name}' with args {arguments}: {result}"
         );
-        result.clone()
+        result
     };
 
     let pre_deploy_bin = std::env::var("XMSG_PRE_DEPLOY_BIN")
@@ -2166,6 +2169,15 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
         for sidecar in [pre_ha9_sidecar, deploy_sidecar] {
             recorded_frames.lock().unwrap().clear();
             call_mcp_sidecar(sidecar, "list", list_args.clone());
+            if label == "spoofed" {
+                let send_res = call_mcp_sidecar_raw(sidecar, "send", send_args.clone());
+                assert_eq!(
+                    send_res["isError"],
+                    Value::Bool(true),
+                    "F8: spoofed Claude root send must be refused at receiver: {send_res}"
+                );
+                continue;
+            }
             let send_res = call_mcp_sidecar(sidecar, "send", send_args.clone());
             let send_payload: Value =
                 serde_json::from_str(send_res["content"][0]["text"].as_str().unwrap()).unwrap();
