@@ -14,6 +14,32 @@ use crate::observe_export::{Error, Scope};
 pub const MAX_MESSAGE_BODY_BYTES: usize = 16 * 1024;
 pub const DEFAULT_RETENTION_SECS: u64 = 7 * 86400;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CaptureScope {
+    #[default]
+    #[value(name = "all")]
+    All,
+    #[value(name = "owner_attested_outbound")]
+    OwnerAttestedOutbound,
+}
+
+impl CaptureScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::OwnerAttestedOutbound => "owner_attested_outbound",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "all" => Some(Self::All),
+            "owner_attested_outbound" => Some(Self::OwnerAttestedOutbound),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS message_bodies (
     message_id TEXT PRIMARY KEY,
@@ -36,7 +62,14 @@ BEGIN
 END;
 CREATE TABLE IF NOT EXISTS message_body_policy (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-    retention_secs INTEGER NOT NULL
+    retention_secs INTEGER NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'all'
+);
+CREATE TABLE IF NOT EXISTS message_body_senders (
+    message_id TEXT PRIMARY KEY REFERENCES message_bodies(message_id) ON DELETE CASCADE,
+    issuer TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    capture_scope TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS message_body_audit (
     sequence INTEGER PRIMARY KEY, at INTEGER NOT NULL, peer TEXT NOT NULL,
@@ -44,20 +77,45 @@ CREATE TABLE IF NOT EXISTS message_body_audit (
     response_bytes INTEGER NOT NULL
 );";
 
-/// Applies the daemon's capture policy at startup. `None` turns capture off and deletes
-/// every stored body; `Some(retention)` turns it on and purges bodies older than that.
-/// Returns how many bodies were deleted.
+pub(crate) fn ensure_policy_scope_column(conn: &Connection) -> rusqlite::Result<()> {
+    let has_scope: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('message_body_policy') WHERE name = 'scope')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_scope {
+        conn.execute(
+            "ALTER TABLE message_body_policy ADD COLUMN scope TEXT NOT NULL DEFAULT 'all'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Applies the daemon's capture policy at startup under `CaptureScope::All`.
 pub fn install(conn: &Connection, retention_secs: Option<u64>) -> rusqlite::Result<usize> {
+    install_with_scope(conn, retention_secs.map(|r| (r, CaptureScope::All)))
+}
+
+/// Applies the daemon's capture policy at startup. `None` turns capture off and deletes
+/// every stored body; `Some((retention, scope))` turns it on with `scope` and purges expired bodies.
+/// Returns how many bodies were deleted.
+pub fn install_with_scope(
+    conn: &Connection,
+    policy: Option<(u64, CaptureScope)>,
+) -> rusqlite::Result<usize> {
+    conn.execute_batch(SCHEMA)?;
+    ensure_policy_scope_column(conn)?;
     let tx = conn.unchecked_transaction()?;
-    let deleted = match retention_secs {
+    let deleted = match policy {
         None => {
             tx.execute("DELETE FROM message_body_policy", [])?;
             tx.execute("DELETE FROM message_bodies", [])?
         }
-        Some(retention) => {
+        Some((retention, scope)) => {
             tx.execute(
-                "INSERT OR REPLACE INTO message_body_policy(singleton, retention_secs) VALUES (1, ?1)",
-                [i64::try_from(retention).unwrap_or(i64::MAX)],
+                "INSERT OR REPLACE INTO message_body_policy(singleton, retention_secs, scope) VALUES (1, ?1, ?2)",
+                params![i64::try_from(retention).unwrap_or(i64::MAX), scope.as_str()],
             )?;
             purge(&tx)?
         }
@@ -66,13 +124,19 @@ pub fn install(conn: &Connection, retention_secs: Option<u64>) -> rusqlite::Resu
     Ok(deleted)
 }
 
+fn policy(conn: &Connection) -> rusqlite::Result<Option<(i64, CaptureScope)>> {
+    let row = conn
+        .query_row(
+            "SELECT retention_secs, scope FROM message_body_policy WHERE singleton = 1",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    Ok(row.and_then(|(ret, scope)| CaptureScope::from_db(&scope).map(|s| (ret, s))))
+}
+
 fn retention(conn: &Connection) -> rusqlite::Result<Option<i64>> {
-    conn.query_row(
-        "SELECT retention_secs FROM message_body_policy WHERE singleton = 1",
-        [],
-        |r| r.get(0),
-    )
-    .optional()
+    Ok(policy(conn)?.map(|(ret, _)| ret))
 }
 
 fn cutoff(retention: i64) -> i64 {
@@ -81,16 +145,21 @@ fn cutoff(retention: i64) -> i64 {
 
 pub(crate) const CAPTURE_DISABLED_HEADER: &str = "xmsg-message-capture";
 
-/// Stores an accepted send's body when capture is on; a no-op when it is off.
+/// Stores an accepted send's body when capture is on in `CaptureScope::All`; a no-op when
+/// capture is off or narrowed to `CaptureScope::OwnerAttestedOutbound`.
 pub fn capture(
     conn: &Connection,
     message_id: &str,
     text: &str,
     created_at: i64,
 ) -> rusqlite::Result<()> {
+    let Some((_, CaptureScope::All)) = policy(conn)? else {
+        return Ok(());
+    };
     store(conn, message_id, text, created_at).map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn capture_send(
     conn: &Connection,
     state: &crate::http::AppState,
@@ -99,8 +168,31 @@ pub(crate) fn capture_send(
     created_at: i64,
     sender: Option<&crate::registry::Session>,
     local_addressee: Option<&crate::http::ResolvedTarget>,
+    owner_author: Option<&crate::owner_attested_send::Author>,
 ) -> rusqlite::Result<()> {
-    if store(conn, message_id, text, created_at)? {
+    let Some((_, scope)) = policy(conn)? else {
+        return Ok(());
+    };
+    let attested_owner = owner_author
+        .map(|author| (&author.actor.issuer, &author.actor.subject))
+        .filter(|(issuer, subject)| !issuer.is_empty() && !subject.is_empty());
+    if scope == CaptureScope::OwnerAttestedOutbound && attested_owner.is_none() {
+        return Ok(());
+    }
+    let inserted = store(conn, message_id, text, created_at)?;
+    if let Some((issuer, subject)) = attested_owner {
+        conn.execute(
+            "INSERT OR REPLACE INTO message_body_senders(message_id, issuer, subject, capture_scope)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![message_id, issuer.as_str(), subject.as_str(), scope.as_str()],
+        )?;
+    } else {
+        conn.execute(
+            "DELETE FROM message_body_senders WHERE message_id = ?1",
+            [message_id],
+        )?;
+    }
+    if inserted {
         crate::public_selection::stamp_record_for_attested_parties(
             conn,
             state,
@@ -269,6 +361,109 @@ pub fn export(
     };
     audit(conn, peer, route, message_id, disposition, bytes).map_err(|_| ReadError::Unavailable)?;
     Ok(response)
+}
+
+/// Sender-scoped readback of an owner-attested outbound message body captured under
+/// `CaptureScope::OwnerAttestedOutbound`. Does not fall back to `CaptureScope::All` rows,
+/// does not widen federation `Scope` export, and commits a `message_body_audit` row before
+/// returning.
+pub fn export_sender_readback(
+    conn: &Connection,
+    node: &str,
+    peer: &str,
+    route: &str,
+    message_id: &str,
+    sender_issuer: &str,
+    sender_subject: &str,
+) -> Result<ExportMessageBodyResponse, ReadError> {
+    let refuse = |disposition: &str| {
+        let _ = audit(conn, peer, route, message_id, disposition, 0);
+    };
+    let Some((retention, _scope)) = policy(conn).map_err(|_| ReadError::Unavailable)? else {
+        refuse("disabled");
+        return Err(ReadError::Disabled);
+    };
+    let stored = if sender_issuer.is_empty() || sender_subject.is_empty() {
+        None
+    } else {
+        conn.query_row(
+            "SELECT m.created_at, m.text, m.truncated
+             FROM message_bodies m
+             JOIN message_body_senders s ON s.message_id = m.message_id
+             WHERE m.message_id = ?1
+               AND m.created_at >= ?2
+               AND s.capture_scope = ?3
+               AND s.issuer = ?4
+               AND s.subject = ?5",
+            params![
+                message_id,
+                cutoff(retention),
+                CaptureScope::OwnerAttestedOutbound.as_str(),
+                sender_issuer,
+                sender_subject,
+            ],
+            |r| {
+                Ok(ExportMessageBody {
+                    created_at: r.get(0)?,
+                    text: r.get(1)?,
+                    truncated: r.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| ReadError::Unavailable)?
+    };
+    let endpoints = if stored.is_some() {
+        crate::storage::get_message_endpoints(conn, message_id)
+            .map_err(|_| ReadError::Unavailable)?
+            .map(|(from, to)| {
+                (
+                    crate::observe_export::normalize_message_endpoint(&from).to_owned(),
+                    crate::observe_export::normalize_message_endpoint(&to).to_owned(),
+                )
+            })
+    } else {
+        None
+    };
+    let response = ExportMessageBodyResponse {
+        v: 2,
+        node: node.to_owned(),
+        message_id: message_id.to_owned(),
+        body: stored,
+        endpoints,
+    };
+    let bytes = serde_json::to_vec(&response)
+        .map_err(|_| ReadError::Unavailable)?
+        .len();
+    let disposition = if response.body.is_some() {
+        "released"
+    } else {
+        "empty"
+    };
+    audit(conn, peer, route, message_id, disposition, bytes).map_err(|_| ReadError::Unavailable)?;
+    Ok(response)
+}
+
+#[cfg(test)]
+pub(crate) fn store_sender_body_for_test(
+    conn: &Connection,
+    message_id: &str,
+    text: &str,
+    created_at: i64,
+    author: &crate::owner_attested_send::Author,
+) -> rusqlite::Result<()> {
+    store(conn, message_id, text, created_at)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO message_body_senders(message_id, issuer, subject, capture_scope)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            message_id,
+            author.actor.issuer.as_str(),
+            author.actor.subject.as_str(),
+            CaptureScope::OwnerAttestedOutbound.as_str(),
+        ],
+    )?;
+    Ok(())
 }
 
 fn stored_body(
@@ -781,6 +976,7 @@ mod tests {
                     now,
                     None,
                     Some(&parked),
+                    None,
                 )
                 .unwrap();
                 assert!(stamped(&db, "parked-fixture").is_empty());
@@ -811,6 +1007,7 @@ mod tests {
                     now + 1,
                     Some(&caller(PUBLIC)),
                     Some(&crate::http::ResolvedTarget::Agy(caller(PRIVATE))),
+                    None,
                 )
                 .unwrap();
                 assert!(stamped(&db, &outbound.message_id).is_empty());
@@ -1112,5 +1309,164 @@ mod tests {
             Err(ReadError::Unavailable),
             "a failed audit released the body"
         );
+    }
+
+    fn test_author(issuer: &str, subject: &str) -> crate::owner_attested_send::Author {
+        crate::owner_attested_send::Author {
+            actor: crate::owner_attested_send::Actor {
+                issuer: issuer.to_owned(),
+                subject: subject.to_owned(),
+                display_name: Some("Owner".to_owned()),
+            },
+            node: "dest.node".to_owned(),
+            endpoint: "sess@dest.node".to_owned(),
+            state_epoch: "a".repeat(32),
+            incarnation: 1,
+        }
+    }
+
+    #[test]
+    fn narrow_scope_captures_only_attested_outbound_and_never_upgrades_legacy_all_rows() {
+        let (_dir, state) = body_bus(true);
+        let now = crate::storage::now_epoch_secs();
+        let owner_a = test_author("https://issuer.test", "owner-a");
+
+        // 1. Capture under `all` (both unattested `capture` and attested `capture_send`).
+        {
+            let db = state.db.lock().unwrap();
+            install_with_scope(&db, Some((60, CaptureScope::All))).unwrap();
+            capture(&db, "legacy-unattested", "LEGACY_UNATTESTED", now).unwrap();
+            capture_send(
+                &db,
+                &state,
+                "legacy-attested",
+                "LEGACY_ATTESTED",
+                now,
+                None,
+                None,
+                Some(&owner_a),
+            )
+            .unwrap();
+            assert_eq!(count(&db), 2);
+        }
+
+        // 2. Switch policy from `all` -> `owner_attested_outbound`: older rows must NOT become
+        //    readable via narrow sender readback.
+        {
+            let db = state.db.lock().unwrap();
+            install_with_scope(&db, Some((60, CaptureScope::OwnerAttestedOutbound))).unwrap();
+            for legacy_id in ["legacy-unattested", "legacy-attested"] {
+                let res = export_sender_readback(
+                    &db,
+                    "leaf.node",
+                    "mc",
+                    "mc_sender_readback",
+                    legacy_id,
+                    "https://issuer.test",
+                    "owner-a",
+                )
+                .unwrap();
+                assert!(
+                    res.body.is_none(),
+                    "switching all -> narrow exposed legacy row {legacy_id}"
+                );
+            }
+
+            // 3. Under `owner_attested_outbound`, unattested `capture_send` and `capture` (pushed
+            //    reply) persist NO body; only attested `capture_send` persists.
+            let before = count(&db);
+            capture(&db, "pushed-reply", "REPLY_SHOULD_NOT_STORE", now).unwrap();
+            capture_send(
+                &db,
+                &state,
+                "unattested-send",
+                "NO_AUTHOR",
+                now,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                count(&db),
+                before,
+                "narrow mode stored unattested send or pushed reply"
+            );
+
+            capture_send(
+                &db,
+                &state,
+                "attested-live",
+                "ATTESTED_LIVE",
+                now,
+                None,
+                None,
+                Some(&owner_a),
+            )
+            .unwrap();
+            capture_send(
+                &db,
+                &state,
+                "attested-expired",
+                "ATTESTED_EXPIRED",
+                now - 120,
+                None,
+                None,
+                Some(&owner_a),
+            )
+            .unwrap();
+
+            let own = export_sender_readback(
+                &db,
+                "leaf.node",
+                "mc",
+                "mc_sender_readback",
+                "attested-live",
+                "https://issuer.test",
+                "owner-a",
+            )
+            .unwrap();
+            assert_eq!(own.body.unwrap().text, "ATTESTED_LIVE");
+
+            let cross = export_sender_readback(
+                &db,
+                "leaf.node",
+                "mc",
+                "mc_sender_readback",
+                "attested-live",
+                "https://issuer.test",
+                "owner-b",
+            )
+            .unwrap();
+            assert!(cross.body.is_none(), "cross-owner readback succeeded");
+
+            let expired = export_sender_readback(
+                &db,
+                "leaf.node",
+                "mc",
+                "mc_sender_readback",
+                "attested-expired",
+                "https://issuer.test",
+                "owner-a",
+            )
+            .unwrap();
+            assert!(expired.body.is_none(), "expired body was exported");
+
+            // 4. Disabling retention deletes everything and refuses readback.
+            install_with_scope(&db, None).unwrap();
+            assert_eq!(count(&db), 0);
+            assert_eq!(
+                export_sender_readback(
+                    &db,
+                    "leaf.node",
+                    "mc",
+                    "mc_sender_readback",
+                    "attested-live",
+                    "https://issuer.test",
+                    "owner-a",
+                ),
+                Err(ReadError::Disabled)
+            );
+        }
     }
 }

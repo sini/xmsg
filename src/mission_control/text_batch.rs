@@ -375,8 +375,24 @@ pub(super) async fn run(
     };
 
     let mut now = Vec::new();
+    let mut local_misses = Vec::new();
     let mut misses = Vec::new();
     for item in items {
+        let is_local_leaf = item.seq.is_none() && hub.is_local_leaf(&item.node);
+        if is_local_leaf {
+            if item.receipt.is_some() || masked(&item.node) {
+                now.push((item, Err(Code::NotFoundOrDenied)));
+            } else if issuer
+                .authority
+                .current_sender_readback_identity(&record, &item.node)
+                .is_err()
+            {
+                now.push((item, Err(Code::Forbidden)));
+            } else {
+                local_misses.push(item);
+            }
+            continue;
+        }
         let allowed = if item.seq.is_none() {
             issuer
                 .authority
@@ -399,26 +415,85 @@ pub(super) async fn run(
         }
     }
     // Cache hits are free: the batch is charged once, and only when something is read.
-    if !misses.is_empty()
+    if (!misses.is_empty() || !local_misses.is_empty())
         && hub
             .budgets
             .take(&record, super::budgets::Mode::Transcript, &limits)
             .is_err()
     {
         now.extend(misses.drain(..).map(|item| (item, Err(Code::RateLimited))));
+        now.extend(
+            local_misses
+                .drain(..)
+                .map(|item| (item, Err(Code::RateLimited))),
+        );
     }
     let mut origins = BTreeMap::<String, Vec<TextItem>>::new();
     for item in misses {
         origins.entry(item.node.clone()).or_default().push(item);
     }
-    let mut reads = Vec::new();
+    type OriginRead<'a> = std::pin::Pin<
+        Box<dyn std::future::Future<Output = (String, Vec<(TextItem, Outcome)>)> + Send + 'a>,
+    >;
+    let mut reads: Vec<OriginRead<'_>> = Vec::new();
     let deadline = tokio::time::Instant::now() + READ_WINDOW;
+    if !local_misses.is_empty() {
+        let hub_local = hub.clone();
+        let issuer_local = issuer.clone();
+        let record_local = record.clone();
+        reads.push(Box::pin(async move {
+            let node = local_misses
+                .first()
+                .map(|i| i.node.clone())
+                .unwrap_or_default();
+            let mut answers = Vec::with_capacity(local_misses.len());
+            for item in local_misses {
+                let outcome = if tokio::time::Instant::now() >= deadline {
+                    Err(Code::Deferred)
+                } else {
+                    match issuer_local
+                        .authority
+                        .current_sender_readback_identity(&record_local, &item.node)
+                    {
+                        Ok((sender_issuer, sender_subject)) => {
+                            match tokio::time::timeout_at(
+                                deadline,
+                                hub_local.fetch_sender_message_body(
+                                    &record_local.principal,
+                                    &sender_issuer,
+                                    &sender_subject,
+                                    &item.node,
+                                    &item.message_id,
+                                    "mc_sender_readback_batch",
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(local)) => match issuer_local
+                                    .authority
+                                    .current_sender_readback_identity(&record_local, &item.node)
+                                {
+                                    Ok(_) => Ok(json!(local.body)),
+                                    Err(code) => Err(code),
+                                },
+                                Ok(Err(code)) => Err(code),
+                                Err(_) => Err(Code::Deferred),
+                            }
+                        }
+                        Err(code) => Err(code),
+                    }
+                };
+                answers.push((item, outcome));
+            }
+            (node, answers)
+        }));
+    }
     for (node, items) in origins {
         let fetcher = mask.as_ref().map_err(|_| Code::Internal).and_then(|mask| {
             hub.transcript_fetcher_for(super::transport::grants(&record), &node, mask)
         });
         match fetcher {
-            Ok(fetcher) => reads.push(read_origin(
+            Ok(fetcher) => reads.push(Box::pin(read_origin(
                 fetcher,
                 node,
                 items,
@@ -459,7 +534,7 @@ pub(super) async fn run(
                     }
                     Ok(())
                 },
-            )),
+            ))),
             Err(code) => now.extend(items.into_iter().map(|item| (item, Err(code)))),
         }
     }
@@ -470,8 +545,10 @@ pub(super) async fn run(
     while let Some((node, answers)) = reads.next().await {
         if let Some(epoch) = epoch {
             for (item, outcome) in &answers {
-                if let (None, Ok(text)) = (&item.receipt, outcome) {
-                    hub.text_cache.put(key(item, epoch), text.clone());
+                if !(item.seq.is_none() && hub.is_local_leaf(&node)) {
+                    if let (None, Ok(text)) = (&item.receipt, outcome) {
+                        hub.text_cache.put(key(item, epoch), text.clone());
+                    }
                 }
             }
         }
