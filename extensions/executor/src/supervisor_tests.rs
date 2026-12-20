@@ -7817,7 +7817,10 @@ fn pwb8_rollback_old_status_and_switch_back_clears_stale_brief_failure() {
         Some(crate::protocol::BriefDelivery::BriefDeliveryFailed)
     );
     let status_json = serde_json::to_value(&status).unwrap();
-    assert!(status_json.get("brief_delivery_failure").is_none());
+    assert_eq!(
+        status_json["brief_delivery_failure"],
+        "no_trusted_team_executor"
+    );
 
     // Simulate an old binary updating terminal_brief_delivery to submitted without touching
     // terminal_brief_delivery_failures, then switching back to the new binary: no stale detail.
