@@ -1398,7 +1398,7 @@ async fn tcd3_pr4_two_carrier_stop_with_real_executor_restart_and_audit() {
 
     // Minimal Python3 ACP adapter script that stays alive until signalled.
     let acp_path = root.join("fake-acp.py");
-    let python_bin = which_python3();
+    let python_bin = std::fs::canonicalize(which_python3()).unwrap();
     let acp_log = root.join("acp.log");
     let script = format!(
         "#!{}\nimport json, sys, time\nlog = open({:?}, 'a')\nfor line in sys.stdin:\n    log.write('IN: ' + line); log.flush()\n    req = json.loads(line)\n    mid = req.get('id')\n    m = req.get('method')\n    if m == 'initialize':\n        res = {{'protocolVersion': 1, 'agentCapabilities': {{}}, 'agentInfo': {{'name': 'claude-agent-acp', 'version': '0.108.0'}}}}\n    elif m == 'session/new':\n        res = {{'sessionId': 'native-sess-1', 'models': {{'availableModels': [{{'modelId': 'fixture-native-model', 'name': 'fixture-native-model'}}], 'currentModelId': 'fixture-native-model'}}, 'modes': {{'availableModes': [{{'id': 'default', 'name': 'Default'}}], 'currentModeId': 'default'}}}}\n    elif m == 'session/set_config_option':\n        res = {{'configOptions': [{{'id': 'mode', 'type': 'select', 'currentValue': 'default', 'options': [{{'value': 'default'}}]}}, {{'id': 'model', 'type': 'select', 'currentValue': 'fixture-native-model', 'options': [{{'value': 'fixture-native-model'}}]}}]}}\n    elif m == 'session/prompt':\n        time.sleep(60)\n        res = {{'stopReason': 'end_turn'}}\n    else:\n        res = {{}}\n    out = json.dumps({{'jsonrpc':'2.0','id':mid,'result':res}})\n    log.write('OUT: ' + out + '\\n'); log.flush()\n    sys.stdout.write(out + '\\n')\n    sys.stdout.flush()\nlog.write('EOF\\n'); log.flush()\ntime.sleep(60)\n",
@@ -1406,8 +1406,8 @@ async fn tcd3_pr4_two_carrier_stop_with_real_executor_restart_and_audit() {
         acp_log
     );
     std::fs::write(&acp_path, script).unwrap();
-    std::fs::set_permissions(&acp_path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let acp_sha = sha256_hex(&std::fs::read(&acp_path).unwrap());
+    std::fs::set_permissions(&acp_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let python_sha = sha256_hex(&std::fs::read(&python_bin).unwrap());
 
     let journal_path = root.join("journal.db");
     let life_sock = root.join("life.sock");
@@ -1527,9 +1527,9 @@ async fn tcd3_pr4_two_carrier_stop_with_real_executor_restart_and_audit() {
         },
         "programs": [{
             "pin_id": "claude-acp-v1",
-            "adapter": {"path": acp_path, "sha256": acp_sha},
-            "native": {"path": acp_path, "sha256": acp_sha},
-            "arguments": [],
+            "adapter": {"path": python_bin, "sha256": python_sha},
+            "native": {"path": python_bin, "sha256": python_sha},
+            "arguments": [acp_path],
             "native_mode": "default",
             "model": {"provider": "fixture", "name": "no-model"},
             "native_model_id": "fixture-native-model"
