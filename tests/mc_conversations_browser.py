@@ -1331,7 +1331,7 @@ def cell_send_not_offered(browser, origin, fx):
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
         pi_id = "00000000-0000-4000-8000-000000000099"
-        fx.push({"kind": "endpoint_upserted", "node": WS1, **endpoint(pi_id, WS1, "pi", "pi-helper", act("idle", NOW - 300))})
+        push_endpoint(fx, WS1, pi_id, "pi", "pi-helper", act("idle", NOW - 300))
         agent_button(page, "pi-helper").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
@@ -1345,11 +1345,13 @@ def cell_send_codex_and_agy(browser, origin, fx):
     fx.send_mode = "admit"
     context, page = open_page(browser, origin, fx)
     try:
-        for select_fn, target_id, msg_text in (
-            (lambda: agent_button(page, "docs-review-c1").click(), REVIEW, "Send to Codex session"),
-            (lambda: endpoint_button(page, LAP, NOLABEL).click(), NOLABEL, "Send to agy session"),
+        agy_id = "00000000-0000-4000-8000-0000000000a1"
+        push_endpoint(fx, WS1, agy_id, "agy", "agy-helper", act("idle", NOW - 200))
+        for label, target_id, msg_text in (
+            ("docs-review-c1", REVIEW, "Send to Codex session"),
+            ("agy-helper", agy_id, "Send to agy session"),
         ):
-            select_fn()
+            agent_button(page, label).click()
             composer = page.locator("form[data-composer='send']")
             expect(composer).to_be_visible()
             draft = page.get_by_label("Message to this conversation")
@@ -1365,7 +1367,7 @@ def cell_send_codex_and_agy(browser, origin, fx):
         stale_codex = "00000000-0000-4000-8000-000000000098"
         ep = endpoint(stale_codex, WS1, "codex", "stale-codex", act("idle", NOW - 300))
         ep["activity_stale"] = True
-        fx.push({"kind": "endpoint_upserted", "node": WS1, **ep})
+        fx.push(WS1, {"kind": "endpoint_upserted", "node": WS1, **ep})
         agent_button(page, "stale-codex").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         assert not page.errors, page.errors
