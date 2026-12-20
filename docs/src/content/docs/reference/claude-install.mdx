@@ -11,6 +11,13 @@ import Status from '../../../components/Status.astro';
 the xmsg `PreToolUse`, `PostToolUse`, `SubagentStart` and `SubagentStop` hooks,
 and the xmsg skill. It does not install the binary, start a service, invoke Claude,
 grant additional tool permissions or change project, local or organization settings.
+The installed `PreToolUse` hook omits `permissionDecision` and `updatedInput`, so Claude Code
+prompts normally for xmsg tools and any existing user `deny` or `ask` rules remain untouched.
+To opt in per tool without Home Manager, add explicit entries to `permissions.allow` in
+`~/.claude/settings.json` (for example `"mcp__xmsg__list"`, `"mcp__xmsg__send"`,
+`"mcp__xmsg__reply"`, `"mcp__xmsg__replies"`). Claude child-only `inbox` (and unattested child
+`as_agent` claims) is intentionally unsupported and refused at the receiver; parent session sends,
+replies and attachments are unaffected.
 Native fresh-account Claude discovery is a separate staging check.
 
 ```bash
