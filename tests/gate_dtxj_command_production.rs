@@ -936,6 +936,7 @@ struct Send {
     state: PathBuf,
     handle: String,
     viewer: String,
+    browser_handle: String,
     daemon: Daemon,
     export: Export,
     counted: Counted,
@@ -1006,6 +1007,34 @@ fn leaf_identity(dir: &Path) -> (PathBuf, PathBuf, String, String) {
     let pin = xmsg::fed::spki_sha256_from_der(cert.cert.der()).unwrap();
     let node = xmsg::node::node_name_from_pin(&pin).unwrap();
     (pem, key, pin, node)
+}
+
+fn seed_browser_owner(state: &Path, issuer: &str, name: &str) -> String {
+    let db = rusqlite::Connection::open(state.join("authority.sqlite")).unwrap();
+    let at = xmsg::storage::now_epoch_secs();
+    let handle = URL_SAFE_NO_PAD.encode([77; 32]);
+    let digest: [u8; 32] = Sha256::digest(handle.as_bytes()).into();
+    db.execute(
+        "INSERT OR REPLACE INTO verified_send_names(issuer, subject, name) VALUES (?1, ?2, ?3)",
+        rusqlite::params![issuer, "fixture-subject", name],
+    )
+    .unwrap();
+    let record = json!({
+        "record_id":"fixture-browser-owner","class":"browser","session_id":"fixture-browser-session",
+        "principal":"fixture-owner","on_behalf_of":null,"parent_record":null,
+        "grants":{"kind":"owner"},"policy_generation":0,"created_at":at,"last_used_at":at,
+        "idle_expires_at":at+600,"absolute_expires_at":at+600,"revoked":false
+    });
+    db.execute(
+        "INSERT INTO records(id,digest,record) VALUES (?, ?, ?)",
+        (
+            "fixture-browser-owner",
+            digest.as_slice(),
+            record.to_string(),
+        ),
+    )
+    .unwrap();
+    handle
 }
 
 fn seed_viewer(state: &Path) -> String {
@@ -1145,6 +1174,7 @@ impl Send {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let handle = seed_native_session(&config, &state, &provider.issuer);
         let viewer = seed_viewer(&state);
+        let browser_handle = seed_browser_owner(&state, &provider.issuer, "sini");
         let up = match wire {
             Wire::Leaf | Wire::LeafHub(..) | Wire::LeafNested => true,
             #[cfg(all(target_os = "linux", feature = "test-hooks", feature = "mdns"))]
@@ -1210,6 +1240,7 @@ impl Send {
             state,
             handle,
             viewer,
+            browser_handle,
             daemon,
             export,
             counted,
@@ -3235,6 +3266,117 @@ async fn l12_hub_list_does_not_wait_on_absent_leaves() {
         assert_eq!(absent["status"], "unreachable", "L12: {absent}");
         assert_eq!(absent["detail"], "not connected", "L12: {absent}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn xmsg_773x_http_socket_attributes_browser_owner_and_audit_display() {
+    let send = Send::start().await;
+    let node = send.export.node.clone();
+    let browser_cookie = format!("__Host-mc_session={}", send.browser_handle);
+
+    // Live Claude target
+    let recipient = Sleeper::new();
+    let claude_inbox = inbox();
+    send.daemon
+        .claude("target", recipient.0.id(), X, &claude_inbox.sock);
+    send.daemon.wait_recipient(&format!("{X}@{node}")).await;
+
+    let expected_actor = "sini via Mission Control (MC-attested)";
+
+    let (mut browser_ws, browser_hello) =
+        ws_hello(send.address, (header::COOKIE, browser_cookie), true).await;
+    assert!(
+        browser_hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("send")),
+        "browser owner must be offered send: {browser_hello}"
+    );
+    let mut next_id = 1_u32;
+    let mut browser_send = async |request_id: &str, target: Value, text: &str| -> Value {
+        let prep_id = next_id;
+        next_id += 1;
+        let commit_id = next_id;
+        next_id += 1;
+        let mut prep = Send::prepare_body(request_id, &target, text);
+        prep["id"] = json!(prep_id);
+        browser_ws
+            .send(Message::Text(prep.to_string().into()))
+            .await
+            .unwrap();
+        let prepared = loop {
+            let msg = body(&mut browser_ws).await;
+            if msg["type"] == "prepared" && msg["request_id"] == request_id {
+                break msg;
+            }
+            if msg["type"] == "error" {
+                panic!("browser prepare error: {msg}");
+            }
+        };
+        let commit = json!({
+            "v": 1,
+            "type": "commit",
+            "id": commit_id,
+            "request_id": request_id,
+            "intent": prepared["intent"],
+            "digest": prepared["digest"],
+        });
+        browser_ws
+            .send(Message::Text(commit.to_string().into()))
+            .await
+            .unwrap();
+        loop {
+            let msg = body(&mut browser_ws).await;
+            if msg["type"] == "receipt"
+                && msg["request_id"] == request_id
+                && msg["outcome"] != "effect_unknown"
+            {
+                break msg;
+            }
+            if msg["type"] == "error" {
+                panic!("browser commit error: {msg}");
+            }
+        }
+    };
+
+    // Send as browser owner over HttpSocket
+    let claude_receipt = browser_send(
+        REQUEST_ID,
+        send.target(X, INCARNATION),
+        "Hello Claude from MC",
+    )
+    .await;
+    assert_eq!(claude_receipt["outcome"], "admitted", "{claude_receipt}");
+    {
+        let db = rusqlite::Connection::open(send.state.join("authority.sqlite")).unwrap();
+        let display_raw: String = db
+            .query_row(
+                "SELECT send_display FROM audit WHERE action = 'command_settle' AND request_id = ?1",
+                rusqlite::params![REQUEST_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let display: Value = serde_json::from_str(&display_raw).unwrap();
+        assert_eq!(
+            display["actor"]["name"], "sini",
+            "stored command attribution must name verified browser principal: {display}"
+        );
+    }
+    let claude_msg_id = claude_receipt["message"]["id"].as_str().unwrap();
+    let (status, claude_msg) = send
+        .daemon
+        .http("GET", &format!("/v1/messages/{claude_msg_id}"), None)
+        .await;
+    assert_eq!(status, 200, "{claude_msg}");
+    assert_eq!(
+        claude_msg["fromName"], expected_actor,
+        "Claude message record must carry MC-attested owner label: {claude_msg}"
+    );
+    let claude_wire = claude_inbox.lines.lock().unwrap().concat();
+    assert!(
+        claude_wire.contains(expected_actor),
+        "Claude receiver inbox must show '{expected_actor}': {claude_wire}"
+    );
 }
 
 #[cfg(feature = "read-grpc")]

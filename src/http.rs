@@ -94,6 +94,8 @@ pub struct SendRequest {
     pub from: Option<String>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub(crate) author: Option<crate::owner_attested_send::Author>,
 }
 
 /// `POST /v1/messages/{id}/replies` (A13).
@@ -1310,9 +1312,15 @@ async fn send_handler(
             "awaits_reply requires a local reply-capable sender".into(),
         ));
     }
+    if req.author.is_some() && http_peer(&peer).is_none() {
+        return Err(AppError::BadRequest(
+            "author requires a local socket caller".into(),
+        ));
+    }
     let sender = http_sender(&state, &peer, req.from.as_deref()).await;
-    let res = if let Some(Extension(author)) =
-        author.filter(|_| !req.awaits_reply && req.attachments.is_empty())
+    let attested_author = author.map(|Extension(author)| author).or(req.author);
+    let res = if let Some(author) =
+        attested_author.filter(|_| !req.awaits_reply && req.attachments.is_empty())
     {
         surface::send_owner_attested(
             &state,
@@ -1909,5 +1917,330 @@ mod u5b_tests {
             body["public_read_audit_pruned"], 1,
             "D2/M20: local /healthz must expose public_read_audit_pruned"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn xmsg_773x_owner_attribution_across_claude_codex_agy_and_socket_leaf() {
+        use tokio::io::AsyncReadExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let sess_dir = dir.path().join("sessions");
+        let run_dir = dir.path().join("run");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let claude_id = "11111111-1111-4111-8111-111111111111";
+        let codex_id = "22222222-2222-4222-8222-222222222222";
+        let agy_id = "33333333-3333-4333-8333-333333333333";
+
+        // 1. Live Claude session with inbox Unix socket
+        let claude_sock = run_dir.join("claude.sock");
+        let claude_listener = tokio::net::UnixListener::bind(&claude_sock).unwrap();
+        let claude_lines: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let claude_lines_tx = claude_lines.clone();
+        let claude_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = claude_listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stream.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.ends_with(b"\n") {
+                        break;
+                    }
+                }
+                if let Ok(line) = String::from_utf8(buf) {
+                    claude_lines_tx.lock().unwrap().push(line);
+                }
+            }
+        });
+
+        let pid = std::process::id();
+        let proc_start =
+            crate::process::starttime(Path::new(crate::process::LIVE_PROC_ROOT), pid).unwrap();
+        std::fs::write(
+            sess_dir.join("claude.json"),
+            serde_json::json!({
+                "pid": pid,
+                "sessionId": claude_id,
+                "name": "claude-target",
+                "cwd": "/w",
+                "status": "idle",
+                "kind": "interactive",
+                "startedAt": 1,
+                "updatedAt": 2,
+                "procStart": proc_start,
+                "messagingSocketPath": claude_sock.display().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 2. Database with Codex root (parked so delivery queues cleanly into codex_pending_messages)
+        let db_conn = rusqlite::Connection::open(dir.path().join("xmsg.db")).unwrap();
+        crate::storage::init_db(&db_conn).unwrap();
+        crate::storage::upsert_codex_root(
+            &db_conn,
+            &crate::codex::CodexRootSnapshot {
+                root_id: codex_id.to_string(),
+                codex_home: dir.path().to_path_buf(),
+                owner_pid: pid,
+                owner_starttime: proc_start.clone(),
+                owner_boot_id: None,
+                owner_uid: Some(crate::agent::current_uid()),
+                generation: 1,
+                label: "codex-target".to_string(),
+                cwd: Some("/w".to_string()),
+                registered_at: crate::storage::now_epoch_secs(),
+                rollout_dev: 0,
+                rollout_ino: 0,
+            },
+        )
+        .unwrap();
+        let db = Arc::new(std::sync::Mutex::new(db_conn));
+
+        // 3. Live agy session (no LS address so deliver_or_queue queues into agy_pending_messages)
+        let agy_store = crate::agy::new_agy_store();
+        {
+            let mut lock = agy_store.write().unwrap();
+            let mut info =
+                crate::agy::AgySessionInfo::new(agy_id.to_string(), pid, proc_start.clone(), None);
+            info.label = Some("agy-target".to_string());
+            lock.insert(agy_id.to_string(), info);
+        }
+
+        let kp = rcgen::KeyPair::generate().unwrap();
+        let cert_params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let cert_der = cert_params.self_signed(&kp).unwrap().der().to_vec();
+        let leaf_fed = Arc::new(crate::fed::FedState {
+            discovery: Default::default(),
+            node_name: "local-node".into(),
+            peers: Arc::new(crate::fed::PeersMap::empty()).into(),
+            cert_der,
+            cert_chain_der: vec![],
+            key_der: vec![],
+            rate_limiter: Arc::new(crate::fed::RateLimiter::new(600, 200)),
+            db: db.clone(),
+            sessions_dirs: vec![sess_dir.clone()],
+            agy_config: crate::agy::AgyConfig::default(),
+            agy_store: agy_store.clone(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+            notify_tx: tokio::sync::broadcast::channel(16).0,
+            max_body: 65536,
+            max_attachment_bytes: 65536,
+            is_leaf: true,
+            leaf_principal: Some("mission-control".into()),
+            outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
+            dynamic_tls: Default::default(),
+            reply_ttl: std::time::Duration::from_secs(60),
+            list_queries: Default::default(),
+            plugin_snapshot_cache: Default::default(),
+        });
+
+        let state = Arc::new(AppState {
+            sessions_dirs: vec![sess_dir.clone()],
+            agy_config: crate::agy::AgyConfig::default(),
+            agy_store: agy_store.clone(),
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+            node_name: "local-node".into(),
+            max_body: 65536,
+            max_attachment_bytes: 65536,
+            request_counter: AtomicU64::new(1),
+            db: db.clone(),
+            notify_tx: tokio::sync::broadcast::channel(16).0,
+            reply_ttl: std::time::Duration::from_secs(60),
+            idempotency_ttl: std::time::Duration::from_secs(60),
+            long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            fed_state: None,
+        });
+        let leaf_state = Arc::new(AppState {
+            sessions_dirs: vec![sess_dir],
+            agy_config: crate::agy::AgyConfig::default(),
+            agy_store,
+            pi_store: crate::pi::new_pi_store(),
+            pi_notify_tx: tokio::sync::broadcast::channel(16).0,
+            svc_store: crate::svc::new_svc_store(),
+            svc_notify_tx: tokio::sync::broadcast::channel(16).0,
+            node_name: "local-node".into(),
+            max_body: 65536,
+            max_attachment_bytes: 65536,
+            request_counter: AtomicU64::new(1),
+            db,
+            notify_tx: tokio::sync::broadcast::channel(16).0,
+            reply_ttl: std::time::Duration::from_secs(60),
+            idempotency_ttl: std::time::Duration::from_secs(60),
+            long_poll_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            fed_state: Some(leaf_fed),
+        });
+
+        let http_sock = run_dir.join("http.sock");
+        let ucred_listener =
+            bind_ucred_unix_listener(&http_sock, crate::agent::current_uid(), None).unwrap();
+        let router_for_sock = build_router(state.clone());
+        let http_srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                ucred_listener,
+                router_for_sock.into_make_service_with_connect_info::<HttpPeer>(),
+            )
+            .await;
+        });
+
+        let expected_actor = "sini via Mission Control (MC-attested)";
+        let make_author = |endpoint: &str| crate::owner_attested_send::Author {
+            actor: crate::owner_attested_send::Actor {
+                issuer: "https://issuer.test".to_string(),
+                subject: "owner-sub".to_string(),
+                display_name: Some("sini".to_string()),
+            },
+            node: "local-node".to_string(),
+            endpoint: endpoint.to_string(),
+            state_epoch: "epoch-1".to_string(),
+            incarnation: 1,
+        };
+
+        // Test both HttpSocket and Leaf paths across Claude, Codex, and agy
+        for (target_name, target_id) in
+            [("claude", claude_id), ("codex", codex_id), ("agy", agy_id)]
+        {
+            let sock_key = format!("sock-{target_name}");
+            let author = make_author(&format!("{target_id}@local-node"));
+            let http_sock_clone = http_sock.clone();
+            let target_owned = target_id.to_string();
+            let key_clone = sock_key.clone();
+            let sock_outcome = tokio::task::spawn_blocking(move || {
+                crate::mission_control::send::post(
+                    &http_sock_clone,
+                    &target_owned,
+                    &format!("hello via socket to {target_name}"),
+                    &key_clone,
+                    Some(&author),
+                )
+            })
+            .await
+            .unwrap();
+            let sock_msg_id = match sock_outcome {
+                crate::mission_control::send::SendOutcome::Admitted { id, .. } => id,
+                other => panic!("socket send to {target_name} failed: {other:?}"),
+            };
+
+            let leaf_key = format!("leaf-{target_name}");
+            let leaf_outcome = crate::mission_control::send::post_leaf(
+                build_router(leaf_state.clone()),
+                target_id,
+                &format!("hello via leaf to {target_name}"),
+                &leaf_key,
+                Some(make_author(&format!("{target_id}@local-node"))),
+            )
+            .await;
+            let leaf_msg_id = match leaf_outcome {
+                crate::mission_control::send::SendOutcome::Admitted { id, .. } => id,
+                other => panic!("leaf send to {target_name} failed: {other:?}"),
+            };
+
+            for (path_label, msg_id) in [("socket", sock_msg_id), ("leaf", leaf_msg_id)] {
+                let db = state.db.lock().unwrap();
+                let row = crate::storage::get_message(&db, &msg_id)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{target_name}/{path_label} message missing"));
+                assert_eq!(
+                    row.from_name, expected_actor,
+                    "{target_name}/{path_label} message row must carry verified owner actor"
+                );
+                if target_name == "codex" {
+                    let from_name: String = db
+                        .query_row(
+                            "SELECT from_name FROM pi_pending_messages WHERE id = ?1",
+                            rusqlite::params![msg_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(from_name, expected_actor, "codex/{path_label} pending row");
+                } else if target_name == "agy" {
+                    let from_name: String = db
+                        .query_row(
+                            "SELECT from_name FROM agy_pending_messages WHERE id = ?1",
+                            rusqlite::params![msg_id],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(from_name, expected_actor, "agy/{path_label} pending row");
+                }
+            }
+        }
+
+        // Verify Claude's inbox socket received both deliveries with the attested actor
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let received = claude_lines.lock().unwrap().clone();
+        assert_eq!(received.len(), 2, "claude inbox lines: {received:?}");
+        for line in &received {
+            assert!(
+                line.contains(expected_actor),
+                "claude socket delivery must show '{expected_actor}': {line}"
+            );
+        }
+
+        // Forged `from` in http.sock JSON cannot override attested `author`
+        let forged_body = serde_json::json!({
+            "to": claude_id,
+            "text": "forged from test",
+            "from": "forged-evil",
+            "idempotency_key": "forged-from-key",
+            "author": make_author(&format!("{claude_id}@local-node")),
+        });
+        let resp = send_handler(
+            State(state.clone()),
+            Some(Extension(axum::extract::ConnectInfo(HttpPeer {
+                peer: Some(crate::process::PeerCred::unpinned(
+                    crate::agent::current_uid(),
+                    pid,
+                )),
+            }))),
+            None,
+            Bytes::from(forged_body.to_string()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let latest = claude_lines.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            latest.contains(expected_actor) && !latest.contains("forged-evil"),
+            "forged from must not alter receiver-visible actor: {latest}"
+        );
+
+        // Non-local (TCP) caller supplying `author` in JSON must be refused 400 BadRequest
+        let tcp_err = send_handler(
+            State(state.clone()),
+            Some(Extension(axum::extract::ConnectInfo(HttpPeer {
+                peer: None,
+            }))),
+            None,
+            Bytes::from(forged_body.to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(tcp_err, AppError::BadRequest(_)),
+            "TCP caller with JSON author must be refused BadRequest: {tcp_err:?}"
+        );
+
+        http_srv.abort();
+        claude_srv.abort();
     }
 }

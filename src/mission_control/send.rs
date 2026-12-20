@@ -249,7 +249,7 @@ pub(super) fn executor_binding(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum SendOutcome {
+pub(crate) enum SendOutcome {
     Admitted {
         id: String,
         address: String,
@@ -264,9 +264,21 @@ pub(super) enum SendOutcome {
 
 /// One `POST /v1/messages`. Nothing written is `executor_unreachable`; anything after the first
 /// byte that is not a clear answer is `effect_unknown`, and is never sent again.
-pub(super) fn post(socket: &Path, to: &str, text: &str, key: &str) -> SendOutcome {
-    let body = serde_json::json!({"to": to, "text": text, "from": SENDER, "idempotency_key": key})
-        .to_string();
+pub(crate) fn post(
+    socket: &Path,
+    to: &str,
+    text: &str,
+    key: &str,
+    author: Option<&crate::owner_attested_send::Author>,
+) -> SendOutcome {
+    let mut payload =
+        serde_json::json!({"to": to, "text": text, "from": SENDER, "idempotency_key": key});
+    if let Some(author) = author {
+        if let Ok(value) = serde_json::to_value(author) {
+            payload["author"] = value;
+        }
+    }
+    let body = payload.to_string();
     let request = format!(
         "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -310,7 +322,7 @@ pub(super) fn post(socket: &Path, to: &str, text: &str, key: &str) -> SendOutcom
 
 /// One `POST /v1/messages` through the embedded leaf's router, in process. The body carries no
 /// `from`: the leaf attributes the sender to its own principal.
-pub(super) async fn post_leaf(
+pub(crate) async fn post_leaf(
     router: axum::Router,
     to: &str,
     text: &str,
@@ -768,7 +780,7 @@ mod tests {
         assert!(!text_fits(&"\u{1}".repeat(MAX_TEXT_JSON_BYTES / 6 + 1)));
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            post(&dir.path().join("absent.sock"), "a@n", "t", "k"),
+            post(&dir.path().join("absent.sock"), "a@n", "t", "k", None),
             SendOutcome::Refused("executor_unreachable")
         );
     }
