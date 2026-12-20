@@ -1332,7 +1332,9 @@ def cell_send_not_offered(browser, origin, fx):
     try:
         pi_id = "00000000-0000-4000-8000-000000000099"
         push_endpoint(fx, WS1, pi_id, "pi", "pi-helper", act("idle", NOW - 300))
-        agent_button(page, "pi-helper").click()
+        btn = agent_button(page, "pi-helper")
+        btn.click()
+        expect(btn).to_have_attribute("aria-current", "true")
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
     finally:
