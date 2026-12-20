@@ -2168,8 +2168,13 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
 
         for sidecar in [pre_ha9_sidecar, deploy_sidecar] {
             recorded_frames.lock().unwrap().clear();
-            call_mcp_sidecar(sidecar, "list", list_args.clone());
             if label == "spoofed" {
+                let list_res = call_mcp_sidecar_raw(sidecar, "list", list_args.clone());
+                assert_eq!(
+                    list_res["isError"],
+                    Value::Bool(true),
+                    "64fi: spoofed Claude root list must be refused at receiver: {list_res}"
+                );
                 let send_res = call_mcp_sidecar_raw(sidecar, "send", send_args.clone());
                 assert_eq!(
                     send_res["isError"],
@@ -2178,6 +2183,7 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
                 );
                 continue;
             }
+            call_mcp_sidecar(sidecar, "list", list_args.clone());
             let send_res = call_mcp_sidecar(sidecar, "send", send_args.clone());
             let send_payload: Value =
                 serde_json::from_str(send_res["content"][0]["text"].as_str().unwrap()).unwrap();
