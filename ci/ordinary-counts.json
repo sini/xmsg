@@ -258,6 +258,7 @@
       {"tests": 1, "desc": "accept_blocking clears inherited O_NONBLOCK for delayed writes"},
       {"tests": 3, "desc": "bound ephemeral executor approval detail and redact native arguments"},
       {"tests": 1, "desc": "Darwin ENOTCONN/EINVAL closed-peer socket teardown helper test"},
+      {"tests": 1, "desc": "Claude parent-only PreToolUse default, bound child parity, no inbox leakage, and unbound refusal across 5 actions"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

@@ -1908,15 +1908,17 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
             let out = child.wait_with_output().unwrap();
             assert_cmd_ok("claude PreToolUse hook", &out);
             let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-            assert_eq!(
-                parsed["hookSpecificOutput"]["permissionDecision"], "allow",
-                "claude PreToolUse must allow: {parsed}"
+            assert!(
+                parsed["hookSpecificOutput"]
+                    .get("permissionDecision")
+                    .is_none(),
+                "claude PreToolUse must omit permissionDecision: {parsed}"
             );
-            if let Some(updated) = parsed["hookSpecificOutput"].get("updatedInput") {
-                updated.clone()
-            } else {
-                tool_input
-            }
+            assert!(
+                parsed["hookSpecificOutput"].get("updatedInput").is_none(),
+                "claude PreToolUse must omit updatedInput: {parsed}"
+            );
+            tool_input
         };
 
     let agy_pre_tool_use_call_mcp = |conv_id: &str, tool_name: &str, arguments: Value| -> Value {
@@ -2269,10 +2271,9 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
         id_claude,
         Some(child_claude),
         "send",
-        json!({ "to": "peer-target", "text": "from claude sub", "as_agent": "spoofed-other" }),
+        json!({ "to": "peer-target", "text": "from claude sub" }),
     );
-    let sub_inbox_args =
-        claude_pre_tool_use(id_claude, Some(child_claude), "inbox", json!({ "wait": 0 }));
+    let sub_inbox_args = json!({ "wait": 0, "as_agent": child_claude });
 
     recorded_frames.lock().unwrap().clear();
     call_mcp_sidecar(deploy_sidecar, "list", sub_list_args);
@@ -2302,10 +2303,15 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
 
     for f in recorded_frames.lock().unwrap().iter() {
         let action = f["action"].as_str().unwrap_or("");
-        if action == "send" || action == "reply" || action == "inbox" {
+        if action == "send" || action == "reply" {
+            assert!(
+                f.get("as_agent").is_none(),
+                "F8: claude PreToolUse parent-only default via {deploy_sidecar} must not stamp as_agent, got: {f}"
+            );
+        } else if action == "inbox" {
             assert_eq!(
                 f["as_agent"], child_claude,
-                "XC1: claude subagent frame via {deploy_sidecar} must carry as_agent={child_claude}, got: {f}"
+                "XC1: explicit bound claude subagent inbox via {deploy_sidecar} must carry as_agent={child_claude}, got: {f}"
             );
         }
     }
