@@ -505,12 +505,7 @@ Missing or unusable names use a generic label.
 
 ### Current owner-attributed send path
 
-The current rollout can display **Ada via Mission Control (MC-attested)**, or the generic **Owner** label,
-on a direct send from the signed-in owner through the embedded leaf to an
-exact live Claude session. Those are the supported adapter and transport
-paths today. The recipient checks the configured collector identity, the
-owner's issuer and subject, the target incarnation, and expiry. Existing
-send grants, reply routing, and harness approvals still apply.
+The current rollout displays **Ada via Mission Control (MC-attested)**, or the generic **Owner via Mission Control (MC-attested)** label when no safe display name is available, on sends from the signed-in owner across both the local HTTP socket path and the embedded leaf path to live Claude, Codex, and `agy` sessions. On a host (`http.sock`), owner attribution is trusted at the UID boundary (any process of the owner's account can set it, while TCP and other UIDs are refused); the Kubernetes/embedded-leaf path attests in-process. The presentation label never grants permissions: server-side checks still verify the collector's authenticated session/principal, owner grant, target incarnation, and reply/harness rules.
 
 Ordinary, relayed, and parked deliveries keep their existing presentation.
 The current relayed path cannot carry this owner proof. Both peers must opt

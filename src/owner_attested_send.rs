@@ -122,7 +122,8 @@ pub(crate) struct Inbound {
     pub attestation: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Author {
     pub actor: Actor,
     pub node: String,
@@ -384,10 +385,8 @@ pub(crate) fn valid_display_name(name: &str) -> bool {
         })
 }
 
-pub(crate) fn delivery_label(mark: &Mark, service: &str) -> String {
-    let name = mark
-        .actor
-        .as_ref()
+pub(crate) fn actor_delivery_label(actor: Option<&Actor>, service: &str) -> String {
+    let name = actor
         .and_then(|actor| actor.display_name.as_deref())
         .map(str::trim)
         .filter(|name| valid_display_name(name));
@@ -406,6 +405,10 @@ pub(crate) fn delivery_label(mark: &Mark, service: &str) -> String {
     } else {
         format!("{name} via {service} (workload-attested)")
     }
+}
+
+pub(crate) fn delivery_label(mark: &Mark, service: &str) -> String {
+    actor_delivery_label(mark.actor.as_ref(), service)
 }
 
 #[cfg(test)]
