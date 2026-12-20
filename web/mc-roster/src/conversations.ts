@@ -63,15 +63,30 @@ export interface SendView {
 
 const PLAIN_UUID = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/;
 
+const UNSENDABLE_UNKNOWN_REASONS = new Set([
+  "contradictory",
+  "unverified",
+  "registry_unavailable",
+  "incarnation_ended",
+  "evidence_lost",
+]);
+
 /**
- * UX only: the conversations a send can name (a Claude session's own uuid address with a
- * current activity reading). The server binds and authorizes every send itself.
+ * UX only: the conversations a send can name (a Claude, Codex, or agy session's own uuid address
+ * with a current, non-stale delivery path). The server binds and authorizes every send itself.
  */
 export function sendable(agent: Agent): boolean {
   const at = agent.id.lastIndexOf("@");
-  return agent.harness === "claude" && at > 0 &&
-    agent.id.slice(at + 1) === agent.node && PLAIN_UUID.test(agent.id.slice(0, at)) &&
-    agent.entry.activity !== undefined;
+  const activity = agent.entry.activity;
+  return (agent.harness === "claude" || agent.harness === "codex" || agent.harness === "agy") &&
+    at > 0 &&
+    agent.id.slice(at + 1) === agent.node &&
+    PLAIN_UUID.test(agent.id.slice(0, at)) &&
+    activity !== undefined &&
+    agent.entry.activity_stale !== true &&
+    !(activity.state === "unknown" &&
+      activity.reason !== undefined &&
+      UNSENDABLE_UNKNOWN_REASONS.has(activity.reason));
 }
 
 const HIDDEN = new Set(["removed_retained", "denied"]);

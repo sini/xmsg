@@ -3509,6 +3509,40 @@ def type_draft(page, text):
     page.wait_for_timeout(200)
 
 
+def cell_send_codex_and_agy(run):
+    """Codex and agy sessions with a delivery path can send in Next; without one they stay read-only."""
+    run.fx.send_mode = "admit"
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        agy_id = "00000000-0000-4000-8000-0000000000a1"
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(agy_id, WS1, "agy", "agy-helper", act("working", NOW - 10, 1))})
+        for target_node, target_id, msg_text in (
+            (BOX, BUILD, "Synthetic Next send to Codex"),
+            (WS1, agy_id, "Synthetic Next send to agy"),
+        ):
+            if target_id == agy_id:
+                page.goto(f"{run.origin}{conv_hash(WS1, agy_id)}")
+                expect(page.locator("[data-draft]")).to_be_visible(timeout=5000)
+            before = len(frames_of(run.fx, "prepare"))
+            type_draft(page, msg_text)
+            page.keyboard.press("Enter")
+            expect(send_state(page)).to_have_attribute("data-send-state", "sent", timeout=5000)
+            pr = frames_of(run.fx, "prepare")[before:]
+            assert len(pr) == 1 and pr[0]["verb"] == "send" and pr[0]["target"]["endpoint"] == target_id and \
+                pr[0]["target"]["node"] == target_node and pr[0]["params"] == {"text": msg_text}, pr
+        # Target with no delivery path (activity_stale=True) stays read-only.
+        stale_codex = "00000000-0000-4000-8000-0000000000c2"
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(stale_codex, WS1, "codex", "stale-codex", act("idle", NOW - 10, 1)),
+                     "activity_stale": True})
+        page.goto(f"{run.origin}{conv_hash(WS1, stale_codex)}")
+        expect(page.locator("[data-draft]")).to_have_count(0)
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
 def cell_send_golden(run):
     """The fixture's send presentation is the real server's, field for field: the Rust test
     send_presentation_matches_the_shared_golden checks the same golden against the server's prepare."""
@@ -7539,6 +7573,7 @@ CELLS = {
     "flag-outcomes": cell_flag_outcomes,
     "flag-revoke": cell_flag_revoke,
     "send-golden": cell_send_golden,
+    "send-codex-agy": cell_send_codex_and_agy,
     "send-receipt": cell_send_receipt,
     "scoped-send-reply": cell_scoped_send_reply,
     "message-links": cell_message_links,

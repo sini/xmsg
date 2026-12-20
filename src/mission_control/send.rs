@@ -168,10 +168,13 @@ pub(super) fn resolve(node: Option<&Node>, target: &Target) -> Result<String, &'
         .filter(|(_, at)| *at == target.node)
         .map(|(key, _)| key)
         .ok_or("denied")?;
-    // Only a Claude session's address is shown to name one conversation (Codex root reuse is not
-    // yet tested, so it stays out); a plain uuid excludes forks, subaddresses and services.
+    // Claude, Codex, and agy root sessions with a verified delivery path (plain uuid excludes
+    // forks, subaddresses, and services).
     if descriptor.node != target.node
-        || !matches!(descriptor.harness, Harness::Claude)
+        || !matches!(
+            descriptor.harness,
+            Harness::Claude | Harness::Codex | Harness::Agy
+        )
         || !crate::client::is_uuid_shaped(key)
     {
         return Err("denied");
@@ -605,10 +608,10 @@ mod tests {
             bind(mirror("resolved", &x1, Some(&"f".repeat(32)), Some(3))),
             None
         );
-        // Non-Claude harness, `~N` fork, or stale node on the same node: no binding.
+        // Unsupported harness (Pi), `~N` fork, or stale node on the same node: no binding.
         let non_claude = std::collections::BTreeMap::from([(
             "n1".to_owned(),
-            std::sync::Arc::new(node(vec![endpoint(&x1, Harness::Codex)])),
+            std::sync::Arc::new(node(vec![endpoint(&x1, Harness::Pi)])),
         )]);
         assert_eq!(
             executor_binding(
@@ -671,13 +674,14 @@ mod tests {
         let mut stale = node(vec![endpoint(&x, Harness::Claude)]);
         stale.status = Status::Stale;
         assert_eq!(resolve(Some(&stale), &target(&x)), Err("denied"));
-        for harness in [
-            Harness::Codex,
-            Harness::Pi,
-            Harness::Agy,
-            Harness::Opencode,
-            Harness::Unknown,
-        ] {
+        for harness in [Harness::Codex, Harness::Agy] {
+            let ok_node = node(vec![endpoint(&x, harness.clone())]);
+            assert_eq!(resolve(Some(&ok_node), &target(&x)), Ok(x.clone()));
+            let mut no_activity = node(vec![endpoint(&x, harness)]);
+            no_activity.endpoints[0].activity = None;
+            assert_eq!(resolve(Some(&no_activity), &target(&x)), Err("denied"));
+        }
+        for harness in [Harness::Pi, Harness::Opencode, Harness::Unknown] {
             let other = node(vec![endpoint(&x, harness)]);
             assert_eq!(resolve(Some(&other), &target(&x)), Err("denied"));
         }
