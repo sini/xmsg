@@ -1312,12 +1312,19 @@ async fn send_handler(
             "awaits_reply requires a local reply-capable sender".into(),
         ));
     }
-    if req.author.is_some() && http_peer(&peer).is_none() {
-        return Err(AppError::BadRequest(
-            "author requires a local socket caller".into(),
-        ));
-    }
     let sender = http_sender(&state, &peer, req.from.as_deref()).await;
+    if req.author.is_some() {
+        let is_verified_mc = matches!(
+            &sender,
+            Sender::Session(session)
+                if session.harness == "svc" && session.session_id == "mission-control"
+        );
+        if !is_verified_mc {
+            return Err(AppError::Denied(
+                "author requires a verified mission-control service caller".into(),
+            ));
+        }
+    }
     let attested_author = author.map(|Extension(author)| author).or(req.author);
     let res = if let Some(author) =
         attested_author.filter(|_| !req.awaits_reply && req.attachments.is_empty())
@@ -1968,10 +1975,18 @@ mod u5b_tests {
         let pid = std::process::id();
         let proc_start =
             crate::process::starttime(Path::new(crate::process::LIVE_PROC_ROOT), pid).unwrap();
+        let mut target_child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let target_pid = target_child.id();
+        let target_proc_start =
+            crate::process::starttime(Path::new(crate::process::LIVE_PROC_ROOT), target_pid)
+                .unwrap();
         std::fs::write(
             sess_dir.join("claude.json"),
             serde_json::json!({
-                "pid": pid,
+                "pid": target_pid,
                 "sessionId": claude_id,
                 "name": "claude-target",
                 "cwd": "/w",
@@ -1979,14 +1994,14 @@ mod u5b_tests {
                 "kind": "interactive",
                 "startedAt": 1,
                 "updatedAt": 2,
-                "procStart": proc_start,
+                "procStart": target_proc_start,
                 "messagingSocketPath": claude_sock.display().to_string(),
             })
             .to_string(),
         )
         .unwrap();
 
-        // 2. Database with Codex root (parked so delivery queues cleanly into codex_pending_messages)
+        // 2. Database with Codex root (active so delivery queues cleanly into pi_pending_messages)
         let db_conn = rusqlite::Connection::open(dir.path().join("xmsg.db")).unwrap();
         crate::storage::init_db(&db_conn).unwrap();
         crate::storage::upsert_codex_root(
@@ -1994,8 +2009,8 @@ mod u5b_tests {
             &crate::codex::CodexRootSnapshot {
                 root_id: codex_id.to_string(),
                 codex_home: dir.path().to_path_buf(),
-                owner_pid: pid,
-                owner_starttime: proc_start.clone(),
+                owner_pid: target_pid,
+                owner_starttime: target_proc_start.clone(),
                 owner_boot_id: None,
                 owner_uid: Some(crate::agent::current_uid()),
                 generation: 1,
@@ -2013,8 +2028,12 @@ mod u5b_tests {
         let agy_store = crate::agy::new_agy_store();
         {
             let mut lock = agy_store.write().unwrap();
-            let mut info =
-                crate::agy::AgySessionInfo::new(agy_id.to_string(), pid, proc_start.clone(), None);
+            let mut info = crate::agy::AgySessionInfo::new(
+                agy_id.to_string(),
+                target_pid,
+                target_proc_start,
+                None,
+            );
             info.label = Some("agy-target".to_string());
             lock.insert(agy_id.to_string(), info);
         }
@@ -2050,13 +2069,32 @@ mod u5b_tests {
             plugin_snapshot_cache: Default::default(),
         });
 
+        // 4. Register verified svc:mission-control for this process so http.sock attests it
+        let svc_store = crate::svc::new_svc_store();
+        {
+            let mut lock = svc_store.write().unwrap();
+            lock.insert(
+                "mission-control".to_string(),
+                crate::svc::SvcSessionInfo {
+                    session_id: "mission-control".to_string(),
+                    name: "mission-control".to_string(),
+                    pid,
+                    starttime: proc_start.clone(),
+                    cwd: "/w".to_string(),
+                    registered_at: crate::storage::now_epoch_secs(),
+                    token: 1,
+                    liveness: None,
+                },
+            );
+        }
+
         let state = Arc::new(AppState {
             sessions_dirs: vec![sess_dir.clone()],
             agy_config: crate::agy::AgyConfig::default(),
             agy_store: agy_store.clone(),
             pi_store: crate::pi::new_pi_store(),
             pi_notify_tx: tokio::sync::broadcast::channel(16).0,
-            svc_store: crate::svc::new_svc_store(),
+            svc_store: svc_store.clone(),
             svc_notify_tx: tokio::sync::broadcast::channel(16).0,
             node_name: "local-node".into(),
             max_body: 65536,
@@ -2224,7 +2262,27 @@ mod u5b_tests {
             "forged from must not alter receiver-visible actor: {latest}"
         );
 
-        // Non-local (TCP) caller supplying `author` in JSON must be refused 400 BadRequest
+        // Same-UID non-MC local caller supplying `author` in JSON must be refused Denied
+        svc_store.write().unwrap().clear();
+        let non_mc_err = send_handler(
+            State(state.clone()),
+            Some(Extension(axum::extract::ConnectInfo(HttpPeer {
+                peer: Some(crate::process::PeerCred::unpinned(
+                    crate::agent::current_uid(),
+                    pid,
+                )),
+            }))),
+            None,
+            Bytes::from(forged_body.to_string()),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(non_mc_err, AppError::Denied(_)),
+            "same-UID non-MC caller with JSON author must be refused Denied: {non_mc_err:?}"
+        );
+
+        // Non-local (TCP) caller supplying `author` in JSON must be refused Denied
         let tcp_err = send_handler(
             State(state.clone()),
             Some(Extension(axum::extract::ConnectInfo(HttpPeer {
@@ -2236,11 +2294,13 @@ mod u5b_tests {
         .await
         .unwrap_err();
         assert!(
-            matches!(tcp_err, AppError::BadRequest(_)),
-            "TCP caller with JSON author must be refused BadRequest: {tcp_err:?}"
+            matches!(tcp_err, AppError::Denied(_)),
+            "TCP caller with JSON author must be refused Denied: {tcp_err:?}"
         );
 
         http_srv.abort();
         claude_srv.abort();
+        let _ = target_child.kill();
+        let _ = target_child.wait();
     }
 }

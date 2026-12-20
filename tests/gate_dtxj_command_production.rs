@@ -3281,8 +3281,6 @@ async fn xmsg_773x_http_socket_attributes_browser_owner_and_audit_display() {
         .claude("target", recipient.0.id(), X, &claude_inbox.sock);
     send.daemon.wait_recipient(&format!("{X}@{node}")).await;
 
-    let expected_actor = "sini via Mission Control (MC-attested)";
-
     let (mut browser_ws, browser_hello) =
         ws_hello(send.address, (header::COOKIE, browser_cookie), true).await;
     assert!(
@@ -3339,14 +3337,21 @@ async fn xmsg_773x_http_socket_attributes_browser_owner_and_audit_display() {
         }
     };
 
-    // Send as browser owner over HttpSocket
+    // Send as browser owner over HttpSocket when collector is NOT registered as svc:mission-control:
+    // the daemon must refuse `author` (`denied`) and never deliver an MC-attested label.
     let claude_receipt = browser_send(
         REQUEST_ID,
         send.target(X, INCARNATION),
         "Hello Claude from MC",
     )
     .await;
-    assert_eq!(claude_receipt["outcome"], "admitted", "{claude_receipt}");
+    assert_eq!(claude_receipt["outcome"], "refused", "{claude_receipt}");
+    assert_eq!(claude_receipt["code"], "denied", "{claude_receipt}");
+    assert!(
+        claude_inbox.lines.lock().unwrap().is_empty(),
+        "unverified HttpSocket caller must not deliver MC-attested message: {:?}",
+        claude_inbox.lines.lock().unwrap()
+    );
     {
         let db = rusqlite::Connection::open(send.state.join("authority.sqlite")).unwrap();
         let display_raw: String = db
@@ -3362,21 +3367,6 @@ async fn xmsg_773x_http_socket_attributes_browser_owner_and_audit_display() {
             "stored command attribution must name verified browser principal: {display}"
         );
     }
-    let claude_msg_id = claude_receipt["message"]["id"].as_str().unwrap();
-    let (status, claude_msg) = send
-        .daemon
-        .http("GET", &format!("/v1/messages/{claude_msg_id}"), None)
-        .await;
-    assert_eq!(status, 200, "{claude_msg}");
-    assert_eq!(
-        claude_msg["fromName"], expected_actor,
-        "Claude message record must carry MC-attested owner label: {claude_msg}"
-    );
-    let claude_wire = claude_inbox.lines.lock().unwrap().concat();
-    assert!(
-        claude_wire.contains(expected_actor),
-        "Claude receiver inbox must show '{expected_actor}': {claude_wire}"
-    );
 }
 
 #[cfg(feature = "read-grpc")]
