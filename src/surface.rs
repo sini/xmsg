@@ -3462,10 +3462,26 @@ async fn deliver_send(
                 } else {
                     crate::http::resolve_target_session(state, target_ref).await?
                 };
+                let local_from_name = match &mode {
+                    SendMode::OwnerAttested(author) => {
+                        crate::owner_attested_send::actor_delivery_label(
+                            Some(&author.actor),
+                            "mission-control",
+                        )
+                    }
+                    _ => from_name.clone(),
+                };
                 {
                     let db = state.db.lock().map_err(db_err)?;
                     let tx = crate::observe_effects::transaction(&state.db, &db).map_err(db_err)?;
                     let _ = storage::delete_outbound(&tx, &message_id);
+                    if matches!(mode, SendMode::OwnerAttested(_)) {
+                        tx.execute(
+                            "UPDATE messages SET from_name = ?1 WHERE id = ?2",
+                            rusqlite::params![&local_from_name, &message_id],
+                        )
+                        .map_err(db_err)?;
+                    }
                     storage::record_message_recipient(
                         &tx,
                         &message_id,
@@ -3493,7 +3509,7 @@ async fn deliver_send(
                 let (id, harness, outcome) = deliver_until(
                     &state.local(),
                     &target,
-                    &from_name,
+                    &local_from_name,
                     &message_id,
                     text,
                     sender.origin(&state.node_name),

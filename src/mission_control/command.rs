@@ -2556,12 +2556,14 @@ impl Issuer {
                 (Ok((_, None)), Some(plane_a::SendConfig::Contracts(_))) => {
                     SendOutcome::Refused("denied")
                 }
-                (Ok((to, _)), Some(plane_a::SendConfig::HttpSocket(socket))) => {
+                (Ok((to, author)), Some(plane_a::SendConfig::HttpSocket(socket))) => {
                     let socket = socket.clone();
                     let (text, key) = (send.params.text.clone(), key.clone());
-                    tokio::task::spawn_blocking(move || plane_a::post(&socket, &to, &text, &key))
-                        .await
-                        .unwrap_or(SendOutcome::EffectUnknown)
+                    tokio::task::spawn_blocking(move || {
+                        plane_a::post(&socket, &to, &text, &key, author.as_ref())
+                    })
+                    .await
+                    .unwrap_or(SendOutcome::EffectUnknown)
                 }
                 // Starting, failed or exited: nothing is called.
                 (Ok((to, author)), Some(plane_a::SendConfig::Leaf(_))) => {
