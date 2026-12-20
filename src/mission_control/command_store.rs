@@ -548,7 +548,7 @@ pub(super) fn held_decline_page(
     })
 }
 
-#[cfg(any(test, feature = "mc-contracts"))]
+#[cfg(feature = "mc-contracts")]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct ExecutorDecisionFact {
     pub sequence: i64,
@@ -565,7 +565,7 @@ pub(super) struct ExecutorDecisionFact {
     pub delegation_ref: Option<String>,
 }
 
-#[cfg(any(test, feature = "mc-contracts"))]
+#[cfg(feature = "mc-contracts")]
 pub(super) struct ExecutorDecisionPage {
     pub facts: Vec<ExecutorDecisionFact>,
     pub through: i64,
@@ -573,7 +573,7 @@ pub(super) struct ExecutorDecisionPage {
     pub gap: bool,
 }
 
-#[cfg(any(test, feature = "mc-contracts"))]
+#[cfg(feature = "mc-contracts")]
 pub(super) struct ExecutorDecisionWindow<'a> {
     pub scopes_json: &'a str,
     pub masks_json: &'a str,
@@ -586,7 +586,7 @@ pub(super) struct ExecutorDecisionWindow<'a> {
 }
 
 /// Terminal executor decisions and choices only. Newest-first with bounded `before` cursor.
-#[cfg(any(test, feature = "mc-contracts"))]
+#[cfg(feature = "mc-contracts")]
 pub(super) fn executor_decision_page(
     conn: &Connection,
     window: ExecutorDecisionWindow<'_>,
