@@ -221,6 +221,31 @@ impl Authority {
         self.locked()
             .is_ok_and(|state| state.allows_message_body(record, node))
     }
+
+    pub(super) fn current_sender_readback_identity(
+        &self,
+        record: &Record,
+        node: &str,
+    ) -> std::result::Result<(String, String), super::request::Code> {
+        use super::request::Code;
+        let state = self.locked().map_err(|_| Code::Internal)?;
+        let current = state
+            .command_record(&record.record_id)
+            .map_err(|_| Code::Forbidden)?;
+        if current.policy_generation != record.policy_generation
+            || !state.allows_message_body(&current, Some(node))
+        {
+            return Err(Code::Forbidden);
+        }
+        if state.node_masked(node) {
+            return Err(Code::NotFoundOrDenied);
+        }
+        let actor = state
+            .owner_send_actor(&current)
+            .map_err(|_| Code::Internal)?
+            .ok_or(Code::Forbidden)?;
+        Ok((actor.issuer, actor.subject))
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

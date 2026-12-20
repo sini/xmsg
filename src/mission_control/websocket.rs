@@ -1018,7 +1018,42 @@ async fn session(
                                 }
                                 let mut expected_poll: Option<Arc<super::public_projection::Poll>> =
                                     None;
-                                let fetched = if body_fetch {
+                                let fetched = if body_fetch && hub.is_local_leaf(&node) {
+                                    match issuer
+                                        .authority
+                                        .current_sender_readback_identity(&record, &node)
+                                    {
+                                        Ok((sender_issuer, sender_subject)) => {
+                                            let resp = hub
+                                                .fetch_sender_message_body(
+                                                    &record.principal,
+                                                    &sender_issuer,
+                                                    &sender_subject,
+                                                    &node,
+                                                    &message_id,
+                                                    "mc_sender_readback",
+                                                )
+                                                .await;
+                                            match issuer
+                                                .authority
+                                                .current_sender_readback_identity(&record, &node)
+                                            {
+                                                Ok(_) => resp.map(|resp| {
+                                                    json!({
+                                                        "v": 1,
+                                                        "type": "message_body",
+                                                        "re": id,
+                                                        "node": resp.node,
+                                                        "message_id": resp.message_id,
+                                                        "body": resp.body,
+                                                    })
+                                                }),
+                                                Err(code) => Err(code),
+                                            }
+                                        }
+                                        Err(code) => Err(code),
+                                    }
+                                } else if body_fetch {
                                     hub.fetch_message_body(grants(&record), &node, &message_id, &masked)
                                         .await
                                         .map(|resp| json!({

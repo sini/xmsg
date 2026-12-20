@@ -514,6 +514,15 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_CAPTURE_MESSAGE_BODIES")]
     pub capture_message_bodies: bool,
 
+    /// Which messages `--capture-message-bodies` retains (`all` or `owner_attested_outbound`)
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = xmsg::message_body::CaptureScope::All,
+        requires = "capture_message_bodies"
+    )]
+    pub capture_message_bodies_scope: xmsg::message_body::CaptureScope,
+
     /// Keep exact local recipient copies of authenticated direct inbound messages.
     #[arg(
         long,
@@ -2080,6 +2089,7 @@ fn embedded_leaf(
             "--leaf-principal".into(),
             xmsg::mission_control::LEAF_PRINCIPAL.into(),
         ];
+        let body_retention = config.effective_body_retention_secs();
         for (flag, value) in [
             ("--fed-cert", config.cert),
             ("--fed-key", config.key),
@@ -2094,6 +2104,17 @@ fn embedded_leaf(
         ] {
             argv.push(flag.into());
             argv.push(value.into());
+        }
+        if let Some(retention) = body_retention {
+            argv.push("--capture-message-bodies".into());
+            argv.push("--capture-message-bodies-scope".into());
+            argv.push(
+                xmsg::message_body::CaptureScope::OwnerAttestedOutbound
+                    .as_str()
+                    .into(),
+            );
+            argv.push("--message-body-retention-secs".into());
+            argv.push(retention.to_string().into());
         }
         // The collector's environment configures the collector, never the leaf it embeds.
         let matches = ServeArgs::command()
@@ -2495,10 +2516,12 @@ async fn run_serve(
     let idempotency_ttl = Duration::from_secs(args.idempotency_ttl);
     {
         let conn = db.lock().map_err(|_| "database lock poisoned")?;
-        let deleted = xmsg::message_body::install(
+        let deleted = xmsg::message_body::install_with_scope(
             &conn,
-            args.capture_message_bodies
-                .then_some(args.message_body_retention_secs),
+            args.capture_message_bodies.then_some((
+                args.message_body_retention_secs,
+                args.capture_message_bodies_scope,
+            )),
         )
         .map_err(|e| format!("failed to apply the message body capture policy: {e}"))?;
         xmsg::recipient_body::install(&conn, args.capture_recipient_message_bodies)?;

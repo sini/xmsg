@@ -1642,6 +1642,7 @@ pub async fn run_with_listener(
         let hub = crate::mission_control::upstream::ReadHub::new(&issuer.config().session_limits)
             .map_err(|_| Error::Storage)?;
         hub.set_history_store(store.clone());
+        attach_local_leaf(&hub, issuer);
         hub.set_transcript_fetcher(client.clone());
         hub.set_harness_transcript_client(client.clone());
         for view in store.view(None, 200)? {
@@ -1767,6 +1768,27 @@ pub async fn run_with_listener(
         let _ = tokio::time::timeout(LEAF_DRAIN, exited).await;
     }
     result
+}
+
+fn attach_local_leaf(
+    hub: &crate::mission_control::upstream::ReadHub,
+    issuer: &crate::mission_control::Issuer,
+) {
+    if let Some((config, _)) = issuer.send_leaf() {
+        if let Ok(leaf_node) = leaf_node_name(&config.cert) {
+            hub.set_local_leaf(leaf_node, config.state_dir.join("xmsg.db"));
+        }
+    }
+}
+
+fn leaf_node_name(cert_path: &std::path::Path) -> Result<String, Error> {
+    use rustls::pki_types::pem::PemObject;
+    let pem = std::fs::read(cert_path).map_err(|_| Error::Configuration("leaf cert".into()))?;
+    let leaf = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
+        .next()
+        .ok_or_else(|| Error::Configuration("empty leaf cert".into()))?
+        .map_err(|_| Error::Configuration("invalid leaf cert".into()))?;
+    crate::node::node_name_from_cert(&leaf).map_err(Error::Configuration)
 }
 
 /// Starts the embedded leaf without holding up the collector. Send is published only while the

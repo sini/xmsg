@@ -1204,3 +1204,146 @@ async fn interrupted_text_batch_retries_only_with_the_current_grant() {
     assert!(!has_text(&response), "{response}");
     assert_eq!(source.batches(), 3, "revoked origin read was sent again");
 }
+
+#[tokio::test]
+async fn local_leaf_sender_readback_enforces_owner_revocation_expiry_and_no_mixed_cache() {
+    let source = Arc::new(Stub::default());
+    let h = harness(&["fixture.node"], source).await;
+    let leaf_dir = tempfile::tempdir().unwrap();
+    let leaf_db = leaf_dir.path().join("xmsg.db");
+    let now = now_epoch_secs();
+
+    let owner_a_issuer = h._oidc.issuer();
+    let owner_a_subject = "transport-owner".to_owned();
+    let owner_a = h
+        .issuer
+        .authority
+        .login("alice@example.org", &owner_a_issuer, &owner_a_subject, None)
+        .unwrap();
+
+    let author_a = crate::owner_attested_send::Author {
+        actor: crate::owner_attested_send::Actor {
+            issuer: owner_a_issuer.clone(),
+            subject: owner_a_subject.clone(),
+            display_name: Some("Owner A".to_owned()),
+        },
+        node: "fixture.node".to_owned(),
+        endpoint: "11111111-1111-4111-8111-111111111111@fixture.node".to_owned(),
+        state_epoch: "e".repeat(32),
+        incarnation: 1,
+    };
+    let author_b = crate::owner_attested_send::Author {
+        actor: crate::owner_attested_send::Actor {
+            issuer: owner_a_issuer.clone(),
+            subject: "other-owner-sub".to_owned(),
+            display_name: Some("Owner B".to_owned()),
+        },
+        ..author_a.clone()
+    };
+    {
+        let db = rusqlite::Connection::open(&leaf_db).unwrap();
+        crate::storage::init_db(&db).unwrap();
+        crate::message_body::install_with_scope(
+            &db,
+            Some((60, crate::message_body::CaptureScope::OwnerAttestedOutbound)),
+        )
+        .unwrap();
+        crate::message_body::store_sender_body_for_test(
+            &db,
+            "leaf-own",
+            "LEAF_OWNER_BODY",
+            now,
+            &author_a,
+        )
+        .unwrap();
+        crate::message_body::store_sender_body_for_test(
+            &db,
+            "leaf-other-owner",
+            "LEAF_OTHER_OWNER_BODY",
+            now,
+            &author_b,
+        )
+        .unwrap();
+        crate::message_body::store_sender_body_for_test(
+            &db,
+            "leaf-expired",
+            "LEAF_EXPIRED_BODY",
+            now - 120,
+            &author_a,
+        )
+        .unwrap();
+    }
+    h.hub
+        .set_local_leaf("leaf.node".to_owned(), leaf_db.clone());
+
+    // 1. Owner A reads own body in both single and batch; expired body is hidden.
+    let (mut sock_a, _) = connect_text(&h.collector, &owner_a.handle, true).await;
+    send(&mut sock_a, single_body(1, "leaf.node", "leaf-own")).await;
+    let single = response_for(&mut sock_a, 1).await;
+    assert_eq!(single["body"]["text"], "LEAF_OWNER_BODY", "{single}");
+    let batch_own = read_batch(&mut sock_a, 2, &[("leaf.node", "leaf-own", None)]).await;
+    assert_eq!(
+        batch_own[0]["body"]["text"], "LEAF_OWNER_BODY",
+        "{batch_own:?}"
+    );
+
+    send(&mut sock_a, single_body(3, "leaf.node", "leaf-expired")).await;
+    let single_exp = response_for(&mut sock_a, 3).await;
+    assert!(!has_text(&single_exp), "{single_exp}");
+    let batch_exp = read_batch(&mut sock_a, 4, &[("leaf.node", "leaf-expired", None)]).await;
+    assert!(!has_text(&batch_exp[0]), "{batch_exp:?}");
+
+    // 2. Destination restart (node state update on fixture.node) does NOT erase source-side sender
+    //    history.
+    h.hub.apply_node(node("fixture.node"), now);
+    send(&mut sock_a, single_body(5, "leaf.node", "leaf-own")).await;
+    let after_restart = response_for(&mut sock_a, 5).await;
+    assert_eq!(
+        after_restart["body"]["text"], "LEAF_OWNER_BODY",
+        "{after_restart}"
+    );
+
+    // 3. Cross-owner (Owner A reading Owner B's message) gets empty body in single and batch.
+    send(&mut sock_a, single_body(6, "leaf.node", "leaf-other-owner")).await;
+    let cross_single = response_for(&mut sock_a, 6).await;
+    assert!(!has_text(&cross_single), "{cross_single}");
+    let cross_batch = read_batch(&mut sock_a, 7, &[("leaf.node", "leaf-other-owner", None)]).await;
+    assert!(!has_text(&cross_batch[0]), "{cross_batch:?}");
+
+    // 4. Non-OIDC-owner session (native token without Browser OIDC actor) is refused in both
+    //    single and batch.
+    let (mut sock_v, _) = h.connect(&h.native.handle).await;
+    send(&mut sock_v, single_body(8, "leaf.node", "leaf-own")).await;
+    let v_single = response_for(&mut sock_v, 8).await;
+    assert_eq!(v_single["code"], "forbidden", "{v_single}");
+    let v_batch = read_batch(&mut sock_v, 9, &[("leaf.node", "leaf-own", None)]).await;
+    assert_eq!(v_batch[0]["code"], "forbidden", "{v_batch:?}");
+
+    // 5. Revocation of Owner A takes effect immediately (no stale TextCache).
+    h.issuer
+        .authority
+        .revoke(&owner_a.record.record_id)
+        .unwrap();
+    send(&mut sock_a, single_body(10, "leaf.node", "leaf-own")).await;
+    let rev_single = response_for(&mut sock_a, 10).await;
+    assert!(!has_text(&rev_single), "{rev_single}");
+
+    // 6. Disabling retention at the source leaf returns `capture_disabled` for a live Owner.
+    let owner_a2 = h
+        .issuer
+        .authority
+        .login("alice@example.org", &owner_a_issuer, &owner_a_subject, None)
+        .unwrap();
+    {
+        let db = rusqlite::Connection::open(&leaf_db).unwrap();
+        crate::message_body::install_with_scope(&db, None).unwrap();
+    }
+    let (mut sock_a2, _) = connect_text(&h.collector, &owner_a2.handle, true).await;
+    send(&mut sock_a2, single_body(11, "leaf.node", "leaf-own")).await;
+    let dis_single = response_for(&mut sock_a2, 11).await;
+    assert_eq!(dis_single["code"], "not_found_or_denied", "{dis_single}");
+    assert!(!has_text(&dis_single), "{dis_single}");
+    let dis_batch = read_batch(&mut sock_a2, 12, &[("leaf.node", "leaf-own", None)]).await;
+    assert_eq!(dis_batch[0]["code"], "not_found_or_denied", "{dis_batch:?}");
+    assert!(!has_text(&dis_batch[0]), "{dis_batch:?}");
+}
