@@ -2262,53 +2262,36 @@ async fn handle_agent_frame_in_request(
             within,
             limit,
             tag,
+            as_agent,
             codex_session,
             codex_thread,
             codex_turn,
             ..
         } => {
-            let codex_check = match &caller_trace {
-                Ok(CallerTrace::CodexOwner {
-                    owner_pid,
-                    owner_starttime,
-                }) => resolve_codex_mcp_caller_and_drain(
-                    state,
-                    *owner_pid,
-                    owner_starttime,
-                    codex_session.as_deref(),
-                    codex_thread.as_deref(),
-                    codex_turn.as_deref(),
-                    false,
-                ).await
-                .map(|_| ()),
-                _ if codex_session.is_some() || codex_thread.is_some() => {
-                    Err(AppError::NotRecipient(
-                        "codex runtime metadata rejected: caller does not descend from a trusted --codex-exe process"
-                            .to_string(),
-                    ))
-                }
-                _ => Ok(()),
+            authorize_list_or_replies_caller(
+                state,
+                caller_trace,
+                as_agent.as_deref(),
+                codex_session.as_deref(),
+                codex_thread.as_deref(),
+                codex_turn.as_deref(),
+            )
+            .await?;
+            let query = surface::ListQuery {
+                name,
+                node,
+                kind,
+                status,
+                within,
+                limit,
+                host: None,
+                tag,
             };
-            match codex_check {
-                Ok(()) => {
-                    let query = surface::ListQuery {
-                        name,
-                        node,
-                        kind,
-                        status,
-                        within,
-                        limit,
-                        host: None,
-                        tag,
-                    };
-                    surface::list(state, &query).await.map(|r| {
-                        let mut value = serde_json::to_value(r).expect("list serializes");
-                        value["status"] = serde_json::json!("ok");
-                        value
-                    })
-                }
-                Err(e) => Err(e),
-            }
+            surface::list(state, &query).await.map(|r| {
+                let mut value = serde_json::to_value(r).expect("list serializes");
+                value["status"] = serde_json::json!("ok");
+                value
+            })
         }
         AgentFrame::Attach {
             name,
@@ -2637,6 +2620,7 @@ async fn handle_agent_frame_in_request(
             message_id,
             wait,
             after,
+            as_agent,
             codex_session,
             codex_thread,
             codex_turn,
@@ -2688,36 +2672,18 @@ async fn handle_agent_frame_in_request(
                     let _ = tokio::time::timeout_at(deadline, notifications.recv()).await;
                 }
             }
-            let codex_check = match &caller_trace {
-                Ok(CallerTrace::CodexOwner {
-                    owner_pid,
-                    owner_starttime,
-                }) => resolve_codex_mcp_caller_and_drain(
-                    state,
-                    *owner_pid,
-                    owner_starttime,
-                    codex_session.as_deref(),
-                    codex_thread.as_deref(),
-                    codex_turn.as_deref(),
-                    false,
-                ).await
-                .map(|_| ()),
-                _ if codex_session.is_some() || codex_thread.is_some() => {
-                    Err(AppError::NotRecipient(
-                        "codex runtime metadata rejected: caller does not descend from a trusted --codex-exe process"
-                            .to_string(),
-                    ))
-                }
-                _ => Ok(()),
-            };
-            match codex_check {
-                Ok(()) => {
-                    surface::replies(state, &message_id, after.unwrap_or(0), wait.unwrap_or(0))
-                        .await
-                        .map(|r| serde_json::json!({ "status": "ok", "replies": r }))
-                }
-                Err(e) => Err(e),
-            }
+            authorize_list_or_replies_caller(
+                state,
+                caller_trace,
+                as_agent.as_deref(),
+                codex_session.as_deref(),
+                codex_thread.as_deref(),
+                codex_turn.as_deref(),
+            )
+            .await?;
+            surface::replies(state, &message_id, after.unwrap_or(0), wait.unwrap_or(0))
+                .await
+                .map(|r| serde_json::json!({ "status": "ok", "replies": r }))
         }
         AgentFrame::Inbox {
             wait,
@@ -3175,6 +3141,45 @@ pub fn apply_codex_revoke(
         "session_id": sid,
         "revoked": revoked,
     }))
+}
+
+/// Enforces Codex and `as_agent` caller checks on `list` and `replies` while preserving
+/// unattributed (`as_agent: None`) reads on `agent.sock`.
+async fn authorize_list_or_replies_caller(
+    state: &AppState,
+    caller_trace: Result<CallerTrace, AppError>,
+    as_agent: Option<&str>,
+    codex_session: Option<&str>,
+    codex_thread: Option<&str>,
+    codex_turn: Option<&str>,
+) -> Result<(), AppError> {
+    match caller_trace {
+        Ok(CallerTrace::CodexOwner {
+            owner_pid,
+            ref owner_starttime,
+        }) => resolve_codex_mcp_caller_and_drain(
+            state,
+            owner_pid,
+            owner_starttime,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            false,
+        )
+        .await
+        .map(|_| ()),
+        _ if codex_session.is_some() || codex_thread.is_some() => Err(AppError::NotRecipient(
+            "codex runtime metadata rejected: caller does not descend from a trusted --codex-exe process"
+                .to_string(),
+        )),
+        Ok(CallerTrace::Session(parent)) | Ok(CallerTrace::SessionWithReg(parent, _))
+            if as_agent.is_some() =>
+        {
+            resolve_as_agent(state, parent, as_agent, false).map(|_| ())
+        }
+        Err(e) if as_agent.is_some() => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Resolves `as_agent` against `parent` in `subagents` (HA9-A §2.3 step 3, E1, E2, D1, D5, D6).

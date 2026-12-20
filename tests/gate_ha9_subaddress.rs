@@ -2639,3 +2639,197 @@ async fn test_ng1_38_subagent_liveness_stop_idle_ttl_and_parent_park() {
         "event=end must remove OpenCode child session from live and inactive recipient lists: live={live_after_end:?} inactive={inactive_after_end:?}"
     );
 }
+
+// =============================================================================
+// xmsg-64fi: Negative contract test — an unbound caller presenting only an
+// existing child's `agent_id` is refused across send/reply/inbox/list/replies,
+// never treated as the parent, and never shown the parent's or a sibling's inbox.
+// =============================================================================
+#[tokio::test]
+async fn test_64fi_unbound_caller_child_id_refused_all_actions() {
+    let h = Ha9Harness::start(3600).await;
+    let p_sock = SocketListener::start("p_inbox_64fi").await;
+    let r_sock = SocketListener::start("r_inbox_64fi").await;
+
+    let p_id = h
+        .register_claude(4000, "claude-p", "parent-p", &p_sock.sock_path)
+        .await;
+    let r_id = h
+        .register_claude(5000, "claude-r", "peer-r", &r_sock.sock_path)
+        .await;
+
+    // Bind two children under parent P (PID 4000): C1 and sibling C2.
+    h.set_caller_parent(4000);
+    let c1_id = "11111111111111111";
+    let c2_id = "22222222222222222";
+    for (cid, name) in [(c1_id, "child-one"), (c2_id, "child-two")] {
+        let start_resp = h
+            .agent_frame(json!({
+                "action": "subagent",
+                "event": "start",
+                "agent_id": cid,
+                "name": name,
+            }))
+            .await;
+        assert_eq!(start_resp["status"], "ok", "{start_resp}");
+    }
+
+    // Seed messages from peer R (PID 5000) to parent P, child C1, and sibling C2.
+    h.set_caller_parent(5000);
+    let seed_parent = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": &p_id,
+            "text": "seed-for-parent",
+        }))
+        .await;
+    assert_eq!(seed_parent["status"], "ok", "{seed_parent}");
+    let seed_msg_id = seed_parent["message_id"].as_str().unwrap().to_string();
+
+    let seed_c1 = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": format!("{p_id}/{c1_id}"),
+            "text": "seed-for-c1-secret",
+        }))
+        .await;
+    assert_eq!(seed_c1["status"], "ok", "{seed_c1}");
+
+    let seed_c2 = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": format!("{p_id}/{c2_id}"),
+            "text": "seed-for-c2-secret",
+        }))
+        .await;
+    assert_eq!(seed_c2["status"], "ok", "{seed_c2}");
+
+    // Switch to an unbound caller (PID 9999, not descending from any registered session)
+    // presenting ONLY existing child C1's `agent_id`.
+    h.set_caller_parent(9999);
+    for (action, frame) in [
+        (
+            "send",
+            json!({
+                "action": "send",
+                "to": &r_id,
+                "text": "spoofed-send-as-c1",
+                "as_agent": c1_id,
+            }),
+        ),
+        (
+            "reply",
+            json!({
+                "action": "reply",
+                "message_id": &seed_msg_id,
+                "text": "spoofed-reply-as-c1",
+                "as_agent": c1_id,
+            }),
+        ),
+        (
+            "inbox",
+            json!({
+                "action": "inbox",
+                "wait": 0,
+                "as_agent": c1_id,
+            }),
+        ),
+        (
+            "list",
+            json!({
+                "action": "list",
+                "as_agent": c1_id,
+            }),
+        ),
+        (
+            "replies",
+            json!({
+                "action": "replies",
+                "message_id": &seed_msg_id,
+                "wait": 0,
+                "as_agent": c1_id,
+            }),
+        ),
+    ] {
+        let resp = h.agent_frame(frame).await;
+        assert_eq!(
+            resp["status"], "error",
+            "64fi: unbound caller presenting only child agent_id must be refused for '{action}': {resp}"
+        );
+        assert_eq!(
+            resp["error"], "denied",
+            "64fi: unbound caller presenting only child agent_id must return 'denied' for '{action}': {resp}"
+        );
+        assert!(
+            resp.get("messages").is_none()
+                && resp.get("recipients").is_none()
+                && resp.get("replies").is_none(),
+            "64fi: refused '{action}' must not leak messages/recipients/replies: {resp}"
+        );
+    }
+
+    // Peer R must not have received anything from the unbound caller (neither as P nor as P/C1),
+    // and seed_msg_id must have zero replies.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        r_sock.received_lines.lock().await.is_empty(),
+        "64fi: unbound caller send must not deliver to peer R: {:?}",
+        r_sock.received_lines.lock().await
+    );
+    h.set_caller_parent(5000);
+    let replies_check = h
+        .agent_frame(json!({
+            "action": "replies",
+            "message_id": &seed_msg_id,
+            "wait": 0,
+        }))
+        .await;
+    assert_eq!(replies_check["status"], "ok", "{replies_check}");
+    assert!(
+        replies_check["replies"].as_array().unwrap().is_empty(),
+        "64fi: unbound caller reply must not be recorded: {replies_check}"
+    );
+
+    // Switch back to bound parent P (PID 4000): C1 and C2's inboxes must still hold their
+    // untouched seeded messages (not drained or leaked to the unbound caller).
+    h.set_caller_parent(4000);
+    let c1_inbox = h
+        .agent_frame(json!({
+            "action": "inbox",
+            "wait": 0,
+            "as_agent": c1_id,
+        }))
+        .await;
+    assert_eq!(c1_inbox["status"], "ok", "{c1_inbox}");
+    let c1_msgs = c1_inbox["messages"].as_array().unwrap();
+    assert_eq!(c1_msgs.len(), 1, "C1 inbox must remain intact: {c1_inbox}");
+    assert!(
+        c1_msgs[0]["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("seed-for-c1-secret"),
+        "C1 inbox content mismatch: {c1_inbox}"
+    );
+
+    let c2_inbox = h
+        .agent_frame(json!({
+            "action": "inbox",
+            "wait": 0,
+            "as_agent": c2_id,
+        }))
+        .await;
+    assert_eq!(c2_inbox["status"], "ok", "{c2_inbox}");
+    let c2_msgs = c2_inbox["messages"].as_array().unwrap();
+    assert_eq!(
+        c2_msgs.len(),
+        1,
+        "C2 sibling inbox must remain intact: {c2_inbox}"
+    );
+    assert!(
+        c2_msgs[0]["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("seed-for-c2-secret"),
+        "C2 sibling inbox content mismatch: {c2_inbox}"
+    );
+}

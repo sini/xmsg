@@ -127,6 +127,23 @@ events to `agent.sock`. Thus each subagent gets a delegated sub-address (`<P>/<n
   stdout. Only `PreToolUse` identity-check failures (missing `tool_input` or non-string `agent_id`)
   exit `2` to fail closed on `as_agent` stamping.
 
+## Subagent identity
+
+`xmsg` enforces a strict trust boundary for Claude Code subagent attribution:
+
+- **Parent-only delivery default:** `PreToolUse` does not automatically verify or prove subagent
+  identity, because Claude Code provides no child-scoped credential or process-tree boundary
+  (`agent_id` in hook stdin is an unverified string, and `PreToolUse` performs no socket I/O).
+  Without a verified binding, tool calls act as the parent session `<P>`.
+- **Explicitly bound child path:** A subagent is attributed as `<P>/<agent_id>@<node>` only
+  when a caller descending from the bound parent session `<P>` supplies `as_agent` matching an
+  active `subagents` binding recorded by `SubagentStart` / `PostToolUse`.
+- **`resolve_as_agent` is the authority:** On the daemon, `resolve_as_agent` verifies `as_agent`
+  against `<P>`'s `subagents` bindings, refuses unbound or cross-session `as_agent` claims, and
+  refuses `inbox` calls for the parent session. An unbound caller presenting only an existing
+  child's `agent_id` is refused across `send`, `reply`, `inbox`, `list`, and `replies`, never
+  falls back to the parent session, and never reads the parent's or a sibling's inbox.
+
 ## Manual setup without Home Manager
 
 <Status id="xmsg.claude-install" />
