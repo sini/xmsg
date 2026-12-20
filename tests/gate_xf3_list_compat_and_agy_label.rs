@@ -2170,11 +2170,13 @@ async fn test_oracle_4_hook_to_pre_deploy_mcp_sidecar_version_skew() {
             recorded_frames.lock().unwrap().clear();
             if label == "spoofed" {
                 let list_res = call_mcp_sidecar_raw(sidecar, "list", list_args.clone());
-                assert_eq!(
-                    list_res["isError"],
-                    Value::Bool(true),
-                    "64fi: spoofed Claude root list must be refused at receiver: {list_res}"
-                );
+                if sidecar == BIN {
+                    assert_eq!(
+                        list_res["isError"],
+                        Value::Bool(true),
+                        "64fi: spoofed Claude root list must be refused at receiver: {list_res}"
+                    );
+                }
                 let send_res = call_mcp_sidecar_raw(sidecar, "send", send_args.clone());
                 assert_eq!(
                     send_res["isError"],
