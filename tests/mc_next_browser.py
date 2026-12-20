@@ -3514,7 +3514,7 @@ def cell_send_codex_and_agy(run):
     run.fx.send_mode = "admit"
     context, page = run.page(conv_hash(BOX, BUILD))
     try:
-        agy_id = "00000000-0000-4000-8000-0000000000a1"
+        agy_id = f"00000000-0000-4000-8000-0000000000a1@{WS1}"
         run.fx.push({"kind": "endpoint_upserted", "node": WS1,
                      **endpoint(agy_id, WS1, "agy", "agy-helper", act("working", NOW - 10, 1))})
         for target_node, target_id, msg_text in (
@@ -3535,7 +3535,7 @@ def cell_send_codex_and_agy(run):
                 pr[0]["target"]["node"] == target_node and pr[0]["params"] == {"text": msg_text}, pr
             assert len(cm) == 1 and cm[0]["request_id"] == pr[0]["request_id"], cm
         # Target with no delivery path (activity_stale=True) is blocked by target check.
-        stale_codex = "00000000-0000-4000-8000-0000000000c2"
+        stale_codex = f"00000000-0000-4000-8000-0000000000c2@{WS1}"
         run.fx.push({"kind": "endpoint_upserted", "node": WS1,
                      **endpoint(stale_codex, WS1, "codex", "stale-codex", act("idle", NOW - 10, 1)),
                      "activity_stale": True})
