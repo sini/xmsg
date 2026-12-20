@@ -1186,7 +1186,8 @@ While the brief is pending, Status reports the worker as unready. A spent
 permit, a claim still outstanding at expiry, a changed worker or an
 unconfirmed paste reports `brief_delivery_unknown`. No second paste occurs.
 An explicit refusal or a window that ends before a claim starts reports
-`brief_delivery_failed`. Both outcomes leave the worker unready.
+`brief_delivery_failed` and sets optional `brief_delivery_failure` (`no_trusted_team_executor`,
+`binding_mismatch`, `denied`, `deadline`, `transport`, or `protocol`; omitted when unset). Both outcomes leave the worker unready.
 
 A handback-bound worker launches with `XMSG_REPLY_ONLY=true`. Its xmsg MCP offers
 `reply` and `replies`. The parent's tools and the tools for legacy launches
