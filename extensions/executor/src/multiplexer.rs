@@ -717,7 +717,7 @@ struct TerminalBus {
     recorded_delivery: Option<BriefDelivery>,
     delivery_deadline: Option<Instant>,
     claim: Option<BriefClaim>,
-    brief_backoff: crate::content::RetryBackoff,
+    brief_backoff: xmsg::backoff::Backoff,
     next_check: Instant,
     address: Option<String>,
     recorded_registration: Option<crate::protocol::RegistrationReport>,
@@ -750,7 +750,7 @@ impl TerminalBus {
             recorded_delivery: None,
             delivery_deadline: None,
             claim: None,
-            brief_backoff: crate::content::RetryBackoff::new(
+            brief_backoff: xmsg::backoff::Backoff::new(
                 Duration::from_millis(250),
                 Duration::from_secs(2),
             ),
@@ -974,7 +974,7 @@ impl TerminalBus {
         let delivery = match response {
             Err(ClientError::Timeout) => BriefDelivery::BriefDeliveryUnknown,
             Err(ClientError::Io(_) | ClientError::Disconnected) => {
-                let next = Instant::now() + self.brief_backoff.next_delay();
+                let next = Instant::now() + self.brief_backoff.delay();
                 self.next_check = self
                     .delivery_deadline
                     .map_or(next, |deadline| next.min(deadline));

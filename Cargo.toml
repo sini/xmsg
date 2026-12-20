@@ -76,7 +76,7 @@ tokio-tungstenite = { version = "=0.30.0", default-features = false, features = 
 
 [features]
 default = ["daemon", "mdns"]
-client = []
+client = ["dep:getrandom"]
 mc-contracts = ["read-grpc", "mail-grpc"]
 read-grpc = ["daemon", "dep:tonic", "dep:tonic-prost", "dep:tonic-prost-build", "dep:tokio-stream"]
 mail-grpc = ["daemon", "dep:tonic", "dep:tonic-prost", "dep:tonic-prost-build", "dep:tokio-stream"]

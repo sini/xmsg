@@ -592,7 +592,7 @@ fn tools_list_marks_only_list_read_only() {
 
 #[test]
 fn retry_backoff_caps_jitters_and_resets_after_recovery() {
-    let mut b = RetryBackoff::new(Duration::from_millis(250), Duration::from_secs(2));
+    let mut b = xmsg::backoff::Backoff::new(Duration::from_millis(250), Duration::from_secs(2));
     for expected_base in [
         Duration::from_millis(250),
         Duration::from_millis(500),
@@ -600,18 +600,85 @@ fn retry_backoff_caps_jitters_and_resets_after_recovery() {
         Duration::from_secs(2),
         Duration::from_secs(2),
     ] {
-        let d = b.next_delay();
+        let d = b.delay();
         assert!(
             d >= expected_base / 2 && d <= expected_base,
             "d={d:?} base={expected_base:?}"
         );
     }
     b.reset();
-    let d = b.next_delay();
+    let d = b.delay();
     assert!(
         d >= Duration::from_millis(125) && d <= Duration::from_millis(250),
         "after reset d={d:?}"
     );
+}
+
+#[test]
+fn shared_backoff_matches_executor_bounds_and_sequence_across_seeds() {
+    // Reference model of the prior executor RetryBackoff bounds and capped doubling sequence.
+    fn old_executor_step(
+        current: &mut Duration,
+        max: Duration,
+        entropy: u64,
+    ) -> (Duration, Duration) {
+        let base = *current;
+        *current = current.saturating_mul(2).min(max);
+        let half = base / 2;
+        let span_ns = u64::try_from((base - half).as_nanos()).unwrap_or(0);
+        let sampled = if span_ns == 0 {
+            base
+        } else {
+            half + Duration::from_nanos(entropy % (span_ns + 1))
+        };
+        (base, sampled)
+    }
+
+    for (initial_ms, max_ms) in [
+        (1, 16),
+        (50, 1000),
+        (250, 2000),
+        (250, 30_000),
+        (5000, 60_000),
+    ] {
+        let initial = Duration::from_millis(initial_ms);
+        let max = Duration::from_millis(max_ms);
+        for seed in [
+            0_u64,
+            1,
+            0x5555_5555_5555_5555,
+            0x9e37_79b9_7f4a_7c15,
+            u64::MAX,
+        ] {
+            let mut shared = xmsg::backoff::Backoff::new(initial, max);
+            let mut old_current = initial;
+            let mut rng = seed;
+            for step in 0..10 {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let (base, old_d) = old_executor_step(&mut old_current, max, rng);
+                let shared_d = shared.sample(rng);
+                assert!(
+                    (base / 2..=base).contains(&old_d) && (base / 2..=base).contains(&shared_d),
+                    "initial={initial:?} max={max:?} step={step} base={base:?} old={old_d:?} shared={shared_d:?}"
+                );
+                // Minimum and maximum entropy extremes map to exact lower/upper bounds.
+                if seed == 0 && step == 0 {
+                    let mut lo = xmsg::backoff::Backoff::new(initial, max);
+                    assert_eq!(lo.sample(0), initial / 2);
+                    let mut hi = xmsg::backoff::Backoff::new(initial, max);
+                    assert_eq!(hi.sample(u64::MAX), initial);
+                }
+            }
+            shared.reset();
+            let after_reset = shared.sample(rng);
+            assert!(
+                (initial / 2..=initial).contains(&after_reset),
+                "reset must restore initial={initial:?}, got {after_reset:?}"
+            );
+        }
+    }
 }
 
 #[test]

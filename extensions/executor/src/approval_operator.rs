@@ -119,8 +119,8 @@ trait Driver {
         Ok(crate::unix::peer(stream)?.uid)
     }
 
-    fn delay(&self, backoff: &mut crate::content::RetryBackoff) -> Duration {
-        backoff.next_delay()
+    fn delay(&self, backoff: &mut xmsg::backoff::Backoff) -> Duration {
+        backoff.delay()
     }
 
     fn pause(&mut self, delay: Duration) -> bool {
@@ -137,7 +137,7 @@ struct Recovery<D> {
     driver: D,
     end: Instant,
     expiry: Option<Instant>,
-    backoff: crate::content::RetryBackoff,
+    backoff: xmsg::backoff::Backoff,
     retry: bool,
     lost_write: bool,
 }
@@ -149,10 +149,7 @@ impl<D: Driver> Recovery<D> {
             driver,
             end: expiry.map_or(end, |at| at.min(end)),
             expiry,
-            backoff: crate::content::RetryBackoff::new(
-                Duration::from_millis(50),
-                Duration::from_secs(1),
-            ),
+            backoff: xmsg::backoff::Backoff::new(Duration::from_millis(50), Duration::from_secs(1)),
             retry: false,
             lost_write: false,
         }
@@ -865,9 +862,9 @@ mod tests {
             let uid = Local.peer_uid(stream)?;
             Ok(if self.foreign_uid { uid ^ 1 } else { uid })
         }
-        fn delay(&self, backoff: &mut crate::content::RetryBackoff) -> Duration {
+        fn delay(&self, backoff: &mut xmsg::backoff::Backoff) -> Duration {
             let cap = Duration::from_millis((50u64 << self.waits.len().min(5)).min(1000));
-            assert!((cap / 2..=cap).contains(&backoff.next_delay()));
+            assert!((cap / 2..=cap).contains(&backoff.delay()));
             cap / 2
         }
         fn pause(&mut self, delay: Duration) -> bool {
