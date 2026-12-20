@@ -261,6 +261,7 @@
       {"tests": 3, "desc": "session title fallback, auto-context, and descriptor session metadata tests"},
       {"tests": 2, "desc": "claude_hook emits activity for UserPromptSubmit, PermissionRequest, Notification, and Stop silently and bounded"},
       {"tests": 1, "desc": "MC send accepts Codex and agy targets with a delivery path and refuses targets without one"},
+      {"tests": 1, "desc": "register.sock executor_initial_brief refusal logs once at INFO per 60s window"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
