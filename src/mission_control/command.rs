@@ -3250,15 +3250,85 @@ impl Issuer {
                 held_at: None,
             },
         );
+        let choose_fact = match &request {
+            StoredCommandRequest::Choose(send) => {
+                let fact_outcome = match phase {
+                    Phase::Admitted => Some("selected"),
+                    Phase::Refused if code == Some("expired") => Some("expired"),
+                    Phase::Refused if matches!(code, Some("cancelled" | "declined")) => {
+                        Some("declined")
+                    }
+                    _ => None,
+                };
+                match (
+                    send.executor.as_ref().map(|ex| &ex.target.selector),
+                    fact_outcome,
+                ) {
+                    (
+                        Some(super::command_wire::ExecutorSelector::Turn {
+                            session_id,
+                            generation,
+                            turn_id,
+                        }),
+                        Some(outcome),
+                    ) => Some(
+                        json!({
+                            "kind": "choice",
+                            "outcome": outcome,
+                            "node": send.target.node,
+                            "session_id": session_id,
+                            "generation": generation,
+                            "turn_id": turn_id,
+                            "settled_unix_ms": self.commands.now(),
+                            "actor": row.principal,
+                        })
+                        .to_string(),
+                    ),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
         if self.commands.is_remote(request.node()) && tx.execute(
-            "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,receipt_id,outcome,code)
-             VALUES (?1,'remote_executor_outcome',?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,receipt_id,outcome,code,decision_fact)
+             VALUES (?1,'remote_executor_outcome',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
             rusqlite::params![self.commands.now()/1000,row.principal,row.record_id,request.node(),request.verb_str(),row.request_id,
                 executor["request_id"].as_str(),row.receipt_id,
                 match phase { Phase::Admitted => "admitted", Phase::Refused => "refused", _ => "effect_unknown" },
-                code],
+                code,
+                choose_fact],
         ).is_err() {
             return;
+        }
+        if !self.commands.is_remote(request.node()) {
+            if let Some(fact) = choose_fact {
+                if matches!(transitioned, Ok(true))
+                    && tx
+                        .execute(
+                            "INSERT INTO audit(at,action,principal,record_id,node,verb,request_id,executor_request_id,receipt_id,outcome,code,decision_fact)
+                             VALUES (?1,'command_choose',?2,?3,?4,'choose',?5,?6,?7,?8,?9,?10)",
+                            rusqlite::params![
+                                self.commands.now() / 1000,
+                                row.principal,
+                                row.record_id,
+                                request.node(),
+                                row.request_id,
+                                executor["request_id"].as_str(),
+                                row.receipt_id,
+                                match phase {
+                                    Phase::Admitted => "admitted",
+                                    Phase::Refused => "refused",
+                                    _ => "effect_unknown",
+                                },
+                                code,
+                                fact
+                            ],
+                        )
+                        .is_err()
+                {
+                    return;
+                }
+            }
         }
         if !matches!(transitioned, Ok(true))
             || tx
@@ -3940,11 +4010,33 @@ impl Issuer {
                     Phase::Refused => "refused",
                     _ => "effect_unknown",
                 };
+                let decision_fact = match to {
+                    Phase::Admitted => Some(match frozen.request.params.decision {
+                        super::command_wire::DecideChoice::Deny => "denied",
+                        super::command_wire::DecideChoice::Approve => "allowed_once",
+                    }),
+                    Phase::Refused if code == Some("expired") => Some("expired"),
+                    Phase::Refused if matches!(code, Some("denied" | "declined")) => Some("denied"),
+                    _ => None,
+                }
+                .map(|fact_outcome| {
+                    serde_json::json!({
+                        "kind": "permission",
+                        "outcome": fact_outcome,
+                        "node": frozen.request.target.node,
+                        "session_id": frozen.request.target.selector.session_id,
+                        "generation": frozen.request.target.selector.generation,
+                        "turn_id": frozen.approval.turn_id,
+                        "settled_unix_ms": now,
+                        "actor": row.principal,
+                    })
+                    .to_string()
+                });
                 let grant_name = state.grant_name(&row.record_id).ok().flatten();
                 let action = if remote { "remote_executor_outcome" } else { "command_decide" };
                 let _ = state.conn.execute(
-                    "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, grant_name, receipt_id, executor_request_id, code)
-                     VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 'decide', ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO audit(at, action, principal, record_id, actor, on_behalf_of, node, endpoint, verb, request_id, outcome, grant_name, receipt_id, executor_request_id, code, decision_fact)
+                     VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, 'decide', ?, ?, ?, ?, ?, ?, ?)",
                     rusqlite::params![
                         now / 1_000,
                         action,
@@ -3957,7 +4049,8 @@ impl Issuer {
                         grant_name,
                         row.receipt_id,
                         executor_id,
-                        if remote { code } else { None }
+                        if remote { code } else { None },
+                        decision_fact
                     ],
                 );
                 if let Ok(Some(settled)) =
