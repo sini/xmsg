@@ -38,7 +38,7 @@ CASES = [
     ("wrong-registration-node", "src/client/mod.rs", 'is_some_and(|node| node != &registration.node)', 'is_some_and(|_node| false)', "missing_or_wrong_registration_identity_is_refused"),
     ("agent-version", "src/client/mod.rs", "self.send_frame(AgentFrame::Send {\n            awaits_reply: false,\n            schema_version: Some(SCHEMA_VERSION),", "self.send_frame(AgentFrame::Send {\n            awaits_reply: false,\n            schema_version: None,", "socket_specific_exact_frame_keys"),
     ("forbidden-sender-field", "src/client/mod.rs", "            idempotency_key: key.map(str::to_owned),\n            as_agent: None,", '            idempotency_key: key.map(str::to_owned),\n            as_agent: Some("injected".to_owned()),', "socket_specific_exact_frame_keys"),
-    ("normal-edge-leak", "Cargo.toml", 'client = []', 'client = ["dep:rusqlite"]', "@graph"),
+    ("normal-edge-leak", "Cargo.toml", 'client = ["dep:getrandom"]', 'client = ["dep:getrandom", "dep:rusqlite"]', "@graph"),
     ("self-dev-default-leak", "Cargo.toml", 'xmsg = { path = ".", default-features = false, features = ["test-hooks"] }', 'xmsg = { path = ".", features = ["test-hooks"] }', "@feature"),
     ("live-wrong-revision", "ci/xmsg-pin.toml", "16f20a15bda3688d5364afb0a2eb558ae643cb9b", "9d1f5fa38356a8f9208594db951c8e6502fe8e5d", "@live"),
     ("live-agent-version", "src/client/mod.rs", "pub const SCHEMA_VERSION: u32 = 2;", "pub const SCHEMA_VERSION: u32 = 3;", "@live"),
