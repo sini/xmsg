@@ -3509,6 +3509,44 @@ def type_draft(page, text):
     page.wait_for_timeout(200)
 
 
+def cell_send_codex_and_agy(run):
+    """Codex and agy sessions with a delivery path can send in Next; without one they stay read-only."""
+    run.fx.send_mode = "admit"
+    context, page = run.page(conv_hash(BOX, BUILD))
+    try:
+        agy_id = f"00000000-0000-4000-8000-0000000000a1@{WS1}"
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(agy_id, WS1, "agy", "agy-helper", act("working", NOW - 10, 1))})
+        for target_node, target_id, msg_text in (
+            (BOX, BUILD, "Synthetic Next send to Codex"),
+            (WS1, agy_id, "Synthetic Next send to agy"),
+        ):
+            if target_id == agy_id:
+                page.locator(f".mc-session[data-session='{conv_key(WS1, agy_id)}']").click()
+                expect(page.locator("[data-draft]")).to_be_visible(timeout=5000)
+            before_p = len(frames_of(run.fx, "prepare"))
+            before_c = len(frames_of(run.fx, "commit"))
+            type_draft(page, msg_text)
+            page.keyboard.press("Enter")
+            expect(send_state(page)).to_have_attribute("data-send-state", "committing", timeout=5000)
+            pr = frames_of(run.fx, "prepare")[before_p:]
+            cm = frames_of(run.fx, "commit")[before_c:]
+            assert len(pr) == 1 and pr[0]["verb"] == "send" and pr[0]["target"]["endpoint"] == target_id and \
+                pr[0]["target"]["node"] == target_node and pr[0]["params"] == {"text": msg_text}, pr
+            assert len(cm) == 1 and cm[0]["request_id"] == pr[0]["request_id"], cm
+        # Target with no delivery path (activity_stale=True) is blocked by target check.
+        stale_codex = f"00000000-0000-4000-8000-0000000000c2@{WS1}"
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(stale_codex, WS1, "codex", "stale-codex", act("idle", NOW - 10, 1)),
+                     "activity_stale": True})
+        page.locator(f".mc-session[data-session='{conv_key(WS1, stale_codex)}']").click()
+        expect(page.locator("[data-send-blocked='target']")).to_contain_text("no browser send for this session", timeout=8000)
+        expect(page.locator("[data-send]")).to_be_disabled()
+        assert not page.errors, page.errors
+    finally:
+        context.close()
+
+
 def cell_send_golden(run):
     """The fixture's send presentation is the real server's, field for field: the Rust test
     send_presentation_matches_the_shared_golden checks the same golden against the server's prepare."""
@@ -3847,7 +3885,11 @@ def cell_send_no_capability(run):
         expect(page.locator("[data-draft]")).to_have_value("Synthetic draft with no send grant.")
         expect(send_state(page)).to_have_count(0)
         run.fx.send_cap = True
-        _, other = run.page(conv_hash(BOX, BUILD), context=context)
+        pi_id = "00000000-0000-4000-8000-000000000099"
+        _, other = run.page(conv_hash(WS1, LEAD), context=context)
+        run.fx.push({"kind": "endpoint_upserted", "node": WS1,
+                     **endpoint(pi_id, WS1, "pi", "pi-helper", act("idle", NOW - 10, 1))})
+        other.locator(f".mc-session[data-session='{conv_key(WS1, pi_id)}']").click()
         expect(other.locator("[data-send-blocked='target']")).to_contain_text("no browser send for this session", timeout=8000)
         expect(other.locator("[data-send]")).to_be_disabled()
     finally:
@@ -7616,6 +7658,7 @@ CELLS = {
     "flag-outcomes": cell_flag_outcomes,
     "flag-revoke": cell_flag_revoke,
     "send-golden": cell_send_golden,
+    "send-codex-agy": cell_send_codex_and_agy,
     "send-receipt": cell_send_receipt,
     "scoped-send-reply": cell_scoped_send_reply,
     "message-links": cell_message_links,

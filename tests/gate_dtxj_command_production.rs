@@ -1734,10 +1734,6 @@ async fn s4b_non_matches_are_not_found() {
             "excluded harness (pi, verified activity)",
             send.target(PI, INCARNATION),
         ),
-        (
-            "Codex thread (excluded in this slice)",
-            send.target(Y, INCARNATION),
-        ),
         ("fork address", send.target(&format!("{X}~2"), INCARNATION)),
         ("case-only difference", upper),
     ]
@@ -1791,6 +1787,54 @@ async fn onboarding_mc_send_records_declared_and_service_seams() {
         assert!(refused.get("intent").is_none(), "{target}");
     }
     assert_eq!(send.counted.count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mc_send_accepts_codex_and_agy_with_delivery_path_and_refuses_without() {
+    let send = Send::start().await;
+    const AGY: &str = "5a1e0c2d-0000-4000-8000-0000000000a1";
+    const CODEX_NO_PATH: &str = "5a1e0c2d-0000-4000-8000-0000000000c2";
+    const AGY_NO_PATH: &str = "5a1e0c2d-0000-4000-8000-0000000000a2";
+    {
+        let mut snap = send.export.snapshot.lock().unwrap();
+        snap.endpoints
+            .push(descriptor(&send.export.node, AGY, Harness::Agy));
+        let mut codex_no_path = descriptor(&send.export.node, CODEX_NO_PATH, Harness::Codex);
+        codex_no_path.activity = None;
+        snap.endpoints.push(codex_no_path);
+        let mut agy_no_path = descriptor(&send.export.node, AGY_NO_PATH, Harness::Agy);
+        agy_no_path.activity = None;
+        snap.endpoints.push(agy_no_path);
+    }
+    send.export.polled(2).await;
+
+    for (idx, target) in [Y, AGY].into_iter().enumerate() {
+        let (status, prepared) = send
+            .prepare(
+                &send.handle,
+                &format!("aa00000000000000000000000000000{idx}"),
+                &send.target(target, INCARNATION),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{target}: {prepared}");
+        assert!(prepared.get("intent").is_some(), "{target}: {prepared}");
+    }
+
+    for (idx, target) in [CODEX_NO_PATH, AGY_NO_PATH].into_iter().enumerate() {
+        let (status, refused) = send
+            .prepare(
+                &send.handle,
+                &format!("bb00000000000000000000000000000{idx}"),
+                &send.target(target, INCARNATION),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{target}: {refused}");
+        assert_eq!(
+            refused["code"], "not_found_or_denied",
+            "{target}: {refused}"
+        );
+        assert!(refused.get("intent").is_none(), "{target}");
+    }
 }
 
 /// S5: (a) a repeated commit and a repeated prepare of one request make one POST and return one

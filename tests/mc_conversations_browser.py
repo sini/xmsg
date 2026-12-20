@@ -1320,7 +1320,7 @@ def cell_send_viewer(browser, origin, fx):
 
 
 def cell_send_not_offered(browser, origin, fx):
-    """Without the server's `send`, an owner keeps the read-only note; agy and Codex are never targets."""
+    """Without the server's `send`, an owner keeps the read-only note; non-sendable targets stay read-only."""
     context, page = open_page(browser, origin, fx)
     try:
         agent_button(page, "xmsg-design-2a").click()
@@ -1330,10 +1330,45 @@ def cell_send_not_offered(browser, origin, fx):
     fx.send_mode = "admit"
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
-        endpoint_button(page, LAP, NOLABEL).click()
+        pi_id = f"00000000-0000-4000-8000-000000000099@{WS1}"
+        push_endpoint(fx, WS1, pi_id, "pi", "pi-helper", act("idle", NOW - 300))
+        btn = agent_button(page, "pi-helper")
+        btn.click()
+        expect(btn).to_have_attribute("aria-current", "true")
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
-        agent_button(page, "docs-review-c1").click()
         expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
+    finally:
+        fx.send_mode = None
+        context.close()
+
+
+def cell_send_codex_and_agy(browser, origin, fx):
+    """Codex and agy sessions with a delivery path can send via the composer; without one they stay read-only."""
+    fx.send_mode = "admit"
+    context, page = open_page(browser, origin, fx, unavailable=True)
+    try:
+        for select_fn, target_id, msg_text in (
+            (lambda: agent_button(page, "docs-review-c1").click(), REVIEW, "Send to Codex session"),
+            (lambda: endpoint_button(page, LAP, NOLABEL).click(), NOLABEL, "Send to agy session"),
+        ):
+            select_fn()
+            composer = page.locator("form[data-composer='send']")
+            expect(composer).to_be_visible()
+            draft = page.get_by_label("Message to this conversation")
+            before = len(fx.frames)
+            draft.fill(msg_text)
+            draft.press("Enter")
+            status = composer.locator("[data-send-state]")
+            expect(status).to_have_attribute("data-send-state", "replied", timeout=4000)
+            sent = [f for f in fx.frames[before:] if f.get("type") in ("prepare", "commit")]
+            assert [f["type"] for f in sent] == ["prepare", "commit"], sent
+            assert sent[0]["target"]["endpoint"] == target_id, sent[0]
+        # Codex target with unverified/lost delivery path is refused by the UI before prepare.
+        stale_codex = "00000000-0000-4000-8000-000000000098"
+        push_endpoint(fx, WS1, stale_codex, "codex", "stale-codex", act("unknown", NOW - 300, reason="unverified"))
+        agent_button(page, "stale-codex").click()
+        expect(page.locator("form[data-composer='send']")).to_have_count(0)
+        assert not page.errors, page.errors
     finally:
         fx.send_mode = None
         context.close()
@@ -2403,6 +2438,7 @@ CELLS = [
     ("send: an unavailable receipt is unknown", cell_send_lookup_denied),
     ("send: a viewer gets no composer", cell_send_viewer),
     ("send: no server capability, or not a conversation, keeps it read-only", cell_send_not_offered),
+    ("send: Codex and agy sessions with a delivery path can send", cell_send_codex_and_agy),
     ("text: safe message links", cell_message_links),
     ("text: an owner sees a send's text and a reply's text without a click", cell_text_owner),
     ("text: a send's text comes from the recording node", cell_text_sender_node),
