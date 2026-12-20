@@ -153,6 +153,17 @@ async fn dial(state: &FedState, name: &str) -> Result<LinkClient<Channel>, Statu
 pub enum Role {
     Hub { destination: String },
     Destination { hub: String, keys: Keys },
+    MultiHubDestination { hubs: Vec<String>, keys: Keys },
+}
+
+impl Role {
+    pub(super) fn destination(&self) -> Option<(&[String], &Keys)> {
+        match self {
+            Self::Hub { .. } => None,
+            Self::Destination { hub, keys } => Some((std::slice::from_ref(hub), keys)),
+            Self::MultiHubDestination { hubs, keys } => Some((hubs.as_slice(), keys)),
+        }
+    }
 }
 
 struct Service {
@@ -281,11 +292,12 @@ impl Link for Service {
             .slots
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("link busy"))?;
-        let Role::Destination { hub, keys } = &self.role else {
+        let Some((hubs, keys)) = self.role.destination() else {
             return Err(denied());
         };
         let hop = messaging::peer(&self.state, &req)?;
-        if authorize(&self.state, &hop, Operation::Relayed)? != *hub {
+        let hop_name = authorize(&self.state, &hop, Operation::Relayed)?;
+        if !hubs.iter().any(|h| h == &hop_name) {
             return Err(denied());
         }
         let (route, _) = controls::validate_call(req.get_ref())?;
@@ -295,7 +307,7 @@ impl Link for Service {
             Some(route.source_generation),
         )?;
         let origin_peer = enrolled(&self.state, &active.remote)?;
-        let opened = controls::Opened::receive(&self.state, keys, hub, &hop, req.get_ref())?;
+        let opened = controls::Opened::receive(&self.state, keys, &hop_name, &hop, req.get_ref())?;
         if let Some(wire::control_input::Operation::Probe(probe)) =
             opened.input().operation.as_ref()
         {
@@ -431,11 +443,12 @@ impl Link for Service {
             .slots
             .try_acquire()
             .map_err(|_| Status::resource_exhausted("link busy"))?;
-        let Role::Destination { hub, keys } = &self.role else {
+        let Some((hubs, keys)) = self.role.destination() else {
             return Err(denied());
         };
         let hop = messaging::peer(&self.state, &req)?;
-        if authorize(&self.state, &hop, Operation::Relayed)? != *hub {
+        let hop_name = authorize(&self.state, &hop, Operation::Relayed)?;
+        if !hubs.iter().any(|h| h == &hop_name) {
             return Err(denied());
         }
         let (route, request) = validate(req.get_ref())?;

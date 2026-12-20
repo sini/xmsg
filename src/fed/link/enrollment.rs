@@ -391,8 +391,12 @@ pub(super) async fn exchange(
             .await
             .map_err(|_| unavailable())?
         }
-        Role::Destination { hub, keys } => {
-            if authorize(&service.state, &peer, Operation::Relayed)? != *hub {
+        Role::Destination { .. } | Role::MultiHubDestination { .. } => {
+            let Some((hubs, keys)) = service.role.destination() else {
+                return Err(denied());
+            };
+            let hop_name = authorize(&service.state, &peer, Operation::Relayed)?;
+            if !hubs.iter().any(|h| h == &hop_name) {
                 return Err(denied());
             }
             keys.accept(&service.state, &offer)?;

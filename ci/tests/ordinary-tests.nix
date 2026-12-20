@@ -27,14 +27,20 @@
           args
           // {
             cargoArtifacts = artifacts;
+            XMSG_EXECUTOR_BIN = "${inputs.xmsg.packages.${system}.xmsg-executor}/bin/xmsg-executor";
+            XMSG_REQUIRE_EXECUTOR = "1";
             nativeBuildInputs =
               if linux then
                 [
                   reader
                   pkgs.protobuf
+                  pkgs.git
                 ]
               else
-                [ pkgs.python3 ];
+                [
+                  pkgs.python3
+                  pkgs.git
+                ];
           }
         )).overrideAttrs
           {
