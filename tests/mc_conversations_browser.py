@@ -1330,7 +1330,7 @@ def cell_send_not_offered(browser, origin, fx):
     fx.send_mode = "admit"
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
-        pi_id = "00000000-0000-4000-8000-000000000099"
+        pi_id = f"00000000-0000-4000-8000-000000000099@{WS1}"
         push_endpoint(fx, WS1, pi_id, "pi", "pi-helper", act("idle", NOW - 300))
         btn = agent_button(page, "pi-helper")
         btn.click()
