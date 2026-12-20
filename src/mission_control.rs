@@ -61,7 +61,7 @@ mod protocol;
 pub mod public_projection;
 #[allow(dead_code, reason = "Mission Control transport integration")]
 mod request;
-mod send;
+pub(crate) mod send;
 mod text_batch;
 #[cfg(test)]
 mod text_batch_tests;
