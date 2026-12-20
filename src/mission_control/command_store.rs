@@ -434,7 +434,7 @@ pub(super) struct HeldDeclineWindow<'a> {
     pub filter_json: &'a str,
     pub from_ms: i64,
     pub until_ms: i64,
-    pub after: i64,
+    pub before: Option<i64>,
     pub through: Option<i64>,
     pub limit: u32,
 }
@@ -483,7 +483,7 @@ pub(super) fn held_decline_page(
             |row| row.get(0),
         )?,
     };
-    if window.after > 0 {
+    if let Some(before) = window.before {
         let present: bool = conn.query_row(
             &format!("{VISIBLE} SELECT EXISTS(SELECT 1 FROM visible WHERE sequence = ?6)"),
             params![
@@ -492,7 +492,7 @@ pub(super) fn held_decline_page(
                 window.filter_json,
                 window.from_ms,
                 window.until_ms,
-                window.after
+                before
             ],
             |row| row.get(0),
         )?;
@@ -506,10 +506,11 @@ pub(super) fn held_decline_page(
         }
     }
     let limit = window.limit.clamp(1, 50);
+    let upper = window.before.unwrap_or(through.saturating_add(1));
     let mut stmt = conn.prepare(&format!(
         "{VISIBLE} SELECT sequence, at_ms, receipt_id, node, endpoint, epoch, gen
-         FROM visible WHERE sequence > ?6 AND sequence <= ?7
-         ORDER BY sequence LIMIT ?8",
+         FROM visible WHERE sequence < ?6 AND sequence <= ?7
+         ORDER BY sequence DESC LIMIT ?8",
     ))?;
     let mut facts = stmt
         .query_map(
@@ -519,7 +520,7 @@ pub(super) fn held_decline_page(
                 window.filter_json,
                 window.from_ms,
                 window.until_ms,
-                window.after,
+                upper,
                 through,
                 limit + 1,
             ],
@@ -540,6 +541,164 @@ pub(super) fn held_decline_page(
     let has_more = facts.len() > limit as usize;
     facts.truncate(limit as usize);
     Ok(HeldDeclinePage {
+        facts,
+        through,
+        has_more,
+        gap: false,
+    })
+}
+
+#[cfg(any(test, feature = "mc-contracts"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ExecutorDecisionFact {
+    pub sequence: i64,
+    pub settled_at: i64,
+    pub kind: String,
+    pub outcome: String,
+    pub receipt_id: String,
+    pub request_id: String,
+    pub node: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub turn_id: Option<String>,
+    pub actor: String,
+    pub delegation_ref: Option<String>,
+}
+
+#[cfg(any(test, feature = "mc-contracts"))]
+pub(super) struct ExecutorDecisionPage {
+    pub facts: Vec<ExecutorDecisionFact>,
+    pub through: i64,
+    pub has_more: bool,
+    pub gap: bool,
+}
+
+#[cfg(any(test, feature = "mc-contracts"))]
+pub(super) struct ExecutorDecisionWindow<'a> {
+    pub scopes_json: &'a str,
+    pub masks_json: &'a str,
+    pub filter_json: &'a str,
+    pub from_ms: i64,
+    pub until_ms: i64,
+    pub before: Option<i64>,
+    pub through: Option<i64>,
+    pub limit: u32,
+}
+
+/// Terminal executor decisions and choices only. Newest-first with bounded `before` cursor.
+#[cfg(any(test, feature = "mc-contracts"))]
+pub(super) fn executor_decision_page(
+    conn: &Connection,
+    window: ExecutorDecisionWindow<'_>,
+) -> Result<ExecutorDecisionPage> {
+    const VISIBLE: &str = "
+        WITH visible AS (
+            SELECT sequence, receipt_id, request_id, node,
+                   json_extract(decision_fact, '$.kind') AS kind,
+                   json_extract(decision_fact, '$.outcome') AS outcome,
+                   json_extract(decision_fact, '$.session_id') AS session_id,
+                   json_extract(decision_fact, '$.generation') AS gen,
+                   json_extract(decision_fact, '$.turn_id') AS turn_id,
+                   json_extract(decision_fact, '$.settled_unix_ms') AS at_ms,
+                   json_extract(decision_fact, '$.actor') AS actor,
+                   json_extract(decision_fact, '$.delegation_ref') AS delegation_ref
+            FROM audit a
+            WHERE action IN ('command_decide', 'remote_executor_outcome', 'command_choose')
+              AND decision_fact IS NOT NULL
+              AND at >= ?4 / 1000 AND at <= ?5 / 1000
+              AND EXISTS (SELECT 1 FROM json_each(?1) s
+                   WHERE json_extract(s.value, '$.kind') = 'fleet'
+                      OR (json_extract(s.value, '$.node') = a.node
+                          AND (json_extract(s.value, '$.kind') = 'node'
+                            OR (json_extract(s.value, '$.kind') = 'session'
+                              AND json_extract(s.value, '$.endpoint') = json_extract(a.decision_fact, '$.session_id')))))
+              AND NOT EXISTS (SELECT 1 FROM json_each(?2) m WHERE m.value = a.node)
+              AND (?3 = 'null' OR (
+                  a.node = json_extract(?3, '$.node')
+                  AND json_extract(a.decision_fact, '$.session_id') = json_extract(?3, '$.session_id')
+                  AND json_extract(a.decision_fact, '$.generation') = json_extract(?3, '$.generation')
+                  AND (json_extract(?3, '$.turn_id') IS NULL
+                       OR json_extract(a.decision_fact, '$.turn_id') = json_extract(?3, '$.turn_id'))))
+              AND json_extract(decision_fact, '$.settled_unix_ms') >= ?4
+              AND json_extract(decision_fact, '$.settled_unix_ms') < ?5
+        )";
+    let through = match window.through {
+        Some(value) => value,
+        None => conn.query_row(
+            &format!("{VISIBLE} SELECT COALESCE(MAX(sequence), 0) FROM visible"),
+            params![
+                window.scopes_json,
+                window.masks_json,
+                window.filter_json,
+                window.from_ms,
+                window.until_ms
+            ],
+            |row| row.get(0),
+        )?,
+    };
+    if let Some(before) = window.before {
+        let present: bool = conn.query_row(
+            &format!("{VISIBLE} SELECT EXISTS(SELECT 1 FROM visible WHERE sequence = ?6)"),
+            params![
+                window.scopes_json,
+                window.masks_json,
+                window.filter_json,
+                window.from_ms,
+                window.until_ms,
+                before
+            ],
+            |row| row.get(0),
+        )?;
+        if !present {
+            return Ok(ExecutorDecisionPage {
+                facts: Vec::new(),
+                through,
+                has_more: false,
+                gap: true,
+            });
+        }
+    }
+    let limit = window.limit.clamp(1, 50);
+    let upper = window.before.unwrap_or(through.saturating_add(1));
+    let mut stmt = conn.prepare(&format!(
+        "{VISIBLE} SELECT sequence, at_ms, kind, outcome, receipt_id, request_id, node, session_id, gen, turn_id, actor, delegation_ref
+         FROM visible WHERE sequence < ?6 AND sequence <= ?7
+         ORDER BY sequence DESC LIMIT ?8",
+    ))?;
+    let mut facts = stmt
+        .query_map(
+            params![
+                window.scopes_json,
+                window.masks_json,
+                window.filter_json,
+                window.from_ms,
+                window.until_ms,
+                upper,
+                through,
+                limit + 1,
+            ],
+            |row| {
+                Ok(ExecutorDecisionFact {
+                    sequence: row.get(0)?,
+                    settled_at: row.get(1)?,
+                    kind: row.get(2)?,
+                    outcome: row.get(3)?,
+                    receipt_id: row.get(4)?,
+                    request_id: row.get(5)?,
+                    node: row.get(6)?,
+                    session_id: row.get(7)?,
+                    generation: u64::try_from(row.get::<_, i64>(8)?)
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    turn_id: row.get(9)?,
+                    actor: row.get(10)?,
+                    delegation_ref: row.get(11)?,
+                })
+            },
+        )?
+        .collect::<Result<Vec<_>>>()?;
+    let has_more = facts.len() > limit as usize;
+    facts.truncate(limit as usize);
+    Ok(ExecutorDecisionPage {
         facts,
         through,
         has_more,
@@ -924,32 +1083,32 @@ mod tests {
             filter_json: "null",
             from_ms: 10,
             until_ms: 12,
-            after: 0,
+            before: None,
             through: None,
             limit: 1,
         };
         let page = held_decline_page(&conn, HeldDeclineWindow { ..window }).unwrap();
-        assert_eq!(page.facts[0].receipt_id, "one");
+        assert_eq!(page.facts[0].receipt_id, "two");
         assert_eq!(page.through, 4);
         assert!(page.has_more);
         add(6, "later", "held_intent_declined", "worker@here", 11);
         let next = held_decline_page(
             &conn,
             HeldDeclineWindow {
-                after: page.facts[0].sequence,
+                before: Some(page.facts[0].sequence),
                 through: Some(page.through),
                 ..window
             },
         )
         .unwrap();
-        assert_eq!(next.facts[0].receipt_id, "two");
+        assert_eq!(next.facts[0].receipt_id, "one");
         assert!(!next.has_more);
-        conn.execute("DELETE FROM audit WHERE sequence = 1", [])
+        conn.execute("DELETE FROM audit WHERE sequence = 4", [])
             .unwrap();
         let gap = held_decline_page(
             &conn,
             HeldDeclineWindow {
-                after: 1,
+                before: Some(4),
                 through: Some(4),
                 ..window
             },
