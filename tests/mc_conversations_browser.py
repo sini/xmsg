@@ -1343,7 +1343,7 @@ def cell_send_not_offered(browser, origin, fx):
 def cell_send_codex_and_agy(browser, origin, fx):
     """Codex and agy sessions with a delivery path can send via the composer; without one they stay read-only."""
     fx.send_mode = "admit"
-    context, page = open_page(browser, origin, fx)
+    context, page = open_page(browser, origin, fx, unavailable=True)
     try:
         agy_id = "00000000-0000-4000-8000-0000000000a1"
         push_endpoint(fx, WS1, agy_id, "agy", "agy-helper", act("idle", NOW - 200))
