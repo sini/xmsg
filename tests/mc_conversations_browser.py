@@ -1345,13 +1345,11 @@ def cell_send_codex_and_agy(browser, origin, fx):
     fx.send_mode = "admit"
     context, page = open_page(browser, origin, fx, unavailable=True)
     try:
-        agy_id = "00000000-0000-4000-8000-0000000000a1"
-        push_endpoint(fx, WS1, agy_id, "agy", "agy-helper", act("idle", NOW - 200))
-        for label, target_id, msg_text in (
-            ("docs-review-c1", REVIEW, "Send to Codex session"),
-            ("agy-helper", agy_id, "Send to agy session"),
+        for select_fn, target_id, msg_text in (
+            (lambda: agent_button(page, "docs-review-c1").click(), REVIEW, "Send to Codex session"),
+            (lambda: endpoint_button(page, LAP, NOLABEL).click(), NOLABEL, "Send to agy session"),
         ):
-            agent_button(page, label).click()
+            select_fn()
             composer = page.locator("form[data-composer='send']")
             expect(composer).to_be_visible()
             draft = page.get_by_label("Message to this conversation")
@@ -1363,14 +1361,9 @@ def cell_send_codex_and_agy(browser, origin, fx):
             sent = [f for f in fx.frames[before:] if f.get("type") in ("prepare", "commit")]
             assert [f["type"] for f in sent] == ["prepare", "commit"], sent
             assert sent[0]["target"]["endpoint"] == target_id, sent[0]
-        # Codex target with stale/lost activity is refused by the UI before prepare.
+        # Codex target with unverified/lost delivery path is refused by the UI before prepare.
         stale_codex = "00000000-0000-4000-8000-000000000098"
-        ep = endpoint(stale_codex, WS1, "codex", "stale-codex", act("idle", NOW - 300))
-        ep["activity_stale"] = True
-        fx.seq += 1
-        ws_send_text(fx.conns[-1], json.dumps({
-            "v": 1, "type": "event", "sub": "fleet", "seq": fx.seq, "cursor": f"c{fx.seq}", "at": NOW_MS,
-            "delta": {"kind": "endpoint_upserted", "node": WS1, **ep}}))
+        push_endpoint(fx, WS1, stale_codex, "codex", "stale-codex", act("unknown", NOW - 300, reason="unverified"))
         agent_button(page, "stale-codex").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         assert not page.errors, page.errors
