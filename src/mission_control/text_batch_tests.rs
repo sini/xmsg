@@ -1302,6 +1302,11 @@ async fn local_leaf_sender_readback_enforces_owner_revocation_expiry_and_no_mixe
         after_restart["body"]["text"], "LEAF_OWNER_BODY",
         "{after_restart}"
     );
+    let after_restart_batch = read_batch(&mut sock_a, 15, &[("leaf.node", "leaf-own", None)]).await;
+    assert_eq!(
+        after_restart_batch[0]["body"]["text"], "LEAF_OWNER_BODY",
+        "{after_restart_batch:?}"
+    );
 
     // 3. Cross-owner (Owner A reading Owner B's message) gets empty body in single and batch.
     send(&mut sock_a, single_body(6, "leaf.node", "leaf-other-owner")).await;
@@ -1319,7 +1324,9 @@ async fn local_leaf_sender_readback_enforces_owner_revocation_expiry_and_no_mixe
     let v_batch = read_batch(&mut sock_v, 9, &[("leaf.node", "leaf-own", None)]).await;
     assert_eq!(v_batch[0]["code"], "forbidden", "{v_batch:?}");
 
-    // 5. Revocation of Owner A takes effect immediately (no stale TextCache).
+    // 5. Revocation of Owner A takes effect immediately on both single and batch (no stale
+    //    TextCache).
+    let (mut sock_a_batch, _) = connect_text(&h.collector, &owner_a.handle, true).await;
     h.issuer
         .authority
         .revoke(&owner_a.record.record_id)
@@ -1327,6 +1334,13 @@ async fn local_leaf_sender_readback_enforces_owner_revocation_expiry_and_no_mixe
     send(&mut sock_a, single_body(10, "leaf.node", "leaf-own")).await;
     let rev_single = response_for(&mut sock_a, 10).await;
     assert!(!has_text(&rev_single), "{rev_single}");
+    send(
+        &mut sock_a_batch,
+        batch(16, &[("leaf.node", "leaf-own", None)]),
+    )
+    .await;
+    let rev_batch = response_for(&mut sock_a_batch, 16).await;
+    assert!(!has_text(&rev_batch), "{rev_batch}");
 
     // 6. Disabling retention at the source leaf returns `capture_disabled` for a live Owner.
     let owner_a2 = h
