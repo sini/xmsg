@@ -52,6 +52,9 @@
   "mc-contracts": {
     "src/lib.rs": [
       "mission_control::command::tests::typed_held_decline_is_exact_carrier_independent_and_history_is_scoped",
+      "mission_control::decision_history::tests::executor_decision_source_enforces_scope_masks_newest_first_and_no_review_detail",
+      "mission_control::decision_history::tests::issuer_held_decision_history_enforces_permissions_scope_masks_and_cursor_binding",
+      "mission_control::decision_history::tests::size_agnostic_newest_first_before_cursor_is_constant_cost_across_history_lengths",
       "session_reads::requests::tests::claude_hook_host::answer_prints_the_native_reply_once_and_stays_unknown",
       "session_reads::requests::tests::claude_hook_host::other_versions_and_malformed_input_fall_back_without_publishing",
       "session_reads::requests::tests::claude_hook_host::outside_the_working_directory_is_attested_outside",
