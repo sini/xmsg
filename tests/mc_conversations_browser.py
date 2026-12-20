@@ -1367,7 +1367,10 @@ def cell_send_codex_and_agy(browser, origin, fx):
         stale_codex = "00000000-0000-4000-8000-000000000098"
         ep = endpoint(stale_codex, WS1, "codex", "stale-codex", act("idle", NOW - 300))
         ep["activity_stale"] = True
-        fx.push(WS1, {"kind": "endpoint_upserted", "node": WS1, **ep})
+        fx.seq += 1
+        ws_send_text(fx.conns[-1], json.dumps({
+            "v": 1, "type": "event", "sub": "fleet", "seq": fx.seq, "cursor": f"c{fx.seq}", "at": NOW_MS,
+            "delta": {"kind": "endpoint_upserted", "node": WS1, **ep}}))
         agent_button(page, "stale-codex").click()
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         assert not page.errors, page.errors
