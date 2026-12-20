@@ -3522,7 +3522,7 @@ def cell_send_codex_and_agy(run):
             (WS1, agy_id, "Synthetic Next send to agy"),
         ):
             if target_id == agy_id:
-                page.goto(f"{run.origin}{conv_hash(WS1, agy_id)}")
+                page.locator(f".mc-session[data-session='{conv_key(WS1, agy_id)}']").click()
                 expect(page.locator("[data-draft]")).to_be_visible(timeout=5000)
             before_p = len(frames_of(run.fx, "prepare"))
             before_c = len(frames_of(run.fx, "commit"))
@@ -3539,7 +3539,7 @@ def cell_send_codex_and_agy(run):
         run.fx.push({"kind": "endpoint_upserted", "node": WS1,
                      **endpoint(stale_codex, WS1, "codex", "stale-codex", act("idle", NOW - 10, 1)),
                      "activity_stale": True})
-        page.goto(f"{run.origin}{conv_hash(WS1, stale_codex)}")
+        page.locator(f".mc-session[data-session='{conv_key(WS1, stale_codex)}']").click()
         expect(page.locator("[data-send-blocked='target']")).to_contain_text("no browser send for this session", timeout=8000)
         expect(page.locator("[data-send]")).to_be_disabled()
         assert not page.errors, page.errors
@@ -3872,9 +3872,10 @@ def cell_send_no_capability(run):
         expect(send_state(page)).to_have_count(0)
         run.fx.send_cap = True
         pi_id = "00000000-0000-4000-8000-000000000099"
+        _, other = run.page(conv_hash(WS1, LEAD), context=context)
         run.fx.push({"kind": "endpoint_upserted", "node": WS1,
                      **endpoint(pi_id, WS1, "pi", "pi-helper", act("idle", NOW - 10, 1))})
-        _, other = run.page(conv_hash(WS1, pi_id), context=context)
+        other.locator(f".mc-session[data-session='{conv_key(WS1, pi_id)}']").click()
         expect(other.locator("[data-send-blocked='target']")).to_contain_text("no browser send for this session", timeout=8000)
         expect(other.locator("[data-send]")).to_be_disabled()
     finally:
