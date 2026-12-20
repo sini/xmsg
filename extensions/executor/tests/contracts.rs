@@ -644,6 +644,7 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
         },
         ready: true,
         brief_delivery: None,
+        brief_delivery_failure: None,
         address: Some("team_a@node".into()),
         exit_code: None,
         close_fallback: None,
@@ -689,6 +690,11 @@ fn status_freshness_background_and_normalized_result_are_explicit() {
     assert!(value.get("exit_code").is_none());
     assert!(value.get("close_fallback").is_none());
     assert!(value.get("attach").is_none());
+    assert!(value.get("brief_delivery_failure").is_none());
+    assert!(serde_json::from_value::<StatusReport>(value.clone())
+        .unwrap()
+        .brief_delivery_failure
+        .is_none());
     assert_eq!(
         value["attention"],
         json!({"state":"turn_ended","stop_reason":"end_turn","not_supported":["awaiting_answer","scheduled_wake"],"refused_permissions":0,"last_refused_permission":null,"last_decision":null})

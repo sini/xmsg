@@ -7774,6 +7774,71 @@ fn hefl_stale_stopped_worktrees_drain_in_bounded_passes_preserving_dirty() {
 }
 
 #[test]
+fn pwb8_rollback_old_status_and_switch_back_clears_stale_brief_failure() {
+    let mut h = replace_harness(false);
+    let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
+    let id: crate::execution::ExecutionIdentity = {
+        let j = h.service.journal.lock().unwrap();
+        let raw: String =
+            j.db.query_row(
+                "SELECT identity FROM executions WHERE session_id='session-1' AND generation=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    {
+        let mut j = h.service.journal.lock().unwrap();
+        j.set_terminal_brief_delivery(
+            &id,
+            crate::protocol::BriefDelivery::BriefDeliveryFailed,
+            Some(crate::protocol::BriefDeliveryFailureReason::NoTrustedTeamExecutor),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::journal::Journal::terminal_brief_delivery_failure(&j.db, "session-1", 1)
+                .unwrap(),
+            Some(crate::protocol::BriefDeliveryFailureReason::NoTrustedTeamExecutor)
+        );
+    }
+
+    // Old reader opens the new-written failed-state DB and reads Status v1 without any new field.
+    let status = read_status(
+        &h,
+        Target::Session {
+            session_id: "session-1".into(),
+        },
+        "pwb8-old",
+    );
+    assert_eq!(
+        status.brief_delivery,
+        Some(crate::protocol::BriefDelivery::BriefDeliveryFailed)
+    );
+    let status_json = serde_json::to_value(&status).unwrap();
+    assert!(status_json.get("brief_delivery_failure").is_none());
+
+    // Simulate an old binary updating terminal_brief_delivery to submitted without touching
+    // terminal_brief_delivery_failures, then switching back to the new binary: no stale detail.
+    {
+        let j = h.service.journal.lock().unwrap();
+        j.db.execute(
+            "UPDATE terminal_brief_delivery SET state='\"submitted\"' WHERE session_id='session-1' AND generation=1",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::journal::Journal::terminal_brief_delivery_failure(&j.db, "session-1", 1)
+                .unwrap(),
+            None
+        );
+    }
+
+    cleanup_launched(&mut h);
+}
+
+#[test]
 fn l1_replacement_inherits_turn_cap_and_content_budget() {
     let mut h = replace_harness(false);
     let (_pid1, _prompt1) = dispatch_and_wait_gen1(&mut h);
