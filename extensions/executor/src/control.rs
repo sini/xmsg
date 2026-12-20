@@ -632,7 +632,10 @@ impl ControlService {
     ) -> Result<std::sync::MutexGuard<'_, Journal>, ErrorCode> {
         // Leave time to return a refusal before the lifecycle client gives up.
         let journal_deadline = std::time::Instant::now() + crate::journal::RUNTIME_BUSY_TIMEOUT;
-        let mut cap_ms: u64 = 1;
+        let mut backoff = xmsg::backoff::Backoff::new(
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(16),
+        );
         loop {
             match self.journal.try_lock() {
                 Ok(guard) => return Ok(guard),
@@ -654,18 +657,13 @@ impl ControlService {
                     if now >= journal_deadline {
                         return Err(ErrorCode::JournalBusy);
                     }
-                    let half = cap_ms / 2;
-                    let jitter_span = cap_ms - half + 1;
-                    let rand = getrandom::u64().unwrap_or(0);
-                    let delay_ms = half + (rand % jitter_span);
                     let remaining = journal_deadline
                         .min(deadline)
                         .saturating_duration_since(now);
-                    let delay = std::time::Duration::from_millis(delay_ms).min(remaining);
+                    let delay = backoff.delay().min(remaining);
                     if !delay.is_zero() {
                         std::thread::sleep(delay);
                     }
-                    cap_ms = (cap_ms * 2).min(16);
                 }
             }
         }

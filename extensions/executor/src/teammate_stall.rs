@@ -652,9 +652,9 @@ pub(crate) fn run_notices(
     const NOTICE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
     let mut retry_at = Instant::now();
     let mut refused_backoff =
-        crate::content::RetryBackoff::new(Duration::from_secs(5), Duration::from_secs(60));
+        xmsg::backoff::Backoff::new(Duration::from_secs(5), Duration::from_secs(60));
     let mut transport_backoff =
-        crate::content::RetryBackoff::new(Duration::from_millis(250), Duration::from_secs(30));
+        xmsg::backoff::Backoff::new(Duration::from_millis(250), Duration::from_secs(30));
     while !stop.load(std::sync::atomic::Ordering::Acquire) {
         if Instant::now() < retry_at {
             std::thread::sleep(Duration::from_millis(100));
@@ -740,13 +740,13 @@ pub(crate) fn run_notices(
                     }
                     if send_timed_out {
                         timed_out_loop = true;
-                        retry_at = Instant::now() + transport_backoff.next_delay();
+                        retry_at = Instant::now() + transport_backoff.delay();
                         break;
                     }
                     std::thread::sleep(Duration::from_secs(1));
                 }
                 if !timed_out_loop && client.health().is_err() {
-                    retry_at = Instant::now() + transport_backoff.next_delay();
+                    retry_at = Instant::now() + transport_backoff.delay();
                 }
             }
             Err(ref error) => match crate::content::classify_client_error(error) {
@@ -758,10 +758,10 @@ pub(crate) fn run_notices(
                     if set_registration_refused(&service, true) {
                         eprintln!("xmsg-executor: stall notice registration refused; check --svc-exe executor-stall-notices");
                     }
-                    retry_at = Instant::now() + refused_backoff.next_delay();
+                    retry_at = Instant::now() + refused_backoff.delay();
                 }
                 crate::content::RegistrationRetry::TransientTransport => {
-                    retry_at = Instant::now() + transport_backoff.next_delay();
+                    retry_at = Instant::now() + transport_backoff.delay();
                 }
             },
         }
@@ -1185,7 +1185,7 @@ mod daemon_recovery_tests {
 
         let initial = std::time::Duration::from_millis(250);
         let max = std::time::Duration::from_secs(1);
-        let mut backoff = crate::content::RetryBackoff::new(initial, max);
+        let mut backoff = xmsg::backoff::Backoff::new(initial, max);
 
         // Attempt 1: half-open timeout -> bounded delay d1, no reset on register.
         let client1 = rt
@@ -1202,7 +1202,7 @@ mod daemon_recovery_tests {
         .unwrap_err();
         assert_eq!(err1, NoticeSendFailure::Timeout);
         let _ = hold1_tx.send(());
-        let d1 = backoff.next_delay();
+        let d1 = backoff.delay();
         assert!(d1 >= initial / 2 && d1 <= initial);
 
         // Attempt 2: re-register does NOT reset backoff -> second half-open timeout gets larger bounded delay d2.
@@ -1220,7 +1220,7 @@ mod daemon_recovery_tests {
         .unwrap_err();
         assert_eq!(err2, NoticeSendFailure::Timeout);
         let _ = hold2_tx.send(());
-        let d2 = backoff.next_delay();
+        let d2 = backoff.delay();
         assert!(d2 >= initial && d2 <= max && d2 >= d1);
 
         // Attempt 3: succeeds -> resets backoff.
@@ -1234,7 +1234,7 @@ mod daemon_recovery_tests {
         )
         .unwrap();
         backoff.reset();
-        let d_after_reset = backoff.next_delay();
+        let d_after_reset = backoff.delay();
         assert!(d_after_reset <= initial);
 
         let _regs = reg_handle.join().unwrap();

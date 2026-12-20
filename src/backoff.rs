@@ -26,7 +26,7 @@ impl Backoff {
         self.sample(getrandom::u64().unwrap_or(u64::MAX))
     }
 
-    fn sample(&mut self, entropy: u64) -> Duration {
+    pub fn sample(&mut self, entropy: u64) -> Duration {
         let unit = (entropy >> 11) as f64 / (1u64 << 53) as f64;
         let delay = self.next.mul_f64(0.5 + unit * 0.5);
         self.next = self.next.saturating_mul(2).min(self.maximum);

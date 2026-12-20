@@ -12,7 +12,7 @@ pub mod approval_action;
 pub mod attachments;
 #[cfg(feature = "daemon")]
 pub mod awaited_reply;
-#[cfg(feature = "daemon")]
+#[cfg(feature = "client")]
 pub mod backoff;
 #[cfg(feature = "daemon")]
 pub mod backup;
