@@ -521,7 +521,7 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
         "list kind enum must include 'subagent': {kinds:?}"
     );
 
-    // 1. PreToolUse WITH `agent_id`, whose `tool_input.as_agent` names a sibling -> overwrites with `agent_id`.
+    // 1. PreToolUse WITH `agent_id` -> parent-only default omits `updatedInput` and `permissionDecision`.
     let (rc1, out1, err1) = run_hook_stdin(
         &json!({
             "hook_event_name": "PreToolUse",
@@ -537,13 +537,16 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
     );
     assert_eq!(rc1, 0, "stderr: {err1}");
     let v1: Value = serde_json::from_str(out1.trim()).expect("valid hook JSON output");
-    assert_eq!(
-        v1["hookSpecificOutput"]["updatedInput"]["as_agent"], "0123456789abcdef0",
-        "O1: PreToolUse with agent_id must overwrite tool_input.as_agent: {v1}"
+    assert!(
+        v1["hookSpecificOutput"].get("updatedInput").is_none(),
+        "O1/F8: PreToolUse must omit updatedInput: {v1}"
     );
-    assert_eq!(v1["hookSpecificOutput"]["updatedInput"]["to"], "recip");
+    assert!(
+        v1["hookSpecificOutput"].get("permissionDecision").is_none(),
+        "O1/F8: PreToolUse must omit permissionDecision: {v1}"
+    );
 
-    // 2a. PreToolUse WITHOUT `agent_id`, whose `tool_input.as_agent` names a child -> removes `as_agent` from `updatedInput`.
+    // 2a. PreToolUse WITHOUT `agent_id`, whose `tool_input.as_agent` names a child -> omits `updatedInput` and `permissionDecision`.
     let (rc2, out2, err2) = run_hook_stdin(
         &json!({
             "hook_event_name": "PreToolUse",
@@ -559,18 +562,15 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
     assert_eq!(rc2, 0, "stderr: {err2}");
     let v2: Value = serde_json::from_str(out2.trim()).expect("valid hook JSON output");
     assert!(
-        v2["hookSpecificOutput"]["updatedInput"].is_object(),
-        "O1/XH1-D1: PreToolUse without agent_id must emit updatedInput when stripping spoofed as_agent: {v2}"
+        v2["hookSpecificOutput"].get("updatedInput").is_none(),
+        "O1/F8: PreToolUse without agent_id must omit updatedInput: {v2}"
     );
     assert!(
-        v2["hookSpecificOutput"]["updatedInput"]
-            .get("as_agent")
-            .is_none(),
-        "O1/XH1-D1: PreToolUse without agent_id must remove spoofed tool_input.as_agent: {v2}"
+        v2["hookSpecificOutput"].get("permissionDecision").is_none(),
+        "O1/F8: PreToolUse without agent_id must omit permissionDecision: {v2}"
     );
-    assert_eq!(v2["hookSpecificOutput"]["updatedInput"]["to"], "recip");
 
-    // 2b. PreToolUse WITHOUT `agent_id` and WITHOUT `tool_input.as_agent` -> emits no `updatedInput` and no `as_agent`.
+    // 2b. PreToolUse WITHOUT `agent_id` and WITHOUT `tool_input.as_agent` -> emits no `updatedInput`, no `permissionDecision`, and no `as_agent`.
     let (rc2b, out2b, err2b) = run_hook_stdin(
         &json!({
             "hook_event_name": "PreToolUse",
@@ -588,9 +588,11 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
         "XH1-D1: root PreToolUse without spoofed as_agent must not emit as_agent: {out2b}"
     );
     let v2b: Value = serde_json::from_str(out2b.trim()).expect("valid hook JSON output");
-    assert_eq!(
-        v2b["hookSpecificOutput"]["permissionDecision"], "allow",
-        "{v2b}"
+    assert!(
+        v2b["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none(),
+        "F8: root PreToolUse must omit permissionDecision: {v2b}"
     );
     assert!(
         v2b["hookSpecificOutput"].get("updatedInput").is_none(),
@@ -608,15 +610,18 @@ async fn test_ha9_o1_hook_stamp_and_fail_closed() {
         "malformed stdin must not emit updatedInput: {out3}"
     );
 
-    // 4. PreToolUse missing object `tool_input` -> deliberate refusal exit 2 and no `updatedInput`.
-    let (rc4, out4, _err4) = run_hook_stdin(
+    // 4. PreToolUse missing object `tool_input` -> non-blocking exit 0 and no `updatedInput`.
+    let (rc4, out4, err4) = run_hook_stdin(
         &json!({
             "hook_event_name": "PreToolUse",
             "agent_id": "0123456789abcdef0"
         })
         .to_string(),
     );
-    assert_eq!(rc4, 2, "O1: missing tool_input must exit 2 (got {rc4})");
+    assert_eq!(
+        rc4, 0,
+        "F8: PreToolUse must be non-blocking (stderr: {err4})"
+    );
     assert!(!out4.contains("updatedInput"));
 }
 
@@ -759,8 +764,8 @@ fn test_claude_hook_non_blocking_exits_for_all_installed_events() {
         );
     }
 
-    // 3. Deliberate PreToolUse identity-check refusal still exits 2.
-    let (rc_refuse, out_refuse, _err_refuse) = run_with_args(
+    // 3. PreToolUse with non-string agent_id also exits 0 (non-blocking, parent-only default).
+    let (rc_refuse, out_refuse, err_refuse) = run_with_args(
         &[],
         &json!({
             "hook_event_name": "PreToolUse",
@@ -769,10 +774,14 @@ fn test_claude_hook_non_blocking_exits_for_all_installed_events() {
         .to_string(),
     );
     assert_eq!(
-        rc_refuse, 2,
-        "deliberate PreToolUse identity refusal must exit 2"
+        rc_refuse, 0,
+        "PreToolUse must be non-blocking (stderr: {err_refuse})"
     );
-    assert!(out_refuse.is_empty());
+    let parsed: Value = serde_json::from_str(out_refuse.trim()).unwrap();
+    assert!(parsed["hookSpecificOutput"].get("updatedInput").is_none());
+    assert!(parsed["hookSpecificOutput"]
+        .get("permissionDecision")
+        .is_none());
 }
 
 // =============================================================================
@@ -2301,10 +2310,11 @@ async fn test_xh1_d1_d2_mcp_strips_empty_as_agent_and_unregistered_child_never_a
     );
     assert_eq!(rc_pre, 0, "stderr: {err_pre}");
     let pre_val: Value = serde_json::from_str(out_pre.trim()).unwrap();
-    let stamped_as_agent = pre_val["hookSpecificOutput"]["updatedInput"]["as_agent"]
-        .as_str()
-        .unwrap();
-    assert_eq!(stamped_as_agent, "unregistered_child_1");
+    assert!(
+        pre_val["hookSpecificOutput"].get("updatedInput").is_none(),
+        "F8: PreToolUse must not stamp unverified agent_id: {pre_val}"
+    );
+    let stamped_as_agent = "unregistered_child_1";
 
     for frame in [
         json!({
@@ -2638,4 +2648,212 @@ async fn test_ng1_38_subagent_liveness_stop_idle_ttl_and_parent_park() {
                 .any(|r| r["address"] == oc_child_addr),
         "event=end must remove OpenCode child session from live and inactive recipient lists: live={live_after_end:?} inactive={inactive_after_end:?}"
     );
+}
+
+#[tokio::test]
+async fn test_ha9_f8_parent_default_bound_child_and_unbound_refusal_parity() {
+    let h = Ha9Harness::start(3600).await;
+    let p_sock = SocketListener::start("p_f8_parity").await;
+    let r_sock = SocketListener::start("r_f8_parity").await;
+    let p_id = h
+        .register_claude(4000, "claude-p-f8", "P", &p_sock.sock_path)
+        .await;
+    let _r_id = h
+        .register_claude(5000, "claude-r-f8", "R", &r_sock.sock_path)
+        .await;
+
+    let bound_c1 = "f8-bound-c1";
+    let sibling_c2 = "f8-sibling-c2";
+    let unbound_id = "f8-unbound-child";
+
+    // Bind two Claude children via SubagentStart.
+    h.set_caller_parent(4000);
+    for child in [bound_c1, sibling_c2] {
+        let start = h
+            .agent_frame(json!({
+                "action": "subagent",
+                "event": "start",
+                "agent_id": child,
+            }))
+            .await;
+        assert_eq!(start["status"], "ok", "{child}: {start}");
+    }
+
+    // R sends one parent-targeted message (to P) and one child-targeted message (to P/f8-bound-c1),
+    // each with an attachment.
+    h.set_caller_parent(5000);
+    let seed_attach = h
+        .agent_frame(json!({
+            "action": "attach",
+            "name": "note.txt",
+            "data": "aGVsbG8=",
+            "media_type": "text/plain",
+            "as_agent": ""
+        }))
+        .await;
+    assert_eq!(seed_attach["status"], "ok", "{seed_attach}");
+
+    let parent_send = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": "P",
+            "text": "for-parent-only",
+            "attachments": [seed_attach["attachment"].clone()],
+            "as_agent": ""
+        }))
+        .await;
+    assert_eq!(parent_send["status"], "ok", "{parent_send}");
+    let parent_msg_id = parent_send["message_id"].as_str().unwrap().to_owned();
+
+    let c1_send = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": format!("{p_id}/{bound_c1}"),
+            "text": "for-bound-c1",
+            "attachments": [seed_attach["attachment"].clone()],
+            "as_agent": ""
+        }))
+        .await;
+    assert_eq!(c1_send["status"], "ok", "{c1_send}");
+    let c1_msg_id = c1_send["message_id"].as_str().unwrap().to_owned();
+
+    // Parent delivery: P receives parent-targeted message on p_sock, and parent inbox is refused.
+    let p_delivered = p_sock.wait_for_lines(1).await;
+    assert!(
+        p_delivered.iter().any(|m| m.contains("for-parent-only")),
+        "parent must receive parent-targeted message: {p_delivered:?}"
+    );
+    assert!(
+        !p_delivered.iter().any(|m| m.contains("for-bound-c1")),
+        "parent must not receive in-turn child-targeted message: {p_delivered:?}"
+    );
+
+    h.set_caller_parent(4000);
+    for parent_claim in ["", p_id.as_str()] {
+        let p_inbox = h
+            .agent_frame(json!({"action": "inbox", "wait": 0, "as_agent": parent_claim}))
+            .await;
+        assert_eq!(p_inbox["error"], "denied", "{parent_claim}: {p_inbox}");
+    }
+    let p_read = h
+        .agent_frame(json!({
+            "action": "read_attachment",
+            "message_id": parent_msg_id,
+            "index": 0,
+            "as_agent": ""
+        }))
+        .await;
+    assert_eq!(p_read["status"], "ok", "{p_read}");
+
+    // No sibling/parent inbox leakage: sibling_c2 sees empty inbox.
+    let c2_inbox = h
+        .agent_frame(json!({"action": "inbox", "wait": 0, "as_agent": sibling_c2}))
+        .await;
+    assert_eq!(c2_inbox["status"], "ok", "{c2_inbox}");
+    assert_eq!(
+        c2_inbox["messages"].as_array().unwrap().len(),
+        0,
+        "sibling_c2 must not see c1 or parent messages: {c2_inbox}"
+    );
+
+    // Bound child parity across all 5 actions + child attribution.
+    let c1_inbox = h
+        .agent_frame(json!({"action": "inbox", "wait": 0, "as_agent": bound_c1}))
+        .await;
+    assert_eq!(c1_inbox["status"], "ok", "{c1_inbox}");
+    let c1_msgs = c1_inbox["messages"].as_array().unwrap();
+    assert_eq!(
+        c1_msgs.len(),
+        1,
+        "c1 must see only its own message: {c1_inbox}"
+    );
+    assert!(
+        c1_msgs[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("for-bound-c1"),
+        "{c1_inbox}"
+    );
+
+    let c1_attach = h
+        .agent_frame(json!({
+            "action": "attach",
+            "name": "c1.txt",
+            "data": "Yw==",
+            "media_type": "text/plain",
+            "as_agent": bound_c1
+        }))
+        .await;
+    assert_eq!(c1_attach["status"], "ok", "{c1_attach}");
+
+    let c1_send_out = h
+        .agent_frame(json!({
+            "action": "send",
+            "to": "R",
+            "text": "from-bound-c1",
+            "as_agent": bound_c1
+        }))
+        .await;
+    assert_eq!(c1_send_out["status"], "ok", "{c1_send_out}");
+    let r_delivered = r_sock.wait_for_lines(1).await;
+    let expected_from = format!("{p_id}/{bound_c1}@test-node");
+    assert!(
+        r_delivered
+            .iter()
+            .any(|m| m.contains("from-bound-c1") && m.contains(&expected_from)),
+        "bound child send must carry child attribution ({expected_from}): {r_delivered:?}"
+    );
+
+    let c1_reply = h
+        .agent_frame(json!({
+            "action": "reply",
+            "message_id": c1_msg_id,
+            "text": "reply-from-c1",
+            "as_agent": bound_c1
+        }))
+        .await;
+    assert_eq!(c1_reply["status"], "ok", "{c1_reply}");
+
+    let c1_read = h
+        .agent_frame(json!({
+            "action": "read_attachment",
+            "message_id": c1_msg_id,
+            "index": 0,
+            "as_agent": bound_c1
+        }))
+        .await;
+    assert_eq!(c1_read["status"], "ok", "{c1_read}");
+
+    // Unbound child claim refused across all 5 actions (never turned into parent action).
+    let unbound_frames = [
+        (
+            "inbox",
+            json!({"action": "inbox", "wait": 0, "as_agent": unbound_id}),
+        ),
+        (
+            "send",
+            json!({"action": "send", "to": "R", "text": "x", "as_agent": unbound_id}),
+        ),
+        (
+            "attach",
+            json!({"action": "attach", "name": "a.txt", "data": "Yg==", "media_type": "text/plain", "as_agent": unbound_id}),
+        ),
+        (
+            "reply",
+            json!({"action": "reply", "message_id": parent_msg_id, "text": "r", "as_agent": unbound_id}),
+        ),
+        (
+            "read_attachment",
+            json!({"action": "read_attachment", "message_id": parent_msg_id, "index": 0, "as_agent": unbound_id}),
+        ),
+    ];
+    for (name, frame) in unbound_frames {
+        let r = h.agent_frame(frame).await;
+        assert_eq!(r["status"], "error", "{name}: {r}");
+        assert_eq!(r["error"], "denied", "{name}: {r}");
+        assert!(
+            r["detail"].as_str().unwrap_or("").contains("not bound"),
+            "{name}: expected not bound detail, got {r}"
+        );
+    }
 }
