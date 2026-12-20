@@ -526,6 +526,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
         conn.execute_batch(crate::session_context::SCHEMA)?;
         conn.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
         conn.execute_batch(crate::message_body::SCHEMA)?;
+        crate::message_body::ensure_policy_scope_column(&conn)?;
         conn.execute_batch(crate::recipient_body::SCHEMA)?;
         conn.execute_batch(crate::owner_attested_send::SCHEMA)?;
         conn.execute_batch(crate::executor_forward::SCHEMA)?;
@@ -743,6 +744,7 @@ pub fn init_db(conn: &Connection) -> Result<()> {
     tx.execute_batch(crate::session_context::SCHEMA)?;
     tx.execute_batch(crate::harness_transcript::AUDIT_SCHEMA)?;
     tx.execute_batch(crate::message_body::SCHEMA)?;
+    crate::message_body::ensure_policy_scope_column(&tx)?;
     tx.execute_batch(crate::recipient_body::SCHEMA)?;
     tx.execute_batch(crate::owner_attested_send::SCHEMA)?;
     tx.execute_batch(crate::executor_forward::SCHEMA)?;

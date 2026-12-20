@@ -3382,6 +3382,10 @@ async fn deliver_send(
         Sender::Session(session) => Some(session),
         Sender::Anonymous(_) => None,
     };
+    let owner_author = match &mode {
+        SendMode::OwnerAttested(author) => Some(author),
+        _ => None,
+    };
 
     // The record is written before anything is delivered, so a failure to write it fails
     // the send with nothing delivered; once delivered, its completion is bookkeeping that
@@ -3422,6 +3426,7 @@ async fn deliver_send(
                 now,
                 body_sender,
                 None,
+                owner_author,
             )
             .map_err(db_err)?;
         }
@@ -3469,8 +3474,16 @@ async fn deliver_send(
                     ).map_err(db_err)?;
                     if capture_on_local_resolution {
                         crate::message_body::capture_send(
-                            &tx, state, &message_id, text, now, body_sender, Some(&target),
-                        ).map_err(db_err)?;
+                            &tx,
+                            state,
+                            &message_id,
+                            text,
+                            now,
+                            body_sender,
+                            Some(&target),
+                            owner_author,
+                        )
+                        .map_err(db_err)?;
                     }
                     if awaits_reply {
                         crate::awaited_reply::open(&tx, &message_id).map_err(db_err)?;
@@ -3570,7 +3583,8 @@ async fn deliver_send(
             let wire_peer = peers.canonical_name(&peer_key).unwrap_or(&peer_key);
             let mark = match &mode {
                 SendMode::OwnerAttested(author)
-                    if !leaf && author.endpoint == format!("{key}@{wire_peer}") && author.node == wire_peer
+                    if author.endpoint == format!("{key}@{wire_peer}")
+                        && author.node == wire_peer
                         && envelope.origin.service.as_deref() == Some("mission-control") =>
                     state.db.lock().ok().and_then(|db| {
                         crate::owner_attested_send::reserved_mark(&db, author, &envelope, now)

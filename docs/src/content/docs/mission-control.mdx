@@ -964,6 +964,13 @@ the sender and the recipient are in scope. Neither end logs the text.
 **Turning it off.** Restart the node without `--capture-message-bodies`. Startup
 deletes every stored body, and later requests are refused.
 
+**Embedded leaf sender readback (planned, default off).** When Mission Control sends through an
+embedded leaf (`send.leaf`), `capture_message_bodies` defaults to `false`. Enabling it passes
+`--capture-message-bodies-scope owner_attested_outbound` (and `--message-body-retention-secs`) to
+the embedded leaf so only admitted owner-attested outbound sends are retained in the leaf's own
+`xmsg.db`; Mission Control stores no message bodies and reads them back only for the currently
+authorized sending Owner (`(issuer, subject)`), without caching across sessions or scopes.
+
 ### Current harness transcript paths
 
 Open **Transcript** to read the source session's recorded prompts, answers,
