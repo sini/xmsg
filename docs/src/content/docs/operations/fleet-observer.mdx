@@ -103,6 +103,7 @@ sent with Mission Control's **Show message**, start the sending node with:
 | Flag | Environment | Default |
 | --- | --- | --- |
 | `--capture-message-bodies` | `XMSG_CAPTURE_MESSAGE_BODIES` | off |
+| `--capture-message-bodies-scope` | — | `all` (`all` or `owner_attested_outbound`) |
 | `--capture-recipient-message-bodies` | `XMSG_CAPTURE_RECIPIENT_MESSAGE_BODIES` | off |
 | `--message-body-retention-secs` | `XMSG_MESSAGE_BODY_RETENTION_SECS` | `604800` (7 days) |
 
@@ -118,6 +119,12 @@ sent with Mission Control's **Show message**, start the sending node with:
   `observe_transcript: true`. A relayed leaf also needs it on the hub. Each read
   is recorded in the node's `message_body_audit` table before the text is
   released.
+- **Scope (`--capture-message-bodies-scope`):** `all` (default when `--capture-message-bodies` is
+  set) retains every accepted send and local pushed reply; `owner_attested_outbound` retains only
+  admitted sends carrying a verified owner attestation (`Extension<Author>`), leaving unrelated
+  local/federated sends, unattested sends, and pushed replies uncaptured. Mission Control's
+  embedded leaf explicitly selects `owner_attested_outbound` when `capture_message_bodies` is
+  enabled (default off) and never falls back to `all`.
 - **How to turn it off:** restart without the flag. Startup deletes every stored
   body, and reads are refused from then on.
 

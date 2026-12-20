@@ -186,6 +186,7 @@ pub(crate) struct ReadHub {
     pub(super) budgets: std::sync::Arc<super::budgets::Budgets>,
     pub(super) history_store: Mutex<Option<std::sync::Arc<crate::observe_collector_store::Store>>>,
     transcript_fetcher: Mutex<Option<std::sync::Arc<dyn TranscriptFetcher>>>,
+    local_leaf: Mutex<Option<LocalLeafStore>>,
     harness_client: Mutex<Option<std::sync::Arc<crate::observe_collector_net::Client>>>,
     harness_refresh: Mutex<Option<std::sync::Arc<HarnessRefresh>>>,
     pub(super) harness_pages: super::harness_transcript::Pages,
@@ -197,6 +198,11 @@ pub(crate) struct ReadHub {
     #[cfg(test)]
     pub(super) live_open_lock_probe:
         Mutex<Option<std::sync::Arc<(std::sync::Barrier, std::sync::Barrier)>>>,
+}
+
+struct LocalLeafStore {
+    node: String,
+    db_path: std::path::PathBuf,
 }
 
 struct ReadState {
@@ -214,6 +220,7 @@ impl ReadHub {
             budgets: std::sync::Arc::default(),
             history_store: Mutex::new(None),
             transcript_fetcher: Mutex::new(None),
+            local_leaf: Mutex::new(None),
             harness_client: Mutex::new(None),
             harness_refresh: Mutex::new(None),
             harness_pages: Default::default(),
@@ -776,6 +783,58 @@ impl ReadHub {
             .fetch_message_body(node, message_id)
             .await
             .map_err(single_text_code)
+    }
+
+    pub(crate) fn set_local_leaf(&self, node: String, db_path: std::path::PathBuf) {
+        if let Ok(mut slot) = self.local_leaf.lock() {
+            *slot = Some(LocalLeafStore { node, db_path });
+        }
+    }
+
+    pub(super) fn is_local_leaf(&self, node: &str) -> bool {
+        self.local_leaf
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|leaf| leaf.node == node))
+            .unwrap_or(false)
+    }
+
+    pub(super) async fn fetch_sender_message_body(
+        &self,
+        peer: &str,
+        sender_issuer: &str,
+        sender_subject: &str,
+        node: &str,
+        message_id: &str,
+        route: &str,
+    ) -> Result<crate::message_body::ExportMessageBodyResponse, super::request::Code> {
+        use super::request::Code;
+        use crate::message_body::{export_sender_readback, ReadError};
+        let db_path = self
+            .local_leaf
+            .lock()
+            .map_err(|_| Code::Internal)?
+            .as_ref()
+            .filter(|leaf| leaf.node == node)
+            .map(|leaf| leaf.db_path.clone())
+            .ok_or(Code::NotFoundOrDenied)?;
+        let peer = peer.to_owned();
+        let issuer = sender_issuer.to_owned();
+        let subject = sender_subject.to_owned();
+        let node = node.to_owned();
+        let message_id = message_id.to_owned();
+        let route = route.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = rusqlite::Connection::open(&db_path).map_err(|_| Code::Unavailable)?;
+            let _ = conn.busy_timeout(Duration::from_secs(5));
+            export_sender_readback(&conn, &node, &peer, &route, &message_id, &issuer, &subject)
+                .map_err(|err| match err {
+                    ReadError::Disabled => Code::CaptureDisabled,
+                    ReadError::Unavailable => Code::Unavailable,
+                })
+        })
+        .await
+        .map_err(|_| Code::Unavailable)?
     }
 
     pub(super) fn transcript_fetcher_for(
