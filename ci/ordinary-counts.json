@@ -266,6 +266,7 @@
       {"tests": 1, "desc": "xmsg-64fi unbound caller child id refused across all agent actions"},
       {"tests": 1, "desc": "decision_history request decode and viewer/window validation"},
       {"tests": 2, "desc": "narrow owner-attested outbound capture and local leaf sender readback tests"},
+      {"tests": 2, "desc": "xmsg-773x browser owner attribution across http.sock and local leaf sends"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
