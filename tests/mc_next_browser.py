@@ -5743,7 +5743,7 @@ def cell_perf_150_sessions(run):
             flush=True,
         )
         # Next Requests and older-page reconnect recovery share this bundle.
-        assert js_bytes <= 208 * 1024, f"JS bundle too large: {js_bytes}"
+        assert js_bytes <= 207 * 1024, f"JS bundle too large: {js_bytes}"
         assert css_bytes <= 20 * 1024, f"CSS bundle too large: {css_bytes}"
         assert host_options == 5, f"expected All hosts + 4 hosts, got {host_options}"
         assert active_dom >= 90, active_dom
@@ -7704,11 +7704,11 @@ WEBKIT_CELLS = ("close-classification", "real-descriptor-activity-and-cards", "s
 # (mutant, cell it must fail, file relative to web/mc-next/src, exact text, replacement)
 MUTANTS = [
     ("close-4400-non-terminal", "close-classification", "client.ts",
-     '      if (code === 4400) {\n        this.halted = true;\n        this.stopped = "reload";\n        this.store.reconnecting = false;',
-     '      if (false && code === 4400) {\n        this.halted = true;\n        this.stopped = "reload";\n        this.store.reconnecting = false;'),
+     '        if (code === 4400) {\n          this.halted = true;\n          this.stopped = "reload";\n          this.store.reconnecting = false;',
+     '        if (false && code === 4400) {\n          this.halted = true;\n          this.stopped = "reload";\n          this.store.reconnecting = false;'),
     ("close-non-lease-4401-retries", "close-classification", "client.ts",
-     '        if (hadAdmission && reason === "lease_expired") {',
-     '        if (hadAdmission) {'),
+     '          if (hadAdmission && reason === "lease_expired") {',
+     '          if (hadAdmission) {'),
     ("session-card-ignores-summary-title", "session-card-metadata", "../../mc-roster/src/conversations.ts",
      '  const summary = descriptor.summary_title?.trim();\n  if (summary) return summary;',
      '  const summary = undefined;'),
@@ -7778,22 +7778,22 @@ MUTANTS = [
      "(rawTrace ? items : groupToolRows(items)).map", "items.map"),
 
     ("control-terminal-clean-close", "control-recovery-clean", "client.ts",
-     "      } else {\n        if (hadAdmission) this.reconnectSoon();",
-     "      } else if (code !== 1000) {\n        if (hadAdmission) this.reconnectSoon();"),
+     "        } else {\n          if (hadAdmission) this.reconnectSoon();",
+     "        } else if (code !== 1000) {\n          if (hadAdmission) this.reconnectSoon();"),
     ("control-no-liveness", "control-recovery-silent", "../../mc-roster/src/socket-retry.ts",
      'timeout("heartbeat timeout")', 'void socket'),
     ("mobile-keep-unproven-outgoing", "mobile-unproven-outgoing", "client.ts",
      "private hideUnprovenReads(): void {\n    this.sessionHistory = null;\n    this.clearSends();",
      "private hideUnprovenReads(): void {\n    this.sessionHistory = null;"),
     ("mobile-premature-subscribe", "mobile-continuity", "client.ts",
-     '      this.emit("status");\n    });\n\n    ws.addEventListener("message",',
-     '      if (this.nextId > 2) this.send({v: 1, type: "subscribe", id: this.nextId++, sub: "early", scope: {kind: "fleet"}});\n'
-     '      this.emit("status");\n    });\n\n    ws.addEventListener("message",'),
+     '        this.emit("status");\n      },\n      onBinaryFrame:',
+     '        if (this.nextId > 2) this.send({v: 1, type: "subscribe", id: this.nextId++, sub: "early", scope: {kind: "fleet"}});\n'
+     '        this.emit("status");\n      },\n      onBinaryFrame:'),
     ("mobile-clear-archive-on-close", "mobile-continuity", "client.ts",
      "      this.suspendReads();", "      this.suspendReads();\n      this.harness = null;"),
     ("mobile-clear-on-lease-rotation", "mobile-continuity", "client.ts",
-     '        if (hadAdmission && reason === "lease_expired") {\n          this.reconnectSoon();',
-     '        if (hadAdmission && reason === "lease_expired") {\n          this.dropProtected("lease_expired");\n          this.reconnectSoon();'),
+     '          if (hadAdmission && reason === "lease_expired") {\n            this.reconnectSoon();',
+     '          if (hadAdmission && reason === "lease_expired") {\n            this.dropProtected("lease_expired");\n            this.reconnectSoon();'),
     ("mobile-ignore-narrowed-scope", "mobile-scope-narrows", "client.ts",
      "    this.store.restrictRetainedReads(proof, visible, textSourceCurrent, recipientCurrent, scopedRows);", ""),
     ("mobile-ignore-mask-proof", "mobile-mask-snapshot", "client.ts",
@@ -7807,7 +7807,7 @@ MUTANTS = [
      'TRANSIENT_LIVE.has(msg.code) || (msg.code === "not_found_or_denied" && stillAuthorized)',
      "TRANSIENT_LIVE.has(msg.code)"),
     ("mobile-ignore-admission-denial", "mobile-admission-refusal", "client.ts",
-     "if (!this.ws && (res.status === 401 || res.status === 403))", "if (false)"),
+     'if ((await probeUpgradeAuth("/v1/mission-control/snapshot/fleet", true)) && !this.ws)', "if (false)"),
     ("long-text-as-identifier", "batch-text-limits", "../../mc-roster/src/protocol.ts",
      "const parsed = parseBoundedJson(raw, longTextOwners);", "const parsed = parseStrictJson(raw);"),
     ("interrupt-ignore-terminal-backend", "interrupt-confirm", "../../mc-roster/src/commands.ts",
@@ -8043,8 +8043,10 @@ MUTANTS = [
      '      const unverifiable = param("approval_ref") === undefined;',
      '      const unverifiable = false;'),
     ("prepared-as-settled", "flag-decide", "client.ts",
-     '    this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });\n'
-     '    this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
+     '    const id = this.controlSession.sendCommit(msg.request_id, msg.intent, msg.digest);\n'
+     '    this.decideById.set(id, d);\n'
+     '    this.decideByRequest.set(d.requestId, d);\n'
+     '    this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });\n',
      '    this.store.executorDecisions.set(d.key, { state: "admitted", choice: d.choice, requestId: d.requestId });\n'),
     ("approval-review-auto-commit", "flag-review-details", "client.ts",
      '} else if (this.has("approval_review_detail_v1")) {', '} else if (false) {'),
@@ -8069,7 +8071,7 @@ MUTANTS = [
      'const parent: string | undefined = undefined;'),
     ("send-prepared-as-sent", "send-receipt", "client.ts",
      '        this.setSend({ ...state, stage: "committing" });\n'
-     '        this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });\n',
+     '        this.controlSession.sendCommit(msg.request_id, msg.intent, msg.digest, undefined, commit);\n',
      '        this.setSend({ ...state, stage: "sent" });\n'),
     ("send-refused-as-unknown", "send-refused", "client.ts",
      '          this.setSend({ ...state, stage: "refused", code: msg.code ?? "denied" });',
