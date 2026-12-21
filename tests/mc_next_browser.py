@@ -288,6 +288,7 @@ class Fixture:
         self.history_before = None
         self.history_pages = None
         self.session_history_pages = None
+        self.decision_history_handler = None
         self.recipient_body_cap = False
         self.reply_id_cap = False
         self.reply_id_connections = set()
@@ -521,6 +522,10 @@ class Fixture:
 
     def reply(self, conn, msg):
         t = msg.get("type")
+        if t == "decision_history" and self.decision_history_handler is not None:
+            ws_send_text(conn, json.dumps({"v": 1, "type": "decision_history_page", "re": msg["id"],
+                                           "sources": self.decision_history_handler(msg)}))
+            return
         if t == "subscribe" and msg["scope"]["kind"] == "executor":
             errors = self.executor_errors.get(msg["scope"]["node"], [])
             if errors:
@@ -560,6 +565,8 @@ class Fixture:
                 caps = [cap for cap in caps if cap != "harness_live_timestamps"]
             if not self.viewer and self.session_history_pages is not None and "session_history_v1" in offered:
                 caps.append("session_history_v1")
+            if not self.viewer and self.decision_history_handler is not None and "decision_history_v1" in (offered or []):
+                caps.append("decision_history_v1")
             if self.recipient_body_cap and "recipient_body" in offered:
                 caps.append("recipient_body")
             if self.reply_id_cap and "transcript" in caps and "reply_transport_ids" in offered:
@@ -3172,6 +3179,71 @@ def cell_request_choice_reconnect(run):
         assert [frame["request_id"] for frame in frames_of(run.fx, "lookup")] == [request_id]
         assert len(frames_of(run.fx, "prepare")) == 1
         assert len(frames_of(run.fx, "commit")) == 1
+    finally:
+        context.close()
+
+
+def cell_decision_history_fanout(run):
+    calls = []
+
+    def handler(msg):
+        calls.append(msg)
+        cursors = msg.get("cursors") or {}
+        sources = msg.get("sources")
+        fact_a1 = {
+            "event_id": "aa" * 16, "kind": 1, "outcome": 1, "settled_unix_ms": 1_700_000_020_000,
+            "target": {"execution": {"node": WS1, "session_id": "lead-session", "generation": 1}},
+        }
+        fact_a2 = {
+            "event_id": "bb" * 16, "kind": 2, "outcome": 3, "settled_unix_ms": 1_700_000_010_000,
+            "target": {"execution": {"node": WS1, "session_id": "lead-session", "generation": 1}},
+        }
+        fact_b1 = {
+            "event_id": "cc" * 16, "kind": 3, "outcome": 4, "settled_unix_ms": 1_700_000_015_000,
+            "target": {"endpoint": {"node": BOX, "endpoint": "box-1@box", "state_epoch": "e1", "incarnation": 1}},
+        }
+        fact_d1 = {
+            "event_id": "dd" * 16, "kind": 1, "outcome": 2, "settled_unix_ms": 1_700_000_005_000,
+            "target": {"execution": {"node": "src-d", "session_id": "s-d", "generation": 2}},
+        }
+        if sources == ["src-a"] and cursors.get("src-a") == "cur-a1":
+            return [{"source_id": "src-a", "status": "complete", "facts": [fact_a2], "retained_from_unix_ms": 1_700_000_000_000}]
+        if sources == ["src-b"] and cursors.get("src-b") == "cur-b1":
+            return [{"source_id": "src-b", "status": "retention_floor", "facts": [fact_b1], "retained_from_unix_ms": 1_700_000_012_000}]
+        if sources == ["src-d"] and not cursors:
+            return [{"source_id": "src-d", "status": "complete", "facts": [fact_d1]}]
+        return [
+            {"source_id": "src-a", "status": "more", "facts": [fact_a1], "next_cursor": "cur-a1", "retained_from_unix_ms": 1_700_000_000_000},
+            {"source_id": "src-b", "status": "unavailable", "facts": [], "next_cursor": "cur-b1"},
+            {"source_id": "src-c", "status": "gap", "facts": [], "retained_from_unix_ms": 1_700_000_008_000},
+            {"source_id": "src-d", "status": "reset_required", "facts": []},
+            {"source_id": "src-e", "status": "denied", "facts": []},
+        ]
+
+    run.fx.decision_history_handler = handler
+    context = run.browser.new_context(viewport=run.viewport)
+    page = context.new_page()
+    try:
+        page.goto(f"{run.origin}/next/#/requests")
+        dh = page.locator("[data-decision-history]")
+        expect(dh).to_be_visible()
+        expect(dh.locator("[data-decision-source='src-a'][data-coverage='more']")).to_contain_text("Permission · Allowed once")
+        expect(dh.locator("[data-decision-source='src-b'][data-coverage='unavailable']")).to_contain_text("Unavailable")
+        expect(dh.locator("[data-decision-source='src-c'][data-coverage='gap']")).to_contain_text("Gap")
+        expect(dh.locator("[data-decision-source='src-d'][data-coverage='reset_required']")).to_contain_text("Reset required")
+        expect(dh.locator("[data-decision-source='src-e'][data-coverage='denied']")).to_contain_text("Denied")
+        assert "review_detail" not in dh.inner_text().lower()
+
+        dh.locator("[data-decision-source='src-a']").get_by_role("button", name="Load older").click()
+        expect(dh.locator("[data-decision-source='src-a'][data-coverage='complete']")).to_contain_text("Choice · Selected")
+        expect(dh.locator("[data-decision-source='src-a']")).to_contain_text("Permission · Allowed once")
+
+        dh.locator("[data-decision-source='src-b']").get_by_role("button", name="Retry").click()
+        expect(dh.locator("[data-decision-source='src-b'][data-coverage='retention_floor']")).to_contain_text("Held send · Declined")
+        expect(dh.locator("[data-decision-source='src-b']")).to_contain_text("Retention floor")
+
+        dh.locator("[data-decision-source='src-d']").get_by_role("button", name="Reload").click()
+        expect(dh.locator("[data-decision-source='src-d'][data-coverage='complete']")).to_contain_text("Permission · Denied")
     finally:
         context.close()
 
@@ -7695,8 +7767,9 @@ CELLS = {
     "phone-portrait": cell_phone_portrait,
     "phone-landscape": cell_phone_landscape,
     "perf-150-sessions": cell_perf_150_sessions,
+    "decision-history-fanout": cell_decision_history_fanout,
 }
-WEBKIT_CELLS = ("close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
+WEBKIT_CELLS = ("close-classification", "real-descriptor-activity-and-cards", "session-card-metadata", "flag-review-details", "flag-review-withdrawn", "cross-source-reply-transport-identity", "claude-session-titles", *LEGACY_CELLS, "legacy-bookmark-login", "legacy-back-forward", "legacy-revoked", "lazy-workspace-cold-link", "next-account", "next-workspace", "workspace-pane-access", "workspace-pane-visibility", "next-restart", "next-launch", "mobile-continuity", "mobile-continuity-ipad", "traffic-graph", "node-view", "request-choice", "request-open-target", "request-inbox-approval", "decision-history-fanout", "older-page-reconnect-reissue", "older-page-session-legacy-reconnect", "catch-up-order", "catch-up-request", "catch-up-request-backscrolled", "catch-up-header", "catch-up-anchor", "transcript-live", "transcript-live-follow", "bodies", "return-exact", "return-exact-delayed", "return-exact-reflow", "host-switch", "draft-focus", "scroll-stable", "draft-tab-only",
                 "same-address-replacement", "request-handoff", "request-not-decidable", "request-heartbeat-focus",
                 "send-receipt", "scoped-send-reply", "send-draft-survives", "phone-portrait", "phone-landscape",
                 "sub-ack-dropped-recovers", "sub-late-ack-ignored", "sub-terminal-refusal-no-retry", "sub-attention-dropped-recovers",

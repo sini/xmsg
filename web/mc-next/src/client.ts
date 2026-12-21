@@ -183,6 +183,15 @@ export function jobKey(job: FetchJob): string {
 
 const TRANSIENT_LIVE = new Set(["rate_limited", "unavailable", "busy", "timeout", "reconnecting"]);
 
+export type DecisionHistoryFact = {
+  event_id: string; kind: number; outcome: number; settled_unix_ms: number;
+  target?: { execution?: { node: string; session_id: string; generation: number }; endpoint?: { node: string; endpoint: string } };
+};
+export type DecisionHistorySource = {
+  source_id: string; status: string; facts: DecisionHistoryFact[];
+  next_cursor?: string; retained_from_unix_ms?: number;
+};
+
 type Decision = { key: string; requestId: string; choice: "approve" | "deny"; target: DecideTarget };
 type DecisionReview = { decision: Decision; prepared: PreparedCommand; timer: number };
 
@@ -191,6 +200,9 @@ export class Client {
   /** Why protected content was last cleared (a revocation, a policy change, an expired lease). */
   authorityLost: string | null = null;
   historyError?: string;
+  dh: { sources: Map<string, DecisionHistorySource>; loading: boolean; error?: string; pending?: number; paged?: boolean } =
+    { sources: new Map(), loading: false };
+  receiveDh?: (msg: any) => boolean;
   sessionHistory: {
     key: string;
     node: string;
@@ -724,6 +736,7 @@ export class Client {
   /** Clears everything the grant protected: rows, names, bodies and replies, and pending fetches. */
   private dropProtected(reason: string): void {
     this.sessionHistory = null;
+    this.dh = { sources: new Map(), loading: false };
     this.pendingHistoryRecovery = null;
     this.halted = true;
     this.choices.clear();
@@ -839,7 +852,7 @@ export class Client {
         v: 1, type: "hello", id: this.nextId++, protocol: 1,
         capabilities: this.viewer ? ["observe", "activity"]
           // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view"],
+          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "decision_history_v1", "reply_transport_ids", "live_view", "pane_view"],
         require: ["observe"],
         client: { name: "mc-next", version: "0.1.0" },
       });
@@ -899,6 +912,7 @@ export class Client {
           this.store.channelNewerGap = true;
           this.historyError = msg.code;
         }
+        if (this.receiveDh?.(msg)) { this.emit("data"); return; }
         if (this.settleSessionHistory(msg)) return;
         if (msg.type === "error") {
           const historyFailure = this.store.failHistory(msg.re);
@@ -2091,6 +2105,20 @@ export class Client {
         this.harness = { ...h, retryPending: false, retryCursor: undefined };
       }
     }
+  }
+
+  requestDecisionHistory(sourceId?: string, cursor?: string): void {
+    const d = this.dh;
+    if (this.viewer || !this.store.wsOpen || !this.has("decision_history_v1")) return;
+    const id = d.pending = this.nextId++;
+    d.loading = true;
+    d.error = undefined;
+    d.paged = !!(sourceId && cursor);
+    this.send({
+      v: 1, type: "decision_history", id,
+      ...(sourceId ? { sources: [sourceId], cursors: cursor ? { [sourceId]: cursor } : {} } : {}),
+    });
+    this.emit("data");
   }
 
   requestHistory(before?: string, jump = false): void {
