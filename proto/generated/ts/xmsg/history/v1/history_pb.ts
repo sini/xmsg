@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/history/v1/history.proto.
  */
 export const file_xmsg_history_v1_history: GenFile = /*@__PURE__*/
-  fileDesc("Ch14bXNnL2hpc3RvcnkvdjEvaGlzdG9yeS5wcm90bxIPeG1zZy5oaXN0b3J5LnYxIi0KBlNvdXJjZRIRCglzb3VyY2VfaWQYASABKAkSEAoIc2NvcGVfaWQYAiABKAkiPQoMQ2FwYWJpbGl0aWVzEi0KCXN1cHBvcnRlZBgBIAMoDjIaLnhtc2cuaGlzdG9yeS52MS5PcGVyYXRpb24iQAoGUmVzdW1lEicKBnNvdXJjZRgBIAEoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDQoFYWZ0ZXIYAiABKAwiRwoLUGFnZVJlcXVlc3QSKQoIcG9zaXRpb24YASABKAsyFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lEg0KBWxpbWl0GAIgASgNImgKBUV2ZW50EhAKCGV2ZW50X2lkGAEgASgMEgwKBGJvZHkYAiABKAwSDQoFYWZ0ZXIYAyABKAwSHAoPc291cmNlX3NlcXVlbmNlGAQgASgDSACIAQFCEgoQX3NvdXJjZV9zZXF1ZW5jZSIqCgdQYWdlRW5kEg0KBWFmdGVyGAEgASgMEhAKCGhhc19tb3JlGAIgASgIIpkBCgVGcmFtZRInCgVldmVudBgBIAEoCzIWLnhtc2cuaGlzdG9yeS52MS5FdmVudEgAEicKA2VuZBgCIAEoCzIYLnhtc2cuaGlzdG9yeS52MS5QYWdlRW5kSAASIwoDZ2FwGAMgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAEg8KBXJlYWR5GAQgASgMSABCCAoGcmVzdWx0IlgKDUxhdGVzdFJlcXVlc3QSKAoHc291cmNlcxgBIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDgoGYmVmb3JlGAIgASgMEg0KBWxpbWl0GAMgASgNIlQKCkhpc3RvcnlSb3cSEQoJc291cmNlX2lkGAEgASgJEhAKCGV2ZW50X2lkGAIgASgMEgwKBGJvZHkYAyABKAwSEwoLcmVjZWl2ZWRfYXQYBCABKAMi6QEKBldpbmRvdxIxCgxuZXdlc3RfZmlyc3QYASADKAsyGy54bXNnLmhpc3RvcnkudjEuSGlzdG9yeVJvdxIOCgZiZWZvcmUYAiABKAwSKwoKd2F0Y2hfZnJvbRgDIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5SZXN1bWUSJgoDZ2FwGAQgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAiAEBEhoKDXJldGFpbmVkX2Zyb20YBSABKANIAYgBARIRCgl0cnVuY2F0ZWQYBiABKAhCBgoEX2dhcEIQCg5fcmV0YWluZWRfZnJvbSplCglPcGVyYXRpb24SGQoVT1BFUkFUSU9OX1VOU1BFQ0lGSUVEEAASEgoOT1BFUkFUSU9OX1BBR0UQARITCg9PUEVSQVRJT05fV0FUQ0gQAhIUChBPUEVSQVRJT05fTEFURVNUEAMqbAoDR2FwEhMKD0dBUF9VTlNQRUNJRklFRBAAEhEKDUdBUF9SRVRFTlRJT04QARIVChFHQVBfRVBPQ0hfQ0hBTkdFRBACEhYKEkdBUF9SRVNFVF9SRVFVSVJFRBADEg4KCkdBUF9MQUdHRUQQBDKMAgoHSGlzdG9yeRJCCghEZXNjcmliZRIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2UaHS54bXNnLmhpc3RvcnkudjEuQ2FwYWJpbGl0aWVzEj4KBFBhZ2USHC54bXNnLmhpc3RvcnkudjEuUGFnZVJlcXVlc3QaFi54bXNnLmhpc3RvcnkudjEuRnJhbWUwARJBCgZMYXRlc3QSHi54bXNnLmhpc3RvcnkudjEuTGF0ZXN0UmVxdWVzdBoXLnhtc2cuaGlzdG9yeS52MS5XaW5kb3cSOgoFV2F0Y2gSFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lGhYueG1zZy5oaXN0b3J5LnYxLkZyYW1lMAFiBnByb3RvMw");
+  fileDesc("Ch14bXNnL2hpc3RvcnkvdjEvaGlzdG9yeS5wcm90bxIPeG1zZy5oaXN0b3J5LnYxIi0KBlNvdXJjZRIRCglzb3VyY2VfaWQYASABKAkSEAoIc2NvcGVfaWQYAiABKAkiPQoMQ2FwYWJpbGl0aWVzEi0KCXN1cHBvcnRlZBgBIAMoDjIaLnhtc2cuaGlzdG9yeS52MS5PcGVyYXRpb24iQAoGUmVzdW1lEicKBnNvdXJjZRgBIAEoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDQoFYWZ0ZXIYAiABKAwiRwoLUGFnZVJlcXVlc3QSKQoIcG9zaXRpb24YASABKAsyFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lEg0KBWxpbWl0GAIgASgNImgKBUV2ZW50EhAKCGV2ZW50X2lkGAEgASgMEgwKBGJvZHkYAiABKAwSDQoFYWZ0ZXIYAyABKAwSHAoPc291cmNlX3NlcXVlbmNlGAQgASgDSACIAQFCEgoQX3NvdXJjZV9zZXF1ZW5jZSIqCgdQYWdlRW5kEg0KBWFmdGVyGAEgASgMEhAKCGhhc19tb3JlGAIgASgIIpkBCgVGcmFtZRInCgVldmVudBgBIAEoCzIWLnhtc2cuaGlzdG9yeS52MS5FdmVudEgAEicKA2VuZBgCIAEoCzIYLnhtc2cuaGlzdG9yeS52MS5QYWdlRW5kSAASIwoDZ2FwGAMgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAEg8KBXJlYWR5GAQgASgMSABCCAoGcmVzdWx0IlgKDUxhdGVzdFJlcXVlc3QSKAoHc291cmNlcxgBIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDgoGYmVmb3JlGAIgASgMEg0KBWxpbWl0GAMgASgNIlQKCkhpc3RvcnlSb3cSEQoJc291cmNlX2lkGAEgASgJEhAKCGV2ZW50X2lkGAIgASgMEgwKBGJvZHkYAyABKAwSEwoLcmVjZWl2ZWRfYXQYBCABKAMi6QEKBldpbmRvdxIxCgxuZXdlc3RfZmlyc3QYASADKAsyGy54bXNnLmhpc3RvcnkudjEuSGlzdG9yeVJvdxIOCgZiZWZvcmUYAiABKAwSKwoKd2F0Y2hfZnJvbRgDIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5SZXN1bWUSJgoDZ2FwGAQgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAiAEBEhoKDXJldGFpbmVkX2Zyb20YBSABKANIAYgBARIRCgl0cnVuY2F0ZWQYBiABKAhCBgoEX2dhcEIQCg5fcmV0YWluZWRfZnJvbSJfChBSZWNpcGllbnRSZWNlaXB0Eg4KBnNlbmRlchgBIAEoCRIRCglyZWNpcGllbnQYAiABKAkSEwoLc3RhdGVfZXBvY2gYAyABKAkSEwoLaW5jYXJuYXRpb24YBCABKAQiuAEKCUJvZHlRdWVyeRIPCgdpdGVtX2lkGAEgASgJEicKBnNvdXJjZRgCIAEoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USEgoKbWVzc2FnZV9pZBgDIAEoCRIQCgNzZXEYBCABKANIAIgBARI3CgdyZWNlaXB0GAUgASgLMiEueG1zZy5oaXN0b3J5LnYxLlJlY2lwaWVudFJlY2VpcHRIAYgBAUIGCgRfc2VxQgoKCF9yZWNlaXB0Ii4KC0JvZHlDb250ZW50EgwKBHRleHQYASABKAwSEQoJdHJ1bmNhdGVkGAIgASgIIp4BCgpCb2R5UmVzdWx0Eg8KB2l0ZW1faWQYASABKAkSKwoGc3RhdHVzGAIgASgOMhsueG1zZy5oaXN0b3J5LnYxLkJvZHlTdGF0dXMSLwoEYm9keRgDIAEoCzIcLnhtc2cuaGlzdG9yeS52MS5Cb2R5Q29udGVudEgAiAEBEhAKA3NlcRgEIAEoA0gBiAEBQgcKBV9ib2R5QgYKBF9zZXEiOgoNQm9kaWVzUmVxdWVzdBIpCgVpdGVtcxgBIAMoCzIaLnhtc2cuaGlzdG9yeS52MS5Cb2R5UXVlcnkiPgoOQm9kaWVzUmVzcG9uc2USLAoHcmVzdWx0cxgBIAMoCzIbLnhtc2cuaGlzdG9yeS52MS5Cb2R5UmVzdWx0KnsKCU9wZXJhdGlvbhIZChVPUEVSQVRJT05fVU5TUEVDSUZJRUQQABISCg5PUEVSQVRJT05fUEFHRRABEhMKD09QRVJBVElPTl9XQVRDSBACEhQKEE9QRVJBVElPTl9MQVRFU1QQAxIUChBPUEVSQVRJT05fQk9ESUVTEAQqbAoDR2FwEhMKD0dBUF9VTlNQRUNJRklFRBAAEhEKDUdBUF9SRVRFTlRJT04QARIVChFHQVBfRVBPQ0hfQ0hBTkdFRBACEhYKEkdBUF9SRVNFVF9SRVFVSVJFRBADEg4KCkdBUF9MQUdHRUQQBCqdAgoKQm9keVN0YXR1cxIbChdCT0RZX1NUQVRVU19VTlNQRUNJRklFRBAAEhIKDkJPRFlfU1RBVFVTX09LEAESFgoSQk9EWV9TVEFUVVNfREVOSUVEEAISIAocQk9EWV9TVEFUVVNfQ0FQVFVSRV9ESVNBQkxFRBADEhwKGEJPRFlfU1RBVFVTX1JBVEVfTElNSVRFRBAEEhgKFEJPRFlfU1RBVFVTX0RFRkVSUkVEEAUSGQoVQk9EWV9TVEFUVVNfTk9UX0ZPVU5EEAYSGwoXQk9EWV9TVEFUVVNfVU5BVkFJTEFCTEUQBxIbChdCT0RZX1NUQVRVU19VTlNVUFBPUlRFRBAIEhcKE0JPRFlfU1RBVFVTX0lOVkFMSUQQCTLXAgoHSGlzdG9yeRJCCghEZXNjcmliZRIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2UaHS54bXNnLmhpc3RvcnkudjEuQ2FwYWJpbGl0aWVzEj4KBFBhZ2USHC54bXNnLmhpc3RvcnkudjEuUGFnZVJlcXVlc3QaFi54bXNnLmhpc3RvcnkudjEuRnJhbWUwARJBCgZMYXRlc3QSHi54bXNnLmhpc3RvcnkudjEuTGF0ZXN0UmVxdWVzdBoXLnhtc2cuaGlzdG9yeS52MS5XaW5kb3cSOgoFV2F0Y2gSFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lGhYueG1zZy5oaXN0b3J5LnYxLkZyYW1lMAESSQoGQm9kaWVzEh4ueG1zZy5oaXN0b3J5LnYxLkJvZGllc1JlcXVlc3QaHy54bXNnLmhpc3RvcnkudjEuQm9kaWVzUmVzcG9uc2ViBnByb3RvMw");
 
 /**
  * @generated from message xmsg.history.v1.Source
@@ -300,6 +300,163 @@ export const WindowSchema: GenMessage<Window> = /*@__PURE__*/
   messageDesc(file_xmsg_history_v1_history, 9);
 
 /**
+ * @generated from message xmsg.history.v1.RecipientReceipt
+ */
+export type RecipientReceipt = Message<"xmsg.history.v1.RecipientReceipt"> & {
+  /**
+   * @generated from field: string sender = 1;
+   */
+  sender: string;
+
+  /**
+   * @generated from field: string recipient = 2;
+   */
+  recipient: string;
+
+  /**
+   * @generated from field: string state_epoch = 3;
+   */
+  stateEpoch: string;
+
+  /**
+   * @generated from field: uint64 incarnation = 4;
+   */
+  incarnation: bigint;
+};
+
+/**
+ * Describes the message xmsg.history.v1.RecipientReceipt.
+ * Use `create(RecipientReceiptSchema)` to create a new message.
+ */
+export const RecipientReceiptSchema: GenMessage<RecipientReceipt> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 10);
+
+/**
+ * @generated from message xmsg.history.v1.BodyQuery
+ */
+export type BodyQuery = Message<"xmsg.history.v1.BodyQuery"> & {
+  /**
+   * @generated from field: string item_id = 1;
+   */
+  itemId: string;
+
+  /**
+   * @generated from field: xmsg.history.v1.Source source = 2;
+   */
+  source?: Source | undefined;
+
+  /**
+   * @generated from field: string message_id = 3;
+   */
+  messageId: string;
+
+  /**
+   * @generated from field: optional int64 seq = 4;
+   */
+  seq?: bigint | undefined;
+
+  /**
+   * @generated from field: optional xmsg.history.v1.RecipientReceipt receipt = 5;
+   */
+  receipt?: RecipientReceipt | undefined;
+};
+
+/**
+ * Describes the message xmsg.history.v1.BodyQuery.
+ * Use `create(BodyQuerySchema)` to create a new message.
+ */
+export const BodyQuerySchema: GenMessage<BodyQuery> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 11);
+
+/**
+ * @generated from message xmsg.history.v1.BodyContent
+ */
+export type BodyContent = Message<"xmsg.history.v1.BodyContent"> & {
+  /**
+   * @generated from field: bytes text = 1;
+   */
+  text: Uint8Array;
+
+  /**
+   * @generated from field: bool truncated = 2;
+   */
+  truncated: boolean;
+};
+
+/**
+ * Describes the message xmsg.history.v1.BodyContent.
+ * Use `create(BodyContentSchema)` to create a new message.
+ */
+export const BodyContentSchema: GenMessage<BodyContent> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 12);
+
+/**
+ * @generated from message xmsg.history.v1.BodyResult
+ */
+export type BodyResult = Message<"xmsg.history.v1.BodyResult"> & {
+  /**
+   * @generated from field: string item_id = 1;
+   */
+  itemId: string;
+
+  /**
+   * @generated from field: xmsg.history.v1.BodyStatus status = 2;
+   */
+  status: BodyStatus;
+
+  /**
+   * @generated from field: optional xmsg.history.v1.BodyContent body = 3;
+   */
+  body?: BodyContent | undefined;
+
+  /**
+   * @generated from field: optional int64 seq = 4;
+   */
+  seq?: bigint | undefined;
+};
+
+/**
+ * Describes the message xmsg.history.v1.BodyResult.
+ * Use `create(BodyResultSchema)` to create a new message.
+ */
+export const BodyResultSchema: GenMessage<BodyResult> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 13);
+
+/**
+ * @generated from message xmsg.history.v1.BodiesRequest
+ */
+export type BodiesRequest = Message<"xmsg.history.v1.BodiesRequest"> & {
+  /**
+   * @generated from field: repeated xmsg.history.v1.BodyQuery items = 1;
+   */
+  items: BodyQuery[];
+};
+
+/**
+ * Describes the message xmsg.history.v1.BodiesRequest.
+ * Use `create(BodiesRequestSchema)` to create a new message.
+ */
+export const BodiesRequestSchema: GenMessage<BodiesRequest> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 14);
+
+/**
+ * @generated from message xmsg.history.v1.BodiesResponse
+ */
+export type BodiesResponse = Message<"xmsg.history.v1.BodiesResponse"> & {
+  /**
+   * @generated from field: repeated xmsg.history.v1.BodyResult results = 1;
+   */
+  results: BodyResult[];
+};
+
+/**
+ * Describes the message xmsg.history.v1.BodiesResponse.
+ * Use `create(BodiesResponseSchema)` to create a new message.
+ */
+export const BodiesResponseSchema: GenMessage<BodiesResponse> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 15);
+
+/**
  * @generated from enum xmsg.history.v1.Operation
  */
 export enum Operation {
@@ -322,6 +479,11 @@ export enum Operation {
    * @generated from enum value: OPERATION_LATEST = 3;
    */
   LATEST = 3,
+
+  /**
+   * @generated from enum value: OPERATION_BODIES = 4;
+   */
+  BODIES = 4,
 }
 
 /**
@@ -367,6 +529,67 @@ export const GapSchema: GenEnum<Gap> = /*@__PURE__*/
   enumDesc(file_xmsg_history_v1_history, 1);
 
 /**
+ * @generated from enum xmsg.history.v1.BodyStatus
+ */
+export enum BodyStatus {
+  /**
+   * @generated from enum value: BODY_STATUS_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: BODY_STATUS_OK = 1;
+   */
+  OK = 1,
+
+  /**
+   * @generated from enum value: BODY_STATUS_DENIED = 2;
+   */
+  DENIED = 2,
+
+  /**
+   * @generated from enum value: BODY_STATUS_CAPTURE_DISABLED = 3;
+   */
+  CAPTURE_DISABLED = 3,
+
+  /**
+   * @generated from enum value: BODY_STATUS_RATE_LIMITED = 4;
+   */
+  RATE_LIMITED = 4,
+
+  /**
+   * @generated from enum value: BODY_STATUS_DEFERRED = 5;
+   */
+  DEFERRED = 5,
+
+  /**
+   * @generated from enum value: BODY_STATUS_NOT_FOUND = 6;
+   */
+  NOT_FOUND = 6,
+
+  /**
+   * @generated from enum value: BODY_STATUS_UNAVAILABLE = 7;
+   */
+  UNAVAILABLE = 7,
+
+  /**
+   * @generated from enum value: BODY_STATUS_UNSUPPORTED = 8;
+   */
+  UNSUPPORTED = 8,
+
+  /**
+   * @generated from enum value: BODY_STATUS_INVALID = 9;
+   */
+  INVALID = 9,
+}
+
+/**
+ * Describes the enum xmsg.history.v1.BodyStatus.
+ */
+export const BodyStatusSchema: GenEnum<BodyStatus> = /*@__PURE__*/
+  enumDesc(file_xmsg_history_v1_history, 2);
+
+/**
  * A page is complete only after PageEnd and successful RPC termination.
  *
  * @generated from service xmsg.history.v1.History
@@ -405,6 +628,16 @@ export const History: GenService<{
     methodKind: "server_streaming";
     input: typeof ResumeSchema;
     output: typeof FrameSchema;
+  },
+  /**
+   * Bounded batched keyed body fetch (default off; explicit UNSUPPORTED for old peers).
+   *
+   * @generated from rpc xmsg.history.v1.History.Bodies
+   */
+  bodies: {
+    methodKind: "unary";
+    input: typeof BodiesRequestSchema;
+    output: typeof BodiesResponseSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_xmsg_history_v1_history, 0);

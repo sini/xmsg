@@ -713,6 +713,12 @@ own newest-first order without imposing a global order across sources. Failed
 sources preserve their cursors across outages so they can rejoin on later reads.
 Review details and message bodies do not appear in this read.
 
+**Staged `History.Bodies` read (default off).** The canonical `xmsg.history.v1.History.Bodies`
+RPC provides a bounded batched keyed body fetch (including sender-bound `RecipientReceipt`
+readback) with per-item `item_id` disambiguation, source-owned authorization, and a
+pre-return grant/mask recheck. Old peers or disabled endpoints report explicit
+`UNIMPLEMENTED` / `unsupported` rather than silently downgrading to private JSON.
+
 <Status id="mission-control.next-requests" />
 
 The preview shows a request in the conversation it belongs to. It reads the existing executor state and

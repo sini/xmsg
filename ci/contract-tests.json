@@ -45,6 +45,11 @@
       "observe_collector_store::tests::indexed_seek_bounds_realistic_history",
       "observe_collector_store::tests::latest_interleaves_appends_and_retention_without_moving_the_cut"
     ],
+    "src/lib.rs": [
+      "mission_control::grpc_read::bodies::tests::history_bodies_default_off_returns_unimplemented_and_omits_capability",
+      "mission_control::grpc_read::bodies::tests::history_bodies_revoked_mid_read_returns_zero_partial_bodies",
+      "mission_control::grpc_read::bodies::tests::history_bodies_size_agnostic_metered_cost_across_store_lengths"
+    ],
     "tests/gate_dtxj_command_production.rs": [
       "collector_read::collector_grpc_reads"
     ]
@@ -59,6 +64,7 @@
       "mission_control::decision_history::tests::issuer_fleet_decision_history_fans_out_local_and_grpc_sources_and_enforces_revocation",
       "mission_control::decision_history::tests::issuer_held_decision_history_enforces_permissions_scope_masks_and_cursor_binding",
       "mission_control::decision_history::tests::size_agnostic_newest_first_before_cursor_is_constant_cost_across_history_lengths",
+      "mission_control::grpc_read::bodies::tests::history_bodies_independent_python_client_contract",
       "session_reads::requests::tests::claude_hook_host::answer_prints_the_native_reply_once_and_stays_unknown",
       "session_reads::requests::tests::claude_hook_host::other_versions_and_malformed_input_fall_back_without_publishing",
       "session_reads::requests::tests::claude_hook_host::outside_the_working_directory_is_attested_outside",
