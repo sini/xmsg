@@ -496,12 +496,23 @@ def open_page(browser, origin, fx, hash_="", unavailable=False, test_clock=False
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.goto(f"{origin}/{hash_}", wait_until="domcontentloaded")
     page.wait_for_selector("[data-mc-conversations] [data-thread]", timeout=8000)
+    page.wait_for_selector(".mc-banner [data-signal='feed'][data-signal-state='connected']", timeout=8000)
     page.errors = errors
     return context, page
 
 
 def agent_button(page, name):
     return page.locator(".mc-convo-rail [data-agent]").filter(has_text=name)
+
+
+def select_agent(page, name):
+    btn = agent_button(page, name)
+    for _ in range(3):
+        btn.click()
+        if btn.get_attribute("aria-current") == "true":
+            return btn
+    expect(btn).to_have_attribute("aria-current", "true")
+    return btn
 
 
 def endpoint_button(page, node, endpoint):
@@ -1323,7 +1334,7 @@ def cell_send_not_offered(browser, origin, fx):
     """Without the server's `send`, an owner keeps the read-only note; non-sendable targets stay read-only."""
     context, page = open_page(browser, origin, fx)
     try:
-        agent_button(page, "xmsg-design-2a").click()
+        select_agent(page, "xmsg-design-2a")
         expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
     finally:
         context.close()
@@ -1332,9 +1343,7 @@ def cell_send_not_offered(browser, origin, fx):
     try:
         pi_id = f"00000000-0000-4000-8000-000000000099@{WS1}"
         push_endpoint(fx, WS1, pi_id, "pi", "pi-helper", act("idle", NOW - 300))
-        btn = agent_button(page, "pi-helper")
-        btn.click()
-        expect(btn).to_have_attribute("aria-current", "true")
+        select_agent(page, "pi-helper")
         expect(page.locator("form[data-composer='send']")).to_have_count(0)
         expect(page.locator("[data-composer]")).to_have_text("Read-only: sending from Mission Control is not available yet.")
     finally:
