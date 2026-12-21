@@ -214,6 +214,7 @@ pub mod process_identity;
 pub mod public_selection;
 #[cfg(feature = "daemon")]
 mod transcript;
+mod transcript_contract;
 #[cfg(feature = "daemon")]
 mod transcript_fs;
 
