@@ -28,6 +28,7 @@ use tokio_stream::{
 };
 use tonic::{transport::Server, Request, Response, Status};
 
+mod bodies;
 mod descriptor;
 #[cfg(feature = "mc-contracts")]
 pub(super) mod edge;
@@ -47,6 +48,7 @@ struct Reads {
     hub: Arc<ReadHub>,
     store: Arc<Store>,
     session: Option<(Record, Arc<super::authority::Live>)>,
+    bodies: Option<Arc<dyn bodies::BodySource>>,
 }
 
 struct Access {
@@ -421,13 +423,15 @@ impl History for Reads {
                 Mode::Snapshot,
             )
             .await?;
-        a.release(Response::new(history::Capabilities {
-            supported: vec![
-                history::Operation::Page.into(),
-                history::Operation::Watch.into(),
-                history::Operation::Latest.into(),
-            ],
-        }))
+        let mut supported = vec![
+            history::Operation::Page.into(),
+            history::Operation::Watch.into(),
+            history::Operation::Latest.into(),
+        ];
+        if self.bodies.is_some() {
+            supported.push(history::Operation::Bodies.into());
+        }
+        a.release(Response::new(history::Capabilities { supported }))
     }
     async fn latest(
         &self,
@@ -595,6 +599,12 @@ impl History for Reads {
         )?;
         Ok(Response::new(out))
     }
+    async fn bodies(
+        &self,
+        req: Request<history::BodiesRequest>,
+    ) -> Result<Response<history::BodiesResponse>, Status> {
+        bodies::handle_bodies(self, req).await
+    }
 }
 
 #[tonic::async_trait]
@@ -730,12 +740,34 @@ pub(crate) async fn serve(
     hub: Arc<ReadHub>,
     store: Arc<Store>,
 ) -> Result<(), tonic::transport::Error> {
+    serve_inner(listener, issuer, hub, store, None).await
+}
+
+#[cfg(all(test, feature = "mc-contracts"))]
+pub(crate) async fn serve_with_bodies(
+    listener: tokio::net::TcpListener,
+    issuer: Arc<Issuer>,
+    hub: Arc<ReadHub>,
+    store: Arc<Store>,
+    bodies: Arc<dyn bodies::BodySource>,
+) -> Result<(), tonic::transport::Error> {
+    serve_inner(listener, issuer, hub, store, Some(bodies)).await
+}
+
+async fn serve_inner(
+    listener: tokio::net::TcpListener,
+    issuer: Arc<Issuer>,
+    hub: Arc<ReadHub>,
+    store: Arc<Store>,
+    bodies: Option<Arc<dyn bodies::BodySource>>,
+) -> Result<(), tonic::transport::Error> {
     let incoming = TcpListenerStream::new(listener).map(|s| s.and_then(socket::Socket::new));
     let service = Reads {
         issuer,
         hub,
         store,
         session: None,
+        bodies,
     };
     let router = Server::builder()
         .add_service(history::history_server::HistoryServer::new(service.clone()))

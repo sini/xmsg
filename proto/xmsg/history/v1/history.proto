@@ -9,6 +9,8 @@ service History {
   rpc Latest(LatestRequest) returns (Window);
   // Optional live continuation after a completed page.
   rpc Watch(Resume) returns (stream Frame);
+  // Bounded batched keyed body fetch (default off; explicit UNSUPPORTED for old peers).
+  rpc Bodies(BodiesRequest) returns (BodiesResponse);
 }
 
 message Source {
@@ -21,6 +23,7 @@ enum Operation {
   OPERATION_PAGE = 1;
   OPERATION_WATCH = 2;
   OPERATION_LATEST = 3;
+  OPERATION_BODIES = 4;
 }
 
 message Capabilities {
@@ -90,4 +93,52 @@ message Window {
   optional Gap gap = 4;
   optional int64 retained_from = 5;
   bool truncated = 6;
+}
+
+message RecipientReceipt {
+  string sender = 1;
+  string recipient = 2;
+  string state_epoch = 3;
+  uint64 incarnation = 4;
+}
+
+message BodyQuery {
+  string item_id = 1;
+  Source source = 2;
+  string message_id = 3;
+  optional int64 seq = 4;
+  optional RecipientReceipt receipt = 5;
+}
+
+enum BodyStatus {
+  BODY_STATUS_UNSPECIFIED = 0;
+  BODY_STATUS_OK = 1;
+  BODY_STATUS_DENIED = 2;
+  BODY_STATUS_CAPTURE_DISABLED = 3;
+  BODY_STATUS_RATE_LIMITED = 4;
+  BODY_STATUS_DEFERRED = 5;
+  BODY_STATUS_NOT_FOUND = 6;
+  BODY_STATUS_UNAVAILABLE = 7;
+  BODY_STATUS_UNSUPPORTED = 8;
+  BODY_STATUS_INVALID = 9;
+}
+
+message BodyContent {
+  bytes text = 1;
+  bool truncated = 2;
+}
+
+message BodyResult {
+  string item_id = 1;
+  BodyStatus status = 2;
+  optional BodyContent body = 3;
+  optional int64 seq = 4;
+}
+
+message BodiesRequest {
+  repeated BodyQuery items = 1;
+}
+
+message BodiesResponse {
+  repeated BodyResult results = 1;
 }

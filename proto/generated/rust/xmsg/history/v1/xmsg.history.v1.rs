@@ -102,6 +102,58 @@ pub struct Window {
     #[prost(bool, tag = "6")]
     pub truncated: bool,
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RecipientReceipt {
+    #[prost(string, tag = "1")]
+    pub sender: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub recipient: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub state_epoch: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "4")]
+    pub incarnation: u64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BodyQuery {
+    #[prost(string, tag = "1")]
+    pub item_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub source: ::core::option::Option<Source>,
+    #[prost(string, tag = "3")]
+    pub message_id: ::prost::alloc::string::String,
+    #[prost(int64, optional, tag = "4")]
+    pub seq: ::core::option::Option<i64>,
+    #[prost(message, optional, tag = "5")]
+    pub receipt: ::core::option::Option<RecipientReceipt>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BodyContent {
+    #[prost(bytes = "vec", tag = "1")]
+    pub text: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub truncated: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BodyResult {
+    #[prost(string, tag = "1")]
+    pub item_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "BodyStatus", tag = "2")]
+    pub status: i32,
+    #[prost(message, optional, tag = "3")]
+    pub body: ::core::option::Option<BodyContent>,
+    #[prost(int64, optional, tag = "4")]
+    pub seq: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BodiesRequest {
+    #[prost(message, repeated, tag = "1")]
+    pub items: ::prost::alloc::vec::Vec<BodyQuery>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BodiesResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub results: ::prost::alloc::vec::Vec<BodyResult>,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum Operation {
@@ -109,6 +161,7 @@ pub enum Operation {
     Page = 1,
     Watch = 2,
     Latest = 3,
+    Bodies = 4,
 }
 impl Operation {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -121,6 +174,7 @@ impl Operation {
             Self::Page => "OPERATION_PAGE",
             Self::Watch => "OPERATION_WATCH",
             Self::Latest => "OPERATION_LATEST",
+            Self::Bodies => "OPERATION_BODIES",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -130,6 +184,7 @@ impl Operation {
             "OPERATION_PAGE" => Some(Self::Page),
             "OPERATION_WATCH" => Some(Self::Watch),
             "OPERATION_LATEST" => Some(Self::Latest),
+            "OPERATION_BODIES" => Some(Self::Bodies),
             _ => None,
         }
     }
@@ -165,6 +220,56 @@ impl Gap {
             "GAP_EPOCH_CHANGED" => Some(Self::EpochChanged),
             "GAP_RESET_REQUIRED" => Some(Self::ResetRequired),
             "GAP_LAGGED" => Some(Self::Lagged),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum BodyStatus {
+    Unspecified = 0,
+    Ok = 1,
+    Denied = 2,
+    CaptureDisabled = 3,
+    RateLimited = 4,
+    Deferred = 5,
+    NotFound = 6,
+    Unavailable = 7,
+    Unsupported = 8,
+    Invalid = 9,
+}
+impl BodyStatus {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "BODY_STATUS_UNSPECIFIED",
+            Self::Ok => "BODY_STATUS_OK",
+            Self::Denied => "BODY_STATUS_DENIED",
+            Self::CaptureDisabled => "BODY_STATUS_CAPTURE_DISABLED",
+            Self::RateLimited => "BODY_STATUS_RATE_LIMITED",
+            Self::Deferred => "BODY_STATUS_DEFERRED",
+            Self::NotFound => "BODY_STATUS_NOT_FOUND",
+            Self::Unavailable => "BODY_STATUS_UNAVAILABLE",
+            Self::Unsupported => "BODY_STATUS_UNSUPPORTED",
+            Self::Invalid => "BODY_STATUS_INVALID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "BODY_STATUS_UNSPECIFIED" => Some(Self::Unspecified),
+            "BODY_STATUS_OK" => Some(Self::Ok),
+            "BODY_STATUS_DENIED" => Some(Self::Denied),
+            "BODY_STATUS_CAPTURE_DISABLED" => Some(Self::CaptureDisabled),
+            "BODY_STATUS_RATE_LIMITED" => Some(Self::RateLimited),
+            "BODY_STATUS_DEFERRED" => Some(Self::Deferred),
+            "BODY_STATUS_NOT_FOUND" => Some(Self::NotFound),
+            "BODY_STATUS_UNAVAILABLE" => Some(Self::Unavailable),
+            "BODY_STATUS_UNSUPPORTED" => Some(Self::Unsupported),
+            "BODY_STATUS_INVALID" => Some(Self::Invalid),
             _ => None,
         }
     }

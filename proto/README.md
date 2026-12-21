@@ -657,6 +657,21 @@ The collector returns a typed gap or a non-OK status. The retained_from value
 is in Unix seconds. Older windows expire with the original cut, at most 900
 seconds, and the collector retains at most 2,048 continuation records.
 
+## Batched message body reads (`History.Bodies`)
+
+`History.Bodies` is a bounded batched keyed fetch (1–32 items, 16 KiB input
+budget, 256 KiB output budget) on `xmsg.history.v1.History`. It is default-off;
+`History.Describe` advertises `OPERATION_BODIES` only when enabled, and old
+peers or disabled endpoints return `UNIMPLEMENTED` (`BODY_STATUS_UNSUPPORTED`)
+with no silent downgrade to private JSON. Each `BodyQuery` carries a caller
+`item_id` echoed verbatim on `BodyResult` so duplicate and mixed-scope queries
+stay unambiguous. Unauthorized or masked callers receive uniform `BODY_STATUS_DENIED`
+with no body and cannot distinguish absent vs present or capture-disabled
+items; specific statuses (`BODY_STATUS_CAPTURE_DISABLED`, `BODY_STATUS_RATE_LIMITED`,
+`BODY_STATUS_DEFERRED`, `BODY_STATUS_NOT_FOUND`) are returned only for
+already-authorized items, and a final pre-return grant/mask recheck scrubs all
+bodies if revoked mid-read.
+
 Directory inventories also expose the projected roster's status, delivery,
 last source, success and activity times in milliseconds, activity authority,
 route via a hub, source gaps and endpoint activity staleness. Preserve missing

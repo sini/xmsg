@@ -26,6 +26,7 @@ impl Edge {
                 hub,
                 store,
                 session: Some((record.clone(), writer.live.clone())),
+                bodies: None,
             },
             masks,
         ))
@@ -265,6 +266,25 @@ impl Edge {
             let _ = feed.send((id, Err(Code::Unavailable))).await;
         });
         Ok(page)
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::mission_control) async fn bodies(
+        &self,
+        request: history::BodiesRequest,
+    ) -> Result<history::BodiesResponse, Code> {
+        self.0
+            .bodies(Request::new(request))
+            .await
+            .map(Response::into_inner)
+            .map_err(|status| match status.code() {
+                tonic::Code::Unimplemented => Code::Unsupported,
+                tonic::Code::InvalidArgument => Code::BadMessage,
+                tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
+                    Code::NotFoundOrDenied
+                }
+                _ => Code::Unavailable,
+            })
     }
 }
 fn update(
