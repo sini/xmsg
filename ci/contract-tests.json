@@ -45,6 +45,7 @@
       "mission_control::grpc_read::bodies::tests::history_bodies_revoked_mid_read_returns_zero_partial_bodies",
       "mission_control::grpc_read::bodies::tests::history_bodies_size_agnostic_metered_cost_across_store_lengths",
       "mission_control::grpc_read::transcripts::tests::history_transcripts_default_off_returns_unimplemented_and_omits_capability",
+      "mission_control::grpc_read::transcripts::tests::history_transcripts_harness_source_fence_stitch_and_applied_cursor_reconnect",
       "mission_control::grpc_read::transcripts::tests::history_transcripts_open_stream_revocation_stops_release_and_drops_buffered_rows",
       "mission_control::grpc_read::transcripts::tests::history_transcripts_page_caps_order_and_edge_parity",
       "mission_control::grpc_read::transcripts::tests::history_transcripts_refuses_unauthorized_before_unsupported_or_source_details",
