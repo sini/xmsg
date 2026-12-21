@@ -225,8 +225,31 @@ pub(crate) async fn command_double_transport_fixture(
     Arc<command::ExactCommandAuthorityFixture>,
     Arc<command::CommandDouble>,
 ) {
-    command_double_transport_fixture_with_ttl(oidc, directory, config(&oidc.issuer()).intent_ttl_ms)
-        .await
+    command_double_transport_fixture_for_nodes(oidc, directory, &["fixture.node"]).await
+}
+
+pub(crate) async fn command_double_transport_fixture_for_nodes(
+    oidc: &Fixture,
+    directory: &TempDir,
+    nodes: &[&str],
+) -> (
+    Arc<Issuer>,
+    Arc<command::ExactCommandAuthorityFixture>,
+    Arc<command::CommandDouble>,
+) {
+    let cfg = config(&oidc.issuer());
+    let (prepared, authority) =
+        prepared_fixture_for_nodes(oidc, directory, false, cfg, nodes).await;
+    let fixture = Arc::new(command::ExactCommandAuthorityFixture::default());
+    let double = Arc::new(command::CommandDouble::default());
+    let issuer = Issuer::start_with_command_double_for_test(
+        prepared,
+        authority,
+        fixture.clone(),
+        double.clone(),
+    );
+    issuer.recover_commands().unwrap();
+    (issuer, fixture, double)
 }
 
 pub(crate) async fn command_double_transport_fixture_with_ttl(
