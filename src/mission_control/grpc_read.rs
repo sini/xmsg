@@ -409,6 +409,7 @@ impl Reads {
 impl History for Reads {
     type PageStream = Output<Frame>;
     type WatchStream = Output<Frame>;
+    type WatchTranscriptStream = Output<history::TranscriptFrame>;
     async fn describe(
         &self,
         req: Request<history::Source>,
@@ -598,6 +599,24 @@ impl History for Reads {
             frame(Item::Gap(history::Gap::Lagged.into())),
         )?;
         Ok(Response::new(out))
+    }
+
+    async fn transcript_page(
+        &self,
+        _req: Request<history::TranscriptPageRequest>,
+    ) -> Result<Response<history::TranscriptPageResponse>, Status> {
+        Err(Status::unimplemented(
+            "transcript READ contract pending integration",
+        ))
+    }
+
+    async fn watch_transcript(
+        &self,
+        _req: Request<history::WatchTranscriptRequest>,
+    ) -> Result<Response<Self::WatchTranscriptStream>, Status> {
+        Err(Status::unimplemented(
+            "transcript READ contract pending integration",
+        ))
     }
     async fn bodies(
         &self,
