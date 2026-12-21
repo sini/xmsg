@@ -711,7 +711,9 @@ sources with per-source opaque cursors and explicit per-source coverage
 and `denied`). Pages cover a bounded window of up to 30 days in each source's
 own newest-first order without imposing a global order across sources. Failed
 sources preserve their cursors across outages so they can rejoin on later reads.
-Review details and message bodies do not appear in this read.
+Next **Requests** renders the **Decision history** inspector per source with
+explicit coverage and per-source **Load older**, **Retry**, and **Reload**
+controls. Review details and message bodies do not appear in this read.
 
 <Status id="mission-control.next-requests" />
 

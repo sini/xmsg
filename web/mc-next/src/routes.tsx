@@ -39,6 +39,13 @@ export function restoreNextLocation(client: Client): void {
 export function createInbox(deps: typeof import("./app.tsx").inboxDeps) {
   const { h, Fragment, useEffect, requestsFor, requestSig } = deps;
   const { decisionText, RequestCards, Expiry } = createReviews(deps);
+  const coverageLabel = (s: string) => ({
+    complete: "Complete", more: "More available", gap: "Gap", retention_floor: "Retention floor",
+    reset_required: "Reset required", unavailable: "Unavailable", denied: "Denied",
+    unsupported: "Unsupported", invalid: "Invalid",
+  }[s] ?? s);
+  const kindLabel = (k: number) => (["", "Permission", "Choice", "Held send"][k] ?? "Decision");
+  const outcomeLabel = (o: number) => (["", "Allowed once", "Denied", "Selected", "Declined", "Expired", "Released"][o] ?? "Settled");
   function RequestsInbox({ client, conversations, selectedKey, now }: {
     client: Client; conversations: Conversation[]; selectedKey: string; now: number;
   }) {
@@ -98,6 +105,33 @@ export function createInbox(deps: typeof import("./app.tsx").inboxDeps) {
     useEffect(() => {
       if (choice && canAnswer && !ui) client.openChoice(choice);
     }, [selectedKey, ui, canAnswer]);
+    const dh = client.dh;
+    const canDh = !client.viewer && client.store.wsOpen && client.has("decision_history_v1");
+    if (canDh && !client.receiveDh) {
+      client.receiveDh = (msg) => {
+        const d = client.dh;
+        if (msg.type === "error" && msg.re !== undefined && msg.re === d.pending) {
+          client.dh = { ...d, loading: false, pending: undefined, error: msg.code };
+          return true;
+        }
+        if (msg.type !== "decision_history_page" || msg.re !== d.pending) return false;
+        d.pending = undefined;
+        d.loading = false;
+        d.error = undefined;
+        for (const s of msg.sources as import("./client.ts").DecisionHistorySource[]) {
+          const k = s.source_id, p = d.sources.get(k), u = s.status;
+          d.sources.set(k, u === "unavailable"
+            ? { source_id: k, status: u, facts: p?.facts ?? [], next_cursor: s.next_cursor ?? p?.next_cursor }
+            : !"denied,reset_required,unsupported,invalid".includes(u)
+              ? { ...s, facts: d.paged && p ? [...p.facts, ...s.facts.filter((f) => !p.facts.some((x) => x.event_id === f.event_id))] : s.facts }
+              : { source_id: k, status: u, facts: [] });
+        }
+        return true;
+      };
+    }
+    useEffect(() => {
+      if (canDh && !dh.loading && !dh.error && dh.sources.size === 0) client.requestDecisionHistory();
+    }, [canDh, dh.loading, dh.error, dh.sources.size]);
     return (
       <section class="mc-requests-inbox mc-split" aria-label="Requests" data-next-requests>
         <nav aria-label="Pending requests">
@@ -156,7 +190,32 @@ export function createInbox(deps: typeof import("./app.tsx").inboxDeps) {
         </> : null}
         <h3>Recent outcomes</h3>
         {recent.length ? <ul>{recent.map((entry) => <li key={entry.key}>{entry.label}</li>)}</ul>
-          : <p>No recent outcomes.</p>}</aside>
+          : <p>No recent outcomes.</p>}
+        {canDh ? <section aria-label="Decision history" data-decision-history>
+          <h3>Decision history</h3>
+          {dh.loading && dh.sources.size === 0 ? <p role="status">Loading decision history…</p> : null}
+          {dh.error ? <p role="status">Decision history unavailable ({dh.error}).{" "}
+            <button type="button" class="mc-btn" onClick={() => client.requestDecisionHistory()}>Retry</button></p> : null}
+          {[...dh.sources.values()].map((src) => (
+            <div key={src.source_id} data-decision-source={src.source_id} data-coverage={src.status}>
+              <p><strong>{src.source_id}</strong> · <span>{coverageLabel(src.status)}</span></p>
+              {src.retained_from_unix_ms !== undefined
+                ? <p class="mc-muted">Retained from {new Date(src.retained_from_unix_ms).toISOString()}</p> : null}
+              {src.facts.length ? <ul>{src.facts.map((fact) => {
+                const target = fact.target?.execution
+                  ? `${fact.target.execution.node} · ${fact.target.execution.session_id} · gen ${fact.target.execution.generation}`
+                  : fact.target?.endpoint ? `${fact.target.endpoint.node} · ${fact.target.endpoint.endpoint}` : "";
+                return <li key={fact.event_id}>{kindLabel(fact.kind)} · {outcomeLabel(fact.outcome)}{target ? ` · ${target}` : ""} · {new Date(fact.settled_unix_ms).toISOString()}</li>;
+              })}</ul> : null}
+              {src.status === "more" && src.next_cursor
+                ? <button type="button" class="mc-btn" onClick={() => client.requestDecisionHistory(src.source_id, src.next_cursor)}>Load older</button> : null}
+              {src.status === "unavailable"
+                ? <button type="button" class="mc-btn" onClick={() => client.requestDecisionHistory(src.source_id, src.next_cursor)}>Retry</button> : null}
+              {src.status === "reset_required"
+                ? <button type="button" class="mc-btn" onClick={() => client.requestDecisionHistory(src.source_id)}>Reload</button> : null}
+            </div>
+          ))}
+        </section> : null}</aside>
       </section>
     );
   }
