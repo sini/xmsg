@@ -37,7 +37,7 @@ fn main() {
         }
         println!("cargo:rerun-if-changed=proto/xmsg/sessions/v1/session.proto");
         tonic_prost_build::configure()
-            .build_client(false)
+            .build_client(true)
             .extern_path(".xmsg.sessions.v1", "crate::session_reads::wire")
             .compile_protos(&schemas, &["proto"])
             .expect("generate staged Sessions server traits");

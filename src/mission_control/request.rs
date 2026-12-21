@@ -140,6 +140,21 @@ pub(super) enum Request {
         id: u32,
         items: Vec<TextItem>,
     },
+    /// Cross-source bounded decision-history fan-out.
+    DecisionHistory {
+        v: u8,
+        id: u32,
+        #[serde(default)]
+        page_size: Option<u32>,
+        #[serde(default)]
+        cursors: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        sources: Option<Vec<String>>,
+        #[serde(default)]
+        from_unix_ms: Option<i64>,
+        #[serde(default)]
+        until_unix_ms: Option<i64>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -208,7 +223,10 @@ pub(super) fn decode_for_role_with_public(
         .and_then(Value::as_str)
         .ok_or_else(|| bad(reply))?
     {
-        "prepare" | "commit" | "lookup" | "history" | "pane_view" | "harness_live" if viewer => {
+        "prepare" | "commit" | "lookup" | "history" | "decision_history" | "pane_view"
+        | "harness_live"
+            if viewer =>
+        {
             return Err(RequestError {
                 code: Code::Forbidden,
                 reply,
@@ -232,8 +250,8 @@ pub(super) fn decode_for_role_with_public(
                 reply,
             })
         }
-        "hello" | "subscribe" | "unsubscribe" | "history" | "pane_view" | "transcript"
-        | "harness_transcript" | "harness_live" | "message_body" | "text_batch" => {}
+        "hello" | "subscribe" | "unsubscribe" | "history" | "decision_history" | "pane_view"
+        | "transcript" | "harness_transcript" | "harness_live" | "message_body" | "text_batch" => {}
         "prepare" | "commit" | "lookup" => {
             return Err(RequestError {
                 code: Code::Unsupported,
@@ -371,6 +389,25 @@ pub(super) fn decode_for_role_with_public(
             || message_id.is_empty()
             || message_id.len() > 256
             || !message_id.bytes().all(|b| b.is_ascii_graphic()) =>
+        {
+            return Err(bad(reply));
+        }
+        Request::DecisionHistory {
+            page_size,
+            cursors,
+            sources,
+            from_unix_ms,
+            until_unix_ms,
+            ..
+        } if page_size.is_some_and(|p| p == 0 || p > 50)
+            || cursors.len() > 64
+            || cursors.values().any(|c| c.len() > 8192)
+            || sources.as_ref().is_some_and(|s| s.len() > 64)
+            || matches!(
+                (from_unix_ms, until_unix_ms),
+                (Some(_), None) | (None, Some(_))
+            )
+            || matches!((from_unix_ms, until_unix_ms), (Some(from), Some(until)) if *from < 0 || from >= until) =>
         {
             return Err(bad(reply));
         }
@@ -559,6 +596,34 @@ mod tests {
             decode(without_key, 16, 4096),
             Ok(Request::HarnessTranscript { id: 2, .. })
         ));
+    }
+
+    #[test]
+    fn decision_history_request_decode_and_validation() {
+        let valid = br#"{"v":1,"type":"decision_history","id":7,"page_size":10,"cursors":{"src-a":"abcd"},"from_unix_ms":1000,"until_unix_ms":2000}"#;
+        assert!(matches!(
+            decode(valid, 16, 4096),
+            Ok(Request::DecisionHistory {
+                id: 7,
+                page_size: Some(10),
+                ..
+            })
+        ));
+        assert_eq!(
+            decode_for_role(valid, 16, 4096, true).unwrap_err().code,
+            Code::Forbidden
+        );
+        let bad_page_size = br#"{"v":1,"type":"decision_history","id":8,"page_size":51}"#;
+        assert_eq!(
+            decode(bad_page_size, 16, 4096).unwrap_err().code,
+            Code::BadMessage
+        );
+        let bad_window =
+            br#"{"v":1,"type":"decision_history","id":9,"from_unix_ms":2000,"until_unix_ms":1000}"#;
+        assert_eq!(
+            decode(bad_window, 16, 4096).unwrap_err().code,
+            Code::BadMessage
+        );
     }
 }
 

@@ -1,6 +1,9 @@
-//! One owning authority's bounded DecisionHistory pages.
-use std::collections::HashMap;
-use std::sync::Mutex;
+//! Bounded single-authority and cross-source DecisionHistory pages.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use prost::Message;
 use serde_json::json;
@@ -14,10 +17,13 @@ use super::{
     },
     Issuer,
 };
-use crate::session_reads::wire::{
-    decision_target::Selector, DecisionEndpoint, DecisionEvidence, DecisionFact, DecisionKind,
-    DecisionOutcome, DecisionPage, DecisionPageRequest, DecisionPageStatus as Status,
-    DecisionTarget, ExecutionRef, RequestRef, SessionRef,
+use crate::session_reads::{
+    rpc::decision_history_client::DecisionHistoryClient,
+    wire::{
+        decision_target::Selector, DecisionEndpoint, DecisionEvidence, DecisionFact, DecisionKind,
+        DecisionOutcome, DecisionPage, DecisionPageRequest, DecisionPageStatus as Status,
+        DecisionTarget, ExecutionRef, RequestRef, SessionRef,
+    },
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -403,6 +409,373 @@ impl Issuer {
         }
         Ok(response)
     }
+
+    pub(super) async fn fleet_decision_history(
+        self: &Arc<Self>,
+        record_id: &str,
+        remote_sources: &[Arc<dyn FanoutSource>],
+        request: FleetDecisionRequest,
+    ) -> Result<FleetDecisionResponse, Refusal> {
+        let masked_nodes: HashSet<String> = {
+            let state = self.authority.locked()?;
+            let record = state.command_record(record_id)?;
+            if !record.grants.has_permission(Permission::History)
+                || !record.grants.has_permission(Permission::ObserveFull)
+            {
+                return Err(Refusal::FORBIDDEN);
+            }
+            let scopes = match &record.grants {
+                Grants::Owner => vec![Scope::Fleet],
+                Grants::Granted { scope, .. } | Grants::Machine { scope, .. } => scope.clone(),
+                Grants::Delegated { .. } | Grants::Community => return Err(Refusal::FORBIDDEN),
+            };
+            if let Some(selector) = request.filter.as_ref().and_then(|f| f.selector.as_ref()) {
+                let (node, endpoint) = match selector {
+                    Selector::Endpoint(ep) => (&ep.node, &ep.endpoint),
+                    Selector::Execution(ex) => match ex.session.as_ref() {
+                        Some(s) => (&s.node, &s.session_id),
+                        None => return Err(Refusal::INVALID),
+                    },
+                };
+                let target = Scope::Session {
+                    node: node.clone(),
+                    endpoint: endpoint.clone(),
+                };
+                if state.node_masked(node) || !scope_contained(&target, &scopes) {
+                    return Err(Refusal::FORBIDDEN);
+                }
+            }
+            state
+                .decision_history_masks()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        let mut sources: Vec<Arc<dyn FanoutSource>> = Vec::with_capacity(1 + remote_sources.len());
+        sources.push(Arc::new(LocalAuthoritySource {
+            issuer: Arc::clone(self),
+            record_id: record_id.to_owned(),
+        }));
+        for remote in remote_sources {
+            if masked_nodes.contains(remote.source_id()) {
+                sources.push(Arc::new(DeniedSource(remote.source_id().to_owned())));
+            } else {
+                sources.push(Arc::clone(remote));
+            }
+        }
+
+        let response = fan_out_decision_history(&sources, request).await;
+
+        // Post-read recheck: fail closed if the caller's grant was revoked or downgraded during fan-out.
+        {
+            let state = self.authority.locked()?;
+            let record = state.command_record(record_id)?;
+            if !record.grants.has_permission(Permission::History)
+                || !record.grants.has_permission(Permission::ObserveFull)
+            {
+                return Err(Refusal::FORBIDDEN);
+            }
+        }
+
+        Ok(response)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CoverageStatus {
+    Complete,
+    More,
+    Gap,
+    RetentionFloor,
+    ResetRequired,
+    Unavailable,
+    Denied,
+    Unsupported,
+    Invalid,
+}
+
+impl CoverageStatus {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::More => "more",
+            Self::Gap => "gap",
+            Self::RetentionFloor => "retention_floor",
+            Self::ResetRequired => "reset_required",
+            Self::Unavailable => "unavailable",
+            Self::Denied => "denied",
+            Self::Unsupported => "unsupported",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct FleetDecisionRequest {
+    pub filter: Option<DecisionTarget>,
+    pub page_size: u32,
+    pub cursors: BTreeMap<String, Vec<u8>>,
+    pub sources: Option<Vec<String>>,
+    pub from_unix_ms: Option<i64>,
+    pub until_unix_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SourceDecisionPage {
+    pub source_id: String,
+    pub status: CoverageStatus,
+    pub facts: Vec<DecisionFact>,
+    pub next_cursor: Option<Vec<u8>>,
+    pub retained_from_unix_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FleetDecisionResponse {
+    pub sources: Vec<SourceDecisionPage>,
+}
+
+pub(super) trait FanoutSource: Send + Sync {
+    fn source_id(&self) -> &str;
+    fn page(
+        &self,
+        request: DecisionPageRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DecisionPage, Refusal>> + Send + '_>>;
+}
+
+pub(super) struct LocalAuthoritySource {
+    pub issuer: Arc<Issuer>,
+    pub record_id: String,
+}
+
+impl FanoutSource for LocalAuthoritySource {
+    fn source_id(&self) -> &str {
+        &self.issuer.config.public_origin
+    }
+
+    fn page(
+        &self,
+        request: DecisionPageRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DecisionPage, Refusal>> + Send + '_>> {
+        Box::pin(async move { self.issuer.held_decision_history(&self.record_id, request) })
+    }
+}
+
+struct DeniedSource(String);
+
+impl FanoutSource for DeniedSource {
+    fn source_id(&self) -> &str {
+        &self.0
+    }
+
+    fn page(
+        &self,
+        _request: DecisionPageRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DecisionPage, Refusal>> + Send + '_>> {
+        Box::pin(async move { Ok(status(Status::Denied)) })
+    }
+}
+
+#[allow(dead_code)]
+pub(super) struct GrpcDecisionSource {
+    pub source_id: String,
+    pub channel: tonic::transport::Channel,
+    pub timeout: Duration,
+}
+
+impl FanoutSource for GrpcDecisionSource {
+    fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    fn page(
+        &self,
+        request: DecisionPageRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<DecisionPage, Refusal>> + Send + '_>> {
+        Box::pin(async move {
+            let mut client = DecisionHistoryClient::new(self.channel.clone());
+            match tokio::time::timeout(self.timeout, client.page(tonic::Request::new(request)))
+                .await
+            {
+                Ok(Ok(resp)) => Ok(resp.into_inner()),
+                Ok(Err(err)) => match err.code() {
+                    tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
+                        Ok(status(Status::Denied))
+                    }
+                    tonic::Code::Unimplemented => Ok(status(Status::Unsupported)),
+                    tonic::Code::InvalidArgument => Ok(status(Status::Invalid)),
+                    _ => Err(Refusal::UNAVAILABLE),
+                },
+                Err(_) => Err(Refusal::UNAVAILABLE),
+            }
+        })
+    }
+}
+
+pub(super) async fn fan_out_decision_history(
+    sources: &[Arc<dyn FanoutSource>],
+    request: FleetDecisionRequest,
+) -> FleetDecisionResponse {
+    let invalid_window = match (request.from_unix_ms, request.until_unix_ms) {
+        (Some(from), Some(until)) => from < 0 || from >= until || until - from > QUERY_WINDOW,
+        (None, None) => false,
+        _ => true,
+    };
+    let invalid_request = !(1..=50).contains(&request.page_size)
+        || invalid_window
+        || request.cursors.values().any(|c| c.len() > 4096);
+
+    let by_id: BTreeMap<String, Arc<dyn FanoutSource>> = sources
+        .iter()
+        .map(|src| (src.source_id().to_owned(), Arc::clone(src)))
+        .collect();
+
+    let requested_ids: Vec<String> = match &request.sources {
+        Some(list) => {
+            let mut seen = HashSet::new();
+            let mut ids = Vec::new();
+            for id in list {
+                if seen.insert(id.clone()) {
+                    ids.push(id.clone());
+                }
+            }
+            ids.sort();
+            ids
+        }
+        None => by_id.keys().cloned().collect(),
+    };
+
+    if invalid_request {
+        return FleetDecisionResponse {
+            sources: requested_ids
+                .into_iter()
+                .map(|source_id| SourceDecisionPage {
+                    source_id,
+                    status: CoverageStatus::Invalid,
+                    facts: Vec::new(),
+                    next_cursor: None,
+                    retained_from_unix_ms: None,
+                })
+                .collect(),
+        };
+    }
+
+    let futures = requested_ids.into_iter().map(|source_id| {
+        let src = by_id.get(&source_id).cloned();
+        let prev_cursor = request.cursors.get(&source_id).cloned().unwrap_or_default();
+        let page_req = DecisionPageRequest {
+            source_id: source_id.clone(),
+            filter: request.filter.clone(),
+            page_size: request.page_size,
+            cursor: prev_cursor.clone(),
+            from_unix_ms: request.from_unix_ms,
+            until_unix_ms: request.until_unix_ms,
+        };
+        let requested_from = request.from_unix_ms;
+        async move {
+            let Some(src) = src else {
+                return SourceDecisionPage {
+                    source_id,
+                    status: CoverageStatus::Unavailable,
+                    facts: Vec::new(),
+                    next_cursor: (!prev_cursor.is_empty()).then_some(prev_cursor),
+                    retained_from_unix_ms: None,
+                };
+            };
+            match src.page(page_req).await {
+                Ok(page) => {
+                    let parsed = Status::try_from(page.status).unwrap_or(Status::Unavailable);
+                    match parsed {
+                        Status::Denied => SourceDecisionPage {
+                            source_id,
+                            status: CoverageStatus::Denied,
+                            facts: Vec::new(),
+                            next_cursor: None,
+                            retained_from_unix_ms: None,
+                        },
+                        Status::Unavailable | Status::Unspecified => SourceDecisionPage {
+                            source_id,
+                            status: CoverageStatus::Unavailable,
+                            facts: Vec::new(),
+                            next_cursor: (!prev_cursor.is_empty()).then_some(prev_cursor),
+                            retained_from_unix_ms: None,
+                        },
+                        Status::ResetRequired => SourceDecisionPage {
+                            source_id,
+                            status: CoverageStatus::ResetRequired,
+                            facts: Vec::new(),
+                            next_cursor: None,
+                            retained_from_unix_ms: None,
+                        },
+                        Status::Unsupported => SourceDecisionPage {
+                            source_id,
+                            status: CoverageStatus::Unsupported,
+                            facts: Vec::new(),
+                            next_cursor: None,
+                            retained_from_unix_ms: None,
+                        },
+                        Status::Invalid => SourceDecisionPage {
+                            source_id,
+                            status: CoverageStatus::Invalid,
+                            facts: Vec::new(),
+                            next_cursor: None,
+                            retained_from_unix_ms: None,
+                        },
+                        Status::Gap => SourceDecisionPage {
+                            source_id,
+                            status: CoverageStatus::Gap,
+                            facts: page.facts,
+                            next_cursor: (!page.next_cursor.is_empty()).then_some(page.next_cursor),
+                            retained_from_unix_ms: page.retained_from_unix_ms,
+                        },
+                        Status::More => SourceDecisionPage {
+                            source_id,
+                            status: CoverageStatus::More,
+                            facts: page.facts,
+                            next_cursor: (!page.next_cursor.is_empty()).then_some(page.next_cursor),
+                            retained_from_unix_ms: page.retained_from_unix_ms,
+                        },
+                        Status::Complete => {
+                            let hit_floor = page.retained_from_unix_ms.is_some_and(|floor| {
+                                requested_from.is_some_and(|from| from < floor)
+                            });
+                            SourceDecisionPage {
+                                source_id,
+                                status: if hit_floor {
+                                    CoverageStatus::RetentionFloor
+                                } else {
+                                    CoverageStatus::Complete
+                                },
+                                facts: page.facts,
+                                next_cursor: None,
+                                retained_from_unix_ms: page.retained_from_unix_ms,
+                            }
+                        }
+                    }
+                }
+                Err(err) if err == Refusal::FORBIDDEN || err == Refusal::UNAUTHENTICATED => {
+                    SourceDecisionPage {
+                        source_id,
+                        status: CoverageStatus::Denied,
+                        facts: Vec::new(),
+                        next_cursor: None,
+                        retained_from_unix_ms: None,
+                    }
+                }
+                Err(_) => SourceDecisionPage {
+                    source_id,
+                    status: CoverageStatus::Unavailable,
+                    facts: Vec::new(),
+                    next_cursor: (!prev_cursor.is_empty()).then_some(prev_cursor),
+                    retained_from_unix_ms: None,
+                },
+            }
+        }
+    });
+
+    let mut pages = futures_util::future::join_all(futures).await;
+    pages.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+    FleetDecisionResponse { sources: pages }
 }
 
 #[cfg(test)]
@@ -895,5 +1268,501 @@ mod tests {
             exec_req("fixture.node", "claude-1@fixture.node", vec![], 10),
         );
         assert!(revoked.is_err());
+    }
+
+    struct ScriptedFanoutSource {
+        id: String,
+        handler: Box<dyn Fn(DecisionPageRequest) -> Result<DecisionPage, Refusal> + Send + Sync>,
+    }
+
+    impl FanoutSource for ScriptedFanoutSource {
+        fn source_id(&self) -> &str {
+            &self.id
+        }
+
+        fn page(
+            &self,
+            request: DecisionPageRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<DecisionPage, Refusal>> + Send + '_>> {
+            let res = (self.handler)(request);
+            Box::pin(async move { res })
+        }
+    }
+
+    struct MeteredFanoutSource {
+        id: String,
+        inner: MeteredMemorySource,
+    }
+
+    impl FanoutSource for MeteredFanoutSource {
+        fn source_id(&self) -> &str {
+            &self.id
+        }
+
+        fn page(
+            &self,
+            request: DecisionPageRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<DecisionPage, Refusal>> + Send + '_>> {
+            Box::pin(async move {
+                let before = if request.cursor.is_empty() {
+                    None
+                } else {
+                    Some(i64::from_be_bytes(
+                        request
+                            .cursor
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| Refusal::INVALID)?,
+                    ))
+                };
+                let page = self.inner.page(&SourceQuery {
+                    source_id: &self.id,
+                    scopes_json: r#"[{"kind":"fleet"}]"#,
+                    masks_json: "[]",
+                    filter_json: "null",
+                    from_ms: request.from_unix_ms.unwrap_or(0),
+                    until_ms: request.until_unix_ms.unwrap_or(i64::MAX),
+                    before,
+                    through: Some(self.inner.rows.len() as i64),
+                    limit: request.page_size,
+                })?;
+                Ok(DecisionPage {
+                    source_id: self.id.clone(),
+                    status: if page.has_more {
+                        Status::More.into()
+                    } else {
+                        Status::Complete.into()
+                    },
+                    facts: page.facts,
+                    next_cursor: page
+                        .next_before
+                        .filter(|_| page.has_more)
+                        .map(|seq| seq.to_be_bytes().to_vec())
+                        .unwrap_or_default(),
+                    retained_from_unix_ms: page.retained_from_unix_ms,
+                })
+            })
+        }
+    }
+
+    fn test_fact(id: &[u8], settled_unix_ms: i64) -> DecisionFact {
+        DecisionFact {
+            event_id: id.to_vec(),
+            target: Some(DecisionTarget {
+                selector: Some(Selector::Execution(ExecutionRef {
+                    session: Some(SessionRef {
+                        node: "node-a".into(),
+                        session_id: "sess-1".into(),
+                    }),
+                    generation: 1,
+                    turn_id: Some("turn-1".into()),
+                })),
+            }),
+            kind: DecisionKind::Permission.into(),
+            outcome: DecisionOutcome::AllowedOnce.into(),
+            settled_unix_ms,
+            display_actor: None,
+            evidence: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_source_fanout_surfaces_explicit_coverage_without_global_order() {
+        let src_a: Arc<dyn FanoutSource> = Arc::new(ScriptedFanoutSource {
+            id: "src-a".into(),
+            handler: Box::new(|req| {
+                if req.cursor.is_empty() {
+                    Ok(DecisionPage {
+                        source_id: "src-a".into(),
+                        status: Status::More.into(),
+                        facts: vec![test_fact(b"a-2", 5_000)],
+                        next_cursor: b"cur-a1".to_vec(),
+                        retained_from_unix_ms: Some(1_000),
+                    })
+                } else {
+                    Ok(DecisionPage {
+                        source_id: "src-a".into(),
+                        status: Status::Complete.into(),
+                        facts: vec![test_fact(b"a-1", 1_500)],
+                        next_cursor: Vec::new(),
+                        retained_from_unix_ms: Some(1_000),
+                    })
+                }
+            }),
+        });
+        let src_b: Arc<dyn FanoutSource> = Arc::new(ScriptedFanoutSource {
+            id: "src-b".into(),
+            handler: Box::new(|_| {
+                Ok(DecisionPage {
+                    source_id: "src-b".into(),
+                    status: Status::Complete.into(),
+                    facts: vec![test_fact(b"b-1", 9_000)],
+                    next_cursor: Vec::new(),
+                    retained_from_unix_ms: Some(4_000),
+                })
+            }),
+        });
+        let src_c: Arc<dyn FanoutSource> = Arc::new(ScriptedFanoutSource {
+            id: "src-c".into(),
+            handler: Box::new(|_| {
+                Ok(DecisionPage {
+                    source_id: "src-c".into(),
+                    status: Status::Gap.into(),
+                    facts: Vec::new(),
+                    next_cursor: Vec::new(),
+                    retained_from_unix_ms: Some(3_000),
+                })
+            }),
+        });
+        let src_d: Arc<dyn FanoutSource> = Arc::new(ScriptedFanoutSource {
+            id: "src-d".into(),
+            handler: Box::new(|_| Ok(status(Status::ResetRequired))),
+        });
+        let src_e: Arc<dyn FanoutSource> = Arc::new(ScriptedFanoutSource {
+            id: "src-e".into(),
+            handler: Box::new(|_| {
+                Ok(DecisionPage {
+                    source_id: "secret-leak".into(),
+                    status: Status::Denied.into(),
+                    facts: vec![test_fact(b"secret", 99_999)],
+                    next_cursor: b"leak".to_vec(),
+                    retained_from_unix_ms: Some(123),
+                })
+            }),
+        });
+
+        let resp = fan_out_decision_history(
+            &[src_e, src_c, src_a.clone(), src_d, src_b],
+            FleetDecisionRequest {
+                page_size: 10,
+                from_unix_ms: Some(1_000),
+                until_unix_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert_eq!(resp.sources.len(), 5);
+        // Deterministic per-source grouping, never merged into a fake global order.
+        assert_eq!(resp.sources[0].source_id, "src-a");
+        assert_eq!(resp.sources[0].status, CoverageStatus::More);
+        assert_eq!(resp.sources[0].facts.len(), 1);
+        assert_eq!(resp.sources[0].facts[0].settled_unix_ms, 5_000);
+        assert_eq!(
+            resp.sources[0].next_cursor.as_deref(),
+            Some(b"cur-a1".as_slice())
+        );
+
+        assert_eq!(resp.sources[1].source_id, "src-b");
+        assert_eq!(resp.sources[1].status, CoverageStatus::RetentionFloor);
+        assert_eq!(resp.sources[1].retained_from_unix_ms, Some(4_000));
+        assert_eq!(resp.sources[1].facts[0].settled_unix_ms, 9_000);
+
+        assert_eq!(resp.sources[2].source_id, "src-c");
+        assert_eq!(resp.sources[2].status, CoverageStatus::Gap);
+        assert_eq!(resp.sources[2].retained_from_unix_ms, Some(3_000));
+
+        assert_eq!(resp.sources[3].source_id, "src-d");
+        assert_eq!(resp.sources[3].status, CoverageStatus::ResetRequired);
+        assert!(resp.sources[3].facts.is_empty());
+
+        // Denied discloses zero facts, zero cursors, zero retention metadata.
+        assert_eq!(resp.sources[4].source_id, "src-e");
+        assert_eq!(resp.sources[4].status, CoverageStatus::Denied);
+        assert!(resp.sources[4].facts.is_empty());
+        assert!(resp.sources[4].next_cursor.is_none());
+        assert!(resp.sources[4].retained_from_unix_ms.is_none());
+
+        // Advancing src-a using its opaque cursor finishes src-a cleanly.
+        let mut cursors = BTreeMap::new();
+        cursors.insert("src-a".into(), resp.sources[0].next_cursor.clone().unwrap());
+        let p2 = fan_out_decision_history(
+            &[src_a],
+            FleetDecisionRequest {
+                page_size: 10,
+                cursors,
+                from_unix_ms: Some(1_000),
+                until_unix_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(p2.sources[0].status, CoverageStatus::Complete);
+        assert_eq!(p2.sources[0].facts[0].settled_unix_ms, 1_500);
+        assert!(p2.sources[0].next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_source_fanout_preserves_cursor_across_outage_and_rejoin() {
+        let b_online = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let src_a: Arc<dyn FanoutSource> = Arc::new(ScriptedFanoutSource {
+            id: "src-a".into(),
+            handler: Box::new(|req| {
+                if req.cursor.is_empty() {
+                    Ok(DecisionPage {
+                        source_id: "src-a".into(),
+                        status: Status::More.into(),
+                        facts: vec![test_fact(b"a-2", 20_000)],
+                        next_cursor: b"a-cur-1".to_vec(),
+                        retained_from_unix_ms: None,
+                    })
+                } else {
+                    Ok(DecisionPage {
+                        source_id: "src-a".into(),
+                        status: Status::Complete.into(),
+                        facts: vec![test_fact(b"a-1", 10_000)],
+                        next_cursor: Vec::new(),
+                        retained_from_unix_ms: None,
+                    })
+                }
+            }),
+        });
+        let b_flag = Arc::clone(&b_online);
+        let src_b: Arc<dyn FanoutSource> = Arc::new(ScriptedFanoutSource {
+            id: "src-b".into(),
+            handler: Box::new(move |req| {
+                if !b_flag.load(Ordering::SeqCst) {
+                    return Err(Refusal::UNAVAILABLE);
+                }
+                if req.cursor.is_empty() {
+                    Ok(DecisionPage {
+                        source_id: "src-b".into(),
+                        status: Status::More.into(),
+                        facts: vec![test_fact(b"b-2", 25_000)],
+                        next_cursor: b"b-cur-1".to_vec(),
+                        retained_from_unix_ms: None,
+                    })
+                } else {
+                    assert_eq!(req.cursor, b"b-cur-1");
+                    Ok(DecisionPage {
+                        source_id: "src-b".into(),
+                        status: Status::Complete.into(),
+                        facts: vec![test_fact(b"b-1", 15_000)],
+                        next_cursor: Vec::new(),
+                        retained_from_unix_ms: None,
+                    })
+                }
+            }),
+        });
+
+        let sources = vec![src_a, src_b];
+        let p1 = fan_out_decision_history(
+            &sources,
+            FleetDecisionRequest {
+                page_size: 1,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(p1.sources[0].status, CoverageStatus::More);
+        assert_eq!(p1.sources[1].status, CoverageStatus::More);
+
+        // Outage on src-b: src-a completes while src-b surfaces Unavailable and preserves its cursor.
+        b_online.store(false, Ordering::SeqCst);
+        let mut c2 = BTreeMap::new();
+        c2.insert("src-a".into(), p1.sources[0].next_cursor.clone().unwrap());
+        c2.insert("src-b".into(), p1.sources[1].next_cursor.clone().unwrap());
+        let p2 = fan_out_decision_history(
+            &sources,
+            FleetDecisionRequest {
+                page_size: 1,
+                cursors: c2,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(p2.sources[0].status, CoverageStatus::Complete);
+        assert_eq!(p2.sources[0].facts[0].settled_unix_ms, 10_000);
+        assert_eq!(p2.sources[1].status, CoverageStatus::Unavailable);
+        assert!(p2.sources[1].facts.is_empty());
+        assert_eq!(
+            p2.sources[1].next_cursor.as_deref(),
+            Some(b"b-cur-1".as_slice())
+        );
+
+        // Rejoin: querying src-b with its preserved cursor resumes cleanly.
+        b_online.store(true, Ordering::SeqCst);
+        let mut c3 = BTreeMap::new();
+        c3.insert("src-b".into(), p2.sources[1].next_cursor.clone().unwrap());
+        let p3 = fan_out_decision_history(
+            &sources,
+            FleetDecisionRequest {
+                page_size: 1,
+                cursors: c3,
+                sources: Some(vec!["src-b".into()]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(p3.sources.len(), 1);
+        assert_eq!(p3.sources[0].status, CoverageStatus::Complete);
+        assert_eq!(p3.sources[0].facts[0].settled_unix_ms, 15_000);
+        assert!(p3.sources[0].next_cursor.is_none());
+    }
+
+    #[tokio::test]
+    async fn cross_source_fanout_size_agnostic_across_different_source_lengths() {
+        let trace = |n_a: usize, n_b: usize| async move {
+            let a = Arc::new(MeteredFanoutSource {
+                id: "src-a".into(),
+                inner: MeteredMemorySource::new(n_a),
+            });
+            let b = Arc::new(MeteredFanoutSource {
+                id: "src-b".into(),
+                inner: MeteredMemorySource::new(n_b),
+            });
+            let sources: Vec<Arc<dyn FanoutSource>> = vec![a.clone(), b.clone()];
+            let p1 = fan_out_decision_history(
+                &sources,
+                FleetDecisionRequest {
+                    page_size: 5,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut cursors = BTreeMap::new();
+            cursors.insert("src-a".into(), p1.sources[0].next_cursor.clone().unwrap());
+            cursors.insert("src-b".into(), p1.sources[1].next_cursor.clone().unwrap());
+            let p2 = fan_out_decision_history(
+                &sources,
+                FleetDecisionRequest {
+                    page_size: 5,
+                    cursors,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(p1.sources[0].facts.len(), 5);
+            assert_eq!(p2.sources[1].facts.len(), 5);
+            assert!(
+                p1.sources[0].facts[0].settled_unix_ms > p2.sources[0].facts[0].settled_unix_ms
+            );
+            assert!(
+                p1.sources[1].facts[0].settled_unix_ms > p2.sources[1].facts[0].settled_unix_ms
+            );
+            (
+                a.inner.inspections.load(Ordering::Relaxed),
+                a.inner.bytes_read.load(Ordering::Relaxed),
+                b.inner.inspections.load(Ordering::Relaxed),
+                b.inner.bytes_read.load(Ordering::Relaxed),
+            )
+        };
+        assert_eq!(trace(64, 64).await, trace(64, 50_000).await);
+    }
+
+    struct LoopbackGrpcDecisionServer {
+        page_response: DecisionPage,
+    }
+
+    #[tonic::async_trait]
+    impl crate::session_reads::rpc::decision_history_server::DecisionHistory
+        for LoopbackGrpcDecisionServer
+    {
+        async fn page(
+            &self,
+            _request: tonic::Request<DecisionPageRequest>,
+        ) -> Result<tonic::Response<DecisionPage>, tonic::Status> {
+            Ok(tonic::Response::new(self.page_response.clone()))
+        }
+    }
+
+    #[tokio::test]
+    async fn issuer_fleet_decision_history_fans_out_local_and_grpc_sources_and_enforces_revocation()
+    {
+        let oidc =
+            crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs())
+                .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, _fixture, _double) =
+            crate::mission_control::tests::command_double_transport_fixture(&oidc, &dir).await;
+        let (owner, native, delegated) =
+            crate::mission_control::tests::transport_owner_records(&issuer, &oidc.issuer());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+        let at = super::super::command::now_ms();
+        let server_task = tokio::spawn(async move {
+            let svc =
+                crate::session_reads::rpc::decision_history_server::DecisionHistoryServer::new(
+                    LoopbackGrpcDecisionServer {
+                        page_response: DecisionPage {
+                            source_id: "remote.node".into(),
+                            status: Status::Complete.into(),
+                            facts: vec![test_fact(b"remote-1", at - 200)],
+                            next_cursor: Vec::new(),
+                            retained_from_unix_ms: Some(at - 60_000),
+                        },
+                    },
+                );
+            tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let remote: Arc<dyn FanoutSource> = Arc::new(GrpcDecisionSource {
+            source_id: "remote.node".into(),
+            channel: endpoint,
+            timeout: Duration::from_secs(5),
+        });
+
+        // Delegated lacks History -> Denied upfront.
+        let denied = issuer
+            .fleet_decision_history(
+                &delegated.record.record_id,
+                &[Arc::clone(&remote)],
+                FleetDecisionRequest {
+                    page_size: 10,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(denied.unwrap_err(), Refusal::FORBIDDEN);
+
+        // Native (Owner) fans out across local MC authority + remote gRPC source.
+        let resp = issuer
+            .fleet_decision_history(
+                &native.record.record_id,
+                &[Arc::clone(&remote)],
+                FleetDecisionRequest {
+                    page_size: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.sources.len(), 2);
+        let remote_page = resp
+            .sources
+            .iter()
+            .find(|s| s.source_id == "remote.node")
+            .unwrap();
+        assert_eq!(remote_page.status, CoverageStatus::Complete);
+        assert_eq!(remote_page.facts.len(), 1);
+        assert_eq!(remote_page.retained_from_unix_ms, Some(at - 60_000));
+
+        // Revocation fails closed.
+        issuer.authority.revoke(&owner.record.record_id).unwrap();
+        let revoked = issuer
+            .fleet_decision_history(
+                &native.record.record_id,
+                &[remote],
+                FleetDecisionRequest {
+                    page_size: 10,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(revoked.is_err());
+
+        server_task.abort();
+        let _ = server_task.await;
     }
 }

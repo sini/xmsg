@@ -62,6 +62,8 @@ pub(super) const SERVER_CAPABILITIES: &[&str] = &[
     "endpoint_transcript_page",
     "endpoint_session_metadata",
     "session_history_v1",
+    #[cfg(feature = "mc-contracts")]
+    "decision_history_v1",
     "live_view",
     "pane_view",
     "transcript",
@@ -779,6 +781,127 @@ async fn session(
                                     Err(code) => {
                                         if send_error(&mut socket, Some(id), code, false).await.is_err() {
                                             break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ClientMessage::DecisionHistory {
+                                id,
+                                page_size,
+                                cursors,
+                                sources,
+                                from_unix_ms,
+                                until_unix_ms,
+                                ..
+                            }) => {
+                                #[cfg(not(feature = "mc-contracts"))]
+                                {
+                                    let _ = (page_size, cursors, sources, from_unix_ms, until_unix_ms);
+                                    if send_error(&mut socket, Some(id), Code::Unsupported, false).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                #[cfg(feature = "mc-contracts")]
+                                {
+                                    let mut decoded_cursors = std::collections::BTreeMap::new();
+                                    let mut bad_cursor = false;
+                                    for (src, token) in cursors {
+                                        if let Ok(bytes) = hex::decode(token) {
+                                            decoded_cursors.insert(src, bytes);
+                                        } else {
+                                            bad_cursor = true;
+                                            break;
+                                        }
+                                    }
+                                    if bad_cursor {
+                                        if send_error(&mut socket, Some(id), Code::BadMessage, false).await.is_err() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    let req = super::decision_history::FleetDecisionRequest {
+                                        filter: None,
+                                        page_size: page_size.unwrap_or(25),
+                                        cursors: decoded_cursors,
+                                        sources,
+                                        from_unix_ms,
+                                        until_unix_ms,
+                                    };
+                                    match issuer.fleet_decision_history(&record.record_id, &[], req).await {
+                                        Ok(resp) => {
+                                            let sources_json: Vec<serde_json::Value> = resp
+                                                .sources
+                                                .into_iter()
+                                                .map(|page| {
+                                                    let facts: Vec<serde_json::Value> = page
+                                                        .facts
+                                                        .into_iter()
+                                                        .map(|fact| {
+                                                            let mut entry = json!({
+                                                                "event_id": hex::encode(&fact.event_id),
+                                                                "kind": fact.kind,
+                                                                "outcome": fact.outcome,
+                                                                "settled_unix_ms": fact.settled_unix_ms,
+                                                            });
+                                                            if let Some(actor) = fact.display_actor {
+                                                                entry["display_actor"] = json!(actor);
+                                                            }
+                                                            if let Some(target) = fact.target.and_then(|t| t.selector) {
+                                                                entry["target"] = match target {
+                                                                    crate::session_reads::wire::decision_target::Selector::Execution(ex) => json!({
+                                                                        "execution": {
+                                                                            "node": ex.session.as_ref().map(|s| s.node.as_str()).unwrap_or_default(),
+                                                                            "session_id": ex.session.as_ref().map(|s| s.session_id.as_str()).unwrap_or_default(),
+                                                                            "generation": ex.generation,
+                                                                            "turn_id": ex.turn_id,
+                                                                        }
+                                                                    }),
+                                                                    crate::session_reads::wire::decision_target::Selector::Endpoint(ep) => json!({
+                                                                        "endpoint": {
+                                                                            "node": ep.node,
+                                                                            "endpoint": ep.endpoint,
+                                                                            "state_epoch": ep.state_epoch,
+                                                                            "incarnation": ep.incarnation,
+                                                                        }
+                                                                    }),
+                                                                };
+                                                            }
+                                                            entry
+                                                        })
+                                                        .collect();
+                                                    let mut src_json = json!({
+                                                        "source_id": page.source_id,
+                                                        "status": page.status.as_str(),
+                                                        "facts": facts,
+                                                    });
+                                                    if let Some(next) = page.next_cursor {
+                                                        src_json["next_cursor"] = json!(hex::encode(next));
+                                                    }
+                                                    if let Some(retained) = page.retained_from_unix_ms {
+                                                        src_json["retained_from_unix_ms"] = json!(retained);
+                                                    }
+                                                    src_json
+                                                })
+                                                .collect();
+                                            let body = json!({
+                                                "v": 1,
+                                                "type": "decision_history_page",
+                                                "re": id,
+                                                "sources": sources_json,
+                                            });
+                                            if send(&mut socket, &writer, &[], None, body.to_string()).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            let code = if err == super::admission::Refusal::FORBIDDEN || err == super::admission::Refusal::UNAUTHENTICATED {
+                                                Code::NotFoundOrDenied
+                                            } else {
+                                                Code::Unavailable
+                                            };
+                                            if send_error(&mut socket, Some(id), code, false).await.is_err() {
+                                                break;
+                                            }
                                         }
                                     }
                                 }

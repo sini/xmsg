@@ -705,11 +705,13 @@ can decline within their resource scope. Everyone else needs an explicit
 Send receipt as declined without submitting it. Lookup the same operation key
 after a lost response. These checks apply equally to each authenticated client.
 
-**Staged decision history.** The read-only DecisionHistory service pages
-authorized terminal facts from their owning source. Pages cover a bounded
-window of up to 30 days. Source gaps and cursor resets are explicit. Exhausting
-one source's page does not establish a complete fleet history. Review details
-and message bodies do not appear in this read.
+**Staged decision history.** DecisionHistory fans out across authorized
+sources with per-source opaque cursors and explicit per-source coverage
+(`complete`, `more`, `gap`, `retention_floor`, `reset_required`, `unavailable`,
+and `denied`). Pages cover a bounded window of up to 30 days in each source's
+own newest-first order without imposing a global order across sources. Failed
+sources preserve their cursors across outages so they can rejoin on later reads.
+Review details and message bodies do not appear in this read.
 
 <Status id="mission-control.next-requests" />
 

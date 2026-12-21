@@ -52,7 +52,11 @@
   "mc-contracts": {
     "src/lib.rs": [
       "mission_control::command::tests::typed_held_decline_is_exact_carrier_independent_and_history_is_scoped",
+      "mission_control::decision_history::tests::cross_source_fanout_preserves_cursor_across_outage_and_rejoin",
+      "mission_control::decision_history::tests::cross_source_fanout_size_agnostic_across_different_source_lengths",
+      "mission_control::decision_history::tests::cross_source_fanout_surfaces_explicit_coverage_without_global_order",
       "mission_control::decision_history::tests::executor_decision_source_enforces_scope_masks_newest_first_and_no_review_detail",
+      "mission_control::decision_history::tests::issuer_fleet_decision_history_fans_out_local_and_grpc_sources_and_enforces_revocation",
       "mission_control::decision_history::tests::issuer_held_decision_history_enforces_permissions_scope_masks_and_cursor_binding",
       "mission_control::decision_history::tests::size_agnostic_newest_first_before_cursor_is_constant_cost_across_history_lengths",
       "session_reads::requests::tests::claude_hook_host::answer_prints_the_native_reply_once_and_stays_unknown",
