@@ -9,6 +9,10 @@ service History {
   rpc Latest(LatestRequest) returns (Window);
   // Optional live continuation after a completed page.
   rpc Watch(Resume) returns (stream Frame);
+  // Tail-first paged harness transcript read; UNSUPPORTED on pre-contract peers.
+  rpc TranscriptPage(TranscriptPageRequest) returns (TranscriptPageResponse);
+  // Live harness transcript stream from an applied checkpoint; closes on revocation.
+  rpc WatchTranscript(WatchTranscriptRequest) returns (stream TranscriptFrame);
 }
 
 message Source {
@@ -21,6 +25,8 @@ enum Operation {
   OPERATION_PAGE = 1;
   OPERATION_WATCH = 2;
   OPERATION_LATEST = 3;
+  OPERATION_TRANSCRIPT_PAGE = 4;
+  OPERATION_WATCH_TRANSCRIPT = 5;
 }
 
 message Capabilities {
@@ -90,4 +96,116 @@ message Window {
   optional Gap gap = 4;
   optional int64 retained_from = 5;
   bool truncated = 6;
+}
+
+// Presence-aware pagination order (unset defaults to tail-first newest-first).
+enum TranscriptOrder {
+  TRANSCRIPT_ORDER_UNSPECIFIED = 0;
+  TRANSCRIPT_ORDER_NEWEST_FIRST = 1;
+  TRANSCRIPT_ORDER_OLDEST_FIRST = 2;
+}
+
+// Source-bound position within one transcript incarnation.
+// - WatchTranscript(after): exclusive lower bound; emits rows with offset > after.offset.
+// - TranscriptPage(live_before): exclusive upper bound; returns events strictly before live_before.offset.
+// - Persist and resume from the last APPLIED row checkpoint, never from a received Ready frame alone.
+message TranscriptCheckpoint {
+  string incarnation = 1;
+  int64 offset = 2;
+}
+
+enum TranscriptGapReason {
+  TRANSCRIPT_GAP_UNSPECIFIED = 0;
+  TRANSCRIPT_GAP_RETENTION = 1;
+  TRANSCRIPT_GAP_EPOCH_CHANGED = 2;
+  TRANSCRIPT_GAP_RESET_REQUIRED = 3;
+  TRANSCRIPT_GAP_LAGGED = 4;
+  TRANSCRIPT_GAP_IDENTITY_MISSING = 5;
+}
+
+enum TranscriptStatus {
+  TRANSCRIPT_STATUS_UNSPECIFIED = 0;
+  TRANSCRIPT_STATUS_OK = 1;
+  TRANSCRIPT_STATUS_GAP = 2;
+  TRANSCRIPT_STATUS_RESET_REQUIRED = 3;
+  TRANSCRIPT_STATUS_UNAVAILABLE = 4;
+  TRANSCRIPT_STATUS_DENIED = 5;
+  TRANSCRIPT_STATUS_UNSUPPORTED = 6;
+  TRANSCRIPT_STATUS_RATE_LIMITED = 7;
+  TRANSCRIPT_STATUS_STALE_CURSOR = 8;
+}
+
+enum TranscriptEventKind {
+  TRANSCRIPT_EVENT_KIND_UNSPECIFIED = 0;
+  TRANSCRIPT_EVENT_KIND_TURN_STARTED = 1;
+  TRANSCRIPT_EVENT_KIND_TURN_COMPLETED = 2;
+  TRANSCRIPT_EVENT_KIND_TURN_ABORTED = 3;
+  TRANSCRIPT_EVENT_KIND_MESSAGE = 4;
+  TRANSCRIPT_EVENT_KIND_TOOL_CALL = 5;
+  TRANSCRIPT_EVENT_KIND_TOOL_RESULT = 6;
+}
+
+enum TranscriptRole {
+  TRANSCRIPT_ROLE_UNSPECIFIED = 0;
+  TRANSCRIPT_ROLE_USER = 1;
+  TRANSCRIPT_ROLE_ASSISTANT = 2;
+}
+
+message TranscriptText {
+  string text = 1;
+  bool truncated = 2;
+}
+
+message TranscriptEvent {
+  optional string timestamp = 1;
+  TranscriptEventKind kind = 2;
+  TranscriptRole role = 3;
+  TranscriptText content = 4;
+  string tool_name = 5;
+  string turn_id = 6;
+  bool turn_error = 7;
+  optional string transport_id = 8;
+}
+
+message TranscriptPageRequest {
+  Source source = 1;
+  bytes cursor = 2;
+  uint32 limit = 3;
+  TranscriptOrder order = 4;
+  optional TranscriptCheckpoint live_before = 5;
+}
+
+message TranscriptPageResponse {
+  string source_id = 1;
+  TranscriptStatus status = 2;
+  repeated TranscriptEvent events = 3;
+  bytes next_cursor = 4;
+  bool has_more = 5;
+  bool earlier_window_omitted = 6;
+  bool incomplete_tail = 7;
+  uint32 ignored_records = 8;
+  uint32 oversized_records = 9;
+  uint32 malformed_records = 10;
+  optional TranscriptGapReason gap = 11;
+}
+
+message WatchTranscriptRequest {
+  Source source = 1;
+  optional TranscriptCheckpoint after = 2;
+  bool timestamps = 3;
+}
+
+message TranscriptRow {
+  TranscriptCheckpoint checkpoint = 1;
+  optional string timestamp = 2;
+  TranscriptEvent event = 3;
+}
+
+message TranscriptFrame {
+  oneof result {
+    TranscriptRow row = 1;
+    // Catch-up watermark; never advance an applied client cursor from Ready alone.
+    TranscriptCheckpoint ready = 2;
+    TranscriptGapReason gap = 3;
+  }
 }
