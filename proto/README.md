@@ -58,6 +58,26 @@ and unavailable activity must remain visible to the consumer.
   snapshot. Directory can give the latest state without reconstructing each
   transition.
 
+## Attention page and watch
+
+[xmsg.attention.v1](xmsg/attention/v1/attention.proto) (`Attention`) is a staged,
+default-off public gRPC contract (`Describe`, `Page`, `Watch`) for Mission Control
+attention items and coverage state.
+
+- `Describe` lists `OPERATION_PAGE` and `OPERATION_WATCH` only when enabled; when
+  disabled, `Describe` returns empty capabilities and `Page`/`Watch` return
+  `UNIMPLEMENTED`. Denied and absent sources return identical `PERMISSION_DENIED`.
+- Cursors (`BoundCursor`) are opaque and cryptographically bound to selection
+  scope, projection digest (actor, grants, masks), epoch, and ordering.
+- `Page` fences pages to a single logical snapshot + watermark (explicit
+  `STALE_CURSOR` / `RESET_REQUIRED` on eviction or epoch change), caps responses at
+  64 items / 256 KiB, and degrades items whose detail exceeds 16 KiB to
+  `oversized = true` summaries so paging always makes progress.
+- `Watch` streams atomic `AttentionDelta` (`upsert` / `clear`) with per-delta
+  `resume_cursor`; clients advance their persisted cursor only on applying a delta,
+  never merely on `ready`. Mid-stream revocation or masking stops release
+  immediately with `PERMISSION_DENIED` without releasing buffered frames.
+
 ## Reproduce
 
 From the repository root with Nix and the locked dependencies available, run
