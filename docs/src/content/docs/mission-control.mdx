@@ -728,6 +728,15 @@ open-stream revocation stops release immediately and drops unsent buffered rows,
 pre-contract peers report explicit `UNIMPLEMENTED` / `TRANSCRIPT_STATUS_UNSUPPORTED` without silent
 fallback.
 
+**Staged `Attention.Describe`, `Attention.Page`, and `Attention.Watch` reads (default off).** The
+canonical `xmsg.attention.v1.Attention` RPCs expose cursor-fenced paged attention reads and live
+delta streaming (`upsert` / `clear` with per-delta `resume_cursor`). Default-off endpoints omit
+`OPERATION_PAGE` / `OPERATION_WATCH` from `Describe` and return `UNIMPLEMENTED` on `Page` /
+`Watch`, `Describe` returns uniform `PERMISSION_DENIED` for denied and absent sources, cursors
+bind to scope, actor/projection, epoch, and order, oversized items degrade to `oversized = true`
+summaries (`64` items / `256 KiB` page cap, `64 KiB` watch frame cap), and revocation stops
+release without emitting buffered frames.
+
 <Status id="mission-control.next-requests" />
 
 The preview shows a request in the conversation it belongs to. It reads the existing executor state and
