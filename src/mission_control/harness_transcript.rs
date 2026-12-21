@@ -779,7 +779,43 @@ pub(super) async fn open_live(
     ),
     Code,
 > {
-    if record.class != Class::Browser || !entitled_session(record, &node, &selection.session) {
+    open_live_inner(issuer, hub, record, node, selection, false).await
+}
+
+#[allow(dead_code)]
+pub(super) async fn open_live_for_grpc(
+    issuer: &super::Issuer,
+    hub: &super::upstream::ReadHub,
+    record: &Record,
+    node: String,
+    selection: crate::observe::harness_live::Selection,
+) -> Result<
+    (
+        LiveBinding,
+        crate::observe_collector_net::HarnessLiveConnection,
+    ),
+    Code,
+> {
+    open_live_inner(issuer, hub, record, node, selection, true).await
+}
+
+async fn open_live_inner(
+    issuer: &super::Issuer,
+    hub: &super::upstream::ReadHub,
+    record: &Record,
+    node: String,
+    selection: crate::observe::harness_live::Selection,
+    allow_native: bool,
+) -> Result<
+    (
+        LiveBinding,
+        crate::observe_collector_net::HarnessLiveConnection,
+    ),
+    Code,
+> {
+    if (!allow_native && record.class != Class::Browser)
+        || !entitled_session(record, &node, &selection.session)
+    {
         return Err(Code::Forbidden);
     }
     let (client, route, registration) = hub
