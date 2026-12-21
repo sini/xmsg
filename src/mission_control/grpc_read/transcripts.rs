@@ -64,11 +64,11 @@ pub(super) trait TranscriptSource: Send + Sync {
 }
 
 #[allow(dead_code)]
-fn auth_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+fn lease_deadline_ms(record: &Record) -> i64 {
+    record
+        .absolute_expires_at
+        .min(record.idle_expires_at)
+        .saturating_mul(1000)
 }
 
 /// Production adapter backed by the existing `harness_transcript` / `observe::harness_live`
@@ -87,7 +87,7 @@ impl TranscriptSource for HarnessTranscriptSource {
                 &reads.issuer,
                 &reads.hub,
                 &query.access.record,
-                auth_now(),
+                lease_deadline_ms(&query.access.record),
                 query.access.node.clone(),
                 query.session.to_owned(),
                 query.cursor,
@@ -579,6 +579,9 @@ pub(super) async fn handle_transcript_page(
     let Scope::Session { endpoint, .. } = &access.scope else {
         return Err(denied());
     };
+    let session = endpoint
+        .strip_suffix(&format!("@{}", access.node))
+        .unwrap_or(endpoint);
     if access.masks.contains(&access.node)
         || !mc_transcript::entitled(&access.record, &access.node)
         || !still_entitled(reads, &access)
@@ -591,7 +594,7 @@ pub(super) async fn handle_transcript_page(
             reads,
             TranscriptPageQuery {
                 access: &access,
-                session: endpoint,
+                session,
                 cursor,
                 limit,
                 newest_first,
@@ -628,6 +631,9 @@ pub(super) async fn handle_watch_transcript(
     let Scope::Session { endpoint, .. } = &access.scope else {
         return Err(denied());
     };
+    let session = endpoint
+        .strip_suffix(&format!("@{}", access.node))
+        .unwrap_or(endpoint);
     if access.masks.contains(&access.node)
         || !mc_transcript::entitled(&access.record, &access.node)
         || !still_entitled(reads, &access)
@@ -640,7 +646,7 @@ pub(super) async fn handle_watch_transcript(
             reads,
             TranscriptWatchQuery {
                 access: &access,
-                session: endpoint,
+                session,
                 after,
                 timestamps: watch_req.timestamps,
             },
@@ -1174,5 +1180,288 @@ mod tests {
             "REVOKED_OK"
         );
         rev_task.abort();
+    }
+
+    #[tokio::test]
+    async fn history_transcripts_harness_source_fence_stitch_and_applied_cursor_reconnect() {
+        use crate::observe_collector_store::{
+            CachedSnapshot, NodeStatus as StoreNodeStatus, NodeView,
+        };
+        use crate::observe_export::{
+            EndpointDescriptor, EndpointKind, ExportSnapshot, Harness, RegistrationState,
+            SnapshotAvailability,
+        };
+
+        let source = crate::observe_collector_net::tests::Fixture::new().await;
+        let client =
+            Arc::new(crate::observe_collector_net::Client::new(&source.load().unwrap()).unwrap());
+        let node = client.sources[0].node.clone();
+
+        let oidc =
+            crate::enroll_oidc::signed_fixture::Fixture::new_at(crate::storage::now_epoch_secs())
+                .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (issuer, _fixture, _double) =
+            crate::mission_control::tests::command_double_transport_fixture_for_nodes(
+                &oidc,
+                &dir,
+                &[node.as_str(), "fixture.node"],
+            )
+            .await;
+        let (_owner, native, _delegated) =
+            crate::mission_control::tests::transport_owner_records(&issuer, &oidc.issuer());
+
+        let hub = Arc::new(ReadHub::new(&Default::default()).unwrap());
+        hub.set_harness_transcript_client(client);
+        let now = crate::storage::now_epoch_secs();
+        hub.accept_poll(
+            NodeView {
+                failure: None,
+                origin_hub: None,
+                history_hidden: false,
+                has_stored_history: false,
+                node: node.clone(),
+                status: StoreNodeStatus::Healthy,
+                events: Vec::new(),
+                latest_snapshot: Some(CachedSnapshot {
+                    origin_hub: None,
+                    received_at: now,
+                    source_age_seconds: 0,
+                    receipt_age_seconds: 0,
+                    snapshot: ExportSnapshot {
+                        v: 2,
+                        node: node.clone(),
+                        scope: "0".repeat(64),
+                        observed_at: now,
+                        endpoints: vec![EndpointDescriptor {
+                            transcript_page: None,
+                            id: format!("{SESSION_ID}@{node}"),
+                            node: node.clone(),
+                            kind: EndpointKind::Instance,
+                            harness: Harness::Codex,
+                            state: RegistrationState::Registered,
+                            source_at: Some(now),
+                            label: None,
+                            summary_title: None,
+                            model: None,
+                            effort: None,
+                            terminal: None,
+                            started_at: None,
+                            last_active_at: None,
+                            context: None,
+                            activity: Some(crate::activity::ActivityDescriptor {
+                                state: crate::activity::ActivityState::Idle,
+                                block: None,
+                                reason: None,
+                                incarnation: 1,
+                                state_epoch: "a".repeat(32),
+                                revision: 1,
+                                changed_at: now,
+                                fresh_at: now,
+                            }),
+                        }],
+                        truncated: false,
+                        available: SnapshotAvailability::Available,
+                        activity: crate::activity::SnapshotActivity {
+                            status: crate::activity::ActivityStatus::Disabled,
+                            complete: true,
+                        },
+                    },
+                }),
+                cursor: None,
+                gaps: Vec::new(),
+                truncated: false,
+                backfill: false,
+                last_activity: None,
+            },
+            Some(now),
+            false,
+            now,
+        )
+        .unwrap();
+
+        let store = Arc::new(
+            crate::observe_collector_store::Store::open(
+                dir.path(),
+                vec![crate::observe_collector_store::NodePolicy {
+                    node: node.clone(),
+                    labels: true,
+                    supported: true,
+                    relay: None,
+                }],
+                Arc::new(crate::storage::now_epoch_secs),
+            )
+            .unwrap(),
+        );
+        let live = test_live(&issuer, &native.record).await;
+        let reads = Reads {
+            issuer,
+            hub,
+            store,
+            session: Some((native.record, live)),
+            bodies: None,
+            transcripts: Some(Arc::new(HarnessTranscriptSource)),
+        };
+
+        // 1. Paged history with live_before fence (offset 100), followed by
+        // 2. Live handoff with after=100 delivering offset 101 (appended during handoff),
+        // 3. Reconnect from last APPLIED row (101) receiving offset 102.
+        let page_json = serde_json::json!({
+            "events": [{"kind": "message", "role": "user", "content": {"text": "hist-100", "truncated": false}}],
+            "ignored_records": 0,
+            "oversized_records": 0,
+            "malformed_records": 0,
+            "earlier_window_omitted": false,
+            "incomplete_tail": false,
+            "newest_first": true
+        })
+        .to_string();
+        let handoff_ndjson = format!(
+            "{}\n",
+            serde_json::json!({
+                "v": 1,
+                "node": node,
+                "session": SESSION_ID,
+                "snapshot": false,
+                "page": {
+                    "incarnation": INCARNATION,
+                    "watermark": 101,
+                    "gap": false,
+                    "rows": [{"offset": 101, "display": {"kind": "message", "role": "assistant", "content": {"text": "handoff-101", "truncated": false}}}]
+                }
+            })
+        );
+        let reconnect_ndjson = format!(
+            "{}\n",
+            serde_json::json!({
+                "v": 1,
+                "node": node,
+                "session": SESSION_ID,
+                "snapshot": false,
+                "page": {
+                    "incarnation": INCARNATION,
+                    "watermark": 102,
+                    "gap": false,
+                    "rows": [{"offset": 102, "display": {"kind": "message", "role": "assistant", "content": {"text": "reconnect-102", "truncated": false}}}]
+                }
+            })
+        );
+        source.set_responses(&[
+            (
+                "200 OK",
+                "Content-Type: application/json\r\n",
+                page_json.as_bytes(),
+            ),
+            (
+                "200 OK",
+                "Content-Type: application/x-ndjson\r\n",
+                handoff_ndjson.as_bytes(),
+            ),
+            (
+                "200 OK",
+                "Content-Type: application/x-ndjson\r\n",
+                reconnect_ndjson.as_bytes(),
+            ),
+        ]);
+
+        let scope_id = format!("session/{SESSION_ID}@{node}");
+        let page = reads
+            .transcript_page(Request::new(TranscriptPageRequest {
+                source: Some(super::super::history::Source {
+                    source_id: node.clone(),
+                    scope_id: scope_id.clone(),
+                }),
+                cursor: Vec::new(),
+                limit: 10,
+                order: TranscriptOrder::NewestFirst.into(),
+                live_before: Some(TranscriptCheckpoint {
+                    incarnation: INCARNATION.into(),
+                    offset: 100,
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            page.status,
+            i32::from(TranscriptStatus::Ok),
+            "ledger={:?}",
+            source.ledger.lock().unwrap()
+        );
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].content.as_ref().unwrap().text, "hist-100");
+
+        let mut handoff_stream = reads
+            .watch_transcript(Request::new(WatchTranscriptRequest {
+                source: Some(super::super::history::Source {
+                    source_id: node.clone(),
+                    scope_id: scope_id.clone(),
+                }),
+                after: Some(TranscriptCheckpoint {
+                    incarnation: INCARNATION.into(),
+                    offset: 100,
+                }),
+                timestamps: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let f1 = handoff_stream.next().await.unwrap().unwrap();
+        match f1.result {
+            Some(transcript_frame::Result::Row(row)) => {
+                assert_eq!(row.checkpoint.unwrap().offset, 101);
+                assert_eq!(row.event.unwrap().content.unwrap().text, "handoff-101");
+            }
+            other => panic!("expected Row(101), got {other:?}"),
+        }
+        drop(handoff_stream);
+
+        // Reconnect from last APPLIED row (101).
+        let mut reconnect_stream = reads
+            .watch_transcript(Request::new(WatchTranscriptRequest {
+                source: Some(super::super::history::Source {
+                    source_id: node,
+                    scope_id,
+                }),
+                after: Some(TranscriptCheckpoint {
+                    incarnation: INCARNATION.into(),
+                    offset: 101,
+                }),
+                timestamps: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let r1 = reconnect_stream.next().await.unwrap().unwrap();
+        match r1.result {
+            Some(transcript_frame::Result::Row(row)) => {
+                assert_eq!(row.checkpoint.unwrap().offset, 102);
+                assert_eq!(row.event.unwrap().content.unwrap().text, "reconnect-102");
+            }
+            other => panic!("expected Row(102), got {other:?}"),
+        }
+
+        // Verify the real HarnessTranscriptSource requests forwarded the exact fences to the collector.
+        let ledger = source.ledger.lock().unwrap();
+        assert_eq!(
+            ledger.len(),
+            3,
+            "expected 1 transcript page + 2 live watch requests"
+        );
+        assert!(
+            ledger[0].contains("\"offset\":100"),
+            "page request must carry live_before fence 100: {}",
+            ledger[0]
+        );
+        assert!(
+            ledger[1].contains("\"offset\":100"),
+            "handoff watch must carry after=100: {}",
+            ledger[1]
+        );
+        assert!(
+            ledger[2].contains("\"offset\":101"),
+            "reconnect watch must carry applied cursor 101: {}",
+            ledger[2]
+        );
     }
 }
