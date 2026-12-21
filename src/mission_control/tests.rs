@@ -3951,9 +3951,9 @@ async fn exercise_u6_collector(canary: &str) {
             "observe",
             "harness_transcript",
             "harness_transcript_tail",
+            "harness_live_history",
             "harness_live_lane",
-            "harness_live_claude",
-            "harness_live_history"
+            "harness_live_claude"
         ])
     );
 
