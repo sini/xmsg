@@ -231,6 +231,12 @@ pub(super) async fn handle_bodies(
             "1..32 items within 16 KiB input budget required",
         ));
     }
+    let mut seen_item_ids = std::collections::HashSet::with_capacity(body_req.items.len());
+    for query in &body_req.items {
+        if !query.item_id.is_empty() && !seen_item_ids.insert(query.item_id.as_str()) {
+            return Err(Status::invalid_argument("duplicate item_id"));
+        }
+    }
 
     let mut access_cache: HashMap<(String, String), Option<Arc<Access>>> = HashMap::new();
     let mut results: Vec<(Option<Arc<Access>>, BodyResult)> =

@@ -176,6 +176,30 @@ def main():
                 assert exc.code() == grpc.StatusCode.INVALID_ARGUMENT, exc.code()
             else:
                 raise AssertionError("expected INVALID_ARGUMENT for >32 items")
+
+            # Duplicate item_id in the same request -> INVALID_ARGUMENT.
+            try:
+                stub.Bodies(
+                    h.BodiesRequest(
+                        items=[
+                            h.BodyQuery(
+                                item_id="dup-id",
+                                source=h.Source(source_id=node, scope_id="node"),
+                                message_id="m-ok",
+                            ),
+                            h.BodyQuery(
+                                item_id="dup-id",
+                                source=h.Source(source_id=node, scope_id=f"session/{endpoint}"),
+                                message_id="m-wuci",
+                            ),
+                        ]
+                    ),
+                    timeout=5,
+                )
+            except grpc.RpcError as exc:
+                assert exc.code() == grpc.StatusCode.INVALID_ARGUMENT, exc.code()
+            else:
+                raise AssertionError("expected INVALID_ARGUMENT for duplicate item_id")
             print("MIXED_AND_CONTROLS_OK")
             return
 
