@@ -12,6 +12,11 @@ type Feed = tokio::sync::mpsc::Sender<(u32, Result<(Value, Vec<String>), Code>)>
 type Positions = BTreeMap<String, String>;
 
 impl Edge {
+    #[cfg(test)]
+    pub(super) fn from_reads(reads: Reads) -> Self {
+        Self(reads, HashSet::new())
+    }
+
     pub(in crate::mission_control) fn new(
         issuer: Arc<Issuer>,
         hub: Arc<ReadHub>,
@@ -27,6 +32,7 @@ impl Edge {
                 store,
                 session: Some((record.clone(), writer.live.clone())),
                 bodies: None,
+                transcripts: None,
             },
             masks,
         ))
@@ -283,6 +289,46 @@ impl Edge {
                 tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
                     Code::NotFoundOrDenied
                 }
+                _ => Code::Unavailable,
+            })
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::mission_control) async fn transcript_page(
+        &self,
+        request: history::TranscriptPageRequest,
+    ) -> Result<history::TranscriptPageResponse, Code> {
+        self.0
+            .transcript_page(Request::new(request))
+            .await
+            .map(Response::into_inner)
+            .map_err(|status| match status.code() {
+                tonic::Code::Unimplemented => Code::Unsupported,
+                tonic::Code::InvalidArgument => Code::BadMessage,
+                tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
+                    Code::NotFoundOrDenied
+                }
+                tonic::Code::ResourceExhausted => Code::RateLimited,
+                _ => Code::Unavailable,
+            })
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::mission_control) async fn watch_transcript(
+        &self,
+        request: history::WatchTranscriptRequest,
+    ) -> Result<transcripts::TranscriptStream, Code> {
+        self.0
+            .watch_transcript(Request::new(request))
+            .await
+            .map(Response::into_inner)
+            .map_err(|status| match status.code() {
+                tonic::Code::Unimplemented => Code::Unsupported,
+                tonic::Code::InvalidArgument => Code::BadMessage,
+                tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => {
+                    Code::NotFoundOrDenied
+                }
+                tonic::Code::ResourceExhausted => Code::RateLimited,
                 _ => Code::Unavailable,
             })
     }
