@@ -851,7 +851,7 @@ mod tests {
             .unwrap(),
         );
 
-        let run_py = |mode: &str, addr: std::net::SocketAddr, bearer: &str| {
+        async fn run_py(mode: &str, addr: std::net::SocketAddr, bearer: &str) -> String {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
             let mut pythonpath: Vec<_> = std::env::var_os("PYTHONPATH")
                 .map(|value| std::env::split_paths(&value).collect())
@@ -877,29 +877,25 @@ mod tests {
                 "state_epoch": "0123456789abcdef0123456789abcdef",
             })
             .to_string();
-            async move {
-                let mut child = cmd.spawn().unwrap();
-                let mut stdin = child.stdin.take().unwrap();
-                tokio::io::AsyncWriteExt::write_all(&mut stdin, input.as_bytes())
-                    .await
-                    .unwrap();
-                drop(stdin);
-                let out = tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    child.wait_with_output(),
-                )
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut stdin, input.as_bytes())
                 .await
-                .unwrap()
                 .unwrap();
-                assert!(
-                    out.status.success(),
-                    "{}: {}",
-                    mode,
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                String::from_utf8_lossy(&out.stdout).trim().to_owned()
-            }
-        };
+            drop(stdin);
+            let out =
+                tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                mode,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        }
 
         // 1. Default-off server omits OPERATION_BODIES and returns UNIMPLEMENTED.
         let off_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
