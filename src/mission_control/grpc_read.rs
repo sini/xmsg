@@ -28,12 +28,16 @@ use tokio_stream::{
 };
 use tonic::{transport::Server, Request, Response, Status};
 
+mod attention;
 mod bodies;
 mod descriptor;
 #[cfg(feature = "mc-contracts")]
 pub(super) mod edge;
 mod socket;
 mod transcripts;
+mod attention_proto {
+    tonic::include_proto!("xmsg.attention.v1");
+}
 mod history {
     tonic::include_proto!("xmsg.history.v1");
 }
@@ -51,6 +55,7 @@ struct Reads {
     session: Option<(Record, Arc<super::authority::Live>)>,
     bodies: Option<Arc<dyn bodies::BodySource>>,
     transcripts: Option<Arc<dyn transcripts::TranscriptSource>>,
+    attention: Option<Arc<dyn attention::AttentionSource>>,
 }
 
 struct Access {
@@ -629,6 +634,32 @@ impl History for Reads {
 }
 
 #[tonic::async_trait]
+impl attention_proto::attention_server::Attention for Reads {
+    type WatchStream = attention::AttentionStream;
+
+    async fn describe(
+        &self,
+        req: Request<attention_proto::Selection>,
+    ) -> Result<Response<attention_proto::Capabilities>, Status> {
+        attention::handle_describe(self, req).await
+    }
+
+    async fn page(
+        &self,
+        req: Request<attention_proto::PageRequest>,
+    ) -> Result<Response<attention_proto::PageResponse>, Status> {
+        attention::handle_page(self, req).await
+    }
+
+    async fn watch(
+        &self,
+        req: Request<attention_proto::WatchRequest>,
+    ) -> Result<Response<Self::WatchStream>, Status> {
+        attention::handle_watch(self, req).await
+    }
+}
+
+#[tonic::async_trait]
 impl Directory for Reads {
     type WatchStream = Output<directory::Update>;
     async fn snapshot(
@@ -761,7 +792,7 @@ pub(crate) async fn serve(
     hub: Arc<ReadHub>,
     store: Arc<Store>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, None, None).await
+    serve_inner(listener, issuer, hub, store, None, None, None).await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -772,7 +803,7 @@ pub(crate) async fn serve_with_bodies(
     store: Arc<Store>,
     bodies: Arc<dyn bodies::BodySource>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, Some(bodies), None).await
+    serve_inner(listener, issuer, hub, store, Some(bodies), None, None).await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -783,7 +814,18 @@ pub(self) async fn serve_with_transcripts(
     store: Arc<Store>,
     transcripts: Arc<dyn transcripts::TranscriptSource>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, None, Some(transcripts)).await
+    serve_inner(listener, issuer, hub, store, None, Some(transcripts), None).await
+}
+
+#[cfg(all(test, feature = "mc-contracts"))]
+pub(self) async fn serve_with_attention(
+    listener: tokio::net::TcpListener,
+    issuer: Arc<Issuer>,
+    hub: Arc<ReadHub>,
+    store: Arc<Store>,
+    attention: Arc<dyn attention::AttentionSource>,
+) -> Result<(), tonic::transport::Error> {
+    serve_inner(listener, issuer, hub, store, None, None, Some(attention)).await
 }
 
 async fn serve_inner(
@@ -793,6 +835,7 @@ async fn serve_inner(
     store: Arc<Store>,
     bodies: Option<Arc<dyn bodies::BodySource>>,
     transcripts: Option<Arc<dyn transcripts::TranscriptSource>>,
+    attention: Option<Arc<dyn attention::AttentionSource>>,
 ) -> Result<(), tonic::transport::Error> {
     let incoming = TcpListenerStream::new(listener).map(|s| s.and_then(socket::Socket::new));
     let service = Reads {
@@ -802,10 +845,14 @@ async fn serve_inner(
         session: None,
         bodies,
         transcripts,
+        attention,
     };
     let router = Server::builder()
         .add_service(history::history_server::HistoryServer::new(service.clone()))
         .add_service(directory::directory_server::DirectoryServer::new(
+            service.clone(),
+        ))
+        .add_service(attention_proto::attention_server::AttentionServer::new(
             service.clone(),
         ));
     #[cfg(feature = "mc-contracts")]
