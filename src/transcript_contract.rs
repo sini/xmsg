@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+#[cfg(feature = "read-grpc")]
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
@@ -17,6 +18,7 @@ pub(crate) const MAX_CURSOR_BYTES: usize = 4096;
 
 /// Scope, actor/projection, epoch, and ordering binding for opaque READ-contract cursors.
 /// A cursor never acts as a permission grant; callers must reauthorize at Page/Watch release.
+#[cfg(feature = "read-grpc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CursorBinding {
     pub scope: String,
@@ -25,6 +27,7 @@ pub(crate) struct CursorBinding {
     pub order: Order,
 }
 
+#[cfg(feature = "read-grpc")]
 impl CursorBinding {
     pub(crate) fn digest(&self) -> String {
         let mut h = Sha256::new();
@@ -41,6 +44,7 @@ impl CursorBinding {
     }
 }
 
+#[cfg(feature = "read-grpc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BoundCursor {
     pub binding_digest: String,
@@ -49,6 +53,7 @@ pub(crate) struct BoundCursor {
     pub position: usize,
 }
 
+#[cfg(feature = "read-grpc")]
 impl BoundCursor {
     pub(crate) fn encode(&self, binding: &CursorBinding) -> Vec<u8> {
         format!(
