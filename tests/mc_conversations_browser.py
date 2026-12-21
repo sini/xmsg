@@ -137,6 +137,7 @@ class Fixture:
         self.conns = []
         self.frames = []
         self.executor_errors = {}
+        self.pushed_endpoints = {}
         self.seq = 100
         self.cond = threading.Condition()
         # Browser send: None offers no `send`; "admit" and "refuse" answer a commit that way.
@@ -397,6 +398,8 @@ class Fixture:
             snap = {"v": 1, "type": "snapshot", "sub": msg["sub"], "part": 0, "final": True, "stream_epoch": "e1",
                     "cursor": f"{msg['sub']}_c1", "server_at": NOW_MS + 100, "truncated": False, "nodes": []}
             if kind == "fleet":
+                if not msg.get("cursor"):
+                    self.pushed_endpoints.clear()
                 snap["nodes"] = nodes()
                 if self.reachable_laptop:
                     for node in snap["nodes"]:
@@ -404,6 +407,13 @@ class Fixture:
                             node.update(status="healthy", delivery="live", last_source_at=NOW_MS - 2000)
             elif kind == "node":
                 snap["nodes"] = [n for n in nodes() if n["node"] == msg["scope"]["node"]]
+            if kind in ("fleet", "node") and self.pushed_endpoints:
+                for node in snap["nodes"]:
+                    extra = self.pushed_endpoints.get(node["node"])
+                    if extra:
+                        by_id = {ep["descriptor"]["id"]: ep for ep in node["endpoints"]}
+                        by_id.update(extra)
+                        node["endpoints"] = list(by_id.values())
             elif kind == "attention":
                 snap["attention"] = [
                     {"id": "att-ops", "kind": "blocked_permission", "node": BOX, "endpoint": OPS,
@@ -2066,12 +2076,14 @@ WS_ROWS = ".mc-ws-rail li[data-keep]"
 
 
 def push_endpoint(fx, node, eid, harness, label, activity):
+    desc = {"id": eid, "node": node, "kind": "instance", "harness": harness,
+            "state": "registered", "label": label}
+    fx.pushed_endpoints.setdefault(node, {})[eid] = {"descriptor": desc, "activity": activity}
     fx.seq += 1
     ws_send_text(fx.conns[-1], json.dumps({
         "v": 1, "type": "event", "sub": "fleet", "seq": fx.seq, "cursor": f"c{fx.seq}", "at": NOW_MS,
         "delta": {"kind": "endpoint_upserted", "node": node, "activity": activity,
-                  "descriptor": {"id": eid, "node": node, "kind": "instance", "harness": harness,
-                                 "state": "registered", "label": label}}}))
+                  "descriptor": desc}}))
 
 
 def cell_stable_rows(browser, origin, fx):
