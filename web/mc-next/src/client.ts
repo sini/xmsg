@@ -1,5 +1,6 @@
 import { ExecutorRetry } from "../../mc-roster/src/executor-retry.ts";
-import { reconnectDelay, watchControlSocket } from "../../mc-roster/src/socket-retry.ts";
+import { reconnectDelay } from "../../mc-roster/src/socket-retry.ts";
+import { probeUpgradeAuth, SessionClient } from "../../mc-roster/src/session-client.ts";
 import { prependHarnessPage, retryableHarnessPageError } from "../../mc-roster/src/harness-pages.ts";
 /**
  * The preview client's connection: the existing Mission Control WebSocket protocol, decoded by the
@@ -208,13 +209,14 @@ export class Client {
   /** Bumped whenever protected content is cleared; a reply from an older epoch is dropped. */
   epoch = 0;
 
-  private ws: WebSocket | null = null;
-  private nextId = 1;
+  private readonly controlSession = new SessionClient();
+  private get ws(): WebSocket | null { return this.controlSession.ws; }
+  private set ws(ws: WebSocket | null) { this.controlSession.ws = ws; }
+  private get nextId(): number { return this.controlSession.nextId; }
+  private set nextId(id: number) { this.controlSession.nextId = id; }
   private listeners = new Set<Listener>();
   private probingAdmission = false;
   private readmitting = false;
-  private attempt = 0;
-  private timer: number | null = null;
   private queue: FetchJob[] = [];
   private inFlight: { id: number; job: FetchJob; epoch: number } | null = null;
   /** The text_batch in flight: its unanswered jobs by exact key. */
@@ -376,7 +378,7 @@ export class Client {
     if (this.halted || this.inFlight || this.batch || !this.store.wsOpen || this.queue.length === 0) return;
     const wait = this.textReads.backoffUntil - Date.now();
     if (wait > 0) {
-      if (this.timer === null) this.timer = window.setTimeout(() => { this.timer = null; this.pump(); }, wait);
+      if (this.controlSession.timer === null) this.controlSession.timer = window.setTimeout(() => { this.controlSession.timer = null; this.pump(); }, wait);
       return;
     }
     if (this.has("text_batch") && this.pumpBatch()) return;
@@ -528,7 +530,7 @@ export class Client {
   }
 
   private send(msg: Record<string, unknown>): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+    this.controlSession.send(msg);
   }
 
   private loseAuthority(reason: string): void {
@@ -551,8 +553,7 @@ export class Client {
       if (!this.sessionHistory.store.historyLoaded && !this.sessionHistory.retryHistory) this.sessionHistory = null;
       else if (this.sessionHistory.store.historyLoaded) this.sessionHistory.refreshNeeded = true;
     }
-    if (this.timer !== null) window.clearTimeout(this.timer);
-    this.timer = null;
+    this.controlSession.clearTimer();
     const pending = [...(this.batch?.jobs.values() ?? [])];
     if (this.inFlight) pending.push(this.inFlight.job);
     for (const job of pending) {
@@ -686,18 +687,14 @@ export class Client {
 
   private reconnectSoon(): void {
     this.store.reconnecting = true;
-    this.timer = window.setTimeout(() => { this.timer = null; this.connect(); }, reconnectDelay(this.attempt++));
+    this.controlSession.scheduleReconnect(() => this.connect());
   }
 
   private async confirmUpgradeFailure(): Promise<void> {
     if (this.probingAdmission) return;
     this.probingAdmission = true;
     try {
-      const res = await fetch("/v1/mission-control/snapshot/fleet", {
-        method: "HEAD", redirect: "manual", cache: "no-store", signal: AbortSignal.timeout(5_000),
-      });
-      void res.body?.cancel();
-      if (!this.ws && (res.status === 401 || res.status === 403)) {
+      if ((await probeUpgradeAuth("/v1/mission-control/snapshot/fleet", true)) && !this.ws) {
         this.dropProtected("unauthenticated");
         this.stopped = "auth";
         this.store.reconnecting = false;
@@ -817,55 +814,41 @@ export class Client {
 
   private connect(): void {
     if (this.stopped || this.probingAdmission) return;
-    if (this.timer !== null) {
-      clearTimeout(this.timer);
-      this.timer = null;
-    }
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${window.location.host}/v1/mission-control/session`, "xmsg.mission-control.v1");
-    this.ws = ws;
     this.store.noteDialAttempt(Date.now());
-    const progress = watchControlSocket(ws, (reason) => {
-      onClose(4000, reason);
-      ws.close(4000, reason);
-    });
-
-    ws.addEventListener("open", () => {
-      if (this.ws !== ws) return;
-      this.admitted = false;
-      this.closeExecutors();
-      this.store.wsOpen = false;
-      this.send({
-        v: 1, type: "hello", id: this.nextId++, protocol: 1,
-        capabilities: this.viewer ? ["observe", "activity"]
-          // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
-          : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view"],
-        require: ["observe"],
-        client: { name: "mc-next", version: "0.1.0" },
-      });
-      this.emit("status");
-    });
-
-    ws.addEventListener("message", (ev) => {
-      if (this.ws !== ws) return;
-      if (typeof ev.data !== "string") {
+    this.controlSession.dial({
+      allowCommands: () => !this.viewer && this.has("commands"),
+      maxBytes: () => this.store.maxServerMessageBytes,
+      tickIntervalMs: () => this.store.tickIntervalMs,
+      onOpen: () => {
+        this.admitted = false;
+        this.closeExecutors();
+        this.store.wsOpen = false;
+        this.send({
+          v: 1, type: "hello", id: this.nextId++, protocol: 1,
+          capabilities: this.viewer ? ["observe", "activity"]
+            // The server takes prepare/commit only on a connection holding `commands`; `send` is the verb's own grant.
+            : ["observe", "activity", "transcript", "harness_transcript", "harness_transcript_tail", "endpoint_transcript_page", "endpoint_session_metadata", "harness_live_history", "harness_live_lane", "harness_live_claude", "harness_live_timestamps", "message_body", "text_batch", "body_capture_reasons", "recipient_body", "executor", "commands", "approval_review_detail_v1", "send", "send_attribution", "destination_receipts", "history_watch", "read_continuity", "session_history_v1", "reply_transport_ids", "live_view", "pane_view"],
+          require: ["observe"],
+          client: { name: "mc-next", version: "0.1.0" },
+        });
+        this.emit("status");
+      },
+      onBinaryFrame: () => {
         this.store.defectMessage = "binary frame received";
-        onClose(4400, "binary frame");
-        ws.close(4400, "binary frame");
-        return;
-      }
-      try {
-        const msg = decodeServerMessage(ev.data, this.store.maxServerMessageBytes, !this.viewer && this.has("commands"));
-        progress(this.store.tickIntervalMs);
+      },
+      onDecodeError: (err) => {
+        this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
+      },
+      onMessage: (msg, progress, rawBytes) => {
         // Authority first: a lost grant answering an in-flight read is not a row error.
         if (msg.type === "error" && (msg.fatal || AUTHORITY_CODES.has(msg.code))) {
           if (msg.code === "lease_expired" && this.admitted) {
-            ws.close(4401, "lease_expired");
+            this.ws?.close(4401, "lease_expired");
           } else if (!this.admitted || msg.code === "unauthenticated") {
             this.dropProtected(msg.code);
             this.stopped = msg.code === "version_mismatch" || msg.code === "capability_unavailable" ? "incompatible" : "auth";
             this.store.reconnecting = false;
-            ws.close(1000, "admission refused");
+            this.ws?.close(1000, "admission refused");
             this.emit("data");
           } else {
             this.loseAuthority(msg.code);
@@ -942,8 +925,7 @@ export class Client {
           this.subscriptionLimit = Math.min(16, msg.limits.subscriptions_per_connection);
           this.maxClientMessageBytes = msg.limits.max_client_message_bytes;
           const fleet = this.store.allocSub("fleet");
-          this.send({ v: 1, type: "subscribe", id: this.nextId++, sub: fleet.sub, scope: { kind: "fleet" },
-            ...(fleet.cursor ? { cursor: fleet.cursor } : {}) });
+          this.controlSession.sendSubscribe(fleet.sub, { kind: "fleet" }, fleet.cursor);
           this.subscribeAttention();
         }
         if (msg.type === "gap" && msg.sub === "fleet" && msg.reset) {
@@ -961,7 +943,7 @@ export class Client {
           if (this.sessionHistory?.node === msg.delta.node) this.sessionHistory = null;
         }
         this.bind(msg);
-        const changed = this.store.applyMessage(msg, utf8ByteLength(ev.data), Date.now());
+        const changed = this.store.applyMessage(msg, rawBytes, Date.now());
         if (this.resumeAfterOlder && msg.type === "history_page" && changed && !this.store.historyLoading) {
           this.resumeAfterOlder = false;
           this.requestHistory();
@@ -993,7 +975,7 @@ export class Client {
           const canReuseScope = msg.type === "continuity_ready" &&
             Boolean(msg.read_scope && msg.read_scope.epoch === fleet?.streamEpoch);
           progress(this.store.tickIntervalMs, true);
-          this.attempt = 0;
+          this.controlSession.attempt = 0;
           this.readmitting = false;
           this.authorityLost = null;
           this.store.wsOpen = true;
@@ -1006,55 +988,47 @@ export class Client {
         }
         const immediate = complete || msg.type === "hello" || msg.type === "snapshot";
         this.emit(changed || immediate ? "data" : "status", immediate);
-      } catch (err) {
-        this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
-        onClose(4400, "decode error");
-        ws.close(4400, "decode error");
-      }
-    });
-
-    const onClose = (code: number, reason: string): void => {
-      if (this.ws !== ws) return;
-      this.ws = null;
-      const hadAdmission = this.admitted;
-      this.admitted = false;
-      this.store.wsOpen = false;
-      this.suspendReads();
-      this.closeExecutors();
-      this.closeSends();
-      if (this.stopped) {
-        this.emit("data");
-        return;
-      }
-      if (code === 4400) {
-        this.halted = true;
-        this.stopped = "reload";
-        this.store.reconnecting = false;
-      } else if (code === 4409) {
-        this.dropProtected("incompatible");
-        this.stopped = "incompatible";
-        this.store.reconnecting = false;
-      } else if (code === 4403) {
-        this.dropProtected(reason || "revoked");
-        if (this.readmit()) return;
-      } else if (code === 4401) {
-        if (hadAdmission && reason === "lease_expired") {
-          this.reconnectSoon();
-        } else {
-          this.dropProtected("unauthenticated");
-          this.stopped = "auth";
+      },
+      onClose: (code, reason) => {
+        const hadAdmission = this.admitted;
+        this.admitted = false;
+        this.store.wsOpen = false;
+        this.suspendReads();
+        this.closeExecutors();
+        this.closeSends();
+        if (this.stopped) {
+          this.emit("data");
+          return;
+        }
+        if (code === 4400) {
+          this.halted = true;
+          this.stopped = "reload";
           this.store.reconnecting = false;
+        } else if (code === 4409) {
+          this.dropProtected("incompatible");
+          this.stopped = "incompatible";
+          this.store.reconnecting = false;
+        } else if (code === 4403) {
+          this.dropProtected(reason || "revoked");
+          if (this.readmit()) return;
+        } else if (code === 4401) {
+          if (hadAdmission && reason === "lease_expired") {
+            this.reconnectSoon();
+          } else {
+            this.dropProtected("unauthenticated");
+            this.stopped = "auth";
+            this.store.reconnecting = false;
+          }
+        } else {
+          if (hadAdmission) this.reconnectSoon();
+          else {
+            this.store.reconnecting = true;
+            void this.confirmUpgradeFailure();
+          }
         }
-      } else {
-        if (hadAdmission) this.reconnectSoon();
-        else {
-          this.store.reconnecting = true;
-          void this.confirmUpgradeFailure();
-        }
-      }
-      this.emit("data", true);
-    };
-    ws.addEventListener("close", (event) => onClose(event.code, event.reason));
+        this.emit("data", true);
+      },
+    });
   }
 
   /**
@@ -1104,15 +1078,13 @@ export class Client {
   private subscribeAttention(): void {
     if (this.ws?.readyState !== WebSocket.OPEN) return;
     const att = this.store.allocSub("attention");
-    const id = this.nextId++;
+    const id = this.controlSession.sendSubscribe(att.sub, { kind: "attention" }, att.cursor);
     this.pendingSubs.set(id, att.sub);
     this.executorRetry.track("att", id, () => {
       this.pendingSubs.delete(id);
       this.subscribeAttention();
       this.emit("data");
     });
-    this.send({ v: 1, type: "subscribe", id, sub: att.sub, scope: { kind: "attention" },
-      ...(att.cursor ? { cursor: att.cursor } : {}) });
   }
 
   /** One executor subscription per node the grant shows, up to the connection's limit (as Requests does). */
@@ -1125,13 +1097,13 @@ export class Client {
       this.executorSubs.delete(node);
       this.store.executors.delete(node);
       this.store.subs.delete(sub);
-      this.send({ v: 1, type: "unsubscribe", id: this.nextId++, sub });
+      this.controlSession.sendUnsubscribe(sub);
     }
     for (const node of targets) {
       if (this.executorSubs.has(node) || this.store.executorRejections.has(node)) continue;
       const rec = this.store.allocSub("executor", node);
       this.executorSubs.set(node, rec.sub);
-      const id = this.nextId++;
+      const id = this.controlSession.sendSubscribe(rec.sub, { kind: "executor", node });
       this.pendingSubs.set(id, rec.sub);
       this.executorRetry.track(node, id, () => {
         this.pendingSubs.delete(id);
@@ -1141,7 +1113,6 @@ export class Client {
         this.syncExecutors();
         this.emit("data");
       });
-      this.send({ v: 1, type: "subscribe", id, sub: rec.sub, scope: { kind: "executor", node } });
     }
   }
 
@@ -1200,10 +1171,8 @@ export class Client {
     const target = this.sessionTarget(conv, verb);
     if (typeof target === "string") return;
     const requestId = newCommandRequestId();
-    const id = this.nextId++;
+    const id = this.controlSession.sendPrepare({ request_id: requestId, requested_at: Math.floor(this.store.nowServerMs(Date.now())), ...target.command });
     this.sessionActions.set(conv.key, { stage: "preparing", correlation: id, target, requestId });
-    this.send({ v: 1, type: "prepare", id, request_id: requestId,
-      requested_at: Math.floor(this.store.nowServerMs(Date.now())), ...target.command });
     this.emit("data");
   }
 
@@ -1216,10 +1185,8 @@ export class Client {
         state.prepared.expires_at <= this.store.nowServerMs(Date.now())) {
       this.sessionActions.set(conv.key, { ...state, stage: "refused", code: "target_changed" });
     } else {
-      const id = this.nextId++;
+      const id = this.controlSession.sendCommit(state.requestId, state.prepared.intent, state.prepared.digest);
       this.sessionActions.set(conv.key, { ...state, stage: "committing", correlation: id });
-      this.send({ v: 1, type: "commit", id, request_id: state.requestId,
-        intent: state.prepared.intent, digest: state.prepared.digest });
     }
     this.emit("data");
   }
@@ -1323,12 +1290,10 @@ export class Client {
     if (!this.choiceCurrent(ui) || this.store.nowServerMs(Date.now()) >= ui.prepared.expires_at) {
       this.choices.set(key, { ...ui, stage: "closed", code: "target_changed" });
     } else {
-      const correlation = this.nextId++;
+      const correlation = this.controlSession.sendCommit(ui.requestId, ui.prepared.intent, ui.prepared.digest);
       const { node, session_id, generation, turn_id, choice_id, expires_at, requestId } = ui;
       this.choices.set(key, { node, session_id, generation, turn_id, choice_id, expires_at, requestId,
         stage: "committing", correlation });
-      this.send({ v: 1, type: "commit", id: correlation, request_id: ui.requestId,
-        intent: ui.prepared.intent, digest: ui.prepared.digest });
     }
     this.emit("data");
   }
@@ -1336,11 +1301,10 @@ export class Client {
   checkChoice(key: string): void {
     const ui = this.choices.get(key);
     if (!ui || !this.canChoose(ui.node) || ui.stage !== "unknown") return;
-    const correlation = this.nextId++;
+    const correlation = this.controlSession.sendLookup(ui.requestId);
     this.choiceLookupOnReconnect.delete(key);
     // Local correlation stays on the pending lookup even when the receipt omits its frame ID.
     this.choices.set(key, { ...ui, stage: "checking", correlation });
-    this.send({ v: 1, type: "lookup", id: correlation, request_id: ui.requestId });
     this.emit("data");
   }
 
@@ -1581,11 +1545,10 @@ export class Client {
   }
 
   private commitDecision(d: Decision, msg: PreparedCommand): void {
-    const id = this.nextId++;
+    const id = this.controlSession.sendCommit(msg.request_id, msg.intent, msg.digest);
     this.decideById.set(id, d);
     this.decideByRequest.set(d.requestId, d);
     this.store.executorDecisions.set(d.key, { state: "committing", choice: d.choice, requestId: d.requestId });
-    this.send({ v: 1, type: "commit", id, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
   }
 
   /**
@@ -1599,17 +1562,17 @@ export class Client {
     // Unsettled (unknown or held) is never retried as a new request: it is reconciled or answered in the session.
     if (decisionBusy(this.store.executorDecisions.get(key)?.state)) return;
     const requestId = newCommandRequestId();
-    const id = this.nextId++;
+    const id = this.controlSession.next();
     this.decideById.set(id, { key, requestId, choice, target });
     this.decideByRequest.set(requestId, { key, choice });
     this.store.executorDecisions.set(key, { state: "preparing", choice, requestId });
-    this.send({
-      v: 1, type: "prepare", id, request_id: requestId,
+    this.controlSession.sendPrepare({
+      request_id: requestId,
       requested_at: Math.floor(this.store.nowServerMs(Date.now())), verb: "decide",
       target: { node: target.node, selector: { kind: "execution", session_id: target.session, generation: target.generation } },
       params: { decision: choice, tool_label: target.toolLabel, expires_at: target.expiresAt, approval_ref: target.approvalRef,
         ...(this.has("approval_review_detail_v1") ? { review_detail: true } : {}) },
-    });
+    }, id);
     this.emit("data");
   }
 
@@ -1699,9 +1662,9 @@ export class Client {
     for (const [id, request] of this.sendById) {
       if (request === requestId) this.sendById.delete(id);
     }
-    const id = this.nextId++;
+    const id = this.controlSession.next();
     this.sendById.set(id, requestId);
-    this.send({ v: 1, type: "lookup", id, request_id: requestId });
+    this.controlSession.sendLookup(requestId, id);
   }
 
   private pollSend(requestId: string, delay = 2_000): void {
@@ -1749,10 +1712,10 @@ export class Client {
           p.params[0]?.value !== state.text) {
         this.setSend({ ...state, stage: "refused", code: "local_mismatch" });
       } else {
-        const commit = this.nextId++;
+        const commit = this.controlSession.next();
         this.sendById.set(commit, state.requestId);
         this.setSend({ ...state, stage: "committing" });
-        this.send({ v: 1, type: "commit", id: commit, request_id: msg.request_id, intent: msg.intent, digest: msg.digest });
+        this.controlSession.sendCommit(msg.request_id, msg.intent, msg.digest, undefined, commit);
         this.pollSend(state.requestId);
       }
     } else if (msg.type === "receipt") {
