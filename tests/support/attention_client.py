@@ -119,6 +119,7 @@ def run_stale_after_mutation(stub: AttentionStub, node: str, page1_cursor: bytes
 
 def run_watch_applied_resume(stub: AttentionStub, node: str, start_after: bytes, max_frames: int):
     applied: dict[str, a.AttentionItem] = {}
+    applied_count = 0
     persisted_cursor = start_after
     saw_ready = False
     for frame in stub.Watch(
@@ -132,23 +133,27 @@ def run_watch_applied_resume(stub: AttentionStub, node: str, start_after: bytes,
         if kind == "ready":
             # Never advance persisted_cursor merely on ready.
             saw_ready = True
-            if len(applied) >= max_frames:
+            if applied_count >= max_frames:
                 break
         elif kind == "delta":
             delta = frame.delta
             ckind = delta.WhichOneof("change")
             if ckind == "upsert":
                 applied[delta.upsert.id] = delta.upsert
+                applied_count += 1
             elif ckind == "clear":
                 applied.pop(delta.clear.id, None)
+                applied_count += 1
             # Advance persisted_cursor only when applying a delta atomically.
             if delta.resume_cursor:
                 persisted_cursor = delta.resume_cursor
+            if saw_ready and applied_count >= max_frames:
+                break
         elif kind == "gap":
             print(f"GAP:{frame.gap}")
             return
-    assert saw_ready or applied
-    print(f"WATCH_OK:{len(applied)}:{persisted_cursor.hex()}")
+    assert saw_ready or applied_count
+    print(f"WATCH_OK:{applied_count}:{persisted_cursor.hex()}")
 
 
 def run_describe_uniform_refusal(stub: AttentionStub, denied_node: str, absent_node: str):
@@ -165,9 +170,180 @@ def run_describe_uniform_refusal(stub: AttentionStub, denied_node: str, absent_n
     print("DESCRIBE_UNIFORM_OK")
 
 
+def run_two_source_fleet(stub: AttentionStub, sources: list[dict]):
+    cursors: dict[str, bytes] = {}
+    for entry in sources:
+        node = entry["node"]
+        expected = entry["expected_ids"]
+        seen: list[str] = []
+        cursor = b""
+        while True:
+            resp = stub.Page(
+                a.PageRequest(
+                    selection=a.Selection(source_id=node, scope_id="attention"),
+                    cursor=cursor,
+                    limit=2,
+                    order=a.ORDER_NEWEST_FIRST,
+                ),
+                timeout=5,
+            )
+            assert_page_consistency(resp)
+            if not cursors.get(node) and resp.next_cursor:
+                cursors[node] = resp.next_cursor
+            for item in resp.items:
+                assert item.node == node, f"wrong node {item.node} for {node}"
+                seen.append(item.id)
+            if not resp.has_more:
+                break
+            cursor = resp.next_cursor
+        assert seen == expected, f"source {node}: expected {expected}, got {seen}"
+    # Cross-source cursor reuse must be rejected or marked stale, never return other source's items.
+    if len(sources) >= 2 and sources[0]["node"] in cursors:
+        src_a = sources[0]["node"]
+        src_b = sources[1]["node"]
+        try:
+            resp = stub.Page(
+                a.PageRequest(
+                    selection=a.Selection(source_id=src_b, scope_id="attention"),
+                    cursor=cursors[src_a],
+                    limit=2,
+                    order=a.ORDER_NEWEST_FIRST,
+                ),
+                timeout=5,
+            )
+            assert resp.status in (a.PAGE_STATUS_STALE_CURSOR, a.PAGE_STATUS_RESET_REQUIRED), resp.status
+            assert not resp.items, "cross-source cursor leaked items"
+        except grpc.RpcError as exc:
+            assert exc.code() in (
+                grpc.StatusCode.INVALID_ARGUMENT,
+                grpc.StatusCode.FAILED_PRECONDITION,
+                grpc.StatusCode.PERMISSION_DENIED,
+            ), exc.code()
+    print("TWO_SOURCE_FLEET_OK")
+
+
+def run_scope_and_resume_mutation(address: str, payload: dict):
+    node = payload["node"]
+    plain_a, stub_a = make_stub(address, payload["bearer"])
+    plain_other, stub_other = make_stub(address, payload["other_bearer"])
+    try:
+        p1 = stub_a.Page(
+            a.PageRequest(
+                selection=a.Selection(source_id=node, scope_id="attention"),
+                limit=1,
+                order=a.ORDER_NEWEST_FIRST,
+            ),
+            timeout=5,
+        )
+        assert_page_consistency(p1)
+        assert p1.next_cursor, "expected next_cursor from page 1"
+
+        # 1. Tampered cursor
+        tampered = bytearray(p1.next_cursor)
+        tampered[-1] ^= 0xFF
+        try:
+            r = stub_a.Page(
+                a.PageRequest(
+                    selection=a.Selection(source_id=node, scope_id="attention"),
+                    cursor=bytes(tampered),
+                    limit=1,
+                    order=a.ORDER_NEWEST_FIRST,
+                ),
+                timeout=5,
+            )
+            assert r.status in (a.PAGE_STATUS_STALE_CURSOR, a.PAGE_STATUS_RESET_REQUIRED), r.status
+        except grpc.RpcError as exc:
+            assert exc.code() in (
+                grpc.StatusCode.INVALID_ARGUMENT,
+                grpc.StatusCode.FAILED_PRECONDITION,
+            ), exc.code()
+
+        # 2. Wrong order with same cursor
+        try:
+            r = stub_a.Page(
+                a.PageRequest(
+                    selection=a.Selection(source_id=node, scope_id="attention"),
+                    cursor=p1.next_cursor,
+                    limit=1,
+                    order=a.ORDER_OLDEST_FIRST,
+                ),
+                timeout=5,
+            )
+            assert r.status in (a.PAGE_STATUS_STALE_CURSOR, a.PAGE_STATUS_RESET_REQUIRED), r.status
+        except grpc.RpcError as exc:
+            assert exc.code() in (
+                grpc.StatusCode.INVALID_ARGUMENT,
+                grpc.StatusCode.FAILED_PRECONDITION,
+            ), exc.code()
+
+        # 3. Wrong scope with same cursor
+        try:
+            r = stub_a.Page(
+                a.PageRequest(
+                    selection=a.Selection(source_id=node, scope_id="other"),
+                    cursor=p1.next_cursor,
+                    limit=1,
+                    order=a.ORDER_NEWEST_FIRST,
+                ),
+                timeout=5,
+            )
+            assert r.status in (a.PAGE_STATUS_STALE_CURSOR, a.PAGE_STATUS_RESET_REQUIRED), r.status
+        except grpc.RpcError as exc:
+            assert exc.code() in (
+                grpc.StatusCode.INVALID_ARGUMENT,
+                grpc.StatusCode.PERMISSION_DENIED,
+                grpc.StatusCode.FAILED_PRECONDITION,
+            ), exc.code()
+
+        # 4. Wrong actor replaying bearer's cursor
+        try:
+            r = stub_other.Page(
+                a.PageRequest(
+                    selection=a.Selection(source_id=node, scope_id="attention"),
+                    cursor=p1.next_cursor,
+                    limit=1,
+                    order=a.ORDER_NEWEST_FIRST,
+                ),
+                timeout=5,
+            )
+            assert r.status in (a.PAGE_STATUS_STALE_CURSOR, a.PAGE_STATUS_RESET_REQUIRED), r.status
+        except grpc.RpcError as exc:
+            assert exc.code() in (
+                grpc.StatusCode.INVALID_ARGUMENT,
+                grpc.StatusCode.PERMISSION_DENIED,
+                grpc.StatusCode.FAILED_PRECONDITION,
+            ), exc.code()
+    finally:
+        plain_a.close()
+        plain_other.close()
+    print("SCOPE_AND_RESUME_MUTATION_OK")
+
+
+def run_revocation_buffered(stub: AttentionStub, node: str, forbidden_id: str):
+    seen_forbidden = False
+    try:
+        for frame in stub.Watch(
+            a.WatchRequest(selection=a.Selection(source_id=node, scope_id="attention")),
+            timeout=5,
+        ):
+            if frame.WhichOneof("result") == "delta":
+                delta = frame.delta
+                if delta.WhichOneof("change") == "upsert" and delta.upsert.id == forbidden_id:
+                    seen_forbidden = True
+    except grpc.RpcError as exc:
+        assert exc.code() == grpc.StatusCode.PERMISSION_DENIED, exc.code()
+    else:
+        raise AssertionError("expected PERMISSION_DENIED on revoked Watch stream")
+    assert not seen_forbidden, f"revoked Watch released forbidden item {forbidden_id}"
+    print("REVOCATION_BUFFERED_OK")
+
+
 def main():
     mode, address = sys.argv[1:]
     payload = json.loads(sys.stdin.read())
+    if mode == "scope_and_resume_mutation":
+        run_scope_and_resume_mutation(address, payload)
+        return
     plain, stub = make_stub(address, payload["bearer"])
     try:
         if mode == "default_off":
@@ -190,6 +366,10 @@ def main():
             )
         elif mode == "describe_uniform":
             run_describe_uniform_refusal(stub, payload["denied_node"], payload["absent_node"])
+        elif mode == "two_source_fleet":
+            run_two_source_fleet(stub, payload["sources"])
+        elif mode == "revocation_buffered":
+            run_revocation_buffered(stub, payload["node"], payload["forbidden_id"])
         else:
             raise ValueError(f"unknown mode: {mode}")
     finally:
