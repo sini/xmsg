@@ -1399,6 +1399,209 @@ mod tests {
         assert_eq!(resp_session.items[0].id, "vis-1");
     }
 
+    #[tokio::test]
+    async fn attention_page_fence_survives_upsert_clear_rerank() {
+        let (_dir, issuer, hub, store, native, _delegated, _viewer) = setup_fixture().await;
+        let live = test_live(&issuer, &native.record).await;
+        let source = Arc::new(MemoryAttentionSource::new("ep-fence"));
+        source.upsert(make_item(
+            "a-1",
+            "fixture.node",
+            100,
+            DomainKind::BlockedInput,
+        ));
+        source.upsert(make_item(
+            "a-2",
+            "fixture.node",
+            200,
+            DomainKind::BlockedInput,
+        ));
+        source.upsert(make_item(
+            "a-3",
+            "fixture.node",
+            300,
+            DomainKind::BlockedInput,
+        ));
+        source.upsert(make_item(
+            "a-4",
+            "fixture.node",
+            400,
+            DomainKind::BlockedInput,
+        ));
+
+        let reads = Reads {
+            issuer,
+            hub,
+            store,
+            session: Some((native.record, live)),
+            bodies: None,
+            transcripts: None,
+            attention: Some(source.clone()),
+        };
+
+        let p1 = AttentionTrait::page(
+            &reads,
+            Request::new(PageRequest {
+                selection: Some(Selection {
+                    source_id: "fixture.node".into(),
+                    scope_id: "attention".into(),
+                }),
+                cursor: Vec::new(),
+                limit: 2,
+                order: ProtoOrder::NewestFirst as i32,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let p1_ids: Vec<&str> = p1.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(p1_ids, vec!["a-4", "a-3"]);
+        assert!(p1.has_more);
+
+        // Mutate between Page 1 and Page 2: upsert newer item, clear a-2, re-rank a-1 above a-4.
+        source.upsert(make_item(
+            "a-5",
+            "fixture.node",
+            500,
+            DomainKind::BlockedInput,
+        ));
+        source.clear("a-2", 550);
+        source.upsert(make_item(
+            "a-1",
+            "fixture.node",
+            600,
+            DomainKind::BlockedInput,
+        ));
+
+        // Page 2 must still reflect Page 1's snapshot/watermark, not current mutated rows.
+        let p2 = AttentionTrait::page(
+            &reads,
+            Request::new(PageRequest {
+                selection: Some(Selection {
+                    source_id: "fixture.node".into(),
+                    scope_id: "attention".into(),
+                }),
+                cursor: p1.next_cursor,
+                limit: 2,
+                order: ProtoOrder::NewestFirst as i32,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let p2_ids: Vec<&str> = p2.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(p2_ids, vec!["a-2", "a-1"]);
+        assert!(!p2.has_more);
+    }
+
+    #[tokio::test]
+    async fn attention_watch_ready_never_advances_applied_cursor() {
+        let (_dir, issuer, hub, store, native, _delegated, _viewer) = setup_fixture().await;
+        let live = test_live(&issuer, &native.record).await;
+        let source = Arc::new(MemoryAttentionSource::new("ep-ready"));
+        source.upsert(make_item(
+            "r-1",
+            "fixture.node",
+            100,
+            DomainKind::BlockedInput,
+        ));
+
+        let reads = Reads {
+            issuer,
+            hub,
+            store,
+            session: Some((native.record, live)),
+            bodies: None,
+            transcripts: None,
+            attention: Some(source.clone()),
+        };
+
+        let p1 = AttentionTrait::page(
+            &reads,
+            Request::new(PageRequest {
+                selection: Some(Selection {
+                    source_id: "fixture.node".into(),
+                    scope_id: "attention".into(),
+                }),
+                cursor: Vec::new(),
+                limit: 10,
+                order: ProtoOrder::NewestFirst as i32,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let applied_cursor = p1.watch_cursor.clone();
+
+        // Upsert r-2 after snapshot, then open Watch from applied_cursor.
+        source.upsert(make_item(
+            "r-2",
+            "fixture.node",
+            200,
+            DomainKind::BlockedInput,
+        ));
+        let mut s1 = AttentionTrait::watch(
+            &reads,
+            Request::new(WatchRequest {
+                selection: Some(Selection {
+                    source_id: "fixture.node".into(),
+                    scope_id: "attention".into(),
+                }),
+                after: applied_cursor.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        let f1 = s1.next().await.unwrap().unwrap();
+        let d1 = match f1.result.unwrap() {
+            WatchResult::Delta(d) => d,
+            other => panic!("expected delta r-2, got {other:?}"),
+        };
+        let f_ready = s1.next().await.unwrap().unwrap();
+        assert!(matches!(f_ready.result, Some(WatchResult::Ready(_))));
+        drop(s1);
+
+        // Simulate client crash BEFORE persisting d1.resume_cursor: reconnect using applied_cursor,
+        // NOT ready cursor. Must replay r-2 plus any newer delta r-3.
+        source.upsert(make_item(
+            "r-3",
+            "fixture.node",
+            300,
+            DomainKind::BlockedInput,
+        ));
+        let mut s2 = AttentionTrait::watch(
+            &reads,
+            Request::new(WatchRequest {
+                selection: Some(Selection {
+                    source_id: "fixture.node".into(),
+                    scope_id: "attention".into(),
+                }),
+                after: applied_cursor,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let mut replayed = Vec::new();
+        while let Some(Ok(frame)) = s2.next().await {
+            match frame.result.unwrap() {
+                WatchResult::Delta(d) => {
+                    if let Some(super::super::attention_proto::attention_delta::Change::Upsert(u)) =
+                        d.change
+                    {
+                        replayed.push(u.id);
+                    }
+                }
+                WatchResult::Ready(_) => break,
+                WatchResult::Gap(g) => panic!("unexpected gap {g}"),
+            }
+        }
+        assert_eq!(replayed, vec!["r-2", "r-3"]);
+        assert!(!d1.resume_cursor.is_empty());
+    }
+
     #[cfg(feature = "mc-contracts")]
     #[tokio::test]
     async fn attention_independent_python_client_contract() {
