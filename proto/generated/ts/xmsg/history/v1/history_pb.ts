@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file xmsg/history/v1/history.proto.
  */
 export const file_xmsg_history_v1_history: GenFile = /*@__PURE__*/
-  fileDesc("Ch14bXNnL2hpc3RvcnkvdjEvaGlzdG9yeS5wcm90bxIPeG1zZy5oaXN0b3J5LnYxIi0KBlNvdXJjZRIRCglzb3VyY2VfaWQYASABKAkSEAoIc2NvcGVfaWQYAiABKAkiPQoMQ2FwYWJpbGl0aWVzEi0KCXN1cHBvcnRlZBgBIAMoDjIaLnhtc2cuaGlzdG9yeS52MS5PcGVyYXRpb24iQAoGUmVzdW1lEicKBnNvdXJjZRgBIAEoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDQoFYWZ0ZXIYAiABKAwiRwoLUGFnZVJlcXVlc3QSKQoIcG9zaXRpb24YASABKAsyFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lEg0KBWxpbWl0GAIgASgNImgKBUV2ZW50EhAKCGV2ZW50X2lkGAEgASgMEgwKBGJvZHkYAiABKAwSDQoFYWZ0ZXIYAyABKAwSHAoPc291cmNlX3NlcXVlbmNlGAQgASgDSACIAQFCEgoQX3NvdXJjZV9zZXF1ZW5jZSIqCgdQYWdlRW5kEg0KBWFmdGVyGAEgASgMEhAKCGhhc19tb3JlGAIgASgIIpkBCgVGcmFtZRInCgVldmVudBgBIAEoCzIWLnhtc2cuaGlzdG9yeS52MS5FdmVudEgAEicKA2VuZBgCIAEoCzIYLnhtc2cuaGlzdG9yeS52MS5QYWdlRW5kSAASIwoDZ2FwGAMgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAEg8KBXJlYWR5GAQgASgMSABCCAoGcmVzdWx0IlgKDUxhdGVzdFJlcXVlc3QSKAoHc291cmNlcxgBIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDgoGYmVmb3JlGAIgASgMEg0KBWxpbWl0GAMgASgNIlQKCkhpc3RvcnlSb3cSEQoJc291cmNlX2lkGAEgASgJEhAKCGV2ZW50X2lkGAIgASgMEgwKBGJvZHkYAyABKAwSEwoLcmVjZWl2ZWRfYXQYBCABKAMi6QEKBldpbmRvdxIxCgxuZXdlc3RfZmlyc3QYASADKAsyGy54bXNnLmhpc3RvcnkudjEuSGlzdG9yeVJvdxIOCgZiZWZvcmUYAiABKAwSKwoKd2F0Y2hfZnJvbRgDIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5SZXN1bWUSJgoDZ2FwGAQgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAiAEBEhoKDXJldGFpbmVkX2Zyb20YBSABKANIAYgBARIRCgl0cnVuY2F0ZWQYBiABKAhCBgoEX2dhcEIQCg5fcmV0YWluZWRfZnJvbSJfChBSZWNpcGllbnRSZWNlaXB0Eg4KBnNlbmRlchgBIAEoCRIRCglyZWNpcGllbnQYAiABKAkSEwoLc3RhdGVfZXBvY2gYAyABKAkSEwoLaW5jYXJuYXRpb24YBCABKAQiuAEKCUJvZHlRdWVyeRIPCgdpdGVtX2lkGAEgASgJEicKBnNvdXJjZRgCIAEoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USEgoKbWVzc2FnZV9pZBgDIAEoCRIQCgNzZXEYBCABKANIAIgBARI3CgdyZWNlaXB0GAUgASgLMiEueG1zZy5oaXN0b3J5LnYxLlJlY2lwaWVudFJlY2VpcHRIAYgBAUIGCgRfc2VxQgoKCF9yZWNlaXB0Ii4KC0JvZHlDb250ZW50EgwKBHRleHQYASABKAwSEQoJdHJ1bmNhdGVkGAIgASgIIp4BCgpCb2R5UmVzdWx0Eg8KB2l0ZW1faWQYASABKAkSKwoGc3RhdHVzGAIgASgOMhsueG1zZy5oaXN0b3J5LnYxLkJvZHlTdGF0dXMSLwoEYm9keRgDIAEoCzIcLnhtc2cuaGlzdG9yeS52MS5Cb2R5Q29udGVudEgAiAEBEhAKA3NlcRgEIAEoA0gBiAEBQgcKBV9ib2R5QgYKBF9zZXEiOgoNQm9kaWVzUmVxdWVzdBIpCgVpdGVtcxgBIAMoCzIaLnhtc2cuaGlzdG9yeS52MS5Cb2R5UXVlcnkiPgoOQm9kaWVzUmVzcG9uc2USLAoHcmVzdWx0cxgBIAMoCzIbLnhtc2cuaGlzdG9yeS52MS5Cb2R5UmVzdWx0KnsKCU9wZXJhdGlvbhIZChVPUEVSQVRJT05fVU5TUEVDSUZJRUQQABISCg5PUEVSQVRJT05fUEFHRRABEhMKD09QRVJBVElPTl9XQVRDSBACEhQKEE9QRVJBVElPTl9MQVRFU1QQAxIUChBPUEVSQVRJT05fQk9ESUVTEAQqbAoDR2FwEhMKD0dBUF9VTlNQRUNJRklFRBAAEhEKDUdBUF9SRVRFTlRJT04QARIVChFHQVBfRVBPQ0hfQ0hBTkdFRBACEhYKEkdBUF9SRVNFVF9SRVFVSVJFRBADEg4KCkdBUF9MQUdHRUQQBCqdAgoKQm9keVN0YXR1cxIbChdCT0RZX1NUQVRVU19VTlNQRUNJRklFRBAAEhIKDkJPRFlfU1RBVFVTX09LEAESFgoSQk9EWV9TVEFUVVNfREVOSUVEEAISIAocQk9EWV9TVEFUVVNfQ0FQVFVSRV9ESVNBQkxFRBADEhwKGEJPRFlfU1RBVFVTX1JBVEVfTElNSVRFRBAEEhgKFEJPRFlfU1RBVFVTX0RFRkVSUkVEEAUSGQoVQk9EWV9TVEFUVVNfTk9UX0ZPVU5EEAYSGwoXQk9EWV9TVEFUVVNfVU5BVkFJTEFCTEUQBxIbChdCT0RZX1NUQVRVU19VTlNVUFBPUlRFRBAIEhcKE0JPRFlfU1RBVFVTX0lOVkFMSUQQCTLXAgoHSGlzdG9yeRJCCghEZXNjcmliZRIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2UaHS54bXNnLmhpc3RvcnkudjEuQ2FwYWJpbGl0aWVzEj4KBFBhZ2USHC54bXNnLmhpc3RvcnkudjEuUGFnZVJlcXVlc3QaFi54bXNnLmhpc3RvcnkudjEuRnJhbWUwARJBCgZMYXRlc3QSHi54bXNnLmhpc3RvcnkudjEuTGF0ZXN0UmVxdWVzdBoXLnhtc2cuaGlzdG9yeS52MS5XaW5kb3cSOgoFV2F0Y2gSFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lGhYueG1zZy5oaXN0b3J5LnYxLkZyYW1lMAESSQoGQm9kaWVzEh4ueG1zZy5oaXN0b3J5LnYxLkJvZGllc1JlcXVlc3QaHy54bXNnLmhpc3RvcnkudjEuQm9kaWVzUmVzcG9uc2ViBnByb3RvMw");
+  fileDesc("Ch14bXNnL2hpc3RvcnkvdjEvaGlzdG9yeS5wcm90bxIPeG1zZy5oaXN0b3J5LnYxIi0KBlNvdXJjZRIRCglzb3VyY2VfaWQYASABKAkSEAoIc2NvcGVfaWQYAiABKAkiPQoMQ2FwYWJpbGl0aWVzEi0KCXN1cHBvcnRlZBgBIAMoDjIaLnhtc2cuaGlzdG9yeS52MS5PcGVyYXRpb24iQAoGUmVzdW1lEicKBnNvdXJjZRgBIAEoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDQoFYWZ0ZXIYAiABKAwiRwoLUGFnZVJlcXVlc3QSKQoIcG9zaXRpb24YASABKAsyFy54bXNnLmhpc3RvcnkudjEuUmVzdW1lEg0KBWxpbWl0GAIgASgNImgKBUV2ZW50EhAKCGV2ZW50X2lkGAEgASgMEgwKBGJvZHkYAiABKAwSDQoFYWZ0ZXIYAyABKAwSHAoPc291cmNlX3NlcXVlbmNlGAQgASgDSACIAQFCEgoQX3NvdXJjZV9zZXF1ZW5jZSIqCgdQYWdlRW5kEg0KBWFmdGVyGAEgASgMEhAKCGhhc19tb3JlGAIgASgIIpkBCgVGcmFtZRInCgVldmVudBgBIAEoCzIWLnhtc2cuaGlzdG9yeS52MS5FdmVudEgAEicKA2VuZBgCIAEoCzIYLnhtc2cuaGlzdG9yeS52MS5QYWdlRW5kSAASIwoDZ2FwGAMgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAEg8KBXJlYWR5GAQgASgMSABCCAoGcmVzdWx0IlgKDUxhdGVzdFJlcXVlc3QSKAoHc291cmNlcxgBIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USDgoGYmVmb3JlGAIgASgMEg0KBWxpbWl0GAMgASgNIlQKCkhpc3RvcnlSb3cSEQoJc291cmNlX2lkGAEgASgJEhAKCGV2ZW50X2lkGAIgASgMEgwKBGJvZHkYAyABKAwSEwoLcmVjZWl2ZWRfYXQYBCABKAMi6QEKBldpbmRvdxIxCgxuZXdlc3RfZmlyc3QYASADKAsyGy54bXNnLmhpc3RvcnkudjEuSGlzdG9yeVJvdxIOCgZiZWZvcmUYAiABKAwSKwoKd2F0Y2hfZnJvbRgDIAMoCzIXLnhtc2cuaGlzdG9yeS52MS5SZXN1bWUSJgoDZ2FwGAQgASgOMhQueG1zZy5oaXN0b3J5LnYxLkdhcEgAiAEBEhoKDXJldGFpbmVkX2Zyb20YBSABKANIAYgBARIRCgl0cnVuY2F0ZWQYBiABKAhCBgoEX2dhcEIQCg5fcmV0YWluZWRfZnJvbSJfChBSZWNpcGllbnRSZWNlaXB0Eg4KBnNlbmRlchgBIAEoCRIRCglyZWNpcGllbnQYAiABKAkSEwoLc3RhdGVfZXBvY2gYAyABKAkSEwoLaW5jYXJuYXRpb24YBCABKAQiuAEKCUJvZHlRdWVyeRIPCgdpdGVtX2lkGAEgASgJEicKBnNvdXJjZRgCIAEoCzIXLnhtc2cuaGlzdG9yeS52MS5Tb3VyY2USEgoKbWVzc2FnZV9pZBgDIAEoCRIQCgNzZXEYBCABKANIAIgBARI3CgdyZWNlaXB0GAUgASgLMiEueG1zZy5oaXN0b3J5LnYxLlJlY2lwaWVudFJlY2VpcHRIAYgBAUIGCgRfc2VxQgoKCF9yZWNlaXB0Ii4KC0JvZHlDb250ZW50EgwKBHRleHQYASABKAwSEQoJdHJ1bmNhdGVkGAIgASgIIp4BCgpCb2R5UmVzdWx0Eg8KB2l0ZW1faWQYASABKAkSKwoGc3RhdHVzGAIgASgOMhsueG1zZy5oaXN0b3J5LnYxLkJvZHlTdGF0dXMSLwoEYm9keRgDIAEoCzIcLnhtc2cuaGlzdG9yeS52MS5Cb2R5Q29udGVudEgAiAEBEhAKA3NlcRgEIAEoA0gBiAEBQgcKBV9ib2R5QgYKBF9zZXEiOgoNQm9kaWVzUmVxdWVzdBIpCgVpdGVtcxgBIAMoCzIaLnhtc2cuaGlzdG9yeS52MS5Cb2R5UXVlcnkiPgoOQm9kaWVzUmVzcG9uc2USLAoHcmVzdWx0cxgBIAMoCzIbLnhtc2cuaGlzdG9yeS52MS5Cb2R5UmVzdWx0IjsKFFRyYW5zY3JpcHRDaGVja3BvaW50EhMKC2luY2FybmF0aW9uGAEgASgJEg4KBm9mZnNldBgCIAEoAyIxCg5UcmFuc2NyaXB0VGV4dBIMCgR0ZXh0GAEgASgJEhEKCXRydW5jYXRlZBgCIAEoCCKwAgoPVHJhbnNjcmlwdEV2ZW50EhYKCXRpbWVzdGFtcBgBIAEoCUgAiAEBEjIKBGtpbmQYAiABKA4yJC54bXNnLmhpc3RvcnkudjEuVHJhbnNjcmlwdEV2ZW50S2luZBItCgRyb2xlGAMgASgOMh8ueG1zZy5oaXN0b3J5LnYxLlRyYW5zY3JpcHRSb2xlEjAKB2NvbnRlbnQYBCABKAsyHy54bXNnLmhpc3RvcnkudjEuVHJhbnNjcmlwdFRleHQSEQoJdG9vbF9uYW1lGAUgASgJEg8KB3R1cm5faWQYBiABKAkSEgoKdHVybl9lcnJvchgHIAEoCBIZCgx0cmFuc3BvcnRfaWQYCCABKAlIAYgBAUIMCgpfdGltZXN0YW1wQg8KDV90cmFuc3BvcnRfaWQi4QEKFVRyYW5zY3JpcHRQYWdlUmVxdWVzdBInCgZzb3VyY2UYASABKAsyFy54bXNnLmhpc3RvcnkudjEuU291cmNlEg4KBmN1cnNvchgCIAEoDBINCgVsaW1pdBgDIAEoDRIvCgVvcmRlchgEIAEoDjIgLnhtc2cuaGlzdG9yeS52MS5UcmFuc2NyaXB0T3JkZXISPwoLbGl2ZV9iZWZvcmUYBSABKAsyJS54bXNnLmhpc3RvcnkudjEuVHJhbnNjcmlwdENoZWNrcG9pbnRIAIgBAUIOCgxfbGl2ZV9iZWZvcmUi/wIKFlRyYW5zY3JpcHRQYWdlUmVzcG9uc2USEQoJc291cmNlX2lkGAEgASgJEjEKBnN0YXR1cxgCIAEoDjIhLnhtc2cuaGlzdG9yeS52MS5UcmFuc2NyaXB0U3RhdHVzEjAKBmV2ZW50cxgDIAMoCzIgLnhtc2cuaGlzdG9yeS52MS5UcmFuc2NyaXB0RXZlbnQSEwoLbmV4dF9jdXJzb3IYBCABKAwSEAoIaGFzX21vcmUYBSABKAgSHgoWZWFybGllcl93aW5kb3dfb21pdHRlZBgGIAEoCBIXCg9pbmNvbXBsZXRlX3RhaWwYByABKAgSFwoPaWdub3JlZF9yZWNvcmRzGAggASgNEhkKEW92ZXJzaXplZF9yZWNvcmRzGAkgASgNEhkKEW1hbGZvcm1lZF9yZWNvcmRzGAogASgNEjYKA2dhcBgLIAEoDjIkLnhtc2cuaGlzdG9yeS52MS5UcmFuc2NyaXB0R2FwUmVhc29uSACIAQFCBgoEX2dhcCKaAQoWV2F0Y2hUcmFuc2NyaXB0UmVxdWVzdBInCgZzb3VyY2UYASABKAsyFy54bXNnLmhpc3RvcnkudjEuU291cmNlEjkKBWFmdGVyGAIgASgLMiUueG1zZy5oaXN0b3J5LnYxLlRyYW5zY3JpcHRDaGVja3BvaW50SACIAQESEgoKdGltZXN0YW1wcxgDIAEoCEIICgZfYWZ0ZXIioQEKDVRyYW5zY3JpcHRSb3cSOQoKY2hlY2twb2ludBgBIAEoCzIlLnhtc2cuaGlzdG9yeS52MS5UcmFuc2NyaXB0Q2hlY2twb2ludBIWCgl0aW1lc3RhbXAYAiABKAlIAIgBARIvCgVldmVudBgDIAEoCzIgLnhtc2cuaGlzdG9yeS52MS5UcmFuc2NyaXB0RXZlbnRCDAoKX3RpbWVzdGFtcCK3AQoPVHJhbnNjcmlwdEZyYW1lEi0KA3JvdxgBIAEoCzIeLnhtc2cuaGlzdG9yeS52MS5UcmFuc2NyaXB0Um93SAASNgoFcmVhZHkYAiABKAsyJS54bXNnLmhpc3RvcnkudjEuVHJhbnNjcmlwdENoZWNrcG9pbnRIABIzCgNnYXAYAyABKA4yJC54bXNnLmhpc3RvcnkudjEuVHJhbnNjcmlwdEdhcFJlYXNvbkgAQggKBnJlc3VsdCq6AQoJT3BlcmF0aW9uEhkKFU9QRVJBVElPTl9VTlNQRUNJRklFRBAAEhIKDk9QRVJBVElPTl9QQUdFEAESEwoPT1BFUkFUSU9OX1dBVENIEAISFAoQT1BFUkFUSU9OX0xBVEVTVBADEhQKEE9QRVJBVElPTl9CT0RJRVMQBBIdChlPUEVSQVRJT05fVFJBTlNDUklQVF9QQUdFEAUSHgoaT1BFUkFUSU9OX1dBVENIX1RSQU5TQ1JJUFQQBipsCgNHYXASEwoPR0FQX1VOU1BFQ0lGSUVEEAASEQoNR0FQX1JFVEVOVElPThABEhUKEUdBUF9FUE9DSF9DSEFOR0VEEAISFgoSR0FQX1JFU0VUX1JFUVVJUkVEEAMSDgoKR0FQX0xBR0dFRBAEKp0CCgpCb2R5U3RhdHVzEhsKF0JPRFlfU1RBVFVTX1VOU1BFQ0lGSUVEEAASEgoOQk9EWV9TVEFUVVNfT0sQARIWChJCT0RZX1NUQVRVU19ERU5JRUQQAhIgChxCT0RZX1NUQVRVU19DQVBUVVJFX0RJU0FCTEVEEAMSHAoYQk9EWV9TVEFUVVNfUkFURV9MSU1JVEVEEAQSGAoUQk9EWV9TVEFUVVNfREVGRVJSRUQQBRIZChVCT0RZX1NUQVRVU19OT1RfRk9VTkQQBhIbChdCT0RZX1NUQVRVU19VTkFWQUlMQUJMRRAHEhsKF0JPRFlfU1RBVFVTX1VOU1VQUE9SVEVEEAgSFwoTQk9EWV9TVEFUVVNfSU5WQUxJRBAJKnkKD1RyYW5zY3JpcHRPcmRlchIgChxUUkFOU0NSSVBUX09SREVSX1VOU1BFQ0lGSUVEEAASIQodVFJBTlNDUklQVF9PUkRFUl9ORVdFU1RfRklSU1QQARIhCh1UUkFOU0NSSVBUX09SREVSX09MREVTVF9GSVJTVBACKtgBChNUcmFuc2NyaXB0R2FwUmVhc29uEh4KGlRSQU5TQ1JJUFRfR0FQX1VOU1BFQ0lGSUVEEAASHAoYVFJBTlNDUklQVF9HQVBfUkVURU5USU9OEAESIAocVFJBTlNDUklQVF9HQVBfRVBPQ0hfQ0hBTkdFRBACEiEKHVRSQU5TQ1JJUFRfR0FQX1JFU0VUX1JFUVVJUkVEEAMSGQoVVFJBTlNDUklQVF9HQVBfTEFHR0VEEAQSIwofVFJBTlNDUklQVF9HQVBfSURFTlRJVFlfTUlTU0lORxAFKrwCChBUcmFuc2NyaXB0U3RhdHVzEiEKHVRSQU5TQ1JJUFRfU1RBVFVTX1VOU1BFQ0lGSUVEEAASGAoUVFJBTlNDUklQVF9TVEFUVVNfT0sQARIZChVUUkFOU0NSSVBUX1NUQVRVU19HQVAQAhIkCiBUUkFOU0NSSVBUX1NUQVRVU19SRVNFVF9SRVFVSVJFRBADEiEKHVRSQU5TQ1JJUFRfU1RBVFVTX1VOQVZBSUxBQkxFEAQSHAoYVFJBTlNDUklQVF9TVEFUVVNfREVOSUVEEAUSIQodVFJBTlNDUklQVF9TVEFUVVNfVU5TVVBQT1JURUQQBhIiCh5UUkFOU0NSSVBUX1NUQVRVU19SQVRFX0xJTUlURUQQBxIiCh5UUkFOU0NSSVBUX1NUQVRVU19TVEFMRV9DVVJTT1IQCCqlAgoTVHJhbnNjcmlwdEV2ZW50S2luZBIlCiFUUkFOU0NSSVBUX0VWRU5UX0tJTkRfVU5TUEVDSUZJRUQQABImCiJUUkFOU0NSSVBUX0VWRU5UX0tJTkRfVFVSTl9TVEFSVEVEEAESKAokVFJBTlNDUklQVF9FVkVOVF9LSU5EX1RVUk5fQ09NUExFVEVEEAISJgoiVFJBTlNDUklQVF9FVkVOVF9LSU5EX1RVUk5fQUJPUlRFRBADEiEKHVRSQU5TQ1JJUFRfRVZFTlRfS0lORF9NRVNTQUdFEAQSIwofVFJBTlNDUklQVF9FVkVOVF9LSU5EX1RPT0xfQ0FMTBAFEiUKIVRSQU5TQ1JJUFRfRVZFTlRfS0lORF9UT09MX1JFU1VMVBAGKmoKDlRyYW5zY3JpcHRSb2xlEh8KG1RSQU5TQ1JJUFRfUk9MRV9VTlNQRUNJRklFRBAAEhgKFFRSQU5TQ1JJUFRfUk9MRV9VU0VSEAESHQoZVFJBTlNDUklQVF9ST0xFX0FTU0lTVEFOVBACMpoECgdIaXN0b3J5EkIKCERlc2NyaWJlEhcueG1zZy5oaXN0b3J5LnYxLlNvdXJjZRodLnhtc2cuaGlzdG9yeS52MS5DYXBhYmlsaXRpZXMSPgoEUGFnZRIcLnhtc2cuaGlzdG9yeS52MS5QYWdlUmVxdWVzdBoWLnhtc2cuaGlzdG9yeS52MS5GcmFtZTABEkEKBkxhdGVzdBIeLnhtc2cuaGlzdG9yeS52MS5MYXRlc3RSZXF1ZXN0GhcueG1zZy5oaXN0b3J5LnYxLldpbmRvdxI6CgVXYXRjaBIXLnhtc2cuaGlzdG9yeS52MS5SZXN1bWUaFi54bXNnLmhpc3RvcnkudjEuRnJhbWUwARJJCgZCb2RpZXMSHi54bXNnLmhpc3RvcnkudjEuQm9kaWVzUmVxdWVzdBofLnhtc2cuaGlzdG9yeS52MS5Cb2RpZXNSZXNwb25zZRJhCg5UcmFuc2NyaXB0UGFnZRImLnhtc2cuaGlzdG9yeS52MS5UcmFuc2NyaXB0UGFnZVJlcXVlc3QaJy54bXNnLmhpc3RvcnkudjEuVHJhbnNjcmlwdFBhZ2VSZXNwb25zZRJeCg9XYXRjaFRyYW5zY3JpcHQSJy54bXNnLmhpc3RvcnkudjEuV2F0Y2hUcmFuc2NyaXB0UmVxdWVzdBogLnhtc2cuaGlzdG9yeS52MS5UcmFuc2NyaXB0RnJhbWUwAWIGcHJvdG8z");
 
 /**
  * @generated from message xmsg.history.v1.Source
@@ -457,6 +457,302 @@ export const BodiesResponseSchema: GenMessage<BodiesResponse> = /*@__PURE__*/
   messageDesc(file_xmsg_history_v1_history, 15);
 
 /**
+ * Source-bound position within one transcript incarnation.
+ * - WatchTranscript(after): exclusive lower bound; emits rows with offset > after.offset.
+ * - TranscriptPage(live_before): exclusive upper bound; returns events strictly before live_before.offset.
+ * - Persist and resume from the last APPLIED row checkpoint, never from a received Ready frame alone.
+ *
+ * @generated from message xmsg.history.v1.TranscriptCheckpoint
+ */
+export type TranscriptCheckpoint = Message<"xmsg.history.v1.TranscriptCheckpoint"> & {
+  /**
+   * @generated from field: string incarnation = 1;
+   */
+  incarnation: string;
+
+  /**
+   * @generated from field: int64 offset = 2;
+   */
+  offset: bigint;
+};
+
+/**
+ * Describes the message xmsg.history.v1.TranscriptCheckpoint.
+ * Use `create(TranscriptCheckpointSchema)` to create a new message.
+ */
+export const TranscriptCheckpointSchema: GenMessage<TranscriptCheckpoint> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 16);
+
+/**
+ * @generated from message xmsg.history.v1.TranscriptText
+ */
+export type TranscriptText = Message<"xmsg.history.v1.TranscriptText"> & {
+  /**
+   * @generated from field: string text = 1;
+   */
+  text: string;
+
+  /**
+   * @generated from field: bool truncated = 2;
+   */
+  truncated: boolean;
+};
+
+/**
+ * Describes the message xmsg.history.v1.TranscriptText.
+ * Use `create(TranscriptTextSchema)` to create a new message.
+ */
+export const TranscriptTextSchema: GenMessage<TranscriptText> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 17);
+
+/**
+ * @generated from message xmsg.history.v1.TranscriptEvent
+ */
+export type TranscriptEvent = Message<"xmsg.history.v1.TranscriptEvent"> & {
+  /**
+   * @generated from field: optional string timestamp = 1;
+   */
+  timestamp?: string | undefined;
+
+  /**
+   * @generated from field: xmsg.history.v1.TranscriptEventKind kind = 2;
+   */
+  kind: TranscriptEventKind;
+
+  /**
+   * @generated from field: xmsg.history.v1.TranscriptRole role = 3;
+   */
+  role: TranscriptRole;
+
+  /**
+   * @generated from field: xmsg.history.v1.TranscriptText content = 4;
+   */
+  content?: TranscriptText | undefined;
+
+  /**
+   * @generated from field: string tool_name = 5;
+   */
+  toolName: string;
+
+  /**
+   * @generated from field: string turn_id = 6;
+   */
+  turnId: string;
+
+  /**
+   * @generated from field: bool turn_error = 7;
+   */
+  turnError: boolean;
+
+  /**
+   * @generated from field: optional string transport_id = 8;
+   */
+  transportId?: string | undefined;
+};
+
+/**
+ * Describes the message xmsg.history.v1.TranscriptEvent.
+ * Use `create(TranscriptEventSchema)` to create a new message.
+ */
+export const TranscriptEventSchema: GenMessage<TranscriptEvent> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 18);
+
+/**
+ * @generated from message xmsg.history.v1.TranscriptPageRequest
+ */
+export type TranscriptPageRequest = Message<"xmsg.history.v1.TranscriptPageRequest"> & {
+  /**
+   * @generated from field: xmsg.history.v1.Source source = 1;
+   */
+  source?: Source | undefined;
+
+  /**
+   * @generated from field: bytes cursor = 2;
+   */
+  cursor: Uint8Array;
+
+  /**
+   * @generated from field: uint32 limit = 3;
+   */
+  limit: number;
+
+  /**
+   * @generated from field: xmsg.history.v1.TranscriptOrder order = 4;
+   */
+  order: TranscriptOrder;
+
+  /**
+   * @generated from field: optional xmsg.history.v1.TranscriptCheckpoint live_before = 5;
+   */
+  liveBefore?: TranscriptCheckpoint | undefined;
+};
+
+/**
+ * Describes the message xmsg.history.v1.TranscriptPageRequest.
+ * Use `create(TranscriptPageRequestSchema)` to create a new message.
+ */
+export const TranscriptPageRequestSchema: GenMessage<TranscriptPageRequest> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 19);
+
+/**
+ * @generated from message xmsg.history.v1.TranscriptPageResponse
+ */
+export type TranscriptPageResponse = Message<"xmsg.history.v1.TranscriptPageResponse"> & {
+  /**
+   * @generated from field: string source_id = 1;
+   */
+  sourceId: string;
+
+  /**
+   * @generated from field: xmsg.history.v1.TranscriptStatus status = 2;
+   */
+  status: TranscriptStatus;
+
+  /**
+   * @generated from field: repeated xmsg.history.v1.TranscriptEvent events = 3;
+   */
+  events: TranscriptEvent[];
+
+  /**
+   * @generated from field: bytes next_cursor = 4;
+   */
+  nextCursor: Uint8Array;
+
+  /**
+   * @generated from field: bool has_more = 5;
+   */
+  hasMore: boolean;
+
+  /**
+   * @generated from field: bool earlier_window_omitted = 6;
+   */
+  earlierWindowOmitted: boolean;
+
+  /**
+   * @generated from field: bool incomplete_tail = 7;
+   */
+  incompleteTail: boolean;
+
+  /**
+   * @generated from field: uint32 ignored_records = 8;
+   */
+  ignoredRecords: number;
+
+  /**
+   * @generated from field: uint32 oversized_records = 9;
+   */
+  oversizedRecords: number;
+
+  /**
+   * @generated from field: uint32 malformed_records = 10;
+   */
+  malformedRecords: number;
+
+  /**
+   * @generated from field: optional xmsg.history.v1.TranscriptGapReason gap = 11;
+   */
+  gap?: TranscriptGapReason | undefined;
+};
+
+/**
+ * Describes the message xmsg.history.v1.TranscriptPageResponse.
+ * Use `create(TranscriptPageResponseSchema)` to create a new message.
+ */
+export const TranscriptPageResponseSchema: GenMessage<TranscriptPageResponse> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 20);
+
+/**
+ * @generated from message xmsg.history.v1.WatchTranscriptRequest
+ */
+export type WatchTranscriptRequest = Message<"xmsg.history.v1.WatchTranscriptRequest"> & {
+  /**
+   * @generated from field: xmsg.history.v1.Source source = 1;
+   */
+  source?: Source | undefined;
+
+  /**
+   * @generated from field: optional xmsg.history.v1.TranscriptCheckpoint after = 2;
+   */
+  after?: TranscriptCheckpoint | undefined;
+
+  /**
+   * @generated from field: bool timestamps = 3;
+   */
+  timestamps: boolean;
+};
+
+/**
+ * Describes the message xmsg.history.v1.WatchTranscriptRequest.
+ * Use `create(WatchTranscriptRequestSchema)` to create a new message.
+ */
+export const WatchTranscriptRequestSchema: GenMessage<WatchTranscriptRequest> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 21);
+
+/**
+ * @generated from message xmsg.history.v1.TranscriptRow
+ */
+export type TranscriptRow = Message<"xmsg.history.v1.TranscriptRow"> & {
+  /**
+   * @generated from field: xmsg.history.v1.TranscriptCheckpoint checkpoint = 1;
+   */
+  checkpoint?: TranscriptCheckpoint | undefined;
+
+  /**
+   * @generated from field: optional string timestamp = 2;
+   */
+  timestamp?: string | undefined;
+
+  /**
+   * @generated from field: xmsg.history.v1.TranscriptEvent event = 3;
+   */
+  event?: TranscriptEvent | undefined;
+};
+
+/**
+ * Describes the message xmsg.history.v1.TranscriptRow.
+ * Use `create(TranscriptRowSchema)` to create a new message.
+ */
+export const TranscriptRowSchema: GenMessage<TranscriptRow> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 22);
+
+/**
+ * @generated from message xmsg.history.v1.TranscriptFrame
+ */
+export type TranscriptFrame = Message<"xmsg.history.v1.TranscriptFrame"> & {
+  /**
+   * @generated from oneof xmsg.history.v1.TranscriptFrame.result
+   */
+  result: {
+    /**
+     * @generated from field: xmsg.history.v1.TranscriptRow row = 1;
+     */
+    value: TranscriptRow;
+    case: "row";
+  } | {
+    /**
+     * Catch-up watermark; never advance an applied client cursor from Ready alone.
+     *
+     * @generated from field: xmsg.history.v1.TranscriptCheckpoint ready = 2;
+     */
+    value: TranscriptCheckpoint;
+    case: "ready";
+  } | {
+    /**
+     * @generated from field: xmsg.history.v1.TranscriptGapReason gap = 3;
+     */
+    value: TranscriptGapReason;
+    case: "gap";
+  } | { case: undefined; value?: undefined };
+};
+
+/**
+ * Describes the message xmsg.history.v1.TranscriptFrame.
+ * Use `create(TranscriptFrameSchema)` to create a new message.
+ */
+export const TranscriptFrameSchema: GenMessage<TranscriptFrame> = /*@__PURE__*/
+  messageDesc(file_xmsg_history_v1_history, 23);
+
+/**
  * @generated from enum xmsg.history.v1.Operation
  */
 export enum Operation {
@@ -484,6 +780,16 @@ export enum Operation {
    * @generated from enum value: OPERATION_BODIES = 4;
    */
   BODIES = 4,
+
+  /**
+   * @generated from enum value: OPERATION_TRANSCRIPT_PAGE = 5;
+   */
+  TRANSCRIPT_PAGE = 5,
+
+  /**
+   * @generated from enum value: OPERATION_WATCH_TRANSCRIPT = 6;
+   */
+  WATCH_TRANSCRIPT = 6,
 }
 
 /**
@@ -590,6 +896,203 @@ export const BodyStatusSchema: GenEnum<BodyStatus> = /*@__PURE__*/
   enumDesc(file_xmsg_history_v1_history, 2);
 
 /**
+ * Presence-aware pagination order (unset defaults to tail-first newest-first).
+ *
+ * @generated from enum xmsg.history.v1.TranscriptOrder
+ */
+export enum TranscriptOrder {
+  /**
+   * @generated from enum value: TRANSCRIPT_ORDER_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_ORDER_NEWEST_FIRST = 1;
+   */
+  NEWEST_FIRST = 1,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_ORDER_OLDEST_FIRST = 2;
+   */
+  OLDEST_FIRST = 2,
+}
+
+/**
+ * Describes the enum xmsg.history.v1.TranscriptOrder.
+ */
+export const TranscriptOrderSchema: GenEnum<TranscriptOrder> = /*@__PURE__*/
+  enumDesc(file_xmsg_history_v1_history, 3);
+
+/**
+ * @generated from enum xmsg.history.v1.TranscriptGapReason
+ */
+export enum TranscriptGapReason {
+  /**
+   * @generated from enum value: TRANSCRIPT_GAP_UNSPECIFIED = 0;
+   */
+  TRANSCRIPT_GAP_UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_GAP_RETENTION = 1;
+   */
+  TRANSCRIPT_GAP_RETENTION = 1,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_GAP_EPOCH_CHANGED = 2;
+   */
+  TRANSCRIPT_GAP_EPOCH_CHANGED = 2,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_GAP_RESET_REQUIRED = 3;
+   */
+  TRANSCRIPT_GAP_RESET_REQUIRED = 3,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_GAP_LAGGED = 4;
+   */
+  TRANSCRIPT_GAP_LAGGED = 4,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_GAP_IDENTITY_MISSING = 5;
+   */
+  TRANSCRIPT_GAP_IDENTITY_MISSING = 5,
+}
+
+/**
+ * Describes the enum xmsg.history.v1.TranscriptGapReason.
+ */
+export const TranscriptGapReasonSchema: GenEnum<TranscriptGapReason> = /*@__PURE__*/
+  enumDesc(file_xmsg_history_v1_history, 4);
+
+/**
+ * @generated from enum xmsg.history.v1.TranscriptStatus
+ */
+export enum TranscriptStatus {
+  /**
+   * @generated from enum value: TRANSCRIPT_STATUS_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_STATUS_OK = 1;
+   */
+  OK = 1,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_STATUS_GAP = 2;
+   */
+  GAP = 2,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_STATUS_RESET_REQUIRED = 3;
+   */
+  RESET_REQUIRED = 3,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_STATUS_UNAVAILABLE = 4;
+   */
+  UNAVAILABLE = 4,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_STATUS_DENIED = 5;
+   */
+  DENIED = 5,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_STATUS_UNSUPPORTED = 6;
+   */
+  UNSUPPORTED = 6,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_STATUS_RATE_LIMITED = 7;
+   */
+  RATE_LIMITED = 7,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_STATUS_STALE_CURSOR = 8;
+   */
+  STALE_CURSOR = 8,
+}
+
+/**
+ * Describes the enum xmsg.history.v1.TranscriptStatus.
+ */
+export const TranscriptStatusSchema: GenEnum<TranscriptStatus> = /*@__PURE__*/
+  enumDesc(file_xmsg_history_v1_history, 5);
+
+/**
+ * @generated from enum xmsg.history.v1.TranscriptEventKind
+ */
+export enum TranscriptEventKind {
+  /**
+   * @generated from enum value: TRANSCRIPT_EVENT_KIND_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_EVENT_KIND_TURN_STARTED = 1;
+   */
+  TURN_STARTED = 1,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_EVENT_KIND_TURN_COMPLETED = 2;
+   */
+  TURN_COMPLETED = 2,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_EVENT_KIND_TURN_ABORTED = 3;
+   */
+  TURN_ABORTED = 3,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_EVENT_KIND_MESSAGE = 4;
+   */
+  MESSAGE = 4,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_EVENT_KIND_TOOL_CALL = 5;
+   */
+  TOOL_CALL = 5,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_EVENT_KIND_TOOL_RESULT = 6;
+   */
+  TOOL_RESULT = 6,
+}
+
+/**
+ * Describes the enum xmsg.history.v1.TranscriptEventKind.
+ */
+export const TranscriptEventKindSchema: GenEnum<TranscriptEventKind> = /*@__PURE__*/
+  enumDesc(file_xmsg_history_v1_history, 6);
+
+/**
+ * @generated from enum xmsg.history.v1.TranscriptRole
+ */
+export enum TranscriptRole {
+  /**
+   * @generated from enum value: TRANSCRIPT_ROLE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_ROLE_USER = 1;
+   */
+  USER = 1,
+
+  /**
+   * @generated from enum value: TRANSCRIPT_ROLE_ASSISTANT = 2;
+   */
+  ASSISTANT = 2,
+}
+
+/**
+ * Describes the enum xmsg.history.v1.TranscriptRole.
+ */
+export const TranscriptRoleSchema: GenEnum<TranscriptRole> = /*@__PURE__*/
+  enumDesc(file_xmsg_history_v1_history, 7);
+
+/**
  * A page is complete only after PageEnd and successful RPC termination.
  *
  * @generated from service xmsg.history.v1.History
@@ -638,6 +1141,26 @@ export const History: GenService<{
     methodKind: "unary";
     input: typeof BodiesRequestSchema;
     output: typeof BodiesResponseSchema;
+  },
+  /**
+   * Tail-first paged harness transcript read; UNSUPPORTED on pre-contract peers.
+   *
+   * @generated from rpc xmsg.history.v1.History.TranscriptPage
+   */
+  transcriptPage: {
+    methodKind: "unary";
+    input: typeof TranscriptPageRequestSchema;
+    output: typeof TranscriptPageResponseSchema;
+  },
+  /**
+   * Live harness transcript stream from an applied checkpoint; closes on revocation.
+   *
+   * @generated from rpc xmsg.history.v1.History.WatchTranscript
+   */
+  watchTranscript: {
+    methodKind: "server_streaming";
+    input: typeof WatchTranscriptRequestSchema;
+    output: typeof TranscriptFrameSchema;
   },
 }> = /*@__PURE__*/
   serviceDesc(file_xmsg_history_v1_history, 0);

@@ -154,6 +154,117 @@ pub struct BodiesResponse {
     #[prost(message, repeated, tag = "1")]
     pub results: ::prost::alloc::vec::Vec<BodyResult>,
 }
+/// Source-bound position within one transcript incarnation.
+/// - WatchTranscript(after): exclusive lower bound; emits rows with offset > after.offset.
+/// - TranscriptPage(live_before): exclusive upper bound; returns events strictly before live_before.offset.
+/// - Persist and resume from the last APPLIED row checkpoint, never from a received Ready frame alone.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TranscriptCheckpoint {
+    #[prost(string, tag = "1")]
+    pub incarnation: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub offset: i64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TranscriptText {
+    #[prost(string, tag = "1")]
+    pub text: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub truncated: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TranscriptEvent {
+    #[prost(string, optional, tag = "1")]
+    pub timestamp: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(enumeration = "TranscriptEventKind", tag = "2")]
+    pub kind: i32,
+    #[prost(enumeration = "TranscriptRole", tag = "3")]
+    pub role: i32,
+    #[prost(message, optional, tag = "4")]
+    pub content: ::core::option::Option<TranscriptText>,
+    #[prost(string, tag = "5")]
+    pub tool_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub turn_id: ::prost::alloc::string::String,
+    #[prost(bool, tag = "7")]
+    pub turn_error: bool,
+    #[prost(string, optional, tag = "8")]
+    pub transport_id: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TranscriptPageRequest {
+    #[prost(message, optional, tag = "1")]
+    pub source: ::core::option::Option<Source>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub cursor: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    pub limit: u32,
+    #[prost(enumeration = "TranscriptOrder", tag = "4")]
+    pub order: i32,
+    #[prost(message, optional, tag = "5")]
+    pub live_before: ::core::option::Option<TranscriptCheckpoint>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TranscriptPageResponse {
+    #[prost(string, tag = "1")]
+    pub source_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "TranscriptStatus", tag = "2")]
+    pub status: i32,
+    #[prost(message, repeated, tag = "3")]
+    pub events: ::prost::alloc::vec::Vec<TranscriptEvent>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub next_cursor: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "5")]
+    pub has_more: bool,
+    #[prost(bool, tag = "6")]
+    pub earlier_window_omitted: bool,
+    #[prost(bool, tag = "7")]
+    pub incomplete_tail: bool,
+    #[prost(uint32, tag = "8")]
+    pub ignored_records: u32,
+    #[prost(uint32, tag = "9")]
+    pub oversized_records: u32,
+    #[prost(uint32, tag = "10")]
+    pub malformed_records: u32,
+    #[prost(enumeration = "TranscriptGapReason", optional, tag = "11")]
+    pub gap: ::core::option::Option<i32>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct WatchTranscriptRequest {
+    #[prost(message, optional, tag = "1")]
+    pub source: ::core::option::Option<Source>,
+    #[prost(message, optional, tag = "2")]
+    pub after: ::core::option::Option<TranscriptCheckpoint>,
+    #[prost(bool, tag = "3")]
+    pub timestamps: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TranscriptRow {
+    #[prost(message, optional, tag = "1")]
+    pub checkpoint: ::core::option::Option<TranscriptCheckpoint>,
+    #[prost(string, optional, tag = "2")]
+    pub timestamp: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "3")]
+    pub event: ::core::option::Option<TranscriptEvent>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TranscriptFrame {
+    #[prost(oneof = "transcript_frame::Result", tags = "1, 2, 3")]
+    pub result: ::core::option::Option<transcript_frame::Result>,
+}
+/// Nested message and enum types in `TranscriptFrame`.
+pub mod transcript_frame {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Row(super::TranscriptRow),
+        /// Catch-up watermark; never advance an applied client cursor from Ready alone.
+        #[prost(message, tag = "2")]
+        Ready(super::TranscriptCheckpoint),
+        #[prost(enumeration = "super::TranscriptGapReason", tag = "3")]
+        Gap(i32),
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum Operation {
@@ -162,6 +273,8 @@ pub enum Operation {
     Watch = 2,
     Latest = 3,
     Bodies = 4,
+    TranscriptPage = 5,
+    WatchTranscript = 6,
 }
 impl Operation {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -175,6 +288,8 @@ impl Operation {
             Self::Watch => "OPERATION_WATCH",
             Self::Latest => "OPERATION_LATEST",
             Self::Bodies => "OPERATION_BODIES",
+            Self::TranscriptPage => "OPERATION_TRANSCRIPT_PAGE",
+            Self::WatchTranscript => "OPERATION_WATCH_TRANSCRIPT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -185,6 +300,8 @@ impl Operation {
             "OPERATION_WATCH" => Some(Self::Watch),
             "OPERATION_LATEST" => Some(Self::Latest),
             "OPERATION_BODIES" => Some(Self::Bodies),
+            "OPERATION_TRANSCRIPT_PAGE" => Some(Self::TranscriptPage),
+            "OPERATION_WATCH_TRANSCRIPT" => Some(Self::WatchTranscript),
             _ => None,
         }
     }
@@ -270,6 +387,191 @@ impl BodyStatus {
             "BODY_STATUS_UNAVAILABLE" => Some(Self::Unavailable),
             "BODY_STATUS_UNSUPPORTED" => Some(Self::Unsupported),
             "BODY_STATUS_INVALID" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
+/// Presence-aware pagination order (unset defaults to tail-first newest-first).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TranscriptOrder {
+    Unspecified = 0,
+    NewestFirst = 1,
+    OldestFirst = 2,
+}
+impl TranscriptOrder {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TRANSCRIPT_ORDER_UNSPECIFIED",
+            Self::NewestFirst => "TRANSCRIPT_ORDER_NEWEST_FIRST",
+            Self::OldestFirst => "TRANSCRIPT_ORDER_OLDEST_FIRST",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TRANSCRIPT_ORDER_UNSPECIFIED" => Some(Self::Unspecified),
+            "TRANSCRIPT_ORDER_NEWEST_FIRST" => Some(Self::NewestFirst),
+            "TRANSCRIPT_ORDER_OLDEST_FIRST" => Some(Self::OldestFirst),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TranscriptGapReason {
+    TranscriptGapUnspecified = 0,
+    TranscriptGapRetention = 1,
+    TranscriptGapEpochChanged = 2,
+    TranscriptGapResetRequired = 3,
+    TranscriptGapLagged = 4,
+    TranscriptGapIdentityMissing = 5,
+}
+impl TranscriptGapReason {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::TranscriptGapUnspecified => "TRANSCRIPT_GAP_UNSPECIFIED",
+            Self::TranscriptGapRetention => "TRANSCRIPT_GAP_RETENTION",
+            Self::TranscriptGapEpochChanged => "TRANSCRIPT_GAP_EPOCH_CHANGED",
+            Self::TranscriptGapResetRequired => "TRANSCRIPT_GAP_RESET_REQUIRED",
+            Self::TranscriptGapLagged => "TRANSCRIPT_GAP_LAGGED",
+            Self::TranscriptGapIdentityMissing => "TRANSCRIPT_GAP_IDENTITY_MISSING",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TRANSCRIPT_GAP_UNSPECIFIED" => Some(Self::TranscriptGapUnspecified),
+            "TRANSCRIPT_GAP_RETENTION" => Some(Self::TranscriptGapRetention),
+            "TRANSCRIPT_GAP_EPOCH_CHANGED" => Some(Self::TranscriptGapEpochChanged),
+            "TRANSCRIPT_GAP_RESET_REQUIRED" => Some(Self::TranscriptGapResetRequired),
+            "TRANSCRIPT_GAP_LAGGED" => Some(Self::TranscriptGapLagged),
+            "TRANSCRIPT_GAP_IDENTITY_MISSING" => Some(Self::TranscriptGapIdentityMissing),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TranscriptStatus {
+    Unspecified = 0,
+    Ok = 1,
+    Gap = 2,
+    ResetRequired = 3,
+    Unavailable = 4,
+    Denied = 5,
+    Unsupported = 6,
+    RateLimited = 7,
+    StaleCursor = 8,
+}
+impl TranscriptStatus {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TRANSCRIPT_STATUS_UNSPECIFIED",
+            Self::Ok => "TRANSCRIPT_STATUS_OK",
+            Self::Gap => "TRANSCRIPT_STATUS_GAP",
+            Self::ResetRequired => "TRANSCRIPT_STATUS_RESET_REQUIRED",
+            Self::Unavailable => "TRANSCRIPT_STATUS_UNAVAILABLE",
+            Self::Denied => "TRANSCRIPT_STATUS_DENIED",
+            Self::Unsupported => "TRANSCRIPT_STATUS_UNSUPPORTED",
+            Self::RateLimited => "TRANSCRIPT_STATUS_RATE_LIMITED",
+            Self::StaleCursor => "TRANSCRIPT_STATUS_STALE_CURSOR",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TRANSCRIPT_STATUS_UNSPECIFIED" => Some(Self::Unspecified),
+            "TRANSCRIPT_STATUS_OK" => Some(Self::Ok),
+            "TRANSCRIPT_STATUS_GAP" => Some(Self::Gap),
+            "TRANSCRIPT_STATUS_RESET_REQUIRED" => Some(Self::ResetRequired),
+            "TRANSCRIPT_STATUS_UNAVAILABLE" => Some(Self::Unavailable),
+            "TRANSCRIPT_STATUS_DENIED" => Some(Self::Denied),
+            "TRANSCRIPT_STATUS_UNSUPPORTED" => Some(Self::Unsupported),
+            "TRANSCRIPT_STATUS_RATE_LIMITED" => Some(Self::RateLimited),
+            "TRANSCRIPT_STATUS_STALE_CURSOR" => Some(Self::StaleCursor),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TranscriptEventKind {
+    Unspecified = 0,
+    TurnStarted = 1,
+    TurnCompleted = 2,
+    TurnAborted = 3,
+    Message = 4,
+    ToolCall = 5,
+    ToolResult = 6,
+}
+impl TranscriptEventKind {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TRANSCRIPT_EVENT_KIND_UNSPECIFIED",
+            Self::TurnStarted => "TRANSCRIPT_EVENT_KIND_TURN_STARTED",
+            Self::TurnCompleted => "TRANSCRIPT_EVENT_KIND_TURN_COMPLETED",
+            Self::TurnAborted => "TRANSCRIPT_EVENT_KIND_TURN_ABORTED",
+            Self::Message => "TRANSCRIPT_EVENT_KIND_MESSAGE",
+            Self::ToolCall => "TRANSCRIPT_EVENT_KIND_TOOL_CALL",
+            Self::ToolResult => "TRANSCRIPT_EVENT_KIND_TOOL_RESULT",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TRANSCRIPT_EVENT_KIND_UNSPECIFIED" => Some(Self::Unspecified),
+            "TRANSCRIPT_EVENT_KIND_TURN_STARTED" => Some(Self::TurnStarted),
+            "TRANSCRIPT_EVENT_KIND_TURN_COMPLETED" => Some(Self::TurnCompleted),
+            "TRANSCRIPT_EVENT_KIND_TURN_ABORTED" => Some(Self::TurnAborted),
+            "TRANSCRIPT_EVENT_KIND_MESSAGE" => Some(Self::Message),
+            "TRANSCRIPT_EVENT_KIND_TOOL_CALL" => Some(Self::ToolCall),
+            "TRANSCRIPT_EVENT_KIND_TOOL_RESULT" => Some(Self::ToolResult),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TranscriptRole {
+    Unspecified = 0,
+    User = 1,
+    Assistant = 2,
+}
+impl TranscriptRole {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TRANSCRIPT_ROLE_UNSPECIFIED",
+            Self::User => "TRANSCRIPT_ROLE_USER",
+            Self::Assistant => "TRANSCRIPT_ROLE_ASSISTANT",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TRANSCRIPT_ROLE_UNSPECIFIED" => Some(Self::Unspecified),
+            "TRANSCRIPT_ROLE_USER" => Some(Self::User),
+            "TRANSCRIPT_ROLE_ASSISTANT" => Some(Self::Assistant),
             _ => None,
         }
     }
