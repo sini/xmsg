@@ -269,6 +269,7 @@
       {"tests": 1, "desc": "Mission Control Attention.last_decision optional delivery projection test"},
       {"tests": 2, "desc": "xmsg-773x browser owner attribution across http.sock and local leaf sends"},
       {"tests": 1, "desc": "xmsg-5nkp Native live transcript lane permission parity and parent revocation"},
+      {"tests": 6, "desc": "source-side transcript READ contract fence, cursor, gap, revocation, and metered-tail tests"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },
