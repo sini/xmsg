@@ -3970,7 +3970,14 @@ async fn exercise_u6_collector(canary: &str) {
     let hello = receive(native_socket.next().await.unwrap().unwrap());
     assert_eq!(
         hello["capabilities"],
-        json!(["observe", "harness_transcript", "harness_transcript_tail"])
+        json!([
+            "observe",
+            "harness_transcript",
+            "harness_transcript_tail",
+            "harness_live_lane",
+            "harness_live_claude",
+            "harness_live_history"
+        ])
     );
 
     let mut tail_body = serde_json::from_str::<Value>(&body).unwrap();
@@ -4051,6 +4058,280 @@ async fn exercise_u6_collector(canary: &str) {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn xmsg_5nkp_native_live_transcript_parity_and_parent_revocation() {
+    use super::authority::Class;
+    use crate::observe_collector_store::{CachedSnapshot, NodeStatus, NodeView};
+    use crate::observe_export::{
+        EndpointDescriptor, EndpointKind, ExportSnapshot, Harness, RegistrationState,
+        SnapshotAvailability,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+    const SESSION: &str = "33333333-3333-4333-8333-333333333333";
+    let canary = "XMSG_5NKP_LIVE_CANARY";
+
+    let source = crate::observe_collector_net::tests::Fixture::new().await;
+    let client =
+        Arc::new(crate::observe_collector_net::Client::new(&source.load().unwrap()).unwrap());
+    let node = client.sources[0].node.clone();
+    let oidc = Fixture::new_at(now_epoch_secs()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let (issuer, _) = transport_with_settings(&oidc, &directory, 900, None, None, &[&node]).await;
+    let owner = issuer
+        .authority
+        .login("alice@example.org", &oidc.issuer(), "transport-owner", None)
+        .unwrap();
+    let native = issuer
+        .authority
+        .issue_native(&owner.record.record_id)
+        .unwrap();
+    assert_eq!(native.record.class, Class::Native);
+    assert_eq!(
+        native.record.parent_record.as_deref(),
+        Some(owner.record.record_id.as_str())
+    );
+    let collector = crate::observe_collector::tests::Fixture::command_fixture(issuer.clone()).await;
+    let hub = collector.command_read_hub().clone();
+    hub.set_harness_transcript_client(client);
+    let now = now_epoch_secs();
+    hub.accept_poll(
+        NodeView {
+            failure: None,
+            origin_hub: None,
+            history_hidden: false,
+            has_stored_history: false,
+            node: node.clone(),
+            status: NodeStatus::Healthy,
+            events: Vec::new(),
+            latest_snapshot: Some(CachedSnapshot {
+                origin_hub: None,
+                received_at: now,
+                source_age_seconds: 0,
+                receipt_age_seconds: 0,
+                snapshot: ExportSnapshot {
+                    v: 2,
+                    node: node.clone(),
+                    scope: "0".repeat(64),
+                    observed_at: now,
+                    endpoints: vec![EndpointDescriptor {
+                        transcript_page: Some(
+                            crate::observe_export::TranscriptPageCapability::PageV1,
+                        ),
+                        id: format!("{SESSION}@{node}"),
+                        node: node.clone(),
+                        kind: EndpointKind::Instance,
+                        harness: Harness::Codex,
+                        state: RegistrationState::Registered,
+                        source_at: Some(now),
+                        label: None,
+                        summary_title: None,
+                        model: None,
+                        effort: None,
+                        terminal: None,
+                        started_at: None,
+                        last_active_at: None,
+                        context: None,
+                        activity: Some(crate::activity::ActivityDescriptor {
+                            state: crate::activity::ActivityState::Idle,
+                            block: None,
+                            reason: None,
+                            incarnation: 1,
+                            state_epoch: "a".repeat(32),
+                            revision: 1,
+                            changed_at: now,
+                            fresh_at: now,
+                        }),
+                    }],
+                    truncated: false,
+                    available: SnapshotAvailability::Available,
+                    activity: crate::activity::SnapshotActivity {
+                        status: crate::activity::ActivityStatus::Disabled,
+                        complete: true,
+                    },
+                },
+            }),
+            cursor: None,
+            gaps: Vec::new(),
+            truncated: false,
+            backfill: false,
+            last_activity: None,
+        },
+        Some(now),
+        false,
+        now,
+    )
+    .unwrap();
+
+    let mut ws_url = reqwest::Url::parse(&collector.url).unwrap();
+    ws_url.set_scheme("ws").unwrap();
+    ws_url.set_path("/v1/mission-control/session");
+
+    let connect = |handle: &str, browser: bool| {
+        let mut upgrade = ws_url.as_str().into_client_request().unwrap();
+        let headers = upgrade.headers_mut();
+        headers.insert(
+            "sec-websocket-protocol",
+            "xmsg.mission-control.v1".parse().unwrap(),
+        );
+        if browser {
+            headers.insert("origin", issuer.config.public_origin.parse().unwrap());
+            headers.insert(
+                "cookie",
+                format!("__Host-mc_session={handle}").parse().unwrap(),
+            );
+        } else {
+            headers.insert("authorization", format!("Bearer {handle}").parse().unwrap());
+        }
+        async move {
+            let (mut socket, _) = tokio_tungstenite::connect_async(upgrade).await.unwrap();
+            socket
+                .send(Message::Text(
+                    json!({
+                        "v":1,"type":"hello","id":1,"protocol":1,
+                        "capabilities":["harness_live"]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            let hello: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            (socket, hello)
+        }
+    };
+
+    let incarnation = ulid::Ulid::new().to_string();
+    let stream = json!({
+        "v":1, "node":node, "session":SESSION, "snapshot":true,
+        "page":{"incarnation":incarnation, "watermark":1, "gap":false,
+            "rows":[{"offset":1,"display":{"kind":"message","role":"assistant",
+                "content":{"text":canary,"truncated":false}}}]}
+    });
+
+    // 1. Browser owner and Native child both negotiate `harness_live` and receive the frame.
+    for (handle, is_browser) in [(&owner.handle, true), (&native.handle, false)] {
+        source.set_response(
+            "200 OK",
+            "Content-Type: application/x-ndjson\r\n",
+            format!("{stream}\n").as_bytes(),
+        );
+        let (mut sock, hello) = connect(handle, is_browser).await;
+        assert_eq!(hello["capabilities"], json!(["harness_live"]), "{hello}");
+        sock.send(Message::Text(
+            json!({
+                "v":1,"type":"harness_live","id":2,"sub":"live","node":node,
+                "query":{"session":SESSION,"checkpoint":null}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        let frame: Value = serde_json::from_str(
+            tokio::time::timeout(Duration::from_secs(5), sock.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(frame["type"], "harness_live", "{frame}");
+        assert_eq!(frame["frame"], stream);
+    }
+
+    // 2. Unknown target session is refused for Native just as for Browser; unrelated bearer is
+    //    rejected at WebSocket upgrade.
+    let (mut native_wrong, _) = connect(&native.handle, false).await;
+    native_wrong
+        .send(Message::Text(
+            json!({
+                "v":1,"type":"harness_live","id":2,"sub":"live","node":node,
+                "query":{"session":"44444444-4444-4444-8444-444444444444","checkpoint":null}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let denied: Value = serde_json::from_str(
+        native_wrong
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .to_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(denied["code"], "not_found_or_denied", "{denied}");
+
+    let mut bad_upgrade = ws_url.as_str().into_client_request().unwrap();
+    bad_upgrade.headers_mut().insert(
+        "sec-websocket-protocol",
+        "xmsg.mission-control.v1".parse().unwrap(),
+    );
+    bad_upgrade
+        .headers_mut()
+        .insert("authorization", "Bearer unrelated-token".parse().unwrap());
+    assert!(tokio_tungstenite::connect_async(bad_upgrade).await.is_err());
+
+    // 3. Open Native live stream ends promptly when the Browser parent is revoked.
+    source.set_response(
+        "200 OK",
+        "Content-Type: application/x-ndjson\r\n",
+        format!("{stream}\n").as_bytes(),
+    );
+    let requests = source.requests.load(std::sync::atomic::Ordering::SeqCst);
+    source.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (mut open_native, hello) = connect(&native.handle, false).await;
+    assert_eq!(hello["capabilities"], json!(["harness_live"]));
+    open_native
+        .send(Message::Text(
+            json!({
+                "v":1,"type":"harness_live","id":2,"sub":"live","node":node,
+                "query":{"session":SESSION,"checkpoint":null}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        source.wait_for_requests(requests + 1),
+    )
+    .await
+    .unwrap();
+
+    issuer.authority.revoke(&owner.record.record_id).unwrap();
+    let revoked_end = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(msg) = open_native.next().await {
+            let Ok(msg) = msg else { return };
+            if msg.is_close() {
+                return;
+            }
+            if msg.is_text() {
+                let v: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                if v["code"] == "revoked" {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    source
+        .hold
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    revoked_end.expect("open Native live stream did not end promptly on parent revocation");
 }
 
 #[test]
