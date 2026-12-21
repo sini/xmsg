@@ -298,8 +298,7 @@ async fn session(
             .filter(|name| SERVER_CAPABILITIES.contains(&name.as_str()))
             .all(|name| matches!(name.as_str(), "harness_live" | "harness_live_errors"));
     let private_harness_transcript = !community && super::harness_transcript::entitled(&record, "");
-    let private_harness_live =
-        private_harness_transcript && record.class == super::authority::Class::Browser;
+    let private_harness_live = private_harness_transcript;
     let capabilities: Vec<_> = SERVER_CAPABILITIES
         .iter()
         .copied()
