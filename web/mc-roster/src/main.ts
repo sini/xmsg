@@ -1,6 +1,6 @@
 import { accountLifecycle, nextReturn } from "./account.ts";
 import { ExecutorRetry } from "./executor-retry.ts";
-import { reconnectDelay, watchControlSocket } from "./socket-retry.ts";
+import { probeUpgradeAuth, SessionClient } from "./session-client.ts";
 import { harnessRowTop, prependHarnessPage, retryableHarnessPageError, transcriptPageTarget } from "./harness-pages.ts";
 import { PublicOverridePanel } from "./public-override.ts";
 import { endpointSelection as agentSelection, executorSelection, sessionPanel, type TreeSelection } from "./session-panel.ts";
@@ -9,7 +9,7 @@ import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./com
 import type { LegacyTextTarget } from "./projection.ts";
 import { TextReadRetry } from "./text-read.ts";
 import { bodyTextKey, exactReplyKey, legacyTextRequest, readScopeAllows, RosterStore, transcriptKey } from "./projection.ts";
-import { DecodeError, decodeServerMessage, utf8ByteLength } from "./protocol.ts";
+import { DecodeError, utf8ByteLength } from "./protocol.ts";
 import type { ExecutorSessionRow, HarnessPage, ReadContinuity, ServerMessage, TextItem, RecipientReceipt } from "./protocol.ts";
 import { RosterRenderer } from "./render.ts";
 import type { Agent, SendView } from "./conversations.ts";
@@ -44,12 +44,13 @@ class MissionControlClient {
   private readonly renderer: RosterRenderer;
   private readonly viewer: boolean;
   private readonly publicOverride: PublicOverridePanel | null;
-  private ws: WebSocket | null = null;
-  private nextId = 1;
+  private readonly session = new SessionClient();
   private maxClientMessageBytes = 16_384;
-  private backoffAttempt = 0;
-  private reconnectTimer: number | null = null;
   private uiTickTimer: number | null = null;
+  private get ws(): WebSocket | null { return this.session.ws; }
+  private set ws(ws: WebSocket | null) { this.session.ws = ws; }
+  private get nextId(): number { return this.session.nextId; }
+  private set nextId(id: number) { this.session.nextId = id; }
   private pointerDown = false;
   private openedThisAttempt = false;
   private readmit4403Active = false;
@@ -1078,12 +1079,9 @@ class MissionControlClient {
 
   private manualReconnect(): void {
     if (this.store.stoppedAuth || this.store.stoppedIncompatible || this.store.stoppedReload) return;
-    this.backoffAttempt = 0;
+    this.session.attempt = 0;
     this.store.resetForManualReconnect();
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.session.clearTimer();
     this.connect();
   }
 
@@ -1147,9 +1145,7 @@ class MissionControlClient {
   }
 
   private sendJson(obj: Record<string, unknown>): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(obj));
-    }
+    this.session.send(obj);
   }
 
   /** One send, prepared and committed as soon as the server binds it; the server decides. */
@@ -1487,100 +1483,82 @@ class MissionControlClient {
 
   private connect(): void {
     if (this.store.stoppedAuth || this.store.stoppedIncompatible || this.store.stoppedReload) return;
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${proto}//${window.location.host}/v1/mission-control/session`;
     this.openedThisAttempt = false;
     this.offeredLive = !this.viewer;
     this.store.noteDialAttempt(Date.now());
-    const ws = new WebSocket(url, "xmsg.mission-control.v1");
-    this.ws = ws;
-    const progress = watchControlSocket(ws, (reason) => {
-      onClose(4000);
-      ws.close(4000, reason);
-    });
     this.pane = null;
     this.paneNodes.clear();
     this.paneInFlight = null;
 
-    ws.addEventListener("open", () => {
-      if (this.ws !== ws) return;
-      this.openedThisAttempt = true;
-      this.textHalted = true;
-      this.store.capabilities = [];
-      this.store.wsOpen = true;
-      this.store.reconnecting = false;
-      this.store.defectMessage = null;
+    this.session.dial({
+      allowCommands: () => this.store.capabilities.includes("commands"),
+      maxBytes: () => this.store.maxServerMessageBytes,
+      tickIntervalMs: () => this.store.tickIntervalMs,
+      onOpen: () => {
+        this.openedThisAttempt = true;
+        this.textHalted = true;
+        this.store.capabilities = [];
+        this.store.wsOpen = true;
+        this.store.reconnecting = false;
+        this.store.defectMessage = null;
 
-      this.sendJson({
-        v: 1,
-        type: "hello",
-        id: this.nextId++,
-        protocol: 1,
-        // live_view is offered for owner browsers so "Watch live" knows if the server granted it.
-        capabilities: this.viewer
-          ? ["observe", "activity"]
-          : [
-              "observe",
-              "activity",
-              "executor",
-              "commands",
-              "send",
-              "transcript",
-              "harness_transcript",
-              "harness_transcript_tail",
-              "endpoint_transcript_page",
-              "endpoint_session_metadata",
-              "message_body",
-              "text_batch",
-              "body_capture_reasons",
-              "recipient_body",
-              "read_continuity",
-              ...(this.offeredLive ? ["live_view"] : []),
-              "pane_view",
-            ],
-        require: ["observe"],
-        client: { name: "mc-web", version: "0.1.0" },
-      });
+        this.sendJson({
+          v: 1,
+          type: "hello",
+          id: this.nextId++,
+          protocol: 1,
+          // live_view is offered for owner browsers so "Watch live" knows if the server granted it.
+          capabilities: this.viewer
+            ? ["observe", "activity"]
+            : [
+                "observe",
+                "activity",
+                "executor",
+                "commands",
+                "send",
+                "transcript",
+                "harness_transcript",
+                "harness_transcript_tail",
+                "endpoint_transcript_page",
+                "endpoint_session_metadata",
+                "message_body",
+                "text_batch",
+                "body_capture_reasons",
+                "recipient_body",
+                "read_continuity",
+                ...(this.offeredLive ? ["live_view"] : []),
+                "pane_view",
+              ],
+          require: ["observe"],
+          client: { name: "mc-web", version: "0.1.0" },
+        });
 
-      const fleetSub = this.store.allocSub("fleet");
-      const attSub = this.store.allocSub("attention");
-      this.sendSubscribe(fleetSub.sub, { kind: "fleet" }, fleetSub.cursor);
-      this.sendSubscribe(attSub.sub, { kind: "attention" }, attSub.cursor);
+        const fleetSub = this.store.allocSub("fleet");
+        const attSub = this.store.allocSub("attention");
+        this.sendSubscribe(fleetSub.sub, { kind: "fleet" }, fleetSub.cursor);
+        this.sendSubscribe(attSub.sub, { kind: "attention" }, attSub.cursor);
 
-      if (this.store.selectedNode) {
-        const nv = this.store.nodes.get(this.store.selectedNode);
-        if (nv && nv.status !== "removed_retained") {
-          const nodeSub = this.store.allocSub("node", this.store.selectedNode);
-          this.store.selectedDetailSub = nodeSub.sub;
-          this.sendSubscribe(nodeSub.sub, { kind: "node", node: this.store.selectedNode }, nodeSub.cursor);
+        if (this.store.selectedNode) {
+          const nv = this.store.nodes.get(this.store.selectedNode);
+          if (nv && nv.status !== "removed_retained") {
+            const nodeSub = this.store.allocSub("node", this.store.selectedNode);
+            this.store.selectedDetailSub = nodeSub.sub;
+            this.sendSubscribe(nodeSub.sub, { kind: "node", node: this.store.selectedNode }, nodeSub.cursor);
+          }
         }
-      }
 
-      this.renderNow();
-    });
-
-    ws.addEventListener("message", (ev) => {
-      if (this.ws !== ws) return;
-      if (typeof ev.data !== "string") {
+        this.renderNow();
+      },
+      onBinaryFrame: () => {
         // Binary frames violate text-only contract -> close 1003/4400.
         this.store.defectMessage = "binary frame received";
-        onClose(4400, "binary frame");
-        ws.close(4400, "binary frame");
-        return;
-      }
-      try {
-        const rawBytes = utf8ByteLength(ev.data);
-        const msg = decodeServerMessage(
-          ev.data, this.store.maxServerMessageBytes, this.store.capabilities.includes("commands"),
-        );
-        progress(this.store.tickIntervalMs);
+      },
+      onDecodeError: (err) => {
+        this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
+      },
+      onMessage: (msg, progress, rawBytes) => {
         if (msg.type === "error" && msg.code === "lease_expired" && this.sendPrincipal !== undefined) {
-          ws.close(4401, "lease_expired");
+          this.ws?.close(4401, "lease_expired");
           return;
         }
         if (msg.type === "hello") {
@@ -1836,7 +1814,7 @@ class MissionControlClient {
               this.textHalted = false;
             }
             progress(this.store.tickIntervalMs, true);
-            this.backoffAttempt = 0;
+            this.session.attempt = 0;
             this.readmit4403Active = false;
             this.reconcileSends();
             this.reconcileRequestControls();
@@ -1848,7 +1826,7 @@ class MissionControlClient {
         if (msg.type === "subscribed" && msg.sub === "fleet" && msg.mode === "resume") {
           if (!this.continuityPending) {
             progress(this.store.tickIntervalMs, true);
-            this.backoffAttempt = 0;
+            this.session.attempt = 0;
             this.readmit4403Active = false;
             this.reconcileSends();
             this.reconcileRequestControls();
@@ -1859,7 +1837,7 @@ class MissionControlClient {
           if (!this.continuityPending) {
             this.confirmedReadScope = undefined;
             progress(this.store.tickIntervalMs, true);
-            this.backoffAttempt = 0;
+            this.session.attempt = 0;
             this.reconcileSends();
             this.reconcileRequestControls();
             this.readmit4403Active = false;
@@ -1883,71 +1861,59 @@ class MissionControlClient {
             msg.type === "hello" || msg.type === "continuity_ready") {
           this.renderNow();
         }
-      } catch (err) {
-        this.store.defectMessage = err instanceof DecodeError ? err.message : "protocol decode error";
-        onClose(4400, "decode error");
-        ws.close(4400, "decode error");
-      }
-    });
-
-    const onClose = (code: number, reason = ""): void => {
-      if (this.ws !== ws) return;
-      this.ws = null;
-      this.store.wsOpen = false;
-      this.store.cancelHistory();
-      this.stopSendPolls();
-      this.pendingSends.clear();
-      for (const [key, state] of this.sends) {
-        if (!state.committed && state.stage === "sending") {
-          this.sends.set(key, { ...state, stage: "refused", code: "connection_lost_before_commit" });
+      },
+      onClose: (code, reason) => {
+        this.store.wsOpen = false;
+        this.store.cancelHistory();
+        this.stopSendPolls();
+        this.pendingSends.clear();
+        for (const [key, state] of this.sends) {
+          if (!state.committed && state.stage === "sending") {
+            this.sends.set(key, { ...state, stage: "refused", code: "connection_lost_before_commit" });
+          }
         }
-      }
-      this.pane = null;
-      this.harnessView = null;
-      this.paneNodes.clear();
-      this.paneInFlight = null;
-      for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
-      this.executorRetry.clear();
-      this.executorSubs.clear();
-      this.pendingSubscriptions.clear();
-      this.retireTextFrames();
-      this.retireRequestFrames();
-      this.store.executors.clear();
-      this.store.executorRejections.clear();
-      this.store.selectedExecutorSub = null;
-      if (this.store.selectedDetailSub) this.store.subs.delete(this.store.selectedDetailSub);
-      this.store.selectedDetailSub = null;
-      if (this.command?.stage === "committing") {
-        this.command = {
-          ...this.command, stage: "status",
-          message: "Connection lost before a receipt arrived. Effect unknown. Check executor status before acting again.",
-        };
-      } else if (this.command?.stage === "preparing" || this.command?.stage === "review") {
-        this.command = null;
-      }
+        this.pane = null;
+        this.harnessView = null;
+        this.paneNodes.clear();
+        this.paneInFlight = null;
+        for (const sub of this.executorSubs.values()) this.store.subs.delete(sub);
+        this.executorRetry.clear();
+        this.executorSubs.clear();
+        this.pendingSubscriptions.clear();
+        this.retireTextFrames();
+        this.retireRequestFrames();
+        this.store.executors.clear();
+        this.store.executorRejections.clear();
+        this.store.selectedExecutorSub = null;
+        if (this.store.selectedDetailSub) this.store.subs.delete(this.store.selectedDetailSub);
+        this.store.selectedDetailSub = null;
+        if (this.command?.stage === "committing") {
+          this.command = {
+            ...this.command, stage: "status",
+            message: "Connection lost before a receipt arrived. Effect unknown. Check executor status before acting again.",
+          };
+        } else if (this.command?.stage === "preparing" || this.command?.stage === "review") {
+          this.command = null;
+        }
 
-      if (!this.openedThisAttempt) {
-        void this.handleFailedUpgrade();
-        return;
-      }
+        if (!this.openedThisAttempt) {
+          void this.handleFailedUpgrade();
+          return;
+        }
 
-      this.handleOpenClose(code, reason);
-    };
-    ws.addEventListener("close", (event) => onClose(event.code, event.reason));
+        this.handleOpenClose(code, reason);
+      },
+    });
   }
 
   private sendSubscribe(sub: string, scope: Record<string, unknown>, cursor?: string): void {
-    const id = this.nextId++;
-    const msg: Record<string, unknown> = { v: 1, type: "subscribe", id, sub, scope };
+    const id = this.session.sendSubscribe(sub, scope, cursor);
     if (scope.kind === "node" || scope.kind === "executor") this.pendingSubscriptions.set(id, sub);
-    if (cursor) msg.cursor = cursor;
-    this.sendJson(msg);
   }
 
   private async handleFailedUpgrade(): Promise<void> {
     try {
-      const res = await fetch("/v1/mission-control/snapshot/attention", { redirect: "manual", signal: AbortSignal.timeout(5_000) });
-      if (res.type === "opaqueredirect" || res.status === 401 || res.status === 403) {
+      if (await probeUpgradeAuth("/v1/mission-control/snapshot/attention")) {
         this.stopForReauth();
         return;
       }
@@ -2034,12 +2000,8 @@ class MissionControlClient {
 
   private scheduleBackoff(): void {
     this.store.reconnecting = true;
-    const delay = reconnectDelay(this.backoffAttempt++);
     this.renderNow();
-    this.reconnectTimer = window.setTimeout(() => {
-      this.reconnectTimer = null;
-      this.connect();
-    }, delay);
+    this.session.scheduleReconnect(() => this.connect());
   }
 }
 
