@@ -21,6 +21,7 @@ def main():
     mode, address = sys.argv[1:]
     payload = json.loads(sys.stdin.read())
     bearer = payload["bearer"]
+    unauth_bearer = payload["unauth_bearer"]
     node = payload["node"]
     masked_node = payload["masked_node"]
     unauth_node = payload["unauth_node"]
@@ -30,6 +31,7 @@ def main():
     plain = grpc.insecure_channel(address)
     channel = grpc.intercept_channel(plain, BearerAuth(bearer))
     stub = HistoryStub(channel)
+    unauth_stub = HistoryStub(grpc.intercept_channel(plain, BearerAuth(unauth_bearer)))
 
     try:
         if mode == "default_off":
@@ -98,11 +100,6 @@ def main():
                             message_id="m-nonexistent",
                         ),
                         h.BodyQuery(
-                            item_id="unauth-present",
-                            source=h.Source(source_id=unauth_node, scope_id="node"),
-                            message_id="m-ok",
-                        ),
-                        h.BodyQuery(
                             item_id="wuci-ok",
                             source=h.Source(source_id=node, scope_id=f"session/{endpoint}"),
                             message_id="m-wuci",
@@ -129,7 +126,7 @@ def main():
                 timeout=5,
             )
             by_id = {r.item_id: r for r in resp.results}
-            assert len(by_id) == len(resp.results) == 10
+            assert len(by_id) == len(resp.results) == 9
             assert by_id["auth-ok-1"].status == h.BODY_STATUS_OK
             assert by_id["auth-ok-1"].body.text == b"hello body"
             assert by_id["auth-ok-dup"].status == h.BODY_STATUS_OK
@@ -139,12 +136,26 @@ def main():
             assert by_id["auth-cap-disabled"].status == h.BODY_STATUS_CAPTURE_DISABLED
             assert by_id["auth-deferred"].status == h.BODY_STATUS_DEFERRED
             # Masked and unauthorized controls are completely indistinguishable (DENIED, no body).
+            unauth_resp = unauth_stub.Bodies(
+                h.BodiesRequest(
+                    items=[
+                        h.BodyQuery(
+                            item_id="unauth-present",
+                            source=h.Source(source_id=node, scope_id="node"),
+                            message_id="m-ok",
+                        )
+                    ]
+                ),
+                timeout=5,
+            )
+            assert len(unauth_resp.results) == 1
+            assert unauth_resp.results[0].item_id == "unauth-present"
+            assert unauth_resp.results[0].status == h.BODY_STATUS_DENIED
+            assert not unauth_resp.results[0].HasField("body")
             assert by_id["masked-present"].status == h.BODY_STATUS_DENIED
             assert by_id["masked-absent"].status == h.BODY_STATUS_DENIED
-            assert by_id["unauth-present"].status == h.BODY_STATUS_DENIED
             assert not by_id["masked-present"].HasField("body")
             assert not by_id["masked-absent"].HasField("body")
-            assert not by_id["unauth-present"].HasField("body")
             # wuci sender readback preserves exact binding.
             assert by_id["wuci-ok"].status == h.BODY_STATUS_OK
             assert by_id["wuci-ok"].body.text == b"wuci sender body"

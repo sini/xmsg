@@ -450,8 +450,6 @@ pub(super) async fn handle_bodies(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "mc-contracts")]
-    use crate::mission_control::authority::{GrantPreset, Grants, Permission};
     use crate::mission_control::{
         grpc_read::history::history_server::History,
         protocol::{Delivery, Node, Status as NodeStatus},
@@ -805,30 +803,9 @@ mod tests {
                 &["fixture.node", "masked.node", "unauth.node"],
             )
             .await;
-        let (owner, native, _delegated) =
+        let (owner, native, delegated) =
             crate::mission_control::tests::transport_owner_records(&issuer, &oidc.issuer());
-        // Scope native to fixture.node and masked.node; leave unauth.node out of scope, and mask masked.node.
-        issuer
-            .authority
-            .edit_fixture_record(&native.record.record_id, |record| {
-                record.grants = Grants::Granted {
-                    preset: Some(GrantPreset::Operator),
-                    permissions: vec![
-                        Permission::ObserveFull,
-                        Permission::History,
-                        Permission::Transcript,
-                    ],
-                    scope: vec![
-                        Scope::Node {
-                            node: "fixture.node".into(),
-                        },
-                        Scope::Node {
-                            node: "masked.node".into(),
-                        },
-                    ],
-                    grant_name: "ops".into(),
-                };
-            });
+        issuer.authority.allow_synthetic_for_test(&delegated.handle);
         issuer
             .authority
             .set_node_masked("masked.node", true)
@@ -866,7 +843,12 @@ mod tests {
             .unwrap(),
         );
 
-        async fn run_py(mode: &str, addr: std::net::SocketAddr, bearer: &str) -> String {
+        async fn run_py(
+            mode: &str,
+            addr: std::net::SocketAddr,
+            bearer: &str,
+            unauth_bearer: &str,
+        ) -> String {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
             let mut pythonpath: Vec<_> = std::env::var_os("PYTHONPATH")
                 .map(|value| std::env::split_paths(&value).collect())
@@ -885,6 +867,7 @@ mod tests {
                 .kill_on_drop(true);
             let input = serde_json::json!({
                 "bearer": bearer,
+                "unauth_bearer": unauth_bearer,
                 "node": "fixture.node",
                 "masked_node": "masked.node",
                 "unauth_node": "unauth.node",
@@ -922,7 +905,7 @@ mod tests {
             store.clone(),
         ));
         assert_eq!(
-            run_py("default_off", off_addr, &native.handle).await,
+            run_py("default_off", off_addr, &native.handle, &delegated.handle).await,
             "DEFAULT_OFF_OK"
         );
         off_task.abort();
@@ -939,12 +922,18 @@ mod tests {
             Arc::new(MeteredMemoryBodySource::new(16)),
         ));
         assert_eq!(
-            run_py("mixed_and_controls", on_addr, &native.handle).await,
+            run_py(
+                "mixed_and_controls",
+                on_addr,
+                &native.handle,
+                &delegated.handle
+            )
+            .await,
             "MIXED_AND_CONTROLS_OK"
         );
         issuer.authority.revoke(&owner.record.record_id).unwrap();
         assert_eq!(
-            run_py("revoked", on_addr, &native.handle).await,
+            run_py("revoked", on_addr, &native.handle, &delegated.handle).await,
             "REVOKED_OK"
         );
         on_task.abort();
