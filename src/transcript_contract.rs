@@ -6,12 +6,88 @@
 
 #![allow(dead_code)]
 
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 
 pub(crate) const MAX_PAGE_ROWS: usize = 50;
 pub(crate) const MAX_PAGE_BYTES: usize = 192 * 1024;
 pub(crate) const MAX_TAIL_READ_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_WATCH_QUEUE_ROWS: usize = 256;
+pub(crate) const MAX_CURSOR_BYTES: usize = 4096;
+
+/// Scope, actor/projection, epoch, and ordering binding for opaque READ-contract cursors.
+/// A cursor never acts as a permission grant; callers must reauthorize at Page/Watch release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CursorBinding {
+    pub scope: String,
+    pub projection_digest: [u8; 32],
+    pub epoch: String,
+    pub order: Order,
+}
+
+impl CursorBinding {
+    pub(crate) fn digest(&self) -> String {
+        let mut h = Sha256::new();
+        h.update(self.scope.as_bytes());
+        h.update([0]);
+        h.update(self.projection_digest);
+        h.update(self.epoch.as_bytes());
+        h.update([match self.order {
+            Order::Unspecified => 0,
+            Order::NewestFirst => 1,
+            Order::OldestFirst => 2,
+        }]);
+        hex::encode(h.finalize())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoundCursor {
+    pub binding_digest: String,
+    pub snapshot_id: u64,
+    pub watermark: u64,
+    pub position: usize,
+}
+
+impl BoundCursor {
+    pub(crate) fn encode(&self, binding: &CursorBinding) -> Vec<u8> {
+        format!(
+            "v1:{}:{}:{}:{}",
+            binding.digest(),
+            self.snapshot_id,
+            self.watermark,
+            self.position
+        )
+        .into_bytes()
+    }
+
+    pub(crate) fn decode_verified(raw: &[u8], expected: &CursorBinding) -> Option<Self> {
+        if raw.is_empty() || raw.len() > MAX_CURSOR_BYTES {
+            return None;
+        }
+        let text = std::str::from_utf8(raw).ok()?;
+        let mut parts = text.split(':');
+        if parts.next()? != "v1" {
+            return None;
+        }
+        let digest = parts.next()?.to_owned();
+        if digest != expected.digest() {
+            return None;
+        }
+        let snapshot_id = parts.next()?.parse::<u64>().ok()?;
+        let watermark = parts.next()?.parse::<u64>().ok()?;
+        let position = parts.next()?.parse::<usize>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            binding_digest: digest,
+            snapshot_id,
+            watermark,
+            position,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Order {
