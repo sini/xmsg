@@ -222,7 +222,7 @@ export function choiceReceiptLabel(
 }
 
 /** Delivery wording for an exact approval decision from `attention.last_decision`, or `""` when absent. */
-export function decisionDelivery(approvalId: string, last: ExecutorAttention["last_decision"]): string {
+export function decisionDelivery(approvalId: string, last: ExecutorSessionRow["attention"]["last_decision"]): string {
   const d = last && last.approval_id === approvalId ? last.delivery : "";
   return d === "submitted" ? "Response submitted" : d === "unknown" ? "Delivery unknown" : d ? "Not submitted" : "";
 }
