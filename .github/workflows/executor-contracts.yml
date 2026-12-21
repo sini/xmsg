@@ -46,14 +46,14 @@ permissions:
   contents: read
 jobs:
   contracts:
-    if: ${{ inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on' }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     outputs:
       verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
     strategy:
       fail-fast: false
       matrix:
         os: ${{ (inputs.train_sha != '' && !inputs.include_macos) && fromJSON('["ubuntu-latest"]') || (inputs.train_sha != '' && !inputs.include_linux) && fromJSON('["macos-latest"]') || fromJSON('["ubuntu-latest","macos-latest"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'macos-latest' && fromJSON(vars.XMSG_MACOS_RUNS_ON || '"macos-latest"') || matrix.os }}
     timeout-minutes: 60
     env:
       CARGO_BUILD_JOBS: 4

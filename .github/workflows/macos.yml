@@ -56,13 +56,12 @@ concurrency:
 
 jobs:
   package:
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) && (!inputs.test_planes_only) }}
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!inputs.lock_probe) && (!inputs.test_planes_only) }}
     outputs:
       verified_sha: ${{ steps.verify_sha.outputs.verified_sha }}
-    # Apple Silicon. `-latest` tracks the macOS users run and follows the
-    # repository's `ubuntu-latest`; an image migration is the breakage this job
-    # exists to catch.
-    runs-on: macos-latest
+    # Apple Silicon. Defaults to hosted `macos-latest`; `vars.XMSG_MACOS_RUNS_ON`
+    # can select the self-hosted `patch-xmsg` runner.
+    runs-on: ${{ fromJSON(vars.XMSG_MACOS_RUNS_ON || '"macos-latest"') }}
     timeout-minutes: 90
     defaults:
       run:
@@ -96,6 +95,7 @@ jobs:
       # gen-harness's `nix` column pin (evaluators.yml), upstream Nix like a
       # stock darwin install.
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        if: ${{ runner.environment != 'self-hosted' }}
         with:
           install_url: https://releases.nixos.org/nix/nix-2.35.2/install
           github_access_token: ${{ github.token }}
@@ -111,6 +111,7 @@ jobs:
       # step re-uploads what the job just downloaded.
 
       - name: Configure Attic substituter
+        if: ${{ runner.environment != 'self-hosted' }}
         env:
           ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
         run: |
@@ -247,8 +248,8 @@ jobs:
           echo "::warning::Attic cache ci publication failed; attempts started: ${{ steps.attic_publish.outputs.attempts || 'unknown' }}"
 
   tests:
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe || inputs.test_planes_only) }}
-    runs-on: macos-latest
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!inputs.lock_probe || inputs.test_planes_only) }}
+    runs-on: ${{ fromJSON(vars.XMSG_MACOS_RUNS_ON || '"macos-latest"') }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -283,6 +284,7 @@ jobs:
       # gen-harness's `nix` column pin (evaluators.yml), upstream Nix like a
       # stock darwin install.
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        if: ${{ runner.environment != 'self-hosted' }}
         with:
           install_url: https://releases.nixos.org/nix/nix-2.35.2/install
           github_access_token: ${{ github.token }}
@@ -298,6 +300,7 @@ jobs:
       # step re-uploads what the job just downloaded.
 
       - name: Configure Attic substituter
+        if: ${{ runner.environment != 'self-hosted' }}
         env:
           ATTIC_PUBLIC_KEY: ${{ vars.ATTIC_PUBLIC_KEY }}
         run: |
@@ -357,8 +360,8 @@ jobs:
   # Native cargo test, outside any nix build: the runner's default TMPDIR (under the
   # /var -> private/var symlink) exposes path bugs the nix build directory hides.
   native-tests:
-    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (!inputs.lock_probe) && (!inputs.test_planes_only) }}
-    runs-on: macos-latest
+    if: ${{ (inputs.train_sha != '' || github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (!inputs.lock_probe) && (!inputs.test_planes_only) }}
+    runs-on: ${{ fromJSON(vars.XMSG_MACOS_RUNS_ON || '"macos-latest"') }}
     timeout-minutes: 90
     env:
       CARGO_BUILD_JOBS: 4
@@ -557,8 +560,8 @@ jobs:
         run: cargo test --locked --no-fail-fast
 
   lock-probe:
-    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name == 'workflow_dispatch' && inputs.lock_probe) && (!inputs.test_planes_only) }}
-    runs-on: macos-latest
+    if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch' && inputs.lock_probe) && (!inputs.test_planes_only) }}
+    runs-on: ${{ fromJSON(vars.XMSG_MACOS_RUNS_ON || '"macos-latest"') }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
