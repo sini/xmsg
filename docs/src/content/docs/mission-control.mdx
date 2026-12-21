@@ -717,6 +717,18 @@ readback) with per-item `item_id` disambiguation, source-owned authorization, an
 pre-return grant/mask recheck. Old peers or disabled endpoints report explicit
 `UNIMPLEMENTED` / `unsupported` rather than silently downgrading to private JSON.
 
+**Staged `History.TranscriptPage` and `History.WatchTranscript` reads (default off).** The
+canonical `xmsg.history.v1.History.TranscriptPage` and `xmsg.history.v1.History.WatchTranscript`
+RPCs expose tail-first paged transcript reads and live transcript streaming over the existing
+source-owned `harness_transcript` / `harness_live` reader path. Authorization and source pinning
+(`Class::Browser | Class::Native` and session scope) run before adapter capability checks so
+unauthorized callers receive uniform refusal before capability or source details. Pages enforce a
+50-row / 192 KiB cap and presence-aware `TranscriptOrder`, `live_before` fences initial history to
+live replay without gaps or overlap, `Ready` watermarks never advance an applied client cursor,
+open-stream revocation stops release immediately and drops unsent buffered rows, and disabled or
+pre-contract peers report explicit `UNIMPLEMENTED` / `TRANSCRIPT_STATUS_UNSUPPORTED` without silent
+fallback.
+
 <Status id="mission-control.next-requests" />
 
 The preview shows a request in the conversation it belongs to. It reads the existing executor state and
