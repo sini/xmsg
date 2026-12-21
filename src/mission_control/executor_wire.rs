@@ -348,6 +348,14 @@ pub(crate) struct PendingApprovalSummary {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct LastDecisionSummary {
+    pub approval_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ExecutorAttention {
     pub state: AttentionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,6 +365,8 @@ pub(crate) struct ExecutorAttention {
     pub refused_permissions: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_approval: Option<PendingApprovalSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_decision: Option<LastDecisionSummary>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1145,6 +1155,20 @@ impl ExecutorPoller {
                                         approval_ref: p.approval_ref.map(|s| bound_str(&s)),
                                         action: p.action.and_then(ActionSummary::revalidated),
                                     }),
+                                last_decision: item.status.attention.last_decision.and_then(|v| {
+                                    let approval_id = v.get("approval_id")?.as_str()?;
+                                    let delivery = v
+                                        .get("delivery")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|d| {
+                                            matches!(*d, "submitted" | "unknown" | "not_submitted")
+                                        })
+                                        .map(bound_str);
+                                    Some(LastDecisionSummary {
+                                        approval_id: bound_str(approval_id),
+                                        delivery,
+                                    })
+                                }),
                             },
                             ready: item.status.ready,
                             address: item.status.address.map(|s| bound_str(&s)),
@@ -3954,6 +3978,46 @@ mod tests {
             Some(LastChoice {
                 choice_id: "c".repeat(32),
                 state: "response_submitted".into()
+            })
+        );
+    }
+
+    #[test]
+    fn mc_attention_last_decision_carries_optional_delivery() {
+        let base: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/vectors/executor-lifecycle/v1/list_reply_choice_answered.json"
+        ))
+        .unwrap();
+        let mut with_delivery = base.clone();
+        with_delivery["list"]["sessions"][0]["status"]["attention"]["last_decision"] = serde_json::json!({
+            "approval_id": "appr-1",
+            "decision": "allow_once",
+            "decider": {"kind": "approval_channel", "door": "approval_channel"},
+            "decided_at": 170,
+            "delivery": "unknown",
+        });
+        let row = interrupt_row(&with_delivery.to_string(), "vec-list-choice-answered");
+        assert_eq!(
+            row.attention.last_decision,
+            Some(LastDecisionSummary {
+                approval_id: "appr-1".into(),
+                delivery: Some("unknown".into()),
+            })
+        );
+
+        let mut legacy = base;
+        legacy["list"]["sessions"][0]["status"]["attention"]["last_decision"] = serde_json::json!({
+            "approval_id": "appr-legacy",
+            "decision": "allow_once",
+            "decider": {"kind": "approval_channel", "door": "approval_channel"},
+            "decided_at": 170,
+        });
+        let legacy_row = interrupt_row(&legacy.to_string(), "vec-list-choice-answered");
+        assert_eq!(
+            legacy_row.attention.last_decision,
+            Some(LastDecisionSummary {
+                approval_id: "appr-legacy".into(),
+                delivery: None,
             })
         );
     }

@@ -2,7 +2,7 @@ import { clearNextReturn, isNextBookmark, keepNextBookmark, nextReturn } from ".
 import type { Client, ChoiceTarget } from "./client.ts";
 import { choiceRequestKey, decisionKey, exactConversationHash, requestCoverage, requestsHref, sanitize,
   type Conversation, type PendingRequest } from "./model.ts";
-import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady } from "../../mc-roster/src/commands.ts";
+import { choiceClosedLabel, choiceDelivery, choiceReceiptLabel, choiceSubmitReady, decisionDelivery } from "../../mc-roster/src/commands.ts";
 import { nodeRequestKey } from "./node.tsx";
 import { createReviews } from "./reviews.tsx";
 export { createReviews };
@@ -86,6 +86,9 @@ export function createInbox(deps: typeof import("./app.tsx").inboxDeps) {
             recent.push({ key: `${node}:${row.session_id}:${row.generation}:${row.last_choice.choice_id}`,
               label: `${name} · ${choiceDelivery(row.last_choice.choice_id, row.last_choice)}` });
           }
+          const ld = row.attention.last_decision;
+          const ldd = ld && decisionDelivery(ld.approval_id, ld);
+          if (ldd) recent.push({ key: `${node}:${row.session_id}:${row.generation}:${ld.approval_id}`, label: `${name} · ${ldd}` });
         }
       }
     }

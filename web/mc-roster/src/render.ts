@@ -2,7 +2,7 @@ import { renderPaneSnapshot } from "./pane-snapshot.ts";
 import { legacyTranscriptNotice } from "./harness-pages.ts";
 import { TrafficGraphRenderer, TRAFFIC_WINDOW_MS, trafficRows, trafficWindowLabel, type TrafficSelection } from "./traffic-graph.ts";
 import {
-  approvalDecisionKey, choiceClosedLabel, choiceKey, choiceReceiptLabel, choiceSubmitReady, executorCommandEnabled, interruptReason,
+  approvalDecisionKey, choiceClosedLabel, choiceKey, choiceReceiptLabel, choiceSubmitReady, decisionDelivery, executorCommandEnabled, interruptReason,
   restartReason, reviewText, workReadiness, nativeSubmission, NOT_WRITTEN,
 } from "./commands.ts";
 import type { ChoiceUi, CommandState, ExecutorCommand, LaunchDraft } from "./commands.ts";
@@ -1486,9 +1486,18 @@ export class RosterRenderer {
               } else if (decState.state === "checking") {
                 label = decState.code === "pending" ? "Decision pending" : "Checking previous decision…";
               } else if (decState.state === "admitted") {
-                label = "Decision recorded";
+                const d = decisionDelivery(approvalRef, sess.attention.last_decision);
+                label = d === "Delivery unknown" ? "Delivery unknown" : d ? `Decision recorded · ${d}` : "Decision recorded";
+                if (d === "Delivery unknown" && cb.onCheckDecision) {
+                  const check = el("button", "mc-btn mc-btn-small", "Check status");
+                  check.type = "button";
+                  check.disabled = !store.wsOpen || !store.subs.get("fleet")?.synced;
+                  check.addEventListener("click", () => cb.onCheckDecision?.(decState.requestId));
+                  row.appendChild(check);
+                }
               } else if (decState.state === "effect_unknown") {
-                label = "Decision outcome unknown";
+                const d = decisionDelivery(approvalRef, sess.attention.last_decision);
+                label = d === "Delivery unknown" ? "Delivery unknown" : d ? `Decision outcome unknown · ${d}` : "Decision outcome unknown";
                 if (cb.onCheckDecision) {
                   const check = el("button", "mc-btn mc-btn-small", "Check status");
                   check.type = "button";

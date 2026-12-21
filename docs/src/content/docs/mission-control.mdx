@@ -1069,7 +1069,12 @@ Mission Control refreshes it server-side by the same operation ID via read-only
 re-arming; never replayed). If the executor reports `not_written`, the receipt
 updates in place; if the bounded deadline expires without confirmation, the
 receipt shows **unknown (executor didn't confirm)** with its `request_id` (and
-a later reconnect or `lookup` can still settle it). The detail's readiness line
+a later reconnect or `lookup` can still settle it). For an approval decision,
+when `attention.last_decision` reports `delivery` (`submitted`, `unknown` or
+`not_submitted`) for the matching `approval_id`, Mission Control shows **Response
+submitted**, **Delivery unknown** (with **Check status** refreshing by the same
+operation ID, never resending) or **Not submitted**; older executors that omit
+`delivery` render without extra wording. The detail's readiness line
 then follows the executor's own
 interrupt record and `ready_for_work`, never bus registration:
 

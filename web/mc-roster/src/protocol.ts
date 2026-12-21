@@ -534,6 +534,7 @@ export interface ExecutorAttention {
   not_supported: ("awaiting_answer" | "scheduled_wake")[];
   refused_permissions: number;
   pending_approval?: ExecutorPendingApproval;
+  last_decision?: { approval_id: string; delivery?: string };
   blocked?: ExecutorAttentionBlock | null;
   stall?: {
     reason: ExecutorStallReason;
@@ -1450,47 +1451,48 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         "binding",
       ]),
     );
+    const a = "executor.session.attention";
     const att = asObject(
       s.attention,
-      "executor.session.attention",
-      new Set(["state", "stop_reason", "not_supported", "refused_permissions", "pending_approval", "blocked", "stall"]),
+      a,
+      new Set(["state", "stop_reason", "not_supported", "refused_permissions", "pending_approval", "last_decision", "blocked", "stall"]),
     );
     const attention: ExecutorAttention = {
-      state: asEnum(att.state, EXECUTOR_ATTENTION_STATES, "executor.session.attention.state"),
-      stop_reason: att.stop_reason === null ? null : asString(att.stop_reason, "executor.session.attention.stop_reason"),
-      not_supported: asArray(att.not_supported, "executor.session.attention.not_supported").map((sig) =>
-        asEnum(sig, EXECUTOR_SIGNALS, "executor.session.attention.not_supported[]"),
+      state: asEnum(att.state, EXECUTOR_ATTENTION_STATES, `${a}.state`),
+      stop_reason: att.stop_reason === null ? null : asString(att.stop_reason, `${a}.stop_reason`),
+      not_supported: asArray(att.not_supported, `${a}.not_supported`).map((sig) =>
+        asEnum(sig, EXECUTOR_SIGNALS, `${a}.not_supported[]`),
       ),
-      refused_permissions: asInt(att.refused_permissions, "executor.session.attention.refused_permissions", 0),
+      refused_permissions: asInt(att.refused_permissions, `${a}.refused_permissions`, 0),
     };
     if (att.stall !== undefined) {
-      const stall = asObject(att.stall, "executor.session.attention.stall", new Set(["reason", "last_activity", "notice_registration_refused", "notice_exhausted"]));
+      const stall = asObject(att.stall, `${a}.stall`, new Set(["reason", "last_activity", "notice_registration_refused", "notice_exhausted"]));
       attention.stall = {
-        reason: asEnum<ExecutorStallReason>(stall.reason, STALL_REASONS, "executor.session.attention.stall.reason"),
-        last_activity: asInt(stall.last_activity, "executor.session.attention.stall.last_activity", 0),
+        reason: asEnum<ExecutorStallReason>(stall.reason, STALL_REASONS, `${a}.stall.reason`),
+        last_activity: asInt(stall.last_activity, `${a}.stall.last_activity`, 0),
       };
       if (stall.notice_registration_refused !== undefined) {
-        attention.stall.notice_registration_refused = asBool(stall.notice_registration_refused, "executor.session.attention.stall.notice_registration_refused");
+        attention.stall.notice_registration_refused = asBool(stall.notice_registration_refused, `${a}.stall.notice_registration_refused`);
       }
       if (stall.notice_exhausted !== undefined) {
-        attention.stall.notice_exhausted = asBool(stall.notice_exhausted, "executor.session.attention.stall.notice_exhausted");
+        attention.stall.notice_exhausted = asBool(stall.notice_exhausted, `${a}.stall.notice_exhausted`);
       }
     }
     if (att.pending_approval !== undefined && att.pending_approval !== null) {
       const pa = asObject(
         att.pending_approval,
-        "executor.session.attention.pending_approval",
+        `${a}.pending_approval`,
         new Set(["tool_label", "expires_at", "approval_ref", "action"]),
       );
       attention.pending_approval = {
-        tool_label: asString(pa.tool_label, "executor.session.attention.pending_approval.tool_label"),
-        expires_at: asInt(pa.expires_at, "executor.session.attention.pending_approval.expires_at", 0),
+        tool_label: asString(pa.tool_label, `${a}.pending_approval.tool_label`),
+        expires_at: asInt(pa.expires_at, `${a}.pending_approval.expires_at`, 0),
         ...(pa.approval_ref !== undefined
-          ? { approval_ref: asString(pa.approval_ref, "executor.session.attention.pending_approval.approval_ref") }
+          ? { approval_ref: asString(pa.approval_ref, `${a}.pending_approval.approval_ref`) }
           : {}),
       };
       if (pa.action !== undefined && pa.action !== null) {
-        const ctx = "executor.session.attention.pending_approval.action";
+        const ctx = `${a}.pending_approval.action`;
         const act = asObject(pa.action, ctx, new Set(["subject", "more", "withheld"]));
         attention.pending_approval.action = {
           more: asInt(act.more, `${ctx}.more`, 0, 999),
@@ -1499,15 +1501,23 @@ function decodeExecutorView(raw: unknown): ExecutorView {
         };
       }
     }
+    if (att.last_decision !== undefined && att.last_decision !== null) {
+      const c = `${a}.last_decision`;
+      const ld = asObject(att.last_decision, c, new Set(["approval_id", "delivery"]));
+      attention.last_decision = {
+        approval_id: asString(ld.approval_id, `${c}.approval_id`),
+        ...(ld.delivery !== undefined ? { delivery: asString(ld.delivery, `${c}.delivery`) } : {}),
+      };
+    }
     if (att.blocked !== undefined && att.blocked !== null) {
       const blocked = asObject(
         att.blocked,
-        "executor.session.attention.blocked",
+        `${a}.blocked`,
         new Set(["reason", "screen"]),
       );
       attention.blocked = {
-        reason: asEnum(blocked.reason, new Set(["owner_onboarding_required"] as const), "executor.session.attention.blocked.reason"),
-        screen: asEnum(blocked.screen, new Set(["theme", "terms", "login"] as const), "executor.session.attention.blocked.screen"),
+        reason: asEnum(blocked.reason, new Set(["owner_onboarding_required"] as const), `${a}.blocked.reason`),
+        screen: asEnum(blocked.screen, new Set(["theme", "terms", "login"] as const), `${a}.blocked.screen`),
       };
     }
     const row: ExecutorSessionRow = {

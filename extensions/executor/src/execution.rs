@@ -712,13 +712,22 @@ fn attention(
         ),
         None => (0, None),
     };
-    let last_decision = db.query_row("SELECT d.approval_id,d.decision,d.decider,(SELECT MAX(at) FROM audit WHERE request_id=d.approval_id AND event='native_decision_recorded') FROM decisions d WHERE d.session_id=?1 AND d.generation=?2 AND d.decision!='\"refused\"' ORDER BY d.rowid DESC LIMIT 1",params![session,generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?))).optional().map_err(crate::journal::metadata_error)?.map(|(approval_id,decision,decider,decided_at)| -> Result<_, ErrorCode> {
+    let last_decision = db.query_row("SELECT d.approval_id,d.decision,d.decider,(SELECT MAX(at) FROM audit WHERE request_id=d.approval_id AND event='native_decision_recorded'),(SELECT state FROM native_pending WHERE approval_id=d.approval_id) FROM decisions d WHERE d.session_id=?1 AND d.generation=?2 AND d.decision!='\"refused\"' ORDER BY d.rowid DESC LIMIT 1",params![session,generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,Option<String>>(4)?))).optional().map_err(crate::journal::metadata_error)?.map(|(approval_id,decision,decider,decided_at,pending_state)| -> Result<_, ErrorCode> {
+        let delivery = match pending_state.as_deref() {
+            Some("response_submitted") => Some(crate::approval::ApprovalDelivery::Submitted),
+            Some("unknown") => Some(crate::approval::ApprovalDelivery::Unknown),
+            Some(
+                "pending" | "decision_recorded" | "response_submitting" | "cancelled" | "expired"
+                | "withdrawn" | "turn_ended",
+            ) => Some(crate::approval::ApprovalDelivery::NotSubmitted),
+            _ => None,
+        };
         Ok(crate::approval::LastDecision {
             approval_id,
             decision: serde_json::from_str(&decision).map_err(storage)?,
             decider: serde_json::from_str(&decider).map_err(storage)?,
             decided_at,
-            delivery: None,
+            delivery,
         })
     }).transpose()?;
     let pending_approval = if attention_state == AttentionState::AwaitingApproval {

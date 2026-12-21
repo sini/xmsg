@@ -4676,26 +4676,75 @@ fn interrupted_approval_after_frame_before_final_commit_never_resends() {
 }
 
 #[test]
-fn approval_delivery_reader_accepts_staged_metadata_without_emitting_it() {
+fn last_decision_populates_delivery_and_tolerates_legacy_omission() {
     let mut f = fixture();
     let call = pending_decision(&mut f);
+    let approval_id = call.confirmation.approval_id.clone();
     f.service
         .native_approval(peer(), APPROVAL_PROOF, call)
         .unwrap();
-    let status = attention_status(&f);
-    let mut wire = serde_json::to_value(&status).unwrap();
-    let decision = &mut wire["attention"]["last_decision"];
-    assert!(decision.get("delivery").is_none());
-    decision["delivery"] = serde_json::json!("unknown");
-    let decoded: crate::protocol::StatusReport = serde_json::from_value(wire).unwrap();
-    let outgoing = serde_json::to_value(&decoded).unwrap();
-    assert!(outgoing["attention"]["last_decision"]
-        .get("delivery")
-        .is_none());
+    // Before response submission, native_pending is in decision_recorded -> not_submitted.
     assert_eq!(
-        decoded.attention.last_decision.unwrap().delivery,
-        Some(crate::approval::ApprovalDelivery::Unknown)
+        attention_status(&f)
+            .attention
+            .last_decision
+            .unwrap()
+            .delivery,
+        Some(crate::approval::ApprovalDelivery::NotSubmitted)
     );
+    // Older executor omitting `delivery` still decodes cleanly with `delivery: None`.
+    let status = attention_status(&f);
+    let mut legacy_wire = serde_json::to_value(&status).unwrap();
+    legacy_wire["attention"]["last_decision"]
+        .as_object_mut()
+        .unwrap()
+        .remove("delivery");
+    let legacy_decoded: crate::protocol::StatusReport =
+        serde_json::from_value(legacy_wire).unwrap();
+    assert_eq!(
+        legacy_decoded.attention.last_decision.unwrap().delivery,
+        None
+    );
+
+    // Transitioning native_pending.state updates LastDecision.delivery for the exact approval.
+    for (db_state, expected, wire_str) in [
+        (
+            "unknown",
+            crate::approval::ApprovalDelivery::Unknown,
+            "unknown",
+        ),
+        (
+            "response_submitted",
+            crate::approval::ApprovalDelivery::Submitted,
+            "submitted",
+        ),
+        (
+            "cancelled",
+            crate::approval::ApprovalDelivery::NotSubmitted,
+            "not_submitted",
+        ),
+    ] {
+        f.service
+            .journal
+            .lock()
+            .unwrap()
+            .db
+            .execute(
+                "UPDATE native_pending SET state=?2 WHERE approval_id=?1",
+                rusqlite::params![approval_id, db_state],
+            )
+            .unwrap();
+        let current = attention_status(&f);
+        assert_eq!(
+            current.attention.last_decision.as_ref().unwrap().delivery,
+            Some(expected)
+        );
+        let serialized = serde_json::to_value(&current).unwrap();
+        assert_eq!(
+            serialized["attention"]["last_decision"]["delivery"],
+            serde_json::json!(wire_str)
+        );
+    }
 }
 
 fn decision_count(f: &Fixture) -> i64 {
@@ -4768,7 +4817,7 @@ fn an_approval_channel_decision_records_its_decider_and_status_shows_it() {
                 carrier: None,
             },
             decided_at: Some(103),
-            delivery: None,
+            delivery: Some(crate::approval::ApprovalDelivery::NotSubmitted),
         })
     );
 }

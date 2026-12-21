@@ -95,6 +95,10 @@ pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut
         && issuer
             .commands
             .executor_command_allowed(record, "choose", &view.node);
+    let may_decide = record.class != super::authority::Class::Community
+        && issuer
+            .commands
+            .executor_command_allowed(record, "decide", &view.node);
     // Only the owner receives conversation bindings, revalidated against the current node record.
     let show_binding = matches!(record.grants, Grants::Owner);
     if show_binding {
@@ -110,6 +114,9 @@ pub(super) fn project_executor_view(issuer: &Issuer, record: &Record, view: &mut
         if !may_choose {
             session.pending_choice = None;
             session.last_choice = None;
+        }
+        if !may_decide {
+            session.attention.last_decision = None;
         }
         if let Some(approval) = session.attention.pending_approval.as_mut() {
             if approval.action.is_some()
