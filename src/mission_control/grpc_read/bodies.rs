@@ -572,7 +572,12 @@ mod tests {
                 .await;
         let dir = tempfile::tempdir().unwrap();
         let (issuer, _fixture, _double) =
-            crate::mission_control::tests::command_double_transport_fixture(&oidc, &dir).await;
+            crate::mission_control::tests::command_double_transport_fixture_for_nodes(
+                &oidc,
+                &dir,
+                &["fixture.node", "masked.node", "unauth.node"],
+            )
+            .await;
         let (_owner, native, _delegated) =
             crate::mission_control::tests::transport_owner_records(&issuer, &oidc.issuer());
         let hub = Arc::new(ReadHub::new(&Default::default()).unwrap());
@@ -734,7 +739,12 @@ mod tests {
                 .await;
         let dir = tempfile::tempdir().unwrap();
         let (issuer, _fixture, _double) =
-            crate::mission_control::tests::command_double_transport_fixture(&oidc, &dir).await;
+            crate::mission_control::tests::command_double_transport_fixture_for_nodes(
+                &oidc,
+                &dir,
+                &["fixture.node", "masked.node", "unauth.node"],
+            )
+            .await;
         let (owner, native, _delegated) =
             crate::mission_control::tests::transport_owner_records(&issuer, &oidc.issuer());
         let hub = Arc::new(ReadHub::new(&Default::default()).unwrap());
@@ -789,7 +799,12 @@ mod tests {
                 .await;
         let dir = tempfile::tempdir().unwrap();
         let (issuer, _fixture, _double) =
-            crate::mission_control::tests::command_double_transport_fixture(&oidc, &dir).await;
+            crate::mission_control::tests::command_double_transport_fixture_for_nodes(
+                &oidc,
+                &dir,
+                &["fixture.node", "masked.node", "unauth.node"],
+            )
+            .await;
         let (owner, native, _delegated) =
             crate::mission_control::tests::transport_owner_records(&issuer, &oidc.issuer());
         // Scope native to fixture.node and masked.node; leave unauth.node out of scope, and mask masked.node.
