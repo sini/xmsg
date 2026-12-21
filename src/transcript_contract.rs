@@ -97,7 +97,23 @@ impl WatchStream {
     }
 }
 
-/// Bounded, source-owned transcript state used to enforce fence, cursor, gap, and revocation rules.
+/// Contract boundary implemented over the existing `harness_transcript` / `observe::harness_live`
+/// readers so the WS route and `History.{TranscriptPage, WatchTranscript}` RPCs share one read path.
+pub(crate) trait TranscriptBackend {
+    fn page(
+        &self,
+        source_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        order: Order,
+        live_before: Option<&Checkpoint>,
+    ) -> PageSlice;
+
+    fn open_watch(&mut self, after: Option<&Checkpoint>) -> WatchStream;
+}
+
+/// Bounded in-memory test double for contract unit tests (`#[cfg(test)]` only).
+#[cfg(test)]
 pub(crate) struct TranscriptSource {
     source_id: String,
     incarnation: String,
@@ -110,6 +126,7 @@ pub(crate) struct TranscriptSource {
     queue_cap: usize,
 }
 
+#[cfg(test)]
 impl TranscriptSource {
     pub(crate) fn new(source_id: impl Into<String>, incarnation: impl Into<String>) -> Self {
         Self {
@@ -367,6 +384,24 @@ impl TranscriptSource {
     pub(crate) fn install_watch(&mut self, after: Option<&Checkpoint>) {
         let stream = self.open_watch(after);
         self.watch = Some(stream);
+    }
+}
+
+#[cfg(test)]
+impl TranscriptBackend for TranscriptSource {
+    fn page(
+        &self,
+        source_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        order: Order,
+        live_before: Option<&Checkpoint>,
+    ) -> PageSlice {
+        TranscriptSource::page(self, source_id, cursor, limit, order, live_before)
+    }
+
+    fn open_watch(&mut self, after: Option<&Checkpoint>) -> WatchStream {
+        TranscriptSource::open_watch(self, after)
     }
 }
 
