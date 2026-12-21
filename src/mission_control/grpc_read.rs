@@ -33,6 +33,7 @@ mod descriptor;
 #[cfg(feature = "mc-contracts")]
 pub(super) mod edge;
 mod socket;
+mod transcripts;
 mod history {
     tonic::include_proto!("xmsg.history.v1");
 }
@@ -49,6 +50,7 @@ struct Reads {
     store: Arc<Store>,
     session: Option<(Record, Arc<super::authority::Live>)>,
     bodies: Option<Arc<dyn bodies::BodySource>>,
+    transcripts: Option<Arc<dyn transcripts::TranscriptSource>>,
 }
 
 struct Access {
@@ -409,7 +411,7 @@ impl Reads {
 impl History for Reads {
     type PageStream = Output<Frame>;
     type WatchStream = Output<Frame>;
-    type WatchTranscriptStream = Output<history::TranscriptFrame>;
+    type WatchTranscriptStream = transcripts::TranscriptStream;
     async fn describe(
         &self,
         req: Request<history::Source>,
@@ -431,6 +433,10 @@ impl History for Reads {
         ];
         if self.bodies.is_some() {
             supported.push(history::Operation::Bodies.into());
+        }
+        if self.transcripts.is_some() {
+            supported.push(history::Operation::TranscriptPage.into());
+            supported.push(history::Operation::WatchTranscript.into());
         }
         a.release(Response::new(history::Capabilities { supported }))
     }
@@ -603,20 +609,16 @@ impl History for Reads {
 
     async fn transcript_page(
         &self,
-        _req: Request<history::TranscriptPageRequest>,
+        req: Request<history::TranscriptPageRequest>,
     ) -> Result<Response<history::TranscriptPageResponse>, Status> {
-        Err(Status::unimplemented(
-            "transcript READ contract pending integration",
-        ))
+        transcripts::handle_transcript_page(self, req).await
     }
 
     async fn watch_transcript(
         &self,
-        _req: Request<history::WatchTranscriptRequest>,
+        req: Request<history::WatchTranscriptRequest>,
     ) -> Result<Response<Self::WatchTranscriptStream>, Status> {
-        Err(Status::unimplemented(
-            "transcript READ contract pending integration",
-        ))
+        transcripts::handle_watch_transcript(self, req).await
     }
     async fn bodies(
         &self,
@@ -759,7 +761,7 @@ pub(crate) async fn serve(
     hub: Arc<ReadHub>,
     store: Arc<Store>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, None).await
+    serve_inner(listener, issuer, hub, store, None, None).await
 }
 
 #[cfg(all(test, feature = "mc-contracts"))]
@@ -770,7 +772,18 @@ pub(crate) async fn serve_with_bodies(
     store: Arc<Store>,
     bodies: Arc<dyn bodies::BodySource>,
 ) -> Result<(), tonic::transport::Error> {
-    serve_inner(listener, issuer, hub, store, Some(bodies)).await
+    serve_inner(listener, issuer, hub, store, Some(bodies), None).await
+}
+
+#[cfg(all(test, feature = "mc-contracts"))]
+pub(self) async fn serve_with_transcripts(
+    listener: tokio::net::TcpListener,
+    issuer: Arc<Issuer>,
+    hub: Arc<ReadHub>,
+    store: Arc<Store>,
+    transcripts: Arc<dyn transcripts::TranscriptSource>,
+) -> Result<(), tonic::transport::Error> {
+    serve_inner(listener, issuer, hub, store, None, Some(transcripts)).await
 }
 
 async fn serve_inner(
@@ -779,6 +792,7 @@ async fn serve_inner(
     hub: Arc<ReadHub>,
     store: Arc<Store>,
     bodies: Option<Arc<dyn bodies::BodySource>>,
+    transcripts: Option<Arc<dyn transcripts::TranscriptSource>>,
 ) -> Result<(), tonic::transport::Error> {
     let incoming = TcpListenerStream::new(listener).map(|s| s.and_then(socket::Socket::new));
     let service = Reads {
@@ -787,6 +801,7 @@ async fn serve_inner(
         store,
         session: None,
         bodies,
+        transcripts,
     };
     let router = Server::builder()
         .add_service(history::history_server::HistoryServer::new(service.clone()))
