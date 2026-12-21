@@ -606,6 +606,7 @@ mod tests {
             store,
             session: Some((native.record, live)),
             bodies: None,
+            transcripts: None,
         };
         let caps = reads
             .describe(Request::new(super::super::history::Source {
@@ -671,6 +672,7 @@ mod tests {
                 store,
                 session: Some((native.record, live)),
                 bodies: Some(metered.clone()),
+                transcripts: None,
             };
             let resp = reads
                 .bodies(Request::new(BodiesRequest {
@@ -776,6 +778,7 @@ mod tests {
                 issuer,
                 owner_record_id: owner.record.record_id,
             })),
+            transcripts: None,
         };
         let err = reads
             .bodies(Request::new(BodiesRequest {

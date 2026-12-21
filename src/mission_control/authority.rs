@@ -2862,6 +2862,11 @@ impl Live {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub(super) fn is_current(&self) -> bool {
+        self.receiver.borrow().is_none()
+    }
+
     pub(super) async fn change(&self) -> Option<Invalidation> {
         let mut receiver = self.receiver.clone();
         loop {
