@@ -227,7 +227,7 @@ pub(crate) fn collect_at(
     state: &std::sync::Arc<FedState>,
     now: std::time::Instant,
 ) -> (Vec<SnapshotRecord>, bool) {
-    let (records, _) = scan_at(state, now);
+    let (records, _, _) = scan_at(state, now);
     // The legacy catalog cannot enumerate registrations outside its known sources.
     (records, true)
 }
@@ -235,7 +235,11 @@ pub(crate) fn collect_at(
 pub(crate) fn scan_at(
     state: &std::sync::Arc<FedState>,
     now: std::time::Instant,
-) -> (Vec<SnapshotRecord>, bool) {
+) -> (
+    Vec<SnapshotRecord>,
+    bool,
+    Vec<crate::observe_export::NoListenerAlert>,
+) {
     let harnesses = crate::harnesses::for_db(&state.db);
     let mut records = Vec::new();
     let mut partial = false;
@@ -543,7 +547,27 @@ pub(crate) fn scan_at(
     crate::observe_fed::test_hooks::controls(state)
         .snapshot_candidates
         .store(records.len(), std::sync::atomic::Ordering::SeqCst);
-    (records, partial)
+    let no_listener_alerts = connection
+        .as_ref()
+        .and_then(|conn| {
+            crate::storage::read_active_no_listener_alerts(conn, crate::storage::now_epoch_secs())
+                .ok()
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| {
+            !records
+                .iter()
+                .any(|rec| rec.label.as_deref() == Some(r.label.as_str()))
+        })
+        .map(|r| crate::observe_export::NoListenerAlert {
+            label: r.label,
+            message_id: r.message_id,
+            sender: r.sender,
+            created_at: r.created_at,
+        })
+        .collect();
+    (records, partial, no_listener_alerts)
 }
 
 pub(crate) struct InventoryPage {
@@ -623,32 +647,9 @@ impl Inventory {
                             controls.before_inventory_scan.pause_blocking();
                         }
                         let observed_at = crate::storage::now_epoch_secs();
-                        let (records, partial) = scan_at(&fed, std::time::Instant::now());
+                        let (records, partial, no_listener_alerts) =
+                            scan_at(&fed, std::time::Instant::now());
                         let activity = crate::activity::runtime_snapshot_activity(&fed.db);
-                        let no_listener_alerts = fed
-                            .db
-                            .lock()
-                            .ok()
-                            .map(|conn| {
-                                for rec in &records {
-                                    if let Some(lbl) = &rec.label {
-                                        let _ = crate::storage::clear_no_listener_alerts_for_label(
-                                            &conn, lbl,
-                                        );
-                                    }
-                                }
-                                crate::storage::active_no_listener_alerts(&conn, observed_at)
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|r| crate::observe_export::NoListenerAlert {
-                                        label: r.label,
-                                        message_id: r.message_id,
-                                        sender: r.sender,
-                                        created_at: r.created_at,
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
                         (records, partial, activity, no_listener_alerts, observed_at)
                     })
                     .await
