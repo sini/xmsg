@@ -1053,6 +1053,92 @@ async fn c2_mcp_environment_and_attributed_tool_paths() {
     srv.abort();
 }
 
+#[tokio::test]
+async fn embedded_launch_labels_distinguish_two_owners_in_one_cwd() {
+    let env = CodexTestEnv::new();
+    let sock = env.base_dir.join("agent.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    for (pid, id, label) in [
+        (4201, "019a0000-0000-7000-8000-000000000041", "worker-a"),
+        (4202, "019a0000-0000-7000-8000-000000000042", "worker-b"),
+    ] {
+        env.write_fake_proc(pid, 1, "2000", &env.codex_exe);
+        env.create_writer_lock(&env.codex_home, pid, id, 3);
+        env.write_root_rollout(&env.codex_home, id, "/workspace");
+        let mut hook = spawn::tokio_command(env!("CARGO_BIN_EXE_xmsg"))
+            .args([
+                "register",
+                "codex",
+                "--hook",
+                "--event",
+                "SessionStart",
+                "--sock",
+            ])
+            .arg(&sock)
+            .env("CODEX_HOME", &env.codex_home)
+            .env("XMSG_CODEX_LABEL", label)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = json!({"session_id":id,"source":"startup","cwd":"/workspace","xmsg_label_fallback":"forged"});
+        hook.stdin
+            .take()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .await
+            .unwrap();
+        let frame: Value = tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut line = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            stream.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+            serde_json::from_str(&line).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(frame["payload"]["xmsg_label_fallback"], label);
+        handle_codex_hook_frame(
+            &env.state,
+            &env.peer(pid),
+            "SessionStart",
+            None,
+            &frame["payload"],
+        )
+        .await
+        .unwrap();
+        let actual: String = env
+            .state
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT label FROM codex_roots WHERE root_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(actual, label, "launch label lost to shared cwd");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                status = hook.wait() => assert!(status.unwrap().success()),
+                connection = listener.accept() => {
+                    let (mut stream, _) = connection.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&mut stream).read_line(&mut line).await.unwrap();
+                    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["action"], "session_meta");
+                    stream.write_all(b"{\"status\":\"ok\"}\n").await.unwrap();
+                    assert!(hook.wait().await.unwrap().success());
+                }
+            }
+        }).await.unwrap();
+    }
+}
+
 /// C3: Registration, delayed rollout retry, XB2 checks, continuous lease watch (unload/reopen), and bus restart invalidation.
 #[tokio::test]
 async fn c3_registration_xb2_and_continuous_lease_watch() {
