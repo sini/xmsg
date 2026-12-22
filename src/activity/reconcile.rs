@@ -121,9 +121,19 @@ impl CollectorActivityReconciler {
             let replace = match entry.endpoints.get(&ep.id) {
                 None => true,
                 Some(cur) => {
-                    cur.descriptor.state_epoch != desc.state_epoch
-                        || (desc.incarnation, desc.revision)
-                            > (cur.descriptor.incarnation, cur.descriptor.revision)
+                    let old = &cur.descriptor;
+                    let key = (desc.incarnation, desc.revision);
+                    let prior = (old.incarnation, old.revision);
+                    // A snapshot can reaffirm the same state without a journal revision.
+                    old.state_epoch != desc.state_epoch
+                        || key > prior
+                        || (key == prior
+                            && received_at >= cur.received_at
+                            && desc.fresh_at >= old.fresh_at
+                            && desc.changed_at == old.changed_at
+                            && desc.state == old.state
+                            && desc.block == old.block
+                            && desc.reason == old.reason)
                 }
             };
             if replace {

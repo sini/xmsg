@@ -119,7 +119,7 @@ fn non_empty_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn opaque_id(v: &Value, key: &str) -> Option<String> {
+pub(crate) fn opaque_id(v: &Value, key: &str) -> Option<String> {
     non_empty_str(v, key)
         .filter(|s| s.len() <= 128 && s.bytes().all(|b| b.is_ascii_graphic()))
         .map(ToOwned::to_owned)
@@ -279,10 +279,23 @@ fn normalize_codex(v: &Value) -> Option<ActivityFrame> {
 }
 
 fn normalize_agy(v: &Value) -> Option<ActivityFrame> {
-    let raw_event = non_empty_str(v, "hook_event_name")?;
-    let session = non_empty_str(v, "trajectory_id")
-        .or_else(|| non_empty_str(v, "session_id"))?
-        .to_owned();
+    let (raw_event, session) =
+        if v.get("hookEventName").is_some() || v.get("conversationId").is_some() {
+            (
+                non_empty_str(v, "hookEventName")?,
+                non_empty_str(v, "conversationId")?,
+            )
+        } else {
+            (
+                non_empty_str(v, "hook_event_name")?,
+                non_empty_str(v, "trajectory_id").or_else(|| non_empty_str(v, "session_id"))?,
+            )
+        };
+    if v.get("rootConversationId")
+        .is_some_and(|root| root.as_str() != Some(session))
+    {
+        return None;
+    }
     let event_id = opaque_id(v, "event_id");
 
     let mut background = BackgroundPresence::Absent;
@@ -309,7 +322,7 @@ fn normalize_agy(v: &Value) -> Option<ActivityFrame> {
         schema_version: 1,
         harness: ActivityHarness::Agy,
         event: event.to_owned(),
-        session,
+        session: session.to_owned(),
         owner: None,
         native_seq: None,
         event_id,
