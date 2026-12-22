@@ -331,19 +331,24 @@ def run_scope_and_resume_mutation(address: str, payload: dict):
 def run_revocation_and_scope_change(stub: DirectoryStub, node: str, forbidden_id: str):
     seen_forbidden = False
     saw_synthetic_tombstone = False
+    signaled_ready = False
     try:
         for frame in stub.WatchDeltas(
             d.WatchRequest(selection=d.Selection(source_id=node, scope_id="directory")),
             timeout=5,
         ):
-            if frame.WhichOneof("result") == "delta":
+            rkind = frame.WhichOneof("result")
+            if rkind == "ready" and not signaled_ready:
+                print("WATCH_READY", flush=True)
+                signaled_ready = True
+            elif rkind == "delta":
                 delta = frame.delta
                 ckind = delta.WhichOneof("change")
                 if ckind == "upsert" and delta.upsert.id == forbidden_id:
                     seen_forbidden = True
                 elif ckind == "remove" and delta.remove.id == forbidden_id:
                     saw_synthetic_tombstone = True
-            elif frame.WhichOneof("result") == "gap":
+            elif rkind == "gap":
                 assert frame.gap in (
                     d.Update.GAP_SCOPE_CHANGED,
                     d.Update.GAP_RESET_REQUIRED,
