@@ -11266,7 +11266,13 @@ fn claude_session_mcp_injects_server_and_launch_nonce() {
             servers[1]["args"],
             serde_json::json!(["mcp", "--agent-sock", agent_socket.to_str().unwrap()])
         );
-        assert_eq!(servers[1]["env"], serde_json::json!([]));
+        assert_eq!(
+            servers[1]["env"],
+            serde_json::json!([
+                {"name": "XMSG_AGENT_SOCK", "value": agent_socket.to_str().unwrap()},
+                {"name": "XMSG_REGISTER_SOCK", "value": bus_dir.join("register.sock").to_str().unwrap()},
+            ])
+        );
         assert_eq!(
             session_new_frame.pointer("/params/_meta/claudeCode/options/disallowedTools"),
             Some(&serde_json::json!(["mcp__xmsg-session"]))
