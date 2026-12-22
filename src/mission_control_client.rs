@@ -432,7 +432,7 @@ impl View {
                         .retain(|endpoint| endpoint.descriptor.id != descriptor.id);
                     if view.endpoints.len() < 200 {
                         view.endpoints.push(codec::Endpoint {
-                            descriptor,
+                            descriptor: *descriptor,
                             activity,
                             activity_stale,
                         });

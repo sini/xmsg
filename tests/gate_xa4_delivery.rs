@@ -913,7 +913,7 @@ async fn test_oracle_9_return_behind_a_new_holder_is_a_fork() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!(
         from_name(&got[0]),
-        format!("x · {fork}@{}", node_name()),
+        format!("{fork}@{}", node_name()),
         "P acts as X~2, not as plain X"
     );
 }
