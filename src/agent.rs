@@ -4051,7 +4051,7 @@ async fn resolve_codex_mcp_caller_and_drain(
 ) -> Result<Session, AppError> {
     let codex_session = codex_session.map(str::trim);
     let codex_thread = codex_thread.map(str::trim);
-    let caller = match resolve_codex_mcp_caller(
+    let mut initial_res = resolve_codex_mcp_caller(
         state,
         owner_pid,
         owner_starttime,
@@ -4059,7 +4059,29 @@ async fn resolve_codex_mcp_caller_and_drain(
         codex_thread,
         codex_turn,
         require_subagent,
-    ) {
+    );
+    // On fresh Codex startup, SessionStart can admit the root as a retry candidate
+    // before the rollout JSONL file finishes flushing to disk; wait briefly for it
+    // instead of failing the first parallel MCP tool call immediately.
+    for _ in 0..40 {
+        let Err(AppError::NotRecipient(ref msg)) = initial_res else {
+            break;
+        };
+        if !msg.contains("rollout persistence is still not ready") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        initial_res = resolve_codex_mcp_caller(
+            state,
+            owner_pid,
+            owner_starttime,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            require_subagent,
+        );
+    }
+    let caller = match initial_res {
         Ok(caller) => caller,
         Err(initial) => {
             let (Some(root_id), Some(thread_id)) = (codex_session, codex_thread) else {
@@ -6798,5 +6820,127 @@ mod tests {
             "PermissionRequest activity hook must be bounded, took {elapsed:?}"
         );
         srv.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_mcp_caller_waits_for_candidate_rollout_persistence() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{symlink, OpenOptionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home_raw = dir.path().join("codex");
+        fs::create_dir_all(home_raw.join("sessions")).unwrap();
+        fs::create_dir_all(home_raw.join("thread-writer-locks")).unwrap();
+        let home = home_raw.canonicalize().unwrap();
+        let proc_root = dir.path().join("proc");
+        let pid = std::process::id();
+        let owner_dir = proc_root.join(pid.to_string());
+        fs::create_dir_all(owner_dir.join("fd")).unwrap();
+        fs::create_dir_all(owner_dir.join("fdinfo")).unwrap();
+        let mut fields = vec!["0"; 20];
+        fields[0] = "S";
+        fields[19] = "42";
+        fs::write(
+            owner_dir.join("stat"),
+            format!("{pid} (fixture) {}\n", fields.join(" ")),
+        )
+        .unwrap();
+
+        let root_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let lock_path = home
+            .join("thread-writer-locks")
+            .join(format!("{root_id}.lock"));
+        let lock_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        use std::os::unix::fs::MetadataExt;
+        let meta = lock_file.metadata().unwrap();
+        symlink(&lock_path, owner_dir.join("fd/4")).unwrap();
+        fs::write(
+            owner_dir.join("fdinfo/4"),
+            format!(
+                "lock: 1: FLOCK ADVISORY WRITE {pid} {:02x}:{:02x}:{} 0 EOF\n",
+                crate::agy::dev_major(meta.dev()),
+                crate::agy::dev_minor(meta.dev()),
+                meta.ino()
+            ),
+        )
+        .unwrap();
+
+        let mut state = test_app_state();
+        state.agy_config.proc_root = proc_root.clone();
+        {
+            let rt_arc = crate::codex::for_state(&state);
+            let mut rt = rt_arc.lock().unwrap();
+            let cfg = crate::codex::CodexConfig {
+                proc_root: proc_root.clone(),
+                codex_homes: vec![home.clone()],
+                ..Default::default()
+            };
+            rt.config = cfg.clone();
+            let initial = rt
+                .store
+                .register_fresh_root(
+                    &cfg,
+                    crate::codex::FreshRootRegistration {
+                        owner_pid: pid,
+                        owner_starttime: "42",
+                        root_id,
+                        cwd_hint: None,
+                        label_override: None,
+                        allow_candidate: true,
+                    },
+                )
+                .unwrap();
+            assert!(
+                initial.is_none(),
+                "expected candidate retention before rollout flush"
+            );
+        }
+
+        let rollout_path = home
+            .join("sessions")
+            .join(format!("rollout-{root_id}.jsonl"));
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            fs::write(
+                &rollout_path,
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "session_meta",
+                        "payload": {
+                            "id": root_id,
+                            "session_id": root_id,
+                            "parent_thread_id": serde_json::Value::Null
+                        }
+                    })
+                ),
+            )
+            .unwrap();
+        });
+
+        let caller = resolve_codex_mcp_caller_and_drain(
+            &state,
+            pid,
+            "42",
+            Some(root_id),
+            Some(root_id),
+            None,
+            false,
+        )
+        .await
+        .expect("MCP caller resolution must wait for candidate rollout persistence");
+        assert_eq!(caller.session_id, root_id);
+        writer.await.unwrap();
+        drop(lock_file);
     }
 }

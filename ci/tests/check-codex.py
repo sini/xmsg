@@ -1639,6 +1639,12 @@ sys.exit(proc.wait())
                     None,
                 )
             elif len(fc_outputs) == 2:
+                for x in fc_outputs:
+                    out_s = fco_str(x)
+                    assert (
+                        '"isError"' not in out_s
+                        and "rollout persistence is still not ready" not in out_s
+                    ), f"unexpected tool error in embedded scenario: {out_s}"
                 spawn_out = next(
                     json.loads(fco_str(x))
                     for x in fc_outputs
