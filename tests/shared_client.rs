@@ -416,6 +416,97 @@ fn delivery(origin: Value) -> Value {
     value
 }
 
+async fn register_with_capabilities(
+    mut options: ClientOptions,
+    register: UnixListener,
+    capabilities: Value,
+) -> (RegisteredService, BufReader<UnixStream>) {
+    options.expected_node = None;
+    let (service, connection) = tokio::join!(RegisteredService::register(options), async {
+        let mut connection = BufReader::new(register.accept().await.unwrap().0);
+        let mut response = registration();
+        response["capabilities"] = capabilities;
+        request(&mut connection, response).await;
+        connection
+    });
+    (service.unwrap(), connection)
+}
+
+#[tokio::test]
+async fn leaf_binding_precedes_each_operation_only_when_advertised() {
+    for binding in [false, true] {
+        let (_temp, options, register, agent) = fixture();
+        let capabilities = if binding {
+            json!(["strict_service_send", "leaf_bind_v1"])
+        } else {
+            json!(["strict_service_send"])
+        };
+        let (service, _registration) =
+            register_with_capabilities(options, register, capabilities).await;
+        let client = service.agent_client();
+        for _ in 0..2 {
+            let (result, ()) = tokio::join!(client.list(ListQuery::default()), async {
+                let mut socket = BufReader::new(agent.accept().await.unwrap().0);
+                if binding {
+                    let bind = request(
+                        &mut socket,
+                        json!({"status":"ok","address":"bridge@fixture"}),
+                    )
+                    .await;
+                    assert_eq!(bind, json!({"action":"bind_service","name":"bridge"}));
+                }
+                let list = request(
+                    &mut socket,
+                    json!({"status":"ok","recipients":[],"nodes":[],"total":0,"truncated":false}),
+                )
+                .await;
+                assert_eq!(list, json!({"action":"list","schema_version":2}));
+            });
+            assert_eq!(result.unwrap().total, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn leaf_binding_fails_closed_without_sending_the_operation() {
+    for reply in [
+        json!({"status":"error","error":"denied"}),
+        json!({"status":"ok","address":"other@fixture"}),
+        json!({"status":"ok","address":"bridge@other"}),
+        json!({"status":"ok"}),
+        json!({"status":"pending","address":"bridge@fixture"}),
+    ] {
+        let (_temp, options, register, agent) = fixture();
+        let (service, _registration) =
+            register_with_capabilities(options, register, json!(["leaf_bind_v1"])).await;
+        let (result, ()) = tokio::join!(service.send("receiver", "must not send", None), async {
+            let mut socket = BufReader::new(agent.accept().await.unwrap().0);
+            let bind = request(&mut socket, reply.clone()).await;
+            assert_eq!(bind, json!({"action":"bind_service","name":"bridge"}));
+            let mut extra = String::new();
+            assert_eq!(
+                socket.read_line(&mut extra).await.unwrap(),
+                0,
+                "sent after failed bind"
+            );
+        });
+        assert_eq!(
+            agent.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "retried on an unbound socket"
+        );
+        match reply["status"].as_str() {
+            Some("error") => {
+                assert!(matches!(result, Err(ClientError::Refused { code }) if code == "denied"))
+            }
+            Some("ok") if reply["address"].is_string() => {
+                assert!(matches!(result, Err(ClientError::Peer)))
+            }
+            _ => assert!(matches!(result, Err(ClientError::Protocol))),
+        }
+    }
+}
+
 #[tokio::test]
 async fn socket_specific_exact_frame_keys() {
     let (_temp, options, register, agent) = fixture();
