@@ -350,6 +350,16 @@ Retention can remove the body before a client fetches it.
 
 ## `agent.sock` frames
 
+**Planned multi-service leaf mode.** When registration advertises
+`leaf_bind_v1`, begin each connection with
+`{"action":"bind_service","name":"review"}`. The daemon checks the peer UID
+and live registration, then returns `{"status":"ok","address":"review@leaf"}`
+for the example node `leaf`. Missing, unknown or stale bindings fail closed.
+The connection cannot switch services. The same-UID gateway is trusted to
+choose a registration. Its client grants remain the gateway's responsibility.
+Only the originating service can read its reply history, including pages after
+a cursor. The leaf TCP listener serves only `GET /healthz` in this mode.
+
 A line-delimited JSON protocol. `xmsg mcp`, the hook handlers, the Pi extension and the Rust
 service client's `AgentClient` use it:
 

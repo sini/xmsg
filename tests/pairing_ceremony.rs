@@ -1735,8 +1735,9 @@ async fn r5_legacy_reply_attachment_with_non_empty_principals_allowed() {
     {
         let db = fed.db.lock().unwrap();
         db.execute(
-            "INSERT INTO messages (id, created_at, session_id, from_name, bytes, outcome)
-             VALUES ('msg-1', ?1, 'sess-1', 'legacy-a', 2, 'delivered')",
+            "INSERT INTO messages (id, created_at, session_id, from_name, bytes, outcome,
+             return_host, return_harness, return_session_id)
+             VALUES ('msg-1', ?1, 'sess-1', 'legacy-a', 2, 'delivered', 'legacy-a', 'fed', 'specific')",
             rusqlite::params![now],
         )
         .unwrap();

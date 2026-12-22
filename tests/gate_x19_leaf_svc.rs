@@ -325,7 +325,6 @@ struct LeafTestNode {
     name: String,
     reg_sock: PathBuf,
     agent_sock: PathBuf,
-    leaf_principal: String,
     fed_state: Arc<FedState>,
     db: Arc<Mutex<rusqlite::Connection>>,
     _temp: TempDir,
@@ -344,9 +343,10 @@ async fn create_leaf_test_node_opts(
     name: &str,
     peers: Vec<PeerConfig>,
     creds: (Vec<u8>, Vec<u8>, String),
-    leaf_principal: &str,
+    leaf_principal: impl Into<xmsg::svc::LeafAdmission>,
     spawn_inbox_task: bool,
 ) -> LeafTestNode {
+    let leaf_principal = leaf_principal.into();
     let temp = tempdir().unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
 
@@ -425,7 +425,7 @@ async fn create_leaf_test_node_opts(
         notify_tx: notify_tx.clone(),
         max_body: 65536,
         is_leaf: true,
-        leaf_principal: Some(leaf_principal.to_string()),
+        leaf_principal: Some(leaf_principal.clone()),
         outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
@@ -434,7 +434,7 @@ async fn create_leaf_test_node_opts(
     });
 
     let r_sock = reg_sock.clone();
-    let r_p = leaf_principal.to_string();
+    let r_p = leaf_principal;
     let r_state = Arc::new(xmsg::http::AppState {
         max_attachment_bytes: 8 * 1024 * 1024,
         sessions_dirs: vec![sessions_dir.clone()],
@@ -466,16 +466,7 @@ async fn create_leaf_test_node_opts(
     });
 
     if spawn_inbox_task {
-        for peer_name in peers_arc.keys() {
-            let fs_clone = fed_state.clone();
-            let peer_clone = peer_name.clone();
-            let p_clone = leaf_principal.to_string();
-            let db_clone = db.clone();
-            let notify_clone = svc_notify_tx.clone();
-            tokio::spawn(async move {
-                run_leaf_inbox_task(fs_clone, peer_clone, p_clone, db_clone, notify_clone).await;
-            });
-        }
+        fed_state.start_inbox_pulls(&Default::default());
     }
 
     for _ in 0..1500 {
@@ -491,7 +482,6 @@ async fn create_leaf_test_node_opts(
         name: name.to_string(),
         reg_sock,
         agent_sock,
-        leaf_principal: leaf_principal.to_string(),
         fed_state,
         db,
         _temp: temp,
@@ -1094,7 +1084,7 @@ async fn test_oracle_4_peer_mailbox_isolation_and_non_leaf_denied() {
         notify_tx: tokio::sync::broadcast::channel(16).0,
         max_body: 65536,
         is_leaf: true,
-        leaf_principal: Some("svc:guard".to_string()),
+        leaf_principal: Some("svc:guard".into()),
         outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
@@ -3809,7 +3799,7 @@ async fn strict_service_delivery_refuses_old_leaf_without_downgrade() {
         notify_tx: tokio::sync::broadcast::channel(16).0,
         max_body: 65536,
         is_leaf: true,
-        leaf_principal: Some("svc:guard".to_string()),
+        leaf_principal: Some("svc:guard".into()),
         outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
         dynamic_tls: Default::default(),
         reply_ttl: std::time::Duration::from_secs(7 * 24 * 3600),
@@ -4316,7 +4306,7 @@ async fn hub_mailbox_expiry_emits_expired_rejection_reply() {
         notify_tx: tokio::sync::broadcast::channel(4).0,
         max_body: 65536,
         is_leaf: true,
-        leaf_principal: Some("svc:guard".to_string()),
+        leaf_principal: Some("svc:guard".into()),
         outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
         dynamic_tls: Default::default(),
         reply_ttl: Duration::from_secs(3600),
@@ -4364,5 +4354,207 @@ async fn hub_mailbox_expiry_emits_expired_rejection_reply() {
     assert!(
         got_expired_reply,
         "hub must emit an 'expired' rejection reply when dropping an expired strict mailbox item"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_leaf_binds_each_connection_to_one_live_service() {
+    use serde_json::json;
+    use xmsg::client::{ClientOptions, RegisteredService};
+    async fn exchange(
+        socket: &mut (BufReader<OwnedReadHalf>, OwnedWriteHalf),
+        request: Value,
+    ) -> Value {
+        socket
+            .1
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), read_json_line(&mut socket.0))
+            .await
+            .unwrap()
+    }
+    let creds_hub = generate_self_signed_ed25519("hub").unwrap();
+    let creds_leaf = generate_self_signed_ed25519("leaf").unwrap();
+
+    let hub = create_hub_test_node(
+        "hub",
+        vec![PeerConfig {
+            observe_labels: false,
+            observe_transcript: false,
+            observe_public: false,
+            observe_public_overrides: false,
+            name: "leaf".to_string(),
+            address: "127.0.0.1:54321".to_string(),
+            pin: Some(creds_leaf.2.clone()),
+            ca: None,
+            identities: None,
+            allow: vec!["list".to_string(), "send".to_string(), "reply".to_string()],
+            from: None,
+            leaf: true,
+            principals: vec!["alpha".into(), "beta".into()],
+            targets: None,
+            dial: None,
+        }],
+        creds_hub.clone(),
+    )
+    .await;
+
+    let leaf = create_leaf_test_node_opts(
+        "leaf",
+        vec![PeerConfig {
+            observe_labels: false,
+            observe_transcript: false,
+            observe_public: false,
+            observe_public_overrides: false,
+            name: "hub".to_string(),
+            address: hub.fed_addr.to_string(),
+            pin: Some(creds_hub.2.clone()),
+            ca: None,
+            identities: None,
+            allow: vec!["list".to_string(), "send".to_string(), "reply".to_string()],
+            from: None,
+            leaf: false,
+            principals: Vec::new(),
+            targets: None,
+            dial: None,
+        }],
+        creds_leaf.clone(),
+        xmsg::svc::LeafAdmission::new(vec!["svc:alpha".into(), "svc:beta".into()]).unwrap(),
+        true,
+    )
+    .await;
+
+    let (_sock, _claude_rx) =
+        create_claude_session_fixture(&hub.proc_root, &hub.sessions_dir, "sess-alice", "alice");
+
+    let make_opts = |service: &str| ClientOptions {
+        register_socket: leaf.reg_sock.clone(),
+        agent_socket: leaf.agent_sock.clone(),
+        max_frame_bytes: 65536,
+        // Exceeds FED_SEND_CONNECT_TIMEOUT * 2 + FED_SEND_REQUEST_TIMEOUT (15s) plus load headroom.
+        operation_timeout: Duration::from_secs(30),
+        service: service.to_string(),
+        expected_node: Some("leaf".to_string()),
+        daemon_uid: current_uid(),
+    };
+
+    assert!(RegisteredService::register(make_opts("other"))
+        .await
+        .is_err());
+    let mut alpha = RegisteredService::register(make_opts("alpha"))
+        .await
+        .unwrap();
+    let mut beta = RegisteredService::register(make_opts("beta"))
+        .await
+        .unwrap();
+    for (name, service) in [("alpha", &alpha), ("beta", &beta)] {
+        assert!(service.supports_capability(xmsg::client::CAP_LEAF_BINDING));
+        let sent = service
+            .send("alice@hub", name, Some("shared-key"))
+            .await
+            .unwrap();
+        let hub_message = xmsg::storage::get_message(&hub.db.lock().unwrap(), &sent.message_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hub_message.return_session_id.as_deref(), Some(name));
+        assert_eq!(hub_message.from_name, format!("{name}@leaf"));
+    }
+    let unbound = send_via_agent_sock(&leaf.agent_sock, "alice@hub", "must not send").await;
+    assert_eq!(unbound["status"], "error");
+    let bind = |name: &str| json!({"action":"bind_service","name":name});
+    let mut unknown = connect_svc(&leaf.agent_sock).await;
+    assert_eq!(
+        exchange(&mut unknown, bind("other")).await["status"],
+        "error"
+    );
+    let mut connection = connect_svc(&leaf.agent_sock).await;
+    assert_eq!(
+        exchange(&mut connection, bind("alpha")).await["address"],
+        "alpha@leaf"
+    );
+    assert_eq!(
+        exchange(&mut connection, bind("beta")).await["status"],
+        "error"
+    );
+    let mut send = json!({"action":"send","to":"alice@hub","text":"bound alpha","as_agent":"beta"});
+    assert_eq!(
+        exchange(&mut connection, send.clone()).await["status"],
+        "error"
+    );
+    send.as_object_mut().unwrap().remove("as_agent");
+    let sent = exchange(&mut connection, send.clone()).await;
+    assert_eq!(sent["status"], "ok", "{sent}");
+    let after = xmsg::storage::get_message(
+        &hub.db.lock().unwrap(),
+        sent["message_id"].as_str().unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(after.from_name, "alpha@leaf");
+
+    {
+        let (name, own, other) = ("beta", &mut beta, &mut alpha);
+        let result =
+            send_via_agent_sock(&hub.agent_sock, &format!("{name}@leaf"), "for beta").await;
+        let msg = own.poll(15).await.unwrap().unwrap();
+        assert_eq!(msg.message_id(), result["message_id"]);
+        assert_eq!(msg.text(), "for beta");
+        assert!(other.poll(0).await.unwrap().is_none());
+        assert!(other
+            .reply(msg.message_id(), "wrong service", None)
+            .await
+            .is_err());
+        own.ack(msg.message_id()).await.unwrap();
+    }
+    let alpha_msg = send_via_agent_sock(&hub.agent_sock, "alpha@leaf", "for alpha").await;
+    let delivery = alpha.poll(15).await.unwrap().unwrap();
+    assert_eq!(delivery.message_id(), alpha_msg["message_id"]);
+    assert!(beta.poll(0).await.unwrap().is_none());
+    alpha.ack(delivery.message_id()).await.unwrap();
+    fs::remove_file(
+        hub.sessions_dir
+            .join(format!("{}-sess-alice.json", std::process::id())),
+    )
+    .unwrap();
+    let mut remote_beta = register_hub_service(&hub, "beta").await;
+    let sent = alpha
+        .send("beta@hub", "for remote beta", None)
+        .await
+        .unwrap();
+    let received = remote_beta.poll(15).await.unwrap().unwrap();
+    assert_eq!(received.message_id(), sent.message_id);
+    remote_beta.ack(received.message_id()).await.unwrap();
+    let answer = remote_beta
+        .reply(received.message_id(), "to alpha", None)
+        .await
+        .unwrap();
+    let reply = alpha
+        .poll(5)
+        .await
+        .unwrap()
+        .expect("completed send must receive its reply");
+    assert_eq!(reply.in_reply_to(), Some(sent.message_id.as_str()));
+    assert_eq!(
+        Some(reply.message_id()),
+        answer.pushed_message_id.as_deref()
+    );
+    assert_eq!(
+        reply.origin(),
+        &xmsg::storage::Origin::service("beta", "hub")
+    );
+    assert!(beta.poll(0).await.unwrap().is_none());
+    alpha.ack(reply.message_id()).await.unwrap();
+    let history =
+        xmsg::storage::get_all_replies(&leaf.db.lock().unwrap(), &sent.message_id).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].replier_session_id, "beta");
+    let _new_alpha = RegisteredService::register(make_opts("alpha"))
+        .await
+        .unwrap();
+    assert_eq!(
+        exchange(&mut connection, send).await["status"],
+        "error",
+        "retired generation"
     );
 }
