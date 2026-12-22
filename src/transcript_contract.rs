@@ -7,8 +7,15 @@
 #![allow(dead_code)]
 
 #[cfg(feature = "read-grpc")]
+use ring::{
+    aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305, NONCE_LEN},
+    rand::{SecureRandom, SystemRandom},
+};
+#[cfg(feature = "read-grpc")]
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+#[cfg(feature = "read-grpc")]
+use std::sync::OnceLock;
 
 pub(crate) const MAX_PAGE_ROWS: usize = 50;
 pub(crate) const MAX_PAGE_BYTES: usize = 192 * 1024;
@@ -16,11 +23,70 @@ pub(crate) const MAX_TAIL_READ_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_WATCH_QUEUE_ROWS: usize = 256;
 pub(crate) const MAX_CURSOR_BYTES: usize = 4096;
 
-/// Scope, actor/projection, epoch, and ordering binding for opaque READ-contract cursors.
-/// A cursor never acts as a permission grant; callers must reauthorize at Page/Watch release.
+/// Per-process random AEAD key (`CHACHA20_POLY1305`) for sealing opaque READ cursors/tokens.
+/// Key rotation on process restart invalidates prior cursors cleanly as `STALE_CURSOR` / `RESET_REQUIRED`.
+#[cfg(feature = "read-grpc")]
+pub(crate) struct CursorKey {
+    key: LessSafeKey,
+    rng: SystemRandom,
+}
+
+#[cfg(feature = "read-grpc")]
+impl CursorKey {
+    pub(crate) fn random() -> Self {
+        let rng = SystemRandom::new();
+        let mut raw = [0u8; 32];
+        rng.fill(&mut raw).expect("system RNG for cursor key");
+        let unbound =
+            UnboundKey::new(&CHACHA20_POLY1305, &raw).expect("valid ChaCha20-Poly1305 key");
+        Self {
+            key: LessSafeKey::new(unbound),
+            rng,
+        }
+    }
+
+    pub(crate) fn process() -> &'static Self {
+        static PROCESS_KEY: OnceLock<CursorKey> = OnceLock::new();
+        PROCESS_KEY.get_or_init(CursorKey::random)
+    }
+
+    pub(crate) fn seal(&self, aad: &[u8], plaintext: &[u8]) -> Option<Vec<u8>> {
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        self.rng.fill(&mut nonce_bytes).ok()?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let mut buf = Vec::with_capacity(NONCE_LEN + plaintext.len() + CHACHA20_POLY1305.tag_len());
+        buf.extend_from_slice(&nonce_bytes);
+        buf.extend_from_slice(plaintext);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::from(aad), &mut buf[NONCE_LEN..])
+            .ok()?;
+        buf.extend_from_slice(tag.as_ref());
+        (buf.len() <= MAX_CURSOR_BYTES).then_some(buf)
+    }
+
+    pub(crate) fn open(&self, aad: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        if sealed.len() <= NONCE_LEN || sealed.len() > MAX_CURSOR_BYTES {
+            return None;
+        }
+        let nonce_bytes: [u8; NONCE_LEN] = sealed[..NONCE_LEN].try_into().ok()?;
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let mut buf = sealed[NONCE_LEN..].to_vec();
+        let plain = self
+            .key
+            .open_in_place(nonce, Aad::from(aad), &mut buf)
+            .ok()?;
+        Some(plain.to_vec())
+    }
+}
+
+/// Authoritative source, actor, scope, authorization view, epoch, and ordering binding
+/// for opaque READ-contract cursors/tokens. Never acts as a credential.
 #[cfg(feature = "read-grpc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CursorBinding {
+    pub source: String,
+    pub actor: String,
     pub scope: String,
     pub projection_digest: [u8; 32],
     pub epoch: String,
@@ -29,25 +95,31 @@ pub(crate) struct CursorBinding {
 
 #[cfg(feature = "read-grpc")]
 impl CursorBinding {
-    pub(crate) fn digest(&self) -> String {
+    pub(crate) fn aad(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        h.update(self.scope.as_bytes());
-        h.update([0]);
-        h.update(self.projection_digest);
-        h.update(self.epoch.as_bytes());
+        for field in [
+            self.source.as_bytes(),
+            self.actor.as_bytes(),
+            self.scope.as_bytes(),
+            &self.projection_digest,
+            self.epoch.as_bytes(),
+        ] {
+            h.update((field.len() as u64).to_le_bytes());
+            h.update(field);
+        }
         h.update([match self.order {
             Order::Unspecified => 0,
             Order::NewestFirst => 1,
             Order::OldestFirst => 2,
         }]);
-        hex::encode(h.finalize())
+        h.finalize().into()
     }
 }
 
 #[cfg(feature = "read-grpc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BoundCursor {
-    pub binding_digest: String,
+    pub binding_digest: [u8; 32],
     pub snapshot_id: u64,
     pub watermark: u64,
     pub position: usize,
@@ -56,37 +128,39 @@ pub(crate) struct BoundCursor {
 #[cfg(feature = "read-grpc")]
 impl BoundCursor {
     pub(crate) fn encode(&self, binding: &CursorBinding) -> Vec<u8> {
-        format!(
-            "v1:{}:{}:{}:{}",
-            binding.digest(),
-            self.snapshot_id,
-            self.watermark,
-            self.position
-        )
-        .into_bytes()
+        self.encode_with_key(CursorKey::process(), binding)
+    }
+
+    pub(crate) fn encode_with_key(&self, key: &CursorKey, binding: &CursorBinding) -> Vec<u8> {
+        let mut plain = Vec::with_capacity(24);
+        plain.extend_from_slice(&self.snapshot_id.to_le_bytes());
+        plain.extend_from_slice(&self.watermark.to_le_bytes());
+        plain.extend_from_slice(&(self.position as u64).to_le_bytes());
+        key.seal(&binding.aad(), &plain).unwrap_or_default()
     }
 
     pub(crate) fn decode_verified(raw: &[u8], expected: &CursorBinding) -> Option<Self> {
+        Self::decode_verified_with_key(CursorKey::process(), raw, expected)
+    }
+
+    pub(crate) fn decode_verified_with_key(
+        key: &CursorKey,
+        raw: &[u8],
+        expected: &CursorBinding,
+    ) -> Option<Self> {
         if raw.is_empty() || raw.len() > MAX_CURSOR_BYTES {
             return None;
         }
-        let text = std::str::from_utf8(raw).ok()?;
-        let mut parts = text.split(':');
-        if parts.next()? != "v1" {
+        let aad = expected.aad();
+        let plain = key.open(&aad, raw)?;
+        if plain.len() != 24 {
             return None;
         }
-        let digest = parts.next()?.to_owned();
-        if digest != expected.digest() {
-            return None;
-        }
-        let snapshot_id = parts.next()?.parse::<u64>().ok()?;
-        let watermark = parts.next()?.parse::<u64>().ok()?;
-        let position = parts.next()?.parse::<usize>().ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
+        let snapshot_id = u64::from_le_bytes(plain[0..8].try_into().ok()?);
+        let watermark = u64::from_le_bytes(plain[8..16].try_into().ok()?);
+        let position = u64::from_le_bytes(plain[16..24].try_into().ok()?) as usize;
         Some(Self {
-            binding_digest: digest,
+            binding_digest: aad,
             snapshot_id,
             watermark,
             position,

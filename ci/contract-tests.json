@@ -44,6 +44,7 @@
       "mission_control::grpc_read::attention::tests::attention_default_off_returns_unimplemented_and_omits_capabilities",
       "mission_control::grpc_read::attention::tests::attention_page_fence_survives_upsert_clear_rerank",
       "mission_control::grpc_read::attention::tests::attention_revocation_and_buffered_frames_release_nothing",
+      "mission_control::grpc_read::attention::tests::attention_sealed_cursor_rejects_forgery_key_rotation_and_cross_actor",
       "mission_control::grpc_read::attention::tests::attention_sparse_subset_and_size_agnostic_metered_cost",
       "mission_control::grpc_read::attention::tests::attention_viewer_and_node_grant_projection",
       "mission_control::grpc_read::attention::tests::attention_watch_ready_never_advances_applied_cursor",
