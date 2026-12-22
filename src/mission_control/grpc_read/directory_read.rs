@@ -1640,7 +1640,7 @@ mod tests {
         .starts_with("BUSY_CHURN_COMPLETE:"));
 
         // 2h. Revocation with buffered frames releases no fresh data
-        let rev_id = delegated.record.record_id.clone();
+        let rev_id = native.record.record_id.clone();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut pythonpath: Vec<_> = std::env::var_os("PYTHONPATH")
             .map(|value| std::env::split_paths(&value).collect())
@@ -1660,7 +1660,7 @@ mod tests {
         let mut child = cmd.spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let rev_input = serde_json::json!({
-            "bearer": delegated.handle,
+            "bearer": native.handle,
             "node": "fixture.node",
             "forbidden_id": "ep-post-revoke@fixture.node",
         });
