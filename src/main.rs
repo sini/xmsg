@@ -1593,7 +1593,9 @@ fn send_agy_registration(
 }
 
 fn agy_registration_ephemeral(args: &RegisterAgyArgs, detail: Option<&str>) -> String {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("xmsg"));
+    let exe = std::env::current_exe()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .unwrap_or_else(|_| PathBuf::from("xmsg"));
     let exe_str = exe.to_string_lossy();
     let sock_arg = match &args.sock {
         Some(s) => format!(" --sock {}", s.display()),

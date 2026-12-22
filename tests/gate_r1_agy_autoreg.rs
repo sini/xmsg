@@ -200,9 +200,11 @@ async fn oracle_1_hook_credential_less_and_credentialed_and_malformed() {
             msg.contains("register agy"),
             "message must tell model to run register agy: {msg}"
         );
+        let canonical_bin = fs::canonicalize(bin).unwrap();
+        let canonical_bin_str = canonical_bin.to_string_lossy();
         assert!(
-            msg.contains(bin),
-            "message must name the absolute exe path: {bin} in {msg}"
+            msg.contains(canonical_bin_str.as_ref()),
+            "message must name the canonical exe path: {canonical_bin_str} in {msg}"
         );
         assert!(
             msg.contains("automatic registration request"),
@@ -211,6 +213,10 @@ async fn oracle_1_hook_credential_less_and_credentialed_and_malformed() {
         assert!(
             msg.contains("needs no reply"),
             "message must state it needs no reply: {msg}"
+        );
+        assert!(
+            !msg.contains("/usr/bin/true"),
+            "message must not match a different binary: {msg}"
         );
     }
 
@@ -822,5 +828,69 @@ fn attest_mcp_caller_refuses_parent_younger_than_child_or_unreadable_start() {
         matches!(attest(), Err(AppError::NotRecipient(_))),
         "a link reused after its step must refuse: {:?}",
         attest()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oracle_1_canonicalises_dotdot_and_symlink_and_refuses_different_binary() {
+    use std::io::Write;
+    use tokio::io::AsyncWriteExt;
+    let bin = env!("CARGO_BIN_EXE_xmsg");
+    let canonical_bin = fs::canonicalize(bin).unwrap();
+    let sock_dir = tempdir().unwrap();
+    fs::set_permissions(sock_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let reg_sock = sock_dir.path().join("register.sock");
+    let listener = tokio::net::UnixListener::bind(&reg_sock).unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let _ = stream.write_all(b"{\"error\":\"unregistered\"}\n").await;
+        }
+    });
+
+    let link_dir = sock_dir.path().join("bin-link-dir");
+    fs::create_dir_all(&link_dir).unwrap();
+    let symlink_bin = link_dir.join("xmsg-symlink");
+    std::os::unix::fs::symlink(&canonical_bin, &symlink_bin).unwrap();
+    let dotdot_bin = link_dir
+        .join("..")
+        .join("bin-link-dir")
+        .join("xmsg-symlink");
+
+    let mut child = spawn::command(&dotdot_bin)
+        .args([
+            "register",
+            "agy",
+            "--hook",
+            "--sock",
+            reg_sock.to_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"conversationId\":\"0199cecf-1111-7000-8000-000000001111\"}")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let val: Value = serde_json::from_str(stdout.trim()).expect("valid json output");
+    let msg = val["injectSteps"][0]["ephemeralMessage"].as_str().unwrap();
+    let canonical_str = canonical_bin.to_string_lossy();
+    assert!(
+        msg.contains(canonical_str.as_ref()),
+        "dotdot/symlink invocation must canonicalise to {canonical_str}: {msg}"
+    );
+    assert!(
+        !msg.contains("xmsg-symlink"),
+        "symlink alias must be canonicalised before reporting: {msg}"
+    );
+    assert!(
+        !msg.contains("/usr/bin/true"),
+        "message must not match a different binary: {msg}"
     );
 }
