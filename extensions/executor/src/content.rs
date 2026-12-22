@@ -78,6 +78,39 @@ impl BusConfig {
             daemon_uid: xmsg::client::current_uid(),
         })
     }
+    pub(crate) fn mcp_env_pairs(&self) -> Vec<(&'static str, &Path)> {
+        let mut pairs = vec![
+            ("XMSG_AGENT_SOCK", self.agent_socket.as_path()),
+            ("XMSG_REGISTER_SOCK", self.register_socket.as_path()),
+        ];
+        if let Some(list_socket) = &self.list_socket {
+            pairs.push(("XMSG_HTTP_SOCK", list_socket.as_path()));
+        }
+        pairs
+    }
+    pub(crate) fn mcp_env_json(&self) -> Vec<serde_json::Value> {
+        self.mcp_env_pairs()
+            .into_iter()
+            .filter_map(|(name, path)| {
+                path.to_str()
+                    .map(|value| serde_json::json!({"name": name, "value": value}))
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn codex_mcp_env_args(bus: &BusConfig) -> Vec<String> {
+    let mut args = Vec::new();
+    for (name, path) in bus.mcp_env_pairs() {
+        let Some(value) = path.to_str() else {
+            continue;
+        };
+        if let Ok(toml_literal) = serde_json::to_string(value) {
+            args.push("-c".into());
+            args.push(format!("mcp_servers.xmsg.env.{name}={toml_literal}"));
+        }
+    }
+    args
 }
 
 #[derive(Debug, thiserror::Error)]

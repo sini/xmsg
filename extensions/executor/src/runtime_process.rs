@@ -304,6 +304,15 @@ fn run_session(
         }
         crate::protocol::Harness::Agy | crate::protocol::Harness::Demo => {}
     }
+    if let Some(bus) = configuration
+        .bus
+        .as_ref()
+        .filter(|_| selected.harness != crate::protocol::Harness::Demo)
+    {
+        for (name, path) in bus.mcp_env_pairs() {
+            command.env(name, path);
+        }
+    }
     let claude_session_mcp_launch = if selected.harness == crate::protocol::Harness::Claude
         && configuration
             .control
@@ -332,17 +341,12 @@ fn run_session(
         getrandom::fill(&mut bytes).map_err(|_| ErrorCode::Storage)?;
         let nonce = hex::encode(bytes);
         // Injected directly after launch_environment.apply so pass_env keeps refusing XMSG_EXECUTOR_*.
-        command.env("XMSG_AGENT_SOCK", &bus.agent_socket);
-        command.env("XMSG_REGISTER_SOCK", &bus.register_socket);
-        if let Some(list_socket) = &bus.list_socket {
-            command.env("XMSG_HTTP_SOCK", list_socket);
-        }
         command.env("XMSG_EXECUTOR_LAUNCH", &nonce);
         let descriptor = serde_json::json!({
             "name": "xmsg-session",
             "command": xmsg_cmd,
             "args": ["mcp", "--agent-sock", agent_sock],
-            "env": []
+            "env": bus.mcp_env_json(),
         });
         Some((nonce, bus.clone(), descriptor))
     } else {
@@ -1503,7 +1507,12 @@ impl RuntimeContent {
             recorded_address: None,
             recorded_refusal: None,
             journal: configuration.paths.journal.clone(),
-            descriptor: serde_json::json!({"name":"xmsg","command":command,"args":["content-mcp","--socket",socket_name],"env":[]}),
+            descriptor: serde_json::json!({
+                "name": "xmsg",
+                "command": command,
+                "args": ["content-mcp", "--socket", socket_name],
+                "env": config.mcp_env_json(),
+            }),
         }))
     }
 }
