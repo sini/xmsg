@@ -44,12 +44,16 @@ enum AttentionKind {
   ATTENTION_KIND_NODE_UNREACHABLE = 4;
   ATTENTION_KIND_NODE_DENIED = 5;
   ATTENTION_KIND_COVERAGE_GAP = 6;
+  ATTENTION_KIND_NO_LISTENER = 7;
 }
 
 message AttentionDetail {
   optional string reason = 1;
   optional bool unknown_loss = 2;
   string delivery = 3;
+  optional string label = 4;
+  optional string message_id = 5;
+  optional string sender = 6;
 }
 
 message AttentionItem {
