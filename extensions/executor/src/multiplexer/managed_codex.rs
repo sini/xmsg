@@ -74,6 +74,21 @@ impl Drop for OwnedChild {
     }
 }
 
+fn codex_config_overrides(arguments: &[String]) -> Vec<&str> {
+    let mut overrides = Vec::new();
+    let mut i = 0;
+    while i + 1 < arguments.len() {
+        if arguments[i] == "-c" || arguments[i] == "--config" {
+            overrides.push("-c");
+            overrides.push(arguments[i + 1].as_str());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    overrides
+}
+
 fn pinned_socket(directory: &Path) -> Result<PathBuf, SupervisorError> {
     let candidate = directory.join("codex.sock");
     let socket = crate::unix::private_parent(&candidate, xmsg::client::current_uid())?;
@@ -107,6 +122,7 @@ pub(super) fn run(
         .envs(handoff.environment.iter().cloned())
         .env(xmsg::client::MANAGED_CONTROL_SOCKET_ENV, &socket)
         .args(["app-server", "--listen", &listen])
+        .args(codex_config_overrides(&handoff.arguments))
         .current_dir(&handoff.workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
@@ -253,5 +269,27 @@ mod tests {
         std::fs::write(b.join("exit"), []).unwrap();
         assert_eq!(run_b.join().unwrap().unwrap(), 0);
         assert_eq!(backend_pid(&b, nonce_b), None);
+    }
+
+    #[test]
+    fn codex_config_overrides_extracts_mcp_env_flags_only() {
+        let args = vec![
+            "--no-daemon".to_owned(),
+            "-c".to_owned(),
+            r#"mcp_servers.xmsg.env.XMSG_AGENT_SOCK="/pilot/agent.sock""#.to_owned(),
+            "--sandbox".to_owned(),
+            "workspace-write".to_owned(),
+            "--config".to_owned(),
+            r#"mcp_servers.xmsg.env.XMSG_REGISTER_SOCK="/pilot/register.sock""#.to_owned(),
+        ];
+        assert_eq!(
+            codex_config_overrides(&args),
+            vec![
+                "-c",
+                r#"mcp_servers.xmsg.env.XMSG_AGENT_SOCK="/pilot/agent.sock""#,
+                "-c",
+                r#"mcp_servers.xmsg.env.XMSG_REGISTER_SOCK="/pilot/register.sock""#,
+            ]
+        );
     }
 }

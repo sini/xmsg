@@ -1247,6 +1247,11 @@ pub(crate) fn run(launch: Launch<'_>) -> Result<(), SupervisorError> {
     {
         arguments.insert(0, "--no-daemon".into());
     }
+    if terminal_bus.is_some() && harness == Harness::Codex {
+        if let Some(bus) = configuration.bus.as_ref() {
+            arguments.extend(crate::content::codex_mcp_env_args(bus));
+        }
+    }
     if terminal.starter && harness == Harness::Agy {
         let settings = agy_starter_settings(
             &manifest.workspace,
@@ -2623,6 +2628,113 @@ mod tests {
         assert_eq!(
             map["XMSG_EXECUTOR_LAUNCH"],
             "0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn codex_mcp_env_args_forwards_non_default_bus_sockets_and_acp_env() {
+        let cfg_bus = crate::content::BusConfig {
+            node: "pilot.cortex".into(),
+            register_socket: PathBuf::from("/pilot/bus/register.sock"),
+            agent_socket: PathBuf::from("/pilot/bus/agent.sock"),
+            auto_input: false,
+            xmsg_executable: None,
+            list_socket: Some(PathBuf::from("/pilot/bus/http.sock")),
+        };
+        assert_eq!(
+            crate::content::codex_mcp_env_args(&cfg_bus),
+            vec![
+                "-c",
+                r#"mcp_servers.xmsg.env.XMSG_AGENT_SOCK="/pilot/bus/agent.sock""#,
+                "-c",
+                r#"mcp_servers.xmsg.env.XMSG_REGISTER_SOCK="/pilot/bus/register.sock""#,
+                "-c",
+                r#"mcp_servers.xmsg.env.XMSG_HTTP_SOCK="/pilot/bus/http.sock""#,
+            ]
+        );
+        assert_eq!(
+            serde_json::Value::Array(cfg_bus.mcp_env_json()),
+            serde_json::json!([
+                {"name": "XMSG_AGENT_SOCK", "value": "/pilot/bus/agent.sock"},
+                {"name": "XMSG_REGISTER_SOCK", "value": "/pilot/bus/register.sock"},
+                {"name": "XMSG_HTTP_SOCK", "value": "/pilot/bus/http.sock"},
+            ])
+        );
+        let without_http = crate::content::BusConfig {
+            list_socket: None,
+            ..cfg_bus
+        };
+        assert_eq!(
+            crate::content::codex_mcp_env_args(&without_http),
+            vec![
+                "-c",
+                r#"mcp_servers.xmsg.env.XMSG_AGENT_SOCK="/pilot/bus/agent.sock""#,
+                "-c",
+                r#"mcp_servers.xmsg.env.XMSG_REGISTER_SOCK="/pilot/bus/register.sock""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_mcp_env_args_forwards_into_scrubbed_mcp_child_and_negative_control_fails() {
+        let cfg_bus = crate::content::BusConfig {
+            node: "pilot.cortex".into(),
+            register_socket: PathBuf::from("/pilot/bus/register.sock"),
+            agent_socket: PathBuf::from("/pilot/bus/agent.sock"),
+            auto_input: false,
+            xmsg_executable: None,
+            list_socket: Some(PathBuf::from("/pilot/bus/http.sock")),
+        };
+        // Simulate Codex scrubbing XMSG_* from the MCP child's inherited environment and only
+        // re-injecting keys passed via `-c mcp_servers.xmsg.env.<KEY>=<VALUE>`.
+        let resolve_mcp_child = |args: &[String]| -> (String, String) {
+            let script = r#"
+import json, os, sys
+child_env = {"PATH": os.environ.get("PATH", ""), "XDG_RUNTIME_DIR": "/run/user/1000"}
+it = iter(sys.argv[1:])
+for a in it:
+    if a == "-c":
+        kv = next(it, "")
+        if kv.startswith("mcp_servers.xmsg.env."):
+            k, v = kv.removeprefix("mcp_servers.xmsg.env.").split("=", 1)
+            child_env[k] = json.loads(v)
+print(json.dumps({
+    "agent": child_env.get("XMSG_AGENT_SOCK", "/run/user/1000/xmsg/agent.sock"),
+    "register": child_env.get("XMSG_REGISTER_SOCK", "/run/user/1000/xmsg/register.sock"),
+}))
+"#;
+            let out = std::process::Command::new("python3")
+                .arg("-c")
+                .arg(script)
+                .args(args)
+                .env("XMSG_AGENT_SOCK", &cfg_bus.agent_socket)
+                .env("XMSG_REGISTER_SOCK", &cfg_bus.register_socket)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            (
+                parsed["agent"].as_str().unwrap().to_owned(),
+                parsed["register"].as_str().unwrap().to_owned(),
+            )
+        };
+
+        // Positive: forwarding sends the MCP child to the executor's non-default bus.
+        let forwarded = crate::content::codex_mcp_env_args(&cfg_bus);
+        assert_eq!(
+            resolve_mcp_child(&forwarded),
+            (
+                "/pilot/bus/agent.sock".to_owned(),
+                "/pilot/bus/register.sock".to_owned()
+            )
+        );
+        // Negative control: without forwarding, a scrubbed MCP child falls back to the default bus.
+        assert_ne!(
+            resolve_mcp_child(&[]),
+            (
+                "/pilot/bus/agent.sock".to_owned(),
+                "/pilot/bus/register.sock".to_owned()
+            )
         );
     }
 
