@@ -151,7 +151,16 @@ impl TrustedPrincipal {
     }
     #[cfg(test)]
     pub(crate) fn fixture_attested(id: &str, reg_digest: &str, epoch: &str) -> Self {
-        Self::fixture_attested_with_pid(id, reg_digest, epoch, 1)
+        Self::fixture_attested_with_pid(id, reg_digest, epoch, std::process::id())
+    }
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn fixture_dispatcher_scope() -> (u32, String) {
+        let pid = std::process::id();
+        let start = crate::journal::read_proc_stat(pid)
+            .expect("live dispatcher process")
+            .starttime
+            .expect("dispatcher start time");
+        (pid, start)
     }
     #[cfg(test)]
     pub(crate) fn fixture_attested_with_pid(
@@ -160,6 +169,10 @@ impl TrustedPrincipal {
         epoch: &str,
         peer_pid: u32,
     ) -> Self {
+        #[cfg(target_os = "linux")]
+        let (matched_pid, matched_start) = Self::fixture_dispatcher_scope();
+        #[cfg(not(target_os = "linux"))]
+        let (matched_pid, matched_start) = (std::process::id(), "fixture-start".into());
         Self {
             id: id.to_owned(),
             binding: CallBinding {
@@ -172,8 +185,8 @@ impl TrustedPrincipal {
             },
             authority_stamp: Some(Box::new(xmsg::client::caller_attribution::AuthorityStamp {
                 source: "claude".into(),
-                matched_pid: 44,
-                matched_start: "fixture-start".into(),
+                matched_pid,
+                matched_start,
                 registration_digest: reg_digest.to_owned(),
                 root_generation: None,
                 child_generation: None,

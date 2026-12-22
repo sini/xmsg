@@ -5,4 +5,4 @@ actionlint
 python3 scripts/check-devshell-tools.py --self-test
 python3 ci/checks/check-coverage-tests.py
 shellcheck -x ci/run/*.sh
-python3 ci/run/test-ci.py
+"${XMSG_CI_LINT_PYTHON:?devShell must set the scheduler lint interpreter}" ci/run/test-ci.py
