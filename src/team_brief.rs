@@ -289,7 +289,7 @@ fn reserve(
     now: i64,
     ttl: i64,
 ) -> Result<String, AppError> {
-    let binding = serde_json::to_string(&binding).map_err(storage)?;
+    let encoded = serde_json::to_string(&binding).map_err(storage)?;
     let tx = db.transaction().map_err(storage)?;
     let previous: Option<(String, i64)> = tx
         .query_row(
@@ -300,12 +300,22 @@ fn reserve(
         .optional()
         .map_err(storage)?;
     if let Some((old, expires)) = previous {
-        if old != binding {
+        if old != encoded {
             return Err(AppError::Conflict(
                 "executor brief request already bound".into(),
             ));
         }
         return (expires > now).then_some(id).ok_or_else(denied);
+    }
+    // An expired assignment must never adopt an older launch receipt.
+    if let Some(route) = binding
+        .remote
+        .filter(|_| binding.parent.harness == "remote")
+    {
+        let actor = format!("agent:{}@{}", binding.parent.session, route.origin);
+        if crate::session_launches::has_receipt(&tx, &actor, &route.operation).map_err(storage)? {
+            return Err(denied());
+        }
     }
     tx.execute(
         "DELETE FROM executor_initial_briefs WHERE expires<=?1",
@@ -324,7 +334,7 @@ fn reserve(
     }
     tx.execute(
         "INSERT INTO executor_initial_briefs(message_id,expires,binding,body) VALUES(?1,?2,?3,?4)",
-        params![id, now.saturating_add(ttl), binding, brief],
+        params![id, now.saturating_add(ttl), encoded, brief],
     )
     .map_err(storage)?;
     tx.commit().map_err(storage)?;
@@ -1105,6 +1115,59 @@ mod tests {
         assert_eq!(
             join_remote_completion(&mut lead, "lead", "worker", &parent, &result, 5).unwrap(),
             Err(HandbackFailure::Conflict)
+        );
+    }
+
+    #[test]
+    fn purged_remote_brief_cannot_rebind_a_retained_launch() {
+        let mut db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        db.execute_batch(crate::session_launches::SCHEMA).unwrap();
+        let mut parent = Endpoint {
+            session: "lead".into(),
+            harness: "remote".into(),
+            registration: "original".into(),
+        };
+        let route = RemoteBinding {
+            origin: "origin".into(),
+            destination: "target".into(),
+            operation: "dispatch".into(),
+        };
+        let id = reserve_remote(
+            &mut db,
+            parent.clone(),
+            "codex".into(),
+            route.clone(),
+            "work",
+            1,
+            1,
+        )
+        .unwrap();
+        db.execute("INSERT INTO session_launches(actor,operation_id,node,template_id,brief_present,brief,lead_address,intent_hash,state,session_id,generation,created_at)
+            VALUES ('agent:lead@origin','dispatch','target','codex',1,'work','lead@origin','retained',2,'execution',1,1)",[]).unwrap();
+        prepare(
+            &mut db,
+            "next",
+            parent.clone(),
+            "other".into(),
+            "next",
+            3,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM executor_initial_briefs WHERE message_id=?1",
+                [id],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        parent.registration = "replacement".into();
+        assert!(
+            reserve_remote(&mut db, parent, "codex".into(), route, "work", 4, 10).is_err(),
+            "expired binding let a successor claim the original execution"
         );
     }
 

@@ -173,6 +173,9 @@ pub(crate) async fn launch(
             return Ok(unsupported());
         }
     }
+    if !refresh_lead(state, &parent).await {
+        return Err(AppError::Denied("lead registration changed".into()));
+    }
     let submission = {
         let now = now_epoch_secs();
         let mut db = state
@@ -225,7 +228,10 @@ pub(crate) async fn launch(
         Some(request) => client.launch(request).await,
         None => client.lookup_launch(lookup.clone()).await,
     };
-    if authority.check().is_err() || !can_receive(state, &target_node, &parent) {
+    if !refresh_lead(state, &parent).await
+        || authority.check().is_err()
+        || !can_receive(state, &target_node, &parent)
+    {
         return Ok(unknown());
     }
     let Ok(result) = result else {
@@ -348,6 +354,9 @@ pub(crate) async fn read(
             generation,
         )
         .await?;
+        if !refresh_lead(state, parent).await {
+            return Err(not_found());
+        }
         let db = state
             .db
             .lock()
@@ -377,6 +386,7 @@ pub(crate) async fn read(
                 let policy = state.current_peers();
                 let peer = policy.get(&destination).ok_or_else(not_found)?;
                 DirectTeams::join(state, &destination, peer, &completion, None)
+                    .await
                     .map_err(|_| AppError::Unavailable("handback persistence unavailable".into()))?
                     .map_err(|_| not_found())?;
                 let db = state
@@ -466,6 +476,9 @@ pub(crate) async fn stop(
     };
     authority.check()?;
     let mut commit = None;
+    if !refresh_lead(state, parent).await {
+        return Err(not_found());
+    }
     if !check()? {
         let mut request = Request::new(command.clone());
         request
@@ -477,6 +490,9 @@ pub(crate) async fn stop(
             .map_err(|_| AppError::Unavailable("stop preparation unavailable".into()))?
             .into_inner();
         authority.check()?;
+        if !refresh_lead(state, parent).await {
+            return Err(not_found());
+        }
         match prepared.result {
             Some(Output::Prepared(approval)) if approval.command.as_ref() == Some(&command) => {
                 let db = state
@@ -521,7 +537,10 @@ pub(crate) async fn stop(
     let Ok(response) = response else {
         return Ok(unknown());
     };
-    if authority.check().is_err() || !matches!(check(), Ok(true)) {
+    if !refresh_lead(state, parent).await
+        || authority.check().is_err()
+        || !matches!(check(), Ok(true))
+    {
         return Ok(unknown());
     }
     let reply = response.into_inner();
@@ -634,7 +653,7 @@ impl DirectTeams {
         Ok(address)
     }
 
-    fn join(
+    async fn join(
         state: &FedState,
         destination: &str,
         peer: &PeerConfig,
@@ -644,14 +663,27 @@ impl DirectTeams {
         let id = &completion.brief.as_ref().unwrap().message_id;
         let now = now_epoch_secs();
         let unavailable = |_| Status::unavailable("brief store unavailable");
+        let binding = {
+            let db = state
+                .db
+                .lock()
+                .map_err(|_| Status::unavailable("brief store unavailable"))?;
+            team_brief::remote_binding(&db, id, now).map_err(unavailable)?
+        };
+        let Some((parent, route)) = binding else {
+            return Ok(Err(HandbackFailure::Denied));
+        };
+        if route.origin != state.node_name
+            || route.destination != destination
+            || !refresh_lead(state, &parent).await
+        {
+            return Ok(Err(HandbackFailure::Denied));
+        }
+        let now = now_epoch_secs();
         let mut db = state
             .db
             .lock()
             .map_err(|_| Status::unavailable("brief store unavailable"))?;
-        let binding = team_brief::remote_binding(&db, id, now).map_err(unavailable)?;
-        let Some((parent, _)) = binding else {
-            return Ok(Err(HandbackFailure::Denied));
-        };
         if !permits_result(peer, &parent) || !can_receive(state, destination, &parent) {
             return Ok(Err(HandbackFailure::Denied));
         }
@@ -772,6 +804,37 @@ pub(super) fn permits_agent(peer: &PeerConfig, node: &str, instance: &str) -> bo
             },
             &peer.principals,
         )
+}
+
+// A live process can switch sessions or release its writer lease during an RPC.
+async fn refresh_lead(state: &FedState, parent: &Endpoint) -> bool {
+    match parent.harness.as_str() {
+        "claude" => crate::claim::sync_claims(
+            &state.db,
+            &state.agy_config.proc_root,
+            &state.sessions_dirs,
+            &state.node_name,
+        )
+        .await
+        .is_ok_and(|pairs| {
+            pairs.iter().any(|(claim, _)| {
+                claim.address() == parent.session && claim.reg() == parent.registration
+            })
+        }),
+        "codex" => {
+            let db = state.db.clone();
+            let id = parent.session.clone();
+            tokio::task::spawn_blocking(move || crate::codex::resolve_codex_root(&db, &id))
+                .await
+                .is_ok_and(|root| {
+                    root.is_some_and(|root| {
+                        parent.registration == format!("codex:{}", root.generation)
+                    })
+                })
+        }
+        "agy" | "pi" => true,
+        _ => false,
+    }
 }
 
 fn current_lead(state: &FedState, db: &rusqlite::Connection, parent: &Endpoint) -> bool {
@@ -992,14 +1055,14 @@ impl Teams for DirectTeams {
         if let Err(failure) = result.validate() {
             return Ok(Response::new(handback_failure(failure)));
         }
-        let mut join = Self::join(&self.0, &destination, &peer, result, None)?;
+        let mut join = Self::join(&self.0, &destination, &peer, result, None).await?;
         if join == Err(HandbackFailure::Stale) {
             if let Some(receipt) = self.reconcile(&destination, result).await? {
                 let (current, policy, _) = self.peer(&request)?;
                 if current != destination {
                     return Ok(Response::new(handback_failure(HandbackFailure::Denied)));
                 }
-                join = Self::join(&self.0, &destination, &policy, result, Some(&receipt))?;
+                join = Self::join(&self.0, &destination, &policy, result, Some(&receipt)).await?;
             }
         }
         match join {
