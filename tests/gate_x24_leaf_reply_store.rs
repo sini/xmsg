@@ -796,3 +796,168 @@ async fn test_oracle_4_push_capable_sender_gets_pushed_exactly_once() {
     );
     assert_eq!(replies[0].text, "pushed approval for alice");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leaf_service_history_survives_additive_restart_and_rollback() {
+    use serde_json::json;
+
+    async fn frame(socket: &mut (BufReader<OwnedReadHalf>, OwnedWriteHalf), req: Value) -> Value {
+        socket
+            .1
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), read_json_line(&mut socket.0))
+            .await
+            .expect("leaf response")
+    }
+
+    let fixture = tempdir().unwrap();
+    let root = fixture.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let (cert, key, _) = generate_self_signed_ed25519_pem("leaf").unwrap();
+    fs::write(root.join("cert.pem"), cert).unwrap();
+    fs::write(root.join("key.pem"), key).unwrap();
+    fs::write(root.join("peers.json"), r#"{"peers":{}}"#).unwrap();
+    fs::create_dir(root.join("sessions")).unwrap();
+    let reg = root.join("r.sock");
+    let agent = root.join("a.sock");
+    let mut original = None;
+    let poll = json!({"action":"poll","waitSecs":0});
+    for multi in [false, true, true, false] {
+        let mut cmd = spawn::tokio_command(env!("CARGO_BIN_EXE_xmsg"));
+        cmd.scrub_agy_env()
+            .env("HOME", root)
+            .env("XDG_RUNTIME_DIR", root)
+            .env("RUST_LOG", "info")
+            .args(["serve", "--leaf", "--leaf-principal", "svc:xmsg-gateway"])
+            .args(["--listen", "127.0.0.1:0"])
+            .arg("--peers-file")
+            .arg(root.join("peers.json"))
+            .arg("--fed-cert")
+            .arg(root.join("cert.pem"))
+            .arg("--fed-key")
+            .arg(root.join("key.pem"))
+            .arg("--db-path")
+            .arg(root.join("leaf.db"))
+            .arg("--sessions-dir")
+            .arg(root.join("sessions"))
+            .arg("--register-sock")
+            .arg(&reg)
+            .arg("--agent-sock")
+            .arg(&agent)
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if multi {
+            cmd.args(["--leaf-principal", "svc:gemini"]);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdout = short_sock::StdoutCapture::from_tokio(child.stdout.take().unwrap());
+        let port = stdout.wait_for_port("starting leaf tcp http server", Duration::from_secs(15));
+        let http = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        assert_eq!(
+            http.get(format!("{base}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let status = http
+            .get(format!("{base}/v1/recipients"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, if multi { 404 } else { 200 });
+
+        let mut inbox = connect_svc(&reg).await;
+        let registered = frame(&mut inbox, json!({"harness":"svc","name":"xmsg-gateway"})).await;
+        assert_eq!(registered["status"], "ok", "{registered}");
+        let address = &registered["address"];
+        assert_eq!(
+            address,
+            &format!("xmsg-gateway@{}", registered["node"].as_str().unwrap())
+        );
+        let mut caller = connect_svc(&agent).await;
+        if multi {
+            let bound = frame(
+                &mut caller,
+                json!({"action":"bind_service","name":"xmsg-gateway"}),
+            )
+            .await;
+            assert_eq!(bound["address"], *address);
+        }
+        let receipt = frame(&mut caller, json!({
+            "action":"send_service","to":address,"text":"original request","idempotency_key":"request-key"
+        })).await;
+        assert_eq!(receipt["status"], "ok", "{receipt}");
+        assert_eq!(receipt["address"], *address);
+        let id = receipt["message_id"].as_str().unwrap();
+        let delivery = frame(&mut inbox, poll.clone()).await;
+        assert_eq!(delivery["messageId"], id);
+        assert_eq!(delivery["origin"]["service"], "xmsg-gateway");
+        assert_eq!(delivery["text"], "original request");
+        let answer = frame(&mut inbox, json!({
+            "action":"reply","messageId":id,"text":"original answer","idempotencyKey":"reply-key"
+        })).await;
+        assert_eq!(answer["status"], "ok", "{answer}");
+        let pushed = frame(&mut inbox, poll.clone()).await;
+        assert_eq!(pushed["messageId"], answer["messageId"].as_str().unwrap());
+        assert_eq!(pushed["origin"]["service"], "xmsg-gateway");
+        assert_eq!(pushed["inReplyTo"], id);
+        assert_eq!(frame(&mut inbox, poll.clone()).await["action"], "timeout");
+
+        let history = json!({"action":"replies","message_id":id,"wait":0});
+        let replies = frame(&mut caller, history.clone()).await;
+        let rows = replies["replies"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "original answer");
+        let cursor = rows[0]["seq"].as_i64().unwrap();
+        assert_eq!(
+            frame(
+                &mut caller,
+                json!({
+                    "action":"replies","message_id":id,"after":cursor,"wait":0
+                })
+            )
+            .await["replies"],
+            json!([])
+        );
+
+        if multi {
+            let mut new_inbox = connect_svc(&reg).await;
+            let new_peer = frame(&mut new_inbox, json!({"harness":"svc","name":"gemini"})).await;
+            assert_eq!(new_peer["status"], "ok", "{new_peer}");
+            assert_eq!(
+                frame(&mut new_inbox, poll.clone()).await["action"],
+                "timeout"
+            );
+            let mut new_caller = connect_svc(&agent).await;
+            let bound = frame(
+                &mut new_caller,
+                json!({"action":"bind_service","name":"gemini"}),
+            )
+            .await;
+            assert_eq!(bound["address"], new_peer["address"]);
+            let denied = frame(&mut new_caller, history).await;
+            assert_eq!(denied["status"], "error", "{denied}");
+            assert!(denied.get("replies").is_none());
+        }
+        // Leave both deliveries unacknowledged so each fresh process must replay the same rows.
+        let snapshot = (
+            registered["address"].clone(),
+            receipt,
+            delivery,
+            answer,
+            pushed,
+            replies,
+        );
+        assert_eq!(original.get_or_insert_with(|| snapshot.clone()), &snapshot);
+        tokio::time::timeout(Duration::from_secs(10), child.kill())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}

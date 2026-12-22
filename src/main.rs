@@ -485,9 +485,9 @@ pub struct ServeArgs {
     #[arg(long, env = "XMSG_LEAF")]
     pub leaf: bool,
 
-    /// Principal to attribute all local requests to in leaf mode (e.g. "svc:matrix")
+    /// Leaf principal (e.g. "svc:matrix"). Repeat with explicit svc: names for bound services.
     #[arg(long, env = "XMSG_LEAF_PRINCIPAL")]
-    pub leaf_principal: Option<String>,
+    pub leaf_principal: Vec<String>,
 
     /// Path to unix domain socket for HTTP server (defaults to the managed runtime directory: $XDG_RUNTIME_DIR/xmsg/http.sock or /tmp/xmsg-<uid>-<12hex>/http.sock on Linux, /private/tmp/xmsg-<uid>-<12hex>/http.sock on macOS)
     #[arg(long, env = "XMSG_HTTP_SOCK")]
@@ -2320,6 +2320,18 @@ async fn run_serve(
         xmsg::enroll_ca::initialize_ca_dir(directory, xmsg::enroll::WallClock.now())?;
     }
 
+    if args.leaf_principal.len() > 1 && (!args.leaf || args.peers_file.is_none() || embed.is_some())
+    {
+        return Err(
+            "multiple --leaf-principal entries require a standalone --leaf with --peers-file"
+                .into(),
+        );
+    }
+    let admission = if args.leaf_principal.is_empty() {
+        None
+    } else {
+        Some(xmsg::svc::LeafAdmission::new(args.leaf_principal.clone())?)
+    };
     if embed.is_some() && !args.leaf {
         return Err("an embedded server must be a leaf".into());
     }
@@ -2334,7 +2346,7 @@ async fn run_serve(
         if args.listen.is_none() && embed.is_none() {
             return Err("`--leaf` requires `--listen`".to_string().into());
         }
-        if args.leaf_principal.is_none() {
+        if args.leaf_principal.is_empty() {
             return Err("`--leaf` requires `--leaf-principal`".to_string().into());
         }
         if !args.svc_exes.is_empty() {
@@ -3027,7 +3039,7 @@ async fn run_serve(
             notify_tx: notify_tx.clone(),
             max_body: args.max_body,
             is_leaf: args.leaf,
-            leaf_principal: args.leaf_principal.clone(),
+            leaf_principal: admission.clone(),
             outbound_replies_pushed: Arc::new(AtomicU64::new(0)),
             dynamic_tls: Default::default(),
             reply_ttl,
@@ -3572,7 +3584,7 @@ async fn run_serve(
             }
         };
         if let Some(leaf_reg_listener) = leaf_reg_listener {
-            let leaf_p = args.leaf_principal.clone().unwrap();
+            let leaf_p = admission.unwrap();
             let leaf_state = state.clone();
             bg_tasks.push(tokio::spawn(async move {
                 if let Err(e) = xmsg::svc::run_leaf_register_server_with_listener(

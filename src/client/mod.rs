@@ -34,6 +34,9 @@ pub const CAP_STRICT_SERVICE_SEND: &str = "strict_service_send";
 /// The local daemon accepts attachment references on exact service sends.
 pub const CAP_STRICT_ATTACHMENTS: &str = "strict_attachments";
 
+/// The leaf requires the registered service to bind each new agent connection.
+pub const CAP_LEAF_BINDING: &str = "leaf_bind_v1";
+
 /// Private control endpoint passed to the executor-owned Codex backend.
 pub const MANAGED_CONTROL_SOCKET_ENV: &str = "XMSG_EXECUTOR_CODEX_CONTROL_SOCKET";
 
@@ -501,6 +504,7 @@ pub struct RegisteredService {
 #[derive(Clone)]
 pub struct AgentClient {
     options: ClientOptions,
+    leaf_address: Option<String>,
     live: Arc<RegistrationHealth>,
 }
 
@@ -682,6 +686,9 @@ impl RegisteredService {
     pub fn agent_client(&self) -> AgentClient {
         AgentClient {
             options: self.options.clone(),
+            leaf_address: self
+                .supports_capability(CAP_LEAF_BINDING)
+                .then(|| self.registration.address.clone()),
             live: self.live.clone(),
         }
     }
@@ -771,6 +778,21 @@ impl AgentClient {
                 self.options.daemon_uid,
             )
             .await?;
+            if let Some(address) = &self.leaf_address {
+                let binding = connection
+                    .exchange(&serde_json::json!({
+                        "action": "bind_service",
+                        "name": self.options.service,
+                    }))
+                    .await?;
+                if binding["status"] != "ok" {
+                    return Err(ClientError::Protocol);
+                }
+                if binding["address"].as_str().ok_or(ClientError::Protocol)? != address {
+                    return Err(ClientError::Peer);
+                }
+                self.health()?;
+            }
             let result = connection.exchange(&request).await?;
             let status = result.get("status").and_then(Value::as_str);
             if status != Some("ok") && !(attachment_read && status == Some("pending")) {

@@ -466,7 +466,7 @@ CASES = [
     (
         "r5-legacy-attachment-passes-wildcard-principal",
         "src/fed.rs",
-        '        principal: if peers.is_manual_peer(peer) {\n            Some("*")\n        } else {\n            config.principals.first().map(String::as_str)\n        },',
+        '        principal: if peers.is_manual_peer(peer) {\n            Some("*")\n        } else {\n            sender.as_deref()\n        },',
         '        principal: Some("*"),',
         int_test("r5_legacy_reply_attachment_with_non_empty_principals_allowed"),
         False,

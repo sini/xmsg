@@ -283,6 +283,7 @@
       {"tests": 1, "desc": "Trusted live executor service materializes and completes a headless Teams brief"},
       {"tests": 1, "desc": "agy autoreg canonicalises binary path across symlinks and /../ segments"},
       {"tests": 1, "desc": "Mission Control attention hello snapshot and delta compatibility"},
+      {"tests": 11, "desc": "leaf service admission, bound callers, scoped custody, hub policy and restart replay"},
       {"tests": 0, "desc": "append above this sentinel"}
     ]
   },

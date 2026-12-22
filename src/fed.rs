@@ -3995,7 +3995,7 @@ pub struct FedState {
     pub max_body: usize,
     pub max_attachment_bytes: usize,
     pub is_leaf: bool,
-    pub leaf_principal: Option<String>,
+    pub leaf_principal: Option<crate::svc::LeafAdmission>,
     pub outbound_replies_pushed: Arc<AtomicU64>,
     pub dynamic_tls: Arc<std::sync::RwLock<Option<DynamicTls>>>,
     /// How long an instance stays parked after it was last live (A14), for `list`.
@@ -4026,7 +4026,7 @@ impl FedState {
                         .leaf_principal
                         .as_ref()
                         .expect("leaf requires --leaf-principal");
-                    crate::svc::run_leaf_inbox_task(
+                    crate::svc::run_leaf_inbox(
                         fs.clone(),
                         peer.clone(),
                         principal.clone(),
@@ -4643,7 +4643,10 @@ async fn fed_send_message(
         crate::pairing::auth::Operation::Send
     };
     let attachment_bytes: u64 = envelope.attachments.iter().map(|a| a.size as u64).sum();
-    if !init_peers.is_manual_peer(&peer.name)
+    let is_manual = init_peers.is_manual_peer(&peer.name);
+    // Forward otherwise reports a missing forward grant for a disallowed sender.
+    if send_op == crate::pairing::auth::Operation::Forward
+        && !is_manual
         && !peer_cfg.principals.is_empty()
         && !principal_allowed(&envelope.origin, &peer_cfg.principals)
     {
@@ -4651,7 +4654,7 @@ async fn fed_send_message(
             "principal not authorized for peer".to_string(),
         ));
     }
-    let is_manual = init_peers.is_manual_peer(&peer.name);
+    let sender_key = origin_filter_key(&envelope.origin);
     let send_res = crate::pairing::auth::Resource {
         target: if is_manual {
             Some(target_ref_early)
@@ -4661,7 +4664,7 @@ async fn fed_send_message(
         principal: if is_manual {
             envelope.origin.key().or(Some("anon"))
         } else {
-            peer_cfg.principals.first().map(String::as_str)
+            Some(&sender_key)
         },
         body_bytes: envelope.body.len() as u64,
         attachment_bytes,
@@ -5534,7 +5537,16 @@ async fn deliver_federated_reply_presented(
             crate::storage::insert_reply(
                 &tx,
                 in_reply_to,
-                ret_session_id,
+                if fed_state.is_leaf
+                    && fed_state
+                        .leaf_principal
+                        .as_ref()
+                        .is_some_and(|p| p.single().is_none())
+                {
+                    replier_origin.key().unwrap_or("anon")
+                } else {
+                    ret_session_id
+                },
                 text,
                 Some("accepted"),
                 Some(reply_id),
@@ -10911,10 +10923,17 @@ fn attachment_peer_row(
     if row.expires_at <= storage::now_epoch_secs() {
         return Err(AppError::GoneDetail("attachment expired".into()));
     }
-    let reply = storage::get_reply_by_pushed_id(&db, item)
-        .map_err(|e| AppError::Internal(e.to_string()))?
-        .is_some();
-    let right_op = if reply {
+    // A reply range derives its send right from the original sender on this peer.
+    let (replies, sender): (i64, Option<String>) = db
+        .query_row(
+            "SELECT count(*), CASE WHEN count(*) = 1 THEN m.return_session_id END
+             FROM replies r LEFT JOIN messages m ON m.id = r.message_id AND m.return_host = ?2
+             WHERE r.pushed_message_id = ?1",
+            rusqlite::params![item, peer],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(mail::internal)?;
+    let right_op = if replies != 0 {
         crate::pairing::auth::Operation::Send
     } else {
         crate::pairing::auth::Operation::Reply
@@ -10924,7 +10943,7 @@ fn attachment_peer_row(
         principal: if peers.is_manual_peer(peer) {
             Some("*")
         } else {
-            config.principals.first().map(String::as_str)
+            sender.as_deref()
         },
         body_bytes: 0,
         attachment_bytes: 0,
@@ -11470,6 +11489,9 @@ pub(crate) fn spawn_control_answer(fs: &Arc<FedState>, peer: &str, item: FedInbo
 }
 
 #[cfg(test)]
+mod principal_tests;
+
+#[cfg(test)]
 mod attachment_query_tests {
     use super::*;
 
@@ -11576,9 +11598,14 @@ mod attachment_query_tests {
 mod observe_config_tests;
 
 #[cfg(test)]
+pub(crate) fn test_fed(state: &crate::http::AppState) -> FedState {
+    locator_readonly_tests::fed(state)
+}
+
+#[cfg(test)]
 mod locator_readonly_tests {
     use super::*;
-    fn fed(state: &crate::http::AppState) -> FedState {
+    pub(super) fn fed(state: &crate::http::AppState) -> FedState {
         FedState {
             discovery: Arc::new(crate::discovery::state::State::default()),
             node_name: state.node_name.clone(),
