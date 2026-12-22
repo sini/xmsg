@@ -5,6 +5,7 @@ fn main() {
             "proto/xmsg/history/v1/history.proto",
             "proto/xmsg/directory/v1/directory.proto",
             "proto/xmsg/attention/v1/attention.proto",
+            "proto/xmsg/observe/v1/observe.proto",
         ];
         for schema in schemas {
             println!("cargo:rerun-if-changed={schema}");

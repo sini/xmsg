@@ -34,6 +34,7 @@ impl Edge {
                 bodies: None,
                 transcripts: None,
                 attention: None,
+                observe_export: None,
             },
             masks,
         ))

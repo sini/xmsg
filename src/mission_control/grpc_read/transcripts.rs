@@ -903,6 +903,7 @@ mod tests {
             bodies: None,
             transcripts: None,
             attention: None,
+            observe_export: None,
         };
         let caps = reads
             .describe(Request::new(super::super::history::Source {
@@ -965,6 +966,7 @@ mod tests {
             bodies: None,
             transcripts: Some(stub.clone()),
             attention: None,
+            observe_export: None,
         };
 
         let err = reads
@@ -1007,6 +1009,7 @@ mod tests {
             bodies: None,
             transcripts: Some(stub),
             attention: None,
+            observe_export: None,
         };
         let mut stream = reads
             .watch_transcript(Request::new(WatchTranscriptRequest {
@@ -1044,6 +1047,7 @@ mod tests {
             bodies: None,
             transcripts: Some(stub),
             attention: None,
+            observe_export: None,
         };
         let req = TranscriptPageRequest {
             source: Some(super::super::history::Source {
@@ -1306,6 +1310,7 @@ mod tests {
             bodies: None,
             transcripts: Some(Arc::new(HarnessTranscriptSource)),
             attention: None,
+            observe_export: None,
         };
 
         // 1. Paged history with live_before fence (offset 100), followed by
