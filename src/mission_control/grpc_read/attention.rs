@@ -94,6 +94,7 @@ fn to_proto_kind(kind: DomainKind) -> i32 {
         DomainKind::NodeUnreachable => AttentionKind::NodeUnreachable,
         DomainKind::NodeDenied => AttentionKind::NodeDenied,
         DomainKind::CoverageGap => AttentionKind::CoverageGap,
+        DomainKind::NoListener => AttentionKind::NoListener,
     }
     .into()
 }
@@ -119,6 +120,9 @@ fn to_proto_item(item: &DomainAttention) -> AttentionItem {
             reason,
             unknown_loss: item.detail.unknown_loss,
             delivery,
+            label: item.detail.label.clone(),
+            message_id: item.detail.message_id.clone(),
+            sender: item.detail.sender.clone(),
         }),
         oversized: false,
     };
@@ -503,6 +507,7 @@ fn project_item(
         activity: true,
         endpoint_pages: true,
         endpoint_session_metadata: false,
+        endpoint_custom_title: false,
         transcript_grant: false,
         reply_transport_ids: false,
     };
@@ -917,6 +922,7 @@ mod tests {
                 source_gaps: vec![],
                 activity_authority: Default::default(),
                 history_hidden: false,
+                no_listener_alerts: vec![],
             },
             1_700_000_000_000,
         );
@@ -945,6 +951,9 @@ mod tests {
                 reason: Some(ActivityReason::Background),
                 unknown_loss: None,
                 delivery: Delivery::Live,
+                label: None,
+                message_id: None,
+                sender: None,
             },
         }
     }
@@ -1813,6 +1822,9 @@ mod tests {
                 reason: Some(ActivityReason::Background),
                 unknown_loss: None,
                 delivery: Delivery::Live,
+                label: None,
+                message_id: None,
+                sender: None,
             },
         });
         source.upsert(make_item(

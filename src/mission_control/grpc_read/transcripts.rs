@@ -690,6 +690,7 @@ mod tests {
                 source_gaps: vec![],
                 activity_authority: Default::default(),
                 history_hidden: false,
+                no_listener_alerts: vec![],
             },
             1_700_000_000_000,
         );
@@ -1250,6 +1251,7 @@ mod tests {
                             state: RegistrationState::Registered,
                             source_at: Some(now),
                             label: None,
+                            custom_title: None,
                             summary_title: None,
                             model: None,
                             effort: None,
@@ -1269,6 +1271,7 @@ mod tests {
                             }),
                         }],
                         truncated: false,
+                        no_listener_alerts: vec![],
                         available: SnapshotAvailability::Available,
                         activity: crate::activity::SnapshotActivity {
                             status: crate::activity::ActivityStatus::Disabled,
