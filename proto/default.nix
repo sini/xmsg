@@ -57,6 +57,7 @@ in
         python ${./client}/decisions.py
         python ${./client}/link_controls.py
         python ${./client}/transcripts.py
+        python ${./client}/observe_export.py
         touch "$out"
       '';
 }
