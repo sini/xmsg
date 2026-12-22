@@ -35,6 +35,7 @@ impl Edge {
                 transcripts: None,
                 attention: None,
                 directory: None,
+                observe_export: None,
             },
             masks,
         ))
