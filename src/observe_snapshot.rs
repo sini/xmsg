@@ -227,12 +227,20 @@ pub(crate) fn collect_at(
     state: &std::sync::Arc<FedState>,
     now: std::time::Instant,
 ) -> (Vec<SnapshotRecord>, bool) {
-    let (records, _, _) = scan_at(state, now);
+    let (records, _) = scan_at(state, now);
     // The legacy catalog cannot enumerate registrations outside its known sources.
     (records, true)
 }
 
 pub(crate) fn scan_at(
+    state: &std::sync::Arc<FedState>,
+    now: std::time::Instant,
+) -> (Vec<SnapshotRecord>, bool) {
+    let (records, partial, _) = scan_at_with_alerts(state, now);
+    (records, partial)
+}
+
+pub(crate) fn scan_at_with_alerts(
     state: &std::sync::Arc<FedState>,
     now: std::time::Instant,
 ) -> (
@@ -648,7 +656,7 @@ impl Inventory {
                         }
                         let observed_at = crate::storage::now_epoch_secs();
                         let (records, partial, no_listener_alerts) =
-                            scan_at(&fed, std::time::Instant::now());
+                            scan_at_with_alerts(&fed, std::time::Instant::now());
                         let activity = crate::activity::runtime_snapshot_activity(&fed.db);
                         (records, partial, activity, no_listener_alerts, observed_at)
                     })
