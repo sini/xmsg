@@ -1007,6 +1007,9 @@ pub(crate) async fn resolve_target(
         .into_iter()
         .find(|s| is(&s.session_id))
     {
+        if let Ok(conn) = db.lock() {
+            let _ = storage::clear_no_listener_alerts_for_label(&conn, ref_str);
+        }
         return Ok(ResolvedTarget::Svc(session));
     }
 
@@ -1033,7 +1036,12 @@ pub(crate) async fn resolve_target(
     }));
     match labelled.len() {
         0 => {}
-        1 => return Ok(labelled.remove(0)),
+        1 => {
+            if let Ok(conn) = db.lock() {
+                let _ = storage::clear_no_listener_alerts_for_label(&conn, ref_str);
+            }
+            return Ok(labelled.remove(0));
+        }
         _ => {
             let candidates: Vec<String> = labelled
                 .iter()
@@ -1111,13 +1119,24 @@ pub(crate) async fn resolve_target(
     }
 
     // 5. No queue here. A recorded instance whose process still runs has moved to another
-    // conversation: not this one.
+    // conversation: not this one. Otherwise, a pinned label with zero live holders is
+    // `no_listener` (separate from `gone` for exited instances and `not_found` for unknown names).
+    let no_listener = db
+        .lock()
+        .ok()
+        .and_then(|conn| storage::has_pinned_label(&conn, ref_str).ok())
+        .unwrap_or(false);
     match claude_absence
         .unwrap_or_else(|| crate::claim::claude_absence_from_files(sessions_dirs, ref_str))
     {
         AppError::Gone { pid, .. } if crate::process::starttime(proc_root, pid).is_ok() => {
-            Err(AppError::NotFound(ref_str.to_string()))
+            if no_listener {
+                Err(AppError::NoListener(ref_str.to_string()))
+            } else {
+                Err(AppError::NotFound(ref_str.to_string()))
+            }
         }
+        AppError::NotFound(_) if no_listener => Err(AppError::NoListener(ref_str.to_string())),
         other => Err(other),
     }
 }
@@ -2263,5 +2282,81 @@ mod u5b_tests {
 
         http_srv.abort();
         claude_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_target_distinguishes_no_listener_not_found_and_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(std::sync::Mutex::new(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ));
+        {
+            let conn = db.lock().unwrap();
+            crate::storage::init_db(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO claude_labels (id, label, user_name, launch_closed) VALUES ('c-pin', 'genie-support', 'genie-support', 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO instance_seen (id, harness, last_live, reclaim_hash) VALUES ('pi-exited', 'pi', ?1, NULL)",
+                rusqlite::params![crate::storage::now_epoch_secs()],
+            )
+            .unwrap();
+        }
+        let agy_cfg = crate::agy::AgyConfig::default();
+        let agy_store = crate::agy::new_agy_store();
+        let pi_store = crate::pi::new_pi_store();
+        let svc_store = crate::svc::SvcStore::default();
+        let sessions_dir = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        let no_listener = resolve_target(
+            std::slice::from_ref(&sessions_dir),
+            &agy_cfg,
+            &agy_store,
+            &pi_store,
+            &svc_store,
+            &db,
+            "local-node",
+            "genie-support",
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .err()
+        .expect("pinned label with no live holder must fail");
+        assert_eq!(no_listener.code(), (StatusCode::NOT_FOUND, "no_listener"));
+
+        let not_found = resolve_target(
+            std::slice::from_ref(&sessions_dir),
+            &agy_cfg,
+            &agy_store,
+            &pi_store,
+            &svc_store,
+            &db,
+            "local-node",
+            "unknown-typo",
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .err()
+        .expect("never-pinned name must fail");
+        assert_eq!(not_found.code(), (StatusCode::NOT_FOUND, "not_found"));
+
+        let gone = resolve_target(
+            std::slice::from_ref(&sessions_dir),
+            &agy_cfg,
+            &agy_store,
+            &pi_store,
+            &svc_store,
+            &db,
+            "local-node",
+            "pi-exited",
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .err()
+        .expect("exited instance must fail");
+        assert_eq!(gone.code(), (StatusCode::GONE, "gone"));
     }
 }

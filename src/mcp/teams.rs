@@ -620,6 +620,7 @@ fn remote_call(
     if reply["status"] == "error" {
         let code = match reply["code"].as_str() {
             Some(code) => code,
+            None if reply["error"] == "no_listener" => "no_listener",
             None if reply["error"] == "not_found" => "not_found",
             None => "remote_failed",
         };

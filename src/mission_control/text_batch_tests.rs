@@ -50,6 +50,7 @@ fn node(name: &str) -> protocol::Node {
         endpoints_truncated: false,
         exchanges: Vec::new(),
         source_gaps: Vec::new(),
+        no_listener_alerts: vec![],
     }
 }
 

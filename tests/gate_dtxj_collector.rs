@@ -145,6 +145,7 @@ fn fixture_arrival_controls() {
                 status: xmsg::activity::ActivityStatus::Disabled,
                 complete: true,
             },
+            no_listener_alerts: vec![],
         };
         let view = || {
             let nodes = store.view(Some(node), 200).unwrap();
@@ -319,6 +320,7 @@ async fn cli_fixture(ca_mode: bool) {
             status: xmsg::activity::ActivityStatus::Disabled,
             complete: true,
         },
+        no_listener_alerts: vec![],
     };
     let page = ExportPage {
         v: 2,

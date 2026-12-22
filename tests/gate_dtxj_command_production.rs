@@ -789,6 +789,7 @@ impl Export {
                 status: xmsg::activity::ActivityStatus::Enabled,
                 complete: true,
             },
+            no_listener_alerts: vec![],
         }));
         let events = Arc::new(Mutex::new(Vec::<ExportEvent>::new()));
         let polls = Arc::new(AtomicUsize::new(0));

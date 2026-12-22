@@ -64,6 +64,7 @@ fn hostile_view() -> NodeView {
                 status: crate::activity::ActivityStatus::Disabled,
                 complete: true,
             },
+            no_listener_alerts: vec![],
         },
         received_at: 110,
         source_age_seconds: 20,

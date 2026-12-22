@@ -37,6 +37,9 @@ fn item(
             reason: activity.and_then(|a| a.reason),
             unknown_loss,
             delivery: node.delivery,
+            label: None,
+            message_id: None,
+            sender: None,
         },
     }
 }
@@ -99,6 +102,31 @@ pub(super) fn derive(node: &Node, condition: &ObservedCondition) -> Vec<Attentio
             None,
         ));
     }
+    for alert in &node.no_listener_alerts {
+        let identity = serde_json::to_vec(&(
+            AttentionKind::NoListener,
+            &node.node,
+            &alert.label,
+            &alert.message_id,
+        ))
+        .expect("attention identity is JSON serializable");
+        let digest = Sha256::digest(identity);
+        items.push(Attention {
+            id: format!("att_{}", hex::encode(&digest[..16])),
+            kind: AttentionKind::NoListener,
+            node: node.node.clone(),
+            endpoint: None,
+            since: alert.created_at.saturating_mul(1000),
+            detail: AttentionDetail {
+                reason: None,
+                unknown_loss: None,
+                delivery: node.delivery,
+                label: Some(alert.label.clone()),
+                message_id: Some(alert.message_id.clone()),
+                sender: Some(alert.sender.clone()),
+            },
+        });
+    }
     items
 }
 
@@ -128,6 +156,7 @@ mod tests {
             endpoints_truncated: false,
             exchanges: vec![],
             source_gaps: vec![],
+            no_listener_alerts: vec![],
         }
     }
 
@@ -439,5 +468,78 @@ mod tests {
         let coverage = derive(&node, &unreachable);
         assert_eq!(coverage.len(), 1);
         assert_eq!(coverage[0].kind, AttentionKind::NodeUnreachable);
+    }
+
+    #[test]
+    fn no_listener_alert_raises_owner_attention_and_clears_when_holder_returns() {
+        use crate::mission_control::authority::Scope;
+        use crate::mission_control::hub::Hub;
+        use crate::mission_control::protocol::{Delta, Projection};
+        use crate::observe_export::NoListenerAlert;
+
+        let mut hub = Hub::new(crate::mission_control::hub::ReplayLimits {
+            events: 100,
+            bytes: 1024 * 1024,
+            window: std::time::Duration::from_secs(3600),
+            queue_bytes: 1024 * 1024,
+            queue_messages: 100,
+        })
+        .unwrap();
+        let now = std::time::Instant::now();
+        let mut node = fixture_node(Status::Healthy);
+        node.no_listener_alerts.push(NoListenerAlert {
+            label: "genie-support".into(),
+            message_id: "01MSG_WAIT".into(),
+            sender: "matrix-xmsg".into(),
+            created_at: 200,
+        });
+        let cond = ObservedCondition {
+            status_since: 100_000,
+            coverage_since: 100_000,
+            unreachable: false,
+        };
+        let items = derive(&node, &cond);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, AttentionKind::NoListener);
+        assert_eq!(items[0].detail.label.as_deref(), Some("genie-support"));
+        assert_eq!(items[0].detail.message_id.as_deref(), Some("01MSG_WAIT"));
+        assert_eq!(items[0].detail.sender.as_deref(), Some("matrix-xmsg"));
+
+        hub.apply(node.clone(), items, Vec::new(), 200_000, now)
+            .unwrap();
+        let attention_proj = Projection {
+            scope: &Scope::Attention,
+            grants: &[Scope::Attention],
+            activity: false,
+            endpoint_custom_title: false,
+            endpoint_pages: false,
+            endpoint_session_metadata: false,
+            transcript_grant: false,
+            reply_transport_ids: false,
+            viewer: false,
+            masked: &|_| false,
+        };
+        let snap = hub.snapshot(&attention_proj);
+        let raised = snap.attention.unwrap();
+        assert_eq!(raised.len(), 1);
+        assert_eq!(raised[0].kind, AttentionKind::NoListener);
+        assert_eq!(raised[0].detail.label.as_deref(), Some("genie-support"));
+        assert_eq!(raised[0].detail.message_id.as_deref(), Some("01MSG_WAIT"));
+        let before_clear = snap.watermark;
+
+        // Label comes back live: alert clears.
+        node.no_listener_alerts.clear();
+        let cleared_items = derive(&node, &cond);
+        assert!(cleared_items.is_empty());
+        hub.apply(node, cleared_items, Vec::new(), 201_000, now)
+            .unwrap();
+        assert!(hub.snapshot(&attention_proj).attention.unwrap().is_empty());
+        let replay = hub
+            .project_after(before_clear, &attention_proj, 10, false, now)
+            .unwrap();
+        assert!(replay.events.iter().any(|e| matches!(
+            &e.delta,
+            Delta::AttentionCleared { removed, .. } if removed.kind == AttentionKind::NoListener
+        )));
     }
 }
