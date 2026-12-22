@@ -377,17 +377,26 @@ jobs:
             echo "checked out SHA != train_sha ($TRAIN_SHA)" >&2
             exit 1
           fi
-      - name: Install toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal && rustup default 1.95.0
-      - name: Record native Darwin attribution tuple
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        if: ${{ runner.environment != 'self-hosted' }}
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.35.2/install
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            sandbox = false
+            fallback = true
+            extra-substituters = https://cache.numtide.com
+            extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+      - name: Record flake Rust toolchain and Darwin attribution tuple
         run: |
+          nix develop --command rustc --version
           sw_vers
           uname -a
       - name: Prebuild native library tests
-        run: cargo test --locked --lib --no-run
+        run: nix develop --command cargo test --locked --lib --no-run
       - name: Darwin attribution source controls
         run: |
-          python3 - <<'PYTHON'
+          nix develop --command python3 - <<'PYTHON'
           from pathlib import Path
           import subprocess
 
@@ -514,7 +523,7 @@ jobs:
           PYTHON
       - name: Darwin SP5 abort-timer source control
         run: |
-          python3 - <<'PYTHON'
+          nix develop --command python3 - <<'PYTHON'
           from pathlib import Path
           import subprocess
 
@@ -557,7 +566,7 @@ jobs:
           assert f"test {witness} ... ok" in result.stdout
           PYTHON
       - name: cargo test
-        run: cargo test --locked --no-fail-fast
+        run: nix develop --command cargo test --locked --no-fail-fast
 
   lock-probe:
     if: ${{ (github.event_name != 'pull_request' || vars.PR_CI == 'on') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (github.event_name == 'workflow_dispatch' && inputs.lock_probe) && (!inputs.test_planes_only) }}
@@ -567,8 +576,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ inputs.train_sha != '' && inputs.train_sha || inputs.revision || github.sha }}
-      - name: Install toolchain
-        run: rustup toolchain install 1.95.0 --profile minimal
+      - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
+        if: ${{ runner.environment != 'self-hosted' }}
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.35.2/install
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            sandbox = false
+            fallback = true
+            extra-substituters = https://cache.numtide.com
+            extra-trusted-public-keys = niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+      - name: Record flake Rust toolchain
+        run: nix develop --command rustc --version
       - name: Preserve admission diagnostics in disposable checkout
         run: |
           python3 - <<'PY'
@@ -588,7 +607,7 @@ jobs:
           p.write_text(s.replace(old, new))
           PY
       - name: Compile once
-        run: cargo +1.95.0 test --locked -j 4 --test gate_ha9_codex --no-run
+        run: nix develop --command cargo test --locked -j 4 --test gate_ha9_codex --no-run
       - name: Twenty fixture-suite iterations without retries
         shell: bash
         env:
@@ -597,7 +616,7 @@ jobs:
           failures=0
           for iteration in $(seq 1 20); do
             echo "XF6 iteration=$iteration begin"
-            if cargo +1.95.0 test --locked -j 4 --test gate_ha9_codex "$TEST_FILTER" -- --nocapture > "iteration-$iteration.log" 2>&1; then
+            if nix develop --command cargo test --locked -j 4 --test gate_ha9_codex "$TEST_FILTER" -- --nocapture > "iteration-$iteration.log" 2>&1; then
               echo "XF6 iteration=$iteration PASS"
             else
               failures=$((failures+1))
