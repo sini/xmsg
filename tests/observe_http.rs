@@ -192,7 +192,7 @@ async fn local_recipient_reply_observes_its_committed_pushed_message() {
     std::fs::write(
         state.sessions_dirs[0].join("sender.json"),
         serde_json::to_vec(
-            &serde_json::json!({"pid":pid,"sessionId":sender,"name":"reply-sender",
+            &serde_json::json!({"pid":pid,"sessionId":sender,"nameSource": "user", "name":"reply-sender",
             "cwd":"/synthetic-reply-project","status":"idle","kind":"interactive",
             "startedAt":1000,"updatedAt":2000,"procStart":start,"messagingSocketPath":socket}),
         )
@@ -299,7 +299,7 @@ async fn exercise_delivery(unavailable: bool) {
     std::fs::write(
         state.sessions_dirs[0].join(format!("{pid}.json")),
         serde_json::to_vec(&serde_json::json!({
-            "pid": pid, "sessionId": session, "name": "observer-worker",
+            "pid": pid, "sessionId": session, "nameSource": "user", "name": "observer-worker",
             "cwd": "/synthetic-observer-project", "status": "idle", "kind": "interactive",
             "startedAt": 1000, "updatedAt": 2000, "procStart": start,
             "messagingSocketPath": inbox_path,

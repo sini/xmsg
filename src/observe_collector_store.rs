@@ -348,8 +348,9 @@ fn validate_snapshot(policy: &NodePolicy, snapshot: &ExportSnapshot) -> Result<(
             || e.source_at
                 .is_some_and(|t| !valid_time(t) || t > snapshot.observed_at)
             || e.label
-                .as_ref()
-                .is_some_and(|s| !policy.labels || s.len() > 256)
+                .iter()
+                .chain(&e.custom_title)
+                .any(|s| !policy.labels || s.len() > 256)
             || e.context
                 .as_ref()
                 .is_some_and(|context| !context.is_valid())

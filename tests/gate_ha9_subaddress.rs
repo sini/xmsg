@@ -78,7 +78,7 @@ fn write_claude_session_file(
     let session_json = json!({
         "pid": pid,
         "sessionId": uuid_id,
-        "name": name,
+        "nameSource": "user", "name": name,
         "cwd": "/workspace/test",
         "status": "idle",
         "kind": "interactive",

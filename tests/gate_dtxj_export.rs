@@ -81,7 +81,6 @@ impl Fixture {
                 rusqlite::params![CLAUDE_ID, xmsg::storage::now_epoch_secs()],
             )
             .unwrap();
-        // The Claude label lives only in Claude Code's session file, under the claim it matches.
         connection.execute("INSERT INTO instance_claims(id,pid,proc_start,suffix,created_at) VALUES(?1,4242,'777',1,1)",[CLAUDE_ID]).unwrap();
         let sessions = directory.path().join("sessions");
         std::fs::create_dir(&sessions).unwrap();
@@ -94,6 +93,13 @@ impl Fixture {
                 "procStart": "777", "messagingSocketPath": "/synthetic/claude/4242.sock",
             })
             .to_string(),
+        )
+        .unwrap();
+        xmsg::claim::sync_claims_db(
+            &connection,
+            &directory.path().join("proc"),
+            &sessions,
+            &server_name,
         )
         .unwrap();
         connection.execute("INSERT INTO codex_roots(root_id,codex_home,owner_pid,owner_starttime,generation,label,cwd,registered_at) VALUES('22222222-2222-4222-8222-222222222222',?1,0,'synthetic',1,?2,?1,?3)",rusqlite::params![PATH_CANARY,LABEL_CANARY,xmsg::storage::now_epoch_secs()]).unwrap();

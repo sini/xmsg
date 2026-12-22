@@ -132,7 +132,7 @@ async fn register_fake_claude(
     let doc = json!({
         "pid": pid,
         "sessionId": session_id,
-        "name": label,
+        "nameSource": "user", "name": label,
         "cwd": "/workspace",
         "status": "idle",
         "kind": "interactive",

@@ -1517,6 +1517,7 @@ fn validate_dto(
             }
             if page.endpoints.iter().any(|e| {
                 !scope.allows(&e.id)
+                    || e.custom_title.is_some()
                     || e.label.is_some() && !control.read.labels(&control.query).unwrap_or(false)
             }) {
                 return Err(Failure::Denied);
