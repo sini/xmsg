@@ -647,6 +647,9 @@ enum AcpScenario {
     UnrecordedRefusal,
     Readiness,
     ReadinessPrefix,
+    Handback,
+    LostHandback,
+    SpentHandback,
     ReadinessNewSocketDir,
     RegistrationRefused,
     ExplicitBase,
@@ -654,6 +657,15 @@ enum AcpScenario {
 #[test]
 fn readopted_runtime_picks_up_new_bus_socket_dir_without_new_generation() {
     real_acp_fixture(AcpScenario::ReadinessNewSocketDir);
+}
+#[test]
+fn lost_headless_brief_receipt_never_reissues_a_permit() {
+    real_acp_fixture(AcpScenario::LostHandback);
+    real_acp_fixture(AcpScenario::SpentHandback);
+}
+#[test]
+fn headless_first_prompt_hands_back_the_original_brief() {
+    real_acp_fixture(AcpScenario::Handback);
 }
 #[test]
 fn a_teammate_trusted_by_a_daemon_prefix_entry_becomes_ready() {
@@ -823,6 +835,11 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         scenario,
         AcpScenario::Readiness | AcpScenario::ReadinessPrefix | AcpScenario::ReadinessNewSocketDir
     );
+    let lost = matches!(
+        scenario,
+        AcpScenario::LostHandback | AcpScenario::SpentHandback
+    );
+    let handback = lost || matches!(scenario, AcpScenario::Handback);
     let prefix_trust = matches!(scenario, AcpScenario::ReadinessPrefix);
     let registration_refused = matches!(scenario, AcpScenario::RegistrationRefused);
     let explicit_base = matches!(scenario, AcpScenario::ExplicitBase);
@@ -834,6 +851,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             | AcpScenario::ReadinessPrefix
             | AcpScenario::ReadinessNewSocketDir
             | AcpScenario::RegistrationRefused
+            | AcpScenario::Handback
             | AcpScenario::ExplicitBase
     );
     let close = match scenario {
@@ -1128,7 +1146,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     }
     let bus_dir = root.join("bus");
     let live_bus = readiness || notified || registration_refused;
-    if live_bus {
+    if live_bus || handback {
         fs::create_dir(&bus_dir).unwrap();
         fs::set_permissions(&bus_dir, fs::Permissions::from_mode(0o700)).unwrap();
         configuration.bus = Some(crate::content::BusConfig {
@@ -1277,13 +1295,14 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
             matches!(qualified, crate::protocol::Authorization::Allowed { .. }),
             "the reviewed control refused its own qualified base: {qualified:?}"
         );
-        // Owner trust (the deployed mode) is where a dispatch picks its own base.
+    }
+    if explicit_base || handback {
         configuration.owner_trust = true;
         for grant in &mut configuration.control.grants {
             grant.principal = crate::auth::OWNER_PRINCIPAL.into();
         }
     }
-    let mut service = if explicit_base {
+    let mut service = if explicit_base || handback {
         ControlService::open_owner_trust(
             &configuration.paths.journal,
             xmsg::client::current_uid(),
@@ -1469,15 +1488,23 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         }
         good = with_base(&good, base);
     }
-    let admitted = service.lifecycle(peer(), good.clone(), now).unwrap();
-    assert!(
-        matches!(
-            admitted.receipt.authorization,
-            crate::protocol::Authorization::Allowed { .. }
-        ),
-        "dispatch refused: {:?}",
-        admitted.receipt.authorization
-    );
+    let lead = if handback {
+        let lead = HandbackLead::spawn(root, &configuration, &service);
+        let register = &configuration.bus.as_ref().unwrap().register_socket;
+        fs::rename(register, register.with_extension("delayed")).unwrap();
+        Some(lead)
+    } else {
+        let admitted = service.lifecycle(peer(), good.clone(), now).unwrap();
+        assert!(
+            matches!(
+                admitted.receipt.authorization,
+                crate::protocol::Authorization::Allowed { .. }
+            ),
+            "dispatch refused: {:?}",
+            admitted.receipt.authorization
+        );
+        None
+    };
     if explicit_base {
         assert!(
             matches!(
@@ -1554,7 +1581,7 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         watcher
     });
     let controller = SupervisorController::new(runtime.clone());
-    let started = if prelaunch_failure || explicit_base || self_ended {
+    let started = if prelaunch_failure || explicit_base || self_ended || handback {
         crate::operator::dispatch_once_inner(
             &service,
             &configuration,
@@ -1939,6 +1966,44 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
         }
         return;
     }
+    if lost {
+        lead.as_ref().unwrap().lose_receipt(
+            matches!(scenario, AcpScenario::SpentHandback),
+            &configuration,
+            &service,
+            &started,
+            &trace,
+            &mut launched,
+        );
+        return;
+    }
+    if lead.is_some() {
+        let register = &configuration.bus.as_ref().unwrap().register_socket;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let status = session_report(&service).0;
+            assert!(!status.ready && !status.ready_for_work && status.address.is_none());
+            assert_eq!(
+                status.brief_delivery,
+                Some(crate::protocol::BriefDelivery::Pending)
+            );
+            if status.registration.is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no registration attempt observed: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !fs::read_to_string(&trace)
+                .unwrap()
+                .contains("session/prompt"),
+            "prompt before registration"
+        );
+        fs::rename(register.with_extension("delayed"), register).unwrap();
+    }
     // The first prompt follows a full runtime startup (initialize, session/new, mode and config),
     // which took over 3 s on a loaded host; the wait still ends the moment the prompt arrives.
     let prompt_result =
@@ -1959,6 +2024,33 @@ fn real_acp_fixture_with(scenario: AcpScenario, contended_reader: bool) {
     let mut reached = [0];
     prompt.read_exact(&mut reached).unwrap();
     assert_eq!(reached, [b'P']);
+    if let Some(lead) = &lead {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            let status = session_report(&service).0;
+            if status.ready {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "submitted brief not ready: {status:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(
+            status.brief_delivery,
+            Some(crate::protocol::BriefDelivery::Submitted)
+        );
+        let charged:i64=service.journal.lock().unwrap().db.query_row(
+            "SELECT turn_sequence FROM native_bindings WHERE session_id='session-1' AND generation=1",
+            [],|row|row.get(0)).unwrap();
+        assert_eq!(charged, 1, "initial prompt must consume exactly one turn");
+        assert!(status
+            .address
+            .as_deref()
+            .is_some_and(|address| address.starts_with("team_")));
+        lead.verify(&trace, &mut prompt);
+    }
     if let Some((_, name, _)) = bus_daemon.as_ref().filter(|_| registration_refused) {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let status = loop {
@@ -3403,6 +3495,12 @@ fn fixture_inherited_unknown_preserves_failure_without_stderr_panic() {
 #[ignore = "test-only subprocess fixture entrypoint; executed and reaped by parent cases"]
 fn fixture_process_entrypoint() {
     let role = std::env::var("XMSG_EXECUTOR_FIXTURE_ROLE").expect("fixture role required");
+    if role == "content-mcp" {
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("XMSG_FIXTURE_MCP_ARGS").unwrap()).unwrap();
+        crate::operator::run(args.into_iter().map(std::ffi::OsString::from)).unwrap();
+        return;
+    }
     if role == "session-controls" {
         session_controls_fixture::serve();
         return;
@@ -4178,6 +4276,300 @@ impl std::ops::DerefMut for FixtureDaemon {
         &mut self.0
     }
 }
+struct HandbackLead {
+    _daemon: FixtureDaemon,
+    _inbox: UnixListener,
+    agent: PathBuf,
+    address: String,
+    message_id: String,
+}
+
+impl HandbackLead {
+    fn spawn(
+        root: &Path,
+        config: &crate::runtime_config::RuntimeConfig,
+        service: &ControlService,
+    ) -> Self {
+        use serde_json::{json, Value};
+
+        const PARENT: &str = "0199cecf-6000-7000-8000-000000006002";
+        let bus = config.bus.as_ref().unwrap();
+        let sessions = root.join("bus-sessions");
+        fs::create_dir(&sessions).unwrap();
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)).unwrap();
+        let inbox_path = root.join("parent.sock");
+        let inbox = UnixListener::bind(&inbox_path).unwrap();
+        let pid = std::process::id();
+        fs::write(sessions.join(format!("{pid}.json")), json!({
+            "pid":pid, "sessionId":PARENT, "cwd":root, "kind":"interactive",
+            "status":"idle", "startedAt":1000, "updatedAt":1000,
+            "procStart":process_start(pid).unwrap().to_string(), "messagingSocketPath":inbox_path,
+        }).to_string()).unwrap();
+        let daemon = start_readiness_daemon(
+            root,
+            bus,
+            &[("team_*".into(), std::env::current_exe().unwrap())],
+        );
+        let listener = crate::unix::bind_private_socket(&config.paths.lifecycle_socket).unwrap();
+        let mut mcp = FixtureDaemon::new(
+            Command::new(fixture_daemon_binary())
+                .env_clear()
+                .env("HOME", root)
+                .args(["mcp", "--agent-sock"])
+                .arg(&bus.agent_socket)
+                .arg("--executor-lifecycle-socket")
+                .arg(&config.paths.lifecycle_socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        writeln!(mcp.stdin.take().unwrap(), "{}", json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"spawn", "arguments":{"request_id":"headless-ask","team_id":"team-a","brief":"only fake brief"}
+            }
+        })).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = mcp.try_wait().unwrap() {
+                assert!(status.success(), "lead MCP exited {status}");
+                break;
+            }
+            match listener.accept() {
+                Ok((stream, _)) => service
+                    .handle_lifecycle_connection(blocking_fixture_stream(stream).unwrap())
+                    .unwrap(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("lead lifecycle accept: {e}"),
+            }
+            assert!(Instant::now() < deadline, "lead MCP launch deadline");
+        }
+        let response: Value = serde_json::from_reader(mcp.stdout.take().unwrap()).unwrap();
+        let receipt = &response["result"]["structuredContent"];
+        assert_eq!(receipt["status"], "ok", "{response}");
+        assert_eq!(receipt["execution"]["session_id"], "session-1");
+        assert_eq!(receipt["execution"]["generation"], 1);
+        let address = format!("{PARENT}@{}", bus.node);
+        assert_eq!(receipt["lead"]["address"], address);
+        let message_id = receipt["initial_message_id"].as_str().unwrap().to_owned();
+        assert!(message_id.starts_with("team-brief-"));
+        Self {
+            _daemon: daemon,
+            _inbox: inbox,
+            agent: bus.agent_socket.clone(),
+            address,
+            message_id,
+        }
+    }
+
+    fn lose_receipt(
+        &self,
+        spent: bool,
+        config: &crate::runtime_config::RuntimeConfig,
+        service: &ControlService,
+        started: &ExecutionObservation,
+        trace: &Path,
+        launched: &mut Vec<u32>,
+    ) {
+        use crate::protocol::BriefDelivery::{BriefDeliveryUnknown, Pending};
+        use serde_json::{json, Value};
+        let bus = config.bus.as_ref().unwrap();
+        let listener = crate::unix::bind_private_socket(&bus.register_socket).unwrap();
+        let accept = |phase| {
+            let stream = accept_fixture_within(&listener, phase, Duration::from_secs(10)).unwrap();
+            let request: Value = read_frame(&stream).unwrap();
+            (stream, request)
+        };
+        let (mut registration, frame) = accept("headless content registration");
+        assert_eq!(frame["harness"], "svc");
+        let name = frame["name"].as_str().unwrap();
+        assert!(name.starts_with("team_"));
+        let address = format!("{name}@{}", bus.node);
+        writeln!(
+            registration,
+            "{}",
+            json!({"status":"ok","address":address,"node":bus.node})
+        )
+        .unwrap();
+        let (mut claim, frame) = accept("headless brief materialization");
+        assert_eq!(frame["action"], "executor_service_brief");
+        assert_eq!(frame["service"], name);
+        assert_eq!(frame["request"]["parent"], self.address);
+        assert_eq!(frame["request"]["session"], started.identity.session_id);
+        assert_eq!(frame["request"]["generation"], started.identity.generation);
+        let status = || {
+            let observed = session_status(service, crate::runtime_process::unix_now().unwrap());
+            assert!(!observed.ready && !observed.ready_for_work, "{observed:?}");
+            observed
+        };
+        assert_eq!(status().brief_delivery, Some(Pending));
+        if spent {
+            writeln!(
+                claim,
+                "{}",
+                json!({"status":"ok","node":bus.node,"brief":{
+                    "message_id":self.message_id,"parent":self.address,"submit":false
+                }})
+            )
+            .unwrap();
+        }
+        drop(claim);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let observed = status();
+            if observed.brief_delivery == Some(BriefDeliveryUnknown) {
+                assert_eq!(observed.address.as_deref(), Some(address.as_str()));
+                break;
+            }
+            assert_eq!(observed.brief_delivery, Some(Pending), "{observed:?}");
+            assert!(Instant::now() < deadline, "lost receipt stayed pending");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Each control reply is followed by a scheduling pass before the next request is accepted.
+        let socket = supervisor_socket(&config.paths.runtime_root, "session-1", 1);
+        for _ in 0..3 {
+            assert!(call(&socket, &started.identity, false).unwrap().running);
+            assert_eq!(status().brief_delivery, Some(BriefDeliveryUnknown));
+        }
+        let charged:i64=service.journal.lock().unwrap().db.query_row(
+            "SELECT turn_sequence FROM native_bindings WHERE session_id='session-1' AND generation=1",
+            [],|row|row.get(0)).unwrap();
+        assert_eq!(charged, 0, "lost permit consumed a turn");
+        assert_eq!(self.replies(), json!([]));
+        let stop = service
+            .lifecycle(
+                peer(),
+                ControlRequest {
+                    version: 1,
+                    request_id: "stop-lost-brief".into(),
+                    target: Some(Target::Execution {
+                        session_id: started.identity.session_id.clone(),
+                        generation: started.identity.generation,
+                    }),
+                    action: Action::Stop(EmptyArgs::default()),
+                    deadline: None,
+                },
+                crate::runtime_process::unix_now().unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            stop.receipt.authorization,
+            crate::protocol::Authorization::Allowed { .. }
+        ));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !launched.is_empty() {
+            crate::operator::serve_pass(service, config, launched);
+            assert!(Instant::now() < deadline, "headless worker was not reaped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(status().state, crate::protocol::SessionState::Stopped);
+        assert_eq!(
+            acp_lease_state(&config.paths.runtime_root, &started.identity),
+            "free"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "another materialization request was issued"
+        );
+        let wire = fs::read_to_string(trace).unwrap();
+        assert!(wire.contains("session/new"));
+        assert!(
+            !wire.contains("session/prompt"),
+            "prompt sent without a permit"
+        );
+    }
+
+    fn replies(&self) -> serde_json::Value {
+        let mut stream = UnixStream::connect(&self.agent).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        writeln!(
+            stream,
+            "{}",
+            serde_json::json!({
+                "action":"replies","schema_version":xmsg::client::SCHEMA_VERSION,
+                "message_id":self.message_id, "wait":0
+            })
+        )
+        .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        reply["replies"].clone()
+    }
+
+    fn verify(&self, trace: &Path, barrier: &mut UnixStream) {
+        use serde_json::{json, Value};
+        let frames: Vec<Value> = fs::read_to_string(trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let prompts: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["method"] == "session/prompt")
+            .collect();
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(
+            text.starts_with(&format!(
+                "xmsg message {} from {} for execution session-1/g1. only fake brief",
+                self.message_id, self.address
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("completes=true") && text.contains("request_id"),
+            "{text}"
+        );
+        assert_eq!(self.replies(), json!([]));
+        barrier
+            .set_read_timeout(Some(Duration::from_secs(25)))
+            .unwrap();
+        barrier.write_all(b"H").unwrap();
+        let mut line = String::new();
+        BufReader::new(barrier).read_line(&mut line).unwrap();
+        let calls: Vec<Value> = serde_json::from_str(&line).unwrap();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(
+            calls[0]["error"]["code"], -32602,
+            "unmarked reply: {calls:?}"
+        );
+        assert_eq!(
+            calls[1]["result"]["isError"], false,
+            "marked reply: {calls:?}"
+        );
+        assert_eq!(
+            calls[2]["result"], calls[1]["result"],
+            "replay changed receipt"
+        );
+        assert_eq!(
+            calls[3]["result"]["isError"], true,
+            "changed reply: {calls:?}"
+        );
+        let stored: Value =
+            serde_json::from_str(calls[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(stored["pushOutcome"], "stored", "{stored}");
+        let replies = self.replies();
+        assert_eq!(replies.as_array().unwrap().len(), 1, "{replies}");
+        let reply = &replies[0];
+        assert_eq!(reply["reply_id"], stored["reply_id"].as_str().unwrap());
+        assert_eq!(reply["message_id"], self.message_id);
+        assert_eq!(reply["session_id"], "session-1");
+        assert_eq!(reply["generation"], 1);
+        assert_eq!(reply["text"], "synthetic result");
+        assert_eq!(reply["completes"], true);
+    }
+}
+
 fn start_readiness_daemon(
     root: &Path,
     bus: &crate::content::BusConfig,

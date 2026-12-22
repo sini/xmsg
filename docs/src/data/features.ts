@@ -447,6 +447,18 @@ export const FEATURES: Record<string, FeatureEntry> = {
 		plannedSince: '2026-12-02',
 		note: 'Same-UID owner callers, trust_profile (safe/unsafe) reporting, and owner policy revocation on restart; hardened activation is planned.',
 	},
+	'teams.acp-initial-brief': {
+		id: 'teams.acp-initial-brief',
+		title: 'Replyable initial briefs for local headless ACP teammates',
+		owner: 'sini',
+		evidence: [
+			{ path: 'src/client/mod.rs', anchor: 'fn materialize_executor_service_brief' },
+			{ path: 'extensions/executor/src/runtime_process.rs', anchor: 'fn advance_initial_brief' },
+			{ path: 'extensions/executor/src/content.rs', anchor: 'AgentClient::complete_brief' },
+		],
+		plannedSince: '2026-12-22',
+		note: 'Requires a configured bus and a qualified template. Live harness qualification is separate.',
+	},
 	'teams.local-tools': {
 		id: 'teams.local-tools',
 		title: 'Local teams MCP lifecycle tools (spawn, status, stop, result)',
