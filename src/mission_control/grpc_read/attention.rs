@@ -2040,7 +2040,7 @@ mod tests {
         cmd.arg(root.join("tests/support/attention_client.py"))
             .arg("revocation_buffered")
             .arg(on_addr.to_string())
-            .env("PYTHONPATH", std::env::join_paths(pythonpath).unwrap())
+            .env("PYTHONPATH", std::env::join_paths(&pythonpath).unwrap())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -2085,6 +2085,64 @@ mod tests {
             .unwrap();
         assert!(status.success(), "python revocation_buffered failed");
         assert_eq!(done_line.trim(), "REVOCATION_BUFFERED_OK");
+
+        // 2h. Delegated-grant mid-stream revocation on fleet attention (Scope::Attention)
+        let del_rev_id = delegated.record.record_id.clone();
+        let mut del_cmd = tokio::process::Command::new(
+            std::env::var_os("XMSG_READ_PYTHON").expect("run with the pinned Python bindings"),
+        );
+        del_cmd
+            .arg(root.join("tests/support/attention_client.py"))
+            .arg("revocation_buffered")
+            .arg(on_addr.to_string())
+            .env("PYTHONPATH", std::env::join_paths(pythonpath).unwrap())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut del_child = del_cmd.spawn().unwrap();
+        let mut del_stdin = del_child.stdin.take().unwrap();
+        let del_input = serde_json::json!({
+            "bearer": delegated.handle,
+            "node": "",
+            "forbidden_id": "att-post-revoke-delegated",
+        });
+        tokio::io::AsyncWriteExt::write_all(&mut del_stdin, del_input.to_string().as_bytes())
+            .await
+            .unwrap();
+        drop(del_stdin);
+        let mut del_lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
+            del_child.stdout.take().unwrap(),
+        ));
+        let del_ready =
+            tokio::time::timeout(std::time::Duration::from_secs(10), del_lines.next_line())
+                .await
+                .expect("timed out waiting for delegated WATCH_READY")
+                .unwrap()
+                .expect("python exited before delegated WATCH_READY");
+        assert_eq!(del_ready.trim(), "WATCH_READY");
+        let _ = issuer.authority.revoke(&del_rev_id);
+        source.upsert(make_item(
+            "att-post-revoke-delegated",
+            "fixture.node",
+            650,
+            DomainKind::BlockedInput,
+        ));
+        let del_done =
+            tokio::time::timeout(std::time::Duration::from_secs(10), del_lines.next_line())
+                .await
+                .expect("python delegated client timed out after revoke")
+                .unwrap()
+                .expect("python exited without delegated REVOCATION_BUFFERED_OK");
+        let del_status = tokio::time::timeout(std::time::Duration::from_secs(5), del_child.wait())
+            .await
+            .expect("python delegated wait timed out")
+            .unwrap();
+        assert!(
+            del_status.success(),
+            "python delegated revocation_buffered failed"
+        );
+        assert_eq!(del_done.trim(), "REVOCATION_BUFFERED_OK");
 
         on_task.abort();
     }
