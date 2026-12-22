@@ -2028,32 +2028,63 @@ mod tests {
         );
 
         // 2g. Revocation with buffered frames releases no fresh data
-        let source_rev = source.clone();
-        let issuer_rev = issuer.clone();
         let rev_id = delegated.record.record_id.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            let _ = issuer_rev.authority.revoke(&rev_id);
-            source_rev.upsert(make_item(
-                "att-post-revoke",
-                "fixture.node",
-                600,
-                DomainKind::BlockedInput,
-            ));
-        });
-        assert_eq!(
-            run_py(
-                "revocation_buffered",
-                on_addr,
-                serde_json::json!({
-                    "bearer": delegated.handle,
-                    "node": "fixture.node",
-                    "forbidden_id": "att-post-revoke",
-                }),
-            )
-            .await,
-            "REVOCATION_BUFFERED_OK"
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut pythonpath: Vec<_> = std::env::var_os("PYTHONPATH")
+            .map(|value| std::env::split_paths(&value).collect())
+            .unwrap_or_default();
+        pythonpath.push(root.join("proto/client"));
+        let mut cmd = tokio::process::Command::new(
+            std::env::var_os("XMSG_READ_PYTHON").expect("run with the pinned Python bindings"),
         );
+        cmd.arg(root.join("tests/support/attention_client.py"))
+            .arg("revocation_buffered")
+            .arg(on_addr.to_string())
+            .env("PYTHONPATH", std::env::join_paths(pythonpath).unwrap())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let rev_input = serde_json::json!({
+            "bearer": delegated.handle,
+            "node": "fixture.node",
+            "forbidden_id": "att-post-revoke",
+        });
+        tokio::io::AsyncWriteExt::write_all(&mut stdin, rev_input.to_string().as_bytes())
+            .await
+            .unwrap();
+        drop(stdin);
+        let mut stdout_lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(
+            child.stdout.take().unwrap(),
+        ));
+        let ready_line =
+            tokio::time::timeout(std::time::Duration::from_secs(10), stdout_lines.next_line())
+                .await
+                .expect("timed out waiting for WATCH_READY")
+                .unwrap()
+                .expect("python exited before WATCH_READY");
+        assert_eq!(ready_line.trim(), "WATCH_READY");
+        let _ = issuer.authority.revoke(&rev_id);
+        source.upsert(make_item(
+            "att-post-revoke",
+            "fixture.node",
+            600,
+            DomainKind::BlockedInput,
+        ));
+        let done_line =
+            tokio::time::timeout(std::time::Duration::from_secs(10), stdout_lines.next_line())
+                .await
+                .expect("python client timed out after revoke")
+                .unwrap()
+                .expect("python exited without REVOCATION_BUFFERED_OK");
+        let status = tokio::time::timeout(std::time::Duration::from_secs(5), child.wait())
+            .await
+            .expect("python wait timed out")
+            .unwrap();
+        assert!(status.success(), "python revocation_buffered failed");
+        assert_eq!(done_line.trim(), "REVOCATION_BUFFERED_OK");
 
         on_task.abort();
     }

@@ -321,12 +321,17 @@ def run_scope_and_resume_mutation(address: str, payload: dict):
 
 def run_revocation_buffered(stub: AttentionStub, node: str, forbidden_id: str):
     seen_forbidden = False
+    signaled_ready = False
     try:
         for frame in stub.Watch(
             a.WatchRequest(selection=a.Selection(source_id=node, scope_id="attention")),
             timeout=5,
         ):
-            if frame.WhichOneof("result") == "delta":
+            kind = frame.WhichOneof("result")
+            if kind == "ready" and not signaled_ready:
+                print("WATCH_READY", flush=True)
+                signaled_ready = True
+            elif kind == "delta":
                 delta = frame.delta
                 if delta.WhichOneof("change") == "upsert" and delta.upsert.id == forbidden_id:
                     seen_forbidden = True
