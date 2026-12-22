@@ -164,7 +164,14 @@ def report_build(output, *, marker, started, target_dir, result):
 def run_marked(directory, test, changed_source, marker):
     env = {**os.environ, "CARGO_TARGET_DIR": str(TARGET_DIR)}
     if test == "@graph":
-        return subprocess.run(["python3", "scripts/client-graph.py"], cwd=directory, env=env, capture_output=True, text=True, timeout=300)
+        started = time.monotonic()
+        try:
+            res = subprocess.run(["python3", "scripts/client-graph.py"], cwd=directory, env=env, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            print(f"client-graph-timing arm={marker} seconds={round(time.monotonic() - started, 3)} timeout=300", flush=True)
+            raise
+        print(f"client-graph-timing arm={marker} seconds={round(time.monotonic() - started, 3)} returncode={res.returncode}", flush=True)
+        return res
     profile = env.get("CARGO_PROFILE", "dev")
     # Clear only this package: copied source trees must not reuse a prior mutant binary.
     subprocess.run(["cargo", "clean", "-p", "xmsg", "--profile", profile], cwd=directory, env=env, check=True, capture_output=True, timeout=120)
