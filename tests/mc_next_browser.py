@@ -3747,6 +3747,7 @@ def cell_scoped_send_reply(run):
     text = "Status of the scoped task?"
     answer = "The scoped task is complete."
     resumed = "m-send-reply-resumed"
+    marker_id = "m-overlap-marker"
     try:
         send = page.locator("[data-send]")
         expect(send).to_be_enabled()
@@ -3780,13 +3781,18 @@ def cell_scoped_send_reply(run):
         inbound.get_by_role("button", name="Jump to original message").click()
         expect(outbound).to_be_focused()
 
+        # A bodyless marker disappears after its read when metadata-only rows are hidden.
+        BODIES[marker_id] = "Earlier page with overlapping send and reply"
         marker = {"kind": "exchange", "node": WS1,
-                  "event": event(962, NOW - 7200, "message_recorded", LEAD, SENDER, "m-overlap-marker", "not_recorded")}
+                  "event": event(962, NOW - 7200, "message_recorded", LEAD, SENDER, marker_id, "retained_at_capture")}
         fx.earlier_history = [sent, reply, marker]
         open_session_details(page)
         page.locator("[data-coverage] summary").click()
         page.get_by_role("button", name="Load older history").click()
-        expect(stream.locator("[data-item='msg:m-overlap-marker:']")).to_be_attached()
+        overlap = stream.locator(f"[data-item='msg:{marker_id}:']")
+        overlap.scroll_into_view_if_needed()
+        expect(overlap).to_contain_text(BODIES[marker_id])
+        expect(overlap).to_have_count(1)
         expect(outbound).to_have_count(1)
         expect(inbound).to_have_count(1)
 
@@ -3838,6 +3844,7 @@ def cell_scoped_send_reply(run):
         context.close()
         BODIES.pop(mid, None)
         BODIES.pop(resumed, None)
+        BODIES.pop(marker_id, None)
 
 
 def cell_send_refused(run):
