@@ -504,7 +504,13 @@ impl Journal {
         clock: &dyn Fn() -> Result<i64, ErrorCode>,
         writer: &mut crate::supervisor::DeadlineIo<'_, impl std::io::Write + std::os::fd::AsRawFd>,
     ) -> Result<bool, ErrorCode> {
-        writer.limit_to(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        #[cfg(test)]
+        let deadline = driver
+            .fixture_first_write_deadline
+            .take()
+            .unwrap_or(deadline);
+        writer.limit_to(deadline);
         let Some(submission) = self.reserve_native(id, driver, epoch, clock)? else {
             return Ok(false);
         };

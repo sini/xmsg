@@ -400,6 +400,11 @@ fn run_session(
             .claude_session_mcp(claude_session_mcp_launch.is_some());
         let model_declared = adapter.declared_model().is_some();
         let mut driver = Driver::new(adapter);
+        // Fairness is measured after the first prompt reaches the adapter.
+        #[cfg(test)]
+        if program.arguments.get(3).map(String::as_str) == Some("fairness") {
+            driver.fixture_first_write_deadline = Some(expires);
+        }
         marker.phase = StartupPhase::Initialize;
         marker.write(&directory)?;
         let id = initialize_command(
@@ -2025,6 +2030,11 @@ impl Session {
             return Err(ErrorCode::StaleGeneration.into());
         }
         let submit_deadline = self.expires.min(Instant::now() + Duration::from_secs(2));
+        #[cfg(test)]
+        let submit_deadline = self
+            .driver
+            .fixture_first_write_deadline
+            .unwrap_or(submit_deadline);
         retry_metadata(&mut self.journal, submit_deadline, |j| {
             j.queue_native(id, &unix_now)
         })?;

@@ -84,6 +84,8 @@ pub struct Driver {
     close_advertised: bool,
     close_requested: bool,
     close_result: Option<bool>,
+    #[cfg(test)]
+    pub(crate) fixture_first_write_deadline: Option<std::time::Instant>,
 }
 
 impl Driver {
@@ -112,6 +114,8 @@ impl Driver {
             close_advertised: false,
             close_requested: false,
             close_result: None,
+            #[cfg(test)]
+            fixture_first_write_deadline: None,
         }
     }
     #[cfg(test)]

@@ -2869,7 +2869,9 @@ fn remote_pane_rechecks_the_grant_and_record_before_releasing_text() {
             "caller_qualification_unavailable",
         ),
     ] {
+        // The stall test covers the production deadline. This barrier tests revocation during capture.
         let Some(f) = start_pane_capture_fixture_with(
+            Some(Duration::from_secs(3)),
             r#"content=$('TMUX_BIN' "$@") || exit
             : > 'SOCKET.captured'
             while [ ! -f 'SOCKET.release' ]; do :; done
@@ -2913,7 +2915,12 @@ fn remote_pane_rechecks_the_grant_and_record_before_releasing_text() {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(recorded, 1);
-        assert_eq!(read_pane(&f, 1)["status"], "ok");
+        let local = read_pane(&f, 1);
+        assert_eq!(
+            local["status"], "ok",
+            "local control code={}",
+            local["code"]
+        );
     }
 }
 
@@ -2986,14 +2993,15 @@ fn pane_view_requires_source_consent_and_a_recorded_live_binding() {
 }
 
 fn start_pane_capture_fixture(action: &str) -> Option<Fixture> {
-    start_pane_capture_fixture_with(action, |_| {})
+    start_pane_capture_fixture_with(None, action, |_| {})
 }
 
 fn start_pane_capture_fixture_with(
+    budget: Option<Duration>,
     action: &str,
     configure: impl FnOnce(&mut RuntimeConfig),
 ) -> Option<Fixture> {
-    start_with(&[], |tmux, socket, config| {
+    start_with_budget(&[], budget, |tmux, socket, config| {
         let wrapper = socket.with_file_name("capture-tmux");
         std::fs::write(
             &wrapper,
