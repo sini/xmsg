@@ -1645,6 +1645,7 @@ mod tests {
             bodies: None,
             transcripts: None,
             attention: Some(source.clone()),
+            directory: None,
         };
 
         let p1 = AttentionTrait::page(
