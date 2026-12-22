@@ -918,7 +918,11 @@ async fn run_agent_listener(
                     continue;
                 }
             };
-            (st, false, Vec::new())
+            let ancestry: Vec<(u32, String)> =
+                process::Ancestry::from_peer(&state.agy_config.proc_root, &peer)
+                    .take(32)
+                    .collect();
+            (st, false, ancestry)
         };
 
         let state_clone = state.clone();
@@ -1061,9 +1065,9 @@ async fn run_agent_listener(
                         if act_frame.harness == crate::activity::ActivityHarness::Claude {
                             let proc_root = &state_clone.agy_config.proc_root;
                             let mut walk = crate::process::Ancestry::from_peer(proc_root, &peer);
-                            let step0 = if cfg!(target_os = "linux") && accept_dead_peer {
+                            let step0 = if accept_dead_peer {
                                 None
-                            } else if cfg!(target_os = "linux") {
+                            } else {
                                 let s0 = accept_ancestry.first().cloned().or_else(|| walk.next());
                                 let _ = writer.write_all(b"{\"ok\":true}\n").await;
                                 let _ = writer.flush().await;
@@ -1072,10 +1076,17 @@ async fn run_agent_listener(
                                     after_ack();
                                 }
                                 s0
-                            } else {
-                                walk.next()
                             };
 
+                            #[cfg(test)]
+                            {
+                                let delay_ms = tests::POST_ACCEPT_DELAY_MS
+                                    .load(std::sync::atomic::Ordering::SeqCst);
+                                if delay_ms > 0 {
+                                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                        .await;
+                                }
+                            }
                             let sessions =
                                 crate::registry::read_session_entries(&state_clone.sessions_dirs);
                             let attested = step0.and_then(|s0| {
@@ -1102,10 +1113,6 @@ async fn run_agent_listener(
                                         .find_map(|pair| match_entry(&pair))
                                 }
                             });
-                            if !cfg!(target_os = "linux") && !accept_dead_peer {
-                                let _ = writer.write_all(b"{\"ok\":true}\n").await;
-                                let _ = writer.flush().await;
-                            }
                             let Some(attested) = attested else {
                                 // Over-the-cap or unattested hook: only an existing, unambiguous
                                 // live Claude registration matching the session may receive an
@@ -6611,6 +6618,89 @@ mod tests {
                 started_at: my_start.parse::<u64>().unwrap(),
             })
         );
+        srv.abort();
+    }
+
+    #[cfg(test)]
+    pub(super) static POST_ACCEPT_DELAY_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claude_hook_acks_before_session_dir_scan_under_post_accept_delay() {
+        struct DelayGuard;
+        impl Drop for DelayGuard {
+            fn drop(&mut self) {
+                POST_ACCEPT_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let _guard = DelayGuard;
+        POST_ACCEPT_DELAY_MS.store(250, std::sync::atomic::Ordering::SeqCst);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let my_pid = std::process::id();
+        let my_start =
+            crate::process::starttime(Path::new(crate::process::LIVE_PROC_ROOT), my_pid).unwrap();
+        let session_id = "0199cecf-5000-7000-8000-00000000d4ad";
+        c1_session_file(&sessions, my_pid, session_id, &my_start);
+
+        let mut state = test_app_state();
+        state.sessions_dirs = vec![sessions];
+        state.agy_config.proc_root = PathBuf::from(crate::process::LIVE_PROC_ROOT);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let engine = Arc::new(std::sync::Mutex::new(
+            crate::activity::ActivityEngine::disabled(),
+        ));
+        crate::activity::register_runtime(
+            &state.db,
+            crate::activity::ActivityRuntime { engine, tx },
+        );
+
+        let sock_dir = dir.path().join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let my_uid = unsafe { libc::getuid() };
+        let sock_path = sock_dir.join("agent.sock");
+        let listener = bind_agent_listener(&sock_path, my_uid).await.unwrap();
+        let srv = tokio::spawn(run_agent_server_with_listener(
+            listener,
+            Arc::new(state),
+            my_uid,
+        ));
+
+        let payload = serde_json::json!({
+            "session_id": session_id,
+            "hook_event_name": "UserPromptSubmit",
+        })
+        .to_string();
+        let frame = crate::activity::hook::normalize_hook_payload(
+            crate::activity::ActivityHarness::Claude,
+            payload.as_bytes(),
+            false,
+            None,
+        )
+        .unwrap();
+
+        // Use the 150ms macOS-equivalent hook budget while post-accept work sleeps 250ms.
+        let acked = crate::activity::hook::send_frame_with_deadline(
+            &sock_path,
+            &frame,
+            std::time::Instant::now() + std::time::Duration::from_millis(150),
+        );
+        assert!(
+            acked,
+            "server must ACK immediately after step0 before slow read_session_entries"
+        );
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("attested frame must still arrive after post-ack delay")
+            .unwrap();
+        assert_eq!(received.owner.map(|o| o.pid), Some(my_pid));
         srv.abort();
     }
 
