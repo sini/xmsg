@@ -1405,6 +1405,38 @@ fn ao1_ao8_ao9_ao10_opt_in_snapshot_authority_and_crash_recovery() {
     assert!(rec.nodes["node-a"].endpoints.contains_key(ep_a));
     assert!(rec.nodes["node-a"].endpoints[ep_a].stale);
 
+    let mut returned = snap_init.clone();
+    returned.observed_at = 130;
+    returned.endpoints[0].activity.as_mut().unwrap().fresh_at = 125;
+    rec.apply_snapshot(&returned, 130);
+    let current = &rec.nodes["node-a"].endpoints[ep_a];
+    assert_eq!((current.stale, current.descriptor.fresh_at), (false, 125));
+    assert_eq!(current.descriptor.revision, 1);
+
+    rec.apply_snapshot(&snap_inc, 140);
+    rec.apply_snapshot(&snap_init, 141);
+    let mut conflict = returned.clone();
+    let conflicting = conflict.endpoints[0].activity.as_mut().unwrap();
+    conflicting.state = ActivityState::Idle;
+    conflicting.fresh_at = 142;
+    rec.apply_snapshot(&conflict, 142);
+    let current = &rec.nodes["node-a"].endpoints[ep_a];
+    assert!(current.stale);
+    assert_eq!(
+        current.descriptor,
+        returned.endpoints[0].activity.clone().unwrap()
+    );
+
+    returned.observed_at = 150;
+    rec.apply_snapshot(&returned, 150);
+    assert!(!rec.nodes["node-a"].endpoints[ep_a].stale);
+
+    let mut absent = snap_inc.clone();
+    absent.activity.complete = true;
+    rec.apply_snapshot(&absent, 160);
+    rec.apply_snapshot(&returned, 170);
+    assert!(!rec.nodes["node-a"].endpoints.contains_key(ep_a));
+
     // AO8 revocation masks activity.
     rec.revoke_node("node-a");
     assert!(!rec.nodes.contains_key("node-a"));
