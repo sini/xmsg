@@ -5,6 +5,26 @@ package xmsg.directory.v1;
 service Directory {
   rpc Snapshot(Selection) returns (Inventory);
   rpc Watch(Resume) returns (stream Update);
+  rpc Describe(Selection) returns (Capabilities);
+  rpc Page(PageRequest) returns (PageResponse);
+  rpc WatchDeltas(WatchRequest) returns (stream WatchFrame);
+}
+
+enum Operation {
+  OPERATION_UNSPECIFIED = 0;
+  OPERATION_SNAPSHOT = 1;
+  OPERATION_PAGE = 2;
+  OPERATION_WATCH_DELTAS = 3;
+}
+
+message Capabilities {
+  repeated Operation supported = 1;
+}
+
+enum Order {
+  ORDER_UNSPECIFIED = 0;
+  ORDER_NEWEST_FIRST = 1;
+  ORDER_OLDEST_FIRST = 2;
 }
 
 message Selection {
@@ -66,6 +86,7 @@ message Endpoint {
   optional int64 source_at = 8;
   optional string label = 9;
   optional bool activity_stale = 10;
+  bool oversized = 11;
 }
 
 message SourceGap {
@@ -102,10 +123,80 @@ message Update {
     GAP_RESET_REQUIRED = 1;
     GAP_EPOCH_CHANGED = 2;
     GAP_LAGGED = 3;
+    GAP_SCOPE_CHANGED = 4;
   }
   oneof result {
     Inventory replacement = 1;
     Gap gap = 2;
     bytes ready = 3;
+  }
+}
+
+enum PageStatus {
+  PAGE_STATUS_UNSPECIFIED = 0;
+  PAGE_STATUS_OK = 1;
+  PAGE_STATUS_TRUNCATED = 2;
+  PAGE_STATUS_GAP = 3;
+  PAGE_STATUS_RESET_REQUIRED = 4;
+  PAGE_STATUS_UNAVAILABLE = 5;
+  PAGE_STATUS_DENIED = 6;
+  PAGE_STATUS_UNSUPPORTED = 7;
+  PAGE_STATUS_STALE_CURSOR = 8;
+  PAGE_STATUS_INVALID = 9;
+}
+
+message PageRequest {
+  Selection selection = 1;
+  bytes cursor = 2;
+  uint32 limit = 3;
+  Order order = 4;
+}
+
+message PageResponse {
+  repeated Endpoint endpoints = 1;
+  bytes next_cursor = 2;
+  bytes watch_cursor = 3;
+  bool has_more = 4;
+  PageStatus status = 5;
+  optional Update.Gap gap = 6;
+}
+
+message WatchRequest {
+  Selection selection = 1;
+  bytes after = 2;
+}
+
+message EndpointRemoved {
+  string id = 1;
+  string node = 2;
+  int64 removed_at = 3;
+}
+
+message NodeSummary {
+  string node = 1;
+  optional string via_hub = 2;
+  string status = 3;
+  string delivery = 4;
+  optional string activity_authority = 5;
+  repeated SourceGap source_gaps = 6;
+  Inventory.Coverage coverage = 7;
+  bool activity_complete = 8;
+  int64 observed_at = 9;
+}
+
+message DirectoryDelta {
+  oneof change {
+    Endpoint upsert = 1;
+    EndpointRemoved remove = 2;
+    NodeSummary node = 3;
+  }
+  bytes resume_cursor = 4;
+}
+
+message WatchFrame {
+  oneof result {
+    DirectoryDelta delta = 1;
+    bytes ready = 2;
+    Update.Gap gap = 3;
   }
 }
