@@ -2044,6 +2044,12 @@ async fn snapshot_inner(state: Arc<ExportState>, request: Request) -> Result<Res
     {
         scope.transcript_page = Some(crate::harness_transcript::page_providers(&state.fed.db));
     }
+    scope = scope.with_custom_title(
+        request
+            .headers()
+            .get(crate::observe_export::CUSTOM_TITLE_HEADER)
+            .is_some_and(|value| value == "1"),
+    );
     if request
         .headers()
         .get(crate::observe_export::SESSION_METADATA_HEADER)

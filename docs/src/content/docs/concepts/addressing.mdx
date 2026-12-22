@@ -53,6 +53,16 @@ name. xmsg shows it apart from the attested identifier. These rules apply to a l
 
 xmsg always shows the attested `id@node` part whole.
 
+### Claude Code labels
+
+<Status id="harness.claude-session-labels" />
+
+xmsg remembers an [explicit Claude Code label](/harnesses/claude-code/#session-labels)
+across resumes of the same session ID. An automatic title or a name derived
+from the first prompt cannot create or replace that label. Without an explicit
+label, use the instance address from `xmsg list`. A concurrent fork does not
+inherit the label from the process holding the plain ID.
+
 ## Session tags
 
 <Status id="xmsg.session-tags" />

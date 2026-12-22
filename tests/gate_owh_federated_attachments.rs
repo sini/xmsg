@@ -106,7 +106,7 @@ impl Node {
         fs::write(
             temp.path().join("sessions").join(format!("{pid}.json")),
             json!({
-                "pid":pid,"sessionId":id,"name":label,"cwd":"/","status":"idle",
+                "pid":pid,"sessionId":id,"nameSource": "user", "name":label,"cwd":"/","status":"idle",
                 "kind":"interactive","startedAt":1,"updatedAt":1,"procStart":start,
                 "messagingSocketPath":inbox_path
             })

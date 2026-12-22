@@ -212,6 +212,7 @@ fn snapshot() -> ExportSnapshot {
             state: RegistrationState::Unknown,
             source_at: None,
             label: None,
+            custom_title: None,
             summary_title: None,
             model: None,
             effort: None,
@@ -737,6 +738,8 @@ fn independent_string_ranges_sequence_and_snapshot_guards() {
         "endpoint_time",
         "label_length",
         "label_opt_in",
+        "custom_title_length",
+        "custom_title_opt_in",
         "duplicate",
     ] {
         let mut s = snapshot();
@@ -767,10 +770,12 @@ fn independent_string_ranges_sequence_and_snapshot_guards() {
             "endpoint_time" => s.endpoints[0].source_at = Some(NOW + 1),
             "label_length" => s.endpoints[0].label = Some("a".repeat(257)),
             "label_opt_in" => s.endpoints[0].label = Some("label".into()),
+            "custom_title_length" => s.endpoints[0].custom_title = Some("a".repeat(257)),
+            "custom_title_opt_in" => s.endpoints[0].custom_title = Some("title".into()),
             _ => s.endpoints.push(s.endpoints[0].clone()),
         }
         let mut labels = policy.clone();
-        labels.labels = field == "label_length";
+        labels.labels = matches!(field, "label_length" | "custom_title_length");
         assert!(
             validate_snapshot(&labels, &s).is_err(),
             "invalid snapshot accepted: {field}"
