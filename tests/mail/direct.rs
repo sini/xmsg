@@ -950,6 +950,17 @@ async fn watched_direct_requires_capability_and_replays_only_to_original_sender(
     let refused = watched_call(&a, "send", send.clone()).await;
     assert!(refused.to_string().contains("unsupported"), "{refused}");
     assert_eq!(counts(&b), (0, 0));
+    let no_reply = json!({"peer-b":{"address":b.fed_addr.to_string(),
+        "grpc_address":addr.to_string(),"pin":b.pin,"allow":["send"]}});
+    fs.fixture_replace_initial_peers(Arc::new(
+        PeersMap::load_from_json(&no_reply.to_string()).unwrap(),
+    ));
+    let denied = watched_call(&a, "send", send.clone()).await;
+    assert!(
+        denied.to_string().contains("denied"),
+        "missing reply grant: {denied}"
+    );
+    assert_eq!(counts(&b), (0, 0));
     let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
     install(Some(old.local_addr().unwrap()));
     let acceptor = xmsg::fed::make_tls_acceptor(

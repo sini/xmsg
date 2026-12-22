@@ -49,6 +49,7 @@
       "awaited_sender::tests::event_authority_requires_peer_principal_recipient_and_registration",
       "awaited_sender::tests::release_fences_delivery_and_preserves_authoritative_terminal_state",
       "awaited_sender::tests::snapshot_replaces_epoch_then_replays_only_the_live_suffix",
+      "awaited_stream::tests::narrowing_one_principal_preserves_the_other_stream",
       "awaited_stream::tests::bounded_reset_preserves_retained_stalls_and_replays_concurrent_suffix",
       "awaited_stream::tests::reused_peer_alias_cannot_read_the_previous_origin",
       "awaited_stream::tests::grant_rotation_rebaseline_and_terminal_proof",
