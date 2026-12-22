@@ -388,6 +388,35 @@ pub enum AgentFrame {
         #[serde(default = "default_true")]
         revoked: bool,
     },
+    RemoteTeamsSpawn {
+        schema_version: u32,
+        target_node: String,
+        operation: String,
+        template: String,
+        brief: String,
+        codex_session: Option<String>,
+        codex_thread: Option<String>,
+        codex_turn: Option<String>,
+    },
+    RemoteTeamsLookup {
+        schema_version: u32,
+        target_node: String,
+        operation: String,
+        codex_session: Option<String>,
+        codex_thread: Option<String>,
+        codex_turn: Option<String>,
+    },
+    RemoteTeamsExecution {
+        schema_version: u32,
+        target_node: String,
+        session_id: String,
+        generation: u64,
+        result: bool,
+        stop_operation: Option<String>,
+        codex_session: Option<String>,
+        codex_thread: Option<String>,
+        codex_turn: Option<String>,
+    },
 }
 
 fn default_true() -> bool {

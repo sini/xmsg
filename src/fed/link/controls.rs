@@ -648,7 +648,9 @@ pub async fn probe(
     probe_with_ops(state, hub, keys).await.map(|(caps, _)| caps)
 }
 
-fn wire_command_to_sc(cmd: &Command) -> Result<Result<sc::Command, CommandResult>, Status> {
+pub(in crate::fed) fn wire_command_to_sc(
+    cmd: &Command,
+) -> Result<Result<sc::Command, CommandResult>, Status> {
     let key = cmd
         .key
         .as_ref()

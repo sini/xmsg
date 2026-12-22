@@ -239,7 +239,10 @@ impl ControlService {
             } else if !frame.teams_capabilities {
                 Err(ErrorCode::MalformedFrame)
             } else {
-                Ok(serde_json::json!({"brief_status_projection":true}))
+                Ok(serde_json::json!({
+                    "brief_status_projection":true,
+                    "remote_session_controls": true,
+                }))
             };
             return reply(&mut stream, result);
         }

@@ -243,6 +243,55 @@ let
       ok = fleet.check baseFleet == [ ];
     }
     {
+      name = "Teams gRPC address renders separately and passes final fleet validation";
+      ok =
+        let
+          configured = baseFleet // {
+            nodes = baseFleet.nodes // {
+              "alice.hub" = baseFleet.nodes."alice.hub" // {
+                grpcAddress = "[::1]:7792";
+              };
+            };
+          };
+          self = "alice.laptop";
+          original = fleet.peersRenderedFor {
+            fleet = baseFleet;
+            inherit self;
+          };
+          rendered = fleet.peersRenderedFor {
+            fleet = configured;
+            inherit self;
+          };
+        in
+        !(original."alice.hub" ? grpc_address)
+        && rendered."alice.hub".grpc_address == "[::1]:7792"
+        && rendered."alice.hub".address == original."alice.hub".address
+        &&
+          fleet.checkFinal {
+            value = configured;
+            inherit self;
+            file = rendered;
+          } == [ ];
+    }
+    {
+      name = "Teams gRPC address is refused for a leaf or an invalid port";
+      ok =
+        let
+          changed =
+            name: endpoint:
+            baseFleet
+            // {
+              nodes = baseFleet.nodes // {
+                ${name} = baseFleet.nodes.${name} // {
+                  grpcAddress = endpoint;
+                };
+              };
+            };
+        in
+        fleet.check (changed "alice.hub" "host:0") != [ ]
+        && fleet.check (changed "gateway.mcp" "host:7792") != [ ];
+    }
+    {
       name = "ipv6 literal [::1]:7788 passes F4a";
       ok = fleet.check v6Fleet == [ ];
     }

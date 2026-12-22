@@ -96,25 +96,7 @@ let
     else
       null;
 
-  validAddress =
-    addr:
-    if addr == null then
-      false
-    else
-      let
-        mV6Raw = builtins.match "^\\[([^/]+)]:([0-9]{1,5})$" addr;
-        mV6 = if mV6Raw != null && !(lib.hasInfix "]" (builtins.elemAt mV6Raw 0)) then mV6Raw else null;
-        mHost = builtins.match "^([^:@/]+):([0-9]{1,5})$" addr;
-        portStr =
-          if mV6 != null then
-            builtins.elemAt mV6 1
-          else if mHost != null then
-            builtins.elemAt mHost 1
-          else
-            null;
-        port = if portStr != null then lib.toIntBase10 portStr else 0;
-      in
-      portStr != null && !(lib.hasPrefix "0" portStr) && port >= 1 && port <= 65535;
+  inherit (xmsgLib) validAddress;
 
   orderAllow = raw: lib.filter (op: builtins.elem op raw) allowOrder;
 
@@ -142,6 +124,10 @@ let
         default = "node";
       };
       address = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+      };
+      grpcAddress = mkOption {
         type = types.nullOr types.str;
         default = null;
       };
@@ -1141,6 +1127,14 @@ let
         ++ f3Wildcard
         ++ f3Dup
         ++ f4Msgs
+        ++ lib.concatLists (
+          lib.mapAttrsToList (
+            name: n:
+            lib.optional (
+              n.grpcAddress != null && (n.kind != "node" || !validAddress n.grpcAddress)
+            ) "F4a: '${name}' grpcAddress must be a direct node's host:port."
+          ) nodes
+        )
         ++ f5Msgs
         ++ f6Msgs
         ++ f7Msgs
@@ -1288,7 +1282,8 @@ let
             pin = null;
             pinFromCert = null;
             dial = null;
-          };
+          }
+          // lib.optionalAttrs (n.grpcAddress != null) { inherit (n) grpcAddress; };
       peers = lib.filterAttrs (_: v: v != null) (lib.genAttrs others mkEntry);
       census = if anyNetworks f then leafBitCensusOf f self peers else [ ];
     in
@@ -1474,6 +1469,7 @@ let
       allowedEntryKeys = [
         "name"
         "address"
+        "grpc_address"
         "pin"
         "ca"
         "identities"
@@ -1519,6 +1515,8 @@ let
           builtins.isBool v
         else if builtins.elem k strKeys then
           builtins.isString v
+        else if k == "grpc_address" then
+          builtins.isString v && validAddress v
         else if k == "dial" then
           builtins.isString v && v == "outbound"
         else if k == "route" then
@@ -1566,6 +1564,7 @@ let
         allow = stripped.allow or [ ];
         leaf = stripped.leaf or false;
         dial = stripped.dial or null;
+        grpcAddress = stripped.grpc_address or null;
       };
 
       cs3Failures = lib.concatLists (

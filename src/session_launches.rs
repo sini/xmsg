@@ -27,6 +27,7 @@ const MAX_TOKEN_LEN: usize = 128;
 const MAX_BRIEF_LEN: usize = 256 * 1024;
 const MAX_LEAD_ADDR_LEN: usize = 512;
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
+pub(crate) const TEAMS_EXECUTOR_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS session_launches (
@@ -194,15 +195,24 @@ fn stored_to_result(operation_id: &str, stored: StoredLaunch) -> LaunchResult {
     )
 }
 
-fn executor_exchange(socket: &Path, command: Value) -> Result<Value, ExchangeError> {
+pub(crate) fn executor_exchange(socket: &Path, command: Value) -> Result<Value, ExchangeError> {
+    executor_exchange_checked(socket, command, Duration::from_secs(30), || true)
+}
+
+pub(crate) fn executor_exchange_checked(
+    socket: &Path,
+    command: Value,
+    timeout: Duration,
+    before_write: impl FnOnce() -> bool,
+) -> Result<Value, ExchangeError> {
     let mut bytes = serde_json::to_vec(&command).map_err(|_| ExchangeError::MalformedRequest)?;
     bytes.push(b'\n');
     let raw = exchange_line(
         socket,
         &bytes,
         MAX_REPLY_BYTES,
-        Duration::from_secs(30),
-        || true,
+        timeout,
+        before_write,
         || {},
     )?;
     serde_json::from_slice::<Value>(&raw).map_err(|_| ExchangeError::Ambiguous)
@@ -231,6 +241,131 @@ pub fn create_launch(
     executor_socket: Option<&Path>,
     target_allowed: bool,
     req: &LaunchRequest,
+) -> LaunchResult {
+    create_with_binding(
+        db,
+        local_node,
+        actor,
+        executor_socket,
+        target_allowed,
+        req,
+        None,
+    )
+}
+
+pub(super) struct TeamsBinding<'a> {
+    pub peer: &'a str,
+    pub brief: &'a str,
+    pub recheck: &'a dyn Fn() -> bool,
+}
+
+fn launch_reply(reply: &Value, brief: Option<&str>) -> (LaunchState, Option<String>, Option<u64>) {
+    let result = &reply["result"];
+    let receipt = &result["receipt"];
+    if receipt["authorization"]["state"] == "denied" {
+        return (LaunchState::Refused, None, None);
+    }
+    if brief.is_some_and(|brief| result["initial_message_id"].as_str() != Some(brief)) {
+        return (LaunchState::Unknown, None, None);
+    }
+    match (
+        result["dispatch"]["session_id"]
+            .as_str()
+            .filter(|sid| !sid.is_empty()),
+        receipt["admission"]["generation"]
+            .as_u64()
+            .filter(|generation| *generation > 0 && i64::try_from(*generation).is_ok()),
+    ) {
+        (Some(session), Some(generation)) => (
+            LaunchState::Admitted,
+            Some(session.to_owned()),
+            Some(generation),
+        ),
+        _ => (LaunchState::Unknown, None, None),
+    }
+}
+
+#[cfg(feature = "mail-grpc")]
+pub(super) fn recover_teams_launch(
+    db: &Arc<Mutex<Connection>>,
+    actor: &str,
+    key: &OperationKey,
+    binding: TeamsBinding<'_>,
+) -> LaunchResult {
+    let known = lookup_launch(db, actor, key);
+    let Some(LaunchOutput::Receipt(previous)) = &known.result else {
+        return known;
+    };
+    if !matches!(
+        previous.state(),
+        LaunchState::Pending | LaunchState::Unknown
+    ) {
+        return known;
+    }
+    let Some(socket) = crate::executor_forward::session_control_socket(db) else {
+        return known;
+    };
+    let dispatch = crate::team_brief::remote_request(binding.peer, &key.operation_id);
+    let request = json!({
+        "request":{
+            "version":1,
+            "request_id":format!("lookup:{dispatch}"),
+            "verb":"lookup",
+            "target":null,
+            "args":{"request_id":dispatch},
+        },
+        "remote":{
+            "principal":actor,
+            "peer":binding.peer,
+            "requested_at":chrono::Utc::now().timestamp_millis(),
+        },
+    });
+    let Ok(reply) =
+        executor_exchange_checked(&socket, request, TEAMS_EXECUTOR_TIMEOUT, binding.recheck)
+    else {
+        return known;
+    };
+    if reply["status"] != "ok" || !(binding.recheck)() {
+        return known;
+    }
+    let (state, session, generation) = launch_reply(&reply, Some(binding.brief));
+    if !matches!(state, LaunchState::Admitted | LaunchState::Refused) {
+        return known;
+    }
+    {
+        let Ok(db) = db.lock() else {
+            return known;
+        };
+        if db
+            .execute(
+                "UPDATE session_launches SET state=?1, session_id=?2, generation=?3
+             WHERE actor=?4 AND operation_id=?5 AND state IN (?6,?7)",
+                params![
+                    i32::from(state),
+                    session,
+                    generation.map(|value| value as i64),
+                    actor,
+                    key.operation_id,
+                    i32::from(LaunchState::Pending),
+                    i32::from(LaunchState::Unknown)
+                ],
+            )
+            .is_err()
+        {
+            return known;
+        }
+    }
+    lookup_launch(db, actor, key)
+}
+
+pub(super) fn create_with_binding(
+    db: &Arc<Mutex<Connection>>,
+    local_node: &str,
+    actor: &str,
+    executor_socket: Option<&Path>,
+    target_allowed: bool,
+    req: &LaunchRequest,
+    teams: Option<TeamsBinding<'_>>,
 ) -> LaunchResult {
     let Some(key) = req.key.as_ref() else {
         return failure_result(LaunchFailure::Invalid);
@@ -309,11 +444,16 @@ pub fn create_launch(
         }
     }
 
-    let executor_req_id = format!(
-        "launch:{}",
-        hex::encode(Sha256::digest(
-            format!("{actor}:{}", key.operation_id).as_bytes()
-        ))
+    let executor_req_id = teams.as_ref().map_or_else(
+        || {
+            format!(
+                "launch:{}",
+                hex::encode(Sha256::digest(
+                    format!("{actor}:{}", key.operation_id).as_bytes()
+                ))
+            )
+        },
+        |teams| crate::team_brief::remote_request(teams.peer, &key.operation_id),
     );
     let mut command = json!({
         "request": {
@@ -327,41 +467,46 @@ pub fn create_launch(
     if let Some(lead_address) = req.lead_address.as_deref() {
         command["lead_address"] = json!(lead_address);
     }
+    if let Some(teams) = &teams {
+        command["remote"] = json!({
+            "peer": teams.peer,
+            "principal": actor,
+            "requested_at": chrono::Utc::now().timestamp_millis(),
+        });
+        command["request"]["args"]["requested"] = json!({
+            "initial_message": teams.brief,
+            "replyable_brief_required": true,
+        });
+    }
 
-    let (next_state, session_id, generation) = match executor_exchange(socket, command) {
-        Ok(reply) if reply["status"] == "ok" => {
-            let result = &reply["result"];
-            let receipt = &result["receipt"];
-            if receipt["authorization"]["state"] == "denied" {
-                (LaunchState::Refused, None, None)
-            } else if let (Some(sid), Some(gen)) = (
-                result["dispatch"]["session_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty()),
-                receipt["admission"]["generation"]
-                    .as_u64()
-                    .filter(|g| *g > 0 && i64::try_from(*g).is_ok()),
-            ) {
-                (LaunchState::Admitted, Some(sid.to_string()), Some(gen))
-            } else {
-                (LaunchState::Unknown, None, None)
+    let timeout = teams
+        .as_ref()
+        .map_or(Duration::from_secs(30), |_| TEAMS_EXECUTOR_TIMEOUT);
+    let (next_state, session_id, generation) =
+        match executor_exchange_checked(socket, command, timeout, || {
+            teams.as_ref().is_none_or(|teams| (teams.recheck)())
+        }) {
+            Ok(reply) if reply["status"] == "ok" => {
+                launch_reply(&reply, teams.as_ref().map(|teams| teams.brief))
             }
-        }
-        Ok(reply) if reply["status"] == "error" => (LaunchState::Refused, None, None),
-        Ok(_) | Err(_) => (LaunchState::Unknown, None, None),
-    };
+            Ok(reply) if reply["status"] == "error" => (LaunchState::Refused, None, None),
+            Err(ExchangeError::Withdrawn) => (LaunchState::Refused, None, None),
+            Ok(_) | Err(_) => (LaunchState::Unknown, None, None),
+        };
 
     if let Ok(conn) = db.lock() {
         let _ = conn.execute(
             "UPDATE session_launches
              SET state = ?1, session_id = ?2, generation = ?3
-             WHERE actor = ?4 AND operation_id = ?5",
+             WHERE actor = ?4 AND operation_id = ?5 AND state IN (?6,?7)",
             params![
                 i32::from(next_state),
                 session_id.as_deref(),
                 generation.map(|g| g as i64),
                 actor,
                 key.operation_id,
+                i32::from(LaunchState::Pending),
+                i32::from(LaunchState::Unknown),
             ],
         );
     }

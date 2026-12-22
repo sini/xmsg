@@ -2090,6 +2090,192 @@ async fn handle_agent_frame_in_request(
         | AgentFrame::ExecutorLaunchLookup { .. } => Err(AppError::BadRequest(
             "registration and launch lookup are handled at stream level".to_string(),
         )),
+        AgentFrame::RemoteTeamsSpawn {
+            target_node,
+            operation,
+            template,
+            brief,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            ..
+        } => {
+            #[cfg(feature = "mail-grpc")]
+            {
+                let Some(fed) = state.fed_state.as_ref() else {
+                    return Ok(serde_json::json!({
+                        "status":"unavailable", "code":"federation_not_configured",
+                    }));
+                };
+                let (caller, owner) = team_brief_caller(
+                    state,
+                    caller_trace,
+                    codex_session.as_deref(),
+                    codex_thread.as_deref(),
+                    codex_turn.as_deref(),
+                )?;
+                let endpoint = {
+                    let db = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+                    let endpoint = team_brief_endpoint(state, &db, &caller, &owner)?;
+                    let managed: bool = db
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM executor_launch_tags
+                         WHERE address=?1 AND harness=?2 AND registration=?3)",
+                            rusqlite::params![
+                                endpoint.session,
+                                endpoint.harness,
+                                endpoint.registration
+                            ],
+                            |row| row.get(0),
+                        )
+                        .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+                    if managed {
+                        return Ok(serde_json::json!({"status":"refused","code":"managed_spawn"}));
+                    }
+                    endpoint
+                };
+                crate::fed::teams::launch(
+                    fed,
+                    &target_node,
+                    endpoint,
+                    &operation,
+                    Some((template, brief)),
+                )
+                .await
+            }
+            #[cfg(not(feature = "mail-grpc"))]
+            {
+                let _ = (
+                    target_node,
+                    operation,
+                    template,
+                    brief,
+                    codex_session,
+                    codex_thread,
+                    codex_turn,
+                );
+                let code = if state.fed_state.is_some() {
+                    "cross_host_teams_unsupported"
+                } else {
+                    "federation_not_configured"
+                };
+                Ok(serde_json::json!({"status":"refused","code":code}))
+            }
+        }
+        AgentFrame::RemoteTeamsLookup {
+            target_node,
+            operation,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            ..
+        } => {
+            #[cfg(feature = "mail-grpc")]
+            {
+                let Some(fed) = state.fed_state.as_ref() else {
+                    return Ok(
+                        serde_json::json!({"status":"unavailable","code":"federation_not_configured"}),
+                    );
+                };
+                let (caller, owner) = team_brief_caller(
+                    state,
+                    caller_trace,
+                    codex_session.as_deref(),
+                    codex_thread.as_deref(),
+                    codex_turn.as_deref(),
+                )?;
+                let endpoint = {
+                    let db = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+                    team_brief_endpoint(state, &db, &caller, &owner)?
+                };
+                crate::fed::teams::launch(fed, &target_node, endpoint, &operation, None).await
+            }
+            #[cfg(not(feature = "mail-grpc"))]
+            {
+                let _ = (
+                    target_node,
+                    operation,
+                    codex_session,
+                    codex_thread,
+                    codex_turn,
+                );
+                Ok(serde_json::json!({"status":"refused","code":"cross_host_teams_unsupported"}))
+            }
+        }
+        AgentFrame::RemoteTeamsExecution {
+            target_node,
+            session_id,
+            generation,
+            result,
+            stop_operation,
+            codex_session,
+            codex_thread,
+            codex_turn,
+            ..
+        } => {
+            #[cfg(feature = "mail-grpc")]
+            {
+                let Some(fed) = state.fed_state.as_ref() else {
+                    return Ok(
+                        serde_json::json!({"status":"unavailable","code":"federation_not_configured"}),
+                    );
+                };
+                let (caller, owner) = team_brief_caller(
+                    state,
+                    caller_trace,
+                    codex_session.as_deref(),
+                    codex_thread.as_deref(),
+                    codex_turn.as_deref(),
+                )?;
+                let endpoint = {
+                    let db = state
+                        .db
+                        .lock()
+                        .map_err(|_| AppError::Internal("session storage unavailable".into()))?;
+                    team_brief_endpoint(state, &db, &caller, &owner)?
+                };
+                if let Some(key) = stop_operation {
+                    return crate::fed::teams::stop(
+                        fed,
+                        &target_node,
+                        &endpoint,
+                        session_id,
+                        generation,
+                        &key,
+                    )
+                    .await;
+                }
+                crate::fed::teams::read(
+                    fed,
+                    &target_node,
+                    &endpoint,
+                    session_id,
+                    generation,
+                    result,
+                )
+                .await
+            }
+            #[cfg(not(feature = "mail-grpc"))]
+            {
+                let _ = (
+                    target_node,
+                    session_id,
+                    generation,
+                    result,
+                    stop_operation,
+                    codex_session,
+                    codex_thread,
+                    codex_turn,
+                );
+                Ok(serde_json::json!({"status":"refused","code":"cross_host_teams_unsupported"}))
+            }
+        }
         AgentFrame::RemoteSessionLaunchCreate {
             target_node,
             operation_id,
@@ -2237,53 +2423,12 @@ async fn handle_agent_frame_in_request(
             generation,
             ..
         } => {
-            use crate::session_reads::wire::{
-                execution_result::Result as ExecOutput, ExecutionRef, ExecutionResult,
-                ExecutionState, ReadFailure, SessionRef,
-            };
-            use prost::Message;
             let Some(fed) = state.fed_state.as_ref() else {
                 return Ok(
                     serde_json::json!({"status":"error","code":"federation_not_configured"}),
                 );
             };
-            let req = ExecutionRef {
-                session: Some(SessionRef {
-                    node: target_node.clone(),
-                    session_id,
-                }),
-                generation,
-                turn_id: None,
-            };
-            let raw = crate::fed::fed_sessions_call(
-                fed,
-                &target_node,
-                "/fed/v2/sessions/get-execution",
-                req.encode_to_vec(),
-            )
-            .await?;
-            let decoded = ExecutionResult::decode(raw.as_slice())
-                .map_err(|e| AppError::Internal(format!("invalid ExecutionResult: {e}")))?;
-            Ok(match decoded.result {
-                Some(ExecOutput::Status(s)) => {
-                    let state_str = match ExecutionState::try_from(s.state) {
-                        Ok(ExecutionState::Running) => "running",
-                        Ok(ExecutionState::Exited) => "exited",
-                        _ => "unknown",
-                    };
-                    serde_json::json!({"status": "ok", "state": state_str, "execution": s.execution.and_then(|e| e.session.map(|sess| serde_json::json!({"executor": sess.node, "session_id": sess.session_id, "generation": e.generation})))})
-                }
-                Some(ExecOutput::Failure(code)) => {
-                    let code_str = match ReadFailure::try_from(code) {
-                        Ok(ReadFailure::NotFound) => "not_found",
-                        Ok(ReadFailure::Stale) => "stale",
-                        Ok(ReadFailure::Unsupported) => "unsupported",
-                        _ => "denied",
-                    };
-                    serde_json::json!({"status": "error", "code": code_str})
-                }
-                None => serde_json::json!({"status": "error", "code": "unknown"}),
-            })
+            remote_execution_status(fed, target_node, session_id, generation).await
         }
         AgentFrame::List {
             name,
@@ -2568,6 +2713,24 @@ async fn handle_agent_frame_in_request(
                         crate::storage::now_epoch_secs(),
                     )?
                 };
+                #[cfg(feature = "mail-grpc")]
+                if let Some(federation) = state.fed_state.clone() {
+                    let publication = state.db.lock().ok().and_then(|db| {
+                        crate::team_brief::remote_publication(
+                            &db,
+                            &message_id,
+                            &state.node_name,
+                            crate::storage::now_epoch_secs(),
+                        )
+                        .ok()
+                        .flatten()
+                    });
+                    if let Some((node, completion)) = publication {
+                        tokio::spawn(async move {
+                            crate::fed::teams::publish(&federation, &node, completion).await;
+                        });
+                    }
+                }
                 let _ = state.notify_tx.send(message_id);
                 return Ok(serde_json::json!({
                     "status":"ok", "reply":{"pushOutcome":"stored","reply_id":reply.reply_id},
@@ -2689,6 +2852,31 @@ async fn handle_agent_frame_in_request(
                             AppError::Internal("executor brief storage unavailable".into())
                         })?;
                         let parent = team_brief_endpoint(state, &db, &caller, &owner)?;
+                        if let Some((_, route)) = crate::team_brief::remote_binding(
+                            &db,
+                            &message_id,
+                            crate::storage::now_epoch_secs(),
+                        )? {
+                            #[cfg(feature = "mail-grpc")]
+                            let allowed = state.fed_state.as_ref().is_some_and(|fed| {
+                                route.origin == state.node_name
+                                    && crate::fed::teams::can_receive(
+                                        fed,
+                                        &route.destination,
+                                        &parent,
+                                    )
+                            });
+                            #[cfg(not(feature = "mail-grpc"))]
+                            let allowed = {
+                                let _ = route;
+                                false
+                            };
+                            if !allowed {
+                                return Err(AppError::NotRecipient(
+                                    "remote brief unavailable".into(),
+                                ));
+                            }
+                        }
                         crate::team_brief::replies(
                             &db,
                             &message_id,
@@ -2880,6 +3068,59 @@ fn handle_agent_tag(
         codex_turn,
         || {},
     )
+}
+
+pub(crate) async fn remote_execution_status(
+    fed: &crate::fed::FedState,
+    target_node: String,
+    session_id: String,
+    generation: u64,
+) -> Result<serde_json::Value, AppError> {
+    use crate::session_reads::wire::{
+        execution_result::Result as ExecOutput, ExecutionRef, ExecutionResult, ExecutionState,
+        ReadFailure, SessionRef,
+    };
+    use prost::Message;
+    let req = ExecutionRef {
+        session: Some(SessionRef {
+            node: target_node.clone(),
+            session_id,
+        }),
+        generation,
+        turn_id: None,
+    };
+    let raw = crate::fed::fed_sessions_call(
+        fed,
+        &target_node,
+        "/fed/v2/sessions/get-execution",
+        req.encode_to_vec(),
+    )
+    .await?;
+    let decoded = ExecutionResult::decode(raw.as_slice())
+        .map_err(|e| AppError::Internal(format!("invalid ExecutionResult: {e}")))?;
+    Ok(match decoded.result {
+        Some(ExecOutput::Status(s)) => {
+            if s.execution.as_ref() != Some(&req) {
+                return Err(AppError::Unavailable("execution identity changed".into()));
+            }
+            let state_str = match ExecutionState::try_from(s.state) {
+                Ok(ExecutionState::Running) => "running",
+                Ok(ExecutionState::Exited) => "exited",
+                _ => "unknown",
+            };
+            serde_json::json!({"status": "ok", "state": state_str, "execution": s.execution.and_then(|e| e.session.map(|sess| serde_json::json!({"executor": sess.node, "session_id": sess.session_id, "generation": e.generation})))})
+        }
+        Some(ExecOutput::Failure(code)) => {
+            let code_str = match ReadFailure::try_from(code) {
+                Ok(ReadFailure::NotFound) => "not_found",
+                Ok(ReadFailure::Stale) => "stale",
+                Ok(ReadFailure::Unsupported) => "unsupported",
+                _ => "denied",
+            };
+            serde_json::json!({"status": "error", "code": code_str})
+        }
+        None => serde_json::json!({"status": "error", "code": "unknown"}),
+    })
 }
 
 fn team_brief_caller(

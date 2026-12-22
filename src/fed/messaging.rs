@@ -275,8 +275,18 @@ pub async fn serve(
 ) -> Result<(), tonic::transport::Error> {
     let incoming = incoming(listener, state.clone());
     let max = state.max_body.saturating_add(4096);
+    let teams = crate::teams::rpc::teams_server::TeamsServer::new(super::teams::DirectTeams::new(
+        state.clone(),
+    ))
+    .max_decoding_message_size(crate::teams::MAX_TEXT_BYTES + 8192);
+    let controls = crate::teams::control_rpc::controls_server::ControlsServer::new(
+        super::teams_control::DirectControls(state.clone()),
+    )
+    .max_decoding_message_size(8192);
     tonic::transport::Server::builder()
         .add_service(MessagingServer::new(Direct(state)).max_decoding_message_size(max))
+        .add_service(teams)
+        .add_service(controls)
         .serve_with_incoming(incoming)
         .await
 }

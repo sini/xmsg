@@ -92,7 +92,7 @@ A parent agent can call `spawn` with a configured `team_id`, a `brief`, and a
 `request_id`. Use the returned `execution` reference with a new request ID
 to check `status`, read `result`, or `stop` that generation. A returned spawn
 receipt can precede readiness. Status includes the journaled stall
-attention. The optional `executor` selector accepts the local node name.
+attention. Omit `executor` for local execution or name a [direct peer](#planned-direct-peer-launch).
 `lead` defaults to `"self"`. The executor binds the verified caller as the
 recipient for brief replies and stall notices. The spawn reply includes
 `lead.address`, `lead.state` (`live` or `stale`), and the durable
@@ -123,22 +123,32 @@ harness configuration.
 
 #### Planned direct peer launch
 
-For a configured direct peer, `executor` names the destination node and
-`team_id` selects a declared template. The destination checks the authenticated
-peer’s execute grant and template scope. Use `lead: "self"` explicitly for a
-return address. Remote `status` needs the receipt’s session and generation.
-Remote `stop` is unsupported. The remote `result` helper reads the local
-inbox and filters by sender address. It cannot prove the generation or
-completion of a specific brief. Check the correlated reply at the original lead.
+<Status id="teams.cross-host-handback" />
 
-A named peer never falls back to a local launch.
+Use the same four MCP tools with `executor` set to the [direct peer](/concepts/federation/#direct-teams-endpoints).
+The daemon verifies the calling registration and binds it as lead. The
+destination derives `agent:<instance>@<node>` from that registration and the
+authenticated origin. Give this principal dispatch permission for the
+declared template and independent Stop permission for the intended execution.
+A label, a return address or an owner grant alone cannot authorize the call.
 
-| Peer launch code | Next step |
+| Tool | Inputs and evidence |
 | --- | --- |
-| `federation_not_configured` | The calling daemon has no federation configuration. Check the selected host and its configuration. |
-| `not_found` | Check the peer name and enrollment. For a lookup, also check the original operation or session ID. |
-| `denied` or `unsupported` | Check the destination’s execute permission, template scope and supported operations. |
-| `remote_failed` | The daemon supplied no more specific result. Check the original operation before attempting another launch. |
+| `spawn` | Supply `request_id`, `executor`, `team_id` and a nonempty `brief` up to 256 KiB of UTF-8. `lead` defaults to `"self"`. Save `initial_message_id` and `execution` on admission. |
+| `status` | Use the original launch `request_id` and `executor` alone to recover the admission receipt. For an observed state, supply the returned `executor`, `session_id` and positive `generation` with a new `request_id`. This uses the existing direct Sessions execution read after checking ownership. A receipt alone does not prove worker exit. |
+| `result` | Use the same execution fields with a new `request_id`. An empty `replies` list means no marked completion was found. After a lost push the lead looks up the original completion at the destination. |
+| `stop` | Use the same execution fields and a distinct `request_id`. Sessions Controls checks current permission and the exact generation. Inspect `effect` and verify worker exit before reporting cleanup. |
+
+For an uncertain launch or Stop, retry from the original lead with the same
+arguments and original caller-supplied `request_id`. A new key could create
+another operation. A named peer never falls back to a local worker.
+
+| Outcome | Next step |
+| --- | --- |
+| `federation_not_configured` | Check the calling daemon's federation configuration. |
+| `cross_host_teams_unsupported` | Check direct endpoints and the destination's `replyable_launch`, `durable_handback` and `exact_stop` capabilities. Dispatch requires all three. |
+| `denied` or `not_found` | Check the lead registration, current peer policy, template, execution and executor grants. |
+| `effect_unknown` | Reconcile the original operation. A missing receipt after submission leaves the outcome uncertain. |
 
 ## Owner configuration and qualification
 

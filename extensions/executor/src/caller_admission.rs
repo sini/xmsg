@@ -349,7 +349,7 @@ fn admission_receipt(
         serde_json::from_str(&receipt).map_err(|_| ErrorCode::CallerQualificationUnavailable)?;
     let request: crate::protocol::ControlRequest =
         serde_json::from_str(&payload).map_err(storage)?;
-    let digest = if principal.starts_with(crate::control::REMOTE_PRINCIPAL_PREFIX)
+    let digest = if crate::control::forwarded_namespace(&principal).is_some()
         && crate::journal::is_remote_effect(&request)
     {
         let context = &receipt["context"];

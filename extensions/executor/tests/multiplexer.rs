@@ -707,6 +707,140 @@ fn multiplexer_remote_unsafe_dispatch_requires_its_own_grant_and_launches() {
 }
 
 #[test]
+fn multiplexer_teams_stop_releases_the_exact_execution() {
+    use std::os::fd::AsRawFd;
+    const LEAD: &str = "018fc333-5c8b-7b11-98da-30b40f022999@collector.fixture";
+    const OTHER: &str = "018fc333-5c8b-7b11-98da-30b40f022998@collector.fixture";
+    let Some(f) = start_with(&[], |_, socket, config| {
+        config.bus = Some(xmsg_executor::content::BusConfig {
+            node: "fixture-host".into(),
+            register_socket: socket.with_file_name("register.sock"),
+            agent_socket: socket.with_file_name("agent.sock"),
+            auto_input: false,
+            xmsg_executable: None,
+            list_socket: None,
+        });
+        config.control.grants.push(Grant {
+            principal: format!("agent:{LEAD}"),
+            verb: Verb::Dispatch,
+            target: GrantTarget::Team {
+                team_id: "team".into(),
+            },
+        });
+        for principal in ["owner".to_owned(), format!("agent:{OTHER}")] {
+            for verb in [Verb::Stop, Verb::Status] {
+                config.control.grants.push(Grant {
+                    principal: principal.clone(),
+                    verb,
+                    target: GrantTarget::NodeSessions {},
+                });
+            }
+        }
+    }) else {
+        return;
+    };
+    let remote = |address: &str| {
+        json!({
+            "principal":format!("agent:{address}"),"peer":"collector.fixture",
+            "requested_at":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+        })
+    };
+    let control = |address: &str, op: Value| {
+        let reply = pane_frame(&f, json!({"remote":remote(address),"session_control":op}));
+        assert_eq!(reply["status"], "ok", "{reply}");
+        reply["result"].clone()
+    };
+    let key = format!("mcp:{}", hex(b"teams-fixture"));
+    let brief = format!("team-brief-{}", &hex(key.as_bytes())[..32]);
+    let launch = pane_frame(
+        &f,
+        json!({
+            "request":{"version":1,"request_id":key,"verb":"dispatch",
+                "target":{"kind":"team","team_id":"team"},
+                "args":{"brief":"native assignment","requested":{"initial_message":brief,"replyable_brief_required":true}}},
+            "remote":remote(LEAD),"lead_address":LEAD
+        }),
+    );
+    assert_eq!(
+        launch["result"]["receipt"]["authorization"]["state"], "allowed",
+        "{launch}"
+    );
+    assert_eq!(launch["result"]["initial_message_id"], brief);
+    assert_eq!(launch["result"]["lead_address"], LEAD);
+    let recovery = pane_frame(
+        &f,
+        json!({
+            "request":{"version":1,"request_id":format!("lookup:{key}"),"verb":"lookup",
+                "target":null,"args":{"request_id":key}},
+            "remote":remote(LEAD)
+        }),
+    );
+    assert_eq!(recovery["result"]["initial_message_id"], brief);
+    assert_eq!(recovery["result"]["dispatch"], launch["result"]["dispatch"]);
+    let started = f.status_until("Teams agent fixture launched", |s| s["attach"].is_object());
+    let pid = started["attach"]["pid"].as_u64().unwrap();
+    let session = started["attach"]["session"].as_str().unwrap();
+    let journal = rusqlite::Connection::open(&f.configuration.paths.journal).unwrap();
+    journal.busy_timeout(Duration::from_secs(5)).unwrap();
+    let supervisor: u32 = journal
+        .query_row(
+            "SELECT diagnostic_pid FROM executions
+         WHERE session_id='session-1' AND generation=1 AND state='running'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let lock_path = walk(&f.configuration.paths.runtime_root)
+        .into_iter()
+        .find(|p| p.ends_with("execution.lock"))
+        .unwrap();
+    let lease = std::fs::File::open(lock_path).unwrap();
+    let try_lease = || unsafe { libc::flock(lease.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    let stop = |id: &str, generation: u64| {
+        json!({"prepare":{"operation_id":id,"action":{"stop":{
+            "node":"fixture-host","session_id":"session-1","generation":generation,"turn_id":null
+        }}}})
+    };
+    assert_eq!(control(LEAD, stop("stale", 2))["failure"], "stale");
+    assert_eq!(control(OTHER, stop("foreign", 1))["failure"], "denied");
+    assert!(alive(pid) && alive(supervisor.into()));
+    assert_ne!(try_lease(), 0, "live execution has no lease");
+    let prepared = control(LEAD, stop("exact", 1));
+    let approval = prepared
+        .get("prepared")
+        .unwrap_or_else(|| panic!("{prepared}"));
+    let lookup = json!({"lookup":{"operation_id":"exact"}});
+    assert_eq!(control(OTHER, lookup.clone())["failure"], "not_found");
+    let committed = control(LEAD, json!({"commit":approval}));
+    assert_eq!(committed["receipt"]["effect"], "admitted", "{committed}");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let result = control(LEAD, lookup.clone());
+        if result["receipt"]["effect"] == "confirmed" {
+            assert_eq!(result["receipt"]["command"], approval["command"]);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Teams Stop was never confirmed: {result}"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let stopped = f.status_until("exact Teams execution stopped", |s| s["state"] == "stopped");
+    assert!(
+        stopped.get("attach").is_none() && stopped["address"].is_null(),
+        "{stopped}"
+    );
+    assert!(wait_gone(pid), "Teams Stop left the pane alive");
+    assert!(
+        wait_gone(supervisor.into()),
+        "Teams Stop left the supervisor alive"
+    );
+    assert!(!f.tmux(&["has-session", "-t", &format!("={session}")]).0);
+    assert_eq!(try_lease(), 0, "Teams Stop left the execution lease held");
+}
+
+#[test]
 fn multiplexer_remote_stop_requires_node_sessions_and_the_current_generation() {
     for explicit in [false, true] {
         let Some(f) = start_with(&[], |_, _, c| {
