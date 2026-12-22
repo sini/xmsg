@@ -27,6 +27,14 @@ pub enum AppError {
     #[error("not found: {0}")]
     NotFoundDetail(String),
 
+    /// A known label/service ref that currently has no live holder.
+    #[error("no listener: no live listener matches '{0}'")]
+    NoListener(String),
+
+    /// A `no_listener` whose detail is already a sentence, such as a peer's answer.
+    #[error("no listener: {0}")]
+    NoListenerDetail(String),
+
     #[error("ambiguous session ref: matches {0}")]
     Ambiguous(String),
 
@@ -142,6 +150,9 @@ impl AppError {
             | AppError::NotFoundDetail(_)
             | AppError::UnknownPeer(_)
             | AppError::Unregistered(_) => (StatusCode::NOT_FOUND, "not_found"),
+            AppError::NoListener(_) | AppError::NoListenerDetail(_) => {
+                (StatusCode::NOT_FOUND, "no_listener")
+            }
             AppError::Ambiguous(_) => (StatusCode::CONFLICT, "ambiguous"),
             AppError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
             AppError::NotLive(_) => (StatusCode::CONFLICT, "not_live"),
@@ -187,6 +198,7 @@ impl AppError {
             AppError::MessageCaptureDisabled | AppError::AcceptanceGap => self.to_string(),
             AppError::AcceptanceExpired(detail) => detail.clone(),
             AppError::NotFound(r) => format!("no live recipient matches '{r}'"),
+            AppError::NoListener(r) => format!("no live listener matches '{r}'"),
             AppError::UnknownPeer(n) => {
                 format!("unknown node '{n}' (omit 'node' to list all nodes)")
             }
@@ -204,6 +216,7 @@ impl AppError {
             | AppError::GoneDetail(d)
             | AppError::Integrity(d)
             | AppError::NotFoundDetail(d)
+            | AppError::NoListenerDetail(d)
             | AppError::BadSender(d)
             | AppError::Ambiguous(d)
             | AppError::Unavailable(d)
