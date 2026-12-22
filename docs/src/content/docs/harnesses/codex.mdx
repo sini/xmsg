@@ -142,30 +142,27 @@ xmsg register codex --unrevoke <session-uuid>
 
 ## Labels with a shared daemon
 
-Use one real, named worktree for each concurrent worker. The hook's explicit
-`--label` wins, followed by the session rollout cwd basename and then
-`XMSG_CODEX_LABEL`. Start each Codex session in a separate terminal:
+<Status id="harness.codex-launch-labels" />
+
+For a distinct label per session, start each Codex process with `--no-daemon`.
+For example, run these commands in separate terminals in the same project:
 
 ```sh
-git -C /path/to/project worktree add -b worker-a ../worker-a HEAD
-git -C /path/to/project worktree add -b worker-b ../worker-b HEAD
-codex -C /path/to/worker-a
-codex -C /path/to/worker-b
+XMSG_CODEX_LABEL=reviewer codex --no-daemon
+XMSG_CODEX_LABEL=builder codex --no-daemon
 ```
 
-Do not use a per-client `XMSG_CODEX_LABEL` to name sessions that share a per-home daemon that
-is already running. The hook sees the startup environment of the server process. It does not
-see the environment of each later CLI client. The variable applies to a Codex process's own
-embedded execution, or to a daemon that starts new. `xmsg register codex --label <label>` is
-still an explicit hook argument. It does not make a launch variable cross that daemon boundary.
+The installed hook registers each session automatically. Check `xmsg list` for
+`reviewer` and `builder`. An explicit hook `--label` wins, followed by a valid
+`XMSG_CODEX_LABEL` in the hook environment, then the rollout working directory
+basename. A collision with another live local Codex label adds the first
+available numeric suffix, starting with `-2`. Existing live labels stay put.
 
-An existing daemon may retain an older environment label as the fallback. If a
-new Codex registration would duplicate a live local Codex label, xmsg appends
-the first available numeric suffix, such as `-2`. Existing live labels stay
-as registered. Use instance addresses wherever labels are ambiguous.
-
-This behavior was measured with Codex 0.167.0 and matches its
-[server-side hook environment snapshot](https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/hooks/src/registry.rs#L83).
+With a shared app-server, the hook sees the
+[server environment](https://github.com/openai/codex/blob/086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a/codex-rs/hooks/src/registry.rs#L83).
+A later client's launch variable does not reach that hook. A label inherited
+from the server can take precedence over the directory for several clients.
+Use instance addresses if the labels are ambiguous.
 
 ## Home Manager switch
 
