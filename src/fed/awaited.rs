@@ -216,8 +216,16 @@ fn endpoint(state: &FedState, node: &str) -> Result<Arc<PeersMap>, AppError> {
     {
         return Err(unsupported());
     }
+    state.authorize_peer_config_op(
+        &peers,
+        &peer.name,
+        peer,
+        Operation::Reply,
+        &Resource::default(),
+    )?;
     Ok(peers)
 }
+
 fn origin(state: &FedState) -> Result<String, AppError> {
     crate::node::node_name_from_cert(&state.cert_chain()[0]).map_err(unavailable)
 }
