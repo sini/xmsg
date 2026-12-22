@@ -151,6 +151,8 @@ pub struct HookArgs {
 pub enum HookCommand {
     /// Claude Code PermissionRequest hook adapter (prototype)
     ClaudePermission(ClaudePermissionArgs),
+    /// Codex CLI PermissionRequest hook adapter (opt-in)
+    CodexPermission(CodexPermissionArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -166,6 +168,25 @@ pub struct ClaudePermissionArgs {
     /// Override detected Claude Code version (defaults to `claude --version`)
     #[arg(long, env = "XMSG_CLAUDE_VERSION")]
     pub claude_version: Option<String>,
+
+    /// Maximum seconds to wait for a decision before falling back to the terminal prompt
+    #[arg(long, default_value_t = 55)]
+    pub timeout_secs: u64,
+}
+
+#[derive(Parser, Debug)]
+pub struct CodexPermissionArgs {
+    /// Path to agent unix domain socket
+    #[arg(long, env = "XMSG_AGENT_SOCK")]
+    pub agent_sock: Option<PathBuf>,
+
+    /// Path to node SQLite database (used to locate the daemon's runtime directory)
+    #[arg(long, env = "XMSG_DB_PATH")]
+    pub db_path: Option<PathBuf>,
+
+    /// Override detected Codex CLI version (defaults to `codex --version`)
+    #[arg(long, env = "XMSG_CODEX_VERSION")]
+    pub codex_version: Option<String>,
 
     /// Maximum seconds to wait for a decision before falling back to the terminal prompt
     #[arg(long, default_value_t = 55)]
@@ -1190,6 +1211,9 @@ fn main_from_args(
         Commands::Hook(HookArgs {
             command: HookCommand::ClaudePermission(hook_args),
         }) => run_claude_permission_hook(hook_args)?,
+        Commands::Hook(HookArgs {
+            command: HookCommand::CodexPermission(hook_args),
+        }) => run_codex_permission_hook(hook_args)?,
     }
 
     Ok(())
@@ -1205,136 +1229,201 @@ fn run_claude_permission_hook(
     }
     #[cfg(feature = "mc-contracts")]
     {
-        use std::io::Read;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let mut input = String::new();
-        std::io::stdin().read_to_string(&mut input)?;
-        let version = match args.claude_version {
-            Some(v) => v,
-            None => {
-                let Ok(out) = std::process::Command::new("claude")
-                    .arg("--version")
-                    .output()
-                else {
-                    return Ok(());
-                };
-                if !out.status.success() {
-                    return Ok(());
-                }
-                let raw = String::from_utf8_lossy(&out.stdout);
-                let Some(parsed) =
+        run_permission_hook(
+            PermissionHookKind::Claude,
+            args.agent_sock,
+            args.db_path,
+            args.claude_version,
+            args.timeout_secs,
+        )
+    }
+}
+
+fn run_codex_permission_hook(args: CodexPermissionArgs) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(not(feature = "mc-contracts"))]
+    {
+        let _ = args;
+        Ok(())
+    }
+    #[cfg(feature = "mc-contracts")]
+    {
+        run_permission_hook(
+            PermissionHookKind::Codex,
+            args.agent_sock,
+            args.db_path,
+            args.codex_version,
+            args.timeout_secs,
+        )
+    }
+}
+
+#[cfg(feature = "mc-contracts")]
+#[derive(Clone, Copy)]
+enum PermissionHookKind {
+    Claude,
+    Codex,
+}
+
+#[cfg(feature = "mc-contracts")]
+fn run_permission_hook(
+    kind: PermissionHookKind,
+    agent_sock: Option<PathBuf>,
+    db_path: Option<PathBuf>,
+    version_override: Option<String>,
+    timeout_secs: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let version = match version_override {
+        Some(v) => v,
+        None => {
+            let bin = match kind {
+                PermissionHookKind::Claude => "claude",
+                PermissionHookKind::Codex => "codex",
+            };
+            let Ok(out) = std::process::Command::new(bin).arg("--version").output() else {
+                return Ok(());
+            };
+            if !out.status.success() {
+                return Ok(());
+            }
+            let raw = String::from_utf8_lossy(&out.stdout);
+            let parsed = match kind {
+                PermissionHookKind::Claude => {
                     xmsg::session_reads::requests::claude_hook::parse_claude_version(&raw)
-                else {
-                    return Ok(());
-                };
-                parsed.to_owned()
+                }
+                PermissionHookKind::Codex => {
+                    xmsg::session_reads::requests::codex_hook::parse_codex_version(&raw)
+                }
+            };
+            let Some(parsed) = parsed else {
+                return Ok(());
+            };
+            parsed.to_owned()
+        }
+    };
+    let agent_sock = xmsg::install_paths::resolve_client_endpoint(
+        "agent",
+        agent_sock.as_deref(),
+        db_path.as_deref(),
+        false,
+    )?;
+    let (scope, action_name) = match kind {
+        PermissionHookKind::Claude => (
+            "claude-hook",
+            xmsg::session_reads::requests::daemon::CLAUDE_PERMISSION_ACTION,
+        ),
+        PermissionHookKind::Codex => (
+            "codex-hook",
+            xmsg::session_reads::requests::daemon::CODEX_PERMISSION_ACTION,
+        ),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let mut sig = xmsg::session_reads::requests::claude_hook::sigterm()?;
+        let db = rusqlite::Connection::open_in_memory()?;
+        let host = xmsg::session_reads::requests::claude_hook::Host {
+            source_id: "local".into(),
+            scope: scope.into(),
+            target: xmsg::session_reads::wire::DecisionTarget {
+                selector: Some(
+                    xmsg::session_reads::wire::decision_target::Selector::Endpoint(
+                        xmsg::session_reads::wire::DecisionEndpoint {
+                            node: "local".into(),
+                            endpoint: scope.into(),
+                            state_epoch: "live".into(),
+                            incarnation: 1,
+                        },
+                    ),
+                ),
+            },
+            db,
+            authorize: Box::new(|_| None),
+        };
+        let pending = match kind {
+            PermissionHookKind::Claude => {
+                xmsg::session_reads::requests::claude_hook::begin(&version, &input, host).await?
+            }
+            PermissionHookKind::Codex => {
+                xmsg::session_reads::requests::codex_hook::begin(&version, &input, host).await?
             }
         };
-        let agent_sock = xmsg::install_paths::resolve_client_endpoint(
-            "agent",
-            args.agent_sock.as_deref(),
-            args.db_path.as_deref(),
-            false,
-        )?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt.block_on(async move {
-            let mut sig = xmsg::session_reads::requests::claude_hook::sigterm()?;
-            let db = rusqlite::Connection::open_in_memory()?;
-            let host = xmsg::session_reads::requests::claude_hook::Host {
-                source_id: "local".into(),
-                scope: "claude-hook".into(),
-                target: xmsg::session_reads::wire::DecisionTarget {
-                    selector: Some(
-                        xmsg::session_reads::wire::decision_target::Selector::Endpoint(
-                            xmsg::session_reads::wire::DecisionEndpoint {
-                                node: "local".into(),
-                                endpoint: "claude-hook".into(),
-                                state_epoch: "live".into(),
-                                incarnation: 1,
-                            },
-                        ),
-                    ),
-                },
-                db,
-                authorize: Box::new(|_| None),
-            };
-            let Some(pending) =
-                xmsg::session_reads::requests::claude_hook::begin(&version, &input, host).await?
-            else {
-                return Ok::<(), Box<dyn std::error::Error>>(());
-            };
-            let Ok(stream) = tokio::net::UnixStream::connect(&agent_sock).await else {
-                return Ok(());
-            };
-            let frame = xmsg::session_reads::requests::daemon::ClaudePermissionFrame {
-                action: xmsg::session_reads::requests::daemon::CLAUDE_PERMISSION_ACTION.into(),
-                request_id: hex::encode(&pending.request.request_id),
-                revision: hex::encode(&pending.request.revision),
-                witness_binding: hex::encode(pending.witness.binding),
-                relation: pending.witness.relation.into(),
-                review_action: pending.action.into(),
-                resource: pending.resource.into(),
-                resource_ref: hex::encode(&pending.resource_ref),
-                allowed: pending.allowed.iter().map(|&d| i32::from(d)).collect(),
-            };
-            let (reader, mut writer) = stream.into_split();
-            let mut lines = BufReader::new(reader).lines();
-            let payload = serde_json::to_string(&frame)?;
-            if writer.write_all(format!("{payload}\n").as_bytes()).await.is_err()
-                || writer.flush().await.is_err()
-            {
-                return Ok(());
-            }
-            let Ok(Ok(Some(ack))) =
-                tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line()).await
-            else {
-                return Ok(());
-            };
-            let Ok(ack_json) = serde_json::from_str::<serde_json::Value>(&ack) else {
-                return Ok(());
-            };
-            if ack_json.get("status").and_then(|v| v.as_str()) != Some("pending") {
-                return Ok(());
-            }
-            let wait = std::time::Duration::from_secs(args.timeout_secs.max(1));
-            let outcome = tokio::select! {
-                biased;
-                res = lines.next_line() => {
-                    match res {
-                        Ok(Some(line)) => {
-                            let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
-                            match parsed.as_ref().and_then(|v| v.get("decision")).and_then(|v| v.as_str()) {
-                                Some("allow_once") => xmsg::session_reads::requests::claude_hook::Outcome::Decided(
-                                    xmsg::session_reads::wire::PermissionDecision::AllowOnce,
-                                ),
-                                Some("deny") => xmsg::session_reads::requests::claude_hook::Outcome::Decided(
-                                    xmsg::session_reads::wire::PermissionDecision::Deny,
-                                ),
-                                _ => xmsg::session_reads::requests::claude_hook::Outcome::Withdrawn,
-                            }
+        let Some(pending) = pending else {
+            return Ok::<(), Box<dyn std::error::Error>>(());
+        };
+        let Ok(stream) = tokio::net::UnixStream::connect(&agent_sock).await else {
+            return Ok(());
+        };
+        let frame = xmsg::session_reads::requests::daemon::PermissionHookFrame {
+            action: action_name.into(),
+            request_id: hex::encode(&pending.request.request_id),
+            revision: hex::encode(&pending.request.revision),
+            witness_binding: hex::encode(pending.witness.binding),
+            relation: pending.witness.relation.into(),
+            review_action: pending.action.into(),
+            resource: pending.resource.into(),
+            resource_ref: hex::encode(&pending.resource_ref),
+            allowed: pending.allowed.iter().map(|&d| i32::from(d)).collect(),
+        };
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let payload = serde_json::to_string(&frame)?;
+        if writer.write_all(format!("{payload}\n").as_bytes()).await.is_err()
+            || writer.flush().await.is_err()
+        {
+            return Ok(());
+        }
+        let Ok(Ok(Some(ack))) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line()).await
+        else {
+            return Ok(());
+        };
+        let Ok(ack_json) = serde_json::from_str::<serde_json::Value>(&ack) else {
+            return Ok(());
+        };
+        if ack_json.get("status").and_then(|v| v.as_str()) != Some("pending") {
+            return Ok(());
+        }
+        let wait = std::time::Duration::from_secs(timeout_secs.max(1));
+        let outcome = tokio::select! {
+            biased;
+            res = lines.next_line() => {
+                match res {
+                    Ok(Some(line)) => {
+                        let parsed = serde_json::from_str::<serde_json::Value>(&line).ok();
+                        match parsed.as_ref().and_then(|v| v.get("decision")).and_then(|v| v.as_str()) {
+                            Some("allow_once") => xmsg::session_reads::requests::claude_hook::Outcome::Decided(
+                                xmsg::session_reads::wire::PermissionDecision::AllowOnce,
+                            ),
+                            Some("deny") => xmsg::session_reads::requests::claude_hook::Outcome::Decided(
+                                xmsg::session_reads::wire::PermissionDecision::Deny,
+                            ),
+                            _ => xmsg::session_reads::requests::claude_hook::Outcome::Withdrawn,
                         }
-                        _ => xmsg::session_reads::requests::claude_hook::Outcome::Withdrawn,
                     }
+                    _ => xmsg::session_reads::requests::claude_hook::Outcome::Withdrawn,
                 }
-                _ = sig.recv() => {
-                    let _ = writer.write_all(b"withdraw\n").await;
-                    let _ = writer.flush().await;
-                    xmsg::session_reads::requests::claude_hook::Outcome::Withdrawn
-                }
-                _ = tokio::time::sleep(wait) => {
-                    let _ = writer.write_all(b"withdraw\n").await;
-                    let _ = writer.flush().await;
-                    xmsg::session_reads::requests::claude_hook::Outcome::TimedOut
-                }
-            };
-            if let Some(stdout) = outcome.stdout() {
-                println!("{stdout}");
             }
-            Ok(())
-        })
-    }
+            _ = sig.recv() => {
+                let _ = writer.write_all(b"withdraw\n").await;
+                let _ = writer.flush().await;
+                xmsg::session_reads::requests::claude_hook::Outcome::Withdrawn
+            }
+            _ = tokio::time::sleep(wait) => {
+                let _ = writer.write_all(b"withdraw\n").await;
+                let _ = writer.flush().await;
+                xmsg::session_reads::requests::claude_hook::Outcome::TimedOut
+            }
+        };
+        if let Some(stdout) = outcome.stdout() {
+            println!("{stdout}");
+        }
+        Ok(())
+    })
 }
 
 /// This node's name and pin, from the leaf (first) certificate of a PEM chain.
