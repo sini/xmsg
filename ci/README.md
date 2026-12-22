@@ -43,17 +43,20 @@ diagnostics. The latter runs weekly alongside the Linux dependency and advisory 
 
 ## Acceptance and publication
 
-One acceptance workflow runs the checked-out tip on main or on manual dispatch.
-Each job verifies the checkout against the event SHA. A newer push supersedes
-an older push. Linux runs related checks together to share compiled inputs.
-One native Darwin job runs the Nix, host and executor checks. The scheduler
-test checks that the workflow covers the local commands and that both release
-jobs depend on the checks. It does not run application tests.
+The product workflow runs the checked-out tip on main or on manual dispatch.
+A newer push supersedes an older push. Concurrency applies to workflow runs.
+Different Linux groups can run in parallel, and each group has its own time
+limit. One native Darwin job runs the Nix, host and executor checks.
 
-Only after acceptance can the publishing jobs consume the image and Pages
-artifacts from that same run. The image is keyed by commit and checked against
-its digest. A manual run can opt into Pages deployment on main. It cannot
-publish an image. The separate hosted Homebrew staging workflow retains its
+Docs and architecture pages under `docs/` have a separate build and Pages
+deployment. A docs-only push skips product CI. Pages requires the strict site
+build and its matching commit. GHCR requires the image build and oracle for
+the same commit. Both publishers consume artifacts from their own workflow
+run. Neither waits for unrelated native tests or runs the build again.
+A manual docs run can opt into Pages deployment on main. Manual product
+runs cannot publish an image.
+
+The separate hosted Homebrew staging workflow retains its
 own artifact provenance path, Apple tools and independent download check.
 
 ## Updating `ordinary-counts.json`

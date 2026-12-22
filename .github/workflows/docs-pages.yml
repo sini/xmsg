@@ -1,0 +1,62 @@
+name: Docs
+on:
+  push:
+    branches: [main]
+    paths: ['docs/**', '.github/workflows/docs-pages.yml', 'ci/run/release.sh', '.github/actions/linux-nix/**']
+  workflow_dispatch:
+    inputs:
+      deploy_pages:
+        description: Deploy the verified main Pages artifact
+        type: boolean
+        default: false
+      fleet_pin_rev:
+        description: Optional fleet pin for a strict docs build
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      sha: ${{ steps.build.outputs.sha }}
+      tree: ${{ steps.build.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/linux-nix
+      - id: build
+        env:
+          DOCS_STATUS_STRICT: "true"
+          FLEET_PIN_REV: ${{ inputs.fleet_pin_rev }}
+        run: nix develop ./ci --command ci identity docs
+      - uses: actions/upload-pages-artifact@v5
+        if: github.event_name == 'push' || inputs.deploy_pages
+        with:
+          path: docs/dist
+          include-hidden-files: true
+
+  pages:
+    needs: docs
+    if: (github.event_name == 'push' || inputs.deploy_pages) && github.ref == 'refs/heads/main' && github.repository == 'sini/xmsg' && needs.docs.outputs.sha == github.sha
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

@@ -2,15 +2,8 @@ name: Acceptance
 on:
   push:
     branches: [main]
+    paths-ignore: ['docs/**', '.github/workflows/docs-pages.yml']
   workflow_dispatch:
-    inputs:
-      deploy_pages:
-        description: Deploy the verified main Pages artifact
-        type: boolean
-        default: false
-      fleet_pin_rev:
-        description: Optional fleet pin for a strict docs build
-        type: string
   schedule:
     - cron: '0 6 * * 1'
 
@@ -27,19 +20,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        checks:
-          - fmt lint clippy msrv deps
-          - package shared-client shared-client-compat
-          - tests
-          - executor-contracts executor executor-mutants
-          - mc-command-mutants mc-state-mutants
-          - pairing-acceptance pairing-mutants tailnet-mutants e2e-mutants
+        include:
+          - {checks: 'fmt lint clippy msrv deps', minutes: 90}
+          - {checks: 'package shared-client shared-client-compat', minutes: 240}
+          - {checks: tests, minutes: 180}
+          - {checks: 'executor-contracts executor', minutes: 150}
+          - {checks: executor-mutants, minutes: 240, hosted: true}
+          - {checks: mc-command-mutants, minutes: 60, hosted: true}
+          - {checks: mc-state-mutants, minutes: 150, hosted: true}
+          - {checks: 'pairing-acceptance pairing-mutants', minutes: 120, hosted: true}
+          - {checks: tailnet-mutants, minutes: 90, hosted: true}
+          - {checks: e2e-mutants, minutes: 60, hosted: true}
     runs-on: >-
-      ${{ (startsWith(matrix.checks, 'pairing-') || startsWith(matrix.checks, 'mc-command-')) && 'ubuntu-latest' ||
-          vars.LINUX_RUNNER != '' && 'ubuntu-latest' ||
+      ${{ (matrix.hosted || vars.LINUX_RUNNER != '') && 'ubuntu-latest' ||
           vars.CI_POOL_LABELLED == 'on' && fromJSON('["self-hosted","Linux","X64","nix","ci-pool"]') ||
           fromJSON('["self-hosted","Linux","X64","nix"]') }}
-    timeout-minutes: 350
+    timeout-minutes: ${{ matrix.minutes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -50,9 +46,9 @@ jobs:
           attic-public-key: ${{ vars.ATTIC_PUBLIC_KEY }}
       - run: nix develop ./ci --command ci identity ${{ matrix.checks }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always() && startsWith(matrix.checks, 'executor-contracts')
+        if: always() && startsWith(matrix.checks, 'executor')
         with:
-          name: executor-linux-${{ github.sha }}
+          name: linux-${{ matrix.checks }}-${{ github.sha }}
           path: |
             .artifacts/executor
             .artifacts/executor-runtime
@@ -62,7 +58,7 @@ jobs:
     if: github.event_name != 'schedule'
     uses: ./.github/workflows/macos.yml
 
-  artifacts:
+  image:
     if: github.event_name != 'schedule'
     runs-on: >-
       ${{ vars.LINUX_RUNNER != '' && 'ubuntu-latest' ||
@@ -79,15 +75,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/linux-nix
       - id: build
-        env:
-          DOCS_STATUS_STRICT: "true"
-          FLEET_PIN_REV: ${{ inputs.fleet_pin_rev }}
-        run: nix develop ./ci --command ci identity docs oci
-      - uses: actions/upload-pages-artifact@v5
-        if: github.event_name == 'push' || inputs.deploy_pages
-        with:
-          path: docs/dist
-          include-hidden-files: true
+        run: nix develop ./ci --command ci identity oci
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: github.event_name == 'push'
         with:
@@ -96,26 +84,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  pages:
-    needs: [linux, darwin, artifacts]
-    if: (github.event_name == 'push' || inputs.deploy_pages) && github.ref == 'refs/heads/main' && github.repository == 'sini/xmsg' && needs.artifacts.outputs.sha == github.sha
-    concurrency:
-      group: github-pages
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v5
-
   publish-oci:
-    needs: [linux, darwin, artifacts]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'sini/xmsg' && needs.artifacts.outputs.sha == github.sha
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'sini/xmsg' && needs.image.outputs.sha == github.sha
     runs-on: ubuntu-latest
     permissions:
       contents: read

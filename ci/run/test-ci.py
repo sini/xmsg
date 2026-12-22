@@ -26,19 +26,32 @@ def commands(job):
             yield step["run"][len(prefix) :]
 
 
-def schedule(workflow):
+def schedule(workflow, docs):
     jobs = workflow["jobs"]
     assert "pull_request" not in workflow["on"]
     assert "github.run_id" not in workflow["concurrency"]["group"]
     assert "push" in workflow["concurrency"]["cancel-in-progress"]
-    matrix = jobs["linux"]["strategy"]["matrix"]["checks"]
+    assert "pull_request" not in docs["on"]
+    assert docs["concurrency"]["group"] != workflow["concurrency"]["group"]
+    assert "needs" not in docs["jobs"]["docs"]
+    assert "needs" not in jobs["image"]
+    assert "docs/**" in workflow["on"]["push"]["paths-ignore"]
+    assert "docs/**" in docs["on"]["push"]["paths"]
+    assert set(docs["jobs"]) == {"docs", "pages"}
+    matrix = jobs["linux"]["strategy"]["matrix"]["include"]
     assert list(commands(jobs["linux"])) == ["${{ matrix.checks }}"]
-    checks = " ".join(matrix + list(commands(jobs["artifacts"]))).split()
-    assert sorted(checks) == sorted(ci.LINUX), checks
-    for name in ("publish-oci", "pages"):
-        job = jobs[name]
-        assert set(job["needs"]) == {"linux", "darwin", "artifacts"}
-        assert "needs.artifacts.outputs.sha == github.sha" in job["if"]
+    checks = [name for row in matrix for name in row["checks"].split()]
+    assert list(commands(jobs["image"])) == ["oci"]
+    assert list(commands(docs["jobs"]["docs"])) == ["docs"]
+    assert sorted(checks + ["docs", "oci"]) == sorted(ci.LINUX)
+    assert all("concurrency" not in job for job in (jobs["linux"], jobs["image"]))
+    assert all(
+        len([c for c in row["checks"].split() if c.endswith("-mutants")]) <= 1
+        for row in matrix
+    )
+    for job, build in ((jobs["publish-oci"], "image"), (docs["jobs"]["pages"], "docs")):
+        assert job["needs"] == build
+        assert f"needs.{build}.outputs.sha == github.sha" in job["if"]
         assert "github.event_name == 'push'" in job["if"]
     assert sorted(list(commands(load("macos")["jobs"]["darwin"]))[0].split()) == sorted(
         ci.DARWIN
@@ -94,19 +107,24 @@ def receipts():
 
 
 workflow = load("ci")
-schedule(workflow)
-for mutation in ("missing", "duplicate", "ungated"):
+schedule(workflow, load("docs-pages"))
+for mutation in ("missing", "duplicate", "ungated", "blocked-pages", "wrong-sha"):
     changed = load("ci")
-    checks = changed["jobs"]["linux"]["strategy"]["matrix"]["checks"]
+    docs = load("docs-pages")
+    checks = changed["jobs"]["linux"]["strategy"]["matrix"]["include"]
     if mutation == "missing":
         checks.pop()
     elif mutation == "duplicate":
         checks.append(checks[0])
+    elif mutation == "ungated":
+        del changed["jobs"]["publish-oci"]["needs"]
+    elif mutation == "blocked-pages":
+        docs["jobs"]["pages"]["needs"] = ["docs", "darwin"]
     else:
-        changed["jobs"]["pages"]["needs"].remove("darwin")
+        docs["jobs"]["pages"]["if"] = "github.event_name == 'push'"
     try:
-        schedule(changed)
-    except AssertionError:
+        schedule(changed, docs)
+    except (AssertionError, KeyError):
         continue
     raise AssertionError(f"scheduler accepted {mutation}")
 receipts()
