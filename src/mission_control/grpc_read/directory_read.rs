@@ -1051,6 +1051,7 @@ mod tests {
             transcripts: None,
             attention: None,
             directory: None,
+            observe_export: None,
         };
         let caps = DirectoryTrait::describe(
             &reads,
@@ -1121,6 +1122,7 @@ mod tests {
             transcripts: None,
             attention: None,
             directory: Some(src_small.clone()),
+            observe_export: None,
         };
 
         src_small.reset_meters();
@@ -1177,6 +1179,7 @@ mod tests {
             transcripts: None,
             attention: None,
             directory: Some(src_large.clone()),
+            observe_export: None,
         };
 
         src_large.reset_meters();
@@ -1286,6 +1289,7 @@ mod tests {
             transcripts: None,
             attention: None,
             directory: Some(source.clone()),
+            observe_export: None,
         };
 
         for (reads, src_id) in [
@@ -1338,6 +1342,7 @@ mod tests {
             transcripts: None,
             attention: None,
             directory: Some(source.clone()),
+            observe_export: None,
         };
 
         let mut stream = DirectoryTrait::watch_deltas(
@@ -1533,6 +1538,7 @@ mod tests {
             transcripts: None,
             attention: None,
             directory: Some(source.clone()),
+            observe_export: None,
         };
         let p1 = DirectoryTrait::page(
             &reads,
