@@ -18,7 +18,9 @@ use super::{
     },
     Access, Mode, Reads,
 };
-use crate::transcript_contract::{MAX_PAGE_BYTES, MAX_PAGE_ROWS, MAX_WATCH_QUEUE_ROWS};
+use crate::transcript_contract::{
+    CursorBinding, CursorKey, Order, MAX_PAGE_BYTES, MAX_PAGE_ROWS, MAX_WATCH_QUEUE_ROWS,
+};
 
 const MAX_OPAQUE_TOKEN_BYTES: usize = 512;
 #[allow(dead_code)]
@@ -35,105 +37,63 @@ pub(super) enum TokenKind {
 }
 
 #[allow(dead_code)]
-#[derive(Clone)]
-pub(super) struct OpaqueTokenCodec {
-    secret: [u8; 32],
+fn export_binding(
+    kind: TokenKind,
+    access: &Access,
+    proj: &ExportProjection,
+    epoch: &str,
+    newest_first: bool,
+) -> CursorBinding {
+    let mut h = Sha256::new();
+    h.update([
+        kind as u8,
+        (proj.labels as u8)
+            | ((proj.include_transcript_page as u8) << 1)
+            | ((proj.include_session_metadata as u8) << 2),
+    ]);
+    h.update(access.binding);
+    CursorBinding {
+        source: access.node.clone(),
+        actor: access.record.principal.clone(),
+        scope: format!("{:?}", access.scope),
+        projection_digest: h.finalize().into(),
+        epoch: epoch.to_owned(),
+        order: if newest_first {
+            Order::NewestFirst
+        } else {
+            Order::OldestFirst
+        },
+    }
 }
 
 #[allow(dead_code)]
-impl OpaqueTokenCodec {
-    pub(super) fn new(secret: [u8; 32]) -> Self {
-        Self { secret }
-    }
+pub(super) fn seal_token(
+    kind: TokenKind,
+    access: &Access,
+    proj: &ExportProjection,
+    epoch: &str,
+    newest_first: bool,
+    seq: u64,
+) -> Vec<u8> {
+    let aad = export_binding(kind, access, proj, epoch, newest_first).aad();
+    CursorKey::process()
+        .seal(&aad, &seq.to_le_bytes())
+        .expect("sealed export token fits cursor limit")
+}
 
-    fn projection_bits(proj: &ExportProjection) -> u8 {
-        (proj.labels as u8)
-            | ((proj.include_transcript_page as u8) << 1)
-            | ((proj.include_session_metadata as u8) << 2)
-    }
-
-    fn mac(
-        &self,
-        kind: TokenKind,
-        access: &Access,
-        proj: &ExportProjection,
-        epoch: &str,
-        nonce: &[u8; 16],
-        seq: u64,
-    ) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(self.secret);
-        hasher.update([kind as u8, Self::projection_bits(proj)]);
-        hasher.update(access.node.as_bytes());
-        hasher.update([0]);
-        hasher.update(access.record.principal.as_bytes());
-        hasher.update([0]);
-        hasher.update(access.binding);
-        hasher.update(epoch.as_bytes());
-        hasher.update([0]);
-        hasher.update(nonce);
-        hasher.update(seq.to_le_bytes());
-        hasher.finalize().into()
-    }
-
-    fn mask_pad(&self, nonce: &[u8; 16]) -> [u8; 8] {
-        let mut hasher = Sha256::new();
-        hasher.update(self.secret);
-        hasher.update(b"mask");
-        hasher.update(nonce);
-        let digest: [u8; 32] = hasher.finalize().into();
-        let mut pad = [0u8; 8];
-        pad.copy_from_slice(&digest[..8]);
-        pad
-    }
-
-    pub(super) fn seal(
-        &self,
-        kind: TokenKind,
-        access: &Access,
-        proj: &ExportProjection,
-        epoch: &str,
-        seq: u64,
-        nonce: [u8; 16],
-    ) -> Vec<u8> {
-        let pad = self.mask_pad(&nonce);
-        let mut masked = seq.to_le_bytes();
-        for (b, p) in masked.iter_mut().zip(pad.iter()) {
-            *b ^= *p;
-        }
-        let mac = self.mac(kind, access, proj, epoch, &nonce, seq);
-        let mut out = Vec::with_capacity(56);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(&masked);
-        out.extend_from_slice(&mac);
-        out
-    }
-
-    pub(super) fn unseal(
-        &self,
-        token: &[u8],
-        kind: TokenKind,
-        access: &Access,
-        proj: &ExportProjection,
-        epoch: &str,
-    ) -> Option<u64> {
-        if token.len() != 56 {
-            return None;
-        }
-        let nonce: [u8; 16] = token[..16].try_into().ok()?;
-        let pad = self.mask_pad(&nonce);
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(&token[16..24]);
-        for (b, p) in raw.iter_mut().zip(pad.iter()) {
-            *b ^= *p;
-        }
-        let seq = u64::from_le_bytes(raw);
-        let expected = self.mac(kind, access, proj, epoch, &nonce, seq);
-        if token[24..56] != expected {
-            return None;
-        }
-        Some(seq)
-    }
+#[allow(dead_code)]
+pub(super) fn open_token(
+    token: &[u8],
+    kind: TokenKind,
+    access: &Access,
+    proj: &ExportProjection,
+    epoch: &str,
+    newest_first: bool,
+) -> Option<u64> {
+    let aad = export_binding(kind, access, proj, epoch, newest_first).aad();
+    let plain = CursorKey::process().open(&aad, token)?;
+    let bytes: [u8; 8] = plain.try_into().ok()?;
+    Some(u64::from_le_bytes(bytes))
 }
 
 #[allow(dead_code)]
@@ -426,7 +386,6 @@ mod tests {
     }
 
     struct MeteredExportSource {
-        codec: OpaqueTokenCodec,
         epoch: std::sync::Mutex<String>,
         rows: std::sync::Mutex<Vec<StoredJournalRow>>,
         scan_cap: usize,
@@ -462,7 +421,6 @@ mod tests {
                 });
             }
             Self {
-                codec: OpaqueTokenCodec::new([7u8; 32]),
                 epoch: std::sync::Mutex::new("epoch-alpha".into()),
                 rows: std::sync::Mutex::new(rows),
                 scan_cap,
@@ -483,13 +441,13 @@ mod tests {
         {
             let epoch = self.epoch.lock().unwrap().clone();
             let watermark_seq = self.rows.lock().unwrap().last().map_or(0, |r| r.seq);
-            let watermark_token = self.codec.seal(
+            let watermark_token = seal_token(
                 TokenKind::Watermark,
                 query.access,
                 &query.projection,
                 &epoch,
+                true,
                 watermark_seq,
-                [1u8; 16],
             );
             let ep = ExportEndpoint {
                 id: format!("11111111-1111-4111-8111-111111111111@{}", query.access.node),
@@ -522,12 +480,13 @@ mod tests {
             let epoch = self.epoch.lock().unwrap().clone();
             let rows = self.rows.lock().unwrap();
             let ceiling = match query.live_before {
-                Some(tok) => match self.codec.unseal(
+                Some(tok) => match open_token(
                     tok,
                     TokenKind::Watermark,
                     query.access,
                     &query.projection,
                     &epoch,
+                    query.newest_first,
                 ) {
                     Some(seq) => seq,
                     None => {
@@ -547,12 +506,13 @@ mod tests {
                 None => rows.last().map_or(0, |r| r.seq),
             };
             let start_before = match query.cursor {
-                Some(tok) => match self.codec.unseal(
+                Some(tok) => match open_token(
                     tok,
                     TokenKind::PageCursor,
                     query.access,
                     &query.projection,
                     &epoch,
+                    query.newest_first,
                 ) {
                     Some(seq) => seq,
                     None => {
@@ -607,13 +567,13 @@ mod tests {
 
             let has_more = rows.iter().any(|r| r.seq < lowest_examined);
             let next_cursor = if has_more {
-                self.codec.seal(
+                seal_token(
                     TokenKind::PageCursor,
                     query.access,
                     &query.projection,
                     &epoch,
+                    query.newest_first,
                     lowest_examined,
-                    [2u8; 16],
                 )
             } else {
                 Vec::new()
@@ -642,25 +602,25 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<ExportStream, Status>> + Send + 'a>> {
             let epoch = self.epoch.lock().unwrap().clone();
             if let Some(after) = query.after {
-                let valid = self
-                    .codec
-                    .unseal(
+                let valid = open_token(
+                    after,
+                    TokenKind::Watermark,
+                    query.access,
+                    &query.projection,
+                    &epoch,
+                    true,
+                )
+                .or_else(|| {
+                    open_token(
                         after,
-                        TokenKind::Watermark,
+                        TokenKind::WatchResume,
                         query.access,
                         &query.projection,
                         &epoch,
+                        true,
                     )
-                    .or_else(|| {
-                        self.codec.unseal(
-                            after,
-                            TokenKind::WatchResume,
-                            query.access,
-                            &query.projection,
-                            &epoch,
-                        )
-                    })
-                    .is_some();
+                })
+                .is_some();
                 if !valid {
                     let (tx, rx) = mpsc::channel(2);
                     let _ = tx.try_send(Ok(ExportFrame {
@@ -675,21 +635,21 @@ mod tests {
             }
 
             let scope_changed = self.scope_changed.load(Ordering::SeqCst);
-            let row_token = self.codec.seal(
+            let row_token = seal_token(
                 TokenKind::WatchResume,
                 query.access,
                 &query.projection,
                 &epoch,
+                true,
                 999,
-                [3u8; 16],
             );
-            let ready_token = self.codec.seal(
+            let ready_token = seal_token(
                 TokenKind::Watermark,
                 query.access,
                 &query.projection,
                 &epoch,
+                true,
                 999,
-                [4u8; 16],
             );
             let revoke = self.revoke_after_first.clone();
             Box::pin(async move {
@@ -800,6 +760,7 @@ mod tests {
             session: Some((native.record, live)),
             bodies: None,
             transcripts: None,
+            attention: None,
             observe_export: None,
         };
         let caps = ObserveExport::describe(
@@ -846,6 +807,7 @@ mod tests {
             session: Some((native.record, live)),
             bodies: None,
             transcripts: None,
+            attention: None,
             observe_export: Some(src.clone()),
         };
 
@@ -867,7 +829,7 @@ mod tests {
         .unwrap()
         .into_inner();
         assert!(src.retained_snapshot_bytes.load(Ordering::SeqCst) > 0);
-        assert!(snap.watermark_token.len() == 56);
+        assert_eq!(snap.watermark_token.len(), 36);
 
         let mut cursor = Vec::new();
         let mut partial_batches = 0usize;
@@ -927,6 +889,7 @@ mod tests {
             session: Some((native.record, live)),
             bodies: None,
             transcripts: None,
+            attention: None,
             observe_export: Some(Arc::new(src)),
         };
 
@@ -965,6 +928,7 @@ mod tests {
             session: Some((native.record, live_alice)),
             bodies: None,
             transcripts: None,
+            attention: None,
             observe_export: Some(src.clone()),
         };
         let reads_bob = Reads {
@@ -974,6 +938,7 @@ mod tests {
             session: Some((second_native.record, live_bob)),
             bodies: None,
             transcripts: None,
+            attention: None,
             observe_export: Some(src.clone()),
         };
 
